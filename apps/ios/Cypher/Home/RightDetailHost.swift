@@ -39,11 +39,16 @@ struct RightDetailHost: View {
     let onOpenRoute: (Route) -> Void
 
     var body: some View {
-        if let target = shell.rightDetailTarget {
-            targetContent(for: target)
-        } else if let content = inspector.content {
-            content
+        ZStack {
+            if let target = shell.rightDetailTarget {
+                targetContent(for: target)
+                    .transition(.opacity)
+            } else if let content = inspector.content {
+                content
+                    .transition(.opacity)
+            }
         }
+        .animation(reduceMotion ? nil : Motion.fadeQuick, value: shell.rightDetailTarget?.id)
     }
 
     @ViewBuilder
@@ -84,20 +89,17 @@ struct RightDetailHost: View {
                 }
                 .id(target.id)
             } else {
-                NavigationStack {
+                VStack(spacing: 0) {
+                    RightPanelHeader(
+                        title: "History",
+                        symbol: "magnifyingglass",
+                        closeIdentifier: "right-panel-close",
+                        onClose: closeRightDetail)
                     ContentUnavailableView(
                         "No Workspace", systemImage: "questionmark.square.dashed",
                         description: Text("It may have been deleted on another device.")
                     )
-                    .containerBackground(.clear, for: .navigation)
-                    .navigationTitle("History")
-                    .navigationBarTitleDisplayMode(.inline)
-                    .toolbar {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Close", systemImage: "xmark", action: closeRightDetail)
-                                .accessibilityIdentifier("right-panel-close")
-                        }
-                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .id(target.id)
             }
@@ -232,23 +234,18 @@ struct RightPanelSessionHost: View {
                         .id(chatId)
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close", systemImage: "xmark", action: close)
-                        .accessibilityIdentifier("right-panel-close")
-                }
-                .duoAxisBehavior(.verticalPreferred)
-            }
             .navigationDestination(for: Route.self) { route in
                 RouteDestination(route: route, path: $sessionPath)
             }
         }
-        // Keep the nested right-panel session fully isolated from the main
-        // tablet shell: no TabletCanvasHeader, no sidebar toggle, and no shared
-        // inspector slot.
+        // Keep the nested right-panel session isolated from the main tablet
+        // shell's canvas header and inspector slot while giving it the unified
+        // 48pt RightPanelHeader close control.
         .environment(\.tabletShell, nil)
         .environment(\.adaptiveShellTier, .compactStack)
         .environment(\.detailInspector, nil)
+        .environment(\.rightPanelClose, RightPanelCloseAction(perform: close))
+        .environment(\.rightPanelIsSubpage, false)
         .onChange(of: sessionPath.isEmpty) { _, empty in
             if empty { close() }
         }

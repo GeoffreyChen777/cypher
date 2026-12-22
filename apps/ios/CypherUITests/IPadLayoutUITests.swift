@@ -115,7 +115,7 @@ final class IPadLayoutUITests: XCTestCase {
         let tabs = app.segmentedControls["inspector-tabs"]
         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
         XCTAssertTrue(tabs.buttons["Side Chat"].isSelected)
-        XCTAssertTrue(app.navigationBars["Side Chat"].exists)
+        XCTAssertTrue(app.buttons["side-chat-close"].exists)
         XCTAssertTrue(transcript(app).isHittable, "The session stays in view")
         capture(app, "inspector-side-chat")
 

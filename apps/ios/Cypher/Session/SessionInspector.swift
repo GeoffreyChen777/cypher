@@ -74,18 +74,21 @@ struct SessionInspector: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Panel", selection: tab) {
-                Text("Files").tag(Tab.files)
-                Text("Changes").tag(Tab.changes)
-                if sideChat != nil {
-                    Text("Side Chat").tag(Tab.sideChat)
+            if hostedInGlassPanel {
+                RightPanelHeader(
+                    closeIdentifier: "workspace-close",
+                    onClose: close
+                ) {
+                    inspectorPicker
+                        .frame(maxWidth: 250, alignment: .leading)
+                } trailing: {
+                    EmptyView()
                 }
+            } else {
+                inspectorPicker
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .accessibilityIdentifier("inspector-tabs")
             content
         }
         .background {
@@ -94,6 +97,19 @@ struct SessionInspector: View {
             }
         }
         .inspectorColumnWidth(min: 300, ideal: Self.idealWidth, max: 560)
+    }
+
+    private var inspectorPicker: some View {
+        Picker("Panel", selection: tab) {
+            Text("Files").tag(Tab.files)
+            Text("Changes").tag(Tab.changes)
+            if sideChat != nil {
+                Text("Side Chat").tag(Tab.sideChat)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .accessibilityIdentifier("inspector-tabs")
     }
 
     @ViewBuilder private var content: some View {

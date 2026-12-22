@@ -88,6 +88,9 @@ struct SessionView: View {
     @Environment(\.duoVerticalRailHost) private var verticalRailHost
     /// Where the split layout shows this session's inspector.
     @Environment(\.detailInspector) private var detailInspector
+    /// True while hosted inside the tablet/Duo Right Detail Panel (`RightPanelSessionHost`).
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
     @State private var inspectorShown = false
     @State private var inspectorPane: SessionInspectorPane = .workspace
     /// The inspector hid the sidebar to make room; closing it brings it back.
@@ -121,6 +124,12 @@ struct SessionView: View {
     /// `RightDetailHost`'s hosted sessions (`tabletShell == nil`).
     private var usesTabletCanvasHeader: Bool {
         tabletShell != nil && shellTier.isTabletShell
+    }
+
+    /// True when mounted as a live workspace session inside `RightPanelSessionHost`
+    /// so it renders the unified 48pt `RightPanelHeader` instead of a phone nav bar.
+    private var usesRightPanelHeader: Bool {
+        hostedInGlassPanel && tabletShell == nil
     }
 
     private func parentSession(for chat: Chat) -> Chat? {
@@ -221,9 +230,12 @@ struct SessionView: View {
     }
 
     private var chrome: some View {
-        VStack(spacing: 0) {
+        let hidesNavBar = usesTabletCanvasHeader || usesRightPanelHeader
+        return VStack(spacing: 0) {
             if usesTabletCanvasHeader, let tabletShell {
                 tabletHeader(shell: tabletShell)
+            } else if usesRightPanelHeader {
+                rightPanelSessionHeader
             }
             Group {
                 if let chat, let store = model.sessionStore(for: chat) {
@@ -246,7 +258,11 @@ struct SessionView: View {
                             .foregroundStyle(Theme.textFaint)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Theme.bg)
+                    .background {
+                        if !hostedInGlassPanel {
+                            Theme.bg
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -254,13 +270,39 @@ struct SessionView: View {
         .navigationTitle(workspaceBot.map(\.name) ?? chat?.displayTitle ?? "Session")  // feeds the back menu
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(hidesNavBar ? .hidden : .automatic, for: .navigationBar)
         .toolbar {
-            if !usesTabletCanvasHeader, let chat {
+            if !hidesNavBar, let chat {
                 if let bot = workspaceBot {
                     workspaceToolbar(chat, bot: bot)
                 } else {
                     sessionToolbar(chat)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var rightPanelSessionHeader: some View {
+        RightPanelHeader(
+            showBack: path.count > 1,
+            onBack: path.count > 1 ? { if path.count > 1 { path.removeLast() } } : nil,
+            closeIdentifier: "right-panel-close",
+            onClose: rightPanelClose.map { action in { action() } }
+        ) {
+            if let chat {
+                CanvasHeaderTitle(
+                    title: chat.displayTitle,
+                    subtitle: tabletSessionSubtitle,
+                    encryption: model.headerEncryptionBadge(for: chat),
+                    encryptionHost: model.deviceName(chat.deviceId))
+            } else {
+                CanvasHeaderTitle(title: "Session")
+            }
+        } trailing: {
+            if let chat, !chat.isReadOnlyThread {
+                RightPanelMenuButton(label: "Session menu", identifier: "session-menu") {
+                    sessionMenuItems(chat)
                 }
             }
         }

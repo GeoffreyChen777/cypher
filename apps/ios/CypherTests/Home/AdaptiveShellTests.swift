@@ -609,4 +609,22 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(duoLeading.centerFromEdge, 48, accuracy: 0.5)
         XCTAssertEqual(duoLeading.contentTopY, 128, accuracy: 0.5)
     }
+
+    func testRightPanelGlassGeometryHarmonizesWithDuoVerticalRailAndIPadBezel() {
+        // iPhone Duo unfolded landscape (.twoColumn + vertical rail):
+        // 380pt width aligns past the 475.5pt hinge crease, 24pt corner radius
+        // matches the 48pt vertical rail pill curvature, 4pt trailing inset leaves
+        // a 16pt breathing channel before the rail pill.
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelWidth(for: .twoColumn, hasVerticalRail: true), 380)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: 36, hasVerticalRail: true), 24)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: true), 4)
+
+        // iPad (.twoColumn & .threeColumn without vertical rail):
+        // keeps standard panel widths, bezel-concentric corners, and 10pt outer inset.
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelWidth(for: .twoColumn, hasVerticalRail: false), 368)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelWidth(for: .threeColumn, hasVerticalRail: false), 368)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: 26, hasVerticalRail: false), 26)
+        XCTAssertNil(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: nil, hasVerticalRail: false))
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: false), 10)
+    }
 }

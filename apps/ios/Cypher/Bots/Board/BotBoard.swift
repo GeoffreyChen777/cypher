@@ -29,6 +29,7 @@ struct BotBoard: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.boardPageShown) private var pageShown
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @State private var path = NavigationPath()
 
     init(
@@ -50,19 +51,28 @@ struct BotBoard: View {
         let close = close ?? { dismiss() }
         NavigationStack(path: $path) {
             BotPageView(botId: botId, page: initial)
+                .environment(\.rightPanelIsSubpage, false)
                 .toolbar {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Close", systemImage: "xmark", action: close)
-                            .accessibilityIdentifier("board-close")
+                    if !hostedInGlassPanel {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Close", systemImage: "xmark", action: close)
+                                .accessibilityIdentifier("board-close")
+                        }
                     }
                 }
                 .navigationDestination(for: BotPage.self) { page in
                     // The phone's sheet grows for a page that needs the room.
-                    BotPageView(botId: botId, page: page).onAppear { pageShown?(page) }
+                    BotPageView(botId: botId, page: page)
+                        .environment(\.rightPanelIsSubpage, true)
+                        .onAppear { pageShown?(page) }
                 }
-                .navigationDestination(for: BotThreadLink.self) { BotThreadPage(chatId: $0.chatId) }
+                .navigationDestination(for: BotThreadLink.self) {
+                    BotThreadPage(chatId: $0.chatId)
+                        .environment(\.rightPanelIsSubpage, true)
+                }
         }
         .environment(\.openBotChat, openChat)
+        .environment(\.rightPanelClose, hostedInGlassPanel ? RightPanelCloseAction(perform: close) : nil)
     }
 }
 
@@ -99,49 +109,126 @@ struct BotPageView: View {
     }
 }
 
-/// A board page's list: inset-grouped on the app's surface, its title inline.
-struct BotPageList<Content: View>: View {
+/// A board page's list: inset-grouped on the phone sheet, or a single-layer
+/// transparent list under `RightPanelHeader` inside the tablet/Duo glass card.
+struct BotPageList<Content: View, Actions: View>: View {
     let title: String
+    var symbol: String? = nil
+    var tint: Color = Theme.textMuted
+    @ViewBuilder var panelActions: Actions
     @ViewBuilder var content: Content
 
     var body: some View {
         List {
             content
         }
-        .botPageStyle(title: title)
+        .botPageStyle(title: title, symbol: symbol, tint: tint) {
+            panelActions
+        }
+    }
+}
+
+extension BotPageList where Actions == EmptyView {
+    init(
+        title: String,
+        symbol: String? = nil,
+        tint: Color = Theme.textMuted,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            title: title,
+            symbol: symbol,
+            tint: tint,
+            panelActions: { EmptyView() },
+            content: content)
     }
 }
 
 extension View {
-    /// Every board page's list: inset-grouped on the app's surface, the
-    /// title inline (the kind of page; the header names the item), and the
-    /// first section right under the bar, as on a Settings page. Inside a
-    /// floating Liquid Glass side panel, lets the glass show through.
-    func botPageStyle(title: String) -> some View {
-        modifier(BotPageStyleModifier(title: title))
+    /// Every board page's list: inset-grouped on the app's surface on compact
+    /// phone sheets, and a clean single-layer transparent list under the
+    /// unified 48pt `RightPanelHeader` inside the tablet/Duo Liquid Glass card.
+    func botPageStyle(title: String, symbol: String? = nil, tint: Color = Theme.textMuted) -> some View {
+        modifier(
+            BotPageStyleModifier(
+                title: title, symbol: symbol, tint: tint, topAccessory: { EmptyView() }, panelActions: { EmptyView() }))
+    }
+
+    func botPageStyle<Actions: View>(
+        title: String,
+        symbol: String? = nil,
+        tint: Color = Theme.textMuted,
+        @ViewBuilder panelActions: () -> Actions
+    ) -> some View {
+        modifier(
+            BotPageStyleModifier(
+                title: title, symbol: symbol, tint: tint, topAccessory: { EmptyView() }, panelActions: panelActions))
+    }
+
+    func botPageStyleWithTopAccessory<TopAccessory: View>(
+        title: String,
+        symbol: String? = nil,
+        tint: Color = Theme.textMuted,
+        @ViewBuilder topAccessory: () -> TopAccessory
+    ) -> some View {
+        modifier(
+            BotPageStyleModifier(
+                title: title, symbol: symbol, tint: tint, topAccessory: topAccessory, panelActions: { EmptyView() }))
     }
 }
 
-private struct BotPageStyleModifier: ViewModifier {
+private struct BotPageStyleModifier<TopAccessory: View, Actions: View>: ViewModifier {
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
+    @Environment(\.rightPanelIsSubpage) private var isSubpage
+    @Environment(\.dismiss) private var dismiss
     let title: String
+    let symbol: String?
+    let tint: Color
+    @ViewBuilder var topAccessory: TopAccessory
+    @ViewBuilder var panelActions: Actions
 
     func body(content: Content) -> some View {
-        content
-            .listStyle(.insetGrouped)
-            .contentMargins(.top, BotPageMetrics.topMargin, for: .scrollContent)
-            .scrollContentBackground(.hidden)
-            .background {
-                if !hostedInGlassPanel {
-                    Theme.surface.ignoresSafeArea()
+        if hostedInGlassPanel {
+            VStack(spacing: 0) {
+                RightPanelHeader(
+                    title: title,
+                    symbol: symbol,
+                    tint: tint,
+                    showBack: isSubpage,
+                    onBack: isSubpage ? { dismiss() } : nil,
+                    closeIdentifier: "board-close",
+                    onClose: rightPanelClose.map { action in { action() } }
+                ) {
+                    panelActions
                 }
+                if TopAccessory.self != EmptyView.self {
+                    topAccessory
+                }
+                content
+                    .listStyle(.grouped)
+                    .listSectionSpacing(6)
+                    .contentMargins(.top, 2, for: .scrollContent)
+                    .scrollContentBackground(.hidden)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .containerBackground(
-                hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.surface),
-                for: .navigation
-            )
-            .navigationTitle(title)
-            .navigationBarTitleDisplayMode(.inline)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar(.hidden, for: .navigationBar)
+        } else {
+            content
+                .listStyle(.insetGrouped)
+                .contentMargins(.top, BotPageMetrics.topMargin, for: .scrollContent)
+                .scrollContentBackground(.hidden)
+                .background(Theme.surface.ignoresSafeArea())
+                .containerBackground(Theme.surface, for: .navigation)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    if TopAccessory.self != EmptyView.self {
+                        topAccessory
+                    }
+                }
+                .navigationTitle(title)
+                .navigationBarTitleDisplayMode(.inline)
+        }
     }
 }
 
@@ -154,26 +241,47 @@ enum BotPageMetrics {
 /// the workspace did there, under what owns it.
 struct BotThreadPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
+    @Environment(\.rightPanelIsSubpage) private var isSubpage
+    @Environment(\.dismiss) private var dismiss
     let chatId: String
     @State private var scroll = ScrollState()
 
     var body: some View {
-        Group {
-            if let chat = model.chat(id: chatId), let store = model.sessionStore(for: chat) {
-                TranscriptView(store: store, chatId: chatId, scroll: scroll)
-                    .id(chatId)
-                    .onAppear { model.sessionOnScreen(chatId) }
-                    .onDisappear {
-                        model.sessionOffScreen(chatId)
-                        model.releaseSessionStore(chatId: chatId)
-                    }
-            } else {
-                ContentUnavailableView(
-                    "Not on this device yet", systemImage: "bubble.left.and.text.bubble.right",
-                    description: Text("The session syncs from the workspace's device."))
+        VStack(spacing: 0) {
+            if hostedInGlassPanel {
+                RightPanelHeader(
+                    title: title,
+                    symbol: "bubble.left.and.text.bubble.right",
+                    showBack: isSubpage,
+                    onBack: isSubpage ? { dismiss() } : nil,
+                    closeIdentifier: isSubpage ? "board-close" : "right-panel-close",
+                    onClose: rightPanelClose.map { action in { action() } })
+            }
+            Group {
+                if let chat = model.chat(id: chatId), let store = model.sessionStore(for: chat) {
+                    TranscriptView(store: store, chatId: chatId, scroll: scroll)
+                        .id(chatId)
+                        .onAppear { model.sessionOnScreen(chatId) }
+                        .onDisappear {
+                            model.sessionOffScreen(chatId)
+                            model.releaseSessionStore(chatId: chatId)
+                        }
+                } else {
+                    ContentUnavailableView(
+                        "Not on this device yet", systemImage: "bubble.left.and.text.bubble.right",
+                        description: Text("The session syncs from the workspace's device."))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg.ignoresSafeArea()
             }
         }
-        .background(Theme.bg.ignoresSafeArea())
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .environment(\.commentDrafts, nil)
         .environment(\.transcriptSelectionActions, nil)
         .environment(\.transcriptMessageActions, nil)
@@ -182,6 +290,7 @@ struct BotThreadPage: View {
         .environment(\.fileReferenceSnippet, nil)
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(hostedInGlassPanel ? .hidden : .automatic, for: .navigationBar)
     }
 
     /// What owns the thread: its work, its routine, the connection asking.

@@ -18,10 +18,44 @@ enum TabletGlassPanelStyle {
     /// Minimum corner radius when hardware bezel concentricity resolves smaller
     /// (e.g. square-cornered external displays or iOS 26 fallback).
     static let minimumCornerRadius: CGFloat = 24
-    /// Outer breathing margin around floating glass cards.
+    /// Corner radius for the Right Detail Panel on iPhone Duo, where the right
+    /// Vertical Bar sits between the panel and the physical display bezel.
+    /// Matches the 48pt vertical rail glass pill's 24pt cap curvature 1:1.
+    static let duoRightPanelCornerRadius: CGFloat = 24
+    /// Width of the docked Right Detail Panel on iPhone Duo unfolded landscape
+    /// (`867pt` usable width), placing its leading edge just past the `475.5pt`
+    /// physical hinge crease so chat and detail split evenly across the fold.
+    static let duoTwoColumnRightWidth: CGFloat = 380
+    /// Outer breathing margin around floating glass cards touching a display bezel.
     static let outerInset: CGFloat = 10
+    /// Trailing inset for the Right Detail Panel when iPhone Duo's right
+    /// Vertical Bar already reserves `~12pt` before its `48pt` glass rail,
+    /// leaving a clean `16pt` breathing channel between panel and rail.
+    static let duoRightTrailingInset: CGFloat = 4
     /// Breathing gap between a docked glass card and the center canvas.
     static let canvasGap: CGFloat = 4
+    /// Slightly wider gap beside the Duo hinge crease when the right panel opens.
+    static let duoRightCanvasGap: CGFloat = 6
+
+    /// Resolves the Right Detail Panel width for `tier`, aligning to the Duo
+    /// physical hinge crease when the vertical bar is active in `.twoColumn`.
+    static func rightPanelWidth(for tier: AdaptiveShellTier, hasVerticalRail: Bool) -> CGFloat {
+        if tier == .twoColumn, hasVerticalRail {
+            return duoTwoColumnRightWidth
+        }
+        return tier.rightPanelWidth
+    }
+
+    /// Resolves the Right Detail Panel corner radius: `24pt` on Duo to harmonize
+    /// with the `48pt` vertical rail capsule, or bezel-concentric on iPad.
+    static func rightPanelCornerRadius(concentric: CGFloat?, hasVerticalRail: Bool) -> CGFloat? {
+        hasVerticalRail ? duoRightPanelCornerRadius : concentric
+    }
+
+    /// Resolves trailing outer inset for the Right Detail Panel.
+    static func rightPanelTrailingInset(hasVerticalRail: Bool) -> CGFloat {
+        hasVerticalRail ? duoRightTrailingInset : outerInset
+    }
 }
 
 /// Applies iOS Liquid Glass rounded-card chrome to a docked or drawer side panel.
@@ -52,14 +86,14 @@ private struct FloatingGlassPanelModifier: ViewModifier {
         content
             .clipShape(shape)
             .glassEffect(
-                .regular.tint(Theme.surface.opacity(isDrawer ? 0.80 : 0.62)),
+                .regular.tint(Theme.surface.opacity(isDrawer ? 0.82 : 0.68)),
                 in: shape
             )
             .shadow(
-                color: Color.black.opacity(isDrawer ? 0.18 : 0.08),
-                radius: isDrawer ? 22 : 12,
+                color: Color.black.opacity(isDrawer ? 0.16 : 0.06),
+                radius: isDrawer ? 20 : 10,
                 x: 0,
-                y: isDrawer ? 6 : 3
+                y: isDrawer ? 5 : 2
             )
             .environment(\.hostedInGlassPanel, true)
     }
@@ -114,6 +148,7 @@ struct TabletShellView<
     @ViewBuilder var rightPanel: RightPanel
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.duoVerticalRail) private var duoVerticalRail
     /// Suppresses `Motion.resize` on the initial mount pass so cold launch
     /// (including deep links and `-sheet` launch specs) settles directly into
     /// its target column layout instead of sliding panels out/in on frame 1.
@@ -132,6 +167,10 @@ struct TabletShellView<
         let showsScrim = showsLeftDrawer || showsRightDrawer
         let inset = TabletGlassPanelStyle.outerInset
         let gap = TabletGlassPanelStyle.canvasGap
+        let hasVerticalRail = duoVerticalRail.isActive
+        let rightWidth = TabletGlassPanelStyle.rightPanelWidth(for: liveTier, hasVerticalRail: hasVerticalRail)
+        let rightTrailingInset = TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: hasVerticalRail)
+        let rightCanvasGap = hasVerticalRail ? TabletGlassPanelStyle.duoRightCanvasGap : gap
 
         ZStack {
             HStack(spacing: 0) {
@@ -152,14 +191,19 @@ struct TabletShellView<
                     .zIndex(0)
 
                 if showsDockedRight {
-                    rightPanelContainer(width: liveTier.rightPanelWidth, isDrawer: false)
+                    rightPanelContainer(width: rightWidth, isDrawer: false, hasVerticalRail: hasVerticalRail)
                         .padding(.top, inset)
-                        .padding(.leading, gap)
-                        .padding(.trailing, inset)
+                        .padding(.leading, rightCanvasGap)
+                        .padding(.trailing, rightTrailingInset)
                         .padding(.bottom, inset)
                         .ignoresSafeArea(edges: .bottom)
                         .zIndex(1)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .trailing)
+                                    .combined(with: .scale(scale: 0.97, anchor: .trailing))
+                                    .combined(with: .opacity),
+                                removal: .move(edge: .trailing).combined(with: .opacity)))
                 }
             }
             .padding(.top, occlusionInsets.top)
@@ -205,12 +249,17 @@ struct TabletShellView<
                 Color.clear
                     .allowsHitTesting(false)
                 if showsRightDrawer {
-                    rightPanelContainer(width: liveTier.rightPanelWidth, isDrawer: true)
+                    rightPanelContainer(width: rightWidth, isDrawer: true, hasVerticalRail: hasVerticalRail)
                         .padding(.top, occlusionInsets.top + inset)
-                        .padding(.trailing, occlusionInsets.trailing + inset)
+                        .padding(.trailing, occlusionInsets.trailing + rightTrailingInset)
                         .padding(.bottom, occlusionInsets.bottom + inset)
                         .ignoresSafeArea(edges: .bottom)
-                        .transition(.move(edge: .trailing).combined(with: .opacity))
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .trailing)
+                                    .combined(with: .scale(scale: 0.97, anchor: .trailing))
+                                    .combined(with: .opacity),
+                                removal: .move(edge: .trailing).combined(with: .opacity)))
                 }
             }
             .zIndex(2)
@@ -270,11 +319,16 @@ struct TabletShellView<
         .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
     }
 
-    private func rightPanelContainer(width: CGFloat, isDrawer: Bool) -> some View {
-        rightPanel
+    private func rightPanelContainer(width: CGFloat, isDrawer: Bool, hasVerticalRail: Bool) -> some View {
+        let radius = TabletGlassPanelStyle.rightPanelCornerRadius(
+            concentric: concentricPanelRadius,
+            hasVerticalRail: hasVerticalRail
+        )
+        return
+            rightPanel
             .frame(width: width)
             .frame(maxHeight: .infinity)
-            .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
+            .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: radius))
     }
 }
 

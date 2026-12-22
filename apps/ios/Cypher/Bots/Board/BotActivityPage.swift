@@ -9,12 +9,13 @@ import SwiftUI
 struct BotActivityPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openBotChat) private var openChat
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let botId: String
     @State private var filter: ActivityGroup?
 
     var body: some View {
         let entries = model.data?.activity(of: botId, group: filter) ?? []
-        BotPageList(title: "Activity") {
+        List {
             ForEach(ActivityDay.group(entries)) { day in
                 Section {
                     ForEach(day.entries) { entry in
@@ -26,6 +27,9 @@ struct BotActivityPage: View {
                 .groupedRowStyle()
             }
         }
+        .botPageStyleWithTopAccessory(title: "Activity", symbol: "waveform.path.ecg") {
+            chips
+        }
         .overlay {
             if entries.isEmpty {
                 BotEmptyState(
@@ -33,11 +37,6 @@ struct BotActivityPage: View {
                     title: filter == nil ? "No activity yet" : "Nothing of this kind yet",
                     hint: "What the workspace plans, starts, notes and runs is logged here.")
             }
-        }
-        // The chips stay put above the log and run to the screen's edges,
-        // so the last one cut off there reads as "scroll for more".
-        .safeAreaInset(edge: .top, spacing: 0) {
-            chips
         }
     }
 
@@ -58,7 +57,11 @@ struct BotActivityPage: View {
             }
         }
         .padding(.vertical, 8)
-        .background(Theme.surface)
+        .background {
+            if !hostedInGlassPanel {
+                Theme.surface
+            }
+        }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Filter")
     }
@@ -66,22 +69,29 @@ struct BotActivityPage: View {
     private func chip(_ group: ActivityGroup?) -> some View {
         let selected = filter == group
         let title = group?.label ?? "All"
+        let unselectedFill = hostedInGlassPanel ? Theme.text.opacity(0.06) : Theme.groupedRow
+        let radius: CGFloat = hostedInGlassPanel ? 10 : 14
         return Button {
             guard !selected else { return }
             UISelectionFeedbackGenerator().selectionChanged()
             withAnimation(Motion.fadeQuick) { filter = group }
         } label: {
             Text(title)
-                .font(Theme.sans(14, weight: .medium, relativeTo: .subheadline))
+                .font(
+                    Theme.sans(
+                        hostedInGlassPanel ? 13 : 14,
+                        weight: .medium,
+                        relativeTo: .subheadline)
+                )
                 .foregroundStyle(selected ? Theme.bg : Theme.text)
                 .lineLimit(1)
-                .padding(.horizontal, 14)
-                .frame(minHeight: 36)
+                .padding(.horizontal, hostedInGlassPanel ? 11 : 14)
+                .frame(minHeight: hostedInGlassPanel ? 30 : 36)
                 .background(
-                    selected ? Theme.text : Theme.groupedRow,
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    selected ? Theme.text : unselectedFill,
+                    in: RoundedRectangle(cornerRadius: radius, style: .continuous)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("activity-filter-\(title)")

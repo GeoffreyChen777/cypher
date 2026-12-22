@@ -23,37 +23,88 @@ struct HistorySearchView: View {
     @State private var failure: String?
 
     var body: some View {
-        NavigationStack {
-            List {
-                content
-            }
-            .listStyle(.insetGrouped)
-            .scrollContentBackground(.hidden)
-            .background {
-                if !hostedInGlassPanel {
-                    Theme.surface.ignoresSafeArea()
-                }
-            }
-            .containerBackground(
-                hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.surface), for: .navigation
-            )
-            .navigationTitle("History")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Close", systemImage: "xmark") {
-                        if let onClose { onClose() } else { dismiss() }
+        Group {
+            if hostedInGlassPanel {
+                VStack(spacing: 0) {
+                    RightPanelHeader(
+                        title: "History",
+                        symbol: "magnifyingglass",
+                        closeIdentifier: onClose != nil ? "right-panel-close" : "history-close",
+                        onClose: {
+                            if let onClose { onClose() } else { dismiss() }
+                        })
+                    panelSearchField
+                    List {
+                        content
+                            .listRowBackground(Color.clear)
                     }
-                    .accessibilityIdentifier(onClose != nil ? "right-panel-close" : "history-close")
+                    .listStyle(.grouped)
+                    .contentMargins(.top, 2, for: .scrollContent)
+                    .scrollContentBackground(.hidden)
+                    .scrollDismissesKeyboard(.interactively)
+                }
+                .containerBackground(.clear, for: .navigation)
+                .toolbar(.hidden, for: .navigationBar)
+                .task(id: query) { await search() }
+            } else {
+                NavigationStack {
+                    List {
+                        content
+                    }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(Theme.surface.ignoresSafeArea())
+                    .containerBackground(Theme.surface, for: .navigation)
+                    .navigationTitle("History")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Close", systemImage: "xmark") {
+                                if let onClose { onClose() } else { dismiss() }
+                            }
+                            .accessibilityIdentifier(onClose != nil ? "right-panel-close" : "history-close")
+                        }
+                    }
+                    .searchable(
+                        text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: "Search this workspace's history"
+                    )
+                    .task(id: query) { await search() }
                 }
             }
-            .searchable(
-                text: $query, placement: .navigationBarDrawer(displayMode: .always),
-                prompt: "Search this workspace's history"
-            )
-            .task(id: query) { await search() }
         }
         .accessibilityIdentifier("history-search")
+    }
+
+    private var panelSearchField: some View {
+        HStack(spacing: 7) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(Theme.textFaint)
+            TextField("Search this workspace's history", text: $query)
+                .font(Theme.sans(13.5))
+                .foregroundStyle(Theme.text)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.search)
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(Theme.textFaint)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 34)
+        .background(Theme.text.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 4)
     }
 
     private var segments: [BotSegment] { model.botRecords.segments }

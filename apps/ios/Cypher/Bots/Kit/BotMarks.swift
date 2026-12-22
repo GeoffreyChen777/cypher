@@ -186,6 +186,7 @@ let reviewSymbol = "paperplane"
 /// the status shows `details` (its times), which the page then never
 /// repeats.
 struct BotItemHeader<Mark: View, Line: View>: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let status: BotStatusLabel
     let title: String
     /// What a tap on the status shows; none makes it plain text.
@@ -199,7 +200,12 @@ struct BotItemHeader<Mark: View, Line: View>: View {
         HStack(spacing: 7) {
             mark.frame(width: 18, height: 18)
             Text(status.text)
-                .font(Theme.sans(15, weight: .medium, relativeTo: .body))
+                .font(
+                    Theme.sans(
+                        hostedInGlassPanel ? 13.5 : 15,
+                        weight: .medium,
+                        relativeTo: hostedInGlassPanel ? .subheadline : .body)
+                )
                 .foregroundStyle(status.tone.color)
             if !details.isEmpty {
                 Image(systemName: "info.circle")
@@ -212,7 +218,7 @@ struct BotItemHeader<Mark: View, Line: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: hostedInGlassPanel ? 6 : 8) {
             if details.isEmpty {
                 statusRow
                     .accessibilityElement(children: .ignore)
@@ -245,16 +251,21 @@ struct BotItemHeader<Mark: View, Line: View>: View {
                 }
             }
             Text(title)
-                .font(Theme.sans(22, weight: .semibold, relativeTo: .title2))
+                .font(
+                    Theme.sans(
+                        hostedInGlassPanel ? 19 : 22,
+                        weight: .semibold,
+                        relativeTo: hostedInGlassPanel ? .title3 : .title2)
+                )
                 .foregroundStyle(Theme.text)
                 .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             line
-                .font(Theme.sans(14, relativeTo: .subheadline))
+                .font(Theme.sans(hostedInGlassPanel ? 13.5 : 14, relativeTo: .subheadline))
                 .foregroundStyle(Theme.textMuted)
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, hostedInGlassPanel ? 2 : 4)
     }
 }
 

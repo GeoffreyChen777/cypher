@@ -6,10 +6,22 @@ import SwiftUI
 // MARK: - Rows
 
 extension View {
-    /// Cell paint shared by every inset-grouped list in the app.
+    /// Cell paint shared by every inset-grouped list in the app. Inside a
+    /// floating Liquid Glass side panel, lets the glass panel stand as the
+    /// single card layer instead of painting nested white cards on top of it.
     func groupedRowStyle() -> some View {
-        listRowBackground(Theme.groupedRow)
+        modifier(GroupedRowStyleModifier())
+    }
+}
+
+private struct GroupedRowStyleModifier: ViewModifier {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+
+    func body(content: Content) -> some View {
+        content
+            .listRowBackground(hostedInGlassPanel ? Color.clear : Theme.groupedRow)
             .listRowSeparatorTint(Theme.border)
+            .listSectionSeparator(hostedInGlassPanel ? .hidden : .automatic)
     }
 }
 

@@ -10,6 +10,7 @@ extension SideChatStore: Identifiable {}
 struct SideChatSheet: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let store: SideChatStore
     /// Called with the promoted chat's id; the presenter navigates.
     let onPromoted: (String) -> Void
@@ -22,28 +23,38 @@ struct SideChatSheet: View {
     @State private var promoteError: String?
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                quoteBar
-                content
-            }
-            .background(Theme.bg.ignoresSafeArea())
-            .navigationTitle("Side Chat")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Close", systemImage: "xmark") { close() }
-                        .keyboardShortcut(.cancelAction)
-                        .accessibilityIdentifier("side-chat-close")
+        Group {
+            if hostedInGlassPanel, onClose != nil {
+                VStack(spacing: 0) {
+                    panelActionStrip
+                    quoteBar
+                    content
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        promote()
-                    } label: {
-                        if promoting { ProgressView() } else { Text("Open as Chat") }
+            } else {
+                NavigationStack {
+                    VStack(spacing: 0) {
+                        quoteBar
+                        content
                     }
-                    .disabled(store.phase != .open || store.session.entries.isEmpty || promoting)
-                    .accessibilityIdentifier("side-chat-promote")
+                    .background(Theme.bg.ignoresSafeArea())
+                    .navigationTitle("Side Chat")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("Close", systemImage: "xmark") { close() }
+                                .keyboardShortcut(.cancelAction)
+                                .accessibilityIdentifier("side-chat-close")
+                        }
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button {
+                                promote()
+                            } label: {
+                                if promoting { ProgressView() } else { Text("Open as Chat") }
+                            }
+                            .disabled(store.phase != .open || store.session.entries.isEmpty || promoting)
+                            .accessibilityIdentifier("side-chat-promote")
+                        }
+                    }
                 }
             }
         }
@@ -57,6 +68,27 @@ struct SideChatSheet: View {
         .environment(\.fileReferenceContext, nil)
         .environment(\.fileReferenceSnippet, nil)
         .task { await store.start() }
+    }
+
+    /// Compact inline bar rendered inside `SessionInspector`'s glass panel so
+    /// Side Chat keeps "Open as Chat" and "End" without a redundant second nav bar.
+    private var panelActionStrip: some View {
+        HStack(spacing: 8) {
+            RightPanelTextButton(title: "End Side Chat", identifier: "side-chat-close") {
+                close()
+            }
+            Spacer(minLength: 8)
+            RightPanelTextButton(
+                title: "Open as Chat",
+                busy: promoting,
+                disabled: store.phase != .open || store.session.entries.isEmpty,
+                identifier: "side-chat-promote"
+            ) {
+                promote()
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
     }
 
     private var quoteBar: some View {

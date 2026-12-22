@@ -220,10 +220,10 @@ struct DuoVerticalRailIconButton: View {
     private var button: some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 16.5, weight: .medium))
-                .foregroundStyle(disabled ? Theme.textFaint : (active ? Theme.text : Theme.text.opacity(0.86)))
+                .font(.system(size: 16.5, weight: active ? .semibold : .medium))
+                .foregroundStyle(disabled ? Theme.textFaint : (active ? Theme.text : Theme.text.opacity(0.84)))
                 .frame(width: 40, height: 40)
-                .background(active ? Theme.text.opacity(0.11) : Color.clear, in: Circle())
+                .background(active ? Theme.text.opacity(0.13) : Color.clear, in: Circle())
                 .overlay(alignment: .topTrailing) {
                     if badgeCount > 0 {
                         Text("\(badgeCount)")
