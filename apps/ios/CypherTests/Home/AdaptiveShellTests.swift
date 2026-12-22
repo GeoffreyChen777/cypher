@@ -627,4 +627,85 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertNil(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: nil, hasVerticalRail: false))
         XCTAssertEqual(TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: false), 10)
     }
+
+    @MainActor
+    func testCanvasScrollAmbientModelFiltersJitterAndNonFiniteOffsets() {
+        let model = CanvasScrollAmbientModel()
+        XCTAssertEqual(model.scrollY, 0)
+
+        // Sub-0.5pt jitter is ignored.
+        model.update(scrollY: 0.3)
+        XCTAssertEqual(model.scrollY, 0)
+
+        // Real scroll updates land immediately (including negative rubber-band).
+        model.update(scrollY: 180)
+        XCTAssertEqual(model.scrollY, 180)
+        model.update(scrollY: -42)
+        XCTAssertEqual(model.scrollY, -42)
+
+        // Non-finite inputs are ignored.
+        model.update(scrollY: .nan)
+        model.update(scrollY: .infinity)
+        XCTAssertEqual(model.scrollY, -42)
+
+        model.reset()
+        XCTAssertEqual(model.scrollY, 0)
+    }
+
+    func testSidebarAmbientLayoutStaysBoundedAcrossExtremeScrollAndHonorsReduceMotion() {
+        let rest = SidebarAmbientLayout(scrollY: 0, reduceMotion: false)
+        XCTAssertEqual(rest.phase, 0)
+        XCTAssertEqual(rest.hueDrift, 0, accuracy: 0.0001)
+        XCTAssertEqual(rest.meshPoints.count, 9)
+
+        // Reduce Motion locks every scroll offset back to the exact resting layout.
+        let reduced = SidebarAmbientLayout(scrollY: 420, reduceMotion: true)
+        XCTAssertEqual(reduced, rest)
+
+        // Non-finite scrollY falls back to resting layout.
+        XCTAssertEqual(SidebarAmbientLayout(scrollY: .nan, reduceMotion: false), rest)
+
+        // Scrolling produces visible parallax & subtle hue drift.
+        let scrolled = SidebarAmbientLayout(scrollY: 360, reduceMotion: false)
+        XCTAssertNotEqual(scrolled.meshPoints, rest.meshPoints)
+        XCTAssertNotEqual(scrolled.upperPoolOffset, rest.upperPoolOffset)
+        XCTAssertGreaterThan(abs(scrolled.hueDrift), 1.0)
+        XCTAssertLessThanOrEqual(abs(scrolled.hueDrift), SidebarAmbientLayout.maxHueDrift)
+
+        // Across extreme scroll offsets (rubber-band negative to deep transcripts),
+        // boundary mesh points remain glued to perimeter edges and interior points
+        // stay strictly inside (0.15, 0.85) so MeshGradient never folds.
+        for sample: CGFloat in [-240, -60, 0, 120, 360, 1_000, 9_500, 120_000] {
+            let layout = SidebarAmbientLayout(scrollY: sample, reduceMotion: false)
+            XCTAssertLessThanOrEqual(abs(layout.hueDrift), SidebarAmbientLayout.maxHueDrift)
+            let p = layout.meshPoints
+            XCTAssertEqual(p[0], SIMD2<Float>(0, 0))
+            XCTAssertEqual(p[1].y, 0)
+            XCTAssertEqual(p[2], SIMD2<Float>(1, 0))
+            XCTAssertEqual(p[3].x, 0)
+            XCTAssertEqual(p[5].x, 1)
+            XCTAssertEqual(p[6], SIMD2<Float>(0, 1))
+            XCTAssertEqual(p[7].y, 1)
+            XCTAssertEqual(p[8], SIMD2<Float>(1, 1))
+            XCTAssertGreaterThan(p[1].x, 0.15)
+            XCTAssertLessThan(p[1].x, 0.85)
+            XCTAssertGreaterThan(p[3].y, 0.15)
+            XCTAssertLessThan(p[3].y, 0.85)
+            XCTAssertGreaterThan(p[4].x, 0.15)
+            XCTAssertLessThan(p[4].x, 0.85)
+            XCTAssertGreaterThan(p[4].y, 0.15)
+            XCTAssertLessThan(p[4].y, 0.85)
+            XCTAssertGreaterThan(p[5].y, 0.15)
+            XCTAssertLessThan(p[5].y, 0.85)
+            XCTAssertGreaterThan(p[7].x, 0.15)
+            XCTAssertLessThan(p[7].x, 0.85)
+        }
+    }
+
+    func testBotStyleHueLookupMatchesPalette() {
+        XCTAssertEqual(BotStyle.hue("indigo"), 277)
+        XCTAssertEqual(BotStyle.hue("teal"), 185)
+        XCTAssertNil(BotStyle.hue(nil))
+        XCTAssertNil(BotStyle.hue("unknown"))
+    }
 }

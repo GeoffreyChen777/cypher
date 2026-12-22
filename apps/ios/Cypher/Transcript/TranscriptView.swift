@@ -39,6 +39,8 @@ struct TranscriptView: View {
     static let stickThreshold: CGFloat = 70
     static let jumpThreshold: CGFloat = 320
 
+    @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @State private var veils = VeilStore()
     @State private var folds: [String: Bool] = [:]
     /// Toggles the reader tapped (a translation's original, a thought, a
@@ -95,6 +97,7 @@ struct TranscriptView: View {
         let rows = shownRows(allRows, from: floor)
         let rounds = allRounds
         let earlierRoundCount = store.earlierRounds.count
+        let ambientScroll = hostedInGlassPanel ? nil : tabletShell?.ambientScroll
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if floor > 0 || store.hasEarlier {
@@ -257,8 +260,9 @@ struct TranscriptView: View {
             // (the ~3s loader on open) and the pin left the tail under the
             // composer.
             geo.contentOffset.y + geo.contentInsets.top
-        } action: { [scroll] _, new in
+        } action: { [scroll, ambientScroll] _, new in
             scroll.scrollY = new
+            ambientScroll?.update(scrollY: new)
             scroll.motion.geometryChanged(now: Date().timeIntervalSinceReferenceDate)
             if scroll.revealAnchorId != nil { queueRevealSettle() }
             if new < scroll.viewportHeight * Self.earlierPrefetchViewports { pageEarlier() }

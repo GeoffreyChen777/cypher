@@ -317,6 +317,28 @@ struct PendingTranscriptReveal: Equatable, Hashable, Sendable {
     let token: Int
 }
 
+/// Dedicated scroll-offset carrier for the left sidebar's ambient Liquid Glass
+/// light field. Held as `@ObservationIgnored` on `TabletShellController` so
+/// center-canvas scroll updates invalidate ONLY `SidebarAmbientBackdrop` and
+/// never re-render the shell, sidebar lists, or transcript.
+@MainActor
+@Observable
+final class CanvasScrollAmbientModel {
+    private(set) var scrollY: CGFloat = 0
+
+    /// Updates `scrollY`, ignoring non-finite values and sub-0.5pt jitter.
+    func update(scrollY next: CGFloat) {
+        guard next.isFinite else { return }
+        guard abs(next - scrollY) >= 0.5 else { return }
+        scrollY = next
+    }
+
+    func reset() {
+        guard scrollY != 0 else { return }
+        scrollY = 0
+    }
+}
+
 /// Shared observable controller for the tablet shell, exposed through SwiftUI
 /// environment (`\.tabletShell`) so sidebars, canvas headers, and right-detail
 /// hosts coordinate cleanly across Steps 1–3.
@@ -335,6 +357,9 @@ final class TabletShellController {
     /// Latest history-search reveal request targeting a center canvas chat.
     private(set) var pendingReveal: PendingTranscriptReveal?
     @ObservationIgnored private var nextRevealToken = 0
+    /// Isolated scroll tracker driving `SidebarAmbientBackdrop` without adding
+    /// observation dependencies on `TabletShellController`.
+    @ObservationIgnored let ambientScroll = CanvasScrollAmbientModel()
 
     /// Notified when the shell itself dismisses an open right panel (for example
     /// tapping the scrim or opening the left drawer in `.portraitOverlay`).

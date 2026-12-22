@@ -89,29 +89,99 @@ private struct FloatingGlassPanelModifier: ViewModifier {
     }
 }
 
+/// Pure scroll-reactive geometry and hue drift for `SidebarAmbientBackdrop`.
+/// All curves are periodic (`sin`/`cos`) and strictly bounded so arbitrarily
+/// long transcripts or rubber-band overscrolls stay smooth and never fold the
+/// `MeshGradient`.
+struct SidebarAmbientLayout: Equatable, Sendable {
+    /// Points of vertical center-canvas scroll per radian of ambient phase.
+    static let scrollWavelength: CGFloat = 240
+    /// Maximum color-temperature hue drift around the Workspace colour (degrees).
+    static let maxHueDrift: Double = 12
+
+    let phase: Double
+    let hueDrift: Double
+    let meshPoints: [SIMD2<Float>]
+    let upperPoolOffset: CGSize
+    let upperPoolRotation: Double
+    let lowerPoolOffset: CGSize
+    let lowerPoolRotation: Double
+    let ribbonOffset: CGSize
+    let ribbonRotation: Double
+
+    init(scrollY: CGFloat, reduceMotion: Bool) {
+        let effectivePhase: Double =
+            reduceMotion || !scrollY.isFinite ? 0 : Double(scrollY) / Double(Self.scrollWavelength)
+        phase = effectivePhase
+
+        let s1 = sin(effectivePhase)
+        let s2 = sin(effectivePhase * 0.72)
+        let s3 = sin(effectivePhase * 0.84)
+
+        hueDrift = Self.maxHueDrift * sin(effectivePhase * 0.65)
+
+        let topMidX = Float(0.58 + 0.13 * s2)
+        let leftMidY = Float(0.42 - 0.18 * s1)
+        let centerX = Float(0.42 + 0.11 * s3)
+        let centerY = Float(0.56 - 0.16 * s1)
+        let rightMidY = Float(0.48 + 0.16 * s2)
+        let bottomMidX = Float(0.54 - 0.13 * sin(effectivePhase * 0.68))
+
+        meshPoints = [
+            SIMD2(0.00, 0.00), SIMD2(topMidX, 0.00), SIMD2(1.00, 0.00),
+            SIMD2(0.00, leftMidY), SIMD2(centerX, centerY), SIMD2(1.00, rightMidY),
+            SIMD2(0.00, 1.00), SIMD2(bottomMidX, 1.00), SIMD2(1.00, 1.00),
+        ]
+
+        // Fractions of backdrop (width, height): at rest (`phase == 0`),
+        // matches the calibrated static Liquid Glass composition identically.
+        upperPoolOffset = CGSize(
+            width: -0.06 + 0.07 * s2,
+            height: -0.02 - 0.16 * s1
+        )
+        upperPoolRotation = -14 + 9 * s2
+
+        lowerPoolOffset = CGSize(
+            width: -0.04 - 0.07 * s2,
+            height: 0.56 - 0.15 * sin(effectivePhase * 0.92)
+        )
+        lowerPoolRotation = 18 - 8 * s1
+
+        ribbonOffset = CGSize(
+            width: 0.08 + 0.06 * s3,
+            height: 0.30 - 0.14 * s1
+        )
+        ribbonRotation = -20 + 7 * s1
+    }
+}
+
 /// Restrained atmospheric light field rendered strictly behind the docked left
 /// sidebar so native `.glassEffect(.regular)` refracts real tonal depth and
 /// specular edge highlights (mirroring how desktop macOS wallpaper shines
 /// behind the sidebar) while fading completely to `Theme.bg` before the center
-/// chat canvas begins.
+/// chat canvas begins. Reacts smoothly to center-canvas scroll via an isolated
+/// `CanvasScrollAmbientModel` subscription.
 private struct SidebarAmbientBackdrop: View {
     let workspaceHue: Double?
     let width: CGFloat
+    let ambientScroll: CanvasScrollAmbientModel
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let palette = AmbientPalette(workspaceHue: workspaceHue, isDark: colorScheme == .dark)
+        let motion = SidebarAmbientLayout(scrollY: ambientScroll.scrollY, reduceMotion: reduceMotion)
+        let palette = AmbientPalette(
+            workspaceHue: workspaceHue,
+            hueDrift: motion.hueDrift,
+            isDark: colorScheme == .dark
+        )
 
         ZStack {
             MeshGradient(
                 width: 3,
                 height: 3,
-                points: [
-                    SIMD2(0.00, 0.00), SIMD2(0.58, 0.00), SIMD2(1.00, 0.00),
-                    SIMD2(0.00, 0.42), SIMD2(0.42, 0.56), SIMD2(1.00, 0.48),
-                    SIMD2(0.00, 1.00), SIMD2(0.54, 1.00), SIMD2(1.00, 1.00),
-                ],
+                points: motion.meshPoints,
                 colors: palette.meshColors
             )
 
@@ -125,22 +195,31 @@ private struct SidebarAmbientBackdrop: View {
                 Ellipse()
                     .fill(palette.upperPool)
                     .frame(width: w * 1.05, height: h * 0.42)
-                    .rotationEffect(.degrees(-14))
-                    .offset(x: -w * 0.06, y: -h * 0.02)
+                    .rotationEffect(.degrees(motion.upperPoolRotation))
+                    .offset(
+                        x: w * motion.upperPoolOffset.width,
+                        y: h * motion.upperPoolOffset.height
+                    )
                     .blur(radius: 36)
 
                 Ellipse()
                     .fill(palette.lowerPool)
                     .frame(width: w * 1.02, height: h * 0.46)
-                    .rotationEffect(.degrees(18))
-                    .offset(x: -w * 0.04, y: h * 0.56)
+                    .rotationEffect(.degrees(motion.lowerPoolRotation))
+                    .offset(
+                        x: w * motion.lowerPoolOffset.width,
+                        y: h * motion.lowerPoolOffset.height
+                    )
                     .blur(radius: 40)
 
                 Ellipse()
                     .fill(palette.highlightRibbon)
                     .frame(width: w * 0.88, height: h * 0.24)
-                    .rotationEffect(.degrees(-20))
-                    .offset(x: w * 0.08, y: h * 0.30)
+                    .rotationEffect(.degrees(motion.ribbonRotation))
+                    .offset(
+                        x: w * motion.ribbonOffset.width,
+                        y: h * motion.ribbonOffset.height
+                    )
                     .blur(radius: 28)
             }
         }
@@ -169,9 +248,9 @@ private struct SidebarAmbientBackdrop: View {
         let lowerPool: Color
         let highlightRibbon: Color
 
-        init(workspaceHue: Double?, isDark: Bool) {
+        init(workspaceHue: Double?, hueDrift: Double, isDark: Bool) {
             let isTinted = workspaceHue != nil
-            let baseHue = Self.wrapHue(workspaceHue ?? 236)
+            let baseHue = Self.wrapHue((workspaceHue ?? 236) + hueDrift)
             let warmHue = Self.wrapHue(baseHue - 30)
             let coolHue = Self.wrapHue(baseHue + 28)
             let bg = isDark ? grey(0x12) : Color.white
@@ -322,7 +401,8 @@ struct TabletShellView<
                     if showsDockedLeft {
                         SidebarAmbientBackdrop(
                             workspaceHue: sidebarAmbientHue,
-                            width: occlusionInsets.leading + inset + liveTier.leftSidebarWidth + gap
+                            width: occlusionInsets.leading + inset + liveTier.leftSidebarWidth + gap,
+                            ambientScroll: shell.ambientScroll
                         )
                         .transition(.opacity)
                     }

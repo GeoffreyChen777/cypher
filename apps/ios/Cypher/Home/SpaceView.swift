@@ -9,6 +9,7 @@ struct SpaceView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.tabletShell) private var tabletShell
     @Environment(\.adaptiveShellTier) private var shellTier
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let spaceId: String
     @Binding var path: [Route]
     @State private var actions = SessionActions()
@@ -30,6 +31,7 @@ struct SpaceView: View {
     }
 
     var body: some View {
+        let ambientScroll = hostedInGlassPanel ? nil : tabletShell?.ambientScroll
         VStack(spacing: 0) {
             if usesTabletCanvasHeader, let tabletShell {
                 TabletCanvasHeader(
@@ -81,6 +83,11 @@ struct SpaceView: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .background(Theme.surface.ignoresSafeArea())
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                geo.contentOffset.y + geo.contentInsets.top
+            } action: { [ambientScroll] _, new in
+                ambientScroll?.update(scrollY: new)
+            }
         }
         .navigationTitle(space?.displayName ?? "Project")
         .navigationSubtitle(subtitle)
