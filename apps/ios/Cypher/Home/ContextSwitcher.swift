@@ -46,6 +46,11 @@ struct ContextSwitcher: View {
                     .font(Theme.sans(15, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
+                if let botChat = model.chat(id: bot.chatId) {
+                    EncryptedHeaderMark(
+                        badge: model.headerEncryptionBadge(for: botChat),
+                        host: model.deviceName(bot.hostDeviceId))
+                }
             } else if mode == .workspaces {
                 Image(systemName: HomeMode.workspaces.symbol)
                     .font(.system(size: 14, weight: .medium))

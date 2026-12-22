@@ -132,6 +132,15 @@ struct SessionView: View {
         hostedInGlassPanel && tabletShell == nil
     }
 
+    /// Workspace main chats on tablet/Duo omit the redundant title bar because
+    /// the active workspace already lives in the sidebar's `ContextSwitcher`.
+    /// On iPhone Duo every action lives in the right Vertical Bar so the canvas
+    /// is completely frameless; on iPad, only compact floating Liquid Glass
+    /// action controls overlay the top corners.
+    private var usesFramelessWorkspaceCanvas: Bool {
+        usesTabletCanvasHeader && workspaceBot != nil && path.count <= 1
+    }
+
     private func parentSession(for chat: Chat) -> Chat? {
         guard let relation = chat.child,
             let parent = model.chat(id: relation.parentChatId),
@@ -231,8 +240,9 @@ struct SessionView: View {
 
     private var chrome: some View {
         let hidesNavBar = usesTabletCanvasHeader || usesRightPanelHeader
+        let framelessWorkspace = usesFramelessWorkspaceCanvas
         return VStack(spacing: 0) {
-            if usesTabletCanvasHeader, let tabletShell {
+            if usesTabletCanvasHeader, !framelessWorkspace, let tabletShell {
                 tabletHeader(shell: tabletShell)
             } else if usesRightPanelHeader {
                 rightPanelSessionHeader
@@ -240,6 +250,11 @@ struct SessionView: View {
             Group {
                 if let chat, let store = model.sessionStore(for: chat) {
                     content(chat: chat, store: store)
+                        .contentMargins(
+                            .top,
+                            framelessWorkspace ? 14 : (usesTabletCanvasHeader ? 6 : 0),
+                            for: .scrollContent
+                        )
                         .onGeometryChange(for: SessionViewMetrics.self) {
                             SessionViewMetrics(
                                 width: $0.size.width,
@@ -266,6 +281,11 @@ struct SessionView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .top) {
+                if framelessWorkspace, !duoVerticalRail.isActive, let tabletShell, let chat, let bot = workspaceBot {
+                    framelessWorkspaceControls(chat, bot: bot, shell: tabletShell)
+                }
+            }
         }
         .navigationTitle(workspaceBot.map(\.name) ?? chat?.displayTitle ?? "Session")  // feeds the back menu
         .navigationBarTitleDisplayMode(.inline)
@@ -306,6 +326,33 @@ struct SessionView: View {
                 }
             }
         }
+    }
+
+    /// Floating corner Liquid Glass controls for frameless Workspace chats on
+    /// iPad (where there is no Duo Vertical Bar).
+    private func framelessWorkspaceControls(
+        _ chat: Chat, bot: Bot, shell: TabletShellController
+    ) -> some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                if shell.showsSidebarToggle {
+                    CanvasHeaderSidebarToggleButton(shell: shell)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 2) {
+                    tabletWorkspaceHeaderTrailing(chat, bot: bot, shell: shell)
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tablet-workspace-controls")
     }
 
     @ViewBuilder

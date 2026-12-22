@@ -40,6 +40,7 @@ struct TranscriptView: View {
     static let jumpThreshold: CGFloat = 320
 
     @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @State private var veils = VeilStore()
     @State private var folds: [String: Bool] = [:]
@@ -385,19 +386,39 @@ struct TranscriptView: View {
             }
         }
         .overlay(alignment: .top) {
-            // Soft fade under the nav bar — content dissolves instead of
-            // hard-clipping against the header.
-            LinearGradient(
-                stops: [
-                    .init(color: Theme.bg, location: 0),
-                    .init(color: Theme.bg.opacity(0.85), location: 0.45),
-                    .init(color: Theme.bg.opacity(0), location: 1),
-                ],
-                startPoint: .top, endPoint: .bottom
-            )
-            .frame(height: 130)
-            .ignoresSafeArea(edges: .top)
-            .allowsHitTesting(false)
+            // Compact phone has a translucent floating nav bar (~98pt) so it
+            // needs a taller dissolve; tablet/Duo center canvases either have
+            // a self-owned header stacked above or run frameless and only need
+            // a thin top-edge dissolve; glass-panel sessions clip cleanly under
+            // RightPanelHeader with no opaque fog.
+            if !hostedInGlassPanel {
+                let isTabletCanvas = tabletShell != nil && shellTier.isTabletShell
+                if isTabletCanvas {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Theme.bg, location: 0),
+                            .init(color: Theme.bg.opacity(0.45), location: 0.4),
+                            .init(color: Theme.bg.opacity(0), location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(height: 24)
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+                } else {
+                    LinearGradient(
+                        stops: [
+                            .init(color: Theme.bg, location: 0),
+                            .init(color: Theme.bg.opacity(0.85), location: 0.45),
+                            .init(color: Theme.bg.opacity(0), location: 1),
+                        ],
+                        startPoint: .top, endPoint: .bottom
+                    )
+                    .frame(height: 130)
+                    .ignoresSafeArea(edges: .top)
+                    .allowsHitTesting(false)
+                }
+            }
         }
         .overlay(alignment: .trailing) {
             // Revealed with the transcript: it indexes rows being settled.
