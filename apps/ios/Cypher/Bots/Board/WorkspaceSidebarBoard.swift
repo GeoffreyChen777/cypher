@@ -1351,9 +1351,9 @@ private struct SidebarShortcutsFooter: View {
                     .onTapGesture { self.failure = nil }
             }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 14)
         .padding(.top, 8)
-        .padding(.bottom, 12)
+        .padding(.bottom, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .alert(
             asking?.label ?? "Shortcut",

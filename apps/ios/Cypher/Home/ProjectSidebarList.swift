@@ -88,7 +88,7 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
                     }
                     .padding(.horizontal, 8)
                     .padding(.top, 8)
-                    .padding(.bottom, 14)
+                    .padding(.bottom, 18)
                 }
                 .scrollIndicators(.hidden)
                 .scrollDismissesKeyboard(.immediately)

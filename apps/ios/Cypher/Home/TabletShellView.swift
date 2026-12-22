@@ -15,8 +15,9 @@ extension EnvironmentValues {
 
 /// Shared geometry and Liquid Glass styling for floating tablet/Duo side panels.
 enum TabletGlassPanelStyle {
-    /// Concentric with display corners when inset `outerInset` from edges.
-    static let cornerRadius: CGFloat = 24
+    /// Minimum corner radius when hardware bezel concentricity resolves smaller
+    /// (e.g. square-cornered external displays or iOS 26 fallback).
+    static let minimumCornerRadius: CGFloat = 24
     /// Outer breathing margin around floating glass cards.
     static let outerInset: CGFloat = 10
     /// Breathing gap between a docked glass card and the center canvas.
@@ -26,22 +27,34 @@ enum TabletGlassPanelStyle {
 /// Applies iOS Liquid Glass rounded-card chrome to a docked or drawer side panel.
 private struct FloatingGlassPanelModifier: ViewModifier {
     let isDrawer: Bool
+    let cornerRadius: CGFloat?
 
     func body(content: Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: TabletGlassPanelStyle.cornerRadius, style: .continuous)
+        if let cornerRadius {
+            let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            styled(content: content, shape: shape)
+                .overlay {
+                    shape.strokeBorder(strokeColor, lineWidth: 0.5)
+                }
+        } else {
+            let shape = ConcentricRectangle(
+                corners: .concentric(minimum: .fixed(TabletGlassPanelStyle.minimumCornerRadius)),
+                isUniform: true)
+            styled(content: content, shape: shape)
+                .overlay {
+                    shape.stroke(strokeColor, lineWidth: 0.5)
+                        .clipShape(shape)
+                }
+        }
+    }
+
+    private func styled<S: Shape>(content: Content, shape: S) -> some View {
         content
             .clipShape(shape)
             .glassEffect(
                 .regular.tint(Theme.surface.opacity(isDrawer ? 0.80 : 0.62)),
                 in: shape
             )
-            .overlay {
-                shape.strokeBorder(
-                    Theme.adaptive(
-                        light: Color.black.opacity(0.06),
-                        dark: Color.white.opacity(0.11)),
-                    lineWidth: 0.5)
-            }
             .shadow(
                 color: Color.black.opacity(isDrawer ? 0.18 : 0.08),
                 radius: isDrawer ? 22 : 12,
@@ -49,6 +62,12 @@ private struct FloatingGlassPanelModifier: ViewModifier {
                 y: isDrawer ? 6 : 3
             )
             .environment(\.hostedInGlassPanel, true)
+    }
+
+    private var strokeColor: Color {
+        Theme.adaptive(
+            light: Color.black.opacity(0.06),
+            dark: Color.white.opacity(0.11))
     }
 }
 
@@ -99,6 +118,10 @@ struct TabletShellView<
     /// (including deep links and `-sheet` launch specs) settles directly into
     /// its target column layout instead of sliding panels out/in on frame 1.
     @State private var animateLayout = false
+    /// Bezel-concentric corner radius measured from the window's physical
+    /// display corners at `TabletGlassPanelStyle.outerInset`, shared by both
+    /// Left Sidebar and Right Detail Panel so their corners match harmoniously.
+    @State private var concentricPanelRadius: CGFloat?
 
     var body: some View {
         let layout = shell.effectiveState(for: liveTier)
@@ -194,11 +217,46 @@ struct TabletShellView<
         }
         // Shell chrome already cleared outer occlusions so children do not double-pad.
         .environment(\.duoOcclusionInsets, .zero)
+        .background {
+            concentricRadiusProbe
+        }
         .animation(animateLayout && !reduceMotion ? Motion.resize : nil, value: layout)
         .task {
             await Task.yield()
             animateLayout = true
         }
+    }
+
+    @ViewBuilder
+    private var concentricRadiusProbe: some View {
+        if #available(iOS 27.0, *) {
+            GeometryReader { proxy in
+                let inset = TabletGlassPanelStyle.outerInset
+                let radius = Self.resolvedConcentricRadius(proxy: proxy, inset: inset)
+                Color.clear
+                    .onChange(of: radius, initial: true) { _, next in
+                        concentricPanelRadius = next
+                    }
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(false)
+        }
+    }
+
+    @available(iOS 27.0, *)
+    private static func resolvedConcentricRadius(proxy: GeometryProxy, inset: CGFloat) -> CGFloat? {
+        let size = proxy.size
+        guard size.width > inset * 2, size.height > inset * 2 else { return nil }
+        let frame = CGRect(
+            x: inset,
+            y: inset,
+            width: size.width - inset * 2,
+            height: size.height - inset * 2)
+        guard let radii = proxy.concentricCornerRadii(in: frame) else { return nil }
+        let dominant = max(
+            radii.topLeading,
+            max(radii.bottomLeading, max(radii.topTrailing, radii.bottomTrailing)))
+        return max(TabletGlassPanelStyle.minimumCornerRadius, dominant)
     }
 
     private func leftSidebar(width: CGFloat, isDrawer: Bool) -> some View {
@@ -209,13 +267,13 @@ struct TabletShellView<
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer))
+        .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
     }
 
     private func rightPanelContainer(width: CGFloat, isDrawer: Bool) -> some View {
         rightPanel
             .frame(width: width)
             .frame(maxHeight: .infinity)
-            .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer))
+            .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
     }
 }
