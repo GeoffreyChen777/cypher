@@ -138,7 +138,7 @@ struct WorkspaceBrowserView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .glassPanelFooter {
             if let drafts {
                 PendingCommentsBar(drafts: drafts)
                     .background(hostedInGlassPanel ? Color.clear : Theme.bg)

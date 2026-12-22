@@ -295,7 +295,7 @@ struct WorkItemPage: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             if phase.awaiting {
                 BotDecisionBar(
                     decisions: [

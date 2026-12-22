@@ -93,7 +93,7 @@ struct RoutineFormPage: View {
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(hostedInGlassPanel ? .hidden : .automatic, for: .navigationBar)
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             BotDecisionBar(
                 decisions: [
                     BotDecision(title: isNew ? "Create routine" : "Save", role: .primary) { save(bot) }

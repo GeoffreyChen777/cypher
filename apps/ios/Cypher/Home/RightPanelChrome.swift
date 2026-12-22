@@ -22,6 +22,35 @@ extension EnvironmentValues {
     @Entry var rightPanelIsSubpage = false
 }
 
+extension View {
+    /// Attaches a bottom action footer: docked cleanly below the clipped
+    /// scrollable content in a `VStack(spacing: 0)` when hosted inside a
+    /// floating Liquid Glass panel (so scrolled rows clip cleanly at the footer
+    /// hairline and never bleed behind translucent buttons), or via
+    /// `.safeAreaInset(edge: .bottom, spacing: 0)` on compact phone sheets.
+    func glassPanelFooter<Footer: View>(@ViewBuilder _ footer: @escaping () -> Footer) -> some View {
+        modifier(GlassPanelFooterModifier(footer: footer))
+    }
+}
+
+private struct GlassPanelFooterModifier<Footer: View>: ViewModifier {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @ViewBuilder var footer: () -> Footer
+
+    func body(content: Content) -> some View {
+        if hostedInGlassPanel {
+            VStack(spacing: 0) {
+                content
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
+                footer()
+            }
+        } else {
+            content.safeAreaInset(edge: .bottom, spacing: 0, content: footer)
+        }
+    }
+}
+
 /// Shared 48pt left-aligned header bar rendered at the top of every Right
 /// Detail Panel screen when `hostedInGlassPanel == true`.
 struct RightPanelHeader<Leading: View, Trailing: View>: View {

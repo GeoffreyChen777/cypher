@@ -328,7 +328,7 @@ struct RoutinePage: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             BotDecisionBar(
                 decisions: [
                     BotDecision(title: "Edit") { editing = true },

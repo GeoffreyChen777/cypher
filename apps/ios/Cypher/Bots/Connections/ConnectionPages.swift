@@ -464,7 +464,7 @@ struct ExchangePage: View {
                     hint: "It may have been removed on another device.")
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             if let exchange, awaiting {
                 BotDecisionBar(
                     decisions: [

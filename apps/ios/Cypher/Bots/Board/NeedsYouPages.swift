@@ -521,7 +521,7 @@ struct ApprovalPage: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             if approval.awaiting {
                 BotDecisionBar(
                     decisions: [
@@ -675,7 +675,7 @@ struct AskingPage: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             BotDecisionBar(
                 decisions: [BotDecision(title: "Open session", role: .primary) { openChat?(chatId) }])
         }

@@ -194,7 +194,7 @@ struct BotDecisionBar: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 10)
+            .padding(.top, 12)
             .padding(.bottom, 12)
             .overlay(alignment: .top) {
                 Rectangle()
@@ -242,8 +242,17 @@ struct BotDecisionBar: View {
         let bg: Color =
             switch decision.role {
             case .primary: Theme.text
-            case .secondary: Theme.text.opacity(0.065)
-            case .destructive: Theme.danger.opacity(0.11)
+            case .secondary:
+                Theme.adaptive(
+                    light: Color.black.opacity(0.065),
+                    dark: Color.white.opacity(0.11))
+            case .destructive: Theme.danger.opacity(0.12)
+            }
+        let stroke: Color =
+            switch decision.role {
+            case .primary: Color.clear
+            case .secondary: Theme.border
+            case .destructive: Theme.danger.opacity(0.22)
             }
         let spinning = busy && decision.role == .primary
         return Button(role: decision.role == .destructive ? .destructive : nil, action: decision.action) {
@@ -261,6 +270,10 @@ struct BotDecisionBar: View {
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, minHeight: 38)
             .background(bg, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .strokeBorder(stroke, lineWidth: 0.5)
+            )
             .contentShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
         .buttonStyle(.plain)
