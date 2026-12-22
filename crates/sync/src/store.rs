@@ -163,7 +163,29 @@ const MIGRATIONS: &[&str] = &[
         parent         TEXT,
         PRIMARY KEY (row_kind, row_id)
      ) STRICT;",
+    // v7 — session-scoped read-only folder grants on the chat's host device
+    // (`GrantChatReadRoot` / `ListChatFileRoots`). Keyed by `(chat_id, path)`
+    // with a stable `grant_id` so grants survive engine restarts and work over
+    // Relay; pruned whenever the chat is deleted.
+    "CREATE TABLE chat_read_roots (
+        grant_id   TEXT PRIMARY KEY,
+        chat_id    TEXT NOT NULL,
+        path       TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE (chat_id, path)
+     ) STRICT;
+     CREATE INDEX chat_read_roots_chat ON chat_read_roots(chat_id);",
 ];
+
+/// One session-scoped read-only directory grant (`chat_read_roots`), persisted
+/// on the chat's host device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatReadRootRow {
+    pub grant_id: String,
+    pub chat_id: String,
+    pub path: String,
+    pub created_at: i64,
+}
 
 /// One conversion this host runs (docs/design/e2e-chats.md §9.2), as
 /// [`DocsStore::put_conversion`] keeps it.
@@ -445,8 +467,127 @@ impl DocsStore {
             "DELETE FROM cursor_rooms WHERE doc_id = ?1",
             params![doc_id],
         )?;
+        tx.execute(
+            "DELETE FROM chat_read_roots WHERE chat_id = ?1",
+            params![doc_id],
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Idempotently grant `chat_id` read-only access to `canonical_dir`.
+    /// Re-granting the same `(chat_id, canonical_dir)` preserves its existing
+    /// `grant_id` and `created_at`.
+    pub fn grant_chat_read_root(
+        &self,
+        chat_id: &str,
+        canonical_dir: &str,
+    ) -> Result<ChatReadRootRow, StoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        if let Some(existing) = tx
+            .query_row(
+                "SELECT grant_id, chat_id, path, created_at
+                 FROM chat_read_roots
+                 WHERE chat_id = ?1 AND path = ?2",
+                params![chat_id, canonical_dir],
+                |row| {
+                    Ok(ChatReadRootRow {
+                        grant_id: row.get(0)?,
+                        chat_id: row.get(1)?,
+                        path: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(existing);
+        }
+        let row = ChatReadRootRow {
+            grant_id: uuid::Uuid::new_v4().to_string(),
+            chat_id: chat_id.to_string(),
+            path: canonical_dir.to_string(),
+            created_at: now_ms(),
+        };
+        tx.execute(
+            "INSERT INTO chat_read_roots (grant_id, chat_id, path, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![row.grant_id, row.chat_id, row.path, row.created_at],
+        )?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    /// All persisted read-only folder grants for `chat_id`, oldest first.
+    pub fn list_chat_read_roots(&self, chat_id: &str) -> Result<Vec<ChatReadRootRow>, StoreError> {
+        let conn = self.conn();
+        // rowid is insertion order even when clocks go backwards or several
+        // grants land in the same millisecond; UUID sorting is not grant order.
+        let mut stmt = conn.prepare(
+            "SELECT grant_id, chat_id, path, created_at
+             FROM chat_read_roots
+             WHERE chat_id = ?1
+             ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map(params![chat_id], |row| {
+                Ok(ChatReadRootRow {
+                    grant_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    path: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Look up one persisted read-only folder grant scoped to `chat_id`.
+    /// A `grant_id` belonging to another chat never resolves here.
+    pub fn chat_read_root(
+        &self,
+        chat_id: &str,
+        grant_id: &str,
+    ) -> Result<Option<ChatReadRootRow>, StoreError> {
+        let conn = self.conn();
+        conn.query_row(
+            "SELECT grant_id, chat_id, path, created_at
+             FROM chat_read_roots
+             WHERE chat_id = ?1 AND grant_id = ?2",
+            params![chat_id, grant_id],
+            |row| {
+                Ok(ChatReadRootRow {
+                    grant_id: row.get(0)?,
+                    chat_id: row.get(1)?,
+                    path: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(StoreError::from)
+    }
+
+    /// Remove every persisted read-only folder grant for `chat_id`.
+    pub fn delete_chat_read_roots(&self, chat_id: &str) -> Result<usize, StoreError> {
+        let changed = self.conn().execute(
+            "DELETE FROM chat_read_roots WHERE chat_id = ?1",
+            params![chat_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Distinct chat ids that currently have at least one persisted read-only
+    /// folder grant (used to prune grants for chats deleted on another device).
+    pub fn chat_ids_with_read_roots(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT DISTINCT chat_id FROM chat_read_roots")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
     }
 
     /// Whether this host posted `doc_id`'s stub (§5.2 of e2e-chats.md).
@@ -1387,5 +1528,55 @@ mod tests {
             store.load_registry_items().unwrap(),
             vec![("meta".into(), b"m2".to_vec())]
         );
+    }
+
+    #[test]
+    fn chat_read_roots_persist_are_idempotent_chat_scoped_and_prune_on_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+
+        let first = store.grant_chat_read_root("chat-1", "/tmp/shots").unwrap();
+        let again = store.grant_chat_read_root("chat-1", "/tmp/shots").unwrap();
+        assert_eq!(
+            first, again,
+            "re-granting the same (chat, dir) is idempotent"
+        );
+
+        let other_chat = store.grant_chat_read_root("chat-2", "/tmp/shots").unwrap();
+        assert_ne!(first.grant_id, other_chat.grant_id);
+        assert_eq!(
+            store.chat_read_root("chat-2", &first.grant_id).unwrap(),
+            None,
+            "grant_id lookup is strictly scoped to chat_id"
+        );
+        assert_eq!(
+            store.chat_read_root("chat-1", &first.grant_id).unwrap(),
+            Some(first.clone())
+        );
+
+        let second = store.grant_chat_read_root("chat-1", "/tmp/docs").unwrap();
+        drop(store);
+
+        let reopened = DocsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.list_chat_read_roots("chat-1").unwrap(),
+            vec![first.clone(), second]
+        );
+        assert_eq!(
+            reopened
+                .chat_read_root("chat-2", &other_chat.grant_id)
+                .unwrap(),
+            Some(other_chat.clone())
+        );
+
+        // Deleting a chat snapshot prunes only that chat's read-root grants.
+        reopened.delete_snapshot("chat-1").unwrap();
+        assert!(reopened.list_chat_read_roots("chat-1").unwrap().is_empty());
+        assert_eq!(
+            reopened.list_chat_read_roots("chat-2").unwrap(),
+            vec![other_chat]
+        );
+        assert_eq!(reopened.delete_chat_read_roots("chat-2").unwrap(), 1);
+        assert!(reopened.chat_ids_with_read_roots().unwrap().is_empty());
     }
 }

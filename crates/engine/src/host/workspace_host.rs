@@ -272,6 +272,7 @@ impl WorkspaceHost {
         // read again, so the registry snapshot must exist even if the process
         // dies before the first debounced save.
         host.inner.save_snapshot();
+        host.inner.prune_tombstoned_read_roots();
         host.join_room();
         if let Some(edge) = &host.inner.config.edge {
             // The activity RPC lives on the auth service, which has no route
@@ -848,14 +849,14 @@ impl WorkspaceHost {
 /// stream subscribed later would start from a stale snapshot (found the hard
 /// way by the e2e smoke). `send_if_modified` still writes the value through —
 /// it just wakes nobody when nothing changed.
-fn publish_if_changed<T: PartialEq>(tx: &watch::Sender<Vec<T>>, next: Vec<T>) {
+fn publish_if_changed<T: PartialEq>(tx: &watch::Sender<Vec<T>>, next: Vec<T>) -> bool {
     tx.send_if_modified(|current| {
         if *current == next {
             return false;
         }
         *current = next;
         true
-    });
+    })
 }
 
 impl WorkspaceHostInner {
@@ -920,6 +921,30 @@ impl WorkspaceHostInner {
         self.bump_changed();
     }
 
+    /// Drop persisted read-only folder grants for any chat whose registry row
+    /// is tombstoned (covers remote deletes synced from another device and
+    /// deletes that landed while this host was offline).
+    fn prune_tombstoned_read_roots(&self) {
+        let Ok(chat_ids) = self.store.chat_ids_with_read_roots() else {
+            return;
+        };
+        if chat_ids.is_empty() {
+            return;
+        }
+        let gone: Vec<String> = {
+            let reg = lock(&self.reg);
+            chat_ids
+                .into_iter()
+                .filter(|id| reg.chat_is_tombstoned(id))
+                .collect()
+        };
+        for chat_id in gone {
+            if let Err(err) = self.store.delete_chat_read_roots(&chat_id) {
+                tracing::warn!(chat = %chat_id, error = %err, "tombstoned chat read-root cleanup failed");
+            }
+        }
+    }
+
     fn publish(&self) {
         // One read under the lock (a second `lock` inside the match would
         // deadlock: the scrutinee's guard lives to the end of the match).
@@ -930,7 +955,7 @@ impl WorkspaceHostInner {
         match read {
             Ok((mut state, records)) => {
                 self.overlay_presence(&mut state.devices);
-                publish_if_changed(&self.chats_tx, state.chats);
+                let chats_changed = publish_if_changed(&self.chats_tx, state.chats);
                 publish_if_changed(&self.devices_tx, state.devices);
                 publish_if_changed(&self.sessions_tx, state.sessions);
                 publish_if_changed(&self.spaces_tx, state.spaces);
@@ -942,6 +967,9 @@ impl WorkspaceHostInner {
                     }
                     changed
                 });
+                if chats_changed {
+                    self.prune_tombstoned_read_roots();
+                }
             }
             Err(err) => {
                 tracing::warn!(error = %err, "registry read failed");

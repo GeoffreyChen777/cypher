@@ -100,6 +100,16 @@ pub async fn run(root: std::path::PathBuf, path: String, op: Op) -> io::Result<s
     .map_err(io::Error::other)?
 }
 
+/// Validate a relative workspace file path (non-empty, relative, no `..`, `.`,
+/// `.git`, or NUL bytes) before joining onto a canonical root for policy checks.
+pub(crate) fn validate_relative_file_path(path: &str) -> io::Result<()> {
+    let parts = components(path)?;
+    if parts.is_empty() {
+        return Err(io::Error::other("expected a workspace file"));
+    }
+    Ok(())
+}
+
 fn components(path: &str) -> io::Result<Vec<&str>> {
     if path.len() > 4096 || path.contains('\0') || path.starts_with('/') {
         return Err(io::Error::other("expected a relative workspace path"));

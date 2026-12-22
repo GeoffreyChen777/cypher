@@ -284,6 +284,8 @@ mod tests {
         };
         let own = |path: &str| ChatFileRoot {
             space_id: None,
+            grant_id: None,
+            read_only: false,
             name: "Billing".into(),
             path: path.into(),
             checkout_id: None,
@@ -299,6 +301,8 @@ mod tests {
             own("/private/data/bots/b"),
             ChatFileRoot {
                 space_id: Some("api".into()),
+                grant_id: None,
+                read_only: false,
                 name: "api".into(),
                 path: "/src/api".into(),
                 checkout_id: None,

@@ -288,10 +288,16 @@ pub mod methods {
     pub const POLL_GITHUB_LOGIN: &str = "PollGithubLogin";
     pub const CANCEL_GITHUB_LOGIN: &str = "CancelGithubLogin";
     pub const SIGN_OUT_GITHUB: &str = "SignOutGithub";
-    /// The folders a chat's Files and Changes panels may open; {chatId} →
-    /// `[ChatFileRoot]`. A session: its checkout. A workspace's own chat: its
-    /// private folder, then each granted project on its host device.
+    /// The folders a chat's Files and Changes panels or read-only previews may
+    /// open; {chatId} → `[ChatFileRoot]`. A session: its checkout, then any
+    /// session-scoped read-only folder grants. A workspace's own chat: its
+    /// private folder, then each granted project on its host device, then any
+    /// session-scoped read-only folder grants.
     pub const LIST_CHAT_FILE_ROOTS: &str = "ListChatFileRoots";
+    /// Grant one chat session read-only file preview access to an outside
+    /// directory (or a file's parent directory) on the chat's host device;
+    /// `{chatId, path}` → `[ChatFileRoot]`.
+    pub const GRANT_CHAT_READ_ROOT: &str = "GrantChatReadRoot";
     /// Read-only browser; {chatId, cwd, path, rootSpaceId?}. cwd must still
     /// be the chat's assigned checkout, and path is relative with no symlink
     /// traversal. Every file RPC below takes the optional `rootSpaceId`: a
@@ -750,6 +756,7 @@ pub mod methods {
         MethodSpec::unary(CANCEL_GITHUB_LOGIN).forwardable(),
         MethodSpec::unary(SIGN_OUT_GITHUB).forwardable(),
         MethodSpec::unary(LIST_CHAT_FILE_ROOTS).forwardable(),
+        MethodSpec::unary(GRANT_CHAT_READ_ROOT).forwardable(),
         MethodSpec::unary(LIST_WORKSPACE_FILES).forwardable(),
         MethodSpec::unary(READ_WORKSPACE_FILE).forwardable(),
         MethodSpec::unary(WRITE_WORKSPACE_FILE).forwardable(),
@@ -1008,6 +1015,7 @@ pub mod methods {
         CANCEL_GITHUB_LOGIN,
         SIGN_OUT_GITHUB,
         LIST_CHAT_FILE_ROOTS,
+        GRANT_CHAT_READ_ROOT,
         LIST_WORKSPACE_FILES,
         READ_WORKSPACE_FILE,
         WRITE_WORKSPACE_FILE,

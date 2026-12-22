@@ -30,7 +30,7 @@ pub use chat_client::{
 pub use outbox_lease::{OutboxLease, OutboxLeases};
 pub use registry::frames::E2eHead;
 pub use registry::{RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning};
-pub use store::{ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
+pub use store::{ChatReadRootRow, ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
 
 /// Lock a mutex, ignoring poisoning: the guarded state stays consistent

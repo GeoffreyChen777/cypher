@@ -36,6 +36,8 @@ pub fn fallback_roots(chat: &Chat, name: &str) -> Vec<ChatFileRoot> {
         .iter()
         .map(|cwd| ChatFileRoot {
             space_id: None,
+            grant_id: None,
+            read_only: false,
             name: name.to_owned(),
             path: cwd.clone(),
             checkout_id: None,
@@ -170,6 +172,8 @@ mod tests {
     fn root(space: Option<&str>, name: &str, path: &str) -> ChatFileRoot {
         ChatFileRoot {
             space_id: space.map(str::to_owned),
+            grant_id: None,
+            read_only: false,
             name: name.into(),
             path: path.into(),
             checkout_id: space.map(|id| format!("co-{id}")),

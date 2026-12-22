@@ -2938,6 +2938,8 @@ fn workspace_board_in(
     let sid = shell.read_with(vcx, |shell, _| shell.board.slot.unwrap());
     let root = |space: Option<&str>, name: &str, path: &str| cypher_proto::ChatFileRoot {
         space_id: space.map(str::to_owned),
+        grant_id: None,
+        read_only: false,
         name: name.into(),
         path: path.into(),
         checkout_id: space.map(|id| format!("co-{id}")),
@@ -3150,6 +3152,8 @@ fn git_names_its_project_whenever_the_chat_has_several_roots(cx: &mut gpui::Test
     let slot_state = shell.read_with(vcx, |shell, _| shell.tiles.slots[&sid].state.clone());
     let root = |space: Option<&str>, git: bool| cypher_proto::ChatFileRoot {
         space_id: space.map(str::to_owned),
+        grant_id: None,
+        read_only: false,
         name: space.unwrap_or("BOB").into(),
         path: format!("/src/{}", space.unwrap_or("bob")),
         checkout_id: git.then(|| format!("co-{}", space.unwrap_or("bob"))),

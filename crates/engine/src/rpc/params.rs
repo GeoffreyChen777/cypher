@@ -158,6 +158,18 @@ pub(super) struct FileSearchParams {
     /// the chat's own folder (see [`WorkspaceFileParams::root_space_id`]).
     #[serde(default)]
     pub(super) root_space_id: Option<String>,
+    /// Rejected on search RPCs (read-only folder grants allow file reads only).
+    #[serde(default)]
+    pub(super) root_grant_id: Option<String>,
+}
+
+/// `GrantChatReadRoot`: persist a session-scoped read-only directory grant on
+/// the chat's host device for the target directory (or the file's parent).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct GrantChatReadRootParams {
+    pub(super) chat_id: String,
+    pub(super) path: String,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +183,11 @@ pub(super) struct WorkspaceFileParams {
     /// chat's own folder. Absent: the chat's own folder, as before.
     #[serde(default)]
     pub(super) root_space_id: Option<String>,
+    /// Session-scoped read-only grant id (from `GrantChatReadRoot`). Accepted
+    /// only by `ReadWorkspaceFile` and `ReadWorkspaceFileChunk`, and mutually
+    /// exclusive with `rootSpaceId`.
+    #[serde(default)]
+    pub(super) root_grant_id: Option<String>,
     #[serde(default)]
     pub(super) path: String,
     /// `WriteWorkspaceFile` only: the full replacement text.
@@ -668,6 +685,9 @@ pub(super) struct ResolveGitRefParams {
     /// (see [`WorkspaceFileParams::root_space_id`]).
     #[serde(default)]
     pub(super) root_space_id: Option<String>,
+    /// Rejected on git ref resolution (read-only folder grants allow file reads only).
+    #[serde(default)]
+    pub(super) root_grant_id: Option<String>,
     #[serde(rename = "ref")]
     pub(super) git_ref: cypher_proto::GitRef,
 }

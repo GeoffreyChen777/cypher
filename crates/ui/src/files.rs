@@ -3334,6 +3334,8 @@ mod tests {
     fn root(space: Option<&str>, name: &str, path: &str) -> cypher_proto::ChatFileRoot {
         cypher_proto::ChatFileRoot {
             space_id: space.map(str::to_owned),
+            grant_id: None,
+            read_only: false,
             name: name.into(),
             path: path.into(),
             checkout_id: (space == Some("api")).then(|| "co-api".to_string()),

@@ -1440,6 +1440,8 @@ mod tests {
     fn contexts(multi: bool) -> LinkContexts {
         let root = |space: Option<&str>, name: &str, path: &str| cypher_proto::ChatFileRoot {
             space_id: space.map(str::to_owned),
+            grant_id: None,
+            read_only: false,
             name: name.into(),
             path: path.into(),
             checkout_id: None,

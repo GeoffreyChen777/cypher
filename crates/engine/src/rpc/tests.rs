@@ -46,6 +46,9 @@ fn engine_identity_is_not_forwardable() {
     assert!(forwardable(methods::SIGN_OUT_GITHUB));
     assert!(forwardable(methods::LIST_CHAT_FILE_ROOTS));
     assert!(!is_stream_method(methods::LIST_CHAT_FILE_ROOTS));
+    assert!(forwardable(methods::GRANT_CHAT_READ_ROOT));
+    assert!(!is_stream_method(methods::GRANT_CHAT_READ_ROOT));
+    assert!(!needs_credential_transport(methods::GRANT_CHAT_READ_ROOT));
     assert!(forwardable(methods::LIST_WORKSPACE_FILES));
     assert!(forwardable(methods::READ_WORKSPACE_FILE));
     assert!(forwardable(methods::WRITE_WORKSPACE_FILE));
@@ -85,5 +88,87 @@ fn tool_file_paths_keep_workspace_activity_only() {
             command: "cargo test".into(),
         }),
         None
+    );
+}
+
+#[test]
+fn read_grant_dir_validation_rejects_broad_and_sensitive_roots() {
+    use super::files::validate_read_grant_dir;
+    use std::path::Path;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = std::fs::canonicalize(tmp.path()).unwrap().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let wt_root = home.join(".cypher/worktrees");
+    let wt_subdir = wt_root.join("demo/wt-1");
+    let bot_own = home.join(".cypher/orgs/org1/user1/bots/bot-1");
+    let other_bot = home.join(".cypher/orgs/org1/user1/bots/bot-2");
+    let pictures = home.join("Pictures/shots");
+    for dir in [&wt_subdir, &bot_own, &other_bot, &pictures] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let rejected: Vec<std::path::PathBuf> = vec![
+        Path::new("/").to_path_buf(),
+        home.clone(),
+        Path::new("/etc").to_path_buf(),
+        Path::new("/etc/ssh").to_path_buf(),
+        Path::new("/private/etc").to_path_buf(),
+        Path::new("/private/etc/ssl").to_path_buf(),
+        Path::new("/System").to_path_buf(),
+        Path::new("/System/Library").to_path_buf(),
+        Path::new("/var/db").to_path_buf(),
+        Path::new("/var/db/dslocal").to_path_buf(),
+        Path::new("/private/var/db").to_path_buf(),
+        Path::new("/private/var/db/dslocal").to_path_buf(),
+        Path::new("/Library/Keychains").to_path_buf(),
+        Path::new("/Library/Keychains/sub").to_path_buf(),
+        home.join("Library/Keychains"),
+        home.join("Library/Keychains/sub"),
+        home.join(".ssh"),
+        home.join(".ssh/sub"),
+        home.join(".gnupg"),
+        home.join(".gnupg/private-keys-v1.d"),
+        home.join(".aws"),
+        home.join(".aws/sso"),
+        home.join(".kube"),
+        home.join(".kube/cache"),
+        home.join(".cypher"),
+        home.join(".cypher/worktrees"),
+        home.join(".cypher/orgs/org1/user1"),
+        home.join(".cypher/pi-runtime/agent"),
+        other_bot.clone(),
+        // Built-in sensitive dirs matched via permissions.rs DEFAULT_SENSITIVE
+        home.join(".config/gh"),
+        home.join(".config/gcloud"),
+        home.join(".password-store"),
+        home.join("Library/Cookies"),
+        // Git metadata dir
+        pictures.join(".git"),
+    ];
+
+    for dir in &rejected {
+        let err = validate_read_grant_dir(dir, &home, Some(&bot_own), Some(&wt_root))
+            .expect_err(&format!("expected rejection for {}", dir.display()));
+        assert!(!err.is_empty(), "empty error for {}", dir.display());
+    }
+
+    // Allowed: ordinary folders, worktree subdirs strictly inside ~/.cypher/worktrees,
+    // and the workspace's own folder (only when passed as workspace_own_dir).
+    assert!(validate_read_grant_dir(&pictures, &home, None, Some(&wt_root)).is_ok());
+    assert!(validate_read_grant_dir(&wt_subdir, &home, None, Some(&wt_root)).is_ok());
+    assert!(validate_read_grant_dir(&bot_own, &home, Some(&bot_own), Some(&wt_root)).is_ok());
+    assert!(
+        validate_read_grant_dir(
+            &bot_own.join("assets"),
+            &home,
+            Some(&bot_own),
+            Some(&wt_root)
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_read_grant_dir(&bot_own, &home, None, Some(&wt_root)).is_err(),
+        "another chat cannot grant a workspace's private folder under ~/.cypher"
     );
 }
