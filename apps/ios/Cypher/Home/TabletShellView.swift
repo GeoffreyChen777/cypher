@@ -89,69 +89,37 @@ private struct FloatingGlassPanelModifier: ViewModifier {
     }
 }
 
-/// Pure scroll-reactive geometry and hue drift for `SidebarAmbientBackdrop`.
-/// All curves are periodic (`sin`/`cos`) and strictly bounded so arbitrarily
-/// long transcripts or rubber-band overscrolls stay smooth and never fold the
-/// `MeshGradient`.
-struct SidebarAmbientLayout: Equatable, Sendable {
-    /// Points of vertical center-canvas scroll per radian of ambient phase.
-    static let scrollWavelength: CGFloat = 240
-    /// Maximum color-temperature hue drift around the Workspace colour (degrees).
-    static let maxHueDrift: Double = 12
+/// Pure scroll-reactive vertical parallax math for `SidebarAmbientBackdrop`.
+/// Uses a seamless dual-tile vertical conveyor instead of oscillating sine
+/// waves so the light field ALWAYS moves monotonically in the exact same
+/// direction as the center canvas content (drag down → light glides down,
+/// drag up → light glides up) and wraps invisibly across arbitrary scroll
+/// lengths without ever reversing direction.
+struct SidebarAmbientParallax: Equatable, Sendable {
+    /// Ratio of ambient light travel to center-canvas scroll distance.
+    static let factor: CGFloat = 0.35
+    /// Minimum tile height so short containers still yield a spacious gradient.
+    static let minimumTileHeight: CGFloat = 720
 
-    let phase: Double
-    let hueDrift: Double
-    let meshPoints: [SIMD2<Float>]
-    let upperPoolOffset: CGSize
-    let upperPoolRotation: Double
-    let lowerPoolOffset: CGSize
-    let lowerPoolRotation: Double
-    let ribbonOffset: CGSize
-    let ribbonRotation: Double
+    /// Height of one seamless repeating tile for a viewport of `viewportHeight`.
+    static func tileHeight(for viewportHeight: CGFloat) -> CGFloat {
+        guard viewportHeight.isFinite, viewportHeight > 0 else { return minimumTileHeight }
+        return max(minimumTileHeight, viewportHeight)
+    }
 
-    init(scrollY: CGFloat, reduceMotion: Bool) {
-        let effectivePhase: Double =
-            reduceMotion || !scrollY.isFinite ? 0 : Double(scrollY) / Double(Self.scrollWavelength)
-        phase = effectivePhase
-
-        let s1 = sin(effectivePhase)
-        let s2 = sin(effectivePhase * 0.72)
-        let s3 = sin(effectivePhase * 0.84)
-
-        hueDrift = Self.maxHueDrift * sin(effectivePhase * 0.65)
-
-        let topMidX = Float(0.58 + 0.13 * s2)
-        let leftMidY = Float(0.42 - 0.18 * s1)
-        let centerX = Float(0.42 + 0.11 * s3)
-        let centerY = Float(0.56 - 0.16 * s1)
-        let rightMidY = Float(0.48 + 0.16 * s2)
-        let bottomMidX = Float(0.54 - 0.13 * sin(effectivePhase * 0.68))
-
-        meshPoints = [
-            SIMD2(0.00, 0.00), SIMD2(topMidX, 0.00), SIMD2(1.00, 0.00),
-            SIMD2(0.00, leftMidY), SIMD2(centerX, centerY), SIMD2(1.00, rightMidY),
-            SIMD2(0.00, 1.00), SIMD2(bottomMidX, 1.00), SIMD2(1.00, 1.00),
-        ]
-
-        // Fractions of backdrop (width, height): at rest (`phase == 0`),
-        // matches the calibrated static Liquid Glass composition identically.
-        upperPoolOffset = CGSize(
-            width: -0.06 + 0.07 * s2,
-            height: -0.02 - 0.16 * s1
-        )
-        upperPoolRotation = -14 + 9 * s2
-
-        lowerPoolOffset = CGSize(
-            width: -0.04 - 0.07 * s2,
-            height: 0.56 - 0.15 * sin(effectivePhase * 0.92)
-        )
-        lowerPoolRotation = 18 - 8 * s1
-
-        ribbonOffset = CGSize(
-            width: 0.08 + 0.06 * s3,
-            height: 0.30 - 0.14 * s1
-        )
-        ribbonRotation = -20 + 7 * s1
+    /// Top-aligned Y offset in `[-tileHeight, 0]` for a 2-tile vertical stack
+    /// (`totalHeight = 2 * tileHeight`). Decreasing `scrollY` (finger dragging
+    /// down, content moving down) increases screen Y monotonically; increasing
+    /// `scrollY` (finger dragging up, content moving up) decreases screen Y
+    /// monotonically.
+    static func wrappedOffset(scrollY: CGFloat, tileHeight: CGFloat, reduceMotion: Bool) -> CGFloat {
+        guard !reduceMotion, scrollY.isFinite, tileHeight.isFinite, tileHeight > 0 else { return 0 }
+        let raw = -scrollY * factor
+        let rem = raw.truncatingRemainder(dividingBy: tileHeight)
+        if rem > 0 {
+            return rem - tileHeight
+        }
+        return rem == 0 ? 0 : rem
     }
 }
 
@@ -159,8 +127,8 @@ struct SidebarAmbientLayout: Equatable, Sendable {
 /// sidebar so native `.glassEffect(.regular)` refracts real tonal depth and
 /// specular edge highlights (mirroring how desktop macOS wallpaper shines
 /// behind the sidebar) while fading completely to `Theme.bg` before the center
-/// chat canvas begins. Reacts smoothly to center-canvas scroll via an isolated
-/// `CanvasScrollAmbientModel` subscription.
+/// chat canvas begins. Glides monotonically with center-canvas scroll via a
+/// seamless two-tile vertical parallax loop driven by `CanvasScrollAmbientModel`.
 private struct SidebarAmbientBackdrop: View {
     let workspaceHue: Double?
     let width: CGFloat
@@ -170,58 +138,24 @@ private struct SidebarAmbientBackdrop: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let motion = SidebarAmbientLayout(scrollY: ambientScroll.scrollY, reduceMotion: reduceMotion)
-        let palette = AmbientPalette(
-            workspaceHue: workspaceHue,
-            hueDrift: motion.hueDrift,
-            isDark: colorScheme == .dark
-        )
+        let palette = AmbientPalette(workspaceHue: workspaceHue, isDark: colorScheme == .dark)
+        let scrollY = ambientScroll.scrollY
 
-        ZStack {
-            MeshGradient(
-                width: 3,
-                height: 3,
-                points: motion.meshPoints,
-                colors: palette.meshColors
+        GeometryReader { proxy in
+            let tileHeight = SidebarAmbientParallax.tileHeight(for: proxy.size.height)
+            let yOffset = SidebarAmbientParallax.wrappedOffset(
+                scrollY: scrollY,
+                tileHeight: tileHeight,
+                reduceMotion: reduceMotion
             )
 
-            // Soft overlapping silk-like light pools tucked under the glass card
-            // so the Liquid Glass lens bends gentle tonal contours along its
-            // rounded corners without turning the outer bezel margin loud.
-            GeometryReader { proxy in
-                let w = proxy.size.width
-                let h = proxy.size.height
-
-                Ellipse()
-                    .fill(palette.upperPool)
-                    .frame(width: w * 1.05, height: h * 0.42)
-                    .rotationEffect(.degrees(motion.upperPoolRotation))
-                    .offset(
-                        x: w * motion.upperPoolOffset.width,
-                        y: h * motion.upperPoolOffset.height
-                    )
-                    .blur(radius: 36)
-
-                Ellipse()
-                    .fill(palette.lowerPool)
-                    .frame(width: w * 1.02, height: h * 0.46)
-                    .rotationEffect(.degrees(motion.lowerPoolRotation))
-                    .offset(
-                        x: w * motion.lowerPoolOffset.width,
-                        y: h * motion.lowerPoolOffset.height
-                    )
-                    .blur(radius: 40)
-
-                Ellipse()
-                    .fill(palette.highlightRibbon)
-                    .frame(width: w * 0.88, height: h * 0.24)
-                    .rotationEffect(.degrees(motion.ribbonRotation))
-                    .offset(
-                        x: w * motion.ribbonOffset.width,
-                        y: h * motion.ribbonOffset.height
-                    )
-                    .blur(radius: 28)
+            VStack(spacing: 0) {
+                ambientTile(palette: palette, width: proxy.size.width, height: tileHeight)
+                ambientTile(palette: palette, width: proxy.size.width, height: tileHeight)
             }
+            .offset(y: yOffset)
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+            .clipped()
         }
         .frame(width: max(0, width))
         .frame(maxHeight: .infinity)
@@ -242,38 +176,88 @@ private struct SidebarAmbientBackdrop: View {
         .accessibilityHidden(true)
     }
 
+    /// One vertically tileable ambient unit: Row 0 (`y = 0`) and Row 3 (`y = 1`)
+    /// share identical colors and X coordinates so stacking two tiles creates a
+    /// seamless infinite light ribbon with zero visible join.
+    private func ambientTile(palette: AmbientPalette, width w: CGFloat, height h: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            MeshGradient(
+                width: 3,
+                height: 4,
+                points: [
+                    SIMD2(0.00, 0.00), SIMD2(0.56, 0.00), SIMD2(1.00, 0.00),
+                    SIMD2(0.00, 0.33), SIMD2(0.42, 0.36), SIMD2(1.00, 0.34),
+                    SIMD2(0.00, 0.67), SIMD2(0.50, 0.68), SIMD2(1.00, 0.66),
+                    SIMD2(0.00, 1.00), SIMD2(0.56, 1.00), SIMD2(1.00, 1.00),
+                ],
+                colors: palette.meshColors
+            )
+
+            // Soft overlapping silk-like light pools tucked well inside the tile
+            // so their blur tails clear the join while giving crisp glass-rim
+            // parallax motion as the canvas scrolls.
+            Ellipse()
+                .fill(palette.upperPool)
+                .frame(width: w * 1.05, height: h * 0.30)
+                .rotationEffect(.degrees(-14))
+                .offset(x: -w * 0.06, y: h * 0.14)
+                .blur(radius: 32)
+
+            Ellipse()
+                .fill(palette.highlightRibbon)
+                .frame(width: w * 0.88, height: h * 0.18)
+                .rotationEffect(.degrees(-18))
+                .offset(x: w * 0.08, y: h * 0.41)
+                .blur(radius: 26)
+
+            Ellipse()
+                .fill(palette.lowerPool)
+                .frame(width: w * 1.02, height: h * 0.30)
+                .rotationEffect(.degrees(16))
+                .offset(x: -w * 0.04, y: h * 0.56)
+                .blur(radius: 32)
+        }
+        .frame(width: max(0, w), height: h)
+    }
+
     private struct AmbientPalette {
         let meshColors: [Color]
         let upperPool: Color
         let lowerPool: Color
         let highlightRibbon: Color
 
-        init(workspaceHue: Double?, hueDrift: Double, isDark: Bool) {
+        init(workspaceHue: Double?, isDark: Bool) {
             let isTinted = workspaceHue != nil
-            let baseHue = Self.wrapHue((workspaceHue ?? 236) + hueDrift)
+            let baseHue = Self.wrapHue(workspaceHue ?? 236)
             let warmHue = Self.wrapHue(baseHue - 30)
             let coolHue = Self.wrapHue(baseHue + 28)
             let bg = isDark ? grey(0x12) : Color.white
 
             if isDark {
                 let c = isTinted ? 0.078 : 0.024
+                let edgeLeft = oklch(0.24, c * 0.72, baseHue)
+                let edgeMid = oklch(0.19, c * 0.42, baseHue)
                 meshColors = [
-                    oklch(0.27, c * 0.85, warmHue), oklch(0.21, c * 0.50, baseHue), bg,
-                    oklch(0.31, c * 1.00, baseHue), oklch(0.16, c * 0.35, coolHue), bg,
-                    oklch(0.26, c * 0.90, coolHue), oklch(0.21, c * 0.55, baseHue), bg,
+                    edgeLeft, edgeMid, bg,
+                    oklch(0.31, c * 1.00, warmHue), oklch(0.22, c * 0.48, baseHue), bg,
+                    oklch(0.29, c * 0.95, coolHue), oklch(0.17, c * 0.36, coolHue), bg,
+                    edgeLeft, edgeMid, bg,
                 ]
-                upperPool = oklch(0.34, c * 1.05, warmHue).opacity(isTinted ? 0.38 : 0.30)
-                lowerPool = oklch(0.31, c * 1.05, coolHue).opacity(isTinted ? 0.36 : 0.28)
+                upperPool = oklch(0.35, c * 1.05, warmHue).opacity(isTinted ? 0.40 : 0.30)
+                lowerPool = oklch(0.32, c * 1.05, coolHue).opacity(isTinted ? 0.38 : 0.28)
                 highlightRibbon = oklch(0.48, c * 0.45, baseHue).opacity(isTinted ? 0.18 : 0.16)
             } else {
                 let c = isTinted ? 0.056 : 0.020
+                let edgeLeft = oklch(0.89, c * 0.72, baseHue)
+                let edgeMid = oklch(0.95, c * 0.35, baseHue)
                 meshColors = [
-                    oklch(0.88, c * 0.88, warmHue), oklch(0.94, c * 0.42, baseHue), bg,
-                    oklch(0.84, c * 1.05, baseHue), oklch(0.97, c * 0.25, coolHue), bg,
-                    oklch(0.86, c * 0.95, coolHue), oklch(0.92, c * 0.52, baseHue), bg,
+                    edgeLeft, edgeMid, bg,
+                    oklch(0.84, c * 1.05, warmHue), oklch(0.96, c * 0.26, baseHue), bg,
+                    oklch(0.85, c * 1.00, coolHue), oklch(0.93, c * 0.46, coolHue), bg,
+                    edgeLeft, edgeMid, bg,
                 ]
-                upperPool = oklch(0.81, c * 1.15, warmHue).opacity(isTinted ? 0.42 : 0.36)
-                lowerPool = oklch(0.82, c * 1.10, coolHue).opacity(isTinted ? 0.40 : 0.34)
+                upperPool = oklch(0.81, c * 1.15, warmHue).opacity(isTinted ? 0.44 : 0.36)
+                lowerPool = oklch(0.82, c * 1.10, coolHue).opacity(isTinted ? 0.42 : 0.34)
                 highlightRibbon = Color.white.opacity(0.75)
             }
         }

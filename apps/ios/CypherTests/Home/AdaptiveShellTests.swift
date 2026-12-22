@@ -652,53 +652,45 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(model.scrollY, 0)
     }
 
-    func testSidebarAmbientLayoutStaysBoundedAcrossExtremeScrollAndHonorsReduceMotion() {
-        let rest = SidebarAmbientLayout(scrollY: 0, reduceMotion: false)
-        XCTAssertEqual(rest.phase, 0)
-        XCTAssertEqual(rest.hueDrift, 0, accuracy: 0.0001)
-        XCTAssertEqual(rest.meshPoints.count, 9)
+    func testSidebarAmbientParallaxMovesMonotonicallyWithScrollAndWrapsSeamlessly() {
+        let tile = SidebarAmbientParallax.tileHeight(for: 669)
+        XCTAssertEqual(tile, SidebarAmbientParallax.minimumTileHeight)
+        XCTAssertEqual(SidebarAmbientParallax.tileHeight(for: 1_376), 1_376)
 
-        // Reduce Motion locks every scroll offset back to the exact resting layout.
-        let reduced = SidebarAmbientLayout(scrollY: 420, reduceMotion: true)
-        XCTAssertEqual(reduced, rest)
+        // Resting and Reduce Motion stay pinned at 0.
+        XCTAssertEqual(SidebarAmbientParallax.wrappedOffset(scrollY: 0, tileHeight: tile, reduceMotion: false), 0)
+        XCTAssertEqual(SidebarAmbientParallax.wrappedOffset(scrollY: 420, tileHeight: tile, reduceMotion: true), 0)
+        XCTAssertEqual(SidebarAmbientParallax.wrappedOffset(scrollY: .nan, tileHeight: tile, reduceMotion: false), 0)
 
-        // Non-finite scrollY falls back to resting layout.
-        XCTAssertEqual(SidebarAmbientLayout(scrollY: .nan, reduceMotion: false), rest)
+        // Stepping scrollY upward (finger dragging up, content moving up) ALWAYS
+        // moves the unwrapped visual position strictly upward (delta < 0),
+        // even across multiple tile-wrap boundaries.
+        let step: CGFloat = 100
+        let expectedDelta = -step * SidebarAmbientParallax.factor
+        var previous = SidebarAmbientParallax.wrappedOffset(scrollY: -300, tileHeight: tile, reduceMotion: false)
+        for sample in stride(from: CGFloat(-200), through: 5_000, by: step) {
+            let current = SidebarAmbientParallax.wrappedOffset(scrollY: sample, tileHeight: tile, reduceMotion: false)
+            XCTAssertGreaterThanOrEqual(current, -tile)
+            XCTAssertLessThanOrEqual(current, 0)
+            var delta = current - previous
+            if delta > tile / 2 { delta -= tile }
+            if delta < -tile / 2 { delta += tile }
+            XCTAssertEqual(delta, expectedDelta, accuracy: 0.001, "Direction reversed at scrollY=\(sample)")
+            previous = current
+        }
 
-        // Scrolling produces visible parallax & subtle hue drift.
-        let scrolled = SidebarAmbientLayout(scrollY: 360, reduceMotion: false)
-        XCTAssertNotEqual(scrolled.meshPoints, rest.meshPoints)
-        XCTAssertNotEqual(scrolled.upperPoolOffset, rest.upperPoolOffset)
-        XCTAssertGreaterThan(abs(scrolled.hueDrift), 1.0)
-        XCTAssertLessThanOrEqual(abs(scrolled.hueDrift), SidebarAmbientLayout.maxHueDrift)
-
-        // Across extreme scroll offsets (rubber-band negative to deep transcripts),
-        // boundary mesh points remain glued to perimeter edges and interior points
-        // stay strictly inside (0.15, 0.85) so MeshGradient never folds.
-        for sample: CGFloat in [-240, -60, 0, 120, 360, 1_000, 9_500, 120_000] {
-            let layout = SidebarAmbientLayout(scrollY: sample, reduceMotion: false)
-            XCTAssertLessThanOrEqual(abs(layout.hueDrift), SidebarAmbientLayout.maxHueDrift)
-            let p = layout.meshPoints
-            XCTAssertEqual(p[0], SIMD2<Float>(0, 0))
-            XCTAssertEqual(p[1].y, 0)
-            XCTAssertEqual(p[2], SIMD2<Float>(1, 0))
-            XCTAssertEqual(p[3].x, 0)
-            XCTAssertEqual(p[5].x, 1)
-            XCTAssertEqual(p[6], SIMD2<Float>(0, 1))
-            XCTAssertEqual(p[7].y, 1)
-            XCTAssertEqual(p[8], SIMD2<Float>(1, 1))
-            XCTAssertGreaterThan(p[1].x, 0.15)
-            XCTAssertLessThan(p[1].x, 0.85)
-            XCTAssertGreaterThan(p[3].y, 0.15)
-            XCTAssertLessThan(p[3].y, 0.85)
-            XCTAssertGreaterThan(p[4].x, 0.15)
-            XCTAssertLessThan(p[4].x, 0.85)
-            XCTAssertGreaterThan(p[4].y, 0.15)
-            XCTAssertLessThan(p[4].y, 0.85)
-            XCTAssertGreaterThan(p[5].y, 0.15)
-            XCTAssertLessThan(p[5].y, 0.85)
-            XCTAssertGreaterThan(p[7].x, 0.15)
-            XCTAssertLessThan(p[7].x, 0.85)
+        // Stepping scrollY downward (finger dragging down, content moving down)
+        // ALWAYS moves the visual position strictly downward (delta > 0).
+        previous = SidebarAmbientParallax.wrappedOffset(scrollY: 1_200, tileHeight: tile, reduceMotion: false)
+        for sample in stride(from: CGFloat(1_100), through: -400, by: -step) {
+            let current = SidebarAmbientParallax.wrappedOffset(scrollY: sample, tileHeight: tile, reduceMotion: false)
+            XCTAssertGreaterThanOrEqual(current, -tile)
+            XCTAssertLessThanOrEqual(current, 0)
+            var delta = current - previous
+            if delta > tile / 2 { delta -= tile }
+            if delta < -tile / 2 { delta += tile }
+            XCTAssertEqual(delta, -expectedDelta, accuracy: 0.001, "Direction reversed at scrollY=\(sample)")
+            previous = current
         }
     }
 
