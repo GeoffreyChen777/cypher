@@ -1,9 +1,56 @@
 // 3-zone tablet & foldable shell for non-compact tiers (`.portraitOverlay`,
 // `.twoColumn`, `.threeColumn`). Replaces `NavigationSplitView` so iPhone Duo
-// unfolded portrait/landscape and iPad render desktop-parity zones without
-// stretched split columns, double headers, or competing navigation chrome.
+// unfolded portrait/landscape and iPad render desktop-parity zones as floating
+// iOS Liquid Glass rounded cards without mechanical divider walls.
 
 import SwiftUI
+
+extension EnvironmentValues {
+    /// True while a view is hosted inside a floating Liquid Glass side panel
+    /// (`TabletShellView` left sidebar or right detail card) so child pages
+    /// keep their backgrounds transparent instead of painting opaque slabs
+    /// over the glass.
+    @Entry var hostedInGlassPanel = false
+}
+
+/// Shared geometry and Liquid Glass styling for floating tablet/Duo side panels.
+enum TabletGlassPanelStyle {
+    /// Concentric with display corners when inset `outerInset` from edges.
+    static let cornerRadius: CGFloat = 24
+    /// Outer breathing margin around floating glass cards.
+    static let outerInset: CGFloat = 10
+    /// Breathing gap between a docked glass card and the center canvas.
+    static let canvasGap: CGFloat = 4
+}
+
+/// Applies iOS Liquid Glass rounded-card chrome to a docked or drawer side panel.
+private struct FloatingGlassPanelModifier: ViewModifier {
+    let isDrawer: Bool
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: TabletGlassPanelStyle.cornerRadius, style: .continuous)
+        content
+            .clipShape(shape)
+            .glassEffect(
+                .regular.tint(Theme.surface.opacity(isDrawer ? 0.80 : 0.62)),
+                in: shape
+            )
+            .overlay {
+                shape.strokeBorder(
+                    Theme.adaptive(
+                        light: Color.black.opacity(0.06),
+                        dark: Color.white.opacity(0.11)),
+                    lineWidth: 0.5)
+            }
+            .shadow(
+                color: Color.black.opacity(isDrawer ? 0.18 : 0.08),
+                radius: isDrawer ? 22 : 12,
+                x: 0,
+                y: isDrawer ? 6 : 3
+            )
+            .environment(\.hostedInGlassPanel, true)
+    }
+}
 
 /// Leading toolbar button on tablet tiers that toggles the left sidebar
 /// (collapses/restores when docked; opens/closes the slide-over drawer when
@@ -60,24 +107,38 @@ struct TabletShellView<
         let showsDockedRight = layout.rightPresentation == .docked && hasRightPanelContent
         let showsRightDrawer = layout.rightPresentation == .drawer && hasRightPanelContent
         let showsScrim = showsLeftDrawer || showsRightDrawer
+        let inset = TabletGlassPanelStyle.outerInset
+        let gap = TabletGlassPanelStyle.canvasGap
 
         ZStack {
             HStack(spacing: 0) {
                 if showsDockedLeft {
-                    leftSidebar(width: liveTier.leftSidebarWidth)
-                        .transition(.move(edge: .leading))
+                    leftSidebar(width: liveTier.leftSidebarWidth, isDrawer: false)
+                        .padding(.top, inset)
+                        .padding(.leading, inset)
+                        .padding(.trailing, gap)
+                        .padding(.bottom, inset)
+                        .ignoresSafeArea(edges: .bottom)
+                        .zIndex(1)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                 }
 
                 canvas
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
+                    .zIndex(0)
 
                 if showsDockedRight {
-                    rightPanelContainer(width: liveTier.rightPanelWidth)
-                        .transition(.move(edge: .trailing))
+                    rightPanelContainer(width: liveTier.rightPanelWidth, isDrawer: false)
+                        .padding(.top, inset)
+                        .padding(.leading, gap)
+                        .padding(.trailing, inset)
+                        .padding(.bottom, inset)
+                        .ignoresSafeArea(edges: .bottom)
+                        .zIndex(1)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
-            .clipped()
             .padding(.top, occlusionInsets.top)
             .padding(.leading, occlusionInsets.leading)
             .padding(.bottom, occlusionInsets.bottom)
@@ -86,7 +147,7 @@ struct TabletShellView<
             .background(Theme.bg.ignoresSafeArea())
 
             if showsScrim {
-                Color.black.opacity(0.28)
+                Color.black.opacity(0.20)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -107,13 +168,12 @@ struct TabletShellView<
                 Color.clear
                     .allowsHitTesting(false)
                 if showsLeftDrawer {
-                    leftSidebar(width: liveTier.leftSidebarWidth)
-                        .padding(.top, occlusionInsets.top)
-                        .padding(.leading, occlusionInsets.leading)
-                        .padding(.bottom, occlusionInsets.bottom)
-                        .background(Theme.surface.ignoresSafeArea(edges: [.top, .bottom, .leading]))
-                        .shadow(color: Color.black.opacity(0.16), radius: 20, x: 4, y: 0)
-                        .transition(.move(edge: .leading))
+                    leftSidebar(width: liveTier.leftSidebarWidth, isDrawer: true)
+                        .padding(.top, occlusionInsets.top + inset)
+                        .padding(.leading, occlusionInsets.leading + inset)
+                        .padding(.bottom, occlusionInsets.bottom + inset)
+                        .ignoresSafeArea(edges: .bottom)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                 }
             }
             .zIndex(2)
@@ -122,13 +182,12 @@ struct TabletShellView<
                 Color.clear
                     .allowsHitTesting(false)
                 if showsRightDrawer {
-                    rightPanelContainer(width: liveTier.rightPanelWidth)
-                        .padding(.top, occlusionInsets.top)
-                        .padding(.trailing, occlusionInsets.trailing)
-                        .padding(.bottom, occlusionInsets.bottom)
-                        .background(Theme.bg.ignoresSafeArea(edges: [.top, .bottom, .trailing]))
-                        .shadow(color: Color.black.opacity(0.16), radius: 20, x: -4, y: 0)
-                        .transition(.move(edge: .trailing))
+                    rightPanelContainer(width: liveTier.rightPanelWidth, isDrawer: true)
+                        .padding(.top, occlusionInsets.top + inset)
+                        .padding(.trailing, occlusionInsets.trailing + inset)
+                        .padding(.bottom, occlusionInsets.bottom + inset)
+                        .ignoresSafeArea(edges: .bottom)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                 }
             }
             .zIndex(2)
@@ -142,34 +201,21 @@ struct TabletShellView<
         }
     }
 
-    private func leftSidebar(width: CGFloat) -> some View {
+    private func leftSidebar(width: CGFloat, isDrawer: Bool) -> some View {
         VStack(spacing: 0) {
             sidebarHeader
-            Rectangle()
-                .fill(Theme.border)
-                .frame(height: 1)
             sidebarContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .background(Theme.surface.ignoresSafeArea(edges: [.top, .bottom, .leading]))
-        .overlay(alignment: .trailing) { hairline }
+        .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer))
     }
 
-    private func rightPanelContainer(width: CGFloat) -> some View {
+    private func rightPanelContainer(width: CGFloat, isDrawer: Bool) -> some View {
         rightPanel
             .frame(width: width)
             .frame(maxHeight: .infinity)
-            .clipped()
-            .background(Theme.bg.ignoresSafeArea(edges: [.top, .bottom, .trailing]))
-            .overlay(alignment: .leading) { hairline }
-    }
-
-    private var hairline: some View {
-        Rectangle()
-            .fill(Theme.border)
-            .frame(width: 1)
-            .ignoresSafeArea(edges: [.top, .bottom])
+            .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer))
     }
 }

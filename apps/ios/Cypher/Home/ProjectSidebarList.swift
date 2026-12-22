@@ -68,9 +68,6 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
         VStack(spacing: 0) {
             if !isTotallyEmpty {
                 controlsBar
-                Rectangle()
-                    .fill(Theme.border.opacity(0.65))
-                    .frame(height: 0.5)
             }
 
             if isTotallyEmpty {
@@ -97,7 +94,6 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
                 .scrollDismissesKeyboard(.immediately)
             }
         }
-        .background(Theme.surface)
         .onChange(of: searchRequests) { _, _ in
             activateSearchFocus()
         }
@@ -137,10 +133,11 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
                     .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(Theme.text.opacity(0.055), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(Theme.groupedRow.opacity(0.75), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45), lineWidth: 0.5))
+            .contentShape(Capsule())
             .onTapGesture { searchFocused.wrappedValue = true }
 
             SessionListMenu(showsDevice: true)

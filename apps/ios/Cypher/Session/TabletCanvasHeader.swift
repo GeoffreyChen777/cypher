@@ -22,41 +22,48 @@ struct TabletCanvasHeader<Title: View, Trailing: View>: View {
     static var minHeight: CGFloat { 48 }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 6) {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
                 if showBack, let onBack {
                     CanvasHeaderIconButton(
                         symbol: "chevron.left",
                         label: "Back",
                         identifier: "canvas-back",
-                        action: onBack)
+                        action: onBack
+                    )
+                    .glassEffect(.regular.interactive(), in: Circle())
                 }
                 if shell.showsSidebarToggle {
                     CanvasHeaderSidebarToggleButton(shell: shell)
+                        .glassEffect(.regular.interactive(), in: Circle())
                 }
                 if let onReturnToParent {
                     CanvasHeaderIconButton(
                         symbol: "arrow.turn.up.left",
                         label: "Return to parent session",
                         identifier: "return-to-parent",
-                        action: onReturnToParent)
+                        action: onReturnToParent
+                    )
+                    .glassEffect(.regular.interactive(), in: Circle())
                 }
                 title
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(1)
-                HStack(spacing: 4) {
-                    trailing
+                if Trailing.self != EmptyView.self {
+                    HStack(spacing: 2) {
+                        trailing
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
                 }
-                .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 6)
             .frame(minHeight: Self.minHeight)
             .background(Theme.bg.ignoresSafeArea(edges: .top))
-
-            Rectangle()
-                .fill(Theme.border)
-                .frame(height: 1)
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("tablet-canvas-header")
@@ -140,21 +147,21 @@ struct CanvasHeaderIconButton: View {
             Image(systemName: symbol)
                 .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(disabled ? Theme.textFaint : (active ? Theme.text : Theme.textMuted))
-                .frame(width: 30, height: 30)
+                .frame(width: 32, height: 32)
                 .background(
-                    active ? Theme.text.opacity(0.08) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    active ? Theme.text.opacity(0.09) : Color.clear,
+                    in: Circle()
                 )
                 .overlay(alignment: .topTrailing) {
                     if showAttentionDot {
                         Circle()
                             .fill(Theme.warning)
                             .frame(width: 6.5, height: 6.5)
-                            .offset(x: -3, y: 3)
+                            .offset(x: -4, y: 4)
                             .accessibilityHidden(true)
                     }
                 }
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
@@ -179,8 +186,8 @@ struct CanvasHeaderMenuButton<MenuContent: View>: View {
             Image(systemName: symbol)
                 .font(.system(size: 14.5, weight: .medium))
                 .foregroundStyle(Theme.textMuted)
-                .frame(width: 30, height: 30)
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(width: 32, height: 32)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)

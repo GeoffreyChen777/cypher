@@ -115,12 +115,31 @@ struct BotPageList<Content: View>: View {
 extension View {
     /// Every board page's list: inset-grouped on the app's surface, the
     /// title inline (the kind of page; the header names the item), and the
-    /// first section right under the bar, as on a Settings page.
+    /// first section right under the bar, as on a Settings page. Inside a
+    /// floating Liquid Glass side panel, lets the glass show through.
     func botPageStyle(title: String) -> some View {
-        listStyle(.insetGrouped)
+        modifier(BotPageStyleModifier(title: title))
+    }
+}
+
+private struct BotPageStyleModifier: ViewModifier {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    let title: String
+
+    func body(content: Content) -> some View {
+        content
+            .listStyle(.insetGrouped)
             .contentMargins(.top, BotPageMetrics.topMargin, for: .scrollContent)
             .scrollContentBackground(.hidden)
-            .background(Theme.surface.ignoresSafeArea())
+            .background {
+                if !hostedInGlassPanel {
+                    Theme.surface.ignoresSafeArea()
+                }
+            }
+            .containerBackground(
+                hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.surface),
+                for: .navigation
+            )
             .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
     }

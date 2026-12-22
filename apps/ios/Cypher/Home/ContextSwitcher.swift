@@ -72,8 +72,9 @@ struct ContextSwitcher: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(minHeight: 34)
-        .background(Theme.text.opacity(0.055), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Theme.groupedRow.opacity(0.78), in: Capsule())
+        .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45), lineWidth: 0.5))
+        .contentShape(Capsule())
     }
 
     private var accessibilityLabel: String {

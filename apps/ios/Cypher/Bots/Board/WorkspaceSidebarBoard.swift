@@ -148,7 +148,6 @@ struct WorkspaceSidebarBoard: View {
                 emptyWorkspacesState
             }
         }
-        .background(Theme.surface)
         .botActionAlert(actions)
         .routineDeleteConfirmation($deletingRoutine, runner: actions)
         .sessionActionPrompts(sessionActions) { deleted in
@@ -227,8 +226,9 @@ struct WorkspaceSidebarBoard: View {
 
             if !shortcuts.isEmpty {
                 Rectangle()
-                    .fill(Theme.border)
-                    .frame(height: 1)
+                    .fill(Theme.border.opacity(0.45))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 14)
                 SidebarShortcutsFooter(
                     shortcuts: shortcuts,
                     send: { request in model.sendWorkspaceShortcutRequest(request, bot: bot) },
@@ -1353,9 +1353,8 @@ private struct SidebarShortcutsFooter: View {
         }
         .padding(.horizontal, 10)
         .padding(.top, 8)
-        .padding(.bottom, 10)
+        .padding(.bottom, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.surface)
         .alert(
             asking?.label ?? "Shortcut",
             isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
@@ -1395,7 +1394,8 @@ private struct SidebarShortcutsFooter: View {
             }
             .padding(.horizontal, 9)
             .frame(height: 26)
-            .background(Theme.text.opacity(0.055), in: Capsule())
+            .background(Theme.groupedRow.opacity(0.76), in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.border.opacity(0.45), lineWidth: 0.5))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

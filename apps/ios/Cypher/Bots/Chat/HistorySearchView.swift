@@ -10,6 +10,7 @@ import SwiftUI
 struct HistorySearchView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let bot: Bot
     /// Close handler when hosted in the tablet Right Detail Panel; nil dismisses a sheet.
     var onClose: (() -> Void)? = nil
@@ -28,7 +29,14 @@ struct HistorySearchView: View {
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
-            .background(Theme.surface.ignoresSafeArea())
+            .background {
+                if !hostedInGlassPanel {
+                    Theme.surface.ignoresSafeArea()
+                }
+            }
+            .containerBackground(
+                hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.surface), for: .navigation
+            )
             .navigationTitle("History")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

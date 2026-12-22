@@ -52,6 +52,7 @@ extension EnvironmentValues {
 
 struct SessionInspector: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let chat: Chat
     /// The browser's destination; nil opens on Changes.
     @Binding var destination: WorkspaceDestination?
@@ -87,7 +88,11 @@ struct SessionInspector: View {
             .accessibilityIdentifier("inspector-tabs")
             content
         }
-        .background(Theme.bg.ignoresSafeArea())
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg.ignoresSafeArea()
+            }
+        }
         .inspectorColumnWidth(min: 300, ideal: Self.idealWidth, max: 560)
     }
 

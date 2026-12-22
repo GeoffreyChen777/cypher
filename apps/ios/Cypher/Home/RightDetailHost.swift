@@ -60,7 +60,6 @@ struct RightDetailHost: View {
                 close: closeRightDetail
             )
             .id(target.id)
-            .background(Theme.surface.ignoresSafeArea())
             .environment(\.openBotChat, { chatId in openChat(chatId, activeBotId: botId) })
             .environment(\.openBotPage, { nextPage in openPage(nextPage, botId: botId) })
             .environment(
@@ -90,7 +89,7 @@ struct RightDetailHost: View {
                         "No Workspace", systemImage: "questionmark.square.dashed",
                         description: Text("It may have been deleted on another device.")
                     )
-                    .background(Theme.surface.ignoresSafeArea())
+                    .containerBackground(.clear, for: .navigation)
                     .navigationTitle("History")
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
