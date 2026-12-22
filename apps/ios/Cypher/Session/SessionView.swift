@@ -65,6 +65,8 @@ struct SessionView: View {
     @Environment(\.splitColumns) private var splitColumns
     /// Active tablet shell controller; nil on `.compactStack` and standalone windows.
     @Environment(\.tabletShell) private var tabletShell
+    /// Current width-derived shell tier (`.compactStack` on compact phones and standalone windows).
+    @Environment(\.adaptiveShellTier) private var shellTier
     /// Where the split layout shows this session's inspector.
     @Environment(\.detailInspector) private var detailInspector
     @State private var inspectorShown = false
@@ -353,7 +355,16 @@ struct SessionView: View {
         }
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                if docked, boardDocked != nil, inspectorShown {
+                if let tabletShell, tabletShell.tier.isTabletShell {
+                    withAnimation(Motion.resize) {
+                        if tabletShell.rightDetailTarget != nil, tabletShell.isRightPanelOpen {
+                            tabletShell.closeRightDetail()
+                        } else {
+                            tabletShell.openRightDetail(
+                                .botPage(botId: bot.id, page: needs > 0 ? .needsYou : .activity))
+                        }
+                    }
+                } else if docked, boardDocked != nil, inspectorShown {
                     hideInspector()
                 } else {
                     openBoard(.overview, botId: bot.id)
@@ -406,9 +417,15 @@ struct SessionView: View {
         }
     }
 
-    /// Opens a workspace's board at `page`: the inspector beside the chat
-    /// on iPad, a sheet on the phone.
+    /// Opens a workspace's board at `page`: the right detail panel on tablet
+    /// tiers, the inspector in standalone iPad windows, or a sheet on phones.
     private func openBoard(_ page: BotPage, botId: String) {
+        if let tabletShell, tabletShell.tier.isTabletShell {
+            withAnimation(Motion.resize) {
+                tabletShell.openRightDetail(.botPage(botId: botId, page: page))
+            }
+            return
+        }
         let target = BoardTarget(botId: botId, page: page)
         if docked {
             boardDocked = target
@@ -550,9 +567,7 @@ struct SessionView: View {
     /// question); the composer's draft stays. A live run takes it as a
     /// steer, as the composer would.
     private func sendRequest(_ text: String, chat: Chat, store: SessionStore) -> Bool {
-        guard canControl(chat) else { return false }
-        return runLive(chat: chat)
-            ? store.sendSteer(prompt: text) : store.sendRun(prompt: text, chat: chat)
+        model.sendChatRequest(text, chat: chat, store: store)
     }
 
     /// What `openRequestedBoard` waits on: a request, this workspace and
@@ -1173,7 +1188,10 @@ struct SessionView: View {
                     } else if encryption == .unreadableRows {
                         EncryptionNoticeView(notice: .unreadableRows)
                     }
-                    if let bot = workspaceBot, store.openInputRequest == nil,
+                    // On tablet/Duo tiers, WorkspaceSidebarBoard pins Shortcuts
+                    // at the foot of the left sidebar so the chat keeps full
+                    // vertical height. Compact mobile keeps the inline strip.
+                    if !shellTier.isTabletShell, let bot = workspaceBot, store.openInputRequest == nil,
                         case let shortcuts = model.data?.shortcuts(of: bot.id) ?? [], !shortcuts.isEmpty
                     {
                         ShortcutBar(

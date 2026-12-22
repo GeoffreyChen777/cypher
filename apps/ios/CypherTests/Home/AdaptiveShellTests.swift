@@ -317,4 +317,41 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertNil(
             HomeMode.resolvedWorkspaceId(pathRoot: nil, persistedId: "bot-atlas", botIds: []))
     }
+
+    @MainActor
+    func testRightDetailBridgeToggleReplaceAndDismissal() {
+        let controller = TabletShellController(usableWidth: 883)
+        let work = RightDetailTarget.botPage(botId: "bot-atlas", page: .workItem("w1"))
+        let routine = RightDetailTarget.botPage(botId: "bot-atlas", page: .routine("r1"))
+
+        // Opening first item sets target and docks right panel (auto-tucking left in twoColumn).
+        controller.toggleRightDetail(work)
+        XCTAssertEqual(controller.rightDetailTarget, work)
+        XCTAssertTrue(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .hidden)
+
+        // Opening left drawer over docked right panel, then tapping another item replaces target
+        // and closes the left drawer.
+        controller.toggleLeftSidebar()
+        XCTAssertEqual(controller.leftPresentation, .drawer)
+        controller.toggleRightDetail(routine)
+        XCTAssertEqual(controller.rightDetailTarget, routine)
+        XCTAssertTrue(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .hidden)
+
+        // Tapping the already-open item toggles the right panel closed and clears the target.
+        controller.toggleRightDetail(routine)
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertFalse(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .docked)
+
+        // In portraitOverlay, scrim dismissal clears rightDetailTarget too.
+        controller.update(usableWidth: 669)
+        controller.openRightDetail(work)
+        XCTAssertEqual(controller.rightPresentation, .drawer)
+        XCTAssertEqual(controller.rightDetailTarget, work)
+        controller.dismissDrawers()
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertFalse(controller.isRightPanelOpen)
+    }
 }

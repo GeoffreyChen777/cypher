@@ -3,7 +3,7 @@
 
 import Foundation
 
-enum BotPage: Hashable {
+enum BotPage: Hashable, Sendable {
     /// The board's front: what needs you, work, routines, projects,
     /// connections and memory at a glance.
     case overview

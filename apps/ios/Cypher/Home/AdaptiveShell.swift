@@ -256,7 +256,7 @@ struct AdaptiveShellState: Equatable, Sendable {
     }
 
     mutating func setRightPanelOpen(_ open: Bool) {
-        guard isRightPanelOpen != open || (open && tier == .portraitOverlay && isLeftDrawerOpen) else { return }
+        guard isRightPanelOpen != open || (open && isLeftDrawerOpen) else { return }
         isRightPanelOpen = open
         switch tier {
         case .compactStack:
@@ -317,6 +317,10 @@ struct AdaptiveShellState: Equatable, Sendable {
 final class TabletShellController {
     private(set) var state: AdaptiveShellState
     private(set) var usableWidth: CGFloat
+    /// Active item presented in the Right Detail Panel outside the session's
+    /// own `DetailInspector` (board pages, workspace-started live sessions,
+    /// read-only threads). Bridged here for Step 2 and Step 3's unified host.
+    private(set) var rightDetailTarget: RightDetailTarget?
 
     /// Notified when the shell itself dismisses an open right panel (for example
     /// tapping the scrim or opening the left drawer in `.portraitOverlay`).
@@ -367,6 +371,7 @@ final class TabletShellController {
         let wasRightOpen = state.isRightPanelOpen
         state.toggleLeftSidebar()
         if wasRightOpen, !state.isRightPanelOpen {
+            rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }
@@ -375,6 +380,7 @@ final class TabletShellController {
         let wasRightOpen = state.isRightPanelOpen
         state.openLeftSidebar()
         if wasRightOpen, !state.isRightPanelOpen {
+            rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }
@@ -387,6 +393,7 @@ final class TabletShellController {
         let wasOpen = state.isRightPanelOpen
         state.setRightPanelOpen(open)
         if wasOpen, !state.isRightPanelOpen {
+            rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }
@@ -395,9 +402,42 @@ final class TabletShellController {
         setRightPanelOpen(!state.isRightPanelOpen)
     }
 
+    /// Opens `target` in the Right Detail Panel, replacing any currently shown
+    /// item and dismissing a slide-over left drawer if open.
+    func openRightDetail(_ target: RightDetailTarget) {
+        rightDetailTarget = target
+        state.setRightPanelOpen(true)
+    }
+
+    /// Toggles `target` in the Right Detail Panel: tapping the already-open
+    /// item closes the panel; tapping another item replaces it directly.
+    func toggleRightDetail(_ target: RightDetailTarget) {
+        if rightDetailTarget == target, state.isRightPanelOpen {
+            closeRightDetail()
+        } else {
+            openRightDetail(target)
+        }
+    }
+
+    /// Clears `rightDetailTarget` and closes the Right Detail Panel.
+    func closeRightDetail() {
+        rightDetailTarget = nil
+        if state.isRightPanelOpen {
+            setRightPanelOpen(false)
+        }
+    }
+
+    /// Clears `rightDetailTarget` without changing `isRightPanelOpen` (used
+    /// when another right-panel owner such as `DetailInspector` takes over, or
+    /// after the shell already closed the panel).
+    func clearRightDetail() {
+        rightDetailTarget = nil
+    }
+
     func dismissDrawers() {
         let closedRight = state.dismissDrawers()
         if closedRight {
+            rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }

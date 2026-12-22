@@ -149,3 +149,58 @@ struct TabletShellView<
             .ignoresSafeArea(edges: [.top, .bottom])
     }
 }
+
+/// Hosts a live session (or read-only hidden workspace thread) inside the
+/// tablet shell's Right Detail Panel with its own isolated `NavigationStack`,
+/// no duplicate sidebar toggle, and an explicit Close button.
+struct RightPanelSessionHost: View {
+    @Environment(AppModel.self) private var model
+    let chatId: String
+    var readOnlyThread = false
+    let close: () -> Void
+
+    @State private var sessionPath: [Route]
+
+    init(chatId: String, readOnlyThread: Bool = false, close: @escaping () -> Void) {
+        self.chatId = chatId
+        self.readOnlyThread = readOnlyThread
+        self.close = close
+        _sessionPath = State(initialValue: [.chat(chatId)])
+    }
+
+    var body: some View {
+        let isReadOnly = readOnlyThread || model.chat(id: chatId)?.isReadOnlyThread == true
+        NavigationStack(path: pushed) {
+            Group {
+                if isReadOnly {
+                    BotThreadPage(chatId: chatId)
+                } else {
+                    SessionView(chatId: chatId, path: $sessionPath)
+                        .id(chatId)
+                }
+            }
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Close", systemImage: "xmark", action: close)
+                        .accessibilityIdentifier("right-panel-close")
+                }
+            }
+            .navigationDestination(for: Route.self) { route in
+                RouteDestination(route: route, path: $sessionPath)
+            }
+        }
+        // Keep the nested right-panel session isolated from the main shell's
+        // sidebar toggle and inspector slot.
+        .environment(\.tabletShell, nil)
+        .environment(\.detailInspector, nil)
+        .onChange(of: sessionPath.isEmpty) { _, empty in
+            if empty { close() }
+        }
+    }
+
+    private var pushed: Binding<[Route]> {
+        Binding(
+            get: { Array(sessionPath.dropFirst()) },
+            set: { sessionPath = Array(sessionPath.prefix(1)) + $0 })
+    }
+}
