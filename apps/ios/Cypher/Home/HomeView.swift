@@ -275,7 +275,7 @@ struct HomeView: View {
             .foregroundStyle(Theme.textMuted)
         }
         .padding(.horizontal, 14)
-        .padding(.top, 10)
+        .padding(.top, 12)
         .padding(.bottom, 6)
         .frame(minHeight: TabletCanvasHeader<EmptyView, EmptyView>.minHeight)
     }

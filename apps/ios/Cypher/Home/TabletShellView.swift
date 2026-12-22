@@ -159,19 +159,6 @@ private struct SidebarAmbientBackdrop: View {
         }
         .frame(width: max(0, width))
         .frame(maxHeight: .infinity)
-        .mask {
-            LinearGradient(
-                stops: [
-                    .init(color: .white.opacity(0.55), location: 0.0),
-                    .init(color: .white, location: 0.08),
-                    .init(color: .white.opacity(0.96), location: 0.78),
-                    .init(color: .white.opacity(0.45), location: 0.92),
-                    .init(color: .clear, location: 1.0),
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
@@ -379,20 +366,7 @@ struct TabletShellView<
             .padding(.bottom, occlusionInsets.bottom)
             .padding(.trailing, occlusionInsets.trailing)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background {
-                ZStack(alignment: .leading) {
-                    Theme.bg
-                    if showsDockedLeft {
-                        SidebarAmbientBackdrop(
-                            workspaceHue: sidebarAmbientHue,
-                            width: occlusionInsets.leading + inset + liveTier.leftSidebarWidth + gap,
-                            ambientScroll: shell.ambientScroll
-                        )
-                        .transition(.opacity)
-                    }
-                }
-                .ignoresSafeArea()
-            }
+            .background(Theme.bg.ignoresSafeArea())
 
             if showsScrim {
                 Theme.adaptive(light: Color.black.opacity(0.14), dark: Color.black.opacity(0.28))
@@ -491,14 +465,43 @@ struct TabletShellView<
     }
 
     private func leftSidebar(width: CGFloat, isDrawer: Bool) -> some View {
-        VStack(spacing: 0) {
-            sidebarHeader
-            sidebarContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        ZStack {
+            if !isDrawer {
+                clippedAmbientBackdrop(width: width, cornerRadius: concentricPanelRadius)
+            }
+            VStack(spacing: 0) {
+                sidebarHeader
+                sidebarContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(width: width)
+            .frame(maxHeight: .infinity)
+            .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-        .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
+    }
+
+    @ViewBuilder
+    private func clippedAmbientBackdrop(width: CGFloat, cornerRadius: CGFloat?) -> some View {
+        let backdrop = SidebarAmbientBackdrop(
+            workspaceHue: sidebarAmbientHue,
+            width: width,
+            ambientScroll: shell.ambientScroll
+        )
+        .padding(0.5)
+
+        if let cornerRadius {
+            backdrop.clipShape(
+                RoundedRectangle(cornerRadius: max(0, cornerRadius - 0.5), style: .continuous)
+            )
+        } else {
+            backdrop.clipShape(
+                ConcentricRectangle(
+                    corners: .concentric(minimum: .fixed(TabletGlassPanelStyle.minimumCornerRadius)),
+                    isUniform: true)
+            )
+        }
     }
 
     private func rightPanelContainer(width: CGFloat, isDrawer: Bool, hasVerticalRail: Bool) -> some View {
