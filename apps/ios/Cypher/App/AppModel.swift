@@ -80,6 +80,11 @@ final class AppModel {
     /// Screenshot rig: the session composer takes keyboard focus after ~1.5s,
     /// to drive the keyboard-up transcript states headless.
     var launchFocusComposer = false
+    /// Screenshot rig: `-demo-viewport WxH` constrains the demo shell to a
+    /// target logical size (e.g. `1376x1032` for iPad 13" landscape or
+    /// `883x669` / `669x951` for unfolded Duo) when headless simulators cannot
+    /// rotate or unfold via `simctl`.
+    var launchViewport: CGSize?
 
     /// Fork retries reuse their request id (the host dedupes on it); a
     /// definite answer retires it (shell.rs fork_request_ids).

@@ -99,6 +99,7 @@ struct CanvasHeaderTitle: View {
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .accessibilityAddTraits(.isHeader)
                 if encryption != .none {
                     EncryptedHeaderMark(badge: encryption, host: encryptionHost)
                 }
@@ -111,8 +112,6 @@ struct CanvasHeaderTitle: View {
                     .truncationMode(.middle)
             }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isHeader)
     }
 }
 

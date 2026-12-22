@@ -48,6 +48,10 @@ struct TabletShellView<
     @ViewBuilder var rightPanel: RightPanel
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Suppresses `Motion.resize` on the initial mount pass so cold launch
+    /// (including deep links and `-sheet` launch specs) settles directly into
+    /// its target column layout instead of sliding panels out/in on frame 1.
+    @State private var animateLayout = false
 
     var body: some View {
         let layout = shell.effectiveState(for: liveTier)
@@ -62,7 +66,6 @@ struct TabletShellView<
                 if showsDockedLeft {
                     leftSidebar(width: liveTier.leftSidebarWidth)
                         .transition(.move(edge: .leading))
-                    hairline
                 }
 
                 canvas
@@ -70,11 +73,11 @@ struct TabletShellView<
                     .clipped()
 
                 if showsDockedRight {
-                    hairline
                     rightPanelContainer(width: liveTier.rightPanelWidth)
                         .transition(.move(edge: .trailing))
                 }
             }
+            .clipped()
             .padding(.top, occlusionInsets.top)
             .padding(.leading, occlusionInsets.leading)
             .padding(.bottom, occlusionInsets.bottom)
@@ -109,7 +112,6 @@ struct TabletShellView<
                         .padding(.leading, occlusionInsets.leading)
                         .padding(.bottom, occlusionInsets.bottom)
                         .background(Theme.surface.ignoresSafeArea(edges: [.top, .bottom, .leading]))
-                        .overlay(alignment: .trailing) { hairline }
                         .shadow(color: Color.black.opacity(0.16), radius: 20, x: 4, y: 0)
                         .transition(.move(edge: .leading))
                 }
@@ -125,7 +127,6 @@ struct TabletShellView<
                         .padding(.trailing, occlusionInsets.trailing)
                         .padding(.bottom, occlusionInsets.bottom)
                         .background(Theme.bg.ignoresSafeArea(edges: [.top, .bottom, .trailing]))
-                        .overlay(alignment: .leading) { hairline }
                         .shadow(color: Color.black.opacity(0.16), radius: 20, x: -4, y: 0)
                         .transition(.move(edge: .trailing))
                 }
@@ -134,7 +135,11 @@ struct TabletShellView<
         }
         // Shell chrome already cleared outer occlusions so children do not double-pad.
         .environment(\.duoOcclusionInsets, .zero)
-        .motionAnimation(Motion.resize, value: layout)
+        .animation(animateLayout && !reduceMotion ? Motion.resize : nil, value: layout)
+        .task {
+            await Task.yield()
+            animateLayout = true
+        }
     }
 
     private func leftSidebar(width: CGFloat) -> some View {
@@ -149,6 +154,7 @@ struct TabletShellView<
         .frame(width: width)
         .frame(maxHeight: .infinity)
         .background(Theme.surface.ignoresSafeArea(edges: [.top, .bottom, .leading]))
+        .overlay(alignment: .trailing) { hairline }
     }
 
     private func rightPanelContainer(width: CGFloat) -> some View {
@@ -157,6 +163,7 @@ struct TabletShellView<
             .frame(maxHeight: .infinity)
             .clipped()
             .background(Theme.bg.ignoresSafeArea(edges: [.top, .bottom, .trailing]))
+            .overlay(alignment: .leading) { hairline }
     }
 
     private var hairline: some View {

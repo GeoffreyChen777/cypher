@@ -28,11 +28,22 @@ struct SessionView: View {
     /// The same for a workspace's chat, whose trailing group holds two more
     /// buttons (history search, the board).
     private static let workspaceHeaderChromeInset: CGFloat = 274
+    /// Horizontal margin when iPhone Duo's right Vertical Bar holds Back and
+    /// all trailing toolbar actions, leaving the horizontal nav bar empty.
+    private static let verticalRailTitleInset: CGFloat = 24
 
     /// The view's own width, the only reliable basis for capping the principal
     /// toolbar item (its container proposes an unbounded width).
     @State private var viewWidth: CGFloat = 0
     @State private var viewHeight: CGFloat = 0
+    @State private var trailingSafeArea: CGFloat = 0
+
+    /// True on iPhone Duo folded portrait where iOS 27.1+ moves Back and
+    /// trailing actions into the right Vertical Bar (reserving trailing safe
+    /// area while portrait), leaving the top horizontal bar free for the title.
+    private var hasVerticalToolbarRail: Bool {
+        viewHeight > viewWidth && trailingSafeArea >= 40
+    }
 
     /// Shared with TranscriptView; owned here so the composer inset (which
     /// this view composes) can report its global top edge — the measured
@@ -209,11 +220,15 @@ struct SessionView: View {
             Group {
                 if let chat, let store = model.sessionStore(for: chat) {
                     content(chat: chat, store: store)
-                        .onGeometryChange(for: CGSize.self) {
-                            $0.size
+                        .onGeometryChange(for: SessionViewMetrics.self) {
+                            SessionViewMetrics(
+                                width: $0.size.width,
+                                height: $0.size.height,
+                                trailingSafeArea: $0.safeAreaInsets.trailing)
                         } action: {
                             viewWidth = $0.width
                             viewHeight = $0.height
+                            trailingSafeArea = $0.trailingSafeArea
                         }
                 } else {
                     VStack(spacing: 12) {
@@ -465,7 +480,9 @@ struct SessionView: View {
             // Keep the title bounded without creating a leading
             // bar-button container or changing native Back behavior.
             .frame(
-                width: max(140, viewWidth - Self.headerChromeInset),
+                width: max(
+                    140,
+                    viewWidth - (hasVerticalToolbarRail ? Self.verticalRailTitleInset : Self.headerChromeInset)),
                 alignment: .leading)
         }
         // Bare text on the bar, not a glass capsule.
@@ -536,8 +553,14 @@ struct SessionView: View {
             .padding(.leading, 4)
             .clearsHiddenSidebarButton(splitColumns)
             // Two buttons trail it (the board, the menu): a session's
-            // inset would have the bar push the title onto Back.
-            .frame(width: max(140, viewWidth - Self.workspaceHeaderChromeInset), alignment: .leading)
+            // inset would have the bar push the title onto Back. On Duo folded
+            // portrait, all four buttons live in the right Vertical Bar.
+            .frame(
+                width: max(
+                    140,
+                    viewWidth
+                        - (hasVerticalToolbarRail ? Self.verticalRailTitleInset : Self.workspaceHeaderChromeInset)),
+                alignment: .leading)
         }
         .sharedBackgroundVisibility(.hidden)
         .duoAxisBehavior(.horizontalOnly)

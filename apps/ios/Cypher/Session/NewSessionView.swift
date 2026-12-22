@@ -53,6 +53,12 @@ struct NewSessionView: View {
     /// Basis for the leading header's fixed width (SessionView's pattern —
     /// iOS 26 proposes leading toolbar items almost nothing).
     @State private var viewWidth: CGFloat = 0
+    @State private var viewHeight: CGFloat = 0
+    @State private var trailingSafeArea: CGFloat = 0
+
+    private var hasVerticalToolbarRail: Bool {
+        viewHeight > viewWidth && trailingSafeArea >= 40
+    }
 
     private var space: Space? {
         guard quickDeviceId == nil else { return nil }
@@ -218,10 +224,15 @@ struct NewSessionView: View {
             .padding(.bottom, duoOcclusionInsets.bottom)
         }
         .background(Theme.bg.ignoresSafeArea())
-        .onGeometryChange(for: CGFloat.self) {
-            $0.size.width
+        .onGeometryChange(for: SessionViewMetrics.self) {
+            SessionViewMetrics(
+                width: $0.size.width,
+                height: $0.size.height,
+                trailingSafeArea: $0.safeAreaInsets.trailing)
         } action: {
-            viewWidth = $0
+            viewWidth = $0.width
+            viewHeight = $0.height
+            trailingSafeArea = $0.trailingSafeArea
         }
         .navigationTitle(quickDeviceId == nil ? "New session" : "Quick chat")  // feeds the back menu
         .navigationBarTitleDisplayMode(.inline)
@@ -250,8 +261,9 @@ struct NewSessionView: View {
                 }
             }
             .clearsHiddenSidebarButton(splitColumns)
-            // Bound the title while leaving room for native Back.
-            .frame(width: max(140, viewWidth - 170), alignment: .leading)
+            // Bound the title while leaving room for native Back (unless Duo's
+            // right Vertical Bar hosts Back in folded portrait).
+            .frame(width: max(140, viewWidth - (hasVerticalToolbarRail ? 24 : 170)), alignment: .leading)
         }
         // Bare text on the bar, not a glass capsule.
         .sharedBackgroundVisibility(.hidden)

@@ -257,27 +257,8 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
                 HStack(spacing: 6) {
                     projectGlyph(for: card.kind)
                         .frame(width: 15, height: 15)
-                    Text(card.title)
-                        .font(Theme.sans(13, weight: focused ? .semibold : .medium, relativeTo: .footnote))
-                        .foregroundStyle(quiet ? Theme.textMuted : Theme.text)
-                        .lineLimit(1)
-                    if let branch = card.inlineBranch {
-                        HStack(spacing: 3) {
-                            LineIconView(.gitBranch, size: 10, color: Theme.textFaint)
-                            Text(branch)
-                                .font(Theme.sans(11, relativeTo: .caption2))
-                                .foregroundStyle(Theme.textFaint)
-                                .lineLimit(1)
-                        }
-                        .layoutPriority(-1)
-                    }
-                    Spacer(minLength: 4)
-                    if showDevice, !card.deviceName.isEmpty {
-                        Text(card.deviceName)
-                            .font(Theme.sans(10.5, relativeTo: .caption2))
-                            .foregroundStyle(Theme.textFaint)
-                            .lineLimit(1)
-                    }
+                    projectHeaderTitleBlock(card, focused: focused, quiet: quiet, showDevice: showDevice)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if card.isOffline {
                         Image(systemName: "icloud.slash")
                             .font(.system(size: 11.5, weight: .medium))
@@ -328,6 +309,72 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
             }
         }
         .accessibilityIdentifier("sidebar-card-\(card.key)")
+    }
+
+    @ViewBuilder
+    private func projectHeaderTitleBlock(
+        _ card: ProjectSidebarCard,
+        focused: Bool,
+        quiet: Bool,
+        showDevice: Bool
+    ) -> some View {
+        let hasDevice = showDevice && !card.deviceName.isEmpty
+        if let branch = card.inlineBranch {
+            // Keep branch icon + label atomic: drop both when the project title
+            // and device name already fill the header instead of leaving an
+            // orphan branch glyph with a zero-width label.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 6) {
+                    Text(card.title)
+                        .font(Theme.sans(13, weight: focused ? .semibold : .medium, relativeTo: .footnote))
+                        .foregroundStyle(quiet ? Theme.textMuted : Theme.text)
+                        .fixedSize(horizontal: true, vertical: false)
+                    HStack(spacing: 3) {
+                        LineIconView(.gitBranch, size: 10, color: Theme.textFaint)
+                        Text(branch)
+                            .font(Theme.sans(11, relativeTo: .caption2))
+                            .foregroundStyle(Theme.textFaint)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Spacer(minLength: 4)
+                    if hasDevice {
+                        Text(card.deviceName)
+                            .font(Theme.sans(10.5, relativeTo: .caption2))
+                            .foregroundStyle(Theme.textFaint)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(card.title)
+                        .font(Theme.sans(13, weight: focused ? .semibold : .medium, relativeTo: .footnote))
+                        .foregroundStyle(quiet ? Theme.textMuted : Theme.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    if hasDevice {
+                        Text(card.deviceName)
+                            .font(Theme.sans(10.5, relativeTo: .caption2))
+                            .foregroundStyle(Theme.textFaint)
+                            .lineLimit(1)
+                            .layoutPriority(-1)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 6) {
+                Text(card.title)
+                    .font(Theme.sans(13, weight: focused ? .semibold : .medium, relativeTo: .footnote))
+                    .foregroundStyle(quiet ? Theme.textMuted : Theme.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if hasDevice {
+                    Text(card.deviceName)
+                        .font(Theme.sans(10.5, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textFaint)
+                        .lineLimit(1)
+                        .layoutPriority(-1)
+                }
+            }
+        }
     }
 
     @ViewBuilder

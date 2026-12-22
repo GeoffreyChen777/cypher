@@ -176,3 +176,12 @@ extension EnvironmentValues {
     /// that have already applied it).
     @Entry var duoOcclusionInsets: OcclusionInsets = .zero
 }
+
+/// Geometry metrics captured by session/new-session views to size the inline
+/// `.principal` title cleanly on both standard iPhone horizontal bars and
+/// iPhone Duo's folded portrait Vertical Bar.
+struct SessionViewMetrics: Equatable, Sendable {
+    var width: CGFloat
+    var height: CGFloat
+    var trailingSafeArea: CGFloat
+}

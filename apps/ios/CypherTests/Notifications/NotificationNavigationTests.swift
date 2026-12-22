@@ -130,7 +130,8 @@ final class NotificationNavigationTests: XCTestCase {
         defer { controller.disconnect() }
         try await settle("scope bound") { controller.scope == scope }
 
-        let hosted = try HostedWindow(HomeView().environment(model).environment(\.horizontalSizeClass, .compact))
+        let hosted = try HostedWindow(
+            HomeView().frame(maxWidth: 440).environment(model).environment(\.horizontalSizeClass, .compact))
         defer { hosted.close() }
         let hostVC = hosted.host
         try await settle("home mounted") { navigationController(in: hostVC) != nil }
@@ -243,7 +244,8 @@ extension NotificationNavigationTests {
         defer { controller.disconnect() }
         try await settle("the deferred tap to complete on bind") { controller.pendingNavigation != nil }
         XCTAssertEqual(controller.pendingNavigation?.chatId, "chat-veil", "deferred tap completes on bind/refresh")
-        let hosted = try HostedWindow(HomeView().environment(model).environment(\.horizontalSizeClass, .compact))
+        let hosted = try HostedWindow(
+            HomeView().frame(maxWidth: 440).environment(model).environment(\.horizontalSizeClass, .compact))
         defer { hosted.close() }
         let hostVC = hosted.host
         try await settle("home mounted") { navigationController(in: hostVC) != nil }
@@ -292,7 +294,8 @@ extension NotificationNavigationTests {
         defer { controller.disconnect() }
         try await settle("scope bound") { controller.scope == scope }
 
-        let hosted = try HostedWindow(HomeView().environment(model).environment(\.horizontalSizeClass, .compact))
+        let hosted = try HostedWindow(
+            HomeView().frame(maxWidth: 440).environment(model).environment(\.horizontalSizeClass, .compact))
         defer { hosted.close() }
         let hostVC = hosted.host
         try await settle("home mounted") { navigationController(in: hostVC) != nil }
