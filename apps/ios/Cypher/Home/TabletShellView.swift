@@ -58,7 +58,7 @@ enum TabletGlassPanelStyle {
     }
 }
 
-/// Applies iOS Liquid Glass rounded-card chrome to a docked or drawer side panel.
+/// Applies native iOS Liquid Glass rounded-card chrome to a docked or drawer side panel.
 private struct FloatingGlassPanelModifier: ViewModifier {
     let isDrawer: Bool
     let cornerRadius: CGFloat?
@@ -67,41 +67,142 @@ private struct FloatingGlassPanelModifier: ViewModifier {
         if let cornerRadius {
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             styled(content: content, shape: shape)
-                .overlay {
-                    shape.strokeBorder(strokeColor, lineWidth: 0.5)
-                }
         } else {
             let shape = ConcentricRectangle(
                 corners: .concentric(minimum: .fixed(TabletGlassPanelStyle.minimumCornerRadius)),
                 isUniform: true)
             styled(content: content, shape: shape)
-                .overlay {
-                    shape.stroke(strokeColor, lineWidth: 0.5)
-                        .clipShape(shape)
-                }
         }
     }
 
     private func styled<S: Shape>(content: Content, shape: S) -> some View {
         content
             .clipShape(shape)
-            .glassEffect(
-                .regular.tint(Theme.surface.opacity(isDrawer ? 0.82 : 0.68)),
-                in: shape
-            )
+            .glassEffect(.regular, in: shape)
             .shadow(
-                color: Color.black.opacity(isDrawer ? 0.16 : 0.06),
-                radius: isDrawer ? 20 : 10,
+                color: Color.black.opacity(isDrawer ? 0.14 : 0),
+                radius: isDrawer ? 18 : 0,
                 x: 0,
-                y: isDrawer ? 5 : 2
+                y: isDrawer ? 4 : 0
             )
             .environment(\.hostedInGlassPanel, true)
     }
+}
 
-    private var strokeColor: Color {
-        Theme.adaptive(
-            light: Color.black.opacity(0.06),
-            dark: Color.white.opacity(0.11))
+/// Restrained atmospheric light field rendered strictly behind the docked left
+/// sidebar so native `.glassEffect(.regular)` refracts real tonal depth and
+/// specular edge highlights (mirroring how desktop macOS wallpaper shines
+/// behind the sidebar) while fading completely to `Theme.bg` before the center
+/// chat canvas begins.
+private struct SidebarAmbientBackdrop: View {
+    let workspaceHue: Double?
+    let width: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let palette = AmbientPalette(workspaceHue: workspaceHue, isDark: colorScheme == .dark)
+
+        ZStack {
+            MeshGradient(
+                width: 3,
+                height: 3,
+                points: [
+                    SIMD2(0.00, 0.00), SIMD2(0.58, 0.00), SIMD2(1.00, 0.00),
+                    SIMD2(0.00, 0.42), SIMD2(0.42, 0.56), SIMD2(1.00, 0.48),
+                    SIMD2(0.00, 1.00), SIMD2(0.54, 1.00), SIMD2(1.00, 1.00),
+                ],
+                colors: palette.meshColors
+            )
+
+            // Soft overlapping silk-like light pools tucked under the glass card
+            // so the Liquid Glass lens bends gentle tonal contours along its
+            // rounded corners without turning the outer bezel margin loud.
+            GeometryReader { proxy in
+                let w = proxy.size.width
+                let h = proxy.size.height
+
+                Ellipse()
+                    .fill(palette.upperPool)
+                    .frame(width: w * 1.05, height: h * 0.42)
+                    .rotationEffect(.degrees(-14))
+                    .offset(x: -w * 0.06, y: -h * 0.02)
+                    .blur(radius: 36)
+
+                Ellipse()
+                    .fill(palette.lowerPool)
+                    .frame(width: w * 1.02, height: h * 0.46)
+                    .rotationEffect(.degrees(18))
+                    .offset(x: -w * 0.04, y: h * 0.56)
+                    .blur(radius: 40)
+
+                Ellipse()
+                    .fill(palette.highlightRibbon)
+                    .frame(width: w * 0.88, height: h * 0.24)
+                    .rotationEffect(.degrees(-20))
+                    .offset(x: w * 0.08, y: h * 0.30)
+                    .blur(radius: 28)
+            }
+        }
+        .frame(width: max(0, width))
+        .frame(maxHeight: .infinity)
+        .mask {
+            LinearGradient(
+                stops: [
+                    .init(color: .white.opacity(0.55), location: 0.0),
+                    .init(color: .white, location: 0.08),
+                    .init(color: .white.opacity(0.96), location: 0.78),
+                    .init(color: .white.opacity(0.45), location: 0.92),
+                    .init(color: .clear, location: 1.0),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private struct AmbientPalette {
+        let meshColors: [Color]
+        let upperPool: Color
+        let lowerPool: Color
+        let highlightRibbon: Color
+
+        init(workspaceHue: Double?, isDark: Bool) {
+            let isTinted = workspaceHue != nil
+            let baseHue = Self.wrapHue(workspaceHue ?? 236)
+            let warmHue = Self.wrapHue(baseHue - 30)
+            let coolHue = Self.wrapHue(baseHue + 28)
+            let bg = isDark ? grey(0x12) : Color.white
+
+            if isDark {
+                let c = isTinted ? 0.078 : 0.024
+                meshColors = [
+                    oklch(0.27, c * 0.85, warmHue), oklch(0.21, c * 0.50, baseHue), bg,
+                    oklch(0.31, c * 1.00, baseHue), oklch(0.16, c * 0.35, coolHue), bg,
+                    oklch(0.26, c * 0.90, coolHue), oklch(0.21, c * 0.55, baseHue), bg,
+                ]
+                upperPool = oklch(0.34, c * 1.05, warmHue).opacity(isTinted ? 0.38 : 0.30)
+                lowerPool = oklch(0.31, c * 1.05, coolHue).opacity(isTinted ? 0.36 : 0.28)
+                highlightRibbon = oklch(0.48, c * 0.45, baseHue).opacity(isTinted ? 0.18 : 0.16)
+            } else {
+                let c = isTinted ? 0.056 : 0.020
+                meshColors = [
+                    oklch(0.88, c * 0.88, warmHue), oklch(0.94, c * 0.42, baseHue), bg,
+                    oklch(0.84, c * 1.05, baseHue), oklch(0.97, c * 0.25, coolHue), bg,
+                    oklch(0.86, c * 0.95, coolHue), oklch(0.92, c * 0.52, baseHue), bg,
+                ]
+                upperPool = oklch(0.81, c * 1.15, warmHue).opacity(isTinted ? 0.42 : 0.36)
+                lowerPool = oklch(0.82, c * 1.10, coolHue).opacity(isTinted ? 0.40 : 0.34)
+                highlightRibbon = Color.white.opacity(0.75)
+            }
+        }
+
+        private static func wrapHue(_ degrees: Double) -> Double {
+            let mod = degrees.truncatingRemainder(dividingBy: 360)
+            return mod < 0 ? mod + 360 : mod
+        }
     }
 }
 
@@ -142,6 +243,10 @@ struct TabletShellView<
     /// Extra occlusion clearance beyond `safeAreaInsets` (iOS 27.1+ Duo Vertical
     /// Bar / camera cutout). Always `.zero` on standard iPhone and iPad.
     var occlusionInsets: OcclusionInsets = .zero
+    /// Optional OKLCH hue (degrees) for the subtle atmospheric backdrop behind
+    /// the docked left sidebar (matches the active Workspace's colour, or nil
+    /// for a neutral studio mist in Sessions mode).
+    var sidebarAmbientHue: Double? = nil
     @ViewBuilder var sidebarHeader: SidebarHeader
     @ViewBuilder var sidebarContent: SidebarContent
     @ViewBuilder var canvas: Canvas
@@ -211,10 +316,22 @@ struct TabletShellView<
             .padding(.bottom, occlusionInsets.bottom)
             .padding(.trailing, occlusionInsets.trailing)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.bg.ignoresSafeArea())
+            .background {
+                ZStack(alignment: .leading) {
+                    Theme.bg
+                    if showsDockedLeft {
+                        SidebarAmbientBackdrop(
+                            workspaceHue: sidebarAmbientHue,
+                            width: occlusionInsets.leading + inset + liveTier.leftSidebarWidth + gap
+                        )
+                        .transition(.opacity)
+                    }
+                }
+                .ignoresSafeArea()
+            }
 
             if showsScrim {
-                Color.black.opacity(0.20)
+                Theme.adaptive(light: Color.black.opacity(0.14), dark: Color.black.opacity(0.28))
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -270,6 +387,7 @@ struct TabletShellView<
             concentricRadiusProbe
         }
         .animation(animateLayout && !reduceMotion ? Motion.resize : nil, value: layout)
+        .animation(animateLayout && !reduceMotion ? Motion.fadeQuick : nil, value: sidebarAmbientHue)
         .task {
             await Task.yield()
             animateLayout = true

@@ -195,7 +195,8 @@ struct HomeView: View {
             shell: shell,
             liveTier: tier,
             hasRightPanelContent: shell.rightDetailTarget != nil || inspector.shown,
-            occlusionInsets: occlusionInsets
+            occlusionInsets: occlusionInsets,
+            sidebarAmbientHue: mode == .workspaces ? BotStyle.hue(activeWorkspace?.color) : nil
         ) {
             tabletSidebarHeader
         } sidebarContent: {

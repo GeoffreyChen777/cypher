@@ -20,12 +20,20 @@ struct SidebarCardPlate: ViewModifier {
             .background {
                 if isFocused {
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(Theme.groupedRow)
+                        .fill(
+                            Theme.adaptive(
+                                light: Color.white.opacity(0.64),
+                                dark: Color.white.opacity(0.085))
+                        )
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .strokeBorder(Theme.border, lineWidth: 0.5)
+                                .strokeBorder(
+                                    Theme.adaptive(
+                                        light: Color.black.opacity(0.06),
+                                        dark: Color.white.opacity(0.10)),
+                                    lineWidth: 0.5)
                         )
-                        .shadow(color: Color.black.opacity(0.05), radius: 3, x: 0, y: 1)
+                        .shadow(color: Color.black.opacity(0.04), radius: 3, x: 0, y: 1)
                 }
             }
     }
