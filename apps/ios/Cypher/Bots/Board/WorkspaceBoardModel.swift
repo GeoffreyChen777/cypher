@@ -66,15 +66,65 @@ enum BoardShortList {
     }
 }
 
-/// The cards rendered in the tablet Workspace Mode left sidebar, in top-to-bottom
-/// desktop parity order (`board.rs`), plus the compact utility strip.
+/// Desktop `work.rs` `work_card` projection: running orchestrations (newest
+/// start first) + approved plans waiting to start (oldest decision first), then
+/// ended work (newest end first; rejected/cancelled plans hidden until expanded
+/// via `"N more"`). Plans still awaiting approval live in `Needs you`, never here.
+struct WorkspaceWorkCardSnapshot: Equatable {
+    let live: [BotWork]
+    let ended: [BotWork]
+    let hiddenCount: Int
+    let isExpanded: Bool
+
+    var isEmpty: Bool { live.isEmpty && ended.isEmpty && hiddenCount == 0 }
+
+    var toggleLabel: String? {
+        guard hiddenCount > 0 else { return nil }
+        return isExpanded ? "Show less" : "\(hiddenCount) more"
+    }
+
+    static func build(
+        _ items: [BotWork],
+        shortLimit: Int = BoardShortList.defaultShortLimit,
+        expanded: Bool
+    ) -> WorkspaceWorkCardSnapshot {
+        var running: [BotWork] = []
+        var waiting: [BotWork] = []
+        var ended: [BotWork] = []
+        for work in items {
+            switch work.state {
+            case .running:
+                running.append(work)
+            case .proposed:
+                if work.decision?.approve == true {
+                    waiting.append(work)
+                }
+            default:
+                ended.append(work)
+            }
+        }
+        running.sort { ($0.startedAt ?? $0.createdAt) > ($1.startedAt ?? $1.createdAt) }
+        waiting.sort { ($0.decision?.at ?? $0.createdAt) < ($1.decision?.at ?? $1.createdAt) }
+        ended.sort { ($0.endedAt ?? $0.createdAt) > ($1.endedAt ?? $1.createdAt) }
+
+        let shortEnded = Array(ended.filter { $0.state != .cancelled }.prefix(max(0, shortLimit)))
+        let hidden = max(0, ended.count - shortEnded.count)
+        return WorkspaceWorkCardSnapshot(
+            live: running + waiting,
+            ended: expanded ? ended : shortEnded,
+            hiddenCount: hidden,
+            isExpanded: expanded)
+    }
+}
+
+/// The five cards rendered in the tablet Workspace Mode left sidebar, in exact
+/// top-to-bottom desktop parity order (`crates/ui/src/shell/bots/board.rs`).
 enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
     case needs
     case work
     case routines
     case projects
     case connections
-    case utility
 
     /// Maps the currently open right-panel target to the sidebar card that owns
     /// it (`board.rs` `card_of`). Returns nil when the panel is closed or the
@@ -96,14 +146,14 @@ enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
         }
     }
 
-    /// Maps a `BotPage` to the sidebar card that owns it.
+    /// Maps a `BotPage` to the sidebar card that owns it (`board.rs` `card_of`).
     static func cardOf(page: BotPage) -> WorkspaceBoardCard? {
         switch page {
-        case .overview, .topic:
+        case .overview, .topic, .decisions, .memory, .memoryFile:
             return nil
         case .needsYou, .approval, .asking:
             return .needs
-        case .work, .workItem:
+        case .work, .workItem, .activity:
             return .work
         case .post(let entryId):
             return entryId.hasPrefix("routine-") ? .routines : .work
@@ -113,8 +163,6 @@ enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
             return .projects
         case .connections, .connection, .exchange, .connect:
             return .connections
-        case .activity, .memory, .memoryFile, .decisions:
-            return .utility
         }
     }
 

@@ -1,10 +1,10 @@
 // Desktop-parity Workspace Mode left sidebar for tablet/Duo tiers
-// (`crates/ui/src/shell/bots/board.rs` & `shortcuts.rs`): displays the active
-// workspace's live cards directly in the left sidebar (Needs you, Work,
-// Routines, Projects + workspace-started sessions, Connections, and a compact
-// utility strip) with in-place `N more` / `Show less` expansion, a subtle
-// neutral elevated plate on the card owning the open right-panel item, and a
-// pinned wrapping Shortcuts footer.
+// (`crates/ui/src/shell/bots/board.rs`, `needs.rs`, `work.rs`, `schedule.rs`,
+// `network.rs`, & `shortcuts.rs`): displays the active workspace's five live
+// cards directly in the left sidebar (Needs you, Work, Routines, Projects +
+// workspace-started sessions, Connections) with in-place `N more` / `Show less`
+// expansion, a subtle neutral elevated plate on the card owning the open
+// right-panel item, and a pinned wrapping Shortcuts footer.
 
 import SwiftUI
 
@@ -160,13 +160,15 @@ struct WorkspaceSidebarBoard: View {
     private func boardContent(bot: Bot, data: any WorkspaceData) -> some View {
         let notice = data.boardNotice(bot)
         let needRows = data.boardNeedRows(bot)
-        let workItems = data.work(of: bot.id)
+        let workSnapshot = WorkspaceWorkCardSnapshot.build(
+            data.work(of: bot.id),
+            expanded: expanded.contains("work"))
         let projects = data.boardProjects(bot)
         let shortcuts = data.shortcuts(of: bot.id)
 
-        var drawn = Set<WorkspaceBoardCard>([.routines, .connections, .utility])
+        var drawn = Set<WorkspaceBoardCard>([.routines, .connections])
         if !needRows.isEmpty { drawn.insert(.needs) }
-        if !workItems.isEmpty { drawn.insert(.work) }
+        if !workSnapshot.isEmpty { drawn.insert(.work) }
         if !projects.isEmpty { drawn.insert(.projects) }
 
         let activeTarget = shell.isRightPanelOpen ? shell.rightDetailTarget : nil
@@ -189,9 +191,9 @@ struct WorkspaceSidebarBoard: View {
                             activeTarget: activeTarget,
                             isFocused: focusedCard == .needs)
                     }
-                    if !workItems.isEmpty {
+                    if !workSnapshot.isEmpty {
                         workCard(
-                            items: workItems,
+                            snapshot: workSnapshot,
                             bot: bot,
                             activeTarget: activeTarget,
                             isFocused: focusedCard == .work)
@@ -213,10 +215,6 @@ struct WorkspaceSidebarBoard: View {
                         data: data,
                         activeTarget: activeTarget,
                         isFocused: focusedCard == .connections)
-                    utilityStrip(
-                        bot: bot,
-                        activeTarget: activeTarget,
-                        isFocused: focusedCard == .utility)
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
@@ -289,6 +287,7 @@ struct WorkspaceSidebarBoard: View {
         activeTarget: RightDetailTarget?,
         isFocused: Bool
     ) -> some View {
+        let isCollapsed = collapsed.contains(.needs)
         let isExpanded = expanded.contains("needs")
         let slice = BoardShortList.slice(
             rows,
@@ -297,49 +296,71 @@ struct WorkspaceSidebarBoard: View {
             isLive: { _ in false })
 
         return VStack(alignment: .leading, spacing: 2) {
-            Button {
-                toggle(.botPage(botId: bot.id, page: .needsYou))
-            } label: {
-                HStack(spacing: 6) {
-                    Text("Needs you")
-                        .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
-                        .foregroundStyle(Theme.text)
-                    Text("\(rows.count)")
-                        .font(Theme.sans(11.5, weight: .semibold, relativeTo: .caption))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.warning)
-                    Spacer(minLength: 4)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Theme.textFaint)
+            HStack(spacing: 6) {
+                Button {
+                    withAnimation(Motion.collapse) {
+                        if collapsed.remove(.needs) == nil {
+                            collapsed.insert(.needs)
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text("Needs you")
+                            .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
+                            .foregroundStyle(Theme.text)
+                        Text("\(rows.count)")
+                            .font(Theme.sans(11.5, weight: .medium, relativeTo: .caption))
+                            .monospacedDigit()
+                            .foregroundStyle(Theme.warning)
+                        Spacer(minLength: 4)
+                    }
+                    .frame(height: 32)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .hoverEffect(.highlight)
-            .accessibilityIdentifier("board-needs-header")
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("board-needs-header")
 
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(slice.visible) { row in
-                    needRow(row, bot: bot, activeTarget: activeTarget)
+                Button {
+                    toggle(.botPage(botId: bot.id, page: .needsYou))
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Theme.textFaint)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
-                if let label = slice.toggleLabel {
-                    SidebarMoreRow(
-                        label: label,
-                        leadingInset: Self.textColumnInset + 4,
-                        identifier: isExpanded ? "board-needs-less" : "board-needs-more"
-                    ) {
-                        toggleExpanded("needs")
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("Open Needs you")
+                .accessibilityIdentifier("board-needs-open")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+
+            if !isCollapsed {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(slice.visible) { row in
+                        needRow(row, bot: bot, activeTarget: activeTarget)
+                    }
+                    if let label = slice.toggleLabel {
+                        SidebarMoreRow(
+                            label: label,
+                            leadingInset: Self.textColumnInset + 4,
+                            identifier: isExpanded ? "board-needs-less" : "board-needs-more"
+                        ) {
+                            toggleExpanded("needs")
+                        }
                     }
                 }
+                .padding(.bottom, 6)
             }
-            .padding(.bottom, 6)
         }
         .sidebarCardPlate(isFocused: isFocused)
     }
 
+    /// Single-line Needs you row matching desktop `needs.rs` `render_needs_card`:
+    /// glyph + single-line title + quiet trailing time/status. Clicking opens the
+    /// item in the Right Detail Panel where decisions happen in place.
     private func needRow(
         _ row: BoardNeedRow,
         bot: Bot,
@@ -348,160 +369,56 @@ struct WorkspaceSidebarBoard: View {
         let settlingPage = BotPage.settling(row.item) ?? .needsYou
         let target = RightDetailTarget.botPage(botId: bot.id, page: settlingPage)
         let isSelected = activeTarget == target
-        let inlineDecisions = needDecisions(for: row)
+        let cornerText: String? =
+            if row.waiting {
+                BoardNeedRow.waitingForDevice
+            } else {
+                row.at.map { relativeTime($0) }
+            }
 
-        return HStack(alignment: .center, spacing: 6) {
-            Button {
-                toggle(target)
-            } label: {
-                HStack(alignment: .center, spacing: Self.rowMarkGap) {
-                    NeedGlyph(row: row)
-                        .frame(width: Self.rowMarkWidth)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(row.title)
-                            .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                            .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.88))
-                            .lineLimit(inlineDecisions.isEmpty ? 1 : 2)
-                            .multilineTextAlignment(.leading)
-                        if row.waiting {
-                            Text(BoardNeedRow.waitingForDevice)
-                                .font(Theme.sans(10.5, relativeTo: .caption2))
-                                .foregroundStyle(Theme.textFaint)
-                                .lineLimit(1)
-                        } else if !inlineDecisions.isEmpty, !row.sub.isEmpty {
-                            Text(row.sub)
-                                .font(Theme.sans(10.5, relativeTo: .caption2))
-                                .foregroundStyle(Theme.textMuted)
-                                .lineLimit(1)
-                        }
-                    }
+        return Button {
+            toggle(target)
+        } label: {
+            HStack(alignment: .center, spacing: Self.rowMarkGap) {
+                NeedGlyph(row: row)
+                    .frame(width: Self.rowMarkWidth)
+                Text(row.title)
+                    .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
+                    .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.84))
+                    .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    if inlineDecisions.isEmpty, let at = row.at {
-                        Text(relativeTime(at))
-                            .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
-                            .foregroundStyle(Theme.textFaint)
-                            .monospacedDigit()
-                            .fixedSize()
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if !inlineDecisions.isEmpty {
-                HStack(spacing: 4) {
-                    ForEach(inlineDecisions, id: \.identifier) { decision in
-                        Button {
-                            actions.run(decision.perform)
-                        } label: {
-                            Image(systemName: decision.symbol)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(decision.isDestructive ? Theme.danger : Theme.bg)
-                                .frame(width: 24, height: 24)
-                                .background(
-                                    decision.isDestructive ? Theme.text.opacity(0.06) : Theme.text,
-                                    in: Circle()
-                                )
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(actions.busy)
-                        .accessibilityLabel(decision.title)
-                        .accessibilityIdentifier(decision.identifier)
-                    }
+                if let cornerText {
+                    Text(cornerText)
+                        .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textFaint)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
             }
+            .padding(.horizontal, Self.rowHorizontalPad)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? Theme.text.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
-        .padding(.horizontal, Self.rowHorizontalPad)
-        .padding(.vertical, 6)
-        .background(
-            isSelected ? Theme.text.opacity(0.08) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-        )
-        .padding(.horizontal, 4)
+        .buttonStyle(.plain)
         .hoverEffect(.highlight)
-        .contextMenu {
-            ForEach(inlineDecisions, id: \.identifier) { decision in
-                Button(
-                    decision.title,
-                    systemImage: decision.symbol,
-                    role: decision.isDestructive ? .destructive : nil
-                ) {
-                    actions.run(decision.perform)
-                }
-            }
-        }
+        .padding(.horizontal, 4)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("need-\(row.id)")
-    }
-
-    private struct InlineNeedDecision {
-        let title: String
-        let symbol: String
-        let isDestructive: Bool
-        let identifier: String
-        let perform: @MainActor () async throws -> Void
-    }
-
-    private func needDecisions(for row: BoardNeedRow) -> [InlineNeedDecision] {
-        switch row.item {
-        case .approval(let id):
-            return [
-                InlineNeedDecision(
-                    title: "Decline",
-                    symbol: "xmark",
-                    isDestructive: true,
-                    identifier: "row-decline-\(row.id)"
-                ) {
-                    try await model.workspaceData().resolveApproval(approvalId: id, approve: false)
-                },
-                InlineNeedDecision(
-                    title: "Approve",
-                    symbol: "checkmark",
-                    isDestructive: false,
-                    identifier: "row-approve-\(row.id)"
-                ) {
-                    try await model.workspaceData().resolveApproval(approvalId: id, approve: true)
-                },
-            ]
-        case .plan(let id):
-            return [
-                InlineNeedDecision(
-                    title: "Reject",
-                    symbol: "xmark",
-                    isDestructive: true,
-                    identifier: "row-decline-\(row.id)"
-                ) {
-                    try await model.workspaceData().resolvePlan(workId: id, approve: false)
-                },
-                InlineNeedDecision(
-                    title: "Approve",
-                    symbol: "checkmark",
-                    isDestructive: false,
-                    identifier: "row-approve-\(row.id)"
-                ) {
-                    try await model.workspaceData().resolvePlan(workId: id, approve: true)
-                },
-            ]
-        default:
-            return []
-        }
     }
 
     // MARK: - Work card
 
     private func workCard(
-        items: [BotWork],
+        snapshot: WorkspaceWorkCardSnapshot,
         bot: Bot,
         activeTarget: RightDetailTarget?,
         isFocused: Bool
     ) -> some View {
         let isCollapsed = collapsed.contains(.work)
-        let isExpanded = expanded.contains("work")
-        let slice = BoardShortList.slice(
-            items,
-            shortLimit: BoardShortList.defaultShortLimit,
-            expanded: isExpanded,
-            isLive: \.isLive)
 
         return VStack(alignment: .leading, spacing: 2) {
             cardHeader(
@@ -518,14 +435,14 @@ struct WorkspaceSidebarBoard: View {
                 TimelineView(.everyMinute) { context in
                     let now = Int64(context.date.timeIntervalSince1970 * 1000)
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(slice.visible) { work in
+                        ForEach(snapshot.live + snapshot.ended) { work in
                             workRow(work, bot: bot, now: now, activeTarget: activeTarget)
                         }
-                        if let label = slice.toggleLabel {
+                        if let label = snapshot.toggleLabel {
                             SidebarMoreRow(
                                 label: label,
                                 leadingInset: Self.textColumnInset + 4,
-                                identifier: isExpanded ? "board-work-less" : "board-work-more"
+                                identifier: snapshot.isExpanded ? "board-work-less" : "board-work-more"
                             ) {
                                 toggleExpanded("work")
                             }
@@ -538,6 +455,9 @@ struct WorkspaceSidebarBoard: View {
         .sidebarCardPlate(isFocused: isFocused)
     }
 
+    /// Desktop-parity Work row (`work.rs` `running_row` / `settled_row`):
+    /// step progress is integrated directly into `WorkMark`'s `ProgressRing`
+    /// spinner with a single quiet step line underneath when running.
     private func workRow(
         _ work: BotWork,
         bot: Bot,
@@ -546,51 +466,39 @@ struct WorkspaceSidebarBoard: View {
     ) -> some View {
         let target = RightDetailTarget.botPage(botId: bot.id, page: .workItem(work.id))
         let isSelected = activeTarget == target
-        let cornerText: String
-        let cornerColor: Color
-        if work.state == .running {
-            cornerText = BotTime.span(now - (work.startedAt ?? work.createdAt))
-            cornerColor = Theme.textFaint
-        } else if work.phase == .awaiting {
-            cornerText = "approve"
-            cornerColor = Theme.warning
-        } else if work.state == .proposed {
-            cornerText = "waiting"
-            cornerColor = Theme.textFaint
-        } else {
-            cornerText = relativeTime(work.endedAt ?? work.createdAt)
-            cornerColor = Theme.textFaint
-        }
+        let cornerText: String =
+            if work.state == .running {
+                BotTime.span(now - (work.startedAt ?? work.createdAt))
+            } else if work.state == .proposed {
+                "waiting"
+            } else {
+                relativeTime(work.endedAt ?? work.createdAt)
+            }
 
         return Button {
             toggle(target)
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .center, spacing: Self.rowMarkGap) {
                     WorkMark(work: work)
                         .frame(width: Self.rowMarkWidth)
                     Text(singleLine(work.title))
                         .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.86))
+                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.84))
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Text(cornerText)
                         .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
-                        .foregroundStyle(cornerColor)
+                        .foregroundStyle(Theme.textFaint)
                         .monospacedDigit()
                         .fixedSize()
                 }
                 if work.state == .running {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(work.phase == .stopping ? "Stopping…" : work.currentStepLine)
-                            .font(Theme.sans(11, relativeTo: .caption2))
-                            .foregroundStyle(Theme.textMuted)
-                            .lineLimit(1)
-                        if work.steps.count > 1 {
-                            workStepProgressBar(work)
-                        }
-                    }
-                    .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
+                    Text(work.phase == .stopping ? "Stopping…" : work.currentStepLine)
+                        .font(Theme.sans(11, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textMuted.opacity(0.85))
+                        .lineLimit(1)
+                        .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
                 }
             }
             .padding(.horizontal, Self.rowHorizontalPad)
@@ -606,24 +514,6 @@ struct WorkspaceSidebarBoard: View {
         .padding(.horizontal, 4)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-work-\(work.id)")
-    }
-
-    private func workStepProgressBar(_ work: BotWork) -> some View {
-        let (done, total) = work.progress
-        let fraction = total > 0 ? min(max(Double(done) / Double(total), 0), 1) : 0
-        return GeometryReader { geo in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Theme.text.opacity(0.10))
-                if fraction > 0 {
-                    Capsule()
-                        .fill(work.asking ? Theme.warning : Theme.text.opacity(0.55))
-                        .frame(width: max(4, geo.size.width * fraction))
-                }
-            }
-        }
-        .frame(height: 2.5)
-        .accessibilityLabel("\(done) of \(total) steps done")
     }
 
     // MARK: - Routines card
@@ -649,68 +539,58 @@ struct WorkspaceSidebarBoard: View {
                 return state == .running || state == .starting
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                cardHeader(
-                    title: "Routines",
-                    card: .routines,
-                    isFocused: isFocused,
-                    isCollapsed: isCollapsed,
-                    canCollapse: !routines.isEmpty,
-                    identifier: "board-routines-header"
-                ) {
-                    Button {
-                        toggle(.botPage(botId: bot.id, page: .routineForm(routineId: nil)))
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Theme.textMuted)
-                            .frame(width: 24, height: 24)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .hoverEffect(.highlight)
-                    .accessibilityLabel("New routine")
-                    .accessibilityIdentifier("board-new-routine")
-                }
-
+            Group {
                 if routines.isEmpty {
-                    Button {
+                    emptyCardRow(
+                        title: "Routines",
+                        hint: "Add the first",
+                        isFocused: isFocused,
+                        identifier: "board-routines-empty"
+                    ) {
                         toggle(.botPage(botId: bot.id, page: .routineForm(routineId: nil)))
-                    } label: {
-                        HStack(spacing: Self.rowMarkGap) {
-                            Image(systemName: "clock")
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Theme.textFaint)
-                                .frame(width: Self.rowMarkWidth)
-                            Text("No routines yet")
-                                .font(Theme.sans(12, relativeTo: .caption))
-                                .foregroundStyle(Theme.textFaint)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.horizontal, Self.rowHorizontalPad)
-                        .padding(.vertical, 6)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .padding(.horizontal, 4)
-                    .padding(.bottom, 4)
-                    .accessibilityIdentifier("board-routines-empty")
-                } else if !isCollapsed {
+                } else {
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(slice.visible) { routine in
-                            routineRow(routine, bot: bot, now: now, activeTarget: activeTarget)
-                        }
-                        if let label = slice.toggleLabel {
-                            SidebarMoreRow(
-                                label: label,
-                                leadingInset: Self.textColumnInset + 4,
-                                identifier: isExpanded ? "board-routines-less" : "board-routines-more"
-                            ) {
-                                toggleExpanded("routines")
+                        cardHeader(
+                            title: "Routines",
+                            card: .routines,
+                            isFocused: isFocused,
+                            isCollapsed: isCollapsed,
+                            identifier: "board-routines-header"
+                        ) {
+                            Button {
+                                toggle(.botPage(botId: bot.id, page: .routineForm(routineId: nil)))
+                            } label: {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(Theme.textMuted)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .hoverEffect(.highlight)
+                            .accessibilityLabel("New routine")
+                            .accessibilityIdentifier("board-new-routine")
+                        }
+
+                        if !isCollapsed {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ForEach(slice.visible) { routine in
+                                    routineRow(routine, bot: bot, now: now, activeTarget: activeTarget)
+                                }
+                                if let label = slice.toggleLabel {
+                                    SidebarMoreRow(
+                                        label: label,
+                                        leadingInset: Self.textColumnInset + 4,
+                                        identifier: isExpanded ? "board-routines-less" : "board-routines-more"
+                                    ) {
+                                        toggleExpanded("routines")
+                                    }
+                                }
+                            }
+                            .padding(.bottom, 6)
                         }
                     }
-                    .padding(.bottom, 6)
                 }
             }
             .sidebarCardPlate(isFocused: isFocused)
@@ -821,7 +701,6 @@ struct WorkspaceSidebarBoard: View {
         let space = load.space
         let projectTarget = RightDetailTarget.botPage(botId: bot.id, page: .project(space.id))
         let projectSelected = activeTarget == projectTarget
-        let showRemoteHost = space.deviceId != bot.hostDeviceId
         let sessions = ProjectLoads.workspaceSessions(botId: bot.id, chats: model.allChats, spaceId: space.id)
         let key = "project-\(space.id)"
         let isExpanded = expanded.contains(key)
@@ -845,12 +724,6 @@ struct WorkspaceSidebarBoard: View {
                     .foregroundStyle(Theme.text)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if showRemoteHost {
-                    Text(model.deviceName(space.deviceId))
-                        .font(Theme.sans(10.5, relativeTo: .caption2))
-                        .foregroundStyle(Theme.textFaint)
-                        .lineLimit(1)
-                }
             }
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 6)
@@ -974,106 +847,97 @@ struct WorkspaceSidebarBoard: View {
             row.standing == .review || row.standing == .answering || row.standing == .asking
         }
 
-        return VStack(alignment: .leading, spacing: 2) {
-            cardHeader(
-                title: "Connections",
-                card: .connections,
-                isFocused: isFocused,
-                isCollapsed: isCollapsed,
-                canCollapse: !connRows.isEmpty || !invites.isEmpty,
-                identifier: "board-connections-header"
-            ) {
-                Button {
-                    toggle(.botPage(botId: bot.id, page: .connect))
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.textMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-                .accessibilityLabel("Connect a workspace")
-                .accessibilityIdentifier("board-connect")
-            }
-
+        return Group {
             if connRows.isEmpty && invites.isEmpty {
-                Button {
+                emptyCardRow(
+                    title: "Connections",
+                    hint: "Connect a workspace",
+                    isFocused: isFocused,
+                    identifier: "board-connections"
+                ) {
                     toggle(.botPage(botId: bot.id, page: .connect))
-                } label: {
-                    HStack(spacing: Self.rowMarkGap) {
-                        Image(systemName: "person.2")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Theme.textFaint)
-                            .frame(width: Self.rowMarkWidth)
-                        Text("Connect a workspace")
-                            .font(Theme.sans(12, relativeTo: .caption))
-                            .foregroundStyle(Theme.textFaint)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, Self.rowHorizontalPad)
-                    .padding(.vertical, 6)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, 4)
-                .padding(.bottom, 4)
-                .accessibilityIdentifier("board-connections")
-            } else if !isCollapsed {
+            } else {
                 VStack(alignment: .leading, spacing: 2) {
-                    ForEach(slice.visible) { row in
-                        connectionRow(row, bot: bot, activeTarget: activeTarget)
-                    }
-                    if let label = slice.toggleLabel {
-                        SidebarMoreRow(
-                            label: label,
-                            leadingInset: Self.textColumnInset + 4,
-                            identifier: isExpanded ? "board-connections-less" : "board-connections-more"
-                        ) {
-                            toggleExpanded("connections")
-                        }
-                    }
-                    if let soonest = invites.map(\.expiresAt).min() {
-                        let inviteTarget = RightDetailTarget.botPage(botId: bot.id, page: .connect)
-                        let inviteSelected = activeTarget == inviteTarget
+                    cardHeader(
+                        title: "Connections",
+                        card: .connections,
+                        isFocused: isFocused,
+                        isCollapsed: isCollapsed,
+                        identifier: "board-connections-header"
+                    ) {
                         Button {
-                            toggle(inviteTarget)
+                            toggle(.botPage(botId: bot.id, page: .connect))
                         } label: {
-                            HStack(spacing: Self.rowMarkGap) {
-                                Image(systemName: "key")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundStyle(Theme.textMuted)
-                                    .frame(width: Self.rowMarkWidth)
-                                Text(invites.count == 1 ? "Invite open" : "\(invites.count) invites open")
-                                    .font(
-                                        Theme.sans(
-                                            12.5, weight: inviteSelected ? .medium : .regular, relativeTo: .footnote)
-                                    )
-                                    .foregroundStyle(Theme.text.opacity(0.86))
-                                    .lineLimit(1)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                Text(inviteLeft(soonest))
-                                    .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
-                                    .foregroundStyle(Theme.textFaint)
-                                    .monospacedDigit()
-                                    .fixedSize()
-                            }
-                            .padding(.horizontal, Self.rowHorizontalPad)
-                            .padding(.vertical, 6)
-                            .background(
-                                inviteSelected ? Theme.text.opacity(0.08) : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            )
-                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            Image(systemName: "plus")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(Theme.textMuted)
+                                .frame(width: 24, height: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .hoverEffect(.highlight)
-                        .padding(.horizontal, 4)
-                        .accessibilityIdentifier("board-invites")
+                        .accessibilityLabel("Connect a workspace")
+                        .accessibilityIdentifier("board-connect")
+                    }
+
+                    if !isCollapsed {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(slice.visible) { row in
+                                connectionRow(row, bot: bot, activeTarget: activeTarget)
+                            }
+                            if let label = slice.toggleLabel {
+                                SidebarMoreRow(
+                                    label: label,
+                                    leadingInset: Self.textColumnInset + 4,
+                                    identifier: isExpanded ? "board-connections-less" : "board-connections-more"
+                                ) {
+                                    toggleExpanded("connections")
+                                }
+                            }
+                            if let soonest = invites.map(\.expiresAt).min() {
+                                let inviteTarget = RightDetailTarget.botPage(botId: bot.id, page: .connect)
+                                let inviteSelected = activeTarget == inviteTarget
+                                Button {
+                                    toggle(inviteTarget)
+                                } label: {
+                                    HStack(spacing: Self.rowMarkGap) {
+                                        Image(systemName: "key")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(Theme.textMuted)
+                                            .frame(width: Self.rowMarkWidth)
+                                        Text(invites.count == 1 ? "Invite open" : "\(invites.count) invites open")
+                                            .font(
+                                                Theme.sans(
+                                                    12.5, weight: inviteSelected ? .medium : .regular,
+                                                    relativeTo: .footnote)
+                                            )
+                                            .foregroundStyle(Theme.text.opacity(0.86))
+                                            .lineLimit(1)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        Text(inviteLeft(soonest))
+                                            .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+                                            .foregroundStyle(Theme.textFaint)
+                                            .monospacedDigit()
+                                            .fixedSize()
+                                    }
+                                    .padding(.horizontal, Self.rowHorizontalPad)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        inviteSelected ? Theme.text.opacity(0.08) : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                                .hoverEffect(.highlight)
+                                .padding(.horizontal, 4)
+                                .accessibilityIdentifier("board-invites")
+                            }
+                        }
+                        .padding(.bottom, 6)
                     }
                 }
-                .padding(.bottom, 6)
             }
         }
         .sidebarCardPlate(isFocused: isFocused)
@@ -1146,90 +1010,36 @@ struct WorkspaceSidebarBoard: View {
         .accessibilityIdentifier("board-connection-\(connection.id)")
     }
 
-    // MARK: - Compact utility strip
+    // MARK: - Card header & empty state
 
-    private func utilityStrip(
-        bot: Bot,
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
-    ) -> some View {
-        let activityTarget = RightDetailTarget.botPage(botId: bot.id, page: .activity)
-        let memoryTarget = RightDetailTarget.botPage(botId: bot.id, page: .memory(.workspace(botId: bot.id)))
-        let decisionsTarget = RightDetailTarget.botPage(botId: bot.id, page: .decisions(segmentId: nil))
-
-        let memoryActive: Bool = {
-            if case .botPage(let id, .memory) = activeTarget, id == bot.id { return true }
-            if case .botPage(let id, .memoryFile) = activeTarget, id == bot.id { return true }
-            return false
-        }()
-        let decisionsActive: Bool = {
-            if case .botPage(let id, .decisions) = activeTarget, id == bot.id { return true }
-            return false
-        }()
-
-        return HStack(spacing: 4) {
-            utilityButton(
-                title: "Activity",
-                symbol: "waveform.path.ecg",
-                selected: activeTarget == activityTarget,
-                identifier: "board-activity"
-            ) {
-                toggle(activityTarget)
-            }
-            utilityButton(
-                title: "Memory",
-                symbol: "book",
-                selected: memoryActive,
-                identifier: "board-memory"
-            ) {
-                toggle(memoryTarget)
-            }
-            utilityButton(
-                title: "Decisions",
-                symbol: "flag",
-                selected: decisionsActive,
-                identifier: "board-decisions"
-            ) {
-                toggle(decisionsTarget)
-            }
-        }
-        .padding(4)
-        .sidebarCardPlate(isFocused: isFocused)
-    }
-
-    private func utilityButton(
+    /// Single-line empty card header matching desktop `schedule.rs` ("Routines  Add the first")
+    /// and `network.rs` ("Connections  Connect a workspace").
+    private func emptyCardRow(
         title: String,
-        symbol: String,
-        selected: Bool,
+        hint: String,
+        isFocused: Bool,
         identifier: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(selected ? Theme.text : Theme.textMuted)
+            HStack(spacing: 7) {
                 Text(title)
-                    .font(Theme.sans(11.5, weight: selected ? .semibold : .medium, relativeTo: .caption))
-                    .foregroundStyle(selected ? Theme.text : Theme.textMuted)
+                    .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
+                    .foregroundStyle(Theme.text)
+                Text(hint)
+                    .font(Theme.sans(11.5, relativeTo: .caption))
+                    .foregroundStyle(Theme.textMuted.opacity(0.6))
                     .lineLimit(1)
+                Spacer(minLength: 4)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 6)
-            .padding(.horizontal, 6)
-            .background(
-                selected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
-        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier(identifier)
     }
-
-    // MARK: - Card header & empty state
 
     private func cardHeader<Accessory: View>(
         title: String,
@@ -1333,8 +1143,8 @@ private struct SidebarShortcutsFooter: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Shortcuts")
-                .font(Theme.sans(11.5, weight: .medium, relativeTo: .caption))
-                .foregroundStyle(Theme.textMuted)
+                .font(Theme.sans(12.5, weight: .medium, relativeTo: .footnote))
+                .foregroundStyle(Theme.text)
                 .padding(.horizontal, 4)
 
             WrappingFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {

@@ -431,10 +431,11 @@ final class ProjectSidebarGroupingTests: XCTestCase {
         XCTAssertEqual(
             WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .asking(chatId: "c1", workId: "w1"))), .needs)
 
-        // Work
+        // Work (includes Activity per desktop `board.rs` `card_of`)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .work)), .work)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .workItem("w1"))), .work)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .post(entryId: "work-e1"))), .work)
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .activity)), .work)
 
         // Routines
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .routines)), .routines)
@@ -453,15 +454,12 @@ final class ProjectSidebarGroupingTests: XCTestCase {
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .exchange("ex1"))), .connections)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .connect)), .connections)
 
-        // Utility strip (Activity, Memory, Decisions)
-        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .activity)), .utility)
-        XCTAssertEqual(
-            WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .memory(.workspace(botId: botId)))), .utility)
-        XCTAssertEqual(
+        // Chat-owned pages (Memory, Decisions) float no sidebar card per desktop `board.rs`
+        XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .memory(.workspace(botId: botId)))))
+        XCTAssertNil(
             WorkspaceBoardCard.cardOf(
-                .botPage(botId: botId, page: .memoryFile(.workspace(botId: botId), path: "MEMORY.md"))),
-            .utility)
-        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .decisions(segmentId: nil))), .utility)
+                .botPage(botId: botId, page: .memoryFile(.workspace(botId: botId), path: "MEMORY.md"))))
+        XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .decisions(segmentId: nil))))
 
         // Hidden threads resolve via threadKind
         XCTAssertEqual(
@@ -486,9 +484,51 @@ final class ProjectSidebarGroupingTests: XCTestCase {
         XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .topic("seg1"))))
 
         // focusedCard filters against drawn cards
-        let drawn: Set<WorkspaceBoardCard> = [.work, .routines, .connections, .utility]
+        let drawn: Set<WorkspaceBoardCard> = [.work, .routines, .connections]
         XCTAssertEqual(WorkspaceBoardCard.focusedCard(wanted: .work, drawn: drawn), .work)
         XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: .needs, drawn: drawn))
         XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: nil, drawn: drawn))
+    }
+
+    func testWorkCardSnapshotMatchesDesktopWorkRsRules() {
+        let awaiting = BotWork(
+            id: "w-await", botId: "bot-atlas", title: "Awaiting plan", state: .proposed,
+            chatId: "c1", createdAt: 100)
+        let waitingApproved = BotWork(
+            id: "w-wait", botId: "bot-atlas", title: "Approved waiting", state: .proposed,
+            chatId: "c1", createdAt: 110, decision: PlanDecision(approve: true, at: 120))
+        let running = BotWork(
+            id: "w-run", botId: "bot-atlas", title: "Running work", state: .running,
+            chatId: "c1", createdAt: 90, startedAt: 200)
+        let done1 = BotWork(
+            id: "w-d1", botId: "bot-atlas", title: "Done 1", state: .done,
+            chatId: "c1", createdAt: 50, endedAt: 500)
+        let done2 = BotWork(
+            id: "w-d2", botId: "bot-atlas", title: "Done 2", state: .failed,
+            chatId: "c1", createdAt: 40, endedAt: 400)
+        let done3 = BotWork(
+            id: "w-d3", botId: "bot-atlas", title: "Done 3", state: .stopped,
+            chatId: "c1", createdAt: 30, endedAt: 300)
+        let done4 = BotWork(
+            id: "w-d4", botId: "bot-atlas", title: "Done 4", state: .done,
+            chatId: "c1", createdAt: 20, endedAt: 200)
+        let cancelled = BotWork(
+            id: "w-cancel", botId: "bot-atlas", title: "Rejected plan", state: .cancelled,
+            chatId: "c1", createdAt: 10, endedAt: 600)
+
+        let items = [awaiting, waitingApproved, running, done1, done2, done3, done4, cancelled]
+
+        // Short view: awaiting plan excluded (lives in Needs you); cancelled hidden until expanded.
+        let short = WorkspaceWorkCardSnapshot.build(items, shortLimit: 3, expanded: false)
+        XCTAssertEqual(short.live.map(\.id), ["w-run", "w-wait"])
+        XCTAssertEqual(short.ended.map(\.id), ["w-d1", "w-d2", "w-d3"])
+        XCTAssertEqual(short.hiddenCount, 2)
+        XCTAssertEqual(short.toggleLabel, "2 more")
+
+        // Expanded view reveals all ended items including cancelled, newest end first.
+        let full = WorkspaceWorkCardSnapshot.build(items, shortLimit: 3, expanded: true)
+        XCTAssertEqual(full.live.map(\.id), ["w-run", "w-wait"])
+        XCTAssertEqual(full.ended.map(\.id), ["w-cancel", "w-d1", "w-d2", "w-d3", "w-d4"])
+        XCTAssertEqual(full.toggleLabel, "Show less")
     }
 }

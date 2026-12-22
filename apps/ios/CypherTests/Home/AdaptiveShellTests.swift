@@ -419,7 +419,7 @@ final class AdaptiveShellTests: XCTestCase {
 
         // History search is owned by the canvas header, so no sidebar card takes the focused plate.
         XCTAssertNil(WorkspaceBoardCard.cardOf(target))
-        let drawn: Set<WorkspaceBoardCard> = [.needs, .work, .routines, .projects, .connections, .utility]
+        let drawn: Set<WorkspaceBoardCard> = [.needs, .work, .routines, .projects, .connections]
         XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: WorkspaceBoardCard.cardOf(target), drawn: drawn))
 
         // Reveal bridge issues monotonically increasing tokens so repeating the same hit still fires.
