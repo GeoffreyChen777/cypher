@@ -282,11 +282,12 @@ struct TabletShellView<
 /// system vertical bar strip (directly below the clock and signal ring).
 /// Mounted at window-full-bleed scope in `HomeView` so it sits inside the
 /// trailing/leading vertical bar safe area cleanly across all tablet tiers.
-struct DuoVerticalRailOverlay: View {
+struct DuoVerticalRailOverlay<Footer: View>: View {
     let shell: TabletShellController
     let metrics: DuoVerticalRailMetrics
     let host: DuoVerticalRailHost
     var onQuickNewSession: (() -> Void)? = nil
+    @ViewBuilder var footer: Footer
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -343,9 +344,15 @@ struct DuoVerticalRailOverlay: View {
                         .accessibilityLabel("New Session")
                         .accessibilityIdentifier("duo-rail-new-session")
                     }
+
+                    Spacer(minLength: 12)
+
+                    footer
                 }
+                .frame(maxHeight: .infinity)
             }
             .padding(.top, metrics.contentTopY)
+            .padding(.bottom, 24)
             .padding(isLeading ? .leading : .trailing, edgeOffset)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("duo-vertical-rail")

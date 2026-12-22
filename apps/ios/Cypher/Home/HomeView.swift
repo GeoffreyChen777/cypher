@@ -164,7 +164,9 @@ struct HomeView: View {
                     onQuickNewSession: mode == .sessions
                         ? composeTarget.map { target in { open(.newSession(spaceId: target.id)) } }
                         : nil
-                )
+                ) {
+                    duoRailAccountMenu
+                }
                 .ignoresSafeArea()
             }
         }
@@ -264,7 +266,9 @@ struct HomeView: View {
                         .contentShape(Rectangle())
                         .hoverEffect(.highlight)
                 }
-                tabletAccountMenu
+                if !duoVerticalRail.isActive {
+                    tabletAccountMenu
+                }
             }
             .buttonStyle(.plain)
             .foregroundStyle(Theme.textMuted)
@@ -1034,6 +1038,28 @@ struct HomeView: View {
         .frame(width: 30, height: 30)
         .contentShape(Circle())
         .hoverEffect(.highlight)
+        .accessibilityLabel("Account")
+        .accessibilityIdentifier("account-menu")
+    }
+
+    private var duoRailAccountMenu: some View {
+        Menu {
+            accountMenuItems
+        } label: {
+            Group {
+                if let profile = model.profile {
+                    AccountAvatar(profile: profile, size: 36)
+                } else {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 20, weight: .regular))
+                        .foregroundStyle(Theme.text)
+                }
+            }
+            .frame(width: 46, height: 46)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Circle())
         .accessibilityLabel("Account")
         .accessibilityIdentifier("account-menu")
     }
