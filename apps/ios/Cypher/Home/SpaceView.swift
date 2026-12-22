@@ -7,6 +7,7 @@ import SwiftUI
 
 struct SpaceView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.tabletShell) private var tabletShell
     let spaceId: String
     @Binding var path: [Route]
     @State private var actions = SessionActions()
@@ -55,6 +56,11 @@ struct SpaceView: View {
         .navigationSubtitle(subtitle)
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
+            if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
+                ToolbarItem(placement: .topBarLeading) {
+                    SidebarToggleButton(shell: tabletShell)
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 SessionListMenu()
             }

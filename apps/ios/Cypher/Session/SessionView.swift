@@ -63,6 +63,8 @@ struct SessionView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     /// The iPad split view's columns, for making the inspector room.
     @Environment(\.splitColumns) private var splitColumns
+    /// Active tablet shell controller; nil on `.compactStack` and standalone windows.
+    @Environment(\.tabletShell) private var tabletShell
     /// Where the split layout shows this session's inspector.
     @Environment(\.detailInspector) private var detailInspector
     @State private var inspectorShown = false
@@ -200,6 +202,11 @@ struct SessionView: View {
 
     @ToolbarContentBuilder
     private func sessionToolbar(_ chat: Chat) -> some ToolbarContent {
+        if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
+            ToolbarItem(placement: .topBarLeading) {
+                SidebarToggleButton(shell: tabletShell)
+            }
+        }
         // Static, left-aligned session header — model/effort changes
         // moved into the composer's picker chips.
         // Static text belongs in the native title slot. Putting a
@@ -314,6 +321,11 @@ struct SessionView: View {
 
     @ToolbarContentBuilder
     private func workspaceToolbar(_ chat: Chat, bot: Bot) -> some ToolbarContent {
+        if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
+            ToolbarItem(placement: .topBarLeading) {
+                SidebarToggleButton(shell: tabletShell)
+            }
+        }
         ToolbarItem(placement: .principal) {
             WorkspaceTitle(
                 bot: bot, device: model.deviceName(bot.hostDeviceId),
@@ -732,9 +744,15 @@ struct SessionView: View {
             launch: applyWorkspaceLaunchSheet)
     }
 
-    // MARK: Inspector (iPad)
+    // MARK: Inspector (tablet & iPad)
 
-    private var docked: Bool { sizeClass == .regular }
+    /// Docked into the tablet shell's right panel (all non-compact tiers) or
+    /// standalone `SessionWindow`'s regular-width inspector; compact stack
+    /// keeps sheets.
+    private var docked: Bool {
+        if let tabletShell { return tabletShell.tier.isTabletShell }
+        return detailInspector != nil && sizeClass == .regular
+    }
 
     /// What the published panel depends on: republished when it changes.
     private var inspectorKey: String {

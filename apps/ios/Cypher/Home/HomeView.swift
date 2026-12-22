@@ -1,27 +1,26 @@
-// Home — the mobile shell, session-first: every session in one inset-grouped
-// list under time headings (Now, Today, Yesterday, …), one tap from launch.
-// The switch at the top left (HomeMode) shows the workspaces instead
-// (WorkspaceRows.swift), each list with its own search, title and New.
-// Project chips narrow it (a long press opens the project's own page,
-// SpaceView), search finds any session, archived ones included, and the view
-// menu (SessionListMenu) filters by device and time and picks the sort.
-// close=archive becomes swipe-to-archive.
+// Home — the mobile & tablet shell.
 //
-// In a regular-width window (iPad) the same list is the sidebar of a split
-// view: `path.first` is its selection and the detail column's root, and the
-// rest of `path` is the detail column's stack. One path for both layouts, so
-// the screens it routes to work unchanged and a window resized across the
-// size classes keeps its place.
+// On compact widths (`< 520pt`, iPhone and Duo folded outer), Home stays a fast
+// single-column `NavigationStack` with every session in one inset-grouped list
+// under time headings (Now, Today, Yesterday, …) and `HomeModeSwitch` at top
+// left.
+//
+// On tablet and unfolded foldable widths (`>= 520pt`, `.portraitOverlay`,
+// `.twoColumn`, `.threeColumn`), Home mounts `TabletShellView`: a desktop-
+// parity 3-zone shell (Left Sidebar with unified `ContextSwitcher`, Center Main
+// Canvas hosting `DetailColumn`, and Right Detail Panel) driven purely by
+// usable container width (`AdaptiveShellTier`). One `path` backs all tiers so
+// resizing across thresholds preserves navigation state.
 
 import SwiftUI
 
 struct HomeView: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var path: [Route] = []
-    @State private var columns: NavigationSplitViewVisibility = .all
-    /// The open session's Files, Changes and side chat (SessionInspector),
-    /// beside the split view.
+    /// Width-driven 3-zone shell state for non-compact tiers.
+    @State private var shell = TabletShellController()
+    /// The open session's Files, Changes, side chat, or workspace board,
+    /// rendered inside `TabletShellView`'s right zone on tablet tiers.
     @State private var inspector = DetailInspector()
     @State private var showNewSpace = false
     @State private var showNotifications = false
@@ -32,6 +31,11 @@ struct HomeView: View {
     @State private var showMemory = false
     /// Which list Home shows; kept across launches.
     @AppStorage(HomeMode.storageKey) private var mode: HomeMode = .sessions
+    /// Last workspace selected on tablet; kept across launches.
+    @AppStorage(HomeMode.lastWorkspaceStorageKey) private var lastWorkspaceId = ""
+    /// Last non-workspace route shown in Sessions mode on tablet so switching
+    /// back from a Workspace restores it when still available.
+    @State private var lastSessionRoute: Route?
     /// A workspace's settings (or a new one's, with a nil id).
     @State private var botSettings: BotSettingsTarget?
     /// A workspace the settings sheet created: opened once it's gone.
@@ -62,8 +66,10 @@ struct HomeView: View {
     @FocusState private var searchFocused: Bool
     /// The search field has scrolled away: the toolbar offers search instead.
     @State private var searchTucked = false
-    /// Bumped by the toolbar's search button: scroll back to the field.
+    /// Bumped by the toolbar's search button or ⌘F: scroll back to the field.
     @State private var searchRequests = 0
+    /// Defers search focus until a slide-over sidebar drawer finishes mounting.
+    @State private var pendingSearchFocus = false
 
     /// Registry rows a pending notification may be waiting on: the chat and
     /// its project id, and each workspace and its chat, so a late-hydrating
@@ -83,24 +89,135 @@ struct HomeView: View {
         }
     }
 
-    // `body` is split into layers (list → routing → lifecycle) so each
+    private var botsKey: String {
+        model.bots.map(\.id).joined(separator: "|")
+    }
+
+    /// True on `.portraitOverlay`, `.twoColumn`, and `.threeColumn`.
+    private var isTablet: Bool { shell.tier.isTabletShell }
+
+    /// The workspace currently represented in the tablet `ContextSwitcher`.
+    private var activeWorkspace: Bot? {
+        guard
+            let id = HomeMode.resolvedWorkspaceId(
+                pathRoot: path.first, persistedId: lastWorkspaceId, botIds: model.bots.map(\.id))
+        else { return nil }
+        return model.bot(id: id)
+    }
+
+    // `body` is split into layers (shell → sheets → lifecycle) so each
     // type-checks on its own: as one expression it timed out on CI's older
     // Xcode ("unable to type-check this expression in reasonable time").
     var body: some View {
-        Group {
-            if split {
-                splitLayout
-            } else {
-                NavigationStack(path: $path) {
-                    home
-                        .navigationDestination(for: Route.self) { RouteDestination(route: $0, path: $path) }
-                        .background(NavigationProbeView(probe: navigation))
+        withLifecycle
+            .focusedSceneValue(\.homeCommands, commands)
+    }
+
+    private var measuredShell: some View {
+        GeometryReader { proxy in
+            let tier = AdaptiveShellTier(usableWidth: proxy.size.width)
+            Group {
+                if tier.isTabletShell {
+                    tabletLayout(tier: tier)
+                } else {
+                    compactLayout
                 }
             }
+            .environment(\.adaptiveShellTier, tier)
+            .onChange(of: proxy.size.width, initial: true) { _, width in
+                shell.update(usableWidth: width)
+            }
+            .onChange(of: tier) { oldTier, newTier in
+                handleTierChange(from: oldTier, to: newTier)
+            }
+            .onAppear {
+                shell.update(usableWidth: proxy.size.width)
+                shell.onRightPanelClosed = {
+                    if inspector.shown { inspector.hide() }
+                }
+                applyLaunch(tier: tier)
+            }
         }
-        // The probe holds the other layout's stack until it re-captures.
-        .onChange(of: split) { _, _ in navigation.controller = nil }
-        .focusedSceneValue(\.homeCommands, commands)
+    }
+
+    private var compactLayout: some View {
+        NavigationStack(path: $path) {
+            sessionList(isTablet: false)
+                .navigationTitle(mode.title)
+                .navigationSubtitle(subtitle)
+                .navigationBarTitleDisplayMode(.large)
+                .toolbar { homeToolbar }
+                .navigationDestination(for: Route.self) { RouteDestination(route: $0, path: $path) }
+                .background(NavigationProbeView(probe: navigation))
+        }
+    }
+
+    private func tabletLayout(tier: AdaptiveShellTier) -> some View {
+        TabletShellView(
+            shell: shell,
+            liveTier: tier,
+            hasRightPanelContent: inspector.shown
+        ) {
+            tabletSidebarHeader
+        } sidebarContent: {
+            sessionList(isTablet: true)
+                .environment(\.sidebarRouting, SidebarRouting(selected: path.first, open: openFromSidebar))
+        } canvas: {
+            DetailColumn(path: $path, probe: navigation, inspectorHost: inspector) {
+                detailPlaceholder
+            }
+        } rightPanel: {
+            if let content = inspector.content {
+                content
+            }
+        }
+        .environment(\.tabletShell, shell)
+        .onAppear {
+            if inspector.shown {
+                shell.setRightPanelOpen(true)
+            }
+        }
+    }
+
+    private var tabletSidebarHeader: some View {
+        HStack(spacing: 6) {
+            ContextSwitcher(
+                mode: mode,
+                activeWorkspace: activeWorkspace,
+                onSelectSessions: selectSessionsContext,
+                onSelectWorkspace: selectWorkspaceContext,
+                onNewWorkspace: {
+                    shell.closeLeftDrawer()
+                    botSettings = BotSettingsTarget(botId: nil)
+                })
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                if mode == .sessions {
+                    SessionListMenu(showsDevice: true)
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                        .hoverEffect(.highlight)
+                    composeMenu
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                        .hoverEffect(.highlight)
+                } else {
+                    newWorkspaceButton
+                        .font(.system(size: 15, weight: .medium))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                        .hoverEffect(.highlight)
+                }
+                tabletAccountMenu
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.textMuted)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(minHeight: 52)
     }
 
     // MARK: Keyboard commands
@@ -115,11 +232,12 @@ struct HomeView: View {
 
     /// ⌘F: back to the list's search field, focused.
     private func search() {
-        if split {
-            if columns == .detailOnly { columns = .all }
+        if isTablet {
+            shell.openLeftSidebar()
         } else if !path.isEmpty {
             path = []
         }
+        pendingSearchFocus = true
         searchRequests += 1
     }
 
@@ -132,7 +250,7 @@ struct HomeView: View {
         ).flatMap(\.chats)
         guard !chats.isEmpty else { return }
         let current: String? = {
-            if case .chat(let id) = split ? path.first : path.last { return id }
+            if case .chat(let id) = isTablet ? path.first : path.last { return id }
             return nil
         }()
         let target: Int
@@ -142,44 +260,38 @@ struct HomeView: View {
             target = delta > 0 ? 0 : chats.count - 1
         }
         let route = Route.chat(chats[target].id)
-        if path != [route] { path = [route] }
-    }
-
-    /// A regular-width window: sidebar and detail side by side.
-    private var split: Bool { sizeClass == .regular }
-
-    private var splitLayout: some View {
-        NavigationSplitView(columnVisibility: $columns) {
-            home
-                .environment(\.sidebarRouting, SidebarRouting(selected: path.first, open: open))
-                .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 420)
-        } detail: {
-            DetailColumn(path: $path, columns: $columns, probe: navigation, inspectorHost: inspector) {
-                detailPlaceholder
-            }
+        if isTablet {
+            mode = .sessions
+            lastSessionRoute = route
         }
-        .navigationSplitViewStyle(.balanced)
-        // Outside the split view: inside a column, the panel's own stack
-        // would push onto the column's (see DetailColumn).
-        .presentsDetailInspector(inspector)
+        if path != [route] { path = [route] }
     }
 
     /// The detail column with nothing selected.
     @ViewBuilder private var detailPlaceholder: some View {
-        if mode == .workspaces {
-            ContentUnavailableView {
-                Label("No Workspace Selected", systemImage: HomeMode.workspaces.symbol)
-            } description: {
-                Text("Pick a workspace from the list, or create a new one.")
-            } actions: {
-                Button("New Workspace") { botSettings = BotSettingsTarget(botId: nil) }
-                    .buttonStyle(.glass)
-                    .disabled(model.devices.isEmpty)
+        Group {
+            if mode == .workspaces {
+                ContentUnavailableView {
+                    Label("No Workspace Selected", systemImage: HomeMode.workspaces.symbol)
+                } description: {
+                    Text("Pick a workspace from the list, or create a new one.")
+                } actions: {
+                    Button("New Workspace") { botSettings = BotSettingsTarget(botId: nil) }
+                        .buttonStyle(.glass)
+                        .disabled(model.devices.isEmpty)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Theme.bg.ignoresSafeArea())
+            } else {
+                sessionPlaceholder
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.bg.ignoresSafeArea())
-        } else {
-            sessionPlaceholder
+        }
+        .toolbar {
+            if shell.tier.isTabletShell {
+                ToolbarItem(placement: .topBarLeading) {
+                    SidebarToggleButton(shell: shell)
+                }
+            }
         }
     }
 
@@ -198,23 +310,162 @@ struct HomeView: View {
         .background(Theme.bg.ignoresSafeArea())
     }
 
-    /// Open a route from Home: pushed on the phone, the detail column's new
-    /// root in the split layout (as the desktop sidebar replaces the tab).
+    /// Open a route from Home: pushed on compact phones, the center canvas's
+    /// new root on tablet tiers (as the desktop sidebar replaces the tab).
     private func open(_ route: Route) {
-        if split {
+        if isTablet {
+            switch route {
+            case .bot(let id):
+                mode = .workspaces
+                lastWorkspaceId = id
+            case .chat, .space:
+                mode = .sessions
+                lastSessionRoute = route
+            case .newSession, .quickChat:
+                mode = .sessions
+            }
             path = [route]
+            if shell.isLeftSidebarDrawer {
+                shell.closeLeftDrawer()
+            }
         } else {
             path.append(route)
         }
     }
 
-    /// The list with its routing, sheets and lifecycle: the whole screen on
-    /// the phone, the sidebar in the split layout.
-    private var home: some View {
-        routedList
+    private func openFromSidebar(_ route: Route) {
+        open(route)
+    }
+
+    private func selectSessionsContext() {
+        mode = .sessions
+        if case .bot = path.first {
+            if let restored = validSessionRoute(lastSessionRoute) {
+                path = [restored]
+            } else {
+                path = []
+            }
+        }
+    }
+
+    private func selectWorkspaceContext(_ bot: Bot) {
+        mode = .workspaces
+        lastWorkspaceId = bot.id
+        path = [.bot(bot.id)]
+        if shell.isLeftSidebarDrawer {
+            shell.closeLeftDrawer()
+        }
+    }
+
+    private func selectDefaultWorkspaceIfNeeded() {
+        guard
+            let id = HomeMode.resolvedWorkspaceId(
+                pathRoot: path.first, persistedId: lastWorkspaceId, botIds: model.bots.map(\.id))
+        else { return }
+        lastWorkspaceId = id
+        if path.first != .bot(id) {
+            path = [.bot(id)]
+        }
+    }
+
+    private func validSessionRoute(_ route: Route?) -> Route? {
+        switch route {
+        case .chat(let id):
+            return model.chat(id: id) != nil ? .chat(id) : nil
+        case .space(let id):
+            return model.spaces.contains { $0.id == id } ? .space(id) : nil
+        default:
+            return nil
+        }
+    }
+
+    private func handleTierChange(from oldTier: AdaptiveShellTier, to newTier: AdaptiveShellTier) {
+        if oldTier.isTabletShell != newTier.isTabletShell {
+            navigation.controller = nil
+        }
+        guard !oldTier.isTabletShell, newTier.isTabletShell else { return }
+        switch path.first {
+        case .bot(let id):
+            mode = .workspaces
+            lastWorkspaceId = id
+        case .chat, .space:
+            mode = .sessions
+            lastSessionRoute = path.first
+        case nil:
+            if mode == .workspaces {
+                selectDefaultWorkspaceIfNeeded()
+            }
+        default:
+            break
+        }
+    }
+
+    private func applyLaunch(tier: AdaptiveShellTier) {
+        model.notifications.viewing(viewedChat(path.last))
+        if let route = model.launchRoute {
+            model.launchRoute = nil
+            // Push the whole stack atomically — appending from a child's
+            // onAppear mid-transition gets dropped by NavigationStack.
+            if case .space(let id) = route, model.launchSheet == "newsession" {
+                model.launchSheet = nil
+                path = [route, .newSession(spaceId: id)]
+            } else {
+                path = [route]
+            }
+            if tier.isTabletShell {
+                switch route {
+                case .bot(let id):
+                    mode = .workspaces
+                    lastWorkspaceId = id
+                case .chat, .space:
+                    mode = .sessions
+                    lastSessionRoute = route
+                default:
+                    mode = .sessions
+                }
+            }
+        } else if tier.isTabletShell, mode == .workspaces, path.isEmpty {
+            selectDefaultWorkspaceIfNeeded()
+        }
+        if model.launchSheet == "newspace" {
+            model.launchSheet = nil
+            showNewSpace = true
+        }
+        applyWorkspaceLaunchSheet()
+    }
+
+    /// Lifecycle, notifications, preloading, and inspector synchronization
+    /// shared across compact and tablet tiers.
+    private var withLifecycle: some View {
+        withSheets
             .onChange(of: path) { _, route in
                 lastPathChangeAt = Date().timeIntervalSinceReferenceDate
                 model.notifications.viewing(viewedChat(route.last))
+                switch route.first {
+                case .bot(let id):
+                    lastWorkspaceId = id
+                case .chat, .space:
+                    lastSessionRoute = route.first
+                default:
+                    break
+                }
+            }
+            // Each list starts from its own top, unsearched; entering Workspace
+            // mode on tablet opens the persisted or first workspace right away.
+            .onChange(of: mode) { _, newMode in
+                query = ""
+                searchFocused = false
+                if isTablet, newMode == .workspaces {
+                    selectDefaultWorkspaceIfNeeded()
+                }
+            }
+            .onChange(of: botsKey) { _, _ in
+                if isTablet, mode == .workspaces, path.isEmpty {
+                    selectDefaultWorkspaceIfNeeded()
+                }
+            }
+            .onChange(of: inspector.shown) { _, shown in
+                shell.setRightPanelOpen(shown)
             }
             // Notification taps navigate from `onChange`, NOT a `.task` on
             // this root: `.task` is cancelled while a pushed session covers
@@ -237,28 +488,9 @@ struct HomeView: View {
             .task(id: preloadKey) {
                 model.preloadSessions()
             }
-            .onAppear {
-                model.notifications.viewing(viewedChat(path.last))
-                if let route = model.launchRoute {
-                    model.launchRoute = nil
-                    // Push the whole stack atomically — appending from a child's
-                    // onAppear mid-transition gets dropped by NavigationStack.
-                    if case .space(let id) = route, model.launchSheet == "newsession" {
-                        model.launchSheet = nil
-                        path = [route, .newSession(spaceId: id)]
-                    } else {
-                        path = [route]
-                    }
-                }
-                if model.launchSheet == "newspace" {
-                    model.launchSheet = nil
-                    showNewSpace = true
-                }
-                applyWorkspaceLaunchSheet()
-            }
     }
 
-    private var sessionList: some View {
+    private func sessionList(isTablet: Bool) -> some View {
         let options = effectiveOptions
         let chats = listedChats(options)
         let sections = options.sections(
@@ -271,9 +503,6 @@ struct HomeView: View {
         }()
         return ScrollViewReader { proxy in
             List {
-                if split {
-                    splitTitle
-                }
                 if !isEmpty {
                     // A row in the list, not `.searchable`: the system
                     // drawer on iOS 26 starts hidden (pull down to show), and
@@ -296,61 +525,40 @@ struct HomeView: View {
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top > Self.searchTuckOffset
             } action: { _, tucked in
-                withAnimation(Motion.fadeQuick) { searchTucked = tucked }
+                if !isTablet {
+                    withAnimation(Motion.fadeQuick) { searchTucked = tucked }
+                }
             }
             .onChange(of: searchRequests) { _, _ in
-                withAnimation { proxy.scrollTo(Self.searchRowId, anchor: .top) }
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(350))
-                    searchFocused = true
+                focusSearch(proxy: proxy)
+            }
+            .onAppear {
+                if pendingSearchFocus {
+                    focusSearch(proxy: proxy)
                 }
             }
         }
         .scrollDismissesKeyboard(.immediately)
         .sessionActionPrompts(actions)
         .listStyle(.insetGrouped)
+        .contentMargins(.top, isTablet ? 8 : nil, for: .scrollContent)
         .scrollContentBackground(.hidden)
         .background(Theme.surface.ignoresSafeArea())
         .overlay {
             if isEmpty { emptyState }
         }
-        .navigationTitle(mode.title)
-        // The split sidebar's list carries its summary (`splitTitle`).
-        .navigationSubtitle(split ? "" : subtitle)
-        // Each list starts from its own top, unsearched.
-        .onChange(of: mode) {
-            query = ""
-            searchFocused = false
+    }
+
+    private func focusSearch(proxy: ScrollViewProxy) {
+        pendingSearchFocus = false
+        withAnimation { proxy.scrollTo(Self.searchRowId, anchor: .top) }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            searchFocused = true
         }
-        .navigationBarTitleDisplayMode(.large)
     }
 
     private static let searchRowId = "home-search-row"
-
-    /// The split sidebar's title and summary, where the phone's large title
-    /// sits: its bar is full of buttons.
-    private var splitTitle: some View {
-        // A header, not a row: a cell masks its content to the section's
-        // rounded corners, which cut into the summary's first character.
-        Section {
-        } header: {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(mode.title)
-                    .font(Theme.sans(28, weight: .bold, relativeTo: .largeTitle))
-                    .foregroundStyle(Theme.text)
-                    .accessibilityAddTraits(.isHeader)
-                Text(subtitle)
-                    .font(Theme.sans(13, relativeTo: .subheadline))
-                    .foregroundStyle(Theme.textMuted)
-                    .lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .listRowInsets(EdgeInsets())
-            .textCase(nil)
-        }
-        .listSectionSpacing(.compact)
-    }
     /// About the field's height: past it, the field is under the bar.
     private static let searchTuckOffset: CGFloat = 40
 
@@ -426,9 +634,8 @@ struct HomeView: View {
         .onTapGesture { searchFocused = true }
     }
 
-    private var routedList: some View {
-        sessionList
-            .toolbar { homeToolbar }
+    private var withSheets: some View {
+        measuredShell
             .sheet(isPresented: $showNewSpace) {
                 // A new project is for a new session: start one there, and
                 // narrow the list to it for the way back.
@@ -468,9 +675,12 @@ struct HomeView: View {
                 Task { @MainActor in
                     do {
                         try await model.workspaceData().deleteBot(botId: bot.id)
-                        // Leave its screen only once it's gone (iPad keeps
-                        // it open as the detail).
+                        // Leave its screen only once it's gone (tablet keeps
+                        // it open as the canvas root).
                         if let ix = path.firstIndex(of: .bot(bot.id)) { path = Array(path.prefix(ix)) }
+                        if isTablet, mode == .workspaces, path.isEmpty {
+                            selectDefaultWorkspaceIfNeeded()
+                        }
                     } catch {
                         botError = error.localizedDescription
                     }
@@ -495,11 +705,6 @@ struct HomeView: View {
             ToolbarItem(placement: .topBarLeading) {
                 SessionListMenu(showsDevice: true)
             }
-        }
-        // The split sidebar's bar has no room left for its inline title
-        // beside five buttons: the list heads itself instead (`splitTitle`).
-        if split {
-            ToolbarItem(placement: .principal) { Color.clear.frame(width: 1, height: 1) }
         }
         // The search field scrolled away: search from here instead. Tinted
         // while a search is narrowing the list.
@@ -579,8 +784,23 @@ struct HomeView: View {
                 return
             }
             if let target = model.data?.notificationTarget(pending) {
-                let route = SessionNavigation.openingNotification(route: target.route, in: path, split: split)
+                let route = SessionNavigation.openingNotification(route: target.route, in: path, split: isTablet)
                 model.notifications.pendingNavigation = nil
+                if isTablet {
+                    switch target.route {
+                    case .bot(let botId):
+                        mode = .workspaces
+                        lastWorkspaceId = botId
+                    case .chat where route.first == target.route:
+                        mode = .sessions
+                        lastSessionRoute = target.route
+                    default:
+                        break
+                    }
+                    if shell.isLeftSidebarDrawer {
+                        shell.closeLeftDrawer()
+                    }
+                }
                 if route != path { path = route }
                 model.notifications.viewing(target.chatId)
                 // The workspace's screen opens its board at the item once
@@ -637,30 +857,34 @@ struct HomeView: View {
 
     // MARK: Chrome
 
+    @ViewBuilder private var accountMenuItems: some View {
+        if let profile = model.profile, model.demo == nil {
+            // Who's signed in, as the desktop's account menu heads it.
+            Section {
+                Text(profile.name ?? profile.email ?? "Signed in")
+                if profile.name != nil, let email = profile.email { Text(email) }
+            }
+        }
+        if model.demo != nil {
+            Text("Demo mode")
+        }
+        AppearancePicker()
+        Button("Notifications") { showNotifications = true }
+        Button("Permissions") { showPermissions = true }
+            .disabled(model.devices.isEmpty)
+        Button("Providers") { showProviders = true }
+            .disabled(model.devices.isEmpty)
+        Button("Paired devices") { showPairing = true }
+            .disabled(model.config?.trust == nil)
+        Button("Encryption") { showEncryption = true }
+            .disabled(model.config?.e2e == nil && model.demo == nil)
+        Button("Memory") { showMemory = true }
+        Button("Sign out", role: .destructive) { model.signOut() }
+    }
+
     private var accountMenu: some View {
         Menu {
-            if let profile = model.profile, model.demo == nil {
-                // Who's signed in, as the desktop's account menu heads it.
-                Section {
-                    Text(profile.name ?? profile.email ?? "Signed in")
-                    if profile.name != nil, let email = profile.email { Text(email) }
-                }
-            }
-            if model.demo != nil {
-                Text("Demo mode")
-            }
-            AppearancePicker()
-            Button("Notifications") { showNotifications = true }
-            Button("Permissions") { showPermissions = true }
-                .disabled(model.devices.isEmpty)
-            Button("Providers") { showProviders = true }
-                .disabled(model.devices.isEmpty)
-            Button("Paired devices") { showPairing = true }
-                .disabled(model.config?.trust == nil)
-            Button("Encryption") { showEncryption = true }
-                .disabled(model.config?.e2e == nil && model.demo == nil)
-            Button("Memory") { showMemory = true }
-            Button("Sign out", role: .destructive) { model.signOut() }
+            accountMenuItems
         } label: {
             if let profile = model.profile {
                 AccountAvatar(profile: profile)
@@ -669,6 +893,24 @@ struct HomeView: View {
             }
         }
         .accessibilityLabel("Account")
+    }
+
+    private var tabletAccountMenu: some View {
+        Menu {
+            accountMenuItems
+        } label: {
+            if let profile = model.profile {
+                AccountAvatar(profile: profile, size: 26)
+            } else {
+                Image(systemName: "person.crop.circle")
+                    .font(.system(size: 18, weight: .regular))
+            }
+        }
+        .frame(width: 30, height: 30)
+        .contentShape(Circle())
+        .hoverEffect(.highlight)
+        .accessibilityLabel("Account")
+        .accessibilityIdentifier("account-menu")
     }
 
     /// New: a session in the chosen project (else the latest session's),

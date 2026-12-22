@@ -15,6 +15,8 @@ struct NewSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// The iPad split view's columns: the title clears the sidebar button.
     @Environment(\.splitColumns) private var splitColumns
+    /// Active tablet shell controller; nil on `.compactStack` and standalone windows.
+    @Environment(\.tabletShell) private var tabletShell
     let spaceId: String
     @Binding var path: [Route]
     /// Set for a quick chat: the device it runs on, no project.
@@ -199,6 +201,11 @@ struct NewSessionView: View {
 
     @ToolbarContentBuilder
     private var titleToolbar: some ToolbarContent {
+        if let tabletShell, tabletShell.tier.isTabletShell, path.count <= 1 {
+            ToolbarItem(placement: .topBarLeading) {
+                SidebarToggleButton(shell: tabletShell)
+            }
+        }
         ToolbarItem(placement: .principal) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(quickDeviceId == nil ? "New session" : "Quick chat")
