@@ -40,11 +40,21 @@ struct DetailColumn<Placeholder: View>: View {
     @ViewBuilder var placeholder: Placeholder
 
     @State private var ownInspector = DetailInspector()
+    @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
+
+    private var hidesSystemNavBar: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
 
     var body: some View {
         NavigationStack(path: pushed) {
             root
-                .navigationDestination(for: Route.self) { RouteDestination(route: $0, path: $path) }
+                .toolbar(hidesSystemNavBar ? .hidden : .automatic, for: .navigationBar)
+                .navigationDestination(for: Route.self) { route in
+                    RouteDestination(route: route, path: $path)
+                        .toolbar(hidesSystemNavBar ? .hidden : .automatic, for: .navigationBar)
+                }
                 .background {
                     if let probe { NavigationProbeView(probe: probe) }
                 }

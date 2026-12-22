@@ -9,6 +9,9 @@ import SwiftUI
 struct RoutineFormPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
+    @Environment(\.rightPanelIsSubpage) private var isSubpage
     let botId: String
     /// nil: a new routine.
     let routineId: String?
@@ -37,37 +40,60 @@ struct RoutineFormPage: View {
                 .task(id: deviceId(bot)) { await loadModels(deviceId(bot)) }
         } else {
             BotEmptyState(symbol: "questionmark.square.dashed", title: "Workspace deleted")
+                .rightPanelFallbackChrome(
+                    title: isNew ? "New routine" : "Edit routine", symbol: "clock.arrow.circlepath")
         }
     }
 
     private var isNew: Bool { routineId == nil }
 
     private func form(_ bot: Bot) -> some View {
-        Form {
-            whatSection
-            whenSection
-            placeSection(bot)
-            if draft.spaceId == nil {
-                permissionsSection(bot)
-            } else {
-                checkoutSection
+        let title = isNew ? "New routine" : "Edit routine"
+        return VStack(spacing: 0) {
+            if hostedInGlassPanel {
+                RightPanelHeader(
+                    title: title,
+                    symbol: "clock.arrow.circlepath",
+                    showBack: isSubpage,
+                    onBack: isSubpage ? { dismiss() } : nil,
+                    closeIdentifier: "board-close",
+                    onClose: rightPanelClose.map { action in { action() } })
             }
-            modelSection(bot)
-            Section {
-                Toggle("Enabled", isOn: $draft.enabled)
-                    .accessibilityIdentifier("routine-form-enabled")
-            } footer: {
-                Text(draft.enabled ? "Runs on its schedule." : "Runs only when you press Run now.")
+            Form {
+                whatSection
+                whenSection
+                placeSection(bot)
+                if draft.spaceId == nil {
+                    permissionsSection(bot)
+                } else {
+                    checkoutSection
+                }
+                modelSection(bot)
+                Section {
+                    Toggle("Enabled", isOn: $draft.enabled)
+                        .accessibilityIdentifier("routine-form-enabled")
+                } footer: {
+                    Text(draft.enabled ? "Runs on its schedule." : "Runs only when you press Run now.")
+                }
+                .groupedRowStyle()
             }
-            .groupedRowStyle()
+            .font(Theme.sans(16, relativeTo: .body))
+            .scrollContentBackground(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .font(Theme.sans(16, relativeTo: .body))
-        .scrollContentBackground(.hidden)
-        .background(Theme.surface.ignoresSafeArea())
-        .scrollDismissesKeyboard(.interactively)
-        .navigationTitle(isNew ? "New routine" : "Edit routine")
+        .background {
+            if !hostedInGlassPanel {
+                Theme.surface.ignoresSafeArea()
+            }
+        }
+        .containerBackground(
+            hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.surface), for: .navigation
+        )
+        .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
-        .safeAreaInset(edge: .bottom) {
+        .toolbar(hostedInGlassPanel ? .hidden : .automatic, for: .navigationBar)
+        .glassPanelFooter {
             BotDecisionBar(
                 decisions: [
                     BotDecision(title: isNew ? "Create routine" : "Save", role: .primary) { save(bot) }

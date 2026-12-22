@@ -81,7 +81,13 @@ struct RootView: View {
             case .pickingOrg(let tokens, let orgs):
                 OrgPickerView(tokens: tokens, orgs: orgs)
             case .ready:
-                HomeView()
+                if model.demo != nil, let viewport = model.launchViewport {
+                    DemoViewportHost(viewport: viewport) {
+                        HomeView()
+                    }
+                } else {
+                    HomeView()
+                }
             }
         }
         .overlay {
@@ -100,5 +106,41 @@ struct RootView: View {
             demo: model.demo != nil,
             connected: model.workspace?.connected == true,
             hasRows: !model.spaces.isEmpty || !model.allChats.isEmpty)
+    }
+}
+
+/// Demo-only viewport wrapper for `-demo-viewport WxH`. Fits unrotated when the
+/// requested bounds fit the screen, or rotates 90° when landscape width exceeds
+/// a portrait-locked simulator screen.
+private struct DemoViewportHost<Content: View>: View {
+    let viewport: CGSize
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        GeometryReader { proxy in
+            let needsRotation =
+                viewport.width > proxy.size.width
+                && viewport.width <= proxy.size.height + 1
+                && viewport.height <= proxy.size.width + 1
+            ZStack {
+                Theme.bg.ignoresSafeArea()
+                if needsRotation {
+                    content
+                        .frame(width: viewport.width, height: viewport.height)
+                        .clipped()
+                        .rotationEffect(.degrees(-90))
+                } else {
+                    content
+                        .frame(
+                            width: min(viewport.width, proxy.size.width),
+                            height: min(viewport.height, proxy.size.height)
+                        )
+                        .clipped()
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+        .ignoresSafeArea()
+        .statusBarHidden(true)
     }
 }

@@ -15,7 +15,8 @@ struct WorkspaceTitle: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            BotAvatar(bot: bot, size: 26)
+            BotGlyph(bot: bot, size: 20)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 2) {
                     Text(bot.name)
@@ -122,6 +123,16 @@ struct ShortcutBar: View {
             }
             .contentMargins(.horizontal, 16, for: .scrollContent)
             .scrollClipDisabled()
+            // Keep vertical room for glass chip shadows while fading cleanly at
+            // the trailing edge so chips never bleed into Duo's Vertical Bar.
+            .mask {
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(colors: [.black, .black.opacity(0)], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: 14)
+                }
+                .padding(.vertical, -16)
+            }
             if let failure {
                 Text(failure)
                     .font(Theme.sans(12))

@@ -3,6 +3,7 @@
 
 import Foundation
 import SwiftUI
+import UIKit
 
 extension AppModel {
     /// Applies the `-demo` launch arguments (after the debug-rig overrides).
@@ -143,5 +144,37 @@ extension AppModel {
         }
         scheduledToggle("-archive-after", archived: true)
         scheduledToggle("-unarchive-after", archived: false)
+        // Screenshot rig: `-demo-viewport WxH` overrides the demo root bounds
+        // for verifying tablet/foldable width tiers headlessly.
+        if let ix = args.firstIndex(of: "-demo-viewport"), ix + 1 < args.count {
+            let parts = args[ix + 1].split(separator: "x")
+            if parts.count == 2,
+                let width = Double(parts[0]), let height = Double(parts[1]),
+                width > 0, height > 0
+            {
+                launchViewport = CGSize(width: width, height: height)
+            }
+        }
+        // Screenshot rig: `-demo-orientation landscape|portrait` requests a
+        // scene geometry update once the window scene is active.
+        if let ix = args.firstIndex(of: "-demo-orientation"), ix + 1 < args.count {
+            let mask: UIInterfaceOrientationMask? =
+                switch args[ix + 1] {
+                case "landscape", "landscapeLeft": .landscapeLeft
+                case "landscapeRight": .landscapeRight
+                case "portrait": .portrait
+                default: nil
+                }
+            if let mask {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(400))
+                    for scene in UIApplication.shared.connectedScenes {
+                        if let windowScene = scene as? UIWindowScene {
+                            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

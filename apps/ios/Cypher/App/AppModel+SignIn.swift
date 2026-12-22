@@ -97,6 +97,7 @@ extension AppModel {
         // doesn't carry over (`-homeMode` still picks one, from the
         // argument domain).
         UserDefaults.standard.removeObject(forKey: HomeMode.storageKey)
+        UserDefaults.standard.removeObject(forKey: HomeMode.lastWorkspaceStorageKey)
         phase = .ready
     }
 

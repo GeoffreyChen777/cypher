@@ -130,7 +130,13 @@ struct NeedsYouPage: View {
 
     var body: some View {
         let rows = model.bot(id: botId).flatMap { bot in model.data?.boardNeedRows(bot) } ?? []
-        BotCardPage(title: "Needs you") {
+        BotCardPage(
+            title: "Needs you",
+            symbol: "exclamationmark.circle",
+            tint: rows.isEmpty ? Theme.textMuted : Theme.warning,
+            accentGlyphBackground: !rows.isEmpty,
+            badgeCount: rows.count
+        ) {
             ForEach(rows) { row in
                 NeedsYouItemCard(row: row, actions: actions)
             }
@@ -461,14 +467,21 @@ struct ApprovalPage: View {
         } else {
             BotEmptyState(
                 symbol: "checkmark.shield", title: "Approval gone",
-                hint: "It was decided or removed on another device.")
+                hint: "It was decided or removed on another device."
+            )
+            .rightPanelFallbackChrome(title: "Approval", symbol: "checkmark.shield")
         }
     }
 
     private func page(_ approval: BotApproval) -> some View {
         let work = approval.workId.flatMap { model.data?.work(id: $0) }
         let thread = model.chat(id: approval.threadChatId)
-        return BotCardPage(title: "Approval") {
+        return BotCardPage(
+            title: "Approval",
+            symbol: "checkmark.shield",
+            tint: approval.awaiting ? Theme.warning : Theme.textMuted,
+            accentGlyphBackground: approval.awaiting
+        ) {
             NeedsYouCard(
                 symbol: "checkmark.shield", tint: approval.awaiting ? Theme.warning : Theme.textMuted,
                 // Where it comes from is the From card's: the head says what it is.
@@ -508,7 +521,7 @@ struct ApprovalPage: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             if approval.awaiting {
                 BotDecisionBar(
                     decisions: [
@@ -577,7 +590,9 @@ struct AskingPage: View {
         } else {
             BotEmptyState(
                 symbol: "questionmark.circle", title: "Not on this device yet",
-                hint: "The session syncs from the device it runs on.")
+                hint: "The session syncs from the device it runs on."
+            )
+            .rightPanelFallbackChrome(title: "Asking", symbol: "questionmark.circle")
         }
     }
 
@@ -587,7 +602,12 @@ struct AskingPage: View {
         // The work and the project are the facts card's: the head names the
         // session.
         let source = singleLine(chat.displayTitle)
-        return BotCardPage(title: "Asking") {
+        return BotCardPage(
+            title: "Asking",
+            symbol: "questionmark.circle",
+            tint: Theme.warning,
+            accentGlyphBackground: true
+        ) {
             if let store {
                 AskingCard(
                     chat: asker, store: store, source: source, at: chat.lastMessageAt, onPage: true,
@@ -655,7 +675,7 @@ struct AskingPage: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             BotDecisionBar(
                 decisions: [BotDecision(title: "Open session", role: .primary) { openChat?(chatId) }])
         }

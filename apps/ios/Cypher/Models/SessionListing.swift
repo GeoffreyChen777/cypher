@@ -186,7 +186,13 @@ enum SessionSearch {
     static func matches(_ chat: Chat, query: String, project: String?, device: String) -> Bool {
         let words = query.split(whereSeparator: \.isWhitespace)
         guard !words.isEmpty else { return true }
-        let haystack = [chat.displayTitle, chat.lastMessagePreview ?? "", project ?? "", device]
+        let haystack = [
+            chat.displayTitle,
+            chat.lastMessagePreview ?? "",
+            chat.branch ?? "",
+            project ?? "",
+            device,
+        ]
         return words.allSatisfy { word in
             haystack.contains { $0.localizedStandardContains(word) }
         }

@@ -12,6 +12,22 @@ enum HomeMode: String, CaseIterable, Identifiable {
     /// The choice, kept across launches (`-homeMode <mode>` sets it for a
     /// launch; demo launches start on Sessions without it).
     static let storageKey = "homeMode"
+    /// The last selected workspace id, kept across launches for the tablet
+    /// context switcher.
+    static let lastWorkspaceStorageKey = "lastSelectedWorkspaceId"
+
+    /// Resolves which workspace to show when entering Workspace mode on tablet:
+    /// the open `.bot(id)` if it still exists, else the persisted workspace id
+    /// if it still exists, else the first available workspace.
+    static func resolvedWorkspaceId(pathRoot: Route?, persistedId: String, botIds: [String]) -> String? {
+        if case .bot(let currentId) = pathRoot, botIds.contains(currentId) {
+            return currentId
+        }
+        if !persistedId.isEmpty, botIds.contains(persistedId) {
+            return persistedId
+        }
+        return botIds.first
+    }
 
     var id: String { rawValue }
 
@@ -46,19 +62,8 @@ struct HomeModeSwitch: View {
             .pickerStyle(.inline)
         } label: {
             Image(systemName: mode.symbol)
-                .overlay(alignment: .topTrailing) {
-                    if mode == .sessions, needs > 0 {
-                        Text("\(needs)")
-                            .font(.system(size: 10, weight: .bold))
-                            .monospacedDigit()
-                            .foregroundStyle(Theme.bg)
-                            .padding(.horizontal, 4)
-                            .frame(minWidth: 15, minHeight: 15)
-                            .background(Theme.warning, in: Capsule())
-                            .offset(x: 9, y: -8)
-                    }
-                }
         }
+        .badge(mode == .sessions && needs > 0 ? needs : 0)
         .accessibilityLabel("Show")
         .accessibilityValue(
             mode == .sessions && needs > 0

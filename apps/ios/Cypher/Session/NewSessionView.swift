@@ -15,6 +15,10 @@ struct NewSessionView: View {
     @Environment(\.scenePhase) private var scenePhase
     /// The iPad split view's columns: the title clears the sidebar button.
     @Environment(\.splitColumns) private var splitColumns
+    /// Active tablet shell controller; nil on `.compactStack` and standalone windows.
+    @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
+    @Environment(\.duoOcclusionInsets) private var duoOcclusionInsets
     let spaceId: String
     @Binding var path: [Route]
     /// Set for a quick chat: the device it runs on, no project.
@@ -49,6 +53,12 @@ struct NewSessionView: View {
     /// Basis for the leading header's fixed width (SessionView's pattern —
     /// iOS 26 proposes leading toolbar items almost nothing).
     @State private var viewWidth: CGFloat = 0
+    @State private var viewHeight: CGFloat = 0
+    @State private var trailingSafeArea: CGFloat = 0
+
+    private var hasVerticalToolbarRail: Bool {
+        viewHeight > viewWidth && trailingSafeArea >= 40
+    }
 
     private var space: Space? {
         guard quickDeviceId == nil else { return nil }
@@ -120,8 +130,33 @@ struct NewSessionView: View {
             }
     }
 
+    private var usesTabletCanvasHeader: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
+
+    private var headerSubtitle: String? {
+        if let quickDeviceId {
+            return "No project · \(model.deviceName(quickDeviceId))"
+        }
+        if let space {
+            return "\(space.displayName) · \(model.deviceName(space.deviceId))"
+        }
+        return nil
+    }
+
     private var layout: some View {
         VStack(spacing: 0) {
+            if usesTabletCanvasHeader, let tabletShell {
+                TabletCanvasHeader(
+                    shell: tabletShell,
+                    showBack: path.count > 1,
+                    onBack: path.count > 1 ? { if path.count > 1 { path.removeLast() } } : nil
+                ) {
+                    CanvasHeaderTitle(
+                        title: quickDeviceId == nil ? "New session" : "Quick chat",
+                        subtitle: headerSubtitle)
+                }
+            }
             // Canvas — tap dismisses the keyboard, like the old app.
             ZStack {
                 Theme.bg
@@ -184,17 +219,30 @@ struct NewSessionView: View {
             }
             .frame(maxWidth: TranscriptView.maxContentWidth)
             .frame(maxWidth: .infinity)
+            .padding(.leading, duoOcclusionInsets.leading)
+            .padding(.trailing, duoOcclusionInsets.trailing)
+            .padding(.bottom, duoOcclusionInsets.bottom)
         }
         .background(Theme.bg.ignoresSafeArea())
-        .onGeometryChange(for: CGFloat.self) {
-            $0.size.width
+        .onGeometryChange(for: SessionViewMetrics.self) {
+            SessionViewMetrics(
+                width: $0.size.width,
+                height: $0.size.height,
+                trailingSafeArea: $0.safeAreaInsets.trailing)
         } action: {
-            viewWidth = $0
+            viewWidth = $0.width
+            viewHeight = $0.height
+            trailingSafeArea = $0.trailingSafeArea
         }
         .navigationTitle(quickDeviceId == nil ? "New session" : "Quick chat")  // feeds the back menu
         .navigationBarTitleDisplayMode(.inline)
         .toolbarBackground(.hidden, for: .navigationBar)
-        .toolbar { titleToolbar }
+        .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
+        .toolbar {
+            if !usesTabletCanvasHeader {
+                titleToolbar
+            }
+        }
     }
 
     @ToolbarContentBuilder
@@ -204,13 +252,8 @@ struct NewSessionView: View {
                 Text(quickDeviceId == nil ? "New session" : "Quick chat")
                     .font(Theme.sans(13, weight: .medium))
                     .foregroundStyle(Theme.text)
-                if let quickDeviceId {
-                    Text("No project · \(model.deviceName(quickDeviceId))")
-                        .font(Theme.sans(10.5))
-                        .foregroundStyle(Theme.textMuted.opacity(0.6))
-                        .lineLimit(1)
-                } else if let space {
-                    Text("\(space.displayName) · \(model.deviceName(space.deviceId))")
+                if let headerSubtitle {
+                    Text(headerSubtitle)
                         .font(Theme.sans(10.5))
                         .foregroundStyle(Theme.textMuted.opacity(0.6))
                         .lineLimit(1)
@@ -218,11 +261,13 @@ struct NewSessionView: View {
                 }
             }
             .clearsHiddenSidebarButton(splitColumns)
-            // Bound the title while leaving room for native Back.
-            .frame(width: max(140, viewWidth - 170), alignment: .leading)
+            // Bound the title while leaving room for native Back (unless Duo's
+            // right Vertical Bar hosts Back in folded portrait).
+            .frame(width: max(140, viewWidth - (hasVerticalToolbarRail ? 24 : 170)), alignment: .leading)
         }
         // Bare text on the bar, not a glass capsule.
         .sharedBackgroundVisibility(.hidden)
+        .duoAxisBehavior(.horizontalOnly)
     }
 
     private var catalogTaskKey: String {

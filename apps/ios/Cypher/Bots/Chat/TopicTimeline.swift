@@ -426,6 +426,10 @@ struct TopicDividerView: View {
 /// entries, landing on `entryId` when given.
 struct TopicConversationPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
+    @Environment(\.rightPanelIsSubpage) private var isSubpage
+    @Environment(\.dismiss) private var dismiss
     let botId: String
     let segmentId: String
     var entryId: String?
@@ -436,60 +440,79 @@ struct TopicConversationPage: View {
 
     var body: some View {
         let segment = model.botRecords.segments.first { $0.id == segmentId && $0.botId == botId }
-        Group {
-            if let store {
-                VStack(spacing: 0) {
-                    if let summary = segment?.summary, !summary.isEmpty {
-                        Text(summary)
-                            .font(Theme.sans(13))
-                            .foregroundStyle(Theme.textMuted)
-                            .lineLimit(4)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                        Divider()
-                    }
-                    TranscriptView(store: store, chatId: store.chatId, scroll: scroll)
-                        .environment(\.transcriptRevealEntry, entryId.map { TranscriptReveal(entryId: $0) })
-                        // The line the transcript's bottom pad meets while
-                        // pinned (SessionView and SideChatSheet report their
-                        // composer's top edge). With none reported, every
-                        // geometry change re-jumped to the last row and the
-                        // jumps fed each other: the page hung on open.
-                        .safeAreaBar(edge: .bottom, spacing: 0) {
-                            Color.clear
-                                .frame(height: 0)
-                                .onGeometryChange(for: CGFloat.self) {
-                                    $0.frame(in: .global).minY
-                                } action: { [scroll] new in
-                                    scroll.insetTopGlobalY = new
-                                    scroll.insetTopChangedAt = Date().timeIntervalSinceReferenceDate
-                                }
+        let pageTitle = segment?.cardTitle ?? "Topic"
+        VStack(spacing: 0) {
+            if hostedInGlassPanel {
+                RightPanelHeader(
+                    title: pageTitle,
+                    symbol: "clock.arrow.trianglehead.counterclockwise.rotate.90",
+                    showBack: isSubpage,
+                    onBack: isSubpage ? { dismiss() } : nil,
+                    closeIdentifier: "board-close",
+                    onClose: rightPanelClose.map { action in { action() } })
+            }
+            Group {
+                if let store {
+                    VStack(spacing: 0) {
+                        if let summary = segment?.summary, !summary.isEmpty {
+                            Text(summary)
+                                .font(Theme.sans(13))
+                                .foregroundStyle(Theme.textMuted)
+                                .lineLimit(4)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
+                            Divider()
                         }
+                        TranscriptView(store: store, chatId: store.chatId, scroll: scroll)
+                            .environment(\.transcriptRevealEntry, entryId.map { TranscriptReveal(entryId: $0) })
+                            // The line the transcript's bottom pad meets while
+                            // pinned (SessionView and SideChatSheet report their
+                            // composer's top edge). With none reported, every
+                            // geometry change re-jumped to the last row and the
+                            // jumps fed each other: the page hung on open.
+                            .safeAreaBar(edge: .bottom, spacing: 0) {
+                                Color.clear
+                                    .frame(height: 0)
+                                    .onGeometryChange(for: CGFloat.self) {
+                                        $0.frame(in: .global).minY
+                                    } action: { [scroll] new in
+                                        scroll.insetTopGlobalY = new
+                                        scroll.insetTopChangedAt = Date().timeIntervalSinceReferenceDate
+                                    }
+                            }
+                    }
+                } else if let failure {
+                    ContentUnavailableView(
+                        "Not on this device yet", systemImage: "bubble.left.and.text.bubble.right",
+                        description: Text(failure))
+                } else {
+                    VStack(spacing: 12) {
+                        CypherPulse()
+                        Text("Opening the topic…")
+                            .font(Theme.sans(12))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            } else if let failure {
-                ContentUnavailableView(
-                    "Not on this device yet", systemImage: "bubble.left.and.text.bubble.right",
-                    description: Text(failure))
-            } else {
-                VStack(spacing: 12) {
-                    CypherPulse()
-                    Text("Opening the topic…")
-                        .font(Theme.sans(12))
-                        .foregroundStyle(Theme.textFaint)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg.ignoresSafeArea()
             }
         }
-        .background(Theme.bg.ignoresSafeArea())
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .environment(\.commentDrafts, nil)
         .environment(\.transcriptSelectionActions, nil)
         .environment(\.transcriptMessageActions, nil)
         .environment(\.openWorkspace, nil)
         .environment(\.fileReferenceContext, nil)
         .environment(\.fileReferenceSnippet, nil)
-        .navigationTitle(segment?.cardTitle ?? "Topic")
+        .navigationTitle(pageTitle)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(hostedInGlassPanel ? .hidden : .automatic, for: .navigationBar)
         .task(id: segmentId) { await load(segment) }
     }
 

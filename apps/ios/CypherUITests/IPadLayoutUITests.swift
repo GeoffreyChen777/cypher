@@ -115,7 +115,7 @@ final class IPadLayoutUITests: XCTestCase {
         let tabs = app.segmentedControls["inspector-tabs"]
         XCTAssertTrue(tabs.waitForExistence(timeout: 5))
         XCTAssertTrue(tabs.buttons["Side Chat"].isSelected)
-        XCTAssertTrue(app.navigationBars["Side Chat"].exists)
+        XCTAssertTrue(app.buttons["side-chat-close"].exists)
         XCTAssertTrue(transcript(app).isHittable, "The session stays in view")
         capture(app, "inspector-side-chat")
 
@@ -159,15 +159,16 @@ final class IPadLayoutUITests: XCTestCase {
         let search = app.textFields["home-search"]
         XCTAssertTrue(search.waitForExistence(timeout: 10))
 
-        // ⌘⌥↓ from nothing opens the list's first session, then the next.
+        // ⌘⌥↓ from nothing opens the sidebar's first session (in the newest
+        // project card), then the next.
         app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: [.command, .option])
-        let veil = row(app, "Streaming veil on transcript rows")
-        XCTAssertTrue(veil.waitForSelected(timeout: 10))
+        let first = row(app, "Live: restart with added context")
+        XCTAssertTrue(first.waitForSelected(timeout: 10))
         app.typeKey(XCUIKeyboardKey.downArrow.rawValue, modifierFlags: [.command, .option])
-        let picker = row(app, "Model picker catalog sync")
-        XCTAssertTrue(picker.waitForSelected(timeout: 10))
+        let second = row(app, "Writing context · attempt 2")
+        XCTAssertTrue(second.waitForSelected(timeout: 10))
         app.typeKey(XCUIKeyboardKey.upArrow.rawValue, modifierFlags: [.command, .option])
-        XCTAssertTrue(veil.waitForSelected(timeout: 10))
+        XCTAssertTrue(first.waitForSelected(timeout: 10))
 
         // ⌘F focuses the search: typed keys land in it.
         app.typeKey("f", modifierFlags: .command)
@@ -175,8 +176,8 @@ final class IPadLayoutUITests: XCTestCase {
         Thread.sleep(forTimeInterval: 1)
         app.typeText("veil")
         XCTAssertTrue(search.wait(until: "value == 'veil'", timeout: 5), "⌘F focuses the session search")
-        XCTAssertTrue(picker.wait(until: "exists == false", timeout: 5), "The search narrows the list")
-        XCTAssertTrue(veil.exists)
+        XCTAssertTrue(second.wait(until: "exists == false", timeout: 5), "The search narrows the list")
+        XCTAssertTrue(row(app, "Streaming veil on transcript rows").exists)
 
         app.typeKey("n", modifierFlags: .command)
         XCTAssertTrue(

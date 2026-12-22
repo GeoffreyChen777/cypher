@@ -17,7 +17,9 @@ struct BotPostPage: View {
         } else {
             BotEmptyState(
                 symbol: "tray", title: "Not on this device yet",
-                hint: "The result syncs with the workspace's conversation.")
+                hint: "The result syncs with the workspace's conversation."
+            )
+            .rightPanelFallbackChrome(title: "Result", symbol: "tray")
         }
     }
 
@@ -49,7 +51,7 @@ struct BotPostPage: View {
     }
 
     private func page(_ from: BotPost, text: String, notice: BotPostNotice) -> some View {
-        BotPageList(title: "Result") {
+        BotPageList(title: "Result", symbol: "tray") {
             // How it ended (when, on a tap), what it was, and what it wrote.
             Section {
                 BotItemHeader(

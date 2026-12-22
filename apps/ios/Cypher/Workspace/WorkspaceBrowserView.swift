@@ -65,6 +65,7 @@ extension EnvironmentValues {
 
 struct WorkspaceBrowserView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @State private var session: WorkspaceBrowserSession
     let destination: WorkspaceDestination
     /// The session's pending comments: a selection in a diff or a file can
@@ -83,6 +84,17 @@ struct WorkspaceBrowserView: View {
         self.onClose = onClose
     }
 
+    /// True when mounted inside the tablet/Duo `SessionInspector` whose own
+    /// 48pt `RightPanelHeader` already holds the Files/Changes picker and close
+    /// button, eliminating the redundant stacked second navigation bar at root.
+    private var hidesRootBarInInspector: Bool {
+        guard hostedInGlassPanel, onClose != nil else { return false }
+        switch destination {
+        case .files, .changes: return true
+        case .round, .reference: return false
+        }
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -98,26 +110,39 @@ struct WorkspaceBrowserView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Theme.bg)
+            .background {
+                if !hostedInGlassPanel {
+                    Theme.bg
+                }
+            }
+            .containerBackground(
+                hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation
+            )
             .navigationTitle(destination.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(hidesRootBarInInspector ? .hidden : .automatic, for: .navigationBar)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        if let onClose { onClose() } else { dismiss() }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 18, weight: .regular))
-                            .frame(width: 22, height: 22)
+                if !hidesRootBarInInspector {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button {
+                            if let onClose { onClose() } else { dismiss() }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 18, weight: .regular))
+                                .frame(width: 22, height: 22)
+                        }
+                        .keyboardShortcut(.cancelAction)
+                        .accessibilityLabel("Close")
+                        .accessibilityIdentifier("workspace-close")
                     }
-                    .keyboardShortcut(.cancelAction)
-                    .accessibilityLabel("Close")
-                    .accessibilityIdentifier("workspace-close")
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let drafts { PendingCommentsBar(drafts: drafts).background(Theme.bg) }
+        .glassPanelFooter {
+            if let drafts {
+                PendingCommentsBar(drafts: drafts)
+                    .background(hostedInGlassPanel ? Color.clear : Theme.bg)
+            }
         }
         // Links in a rendered Markdown file are relative to it, not to the
         // chat: they don't reopen this sheet.
@@ -139,6 +164,7 @@ struct WorkspaceBrowserView: View {
 }
 
 struct WorkspaceDirectoryView: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let session: WorkspaceBrowserSession
     let path: String
     @State private var listing: WorkspaceDirectory?
@@ -168,8 +194,10 @@ struct WorkspaceDirectoryView: View {
                                 if entry.isDir {
                                     WorkspaceDirectoryView(session: session, path: next)
                                         .navigationTitle(entry.name)
+                                        .toolbar(.visible, for: .navigationBar)
                                 } else {
                                     WorkspaceFileView(session: session, path: next)
+                                        .toolbar(.visible, for: .navigationBar)
                                 }
                             } label: {
                                 Label(entry.name, systemImage: entry.isDir ? "folder" : "doc.text")
@@ -177,6 +205,7 @@ struct WorkspaceDirectoryView: View {
                                     .foregroundStyle(Theme.text)
                                     .lineLimit(1).truncationMode(.middle)
                             }
+                            .listRowBackground(hostedInGlassPanel ? Color.clear : nil)
                             .accessibilityIdentifier("workspace-item-\(next)")
                         }
                     }
@@ -189,7 +218,12 @@ struct WorkspaceDirectoryView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg)
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg
+            }
+        }
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("Refresh", systemImage: "arrow.clockwise") { revision += 1 }
@@ -215,6 +249,7 @@ struct WorkspaceDirectoryView: View {
 }
 
 private struct WorkspaceChangesView: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let session: WorkspaceBrowserSession
     var scope: WorkspaceChangesScope = .working
     /// The file to open the document at.
@@ -246,7 +281,12 @@ private struct WorkspaceChangesView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg)
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg
+            }
+        }
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("Refresh", systemImage: "arrow.clockwise") { revision += 1 }
@@ -287,6 +327,7 @@ private struct WorkspaceChangesView: View {
 /// the file at its cited lines, a folder's listing, or a choice between the
 /// files the reference could mean.
 struct WorkspaceReferenceView: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let session: WorkspaceBrowserSession
     let reference: WorkspaceReference
     @State private var resolution: WorkspaceResolution?
@@ -333,7 +374,12 @@ struct WorkspaceReferenceView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg)
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg
+            }
+        }
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .task(id: revision) {
             error = nil
             do {
@@ -366,6 +412,7 @@ private struct WorkspacePathLabel: View {
 }
 
 struct WorkspaceFileView: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let session: WorkspaceBrowserSession
     let path: String
     /// Cited lines to select and bring into view.
@@ -414,7 +461,12 @@ struct WorkspaceFileView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg)
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg
+            }
+        }
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .navigationTitle((path as NSString).lastPathComponent)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -500,6 +552,7 @@ struct WorkspaceTextPreview {
 }
 
 struct WorkspaceDocumentView: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let title: String
     let partial: Bool
     let preview: WorkspaceTextPreview
@@ -525,7 +578,12 @@ struct WorkspaceDocumentView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.bg)
+        .background {
+            if !hostedInGlassPanel {
+                Theme.bg
+            }
+        }
+        .containerBackground(hostedInGlassPanel ? AnyShapeStyle(.clear) : AnyShapeStyle(Theme.bg), for: .navigation)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("Copy", systemImage: "doc.on.doc") { UIPasteboard.general.string = preview.text }

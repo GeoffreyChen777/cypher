@@ -22,12 +22,11 @@ enum NeedsCardMetrics {
 
 extension View {
     /// A card's frame: its padding, the grouped card's paint and its one
-    /// continuous corner. No border: the card stands off the grouped page
-    /// by its paint, as an inset-grouped section does.
+    /// continuous corner. Inside a floating Liquid Glass side panel, uses a
+    /// subtler translucent card plate with a 16pt corner radius so it harmonizes
+    /// concentrically with the 24pt glass panel frame instead of double-boxing.
     func needsCard(padding: CGFloat = NeedsCardMetrics.pad) -> some View {
-        self.padding(padding)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.groupedCard, in: .rect(cornerRadius: Theme.cardRadius, style: .continuous))
+        modifier(NeedsCardFrameModifier(padding: padding))
     }
 
     /// A plate inside a card (a command, a list of facts): the grouped
@@ -39,28 +38,93 @@ extension View {
     }
 }
 
+private struct NeedsCardFrameModifier: ViewModifier {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    let padding: CGFloat
+
+    func body(content: Content) -> some View {
+        if hostedInGlassPanel {
+            let insetPad = padding == NeedsCardMetrics.pad ? 14 : padding
+            let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+            content
+                .padding(insetPad)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Theme.adaptive(
+                        light: Color.white.opacity(0.76),
+                        dark: Color.white.opacity(0.06)),
+                    in: shape
+                )
+                .overlay {
+                    shape.strokeBorder(Theme.border, lineWidth: 0.5)
+                }
+        } else {
+            content
+                .padding(padding)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Theme.groupedCard, in: .rect(cornerRadius: Theme.cardRadius, style: .continuous))
+        }
+    }
+}
+
 /// A page of cards (the Needs you page, an approval's, a session's
-/// question): scrolling, on the grouped page paint, its title inline like
-/// every board page's.
+/// question): scrolling, on the grouped page paint on phones, or transparent
+/// inside the tablet/Duo Liquid Glass panel under `RightPanelHeader`.
 struct BotCardPage<Content: View>: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
+    @Environment(\.rightPanelIsSubpage) private var isSubpage
+    @Environment(\.dismiss) private var dismiss
     let title: String
+    var symbol: String? = nil
+    var tint: Color = Theme.textMuted
+    var accentGlyphBackground = false
+    var badgeCount = 0
     @ViewBuilder var content: Content
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: NeedsCardMetrics.gap) {
-                content
+        if hostedInGlassPanel {
+            VStack(spacing: 0) {
+                RightPanelHeader(
+                    title: title,
+                    symbol: symbol,
+                    tint: tint,
+                    accentGlyphBackground: accentGlyphBackground,
+                    badgeCount: badgeCount,
+                    showBack: isSubpage,
+                    onBack: isSubpage ? { dismiss() } : nil,
+                    closeIdentifier: "board-close",
+                    onClose: rightPanelClose.map { action in { action() } })
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        content
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.top, 12)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: NeedsCardMetrics.maxWidth)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollDismissesKeyboard(.interactively)
             }
-            .padding(.horizontal, 16)
-            .padding(.top, BotPageMetrics.topMargin + 8)
-            .padding(.bottom, 20)
-            .frame(maxWidth: NeedsCardMetrics.maxWidth)
-            .frame(maxWidth: .infinity)
+            .containerBackground(.clear, for: .navigation)
+            .toolbar(.hidden, for: .navigationBar)
+        } else {
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: NeedsCardMetrics.gap) {
+                    content
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, BotPageMetrics.topMargin + 8)
+                .padding(.bottom, 20)
+                .frame(maxWidth: NeedsCardMetrics.maxWidth)
+                .frame(maxWidth: .infinity)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .background(Theme.groupedBackground.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
         }
-        .scrollDismissesKeyboard(.interactively)
-        .background(Theme.groupedBackground.ignoresSafeArea())
-        .navigationTitle(title)
-        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -93,6 +157,7 @@ enum NeedsCardLink {
 /// little space.
 struct NeedsYouCard<Content: View, Actions: View>: View {
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let symbol: String
     var tint: Color = Theme.warning
     /// Drawn instead of `symbol`: a permission request's card header icon
@@ -172,7 +237,12 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
                 }
             }
             Text(title)
-                .font(Theme.sans(17, weight: .semibold, relativeTo: .headline))
+                .font(
+                    Theme.sans(
+                        hostedInGlassPanel ? 15 : 17,
+                        weight: .semibold,
+                        relativeTo: hostedInGlassPanel ? .subheadline : .headline)
+                )
                 .foregroundStyle(Theme.text)
                 .lineLimit(titleLines.map { typeSize.isAccessibilitySize ? $0 + 2 : $0 })
                 .fixedSize(horizontal: false, vertical: true)
@@ -262,6 +332,7 @@ struct NeedsCardButtonLabel: View {
 /// A card's button (a decision, an answer to pick): a system glass
 /// capsule of the decision buttons' one height.
 struct NeedsCardButton: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let title: String
     var kind = NeedsCardButtonKind.secondary
     var busy = false
@@ -270,11 +341,44 @@ struct NeedsCardButton: View {
     let action: () -> Void
 
     var body: some View {
-        Button(role: kind == .destructive ? .destructive : nil, action: action) {
-            NeedsCardButtonLabel(title: title, kind: kind, busy: busy)
+        if hostedInGlassPanel {
+            Button(role: kind == .destructive ? .destructive : nil, action: action) {
+                ZStack {
+                    Text(title)
+                        .lineLimit(1)
+                        .minimumScaleFactor(Theme.decisionTitleMinScale)
+                        .opacity(busy ? 0 : 1)
+                    if busy {
+                        ProgressView().controlSize(.small).tint(kind.foreground)
+                    }
+                }
+                .font(Theme.sans(13.5, weight: .semibold, relativeTo: .subheadline))
+                .foregroundStyle(kind.foreground)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, minHeight: 36)
+                .background(panelFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .accessibilityIdentifier(
+                identifier ?? "card-\(title.lowercased().replacingOccurrences(of: " ", with: "-"))")
+        } else {
+            Button(role: kind == .destructive ? .destructive : nil, action: action) {
+                NeedsCardButtonLabel(title: title, kind: kind, busy: busy)
+            }
+            .decisionButtonStyle(.capsule, prominent: kind == .primary)
+            .accessibilityIdentifier(
+                identifier ?? "card-\(title.lowercased().replacingOccurrences(of: " ", with: "-"))")
         }
-        .decisionButtonStyle(.capsule, prominent: kind == .primary)
-        .accessibilityIdentifier(identifier ?? "card-\(title.lowercased().replacingOccurrences(of: " ", with: "-"))")
+    }
+
+    private var panelFill: Color {
+        switch kind {
+        case .primary: Theme.text
+        case .secondary: Theme.text.opacity(0.065)
+        case .destructive: Theme.danger.opacity(0.11)
+        }
     }
 }
 
@@ -366,15 +470,30 @@ struct NeedsCardDecisions: View {
 /// A card's way into another page ("Review the answer"): a plain glass
 /// button across the card — it opens something, it doesn't decide.
 struct NeedsCardLinkButton: View {
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let title: String
     let page: BotPage
 
     var body: some View {
-        NavigationLink(value: page) {
-            NeedsCardButtonLabel(title: title)
+        if hostedInGlassPanel {
+            NavigationLink(value: page) {
+                Text(title)
+                    .font(Theme.sans(13.5, weight: .semibold, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                    .background(Theme.text.opacity(0.065), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("card-\(title.lowercased().replacingOccurrences(of: " ", with: "-"))")
+        } else {
+            NavigationLink(value: page) {
+                NeedsCardButtonLabel(title: title)
+            }
+            .decisionButtonStyle(.capsule, prominent: false)
+            .accessibilityIdentifier("card-\(title.lowercased().replacingOccurrences(of: " ", with: "-"))")
         }
-        .decisionButtonStyle(.capsule, prominent: false)
-        .accessibilityIdentifier("card-\(title.lowercased().replacingOccurrences(of: " ", with: "-"))")
     }
 }
 

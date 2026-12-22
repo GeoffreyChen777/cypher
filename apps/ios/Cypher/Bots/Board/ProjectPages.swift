@@ -11,7 +11,7 @@ struct BotProjectListPage: View {
     var body: some View {
         let bot = model.bot(id: botId)
         let groups = bot.flatMap { model.data?.projectGroups($0) } ?? []
-        BotPageList(title: "Projects") {
+        BotPageList(title: "Projects", symbol: "folder") {
             ForEach(groups) { group in
                 Section {
                     ForEach(group.projects) { entry in
@@ -123,9 +123,7 @@ struct BotProjectPage: View {
                 symbol: "folder", title: "Not in this workspace",
                 hint: "The workspace no longer sees this project."
             )
-            .background(Theme.surface.ignoresSafeArea())
-            .navigationTitle("Project")
-            .navigationBarTitleDisplayMode(.inline)
+            .rightPanelFallbackChrome(title: "Project", symbol: "folder")
         }
     }
 
@@ -155,7 +153,7 @@ struct BotProjectPage: View {
         let read = ProjectLoads.sessions(bot.scope, chats: model.allChats, spaceId: space.id)
         let work = ProjectLoads.work(model.data?.work(of: bot.id) ?? [], spaceId: space.id)
         let routines = ProjectLoads.routines(model.data?.routinesInOrder(of: bot.id) ?? [], spaceId: space.id)
-        return BotPageList(title: "Project") {
+        return BotPageList(title: "Project", symbol: "folder") {
             Section {
                 BotPageHeader(title: space.displayName) {
                     BotHeaderGlyph(symbol: "folder")

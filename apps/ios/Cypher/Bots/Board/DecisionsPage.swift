@@ -22,7 +22,7 @@ struct DecisionsPage: View {
 
     var body: some View {
         let page = DecisionsPageModel(model.botRecords.decisions, botId: botId, segmentId: segmentId)
-        BotPageList(title: "Decisions") {
+        BotPageList(title: "Decisions", symbol: "flag") {
             if let segmentId {
                 Section {
                     Text("In \(model.botRecords.segments.first { $0.id == segmentId }?.cardTitle ?? "this topic")")

@@ -1,0 +1,703 @@
+import SwiftUI
+import XCTest
+@testable import Cypher
+
+final class AdaptiveShellTests: XCTestCase {
+    // MARK: - Tier thresholds and width constants
+
+    func testTierThresholdsAtExactBoundaries() {
+        // Compact stack: < 520pt (iPhone and Duo folded outer 466pt)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 0), .compactStack)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 393), .compactStack)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 466), .compactStack)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 519.5), .compactStack)
+
+        // Portrait overlay: 520..<740pt (Duo unfolded portrait 669pt)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 520), .portraitOverlay)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 669), .portraitOverlay)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 739.5), .portraitOverlay)
+
+        // Two-column: 740..<1060pt (Duo unfolded landscape ~883pt, iPad mini, iPad portrait)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 740), .twoColumn)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 883), .twoColumn)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 1_059.5), .twoColumn)
+
+        // Three-column: >= 1060pt (iPad 11"/13" landscape)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 1_060), .threeColumn)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 1_194), .threeColumn)
+        XCTAssertEqual(AdaptiveShellTier(usableWidth: 1_366), .threeColumn)
+    }
+
+    func testColumnWidthConstantsPerTier() {
+        XCTAssertFalse(AdaptiveShellTier.compactStack.isTabletShell)
+        XCTAssertEqual(AdaptiveShellTier.compactStack.leftSidebarWidth, 0)
+        XCTAssertEqual(AdaptiveShellTier.compactStack.rightPanelWidth, 0)
+
+        XCTAssertTrue(AdaptiveShellTier.portraitOverlay.isTabletShell)
+        XCTAssertEqual(AdaptiveShellTier.portraitOverlay.leftSidebarWidth, 296)
+        XCTAssertEqual(AdaptiveShellTier.portraitOverlay.rightPanelWidth, 372)
+        XCTAssertFalse(AdaptiveShellTier.portraitOverlay.docksLeftSidebar)
+        XCTAssertFalse(AdaptiveShellTier.portraitOverlay.docksRightPanel)
+
+        XCTAssertTrue(AdaptiveShellTier.twoColumn.isTabletShell)
+        XCTAssertEqual(AdaptiveShellTier.twoColumn.leftSidebarWidth, 286)
+        XCTAssertEqual(AdaptiveShellTier.twoColumn.rightPanelWidth, 368)
+        XCTAssertTrue(AdaptiveShellTier.twoColumn.docksLeftSidebar)
+        XCTAssertTrue(AdaptiveShellTier.twoColumn.docksRightPanel)
+        XCTAssertFalse(AdaptiveShellTier.twoColumn.allowsSimultaneousDockedPanels)
+
+        XCTAssertTrue(AdaptiveShellTier.threeColumn.isTabletShell)
+        XCTAssertEqual(AdaptiveShellTier.threeColumn.leftSidebarWidth, 286)
+        XCTAssertEqual(AdaptiveShellTier.threeColumn.rightPanelWidth, 368)
+        XCTAssertTrue(AdaptiveShellTier.threeColumn.allowsSimultaneousDockedPanels)
+    }
+
+    // MARK: - Three-column simultaneous 3-pane layout
+
+    func testThreeColumnSupportsAllThreePanesSimultaneously() {
+        var state = AdaptiveShellState(usableWidth: 1_194)
+        XCTAssertEqual(state.tier, .threeColumn)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.showsScrim)
+
+        state.setRightPanelOpen(true)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertFalse(state.isLeftSidebarAutoTucked)
+        XCTAssertFalse(state.showsScrim)
+
+        // Manual left sidebar collapse still works while right panel is open.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertTrue(state.showsSidebarToggle)
+
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .docked)
+
+        state.setRightPanelOpen(false)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+    }
+
+    // MARK: - Two-column auto-tuck, auto-restore, and slide-over drawer
+
+    func testTwoColumnAutoTucksAndRestoresLeftSidebar() {
+        var state = AdaptiveShellState(usableWidth: 883)
+        XCTAssertEqual(state.tier, .twoColumn)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.isLeftSidebarAutoTucked)
+        XCTAssertFalse(state.showsScrim)
+
+        // Opening right panel auto-tucks the left sidebar.
+        state.setRightPanelOpen(true)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertTrue(state.isLeftSidebarAutoTucked)
+        XCTAssertTrue(state.showsSidebarToggle)
+        XCTAssertFalse(state.showsScrim)
+
+        // Tapping sidebar toggle while tucked opens left sidebar as a slide-over drawer.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertTrue(state.showsScrim)
+
+        // Tapping the scrim dismisses ONLY the left drawer, keeping the docked right panel open.
+        let closedRight = state.dismissDrawers()
+        XCTAssertFalse(closedRight)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertFalse(state.showsScrim)
+
+        // Opening drawer again and closing via closeLeftDrawer.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+        state.closeLeftDrawer()
+        XCTAssertEqual(state.leftPresentation, .hidden)
+
+        // Closing right panel auto-restores the docked left sidebar.
+        state.setRightPanelOpen(false)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.isLeftSidebarAutoTucked)
+        XCTAssertFalse(state.showsScrim)
+    }
+
+    func testTwoColumnClosingRightPanelWhileLeftDrawerOpenRestoresDockedSidebar() {
+        var state = AdaptiveShellState(usableWidth: 883)
+        state.setRightPanelOpen(true)
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+        XCTAssertTrue(state.showsScrim)
+
+        state.setRightPanelOpen(false)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.showsScrim)
+    }
+
+    func testTwoColumnManualSidebarCollapseWhenResting() {
+        var state = AdaptiveShellState(usableWidth: 883)
+        XCTAssertEqual(state.leftPresentation, .docked)
+
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertTrue(state.showsSidebarToggle)
+        XCTAssertFalse(state.showsScrim)
+
+        // Manual collapse stays respected if right panel opens then closes.
+        state.setRightPanelOpen(true)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .docked)
+
+        state.setRightPanelOpen(false)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+
+        // Tapping sidebar toggle while resting brings it back docked.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .docked)
+    }
+
+    // MARK: - Portrait overlay mutual-exclusion drawers
+
+    func testPortraitOverlayMutualExclusionAndScrimDismiss() {
+        var state = AdaptiveShellState(usableWidth: 669)
+        XCTAssertEqual(state.tier, .portraitOverlay)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertTrue(state.showsSidebarToggle)
+        XCTAssertFalse(state.showsScrim)
+
+        // Open left drawer.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertTrue(state.showsScrim)
+
+        // Opening right panel closes left drawer.
+        state.setRightPanelOpen(true)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .drawer)
+        XCTAssertTrue(state.showsScrim)
+
+        // Opening left drawer closes right drawer.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.isRightPanelOpen)
+        XCTAssertTrue(state.showsScrim)
+
+        // Scrim dismisses active left drawer.
+        XCTAssertFalse(state.dismissDrawers())
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertFalse(state.showsScrim)
+
+        // Scrim dismisses active right drawer and signals closure.
+        state.setRightPanelOpen(true)
+        XCTAssertEqual(state.rightPresentation, .drawer)
+        XCTAssertTrue(state.dismissDrawers())
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.isRightPanelOpen)
+        XCTAssertFalse(state.showsScrim)
+    }
+
+    // MARK: - Resize and rotation transitions
+
+    func testResizeTransitionsPreserveOpenRightPanelState() {
+        // Start in three-column with both panels docked.
+        var state = AdaptiveShellState(usableWidth: 1_194)
+        state.setRightPanelOpen(true)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .docked)
+
+        // Shrink to two-column: left auto-tucks, right stays docked.
+        state.update(usableWidth: 883)
+        XCTAssertEqual(state.tier, .twoColumn)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertTrue(state.isRightPanelOpen)
+
+        // Open left drawer while tucked, then rotate to portrait overlay:
+        // right panel stays open as a drawer and left drawer closes to avoid overlap.
+        state.toggleLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+        state.update(usableWidth: 669)
+        XCTAssertEqual(state.tier, .portraitOverlay)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .drawer)
+        XCTAssertTrue(state.isRightPanelOpen)
+        XCTAssertTrue(state.showsScrim)
+
+        // Rotate back to two-column: right re-docks and scrim disappears.
+        state.update(usableWidth: 883)
+        XCTAssertEqual(state.tier, .twoColumn)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertFalse(state.showsScrim)
+
+        // Expand back to three-column: both left and right are docked again.
+        state.update(usableWidth: 1_194)
+        XCTAssertEqual(state.tier, .threeColumn)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertEqual(state.rightPresentation, .docked)
+        XCTAssertFalse(state.showsScrim)
+    }
+
+    func testResizeFromPortraitLeftDrawerToTwoColumnDocksSidebar() {
+        var state = AdaptiveShellState(usableWidth: 669, isLeftSidebarCollapsed: true)
+        state.openLeftSidebar()
+        XCTAssertEqual(state.leftPresentation, .drawer)
+
+        state.update(usableWidth: 883)
+        XCTAssertEqual(state.tier, .twoColumn)
+        XCTAssertEqual(state.leftPresentation, .docked)
+        XCTAssertFalse(state.showsScrim)
+    }
+
+    func testResizeToCompactStackHidesAllPanelsAndScrim() {
+        var state = AdaptiveShellState(usableWidth: 883)
+        state.setRightPanelOpen(true)
+        state.toggleLeftSidebar()
+        XCTAssertTrue(state.showsScrim)
+
+        state.update(usableWidth: 466)
+        XCTAssertEqual(state.tier, .compactStack)
+        XCTAssertEqual(state.leftPresentation, .hidden)
+        XCTAssertEqual(state.rightPresentation, .hidden)
+        XCTAssertFalse(state.showsScrim)
+        XCTAssertFalse(state.showsSidebarToggle)
+    }
+
+    // MARK: - Controller & workspace selection resolution
+
+    @MainActor
+    func testControllerNotifiesWhenScrimOrMutualExclusionClosesRightPanel() {
+        let controller = TabletShellController(usableWidth: 669)
+        var closeCount = 0
+        controller.onRightPanelClosed = { closeCount += 1 }
+
+        controller.setRightPanelOpen(true)
+        XCTAssertEqual(controller.rightPresentation, .drawer)
+        XCTAssertEqual(closeCount, 0)
+
+        // Scrim dismiss closes right drawer and invokes callback once.
+        controller.dismissDrawers()
+        XCTAssertFalse(controller.isRightPanelOpen)
+        XCTAssertEqual(closeCount, 1)
+
+        // Opening left drawer in portraitOverlay closes right drawer and invokes callback.
+        controller.setRightPanelOpen(true)
+        controller.toggleLeftSidebar()
+        XCTAssertEqual(controller.leftPresentation, .drawer)
+        XCTAssertFalse(controller.isRightPanelOpen)
+        XCTAssertEqual(closeCount, 2)
+
+        // Scrim dismiss of left drawer does NOT fire right-panel callback.
+        controller.dismissDrawers()
+        XCTAssertEqual(closeCount, 2)
+    }
+
+    func testResolvedWorkspaceIdPrefersCurrentThenPersistedThenFirst() {
+        let bots = ["bot-atlas", "bot-scout"]
+        XCTAssertEqual(
+            HomeMode.resolvedWorkspaceId(pathRoot: .bot("bot-scout"), persistedId: "bot-atlas", botIds: bots),
+            "bot-scout")
+        XCTAssertEqual(
+            HomeMode.resolvedWorkspaceId(pathRoot: .chat("c1"), persistedId: "bot-scout", botIds: bots),
+            "bot-scout")
+        XCTAssertEqual(
+            HomeMode.resolvedWorkspaceId(pathRoot: nil, persistedId: "bot-deleted", botIds: bots),
+            "bot-atlas")
+        XCTAssertEqual(
+            HomeMode.resolvedWorkspaceId(pathRoot: .bot("bot-deleted"), persistedId: "", botIds: bots),
+            "bot-atlas")
+        XCTAssertNil(
+            HomeMode.resolvedWorkspaceId(pathRoot: nil, persistedId: "bot-atlas", botIds: []))
+    }
+
+    @MainActor
+    func testRightDetailBridgeToggleReplaceAndDismissal() {
+        let controller = TabletShellController(usableWidth: 883)
+        let work = RightDetailTarget.botPage(botId: "bot-atlas", page: .workItem("w1"))
+        let routine = RightDetailTarget.botPage(botId: "bot-atlas", page: .routine("r1"))
+
+        // Opening first item sets target and docks right panel (auto-tucking left in twoColumn).
+        controller.toggleRightDetail(work)
+        XCTAssertEqual(controller.rightDetailTarget, work)
+        XCTAssertTrue(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .hidden)
+
+        // Opening left drawer over docked right panel, then tapping another item replaces target
+        // and closes the left drawer.
+        controller.toggleLeftSidebar()
+        XCTAssertEqual(controller.leftPresentation, .drawer)
+        controller.toggleRightDetail(routine)
+        XCTAssertEqual(controller.rightDetailTarget, routine)
+        XCTAssertTrue(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .hidden)
+
+        // Tapping the already-open item toggles the right panel closed and clears the target.
+        controller.toggleRightDetail(routine)
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertFalse(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .docked)
+
+        // In portraitOverlay, scrim dismissal clears rightDetailTarget too.
+        controller.update(usableWidth: 669)
+        controller.openRightDetail(work)
+        XCTAssertEqual(controller.rightPresentation, .drawer)
+        XCTAssertEqual(controller.rightDetailTarget, work)
+        controller.dismissDrawers()
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertFalse(controller.isRightPanelOpen)
+    }
+
+    // MARK: - Reopen target memory, history mapping, and reveal bridge
+
+    @MainActor
+    func testReopenTargetRemembersPerBotAndNeverReturnsOverview() {
+        let controller = TabletShellController(usableWidth: 1_194)
+
+        // Fresh workspace falls back to Needs you when needs > 0, else Activity.
+        XCTAssertEqual(
+            controller.reopenTarget(for: "bot-atlas", needsCount: 2),
+            .botPage(botId: "bot-atlas", page: .needsYou))
+        XCTAssertEqual(
+            controller.reopenTarget(for: "bot-atlas", needsCount: 0),
+            .botPage(botId: "bot-atlas", page: .activity))
+
+        // Opening a detail item stores it per workspace and survives closing.
+        let work = RightDetailTarget.botPage(botId: "bot-atlas", page: .workItem("w-42"))
+        controller.openRightDetail(work)
+        controller.closeRightDetail()
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 3), work)
+        XCTAssertEqual(
+            controller.reopenTarget(for: "bot-scout", needsCount: 1),
+            .botPage(botId: "bot-scout", page: .needsYou))
+
+        // Opening a second workspace's session keeps both workspaces independent.
+        let session = RightDetailTarget.session(chatId: "chat-ws-1", botId: "bot-scout")
+        controller.openRightDetail(session)
+        controller.closeRightDetail()
+        XCTAssertEqual(controller.reopenTarget(for: "bot-scout", needsCount: 0), session)
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 0), work)
+
+        // Overview is phone-only and must never overwrite or be returned by reopenTarget.
+        controller.openRightDetail(.botPage(botId: "bot-atlas", page: .overview))
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 0), work)
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "bot-new",
+                lastTarget: .botPage(botId: "bot-new", page: .overview),
+                needsCount: 0),
+            .botPage(botId: "bot-new", page: .activity))
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "bot-new",
+                lastTarget: .botPage(botId: "bot-new", page: .overview),
+                needsCount: 4),
+            .botPage(botId: "bot-new", page: .needsYou))
+
+        // Mismatched botId on lastTarget falls back cleanly.
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "bot-other",
+                lastTarget: work,
+                needsCount: 0),
+            .botPage(botId: "bot-other", page: .activity))
+    }
+
+    @MainActor
+    func testRightDetailHistoryTargetAndRevealBridge() {
+        let target = RightDetailTarget.history(botId: "bot-atlas")
+        XCTAssertEqual(target.botId, "bot-atlas")
+        XCTAssertEqual(target.id, "history:bot-atlas")
+
+        // History search is owned by the canvas header, so no sidebar card takes the focused plate.
+        XCTAssertNil(WorkspaceBoardCard.cardOf(target))
+        let drawn: Set<WorkspaceBoardCard> = [.needs, .work, .routines, .projects, .connections]
+        XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: WorkspaceBoardCard.cardOf(target), drawn: drawn))
+
+        // Reveal bridge issues monotonically increasing tokens so repeating the same hit still fires.
+        let controller = TabletShellController(usableWidth: 883)
+        XCTAssertNil(controller.pendingReveal)
+        controller.revealTranscriptEntry("entry-1", in: "chat-bot-atlas")
+        let first = controller.pendingReveal
+        XCTAssertEqual(first?.chatId, "chat-bot-atlas")
+        XCTAssertEqual(first?.entryId, "entry-1")
+        XCTAssertEqual(first?.token, 1)
+
+        controller.revealTranscriptEntry("entry-1", in: "chat-bot-atlas")
+        XCTAssertEqual(controller.pendingReveal?.token, 2)
+        XCTAssertNotEqual(controller.pendingReveal, first)
+    }
+
+    func testTabletChatOpenActionRoutesWorkspaceSessionsAndThreadsVsRegularSessions() {
+        // Current workspace's own chat focuses the canvas rather than opening in right panel.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-atlas",
+                isWorkspaceChat: true,
+                isReadOnlyThread: false,
+                botId: "bot-atlas",
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas",
+                activeBotChatId: "chat-atlas"),
+            .focusCurrentWorkspaceChat)
+
+        // Another workspace's chat switches the center canvas to that workspace.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-scout",
+                isWorkspaceChat: true,
+                isReadOnlyThread: false,
+                botId: "bot-scout",
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas"),
+            .openWorkspaceInCanvas(botId: "bot-scout"))
+
+        // Read-only hidden thread opens in RightDetailHost as `.thread`.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "thread-work-1",
+                isWorkspaceChat: false,
+                isReadOnlyThread: true,
+                botId: "bot-atlas",
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas"),
+            .openInRightPanel(.thread(chatId: "thread-work-1", botId: "bot-atlas")))
+
+        // Workspace-started session opens in RightDetailHost as `.session`.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-worker-1",
+                isWorkspaceChat: false,
+                isReadOnlyThread: false,
+                botId: nil,
+                workspaceSessionBotId: "bot-atlas",
+                activeBotId: "bot-atlas"),
+            .openInRightPanel(.session(chatId: "chat-worker-1", botId: "bot-atlas")))
+
+        // Regular user session opens in the center canvas.
+        XCTAssertEqual(
+            TabletChatOpenAction.resolve(
+                chatId: "chat-regular",
+                isWorkspaceChat: false,
+                isReadOnlyThread: false,
+                botId: nil,
+                workspaceSessionBotId: nil,
+                activeBotId: "bot-atlas"),
+            .openSessionInCanvas(chatId: "chat-regular"))
+    }
+
+    // MARK: - Duo iOS 27.1+ occlusion inset computation
+
+    func testOcclusionInsetsZeroOnStandardPhoneAndPad() {
+        // No occlusions -> zero.
+        XCTAssertEqual(
+            OcclusionInsets.compute(
+                bounds: CGRect(x: 0, y: 0, width: 1_194, height: 834),
+                safeAreaInsets: EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0),
+                occlusions: []),
+            .zero)
+
+        // Standard iPhone Dynamic Island fully covered by top safe area -> zero.
+        XCTAssertEqual(
+            OcclusionInsets.compute(
+                bounds: CGRect(x: 0, y: 0, width: 393, height: 852),
+                safeAreaInsets: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0),
+                occlusions: [CGRect(x: 133, y: 11, width: 126, height: 37)]),
+            .zero)
+
+        // Standard iPhone landscape Dynamic Island fully covered by leading safe area -> zero.
+        XCTAssertEqual(
+            OcclusionInsets.compute(
+                bounds: CGRect(x: 0, y: 0, width: 852, height: 393),
+                safeAreaInsets: EdgeInsets(top: 0, leading: 59, bottom: 21, trailing: 59),
+                occlusions: [CGRect(x: 11, y: 133, width: 37, height: 126)]),
+            .zero)
+    }
+
+    func testOcclusionInsetsComputesExactDeltaWhenOcclusionIntrudesPastSafeArea() {
+        // Duo right Vertical Bar intruding 50pt when trailing safeAreaInset is 0.
+        let fullTrailing = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 933, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [CGRect(x: 883, y: 80, width: 50, height: 509)])
+        XCTAssertEqual(fullTrailing, OcclusionInsets(top: 0, leading: 0, bottom: 0, trailing: 50))
+
+        // Partial safe area coverage (20pt already covered) -> only 30pt extra needed.
+        let partialTrailing = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 933, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 20),
+            occlusions: [CGRect(x: 883, y: 80, width: 50, height: 509)])
+        XCTAssertEqual(partialTrailing, OcclusionInsets(top: 0, leading: 0, bottom: 0, trailing: 30))
+
+        // Fully covered by trailing safe area -> zero extra inset.
+        let coveredTrailing = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 933, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 50),
+            occlusions: [CGRect(x: 883, y: 80, width: 50, height: 509)])
+        XCTAssertEqual(coveredTrailing, .zero)
+
+        // Top camera cutout protruding 12pt past top safe area + trailing rail intruding 44pt.
+        let combined = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 883, height: 669),
+            safeAreaInsets: EdgeInsets(top: 20, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [
+                CGRect(x: 420, y: 8, width: 24, height: 24),
+                CGRect(x: 839, y: 120, width: 44, height: 420),
+            ])
+        XCTAssertEqual(combined, OcclusionInsets(top: 12, leading: 0, bottom: 0, trailing: 44))
+
+        // Leading occlusion (rotated landscape) & empty/out-of-bounds rects ignored.
+        let leading = OcclusionInsets.compute(
+            bounds: CGRect(x: 0, y: 0, width: 883, height: 669),
+            safeAreaInsets: EdgeInsets(),
+            occlusions: [
+                .zero,
+                .null,
+                CGRect(x: 950, y: 0, width: 40, height: 400),
+                CGRect(x: 0, y: 100, width: 36, height: 400),
+            ])
+        XCTAssertEqual(leading, OcclusionInsets(top: 0, leading: 36, bottom: 0, trailing: 0))
+    }
+
+    func testDuoVerticalRailMetricsInactiveOnIPadAndActiveOnDuo() {
+        let ipad = DuoVerticalRailMetrics.resolve(
+            edge: .unspecified,
+            fullBounds: CGRect(x: 0, y: 0, width: 1_194, height: 834),
+            safeAreaInsets: EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [])
+        XCTAssertFalse(ipad.isActive)
+        XCTAssertEqual(ipad, .none)
+
+        // Duo unfolded landscape with active status cluster occlusion centered 48pt from trailing edge.
+        let duoWithStatus = DuoVerticalRailMetrics.resolve(
+            edge: .trailing,
+            fullBounds: CGRect(x: 0, y: 0, width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            occlusions: [CGRect(x: 883, y: 34, width: 40, height: 70)])
+        XCTAssertTrue(duoWithStatus.isActive)
+        XCTAssertEqual(duoWithStatus.edge, .trailing)
+        XCTAssertEqual(duoWithStatus.laneWidth, 84)
+        XCTAssertEqual(duoWithStatus.centerFromEdge, 48, accuracy: 0.5)
+        XCTAssertEqual(duoWithStatus.contentTopY, 122, accuracy: 0.5)
+
+        // Fallback without occlusions still aligns cleanly inside the trailing lane.
+        let duoFallback = DuoVerticalRailMetrics.resolve(
+            edge: .trailing,
+            fullBounds: CGRect(x: 0, y: 0, width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            occlusions: [])
+        XCTAssertTrue(duoFallback.isActive)
+        XCTAssertGreaterThanOrEqual(duoFallback.centerFromEdge, 44)
+        XCTAssertGreaterThanOrEqual(duoFallback.contentTopY, 122)
+
+        // Leading vertical bar (RTL / inverted orientation) mirrors cleanly.
+        let duoLeading = DuoVerticalRailMetrics.resolve(
+            edge: .leading,
+            fullBounds: CGRect(x: 0, y: 0, width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 84, bottom: 20, trailing: 0),
+            occlusions: [CGRect(x: 28, y: 34, width: 40, height: 76)])
+        XCTAssertTrue(duoLeading.isActive)
+        XCTAssertEqual(duoLeading.edge, .leading)
+        XCTAssertEqual(duoLeading.centerFromEdge, 48, accuracy: 0.5)
+        XCTAssertEqual(duoLeading.contentTopY, 128, accuracy: 0.5)
+    }
+
+    func testRightPanelGlassGeometryHarmonizesWithDuoVerticalRailAndIPadBezel() {
+        // iPhone Duo unfolded landscape (.twoColumn + vertical rail):
+        // 380pt width aligns past the 475.5pt hinge crease, 24pt corner radius
+        // matches the 48pt vertical rail pill curvature, 4pt trailing inset leaves
+        // a 16pt breathing channel before the rail pill.
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelWidth(for: .twoColumn, hasVerticalRail: true), 380)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: 36, hasVerticalRail: true), 24)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: true), 4)
+
+        // iPad (.twoColumn & .threeColumn without vertical rail):
+        // keeps standard panel widths, bezel-concentric corners, and 10pt outer inset.
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelWidth(for: .twoColumn, hasVerticalRail: false), 368)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelWidth(for: .threeColumn, hasVerticalRail: false), 368)
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: 26, hasVerticalRail: false), 26)
+        XCTAssertNil(TabletGlassPanelStyle.rightPanelCornerRadius(concentric: nil, hasVerticalRail: false))
+        XCTAssertEqual(TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: false), 10)
+    }
+
+    @MainActor
+    func testCanvasScrollAmbientModelFiltersJitterAndNonFiniteOffsets() {
+        let model = CanvasScrollAmbientModel()
+        XCTAssertEqual(model.scrollY, 0)
+
+        // Sub-0.5pt jitter is ignored.
+        model.update(scrollY: 0.3)
+        XCTAssertEqual(model.scrollY, 0)
+
+        // Real scroll updates land immediately (including negative rubber-band).
+        model.update(scrollY: 180)
+        XCTAssertEqual(model.scrollY, 180)
+        model.update(scrollY: -42)
+        XCTAssertEqual(model.scrollY, -42)
+
+        // Non-finite inputs are ignored.
+        model.update(scrollY: .nan)
+        model.update(scrollY: .infinity)
+        XCTAssertEqual(model.scrollY, -42)
+
+        model.reset()
+        XCTAssertEqual(model.scrollY, 0)
+    }
+
+    func testSidebarAmbientParallaxMovesMonotonicallyWithScrollAndWrapsSeamlessly() {
+        let tile = SidebarAmbientParallax.tileHeight(for: 669)
+        XCTAssertEqual(tile, SidebarAmbientParallax.minimumTileHeight)
+        XCTAssertEqual(SidebarAmbientParallax.tileHeight(for: 1_376), 1_376)
+
+        // Resting and Reduce Motion stay pinned at 0.
+        XCTAssertEqual(SidebarAmbientParallax.wrappedOffset(scrollY: 0, tileHeight: tile, reduceMotion: false), 0)
+        XCTAssertEqual(SidebarAmbientParallax.wrappedOffset(scrollY: 420, tileHeight: tile, reduceMotion: true), 0)
+        XCTAssertEqual(SidebarAmbientParallax.wrappedOffset(scrollY: .nan, tileHeight: tile, reduceMotion: false), 0)
+
+        // Stepping scrollY upward (finger dragging up, content moving up) ALWAYS
+        // moves the unwrapped visual position strictly upward (delta < 0),
+        // even across multiple tile-wrap boundaries.
+        let step: CGFloat = 100
+        let expectedDelta = -step * SidebarAmbientParallax.factor
+        var previous = SidebarAmbientParallax.wrappedOffset(scrollY: -300, tileHeight: tile, reduceMotion: false)
+        for sample in stride(from: CGFloat(-200), through: 5_000, by: step) {
+            let current = SidebarAmbientParallax.wrappedOffset(scrollY: sample, tileHeight: tile, reduceMotion: false)
+            XCTAssertGreaterThanOrEqual(current, -tile)
+            XCTAssertLessThanOrEqual(current, 0)
+            var delta = current - previous
+            if delta > tile / 2 { delta -= tile }
+            if delta < -tile / 2 { delta += tile }
+            XCTAssertEqual(delta, expectedDelta, accuracy: 0.001, "Direction reversed at scrollY=\(sample)")
+            previous = current
+        }
+
+        // Stepping scrollY downward (finger dragging down, content moving down)
+        // ALWAYS moves the visual position strictly downward (delta > 0).
+        previous = SidebarAmbientParallax.wrappedOffset(scrollY: 1_200, tileHeight: tile, reduceMotion: false)
+        for sample in stride(from: CGFloat(1_100), through: -400, by: -step) {
+            let current = SidebarAmbientParallax.wrappedOffset(scrollY: sample, tileHeight: tile, reduceMotion: false)
+            XCTAssertGreaterThanOrEqual(current, -tile)
+            XCTAssertLessThanOrEqual(current, 0)
+            var delta = current - previous
+            if delta > tile / 2 { delta -= tile }
+            if delta < -tile / 2 { delta += tile }
+            XCTAssertEqual(delta, -expectedDelta, accuracy: 0.001, "Direction reversed at scrollY=\(sample)")
+            previous = current
+        }
+    }
+
+    func testBotStyleHueLookupMatchesPalette() {
+        XCTAssertEqual(BotStyle.hue("indigo"), 277)
+        XCTAssertEqual(BotStyle.hue("teal"), 185)
+        XCTAssertNil(BotStyle.hue(nil))
+        XCTAssertNil(BotStyle.hue("unknown"))
+    }
+}

@@ -15,9 +15,14 @@ enum BotStyle {
         ("blue", 250), ("indigo", 277), ("purple", 310), ("pink", 350),
     ]
 
+    /// The OKLCH hue (degrees) for a colour key; nil for none or an unknown key.
+    static func hue(_ key: String?) -> Double? {
+        colors.first(where: { $0.key == key })?.hue
+    }
+
     /// The tint for a colour key; nil for none or an unknown key.
     static func color(_ key: String?) -> Color? {
-        guard let hue = colors.first(where: { $0.key == key })?.hue else { return nil }
+        guard let hue = hue(key) else { return nil }
         return Theme.adaptive(light: oklch(0.58, 0.15, hue), dark: oklch(0.72, 0.15, hue))
     }
 

@@ -18,7 +18,7 @@ struct WorkListPage: View {
 
     var body: some View {
         let lists = BoardWorkLists(model.data?.work(of: botId) ?? [])
-        BotPageList(title: "Work") {
+        BotPageList(title: "Work", symbol: "list.bullet.indent") {
             section("Running", lists.running)
             section("Proposed", lists.proposed)
             section("Finished", lists.finished)
@@ -40,7 +40,10 @@ struct WorkListPage: View {
                     action: ("View all activity", { showActivity = true }))
             }
         }
-        .navigationDestination(isPresented: $showActivity) { BotActivityPage(botId: botId) }
+        .navigationDestination(isPresented: $showActivity) {
+            BotActivityPage(botId: botId)
+                .environment(\.rightPanelIsSubpage, true)
+        }
     }
 
     @ViewBuilder
@@ -64,6 +67,7 @@ struct WorkListPage: View {
 struct WorkItemPage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @Environment(\.seedComposer) private var seedComposer
     @Environment(\.botOpenChat) private var openChat
     let botId: String
@@ -81,7 +85,9 @@ struct WorkItemPage: View {
                 .task(id: BodyWatch(work)) { await watchBodies(BodyWatch(work)) }
         } else {
             BotEmptyState(
-                symbol: "list.bullet.indent", title: "Work gone", hint: "It was deleted on another device.")
+                symbol: "list.bullet.indent", title: "Work gone", hint: "It was deleted on another device."
+            )
+            .rightPanelFallbackChrome(title: "Work", symbol: "list.bullet.indent")
         }
     }
 
@@ -141,7 +147,26 @@ struct WorkItemPage: View {
         let stepsCut =
             text.plan.isPreview && WorkFlow.showsPlan(phase)
             ? Set(text.details.indices.filter { Self.isCut(text.details[$0]) }) : []
-        return BotPageList(title: "Work") {
+        return BotPageList(title: "Work", symbol: "list.bullet.indent") {
+            if threadListed, let thread = work.threadChatId {
+                RightPanelNavIconLink(
+                    value: BotThreadLink(chatId: thread),
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    label: "Open the coordinator",
+                    hint: "The session that runs this plan",
+                    identifier: "work-thread")
+            }
+            if phase.ended {
+                RightPanelIconButton(
+                    symbol: "trash",
+                    label: "Delete",
+                    role: .destructive,
+                    identifier: "work-delete"
+                ) {
+                    confirmDelete = true
+                }
+            }
+        } content: {
             // How it stands (its times on a tap), its title, and the one
             // project every step works in. Counts and times are not
             // repeated here: the steps show how far it is.
@@ -234,34 +259,43 @@ struct WorkItemPage: View {
                             .padding(.vertical, 4)
                     }
                     WorkFlow(work: work, shared: shared != nil, details: text.details, loadingSteps: stepsCut)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, hostedInGlassPanel ? 2 : 6)
                 } header: {
                     // A heading only where a result stands above the steps.
-                    if result != nil { ListSectionHeader(title: "Steps") }
+                    if result != nil {
+                        ListSectionHeader(title: "Steps")
+                    } else if hostedInGlassPanel {
+                        Rectangle()
+                            .fill(Theme.border)
+                            .frame(height: 0.5)
+                            .padding(.bottom, 6)
+                    }
                 }
                 .groupedRowStyle()
             }
         }
         .toolbar {
-            if threadListed, let thread = work.threadChatId {
-                ToolbarItem(placement: .topBarTrailing) {
-                    // Not a step's session (those open from their steps):
-                    // the one that runs the plan and starts them.
-                    NavigationLink(value: BotThreadLink(chatId: thread)) {
-                        Label("Open the coordinator", systemImage: "point.3.connected.trianglepath.dotted")
+            if !hostedInGlassPanel {
+                if threadListed, let thread = work.threadChatId {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        // Not a step's session (those open from their steps):
+                        // the one that runs the plan and starts them.
+                        NavigationLink(value: BotThreadLink(chatId: thread)) {
+                            Label("Open the coordinator", systemImage: "point.3.connected.trianglepath.dotted")
+                        }
+                        .accessibilityHint("The session that runs this plan")
+                        .accessibilityIdentifier("work-thread")
                     }
-                    .accessibilityHint("The session that runs this plan")
-                    .accessibilityIdentifier("work-thread")
                 }
-            }
-            if phase.ended {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Delete", systemImage: "trash", role: .destructive) { confirmDelete = true }
-                        .accessibilityIdentifier("work-delete")
+                if phase.ended {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Delete", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                            .accessibilityIdentifier("work-delete")
+                    }
                 }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             if phase.awaiting {
                 BotDecisionBar(
                     decisions: [

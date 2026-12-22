@@ -131,6 +131,7 @@ func memoryStoreTitle(_ scope: MemoryScope, botId: String, data: (any WorkspaceD
 
 struct MemoryPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let botId: String
     let scope: MemoryScope
     @State private var state = MemoryPageState()
@@ -163,16 +164,22 @@ struct MemoryPage: View {
                 .listRowBackground(Color.clear)
             }
         }
-        .botPageStyle(title: memoryStoreTitle(scope, botId: botId, data: model.data))
+        .botPageStyle(title: memoryStoreTitle(scope, botId: botId, data: model.data), symbol: "book") {
+            RightPanelIconButton(symbol: "plus", label: "New file", identifier: "memory-new-file") {
+                editor = MemoryEditorTarget(path: nil, text: "")
+            }
+        }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    editor = MemoryEditorTarget(path: nil, text: "")
-                } label: {
-                    Image(systemName: "plus")
+            if !hostedInGlassPanel {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        editor = MemoryEditorTarget(path: nil, text: "")
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("New file")
+                    .accessibilityIdentifier("memory-new-file")
                 }
-                .accessibilityLabel("New file")
-                .accessibilityIdentifier("memory-new-file")
             }
         }
         .safeAreaInset(edge: .bottom) {
@@ -187,7 +194,10 @@ struct MemoryPage: View {
                 if target.path == nil { created = .memoryFile(scope, path: path) }
             }
         }
-        .navigationDestination(item: $created) { BotPageView(botId: botId, page: $0) }
+        .navigationDestination(item: $created) {
+            BotPageView(botId: botId, page: $0)
+                .environment(\.rightPanelIsSubpage, true)
+        }
         .memoryFailureAlert(state)
         .task(id: "\(state.attempt)") {
             await state.watch(model.data, scope: scope)
@@ -599,6 +609,7 @@ private struct MemoryPillButton: View {
 struct MemoryFilePage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let botId: String
     let scope: MemoryScope
     let path: String
@@ -660,9 +671,27 @@ struct MemoryFilePage: View {
             }
         }
         // The header names the file; the bar keeps its buttons.
-        .botPageStyle(title: "")
-        .toolbar {
+        .botPageStyle(title: file.map { MemoryFormat.fileName($0.path) } ?? "Memory", symbol: "doc.text") {
             if let file {
+                RightPanelTextButton(title: "Edit", identifier: "memory-file-edit") {
+                    editor = MemoryEditorTarget(path: file.path, text: file.text)
+                }
+                RightPanelMenuButton(label: "More", identifier: "memory-file-more") {
+                    Button("Rename…", systemImage: "pencil") {
+                        renameText = MemoryFormat.displayPath(file.path)
+                        renaming = true
+                    }
+                    .disabled(file.path == MemoryLimits.index)
+                    Button("Copy", systemImage: "doc.on.doc") {
+                        UIPasteboard.general.string = file.text
+                        state.say("Copied.", error: false)
+                    }
+                    Button("Delete…", systemImage: "trash", role: .destructive) { confirmDelete = true }
+                }
+            }
+        }
+        .toolbar {
+            if !hostedInGlassPanel, let file {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Edit") { editor = MemoryEditorTarget(path: file.path, text: file.text) }
                         .accessibilityIdentifier("memory-file-edit")

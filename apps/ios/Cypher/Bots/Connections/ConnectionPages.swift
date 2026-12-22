@@ -11,6 +11,7 @@ import SwiftUI
 
 struct ConnectionListPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let botId: String
     @State private var connecting = false
 
@@ -28,7 +29,13 @@ struct ConnectionListPage: View {
             }
             .groupedRowStyle()
         }
-        .botPageStyle(title: "Connections")
+        .botPageStyle(title: "Connections", symbol: "person.2") {
+            RightPanelNavIconLink(
+                value: BotPage.connect,
+                symbol: "plus",
+                label: "Connect a workspace",
+                identifier: "connections-connect")
+        }
         .overlay {
             if rows.isEmpty {
                 BotEmptyState(
@@ -39,15 +46,20 @@ struct ConnectionListPage: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                NavigationLink(value: BotPage.connect) {
-                    Image(systemName: "plus")
+            if !hostedInGlassPanel {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink(value: BotPage.connect) {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Connect a workspace")
+                    .accessibilityIdentifier("connections-connect")
                 }
-                .accessibilityLabel("Connect a workspace")
-                .accessibilityIdentifier("connections-connect")
             }
         }
-        .navigationDestination(isPresented: $connecting) { ConnectPage(botId: botId) }
+        .navigationDestination(isPresented: $connecting) {
+            ConnectPage(botId: botId)
+                .environment(\.rightPanelIsSubpage, true)
+        }
     }
 }
 
@@ -196,6 +208,7 @@ struct ExchangeRow: View {
 
 struct ConnectionPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let botId: String
     let connectionId: String
     @State private var confirmRevoke = false
@@ -209,7 +222,19 @@ struct ConnectionPage: View {
                 content(connection, bot: bot)
             }
         }
-        .botPageStyle(title: "Connection")
+        .botPageStyle(title: "Connection", symbol: "person.2") {
+            if let connection, connection.isLive, connection.revokeRequestedAt == nil {
+                RightPanelIconButton(
+                    symbol: "trash",
+                    label: "Disconnect",
+                    role: .destructive,
+                    identifier: "connection-revoke",
+                    disabled: runner.busy
+                ) {
+                    confirmRevoke = true
+                }
+            }
+        }
         .overlay {
             if connection == nil || bot == nil {
                 BotEmptyState(
@@ -217,7 +242,7 @@ struct ConnectionPage: View {
             }
         }
         .toolbar {
-            if let connection, connection.isLive, connection.revokeRequestedAt == nil {
+            if !hostedInGlassPanel, let connection, connection.isLive, connection.revokeRequestedAt == nil {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Disconnect", systemImage: "trash", role: .destructive) { confirmRevoke = true }
                         .disabled(runner.busy)
@@ -426,7 +451,11 @@ struct ExchangePage: View {
                 content(exchange, awaiting: awaiting)
             }
         }
-        .botPageStyle(title: awaiting ? "Review" : "Question")
+        .botPageStyle(
+            title: awaiting ? "Review" : "Question",
+            symbol: awaiting ? reviewSymbol : "bubble.left.and.text.bubble.right",
+            tint: awaiting ? Theme.warning : Theme.textMuted
+        )
         .scrollDismissesKeyboard(.interactively)
         .overlay {
             if exchange == nil {
@@ -435,7 +464,7 @@ struct ExchangePage: View {
                     hint: "It may have been removed on another device.")
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             if let exchange, awaiting {
                 BotDecisionBar(
                     decisions: [
@@ -621,9 +650,12 @@ struct ConnectPage: View {
                 )
             }
         }
-        .botPageStyle(title: "Connect")
+        .botPageStyle(title: "Connect", symbol: "link")
         .scrollDismissesKeyboard(.interactively)
-        .navigationDestination(item: $opened) { BotPageView(botId: botId, page: $0) }
+        .navigationDestination(item: $opened) {
+            BotPageView(botId: botId, page: $0)
+                .environment(\.rightPanelIsSubpage, true)
+        }
         .botActionAlert(runner)
     }
 

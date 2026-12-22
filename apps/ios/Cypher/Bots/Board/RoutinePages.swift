@@ -10,6 +10,7 @@ import SwiftUI
 
 struct RoutineListPage: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     let botId: String
     @State private var runner = BotActionRunner()
     @State private var adding = false
@@ -19,7 +20,11 @@ struct RoutineListPage: View {
         TimelineView(.everyMinute) { context in
             let now = Int64(context.date.timeIntervalSince1970 * 1000)
             let routines = model.data?.routinesInOrder(of: botId, now: now) ?? []
-            BotPageList(title: "Routines") {
+            BotPageList(title: "Routines", symbol: "clock.arrow.circlepath") {
+                RightPanelIconButton(symbol: "plus", label: "New routine", identifier: "routine-new") {
+                    adding = true
+                }
+            } content: {
                 if let bot = model.bot(id: botId), bot.paused, !routines.isEmpty {
                     Section {
                         RoutinePausedNote(bot: bot)
@@ -60,13 +65,16 @@ struct RoutineListPage: View {
             }
         }
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Button("New routine", systemImage: "plus") { adding = true }
-                    .accessibilityIdentifier("routine-new")
+            if !hostedInGlassPanel {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("New routine", systemImage: "plus") { adding = true }
+                        .accessibilityIdentifier("routine-new")
+                }
             }
         }
         .navigationDestination(isPresented: $adding) {
             RoutineFormPage(botId: botId, routineId: nil)
+                .environment(\.rightPanelIsSubpage, true)
         }
         .routineDeleteConfirmation($deleting, runner: runner)
         .botActionAlert(runner)
@@ -220,6 +228,7 @@ private struct RoutineDeleteConfirmation: ViewModifier {
 struct RoutinePage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @Environment(\.botOpenChat) private var openChat
     let botId: String
     let routineId: String
@@ -242,9 +251,7 @@ struct RoutinePage: View {
                 symbol: "clock.arrow.circlepath", title: "Routine deleted",
                 hint: "It may have been deleted on another device."
             )
-            .background(Theme.surface.ignoresSafeArea())
-            .navigationTitle("Routine")
-            .navigationBarTitleDisplayMode(.inline)
+            .rightPanelFallbackChrome(title: "Routine", symbol: "clock.arrow.circlepath")
         }
     }
 
@@ -259,7 +266,16 @@ struct RoutinePage: View {
         let line = routine.setupLine(
             place: RoutineLook.place(routine.target, bot: bot, model: model),
             model: routine.chosenModel.map { modelLabels[$0] ?? $0 })
-        return BotPageList(title: "Routine") {
+        return BotPageList(title: "Routine", symbol: "clock.arrow.circlepath") {
+            RightPanelIconButton(
+                symbol: "trash",
+                label: "Delete",
+                role: .destructive,
+                identifier: "routine-delete"
+            ) {
+                deleting = routine
+            }
+        } content: {
             Section {
                 BotItemHeader(
                     status: RoutineWords.status(
@@ -305,12 +321,14 @@ struct RoutinePage: View {
             sessionsSection(routine)
         }
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button("Delete", systemImage: "trash", role: .destructive) { deleting = routine }
-                    .accessibilityIdentifier("routine-delete")
+            if !hostedInGlassPanel {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Delete", systemImage: "trash", role: .destructive) { deleting = routine }
+                        .accessibilityIdentifier("routine-delete")
+                }
             }
         }
-        .safeAreaInset(edge: .bottom) {
+        .glassPanelFooter {
             BotDecisionBar(
                 decisions: [
                     BotDecision(title: "Edit") { editing = true },
@@ -321,6 +339,7 @@ struct RoutinePage: View {
         }
         .navigationDestination(isPresented: $editing) {
             RoutineFormPage(botId: botId, routineId: routine.id)
+                .environment(\.rightPanelIsSubpage, true)
         }
         .routineDeleteConfirmation($deleting, runner: runner) { dismiss() }
         .botActionAlert(runner)
