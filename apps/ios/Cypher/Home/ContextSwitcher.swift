@@ -40,7 +40,8 @@ struct ContextSwitcher: View {
     private var triggerLabel: some View {
         HStack(spacing: 7) {
             if mode == .workspaces, let bot = activeWorkspace {
-                BotAvatar(bot: bot, size: 22)
+                BotGlyph(bot: bot, size: 18)
+                    .accessibilityHidden(true)
                 Text(bot.name)
                     .font(Theme.sans(15, weight: .semibold, relativeTo: .headline))
                     .foregroundStyle(Theme.text)
@@ -168,7 +169,9 @@ struct ContextSwitcher: View {
             onSelectWorkspace(bot)
         } label: {
             HStack(spacing: 10) {
-                BotAvatar(bot: bot, size: 24)
+                BotGlyph(bot: bot, size: 18)
+                    .frame(width: 24, height: 24)
+                    .accessibilityHidden(true)
                 Text(bot.name)
                     .font(Theme.sans(14, weight: .medium, relativeTo: .subheadline))
                     .foregroundStyle(Theme.text)

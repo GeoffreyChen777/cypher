@@ -15,7 +15,8 @@ struct WorkspaceTitle: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            BotAvatar(bot: bot, size: 26)
+            BotGlyph(bot: bot, size: 20)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 2) {
                     Text(bot.name)
