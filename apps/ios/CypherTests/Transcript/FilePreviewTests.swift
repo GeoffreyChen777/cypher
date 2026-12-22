@@ -288,9 +288,9 @@ final class FilePreviewTests: XCTestCase {
         XCTAssertEqual(missing.failure, .notFound)
         XCTAssertEqual(missing.failure?.retryable, true)
         let outside = await loader.load("/etc/a.csv", kind: .csv, files: files)
-        XCTAssertEqual(outside.failure, .outside)
+        XCTAssertEqual(outside.failure, .outside("/etc/a.csv"))
         let escape = await loader.load("../a.pdf", kind: .pdf, files: files)
-        XCTAssertEqual(escape.failure, .outside)
+        XCTAssertEqual(escape.failure, .outside("/a.pdf"))
         host.files["big.html"] = Data(count: Int(FilePreview.htmlMaxBytes) + 1)
         let big = await loader.load("big.html", kind: .html, files: files)
         XCTAssertEqual(big.failure, .tooLarge(.html))
@@ -302,6 +302,48 @@ final class FilePreviewTests: XCTestCase {
             scope: "x", context: { ImageSource.Context(cwd: "/w", roots: ["/w"]) }, read: { _ in Data() })
         let old = await loader.load("a.csv", kind: .csv, files: imagesOnly)
         XCTAssertEqual(old.failure, .noFiles)
+    }
+
+    @MainActor
+    func testForgetOutsideReloadsBlockedFilePreviewsAndBumpsRevision() async throws {
+        let loader = FilePreviewLoader()
+        final class State {
+            var roots: [WorkspaceBrowserSession.FileRoot] = [.init(name: "w", path: "/w")]
+            var contextCalls = 0
+        }
+        let state = State()
+        let csv = Data("col,val\nok,1\n".utf8)
+        let files = TranscriptImageFiles(
+            scope: "preview-scope",
+            context: {
+                state.contextCalls += 1
+                return WorkspaceBrowserSession.imageContext(cwd: "/w", fileRoots: state.roots)
+            },
+            read: { _ in throw ImageLoadError.notFound },
+            preview: { candidate, _, _ in
+                guard candidate.path == "report.csv" else { throw RelayError.rpc("No such file or directory") }
+                return (csv, UInt64(csv.count))
+            })
+
+        let blocked = await loader.load("/tmp/report.csv", kind: .csv, files: files)
+        XCTAssertEqual(blocked.failure, .outside("/tmp/report.csv"))
+        let missing = await loader.load("missing.csv", kind: .csv, files: files)
+        XCTAssertEqual(missing.failure, .notFound)
+        let rev0 = loader.outsideRevision(for: "preview-scope")
+        let callsBefore = state.contextCalls
+
+        state.roots.append(.init(grantId: "grant-tmp", readOnly: true, name: "tmp", path: "/private/tmp"))
+        loader.forgetOutside(scope: "preview-scope")
+
+        XCTAssertEqual(loader.outsideRevision(for: "preview-scope"), rev0 + 1)
+        XCTAssertNil(loader.failure("/tmp/report.csv", files: files))
+        XCTAssertEqual(loader.failure("missing.csv", files: files), .notFound)
+
+        let loaded = try await loader.load("/tmp/report.csv", kind: .csv, files: files).get()
+        XCTAssertGreaterThan(state.contextCalls, callsBefore)
+        guard case .table(let table) = loaded.body else { return XCTFail("\(loaded.body)") }
+        XCTAssertEqual(table.columns, ["col", "val"])
+        XCTAssertEqual(table.rows, [["ok", "1"]])
     }
 }
 

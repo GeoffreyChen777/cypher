@@ -285,12 +285,188 @@ final class ImageSourceTests: XCTestCase {
                 files: TranscriptImageFiles(
                     scope: "chat-b", context: { ImageSource.Context() }, read: { _ in Data() }), size: .thumbnail))
         let outside = await loader.load("/etc/a.png", files: files, size: .block)
-        XCTAssertEqual(outside.failure, .outside)
+        XCTAssertEqual(outside.failure, .outside("/etc/a.png"))
         let tooLarge = TranscriptImageFiles(
             scope: "chat-c", context: { ImageSource.Context(cwd: "/w", roots: ["/w"]) },
             read: { _ in throw WorkspaceBrowserError.tooLarge })
         let big = await loader.load("a.png", files: tooLarge, size: .block)
         XCTAssertEqual(big.failure, .tooLarge)
+    }
+
+    // MARK: Outside-folder grants
+
+    func testOutsideFolderLabelsAndMatchingParityWithDesktop() {
+        XCTAssertEqual(ImageSource.outsideFolder("/tmp/shot.png"), "/tmp")
+        XCTAssertEqual(ImageSource.outsideFolder("/private/tmp/shot.png"), "/private/tmp")
+        XCTAssertEqual(ImageSource.outsideFolder("/Users/alice/Desktop/a.png"), "/Users/alice/Desktop")
+        XCTAssertEqual(ImageSource.outsideFolder("~/Desktop/a.png"), "~/Desktop")
+        XCTAssertEqual(ImageSource.outsideFolder("~/a.png"), "~")
+        XCTAssertEqual(ImageSource.outsideFolder("/a.png"), "/")
+        // Relative paths and above-home traversals are not grantable.
+        XCTAssertNil(ImageSource.outsideFolder("shots/a.png"))
+        XCTAssertNil(ImageSource.outsideFolder("~/../x.png"))
+        XCTAssertNil(ImageSource.outsideFolder("/"))
+        XCTAssertNil(ImageSource.outsideFolder("~"))
+
+        let home = "/Users/alice"
+        XCTAssertEqual(ImageSource.allowFolderLabel("/tmp", home: home), "Allow /tmp")
+        XCTAssertEqual(ImageSource.allowFolderLabel("/private/tmp", home: home), "Allow /tmp")
+        XCTAssertEqual(ImageSource.allowFolderLabel("/private/tmp/shots", home: home), "Allow /tmp/shots")
+        XCTAssertEqual(ImageSource.allowFolderLabel("/Users/alice/Desktop", home: home), "Allow ~/Desktop")
+        XCTAssertEqual(ImageSource.allowFolderLabel("~/Desktop", home: nil), "Allow ~/Desktop")
+        XCTAssertEqual(ImageSource.allowFolderLabel("/Users/alice", home: home), "Allow ~")
+        XCTAssertEqual(ImageSource.allowFolderLabel("/", home: home), "Allow /")
+
+        let deep = "/Users/alice/Documents/Projects/2026/Q4/screenshots"
+        XCTAssertEqual(ImageSource.displayFolder(deep, home: home), "~/Documents/Projects/2026/Q4/screenshots")
+        XCTAssertEqual(ImageSource.allowFolderLabel(deep, home: home), "Allow …/screenshots")
+        let deepVar = "/private/var/folders/ab/cdefghijklmnop12345/T/shots"
+        XCTAssertEqual(
+            ImageSource.displayFolder(deepVar, home: home),
+            "/var/folders/ab/cdefghijklmnop12345/T/shots")
+        XCTAssertEqual(ImageSource.allowFolderLabel(deepVar, home: home), "Allow …/shots")
+
+        XCTAssertTrue(ImageSource.sameFolder("/tmp", "/private/tmp"))
+        XCTAssertTrue(ImageSource.sameFolder("/tmp/shots/", "/private/tmp/shots"))
+        XCTAssertTrue(ImageSource.sameFolder("/var/folders/x", "/private/var/folders/x/"))
+        XCTAssertFalse(ImageSource.sameFolder("/tmp", "/tmp/shots"))
+        XCTAssertEqual(ImageSource.canonicalFolderKey("/private/tmp/shots/"), "/tmp/shots")
+        XCTAssertEqual(ImageSource.canonicalFolderKey("/private/var/folders/x/"), "/var/folders/x")
+    }
+
+    func testOutsideCardPresentationAndRefusalRules() {
+        let grantable = OutsideCardPresentation(
+            path: "/private/tmp/shot.png", home: "/Users/alice", canGrant: true, status: .idle)
+        XCTAssertEqual(grantable.folder, "/private/tmp")
+        XCTAssertEqual(grantable.subtitle, "Outside this session · /tmp")
+        XCTAssertEqual(grantable.allowLabel, "Allow /tmp")
+        XCTAssertTrue(grantable.showsAction)
+        XCTAssertFalse(grantable.granting)
+        XCTAssertNil(grantable.refusal)
+
+        let refused = OutsideCardPresentation(
+            path: "/Users/alice/.ssh/key.png", home: "/Users/alice", canGrant: true,
+            status: .refused("Cannot grant access to ~/.ssh."))
+        XCTAssertEqual(refused.subtitle, "Outside this session · ~/.ssh")
+        XCTAssertEqual(refused.refusal, "Cannot grant access to ~/.ssh.")
+        XCTAssertFalse(refused.showsAction)
+
+        let transient = OutsideCardPresentation(
+            path: "/tmp/shot.png", home: nil, canGrant: true,
+            status: .refused("The device hosting this session is offline."))
+        XCTAssertEqual(transient.refusal, "The device hosting this session is offline.")
+        XCTAssertTrue(transient.showsAction)
+
+        let nonGrantable = OutsideCardPresentation(
+            path: "/tmp/shot.png", home: "/Users/alice", canGrant: false, status: .idle)
+        XCTAssertNil(nonGrantable.folder)
+        XCTAssertEqual(nonGrantable.subtitle, "Outside this session's folders")
+        XCTAssertNil(nonGrantable.allowLabel)
+        XCTAssertFalse(nonGrantable.showsAction)
+    }
+
+    @MainActor
+    func testForgetOutsideEvictsOutsideFailuresContextsAndBumpsRevision() async throws {
+        let loader = ImageLoader()
+        final class State {
+            var roots: [WorkspaceBrowserSession.FileRoot] = [
+                .init(name: "app", path: "/Users/alice/app")
+            ]
+            var contextCalls = 0
+            var reads: [ImageSource.Candidate] = []
+        }
+        let state = State()
+        let bytes = png(width: 8, height: 4)
+        let filesA = TranscriptImageFiles(
+            scope: "scope-a",
+            context: {
+                state.contextCalls += 1
+                return WorkspaceBrowserSession.imageContext(cwd: "~/app", fileRoots: state.roots)
+            },
+            read: { candidate in
+                state.reads.append(candidate)
+                if candidate.path == "missing.png" { throw ImageLoadError.notFound }
+                return bytes
+            })
+        let filesB = TranscriptImageFiles(
+            scope: "scope-b",
+            context: { ImageSource.Context(cwd: "/other", roots: ["/other"]) },
+            read: { _ in bytes })
+
+        let firstOutside = await loader.load("/tmp/shot.png", files: filesA, size: .block)
+        XCTAssertEqual(firstOutside.failure, .outside("/tmp/shot.png"))
+        XCTAssertEqual(loader.cachedHome(for: "scope-a"), "/Users/alice")
+        let missing = await loader.load("missing.png", files: filesA, size: .block)
+        XCTAssertEqual(missing.failure, .notFound)
+        let otherScopeOutside = await loader.load("/tmp/shot.png", files: filesB, size: .block)
+        XCTAssertEqual(otherScopeOutside.failure, .outside("/tmp/shot.png"))
+        let contextCallsBeforeGrant = state.contextCalls
+
+        // Grant /private/tmp for scope-a and invalidate outside caches.
+        let revABefore = loader.outsideRevision(for: "scope-a")
+        let revBBefore = loader.outsideRevision(for: "scope-b")
+        state.roots.append(.init(grantId: "grant-tmp", readOnly: true, name: "tmp", path: "/private/tmp"))
+        loader.forgetOutside(scope: "scope-a")
+
+        XCTAssertEqual(loader.outsideRevision(for: "scope-a"), revABefore + 1)
+        XCTAssertEqual(loader.outsideRevision(for: "scope-b"), revBBefore)
+        XCTAssertNil(loader.failure("/tmp/shot.png", files: filesA))
+        // Non-outside failures and other scopes' outside failures remain cached.
+        XCTAssertEqual(loader.failure("missing.png", files: filesA), .notFound)
+        XCTAssertEqual(loader.failure("/tmp/shot.png", files: filesB), .outside("/tmp/shot.png"))
+
+        // Reload re-fetches context and loads via the /tmp alias of /private/tmp.
+        let reloaded = try await loader.load("/tmp/shot.png", files: filesA, size: .block).get()
+        XCTAssertEqual(reloaded.pixelSize, CGSize(width: 8, height: 4))
+        XCTAssertGreaterThan(state.contextCalls, contextCallsBeforeGrant)
+        XCTAssertEqual(state.reads.last, .init(root: "/tmp", path: "shot.png"))
+    }
+
+    @MainActor
+    func testGrantCoordinatorDeduplicatesAliasesAndRecordsRefusals() async {
+        let coordinator = OutsideFolderGrantCoordinator()
+        var callCount = 0
+        var continuation: CheckedContinuation<[WorkspaceBrowserSession.FileRoot], Error>?
+
+        let startedFirst = coordinator.requestGrant(scope: "chat-1", folder: "/tmp") { _ in
+            callCount += 1
+            return try await withCheckedThrowingContinuation { cont in
+                continuation = cont
+            }
+        }
+        XCTAssertTrue(startedFirst)
+        // Alias spelling sees the exact same in-flight state and is deduplicated.
+        XCTAssertEqual(coordinator.status(scope: "chat-1", folder: "/tmp"), .granting)
+        XCTAssertEqual(coordinator.status(scope: "chat-1", folder: "/private/tmp"), .granting)
+        let startedDuplicate = coordinator.requestGrant(scope: "chat-1", folder: "/private/tmp") { _ in
+            callCount += 1
+            return []
+        }
+        XCTAssertFalse(startedDuplicate)
+        // Yield so the spawned task reaches the continuation.
+        await Task.yield()
+        XCTAssertEqual(callCount, 1)
+        continuation?.resume(returning: [.init(grantId: "g1", readOnly: true, name: "tmp", path: "/private/tmp")])
+        await coordinator.grantAndWait(scope: "chat-1", folder: "/tmp") { _ in [] }
+        XCTAssertEqual(coordinator.status(scope: "chat-1", folder: "/tmp"), .idle)
+        XCTAssertEqual(coordinator.status(scope: "chat-1", folder: "/private/tmp"), .idle)
+
+        // Host refusal surfaces on both canonical and alias spellings.
+        await coordinator.grantAndWait(scope: "chat-1", folder: "/var/db") { _ in
+            throw RelayError.rpc("Cannot grant access to system database folders.")
+        }
+        XCTAssertEqual(
+            coordinator.status(scope: "chat-1", folder: "/private/var/db"),
+            .refused("Cannot grant access to system database folders."))
+        XCTAssertTrue(
+            OutsideFolderGrantCoordinator.isPermanentRefusal("Cannot grant access to system database folders."))
+
+        // Older host lacking GrantChatReadRoot gets a clean update message.
+        XCTAssertEqual(
+            OutsideFolderGrantCoordinator.errorMessage(RelayError.rpc("unknown method: GrantChatReadRoot")),
+            "This device's engine needs an update for that.")
+        XCTAssertTrue(
+            OutsideFolderGrantCoordinator.isPermanentRefusal("This device's engine needs an update for that."))
     }
 }
 
