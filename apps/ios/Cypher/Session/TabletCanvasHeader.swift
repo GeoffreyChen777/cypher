@@ -19,9 +19,12 @@ struct TabletCanvasHeader<Title: View, Trailing: View>: View {
     @ViewBuilder var title: Title
     @ViewBuilder var trailing: Trailing
 
+    @Environment(\.duoVerticalRail) private var duoVerticalRail
+
     static var minHeight: CGFloat { 48 }
 
     var body: some View {
+        let usesVerticalRail = duoVerticalRail.isActive
         GlassEffectContainer(spacing: 8) {
             HStack(spacing: 8) {
                 if showBack, let onBack {
@@ -33,7 +36,7 @@ struct TabletCanvasHeader<Title: View, Trailing: View>: View {
                     )
                     .glassEffect(.regular.interactive(), in: Circle())
                 }
-                if shell.showsSidebarToggle {
+                if !usesVerticalRail, shell.showsSidebarToggle {
                     CanvasHeaderSidebarToggleButton(shell: shell)
                         .glassEffect(.regular.interactive(), in: Circle())
                 }
@@ -49,7 +52,7 @@ struct TabletCanvasHeader<Title: View, Trailing: View>: View {
                 title
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .layoutPriority(1)
-                if Trailing.self != EmptyView.self {
+                if !usesVerticalRail, Trailing.self != EmptyView.self {
                     HStack(spacing: 2) {
                         trailing
                     }
@@ -191,6 +194,77 @@ struct CanvasHeaderMenuButton<MenuContent: View>: View {
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier(identifier)
+    }
+}
+
+/// 40×40pt icon button styled for iPhone Duo's right Vertical Bar glass pill.
+struct DuoVerticalRailIconButton: View {
+    let symbol: String
+    let label: String
+    var value = ""
+    var active = false
+    var badgeCount = 0
+    var identifier: String? = nil
+    var disabled = false
+    var shortcut: KeyboardShortcut? = nil
+    let action: () -> Void
+
+    var body: some View {
+        button
+            .modifier(OptionalKeyboardShortcut(shortcut: shortcut))
+            .modifier(OptionalAccessibilityIdentifier(identifier: identifier))
+    }
+
+    private var button: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 16.5, weight: .medium))
+                .foregroundStyle(disabled ? Theme.textFaint : (active ? Theme.text : Theme.text.opacity(0.86)))
+                .frame(width: 40, height: 40)
+                .background(active ? Theme.text.opacity(0.11) : Color.clear, in: Circle())
+                .overlay(alignment: .topTrailing) {
+                    if badgeCount > 0 {
+                        Text("\(badgeCount)")
+                            .font(.system(size: 10, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 4.5)
+                            .frame(minWidth: 16, minHeight: 16)
+                            .background(Theme.warning, in: Capsule())
+                            .offset(x: 3, y: -1)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .accessibilityLabel(label)
+        .accessibilityValue(value)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+}
+
+/// 40×40pt menu button styled for iPhone Duo's right Vertical Bar glass pill.
+struct DuoVerticalRailMenuButton<MenuContent: View>: View {
+    let label: String
+    let identifier: String
+    var symbol = "ellipsis"
+    @ViewBuilder var menuContent: MenuContent
+
+    var body: some View {
+        Menu {
+            menuContent
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 16.5, weight: .medium))
+                .foregroundStyle(Theme.text.opacity(0.86))
+                .frame(width: 40, height: 40)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
         .accessibilityLabel(label)
         .accessibilityIdentifier(identifier)
     }

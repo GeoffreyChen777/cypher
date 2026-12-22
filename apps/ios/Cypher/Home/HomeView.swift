@@ -22,6 +22,12 @@ struct HomeView: View {
     /// The open session's Files, Changes, side chat, or workspace board,
     /// rendered inside `TabletShellView`'s right zone on tablet tiers.
     @State private var inspector = DetailInspector()
+    /// Full-window metrics for iPhone Duo's vertical bar strip (`.none` on iPad).
+    @State private var duoVerticalRail: DuoVerticalRailMetrics = .none
+    /// Hosts active canvas actions inside iPhone Duo's right vertical bar.
+    @State private var verticalRailHost = DuoVerticalRailHost()
+    /// Tracks window size so `DuoVerticalBarMetricsProbe` re-reads on rotation.
+    @State private var shellSize: CGSize = .zero
     @State private var showNewSpace = false
     @State private var showNotifications = false
     @State private var showPermissions = false
@@ -114,35 +120,59 @@ struct HomeView: View {
     }
 
     private var measuredShell: some View {
-        GeometryReader { proxy in
-            let tier = AdaptiveShellTier(usableWidth: proxy.size.width)
-            let occlusionInsets = proxy.duoOcclusionInsets()
-            Group {
-                if tier.isTabletShell {
-                    tabletLayout(tier: tier, occlusionInsets: occlusionInsets)
-                } else {
-                    compactLayout(occlusionInsets: occlusionInsets)
+        ZStack {
+            GeometryReader { proxy in
+                let tier = AdaptiveShellTier(usableWidth: proxy.size.width)
+                let occlusionInsets = proxy.duoOcclusionInsets()
+                Group {
+                    if tier.isTabletShell {
+                        tabletLayout(tier: tier, occlusionInsets: occlusionInsets)
+                    } else {
+                        compactLayout(occlusionInsets: occlusionInsets)
+                    }
+                }
+                .environment(\.adaptiveShellTier, tier)
+                .environment(\.duoOcclusionInsets, occlusionInsets)
+                .environment(\.duoVerticalRail, duoVerticalRail)
+                .environment(\.duoVerticalRailHost, verticalRailHost)
+                .onChange(of: proxy.size, initial: true) { _, size in
+                    shellSize = size
+                    shell.update(usableWidth: size.width)
+                }
+                .onChange(of: tier) { oldTier, newTier in
+                    handleTierChange(from: oldTier, to: newTier)
+                }
+                .onAppear {
+                    shellSize = proxy.size
+                    shell.update(usableWidth: proxy.size.width)
+                    shell.onRightPanelClosed = {
+                        if inspector.shown { inspector.hide() }
+                        shell.clearRightDetail()
+                    }
+                    shell.onOpenRoute = { route in
+                        open(route)
+                    }
+                    applyLaunch(tier: tier)
                 }
             }
-            .environment(\.adaptiveShellTier, tier)
-            .environment(\.duoOcclusionInsets, occlusionInsets)
-            .onChange(of: proxy.size.width, initial: true) { _, width in
-                shell.update(usableWidth: width)
+
+            if isTablet, duoVerticalRail.isActive {
+                DuoVerticalRailOverlay(
+                    shell: shell,
+                    metrics: duoVerticalRail,
+                    host: verticalRailHost,
+                    onQuickNewSession: mode == .sessions
+                        ? composeTarget.map { target in { open(.newSession(spaceId: target.id)) } }
+                        : nil
+                )
+                .ignoresSafeArea()
             }
-            .onChange(of: tier) { oldTier, newTier in
-                handleTierChange(from: oldTier, to: newTier)
+        }
+        .background {
+            DuoVerticalBarMetricsProbe(layoutTrigger: shellSize) { metrics in
+                duoVerticalRail = metrics
             }
-            .onAppear {
-                shell.update(usableWidth: proxy.size.width)
-                shell.onRightPanelClosed = {
-                    if inspector.shown { inspector.hide() }
-                    shell.clearRightDetail()
-                }
-                shell.onOpenRoute = { route in
-                    open(route)
-                }
-                applyLaunch(tier: tier)
-            }
+            .allowsHitTesting(false)
         }
     }
 

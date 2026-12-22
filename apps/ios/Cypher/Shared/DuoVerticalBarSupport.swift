@@ -6,6 +6,198 @@
 // `#available(iOS 27.1, *)`. Never calls iOS 27.2/27.3-only APIs.
 
 import SwiftUI
+#if canImport(UIKit)
+    import UIKit
+#endif
+
+/// Deployment-target-safe mirror of iOS 27.1's `UIVerticalBarEdge`.
+enum DuoVerticalBarEdge: Equatable, Hashable, Sendable {
+    case unspecified
+    case leading
+    case trailing
+}
+
+/// Geometry of iPhone Duo's system vertical bar strip (where the clock and
+/// signal ring live) so tablet/Duo shells can dock native Liquid Glass vertical
+/// action pills directly below the status cluster without overlapping it.
+struct DuoVerticalRailMetrics: Equatable, Sendable {
+    var edge: DuoVerticalBarEdge = .unspecified
+    var laneWidth: CGFloat = 0
+    /// Distance from the physical outer screen edge (`leading` or `trailing`)
+    /// to the horizontal center of the status cluster.
+    var centerFromEdge: CGFloat = 0
+    /// Vertical offset from the physical top screen edge where vertical bar
+    /// buttons should start (clear below the status ring).
+    var contentTopY: CGFloat = 0
+
+    static let none = DuoVerticalRailMetrics()
+
+    var isActive: Bool {
+        edge != .unspecified && laneWidth >= 48
+    }
+
+    /// Pure calculation of the vertical rail's anchor center and top clearance
+    /// from full-window bounds, window safe area insets, and active occlusion
+    /// rects (`reservedRegions(kind: .occlusion)`).
+    static func resolve(
+        edge: DuoVerticalBarEdge,
+        fullBounds: CGRect,
+        safeAreaInsets: EdgeInsets,
+        occlusions: [CGRect]
+    ) -> DuoVerticalRailMetrics {
+        guard edge != .unspecified, fullBounds.width > 0, fullBounds.height > 0 else {
+            return .none
+        }
+        let laneWidth = edge == .trailing ? safeAreaInsets.trailing : safeAreaInsets.leading
+        guard laneWidth >= 48 else { return .none }
+
+        let laneReach = max(laneWidth, 96)
+        let upperLimitY = fullBounds.minY + fullBounds.height * 0.45
+        let statusHits = occlusions.filter { rect in
+            guard !rect.isNull, !rect.isEmpty, rect.minY < upperLimitY else { return false }
+            switch edge {
+            case .trailing:
+                return rect.midX >= fullBounds.maxX - laneReach
+            case .leading:
+                return rect.midX <= fullBounds.minX + laneReach
+            case .unspecified:
+                return false
+            }
+        }
+
+        let centerFromEdge: CGFloat
+        let contentTopY: CGFloat
+        if !statusHits.isEmpty {
+            let avgMidX = statusHits.map(\.midX).reduce(0, +) / CGFloat(statusHits.count)
+            let rawCenter = edge == .trailing ? (fullBounds.maxX - avgMidX) : (avgMidX - fullBounds.minX)
+            centerFromEdge = min(max(rawCenter, 28), max(laneWidth, 56))
+            let maxY = statusHits.map(\.maxY).max() ?? 0
+            contentTopY = max(122, maxY - fullBounds.minY + 18)
+        } else {
+            // Unfolded iPhone Duo landscape centers the status cluster ~48pt
+            // from the physical edge inside an ~84–96pt trailing safe area.
+            centerFromEdge = max(44, min(laneWidth * 0.56, laneWidth - 24))
+            contentTopY = max(122, safeAreaInsets.top + 122)
+        }
+
+        return DuoVerticalRailMetrics(
+            edge: edge,
+            laneWidth: laneWidth,
+            centerFromEdge: centerFromEdge,
+            contentTopY: contentTopY)
+    }
+}
+
+/// Observes iPhone Duo's window-level vertical bar edge, safe area lane, and
+/// active occlusion regions (`UIView.reservedRegions(kind: .occlusion)`) on
+/// iOS 27.1+, reporting `.none` on iPad, standard iPhone, and iOS 26.
+struct DuoVerticalBarMetricsProbe: UIViewRepresentable {
+    let layoutTrigger: CGSize
+    let onChange: (DuoVerticalRailMetrics) -> Void
+
+    func makeUIView(context: Context) -> ProbeView {
+        let view = ProbeView()
+        view.onChange = onChange
+        return view
+    }
+
+    func updateUIView(_ uiView: ProbeView, context: Context) {
+        uiView.onChange = onChange
+        uiView.reportCurrentMetrics()
+    }
+
+    final class ProbeView: UIView {
+        var onChange: ((DuoVerticalRailMetrics) -> Void)?
+        private var lastReported: DuoVerticalRailMetrics?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+            if #available(iOS 27.1, *) {
+                registerForTraitChanges(UITraitCollection.systemTraitsAffectingVerticalBarEdge) {
+                    (self: ProbeView, _) in
+                    self.reportCurrentMetrics()
+                }
+            }
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            reportCurrentMetrics()
+        }
+
+        override func safeAreaInsetsDidChange() {
+            super.safeAreaInsetsDidChange()
+            reportCurrentMetrics()
+        }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            reportCurrentMetrics()
+        }
+
+        func reportCurrentMetrics() {
+            let metrics: DuoVerticalRailMetrics
+            if #available(iOS 27.1, *), let window {
+                let edge: DuoVerticalBarEdge
+                switch window.traitCollection.verticalBarEdge {
+                case .leading: edge = .leading
+                case .trailing: edge = .trailing
+                case .unspecified: edge = .unspecified
+                @unknown default: edge = .unspecified
+                }
+                let uiInsets = window.safeAreaInsets
+                let isRTL = window.effectiveUserInterfaceLayoutDirection == .rightToLeft
+                let safeInsets = EdgeInsets(
+                    top: uiInsets.top,
+                    leading: isRTL ? uiInsets.right : uiInsets.left,
+                    bottom: uiInsets.bottom,
+                    trailing: isRTL ? uiInsets.left : uiInsets.right)
+                let occlusions = window.reservedRegions(kind: .occlusion)
+                    .filter(\.isActive)
+                    .map(\.frame)
+                metrics = DuoVerticalRailMetrics.resolve(
+                    edge: edge,
+                    fullBounds: window.bounds,
+                    safeAreaInsets: safeInsets,
+                    occlusions: occlusions)
+            } else {
+                metrics = .none
+            }
+            guard metrics != lastReported else { return }
+            lastReported = metrics
+            DispatchQueue.main.async { [weak self] in
+                self?.onChange?(metrics)
+            }
+        }
+    }
+}
+
+/// Hosts the active center-canvas screen's primary actions inside iPhone Duo's
+/// system vertical bar strip (parallel to `DetailInspector`).
+@MainActor
+@Observable
+final class DuoVerticalRailHost {
+    private(set) var owner: String?
+    private(set) var primaryContent: AnyView?
+
+    func present(owner: String, content: AnyView) {
+        self.owner = owner
+        self.primaryContent = content
+    }
+
+    func withdraw(owner: String) {
+        guard self.owner == owner else { return }
+        self.owner = nil
+        self.primaryContent = nil
+    }
+}
 
 /// Deployment-target-safe mirror of iOS 27.1's `ToolbarItemAxisBehavior`.
 enum DuoToolbarAxisBehavior: Hashable, Sendable {
@@ -168,6 +360,29 @@ extension GeometryProxy {
         #endif
         return .zero
     }
+
+    /// Resolves iPhone Duo's vertical bar rail metrics from a full-bleed
+    /// (`ignoresSafeArea()`) `GeometryReader`.
+    func duoVerticalRailMetrics(edge: DuoVerticalBarEdge) -> DuoVerticalRailMetrics {
+        guard edge != .unspecified else { return .none }
+        #if os(iOS)
+            let occlusions: [CGRect]
+            if #available(iOS 27.1, *) {
+                occlusions = reservedRegions(kind: .occlusion)
+                    .filter(\.isActive)
+                    .map(\.frame)
+            } else {
+                occlusions = []
+            }
+            return DuoVerticalRailMetrics.resolve(
+                edge: edge,
+                fullBounds: CGRect(origin: .zero, size: size),
+                safeAreaInsets: safeAreaInsets,
+                occlusions: occlusions)
+        #else
+            return .none
+        #endif
+    }
 }
 
 extension EnvironmentValues {
@@ -175,6 +390,11 @@ extension EnvironmentValues {
     /// the root shell (`.zero` on standard iPhone/iPad and inside containers
     /// that have already applied it).
     @Entry var duoOcclusionInsets: OcclusionInsets = .zero
+    /// Active iPhone Duo vertical bar rail geometry (`.none` on iPad and
+    /// standard iPhone).
+    @Entry var duoVerticalRail: DuoVerticalRailMetrics = .none
+    /// Vertical bar action host for the active center-canvas screen on iPhone Duo.
+    @Entry var duoVerticalRailHost: DuoVerticalRailHost? = nil
 }
 
 /// Geometry metrics captured by session/new-session views to size the inline

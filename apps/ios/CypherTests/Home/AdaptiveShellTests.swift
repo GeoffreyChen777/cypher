@@ -566,4 +566,47 @@ final class AdaptiveShellTests: XCTestCase {
             ])
         XCTAssertEqual(leading, OcclusionInsets(top: 0, leading: 36, bottom: 0, trailing: 0))
     }
+
+    func testDuoVerticalRailMetricsInactiveOnIPadAndActiveOnDuo() {
+        let ipad = DuoVerticalRailMetrics.resolve(
+            edge: .unspecified,
+            fullBounds: CGRect(x: 0, y: 0, width: 1_194, height: 834),
+            safeAreaInsets: EdgeInsets(top: 24, leading: 0, bottom: 20, trailing: 0),
+            occlusions: [])
+        XCTAssertFalse(ipad.isActive)
+        XCTAssertEqual(ipad, .none)
+
+        // Duo unfolded landscape with active status cluster occlusion centered 48pt from trailing edge.
+        let duoWithStatus = DuoVerticalRailMetrics.resolve(
+            edge: .trailing,
+            fullBounds: CGRect(x: 0, y: 0, width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            occlusions: [CGRect(x: 883, y: 34, width: 40, height: 70)])
+        XCTAssertTrue(duoWithStatus.isActive)
+        XCTAssertEqual(duoWithStatus.edge, .trailing)
+        XCTAssertEqual(duoWithStatus.laneWidth, 84)
+        XCTAssertEqual(duoWithStatus.centerFromEdge, 48, accuracy: 0.5)
+        XCTAssertEqual(duoWithStatus.contentTopY, 122, accuracy: 0.5)
+
+        // Fallback without occlusions still aligns cleanly inside the trailing lane.
+        let duoFallback = DuoVerticalRailMetrics.resolve(
+            edge: .trailing,
+            fullBounds: CGRect(x: 0, y: 0, width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 84),
+            occlusions: [])
+        XCTAssertTrue(duoFallback.isActive)
+        XCTAssertGreaterThanOrEqual(duoFallback.centerFromEdge, 44)
+        XCTAssertGreaterThanOrEqual(duoFallback.contentTopY, 122)
+
+        // Leading vertical bar (RTL / inverted orientation) mirrors cleanly.
+        let duoLeading = DuoVerticalRailMetrics.resolve(
+            edge: .leading,
+            fullBounds: CGRect(x: 0, y: 0, width: 951, height: 669),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 84, bottom: 20, trailing: 0),
+            occlusions: [CGRect(x: 28, y: 34, width: 40, height: 76)])
+        XCTAssertTrue(duoLeading.isActive)
+        XCTAssertEqual(duoLeading.edge, .leading)
+        XCTAssertEqual(duoLeading.centerFromEdge, 48, accuracy: 0.5)
+        XCTAssertEqual(duoLeading.contentTopY, 128, accuracy: 0.5)
+    }
 }

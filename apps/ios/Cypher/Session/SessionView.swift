@@ -81,6 +81,11 @@ struct SessionView: View {
     /// Extra occlusion clearance beyond safe area (zero on standard iPhone/iPad
     /// and inside `TabletShellView` which already applies it).
     @Environment(\.duoOcclusionInsets) private var duoOcclusionInsets
+    /// Active iPhone Duo vertical bar rail geometry (`.none` on iPad).
+    @Environment(\.duoVerticalRail) private var duoVerticalRail
+    /// Host slot for publishing this session/workspace's primary actions into
+    /// iPhone Duo's right Vertical Bar.
+    @Environment(\.duoVerticalRailHost) private var verticalRailHost
     /// Where the split layout shows this session's inspector.
     @Environment(\.detailInspector) private var detailInspector
     @State private var inspectorShown = false
@@ -177,6 +182,7 @@ struct SessionView: View {
                 if docked, destination != nil { showInspector(.workspace) }
             }
             .onChange(of: inspectorKey, initial: true) { _, _ in publishInspector() }
+            .onChange(of: verticalRailKey, initial: true) { _, _ in publishVerticalRail() }
             .onChange(of: tabletShell?.pendingReveal) { _, pending in
                 applyPendingReveal(pending)
             }
@@ -198,6 +204,7 @@ struct SessionView: View {
             .onAppear {
                 model.sessionOnScreen(chatId)
                 publishInspector()
+                publishVerticalRail()
                 applyPendingReveal(tabletShell?.pendingReveal)
             }
             .onDisappear {
@@ -206,6 +213,7 @@ struct SessionView: View {
                 // when the session leaves the path, not under a cover.
                 if !path.contains(ownRoute) { endSideChat() }
                 detailInspector?.withdraw(owner: chatId)
+                verticalRailHost?.withdraw(owner: chatId)
                 model.sessionOffScreen(chatId)
                 model.markSeen(chatId: chatId)
                 model.releaseSessionStore(chatId: chatId)
@@ -294,6 +302,141 @@ struct SessionView: View {
                     tabletSessionHeaderTrailing(chat)
                 }
             }
+        }
+    }
+
+    /// What the Duo vertical bar rail depends on: republished when it changes.
+    private var verticalRailKey: String {
+        let needs = workspaceBot.map { model.data?.needsYouCount(botId: $0.id) ?? 0 } ?? 0
+        return [
+            "\(usesTabletCanvasHeader)", "\(duoVerticalRail.isActive)", chatId,
+            workspaceBot?.id ?? "", "\(workspaceBot?.paused ?? false)", "\(needs)",
+            "\(tabletShell?.isRightPanelOpen ?? false)", tabletShell?.rightDetailTarget?.id ?? "",
+            "\(inspectorShown)", "\(inspectorPane)", workspaceDestination?.id ?? "",
+            sideChat.map { "\(ObjectIdentifier($0))" } ?? "", "\(chat?.archived ?? false)",
+            "\(chat?.isEncrypted ?? false)", "\(chat?.isReadOnlyThread ?? false)",
+        ].joined(separator: "|")
+    }
+
+    /// Publishes this screen's primary actions into iPhone Duo's right Vertical
+    /// Bar when active, or withdraws them on iPad / compact phones.
+    private func publishVerticalRail() {
+        guard let verticalRailHost else { return }
+        guard usesTabletCanvasHeader, duoVerticalRail.isActive, let chat else {
+            verticalRailHost.withdraw(owner: chatId)
+            return
+        }
+        if let bot = workspaceBot, let tabletShell {
+            verticalRailHost.present(
+                owner: chatId,
+                content: AnyView(duoWorkspaceVerticalRailActions(chat, bot: bot, shell: tabletShell)))
+        } else if !chat.isReadOnlyThread {
+            verticalRailHost.present(
+                owner: chatId,
+                content: AnyView(duoSessionVerticalRailActions(chat)))
+        } else {
+            verticalRailHost.withdraw(owner: chatId)
+        }
+    }
+
+    @ViewBuilder
+    private func duoWorkspaceVerticalRailActions(
+        _ chat: Chat, bot: Bot, shell: TabletShellController
+    ) -> some View {
+        let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
+        let historyActive = shell.isRightPanelOpen && shell.rightDetailTarget == .history(botId: bot.id)
+        let detailOpenForBot = shell.isRightPanelOpen && shell.rightDetailTarget?.botId == bot.id
+
+        DuoVerticalRailIconButton(
+            symbol: "sidebar.trailing",
+            label: detailOpenForBot ? "Hide Details" : "Show Details",
+            value: needs > 0 ? WorkspaceChatText.needsYou(needs) : "",
+            active: detailOpenForBot,
+            badgeCount: !detailOpenForBot ? needs : 0,
+            identifier: "workspace-board",
+            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
+        ) {
+            withAnimation(Motion.resize) {
+                if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
+                    shell.closeRightDetail()
+                } else {
+                    shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
+                }
+            }
+        }
+        DuoVerticalRailIconButton(
+            symbol: "magnifyingglass",
+            label: "Search History",
+            active: historyActive,
+            identifier: "workspace-history",
+            shortcut: KeyboardShortcut("f", modifiers: [.command, .shift])
+        ) {
+            withAnimation(Motion.resize) {
+                shell.toggleRightDetail(.history(botId: bot.id))
+            }
+        }
+        DuoVerticalRailMenuButton(label: "Workspace menu", identifier: "workspace-menu") {
+            workspaceMenuItems(chat, bot: bot)
+        }
+    }
+
+    @ViewBuilder
+    private func duoSessionVerticalRailActions(_ chat: Chat) -> some View {
+        let filesActive = inspectorShown && inspectorPane == .workspace && isFilesDestination(workspaceDestination)
+        let changesActive = inspectorShown && inspectorPane == .workspace && !isFilesDestination(workspaceDestination)
+        let sideChatActive = inspectorShown && inspectorPane == .sideChat && sideChat != nil
+
+        DuoVerticalRailIconButton(
+            symbol: "folder",
+            label: "Files",
+            active: filesActive,
+            identifier: "header-inspector-files"
+        ) {
+            if filesActive {
+                hideInspector()
+            } else {
+                workspaceDestination = .files
+                showInspector(.workspace)
+            }
+        }
+        DuoVerticalRailIconButton(
+            symbol: "plus.forwardslash.minus",
+            label: "Changes",
+            active: changesActive,
+            identifier: "header-inspector-changes"
+        ) {
+            if changesActive {
+                hideInspector()
+            } else {
+                workspaceDestination = .changes
+                showInspector(.workspace)
+            }
+        }
+        if sideChat != nil {
+            DuoVerticalRailIconButton(
+                symbol: "bubble.left.and.text.bubble.right",
+                label: "Side Chat",
+                active: sideChatActive,
+                identifier: "header-inspector-side-chat"
+            ) {
+                if sideChatActive {
+                    hideInspector()
+                } else {
+                    showInspector(.sideChat)
+                }
+            }
+        }
+        DuoVerticalRailIconButton(
+            symbol: "sidebar.trailing",
+            label: inspectorShown ? "Hide Inspector" : "Show Inspector",
+            active: inspectorShown,
+            identifier: "inspector-toggle",
+            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
+        ) {
+            toggleInspector()
+        }
+        DuoVerticalRailMenuButton(label: "Session menu", identifier: "workspace-browser") {
+            sessionMenuItems(chat)
         }
     }
 

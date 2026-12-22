@@ -277,3 +277,78 @@ struct TabletShellView<
             .modifier(FloatingGlassPanelModifier(isDrawer: isDrawer, cornerRadius: concentricPanelRadius))
     }
 }
+
+/// Native Liquid Glass vertical rail overlay rendered inside iPhone Duo's
+/// system vertical bar strip (directly below the clock and signal ring).
+/// Mounted at window-full-bleed scope in `HomeView` so it sits inside the
+/// trailing/leading vertical bar safe area cleanly across all tablet tiers.
+struct DuoVerticalRailOverlay: View {
+    let shell: TabletShellController
+    let metrics: DuoVerticalRailMetrics
+    let host: DuoVerticalRailHost
+    var onQuickNewSession: (() -> Void)? = nil
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let pillWidth: CGFloat = 48
+        let edgeOffset = max(4, metrics.centerFromEdge - pillWidth / 2)
+        let isLeading = metrics.edge == .leading
+        let layout = shell.effectiveState(for: shell.tier)
+        let sidebarVisible = layout.leftPresentation != .hidden
+
+        ZStack(alignment: isLeading ? .topLeading : .topTrailing) {
+            Color.clear
+                .allowsHitTesting(false)
+
+            GlassEffectContainer(spacing: 12) {
+                VStack(spacing: 12) {
+                    if let primary = host.primaryContent {
+                        VStack(spacing: 4) {
+                            primary
+                        }
+                        .padding(.vertical, 5)
+                        .padding(.horizontal, 4)
+                        .frame(width: pillWidth)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                    }
+
+                    Button {
+                        withAnimation(reduceMotion ? nil : Motion.resize) {
+                            shell.toggleLeftSidebar()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.leading")
+                            .font(.system(size: 16.5, weight: .medium))
+                            .foregroundStyle(sidebarVisible ? Theme.text : Theme.textMuted)
+                            .frame(width: 46, height: 46)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: Circle())
+                    .accessibilityLabel(sidebarVisible ? "Hide Sidebar" : "Show Sidebar")
+                    .accessibilityAddTraits(sidebarVisible ? .isSelected : [])
+                    .accessibilityIdentifier("sidebar-toggle")
+
+                    if let onQuickNewSession {
+                        Button(action: onQuickNewSession) {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 16.5, weight: .medium))
+                                .foregroundStyle(Theme.text)
+                                .frame(width: 46, height: 46)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                        .accessibilityLabel("New Session")
+                        .accessibilityIdentifier("duo-rail-new-session")
+                    }
+                }
+            }
+            .padding(.top, metrics.contentTopY)
+            .padding(isLeading ? .leading : .trailing, edgeOffset)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("duo-vertical-rail")
+        }
+    }
+}
