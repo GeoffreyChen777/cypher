@@ -513,6 +513,115 @@ fn percent_decode(text: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Maximum characters for the `<folder>` portion of `Allow <folder>` before
+/// compacting deeply nested paths to `…/<leaf>`.
+const MAX_FOLDER_LABEL_CHARS: usize = 28;
+
+/// The containing folder path to request from `GrantChatReadRoot` for an
+/// outside file path (as returned by `Source::Outside` or `local_candidates`).
+///
+/// Returns `None` when the path is not grantable (e.g. a relative path with no
+/// chat folder, or a `~/..` traversal climbing above an unknown home).
+pub fn outside_folder(path: &str) -> Option<String> {
+    let trimmed = if path == "/" {
+        "/"
+    } else {
+        path.trim_end_matches('/')
+    };
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "~" {
+        return None;
+    }
+    if !(trimmed.starts_with('/') || trimmed.starts_with("~/")) {
+        return None;
+    }
+    if trimmed.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let (parent, _) = trimmed.rsplit_once('/')?;
+    if parent.is_empty() {
+        Some("/".to_owned())
+    } else {
+        Some(parent.to_owned())
+    }
+}
+
+/// Readable display form of a granted/outside folder path: collapses macOS
+/// `/private/tmp` → `/tmp` and `/private/var` → `/var`, and abbreviates a
+/// known `home` prefix to `~`.
+pub fn display_folder(folder: &str, home: Option<&str>) -> String {
+    let mut display = if folder == "/" {
+        "/".to_owned()
+    } else {
+        folder.trim_end_matches('/').to_owned()
+    };
+    for (canonical, alias) in [("/private/tmp", "/tmp"), ("/private/var", "/var")] {
+        if display == canonical {
+            display = alias.to_owned();
+            break;
+        }
+        if let Some(rest) = display
+            .strip_prefix(canonical)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            display = format!("{alias}/{rest}");
+            break;
+        }
+    }
+    if let Some(home) = home
+        .map(|h| h.trim_end_matches('/'))
+        .filter(|h| h.starts_with('/') && h.len() > 1)
+    {
+        if display == home {
+            return "~".to_owned();
+        }
+        if let Some(rest) = display
+            .strip_prefix(home)
+            .and_then(|rest| rest.strip_prefix('/'))
+        {
+            return format!("~/{rest}");
+        }
+    }
+    display
+}
+
+/// Concise folder portion for an `Allow <folder>` button: the full readable
+/// path (with `/private/tmp` → `/tmp`, `$HOME` → `~`) up to 28 characters,
+/// otherwise `…/<leaf>`.
+pub fn short_folder_label(folder: &str, home: Option<&str>) -> String {
+    let display = display_folder(folder, home);
+    if display.chars().count() <= MAX_FOLDER_LABEL_CHARS {
+        return display;
+    }
+    let leaf = display.rsplit('/').next().unwrap_or(&display);
+    if !leaf.is_empty() && leaf != "~" {
+        format!("…/{leaf}")
+    } else {
+        display
+    }
+}
+
+/// Full neutral button copy (`Allow /tmp`, `Allow ~/Desktop`, `Allow …/shots`).
+pub fn allow_folder_label(folder: &str, home: Option<&str>) -> String {
+    format!("Allow {}", short_folder_label(folder, home))
+}
+
+/// Whether two folder paths refer to the same directory (exact match or macOS
+/// `/tmp` ↔ `/private/tmp` and `/var` ↔ `/private/var` alias).
+pub fn same_folder(a: &str, b: &str) -> bool {
+    fn norm(path: &str) -> &str {
+        if path == "/" {
+            "/"
+        } else {
+            path.trim_end_matches('/')
+        }
+    }
+    let (a, b) = (norm(a), norm(b));
+    if a == b {
+        return true;
+    }
+    crate::files::roots::macos_path_alias(a).as_deref() == Some(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +713,62 @@ mod tests {
         assert!(!is_image("notes.pdf"));
         assert!(!is_image("https://x/doc.pdf"));
         assert!(!is_image("mailto:a@b.c"));
+    }
+
+    #[test]
+    fn outside_folder_labels_and_matching() {
+        assert_eq!(outside_folder("/tmp/shot.png").as_deref(), Some("/tmp"));
+        assert_eq!(
+            outside_folder("/private/tmp/shot.png").as_deref(),
+            Some("/private/tmp")
+        );
+        assert_eq!(
+            outside_folder("/Users/alice/Desktop/a.png").as_deref(),
+            Some("/Users/alice/Desktop")
+        );
+        assert_eq!(
+            outside_folder("~/Desktop/a.png").as_deref(),
+            Some("~/Desktop")
+        );
+        assert_eq!(outside_folder("~/a.png").as_deref(), Some("~"));
+        assert_eq!(outside_folder("/a.png").as_deref(), Some("/"));
+        // Relative paths and above-home traversals are not grantable.
+        assert_eq!(outside_folder("shots/a.png"), None);
+        assert_eq!(outside_folder("~/../x.png"), None);
+        assert_eq!(outside_folder("/"), None);
+
+        let home = Some("/Users/alice");
+        assert_eq!(allow_folder_label("/tmp", home), "Allow /tmp");
+        assert_eq!(allow_folder_label("/private/tmp", home), "Allow /tmp");
+        assert_eq!(
+            allow_folder_label("/private/tmp/shots", home),
+            "Allow /tmp/shots"
+        );
+        assert_eq!(
+            allow_folder_label("/Users/alice/Desktop", home),
+            "Allow ~/Desktop"
+        );
+        assert_eq!(allow_folder_label("~/Desktop", None), "Allow ~/Desktop");
+        assert_eq!(allow_folder_label("/Users/alice", home), "Allow ~");
+        assert_eq!(allow_folder_label("/", home), "Allow /");
+        // Deep paths keep full display_folder context while shortening the button.
+        let deep = "/Users/alice/Documents/Projects/2026/Q4/screenshots";
+        assert_eq!(
+            display_folder(deep, home),
+            "~/Documents/Projects/2026/Q4/screenshots"
+        );
+        assert_eq!(allow_folder_label(deep, home), "Allow …/screenshots");
+        let deep_var = "/private/var/folders/ab/cdefghijklmnop12345/T/shots";
+        assert_eq!(
+            display_folder(deep_var, home),
+            "/var/folders/ab/cdefghijklmnop12345/T/shots"
+        );
+        assert_eq!(allow_folder_label(deep_var, home), "Allow …/shots");
+
+        // Folder equality matches macOS /tmp <-> /private/tmp and /var <-> /private/var aliases.
+        assert!(same_folder("/tmp", "/private/tmp"));
+        assert!(same_folder("/tmp/shots/", "/private/tmp/shots"));
+        assert!(same_folder("/var/folders/x", "/private/var/folders/x/"));
+        assert!(!same_folder("/tmp", "/tmp/shots"));
     }
 }

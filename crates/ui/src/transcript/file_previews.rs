@@ -23,7 +23,7 @@ use crate::markdown::artifact::{self, ArtifactOpen};
 use crate::markdown::file_card::{self, Body, FilePreviewUi, Loaded, Picture, Shown};
 use crate::markdown::file_preview::{self, Kind};
 use crate::markdown::file_thumb;
-use crate::markdown::image::Key;
+use crate::markdown::image::{Key, LoadError, OutsideInfo};
 use crate::markdown::image_source;
 use crate::markdown::parser::{ArtifactKind, Block};
 use crate::markdown::preview_size;
@@ -67,6 +67,7 @@ impl Transcript {
     pub(super) fn file_preview_ui(&self, cx: &mut Context<Self>) -> FilePreviewUi {
         let scope = self.image_scope(cx);
         let entity = cx.weak_entity();
+        let grant_entity = cx.weak_entity();
         FilePreviewUi {
             column: self.preview_column(cx),
             scope,
@@ -112,6 +113,13 @@ impl Transcript {
                     }
                 }
             }),
+            on_grant: Some(Rc::new(
+                move |folder: SharedString, _window: &mut Window, cx: &mut App| {
+                    grant_entity
+                        .update(cx, |this, cx| this.grant_outside_folder(folder, cx))
+                        .ok();
+                },
+            )),
         }
     }
 
@@ -159,53 +167,79 @@ impl Transcript {
         width: f32,
         scale: f32,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Loaded, SharedString>> {
+    ) -> Task<Result<Loaded, LoadError>> {
         let state = self.state.read(cx);
         let contexts = crate::files::link_contexts(state);
+        let roots_loading = state.file_roots_loading();
         let engine = state.engine().cloned();
         let on_this_device = state
             .selected_chat_row()
             .is_some_and(|chat| state.local_device_id.as_deref() == Some(chat.device_id.as_str()));
         let home = super::images::chat_home(state);
         let cwd = state.selected_chat_row().and_then(|chat| chat.cwd.clone());
-        let (Ok(contexts), Some(engine)) = (contexts, engine) else {
-            return Task::ready(Err("not connected to the session's files".into()));
-        };
         let Some(path) = image_source::local_path(src) else {
-            return Task::ready(Err("unsupported".into()));
+            return Task::ready(Err(LoadError::Failed("unsupported".into())));
         };
-        let roots: Vec<&str> = contexts.contexts.iter().map(|c| c.root.as_str()).collect();
+        let roots: Vec<String> = match &contexts {
+            Ok(contexts) => contexts.image_roots(),
+            Err(_) => Vec::new(),
+        };
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
         let candidates = match image_source::local_candidates(
             &path,
             &image_source::Context {
                 cwd: cwd.as_deref(),
-                roots: &roots,
+                roots: &root_refs,
                 home: home.as_deref(),
             },
         ) {
             Ok(candidates) => candidates,
-            Err(_) => return Task::ready(Err("outside the session's folders".into())),
+            Err(outside_path) => {
+                if roots_loading {
+                    return Task::ready(Err(LoadError::WaitingForRoots));
+                }
+                return Task::ready(Err(LoadError::Outside(OutsideInfo::from_path(
+                    outside_path,
+                    home.as_deref(),
+                    cwd.is_some(),
+                ))));
+            }
         };
-        let places: Vec<Place> = candidates
-            .into_iter()
-            .filter_map(|candidate| {
-                let (context, relative, open) =
-                    super::images::locate(&contexts, &candidate.root, candidate.path)?;
-                let local = on_this_device.then(|| {
-                    PathBuf::from(format!(
-                        "{}/{}",
-                        context.root.trim_end_matches('/'),
-                        relative
-                    ))
-                });
-                Some(Place {
-                    context,
-                    relative,
-                    open,
-                    local,
-                })
-            })
-            .collect();
+        if contexts.is_err() && roots_loading {
+            return Task::ready(Err(LoadError::WaitingForRoots));
+        }
+        let (Ok(contexts), Some(engine)) = (contexts, engine) else {
+            return Task::ready(Err(LoadError::Failed(
+                "not connected to the session's files".into(),
+            )));
+        };
+        let mut places: Vec<Place> = Vec::new();
+        for candidate in candidates {
+            let Some((context, relative, open)) =
+                super::images::locate(&contexts, &candidate.root, candidate.path)
+            else {
+                continue;
+            };
+            if places
+                .iter()
+                .any(|existing| existing.context == context && existing.relative == relative)
+            {
+                continue;
+            }
+            let local = on_this_device.then(|| {
+                PathBuf::from(format!(
+                    "{}/{}",
+                    context.root.trim_end_matches('/'),
+                    relative
+                ))
+            });
+            places.push(Place {
+                context,
+                relative,
+                open,
+                local,
+            });
+        }
         let name: SharedString = file_card::file_name(src).into();
         cx.spawn(async move |_, cx| {
             let mut reason: SharedString = "not found".into();
@@ -228,17 +262,20 @@ impl Transcript {
                 let (bytes, size) = match read {
                     Ok(read) => read,
                     Err(message) if message.starts_with("Too large") => {
-                        return Err(too_large(kind));
+                        return Err(LoadError::Failed(too_large(kind)));
                     }
                     Err(message) => {
-                        if message.contains("needs an update") {
+                        if message.contains("needs an update")
+                            || message.contains("Sensitive files")
+                            || message.contains("Folder access")
+                        {
                             reason = message;
                         }
                         continue;
                     }
                 };
                 if kind == Kind::Video && size > kind.max_bytes() {
-                    return Err(too_large(kind));
+                    return Err(LoadError::Failed(too_large(kind)));
                 }
                 let local = place.local.clone();
                 let body = cx
@@ -259,9 +296,16 @@ impl Transcript {
                     sharp_to,
                 });
             }
-            Err(reason)
+            Err(LoadError::Failed(reason))
         })
     }
+}
+
+/// Whether `block` contains any file preview blocks (nested included).
+pub(super) fn has_previews(block: &Block) -> bool {
+    let mut out = Vec::new();
+    sources(block, &mut out);
+    !out.is_empty()
 }
 
 /// Every file preview `block` holds, nested ones included.

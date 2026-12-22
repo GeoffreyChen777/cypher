@@ -813,6 +813,7 @@ impl AppState {
             self.commands.clear();
             self.transcript_task = None;
             self.commands_task = None;
+            self.clear_file_roots_cache();
             self.bump_transcript();
             self.spawn_transcript_watches(cx);
             changed = true;

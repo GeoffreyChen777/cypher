@@ -128,8 +128,11 @@ pub struct FilesContext {
     /// A workspace's own chat showing a granted project: that project
     /// (sent as `rootSpaceId`). `None`: the chat's own folder.
     pub root_space_id: Option<String>,
+    /// A session-scoped read-only folder grant (sent as `rootGrantId`).
+    /// Mutually exclusive with `root_space_id`; only valid for read RPCs.
+    pub root_grant_id: Option<String>,
     /// The folder paths are relative to: `cwd` for a session; the shown
-    /// root's canonical folder for a workspace's own chat.
+    /// root's canonical folder for a workspace's own chat or granted root.
     pub root: String,
 }
 
@@ -149,14 +152,16 @@ impl FilesContext {
         if let Some(target) = &self.target {
             params.insert("targetDeviceId".into(), target.clone().into());
         }
-        if let Some(space_id) = &self.root_space_id {
+        if let Some(grant_id) = &self.root_grant_id {
+            params.insert("rootGrantId".into(), grant_id.clone().into());
+        } else if let Some(space_id) = &self.root_space_id {
             params.insert("rootSpaceId".into(), space_id.clone().into());
         }
     }
 }
 
 /// Resolve the Files context from app state. Pure over the state's rows
-/// (and, for a workspace's own chat, its listed roots).
+/// (and, for a workspace's own chat, its listed writable roots).
 pub fn context_for(state: &AppState) -> Result<FilesContext, &'static str> {
     let chat = state
         .selected_chat_row()
@@ -185,6 +190,7 @@ pub fn context_for(state: &AppState) -> Result<FilesContext, &'static str> {
         cwd,
         target,
         root_space_id: None,
+        root_grant_id: None,
     })
 }
 
@@ -199,54 +205,174 @@ fn context_at(
         cwd,
         target,
         root_space_id: root.space_id.clone(),
+        root_grant_id: root.grant_id.clone(),
         root: root.path.clone(),
     }
 }
 
-/// Where a chat's file references may be looked up, in the order to try:
-/// a session's checkout alone; a workspace's own chat's folder, then each
-/// granted project ([`roots::candidates`]). `Err` says why there is none.
-pub fn link_contexts(state: &AppState) -> Result<LinkContexts, &'static str> {
-    if !state.workspace_chat_selected() {
-        return context_for(state).map(|context| LinkContexts {
-            roots: Vec::new(),
-            contexts: vec![context],
-        });
+/// The home folder of the selected chat's host, for `~` in paths written in
+/// replies: `$HOME` when the host is this device, else inferred from a `~`
+/// `chat.cwd` paired with the canonical default `ChatFileRoot.path` returned
+/// by `ListChatFileRoots` (for remote hosts over Relay).
+pub fn chat_home(state: &AppState) -> Option<String> {
+    let chat = state.selected_chat_row()?;
+    if state.local_device_id.as_deref() == Some(chat.device_id.as_str())
+        && let Some(home) = std::env::var("HOME")
+            .ok()
+            .filter(|home| home.starts_with('/'))
+    {
+        return Some(home);
     }
+    let cwd = chat.cwd.as_deref()?;
+    let default_root = state
+        .all_file_roots()?
+        .iter()
+        .find(|root| !root.read_only && root.space_id.is_none())?;
+    roots::infer_home(cwd, &default_root.path)
+}
+
+/// Where a chat's file references, images and previews may be looked up, in
+/// the order to try:
+/// - a workspace's own chat: its folder, each granted project, then persisted
+///   `read_only` folder grants;
+/// - an ordinary session: its checkout immediately (never blocking on
+///   `"Loading…"` while `ListChatFileRoots` is in flight), plus any persisted
+///   `read_only` folder grants once listed.
+pub fn link_contexts(state: &AppState) -> Result<LinkContexts, &'static str> {
     let chat = state
         .selected_chat_row()
         .ok_or("Open a session to browse its files.")?;
+    let target = (state.local_device_id.as_deref() != Some(chat.device_id.as_str()))
+        .then(|| chat.device_id.clone());
+    if state.workspace_chat_selected() {
+        let cwd = chat
+            .cwd
+            .clone()
+            .ok_or("This workspace has no folder to browse.")?;
+        let Some(list) = state.all_file_roots() else {
+            return Err("Loading…");
+        };
+        return Ok(LinkContexts {
+            roots: list.to_vec(),
+            contexts: list
+                .iter()
+                .map(|root| context_at(chat, cwd.clone(), target.clone(), root))
+                .collect(),
+        });
+    }
     let cwd = chat
         .cwd
         .clone()
-        .ok_or("This workspace has no folder to browse.")?;
-    let target = (state.local_device_id.as_deref() != Some(chat.device_id.as_str()))
-        .then(|| chat.device_id.clone());
-    let crate::state::FileRoots::Ready(list) = state.file_roots() else {
-        return Err("Loading…");
-    };
-    Ok(LinkContexts {
-        roots: list.to_vec(),
-        contexts: list
+        .ok_or("This session has no project folder.")?;
+    if let Some(list) = state.all_file_roots() {
+        let has_read_only = list.iter().any(|root| root.read_only);
+        if chat.space_id.is_none() {
+            let grants: Vec<cypher_proto::ChatFileRoot> = list
+                .iter()
+                .filter(|root| root.read_only && root.grant_id.is_some())
+                .cloned()
+                .collect();
+            if grants.is_empty() {
+                return Err("This session is not attached to a project.");
+            }
+            let contexts = grants
+                .iter()
+                .map(|root| context_at(chat, cwd.clone(), target.clone(), root))
+                .collect();
+            return Ok(LinkContexts {
+                roots: grants,
+                contexts,
+            });
+        }
+        if has_read_only {
+            let mut roots_list = list.to_vec();
+            let has_default = roots_list
+                .iter()
+                .any(|root| !root.read_only && root.space_id.is_none());
+            if !has_default {
+                let name = chat
+                    .space_id
+                    .as_deref()
+                    .and_then(|id| state.space_row(id))
+                    .map(|space| space.display_name().to_string())
+                    .unwrap_or_default();
+                roots_list.insert(
+                    0,
+                    cypher_proto::ChatFileRoot {
+                        space_id: None,
+                        grant_id: None,
+                        read_only: false,
+                        name,
+                        path: cwd.clone(),
+                        checkout_id: chat.checkout_id.clone(),
+                    },
+                );
+            }
+            let contexts = roots_list
+                .iter()
+                .map(|root| context_at(chat, cwd.clone(), target.clone(), root))
+                .collect();
+            return Ok(LinkContexts {
+                roots: roots_list,
+                contexts,
+            });
+        }
+        let default_path = list
             .iter()
-            .map(|root| context_at(chat, cwd.clone(), target.clone(), root))
-            .collect(),
+            .find(|root| !root.read_only && root.space_id.is_none())
+            .map(|root| root.path.clone())
+            .unwrap_or_else(|| cwd.clone());
+        return Ok(LinkContexts {
+            roots: Vec::new(),
+            contexts: vec![FilesContext {
+                chat_id: chat.id.clone(),
+                cwd,
+                target,
+                root_space_id: None,
+                root_grant_id: None,
+                root: default_path,
+            }],
+        });
+    }
+    context_for(state).map(|context| LinkContexts {
+        roots: Vec::new(),
+        contexts: vec![context],
     })
 }
 
 /// [`link_contexts`]: one context per root, in lookup order.
 #[derive(Debug, Clone)]
 pub struct LinkContexts {
-    /// A workspace's own chat: its roots, matching `contexts`. Empty for a
+    /// Multi-root lookup table matching `contexts` (workspace chats, or an
+    /// ordinary session with read-only grants). Empty for a single-checkout
     /// session, whose paths stay relative to its checkout.
     pub roots: Vec<cypher_proto::ChatFileRoot>,
     pub contexts: Vec<FilesContext>,
 }
 
 impl LinkContexts {
-    /// Several roots: references travel as absolute paths.
+    /// Several roots (or read-only grant roots): references travel as absolute
+    /// paths.
     pub fn multi_root(&self) -> bool {
         !self.roots.is_empty()
+    }
+
+    /// Root paths to feed into [`crate::markdown::image_source::Context`],
+    /// including macOS `/private/tmp` ↔ `/tmp` and `/private/var` ↔ `/var`
+    /// aliases so canonical roots match symlinked paths written in replies.
+    pub fn image_roots(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.contexts.len());
+        for context in &self.contexts {
+            if !out.iter().any(|existing| existing == &context.root) {
+                out.push(context.root.clone());
+            }
+            if let Some(alias) = roots::macos_path_alias(&context.root)
+                && !out.iter().any(|existing| existing == &alias)
+            {
+                out.push(alias);
+            }
+        }
+        out
     }
 }
 
@@ -291,9 +417,21 @@ struct DirState {
     error: Option<SharedString>,
 }
 
+/// A file opened from a session-scoped read-only folder grant without
+/// changing the writable Files tree root.
+#[derive(Debug, Clone)]
+struct GrantedFile {
+    context: FilesContext,
+    relative: String,
+    display: String,
+}
+
 struct OpenFile {
     editor: Entity<CodeEditor>,
     kind: FileKind,
+    /// Present when this file was opened read-only via a `rootGrantId` rather
+    /// than from the writable Files tree's `self.context`.
+    grant: Option<GrantedFile>,
     /// The text as last loaded or saved — the dirty baseline.
     clean: Option<String>,
     dirty: bool,
@@ -614,6 +752,40 @@ impl FilesPanel {
         ))
     }
 
+    /// Context, RPC path, and forced read-only flag for an open file (honoring
+    /// `OpenFile::grant` when opened from a session-scoped read-only grant).
+    fn file_rpc_context(
+        &self,
+        path: &str,
+        cx: &App,
+    ) -> Option<(EngineHandle, FilesContext, String, bool)> {
+        let engine = self.state.read(cx).engine().cloned()?;
+        if let Some(grant) = self.open_files.get(path).and_then(|f| f.grant.as_ref()) {
+            return Some((engine, grant.context.clone(), grant.relative.clone(), true));
+        }
+        Some((engine, self.context.clone()?, path.to_owned(), false))
+    }
+
+    pub(super) fn file_is_local(&self, path: &str) -> bool {
+        if let Some(grant) = self.open_files.get(path).and_then(|f| f.grant.as_ref()) {
+            return grant.context.target.is_none();
+        }
+        self.is_local()
+    }
+
+    pub(super) fn file_absolute_and_root(&self, path: &str) -> (String, String) {
+        if let Some(grant) = self.open_files.get(path).and_then(|f| f.grant.as_ref()) {
+            let root = grant.context.root.trim_end_matches('/').to_owned();
+            let full = if grant.relative.is_empty() {
+                root.clone()
+            } else {
+                format!("{root}/{}", grant.relative)
+            };
+            return (full, root);
+        }
+        (self.absolute_path(path), self.absolute_path(""))
+    }
+
     fn keep_task(&mut self, task: Task<()>) {
         self.op_tasks.retain(|task| !task.is_ready());
         self.op_tasks.push(task);
@@ -818,6 +990,36 @@ impl FilesPanel {
         }
     }
 
+    /// Open a file inside a session-scoped read-only folder grant without
+    /// altering the writable tree's root picker or listing.
+    pub fn open_read_only_link(
+        &mut self,
+        context: FilesContext,
+        relative: String,
+        display: String,
+        lines: Option<(usize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_content(cx);
+        if relative.is_empty() {
+            return;
+        }
+        self.clear_filter(cx);
+        let key = format!("{}/{relative}", context.root.trim_end_matches('/'));
+        let grant = GrantedFile {
+            context,
+            relative,
+            display,
+        };
+        if self.context.is_none() || self.pane_width.get() < SPLIT_MIN_WIDTH {
+            self.tree_visible = false;
+        }
+        self.open_file_with_grant(key.clone(), Some(grant), false, None, cx);
+        if let Some((first, last)) = lines {
+            self.go_to(key, GoTo::Lines(first, last), cx);
+        }
+    }
+
     /// Show `path`'s source at `go` (now, or once its text is in).
     fn go_to(&mut self, path: String, go: GoTo, cx: &mut Context<Self>) {
         let Some(file) = self.open_files.get_mut(&path) else {
@@ -909,7 +1111,11 @@ impl FilesPanel {
                 line: restore.line,
             };
         }
-        let file = self.selected.clone();
+        let file = self.selected.clone().filter(|path| {
+            self.open_files
+                .get(path)
+                .is_none_or(|open| open.grant.is_none())
+        });
         let line = file.as_ref().and_then(|path| {
             if let Some((pending, go)) = &self.line_pending
                 && pending == path
@@ -934,6 +1140,17 @@ impl FilesPanel {
     fn open_file(
         &mut self,
         path: String,
+        focus: bool,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_file_with_grant(path, None, focus, window, cx);
+    }
+
+    fn open_file_with_grant(
+        &mut self,
+        path: String,
+        grant: Option<GrantedFile>,
         focus: bool,
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
@@ -976,6 +1193,7 @@ impl FilesPanel {
                 OpenFile {
                     editor,
                     kind,
+                    grant,
                     clean: None,
                     dirty: false,
                     loading: false,
@@ -1050,7 +1268,8 @@ impl FilesPanel {
     /// (Re)read a file's text. A reload that finds the text unchanged keeps
     /// the editor (caret, scroll, undo) untouched.
     fn load_file(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some((engine, context)) = self.engine_and_context(cx) else {
+        let Some((engine, context, rpc_path, forced_read_only)) = self.file_rpc_context(&path, cx)
+        else {
             return;
         };
         let generation = self.generation;
@@ -1058,7 +1277,7 @@ impl FilesPanel {
             file.loading = true;
             file.error = None;
         }
-        let params = context.params(&path);
+        let params = context.params(&rpc_path);
         let task_path = path.clone();
         let task = cx.spawn(async move |this, cx| {
             let result = call_with_retry(
@@ -1089,9 +1308,9 @@ impl FilesPanel {
                         let text = content.text.unwrap_or_default();
                         // Unchanged text keeps the editor as it is.
                         if file.clean.as_deref() != Some(text.as_str()) || file.dirty {
-                            // A truncated read must never be saved back — it
-                            // would silently drop the file's tail.
-                            let read_only = content.binary || content.truncated;
+                            // A truncated or read-only-grant read must never be
+                            // saved back.
+                            let read_only = forced_read_only || content.binary || content.truncated;
                             file.clean = Some(text.clone());
                             file.dirty = false;
                             file.preview_stale = true;
@@ -1119,6 +1338,13 @@ impl FilesPanel {
     }
 
     fn save_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self
+            .open_files
+            .get(&path)
+            .is_some_and(|file| file.grant.is_some())
+        {
+            return;
+        }
         let Some((engine, context)) = self.engine_and_context(cx) else {
             return;
         };
@@ -1174,7 +1400,7 @@ impl FilesPanel {
 
     /// Fetch an image's bytes and decode its size in the background.
     fn load_image(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some((engine, context)) = self.engine_and_context(cx) else {
+        let Some((engine, context, rpc_path, _)) = self.file_rpc_context(&path, cx) else {
             return;
         };
         let generation = self.generation;
@@ -1188,7 +1414,7 @@ impl FilesPanel {
             received: 0,
             total: 0,
         };
-        let params = context.params(&path);
+        let params = context.params(&rpc_path);
         let task_path = path.clone();
         file._media_task = Some(cx.spawn(async move |this, cx| {
             let progress_this = this.clone();
@@ -1253,18 +1479,18 @@ impl FilesPanel {
     /// (re)load only moves the page's key on; another device's is fetched as
     /// bytes first.
     fn load_pdf(&mut self, path: String, cx: &mut Context<Self>) {
-        let local = self.is_local();
+        let local = self.file_is_local(&path);
         let remote = if local {
             None
         } else {
-            self.engine_and_context(cx)
+            self.file_rpc_context(&path, cx)
         };
         let generation = self.generation;
         let Some(file) = self.open_files.get_mut(&path) else {
             return;
         };
         file.preview_gen += 1;
-        let Some((engine, context)) = remote else {
+        let Some((engine, context, rpc_path, _)) = remote else {
             cx.notify();
             return;
         };
@@ -1272,7 +1498,7 @@ impl FilesPanel {
             received: 0,
             total: 0,
         };
-        let params = context.params(&path);
+        let params = context.params(&rpc_path);
         let task_path = path.clone();
         file._media_task = Some(cx.spawn(async move |this, cx| {
             let progress_this = this.clone();
@@ -1340,7 +1566,7 @@ impl FilesPanel {
 
     /// Binaries: fetch the head of the file for the hex view.
     fn show_hex(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some((engine, context)) = self.engine_and_context(cx) else {
+        let Some((engine, context, rpc_path, _)) = self.file_rpc_context(&path, cx) else {
             return;
         };
         let generation = self.generation;
@@ -1356,7 +1582,7 @@ impl FilesPanel {
             received: 0,
             total: 0,
         };
-        let params = context.params(&path);
+        let params = context.params(&rpc_path);
         let task_path = path.clone();
         file._media_task = Some(cx.spawn(async move |this, cx| {
             let read =
@@ -2166,7 +2392,9 @@ impl FilesPanel {
         let binary = file.is_some_and(|f| f.binary);
         let image = matches!(kind, Some(FileKind::Image(_)));
         let media = kind.is_some_and(FileKind::media);
-        let read_only = file.is_some_and(|f| f.editor.read(cx).read_only()) && !media && !binary;
+        let read_only = file.is_some_and(|f| {
+            f.grant.is_some() || (f.editor.read(cx).read_only() && !media && !binary)
+        });
         let error = file.and_then(|f| f.error.clone());
         let preview = file.map(|f| f.preview);
         let zoom = file.map(|f| f.zoom);
@@ -2185,7 +2413,11 @@ impl FilesPanel {
         };
         // No "Files" title (user request) — the row names the open file
         // only.
-        let path_label: SharedString = selected.clone().unwrap_or_default().into();
+        let path_label: SharedString = file
+            .and_then(|f| f.grant.as_ref().map(|g| g.display.clone()))
+            .or_else(|| selected.clone())
+            .unwrap_or_default()
+            .into();
         // A workspace's own chat with more than one folder: which one.
         let picker = {
             let state = self.state.read(cx);
@@ -2689,12 +2921,12 @@ impl FilesPanel {
                 window.focus(&handle, cx);
             }
         }
-        let local = self.is_local();
+        let local = self.file_is_local(&path);
         let modified = self.entry_meta(&path).and_then(|e| e.modified_ms);
         // An HTML preview of a file on this machine reads it from disk (or
         // resolves unsaved text beside it), so its relative files load. A PDF
         // there loads from disk too.
-        let on_disk = local.then(|| (self.absolute_path(&path), self.absolute_path("")));
+        let on_disk = local.then(|| self.file_absolute_and_root(&path));
         let header_right = self.header_right;
         let menu_open = self.menu.is_open() || self.confirm.is_some();
         let generation = self.generation;
@@ -3465,5 +3697,113 @@ mod tests {
         assert_eq!(human_bytes(2048), "2.0 KiB");
         assert_eq!(human_bytes(3 * 1024 * 1024), "3.0 MiB");
         assert_eq!(human_bytes(5 * 1024 * 1024 * 1024), "5.0 GiB");
+    }
+
+    #[test]
+    fn files_context_params_serialize_root_grant_id_vs_root_space_id() {
+        let grant_ctx = FilesContext {
+            chat_id: "c1".into(),
+            cwd: "/work/repo".into(),
+            target: Some("dev-2".into()),
+            root_space_id: None,
+            root_grant_id: Some("grant-1".into()),
+            root: "/private/tmp".into(),
+        };
+        let params = grant_ctx.params("shot.png");
+        assert_eq!(params["chatId"], "c1");
+        assert_eq!(params["cwd"], "/work/repo");
+        assert_eq!(params["path"], "shot.png");
+        assert_eq!(params["targetDeviceId"], "dev-2");
+        assert_eq!(params["rootGrantId"], "grant-1");
+        assert!(!params.contains_key("rootSpaceId"));
+
+        let space_ctx = FilesContext {
+            chat_id: "bot-chat".into(),
+            cwd: "/data/bots/b".into(),
+            target: None,
+            root_space_id: Some("api".into()),
+            root_grant_id: None,
+            root: "/src/api".into(),
+        };
+        let params = space_ctx.params("src/lib.rs");
+        assert_eq!(params["rootSpaceId"], "api");
+        assert!(!params.contains_key("rootGrantId"));
+        assert!(!params.contains_key("targetDeviceId"));
+    }
+
+    #[test]
+    fn read_only_grants_appear_in_link_contexts_but_not_files_or_git_pickers() {
+        // Workspace chat: 1 writable root + 1 read_only grant.
+        let mut ws = workspace_state();
+        let grant = cypher_proto::ChatFileRoot {
+            space_id: None,
+            grant_id: Some("grant-tmp".into()),
+            read_only: true,
+            name: "tmp".into(),
+            path: "/private/tmp".into(),
+            checkout_id: None,
+        };
+        ws.set_file_roots_for_test(vec![root(None, "Bot", "/data/bots/b"), grant.clone()]);
+        // Writable Files/Git surfaces see only the single writable root (no picker).
+        assert!(matches!(
+            ws.file_roots(),
+            crate::state::FileRoots::Ready(list) if list.len() == 1 && !list[0].read_only
+        ));
+        assert_eq!(ws.files_root().unwrap().name, "Bot");
+        assert!(ws.git_root_choice().is_none());
+        // Link contexts include both the workspace folder and the read_only grant.
+        let ws_links = link_contexts(&ws).unwrap();
+        assert!(ws_links.multi_root());
+        assert_eq!(ws_links.contexts.len(), 2);
+        assert_eq!(ws_links.contexts[0].root_grant_id, None);
+        assert_eq!(
+            ws_links.contexts[1].root_grant_id.as_deref(),
+            Some("grant-tmp")
+        );
+
+        // Ordinary coding session: before ListChatFileRoots lands, returns
+        // default checkout immediately (not "Loading…").
+        let mut session = AppState::new();
+        session.chats.push(cypher_proto::Chat {
+            id: "s-chat".into(),
+            cwd: Some("/work/repo".into()),
+            space_id: Some("s1".into()),
+            ..crate::test_fixtures::chat()
+        });
+        session.selected_chat = Some("s-chat".into());
+        let pre = link_contexts(&session).unwrap();
+        assert!(!pre.multi_root());
+        assert_eq!(pre.contexts[0].root, "/work/repo");
+
+        // Once ListChatFileRoots lands with a persisted grant, link_contexts
+        // includes it while file_roots() remains FileRoots::None.
+        session.set_file_roots_for_test(vec![root(None, "repo", "/work/repo"), grant.clone()]);
+        assert_eq!(session.file_roots(), crate::state::FileRoots::None);
+        let post = link_contexts(&session).unwrap();
+        assert!(post.multi_root());
+        assert_eq!(post.contexts.len(), 2);
+        assert_eq!(post.contexts[0].root, "/work/repo");
+        assert_eq!(post.contexts[0].root_grant_id, None);
+        assert_eq!(post.contexts[1].root, "/private/tmp");
+        assert_eq!(post.contexts[1].root_grant_id.as_deref(), Some("grant-tmp"));
+
+        // Project-less session with a read_only grant also resolves links to it.
+        let mut scratch = AppState::new();
+        scratch.chats.push(cypher_proto::Chat {
+            id: "scratch".into(),
+            cwd: Some("/Users/alice".into()),
+            space_id: None,
+            ..crate::test_fixtures::chat()
+        });
+        scratch.selected_chat = Some("scratch".into());
+        assert!(link_contexts(&scratch).is_err());
+        scratch.set_file_roots_for_test(vec![grant]);
+        let scratch_links = link_contexts(&scratch).unwrap();
+        assert!(scratch_links.multi_root());
+        assert_eq!(scratch_links.contexts.len(), 1);
+        assert_eq!(
+            scratch_links.contexts[0].root_grant_id.as_deref(),
+            Some("grant-tmp")
+        );
     }
 }

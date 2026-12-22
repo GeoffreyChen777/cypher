@@ -3147,6 +3147,50 @@ fn a_reference_opens_in_the_root_it_resolves_in(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+fn a_read_only_grant_link_opens_without_changing_the_writable_root_picker(
+    cx: &mut gpui::TestAppContext,
+) {
+    use dock::DockSurface;
+    let (shell, vcx, sid) = workspace_board(cx);
+    let slot_state = shell.read_with(vcx, |shell, _| shell.tiles.slots[&sid].state.clone());
+    slot_state.update(vcx, |s, cx| {
+        let mut list = s.all_file_roots().unwrap().to_vec();
+        list.push(cypher_proto::ChatFileRoot {
+            space_id: None,
+            grant_id: Some("grant-tmp".into()),
+            read_only: true,
+            name: "tmp".into(),
+            path: "/private/tmp".into(),
+            checkout_id: None,
+        });
+        s.set_file_roots_for_test(list);
+        cx.notify();
+    });
+    // Writable Files/Git pickers stay on "api" and never include the read_only grant.
+    assert_eq!(shown_root(&shell, sid, vcx).as_deref(), Some("api"));
+    slot_state.read_with(vcx, |s, _| {
+        let crate::state::FileRoots::Ready(list) = s.file_roots() else {
+            panic!("expected ready workspace roots");
+        };
+        assert!(list.iter().all(|root| !root.read_only));
+        assert_eq!(list.len(), 3);
+    });
+    // Opening a file inside /tmp (symlink alias of /private/tmp) opens it
+    // read-only in Files without switching the writable root picker off "api".
+    open_link(&shell, sid, "/tmp/notes.rs:12", vcx);
+    assert_eq!(shown_root(&shell, sid, vcx).as_deref(), Some("api"));
+    shell.read_with(vcx, |shell, cx| {
+        let slot = &shell.tiles.slots[&sid];
+        assert!(slot.dock.open);
+        let DockSurface::Files(id) = slot.dock.active else {
+            panic!("expected Files tab active");
+        };
+        let panel = &slot.files[&id];
+        assert_eq!(panel.read(cx).tab_title().as_ref(), "notes.rs");
+    });
+}
+
+#[gpui::test]
 fn git_names_its_project_whenever_the_chat_has_several_roots(cx: &mut gpui::TestAppContext) {
     let (shell, vcx, sid) = workspace_board(cx);
     let slot_state = shell.read_with(vcx, |shell, _| shell.tiles.slots[&sid].state.clone());

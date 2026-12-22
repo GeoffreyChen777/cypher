@@ -23,7 +23,8 @@ use gpui::{
 };
 
 use super::file_preview::{Kind, Table};
-use super::image::Key;
+use super::image::{GrantHandler, GrantStatus, GrantTransition, Key, LoadError, OutsideInfo};
+use super::image_source;
 use super::render::BlockCtx;
 use crate::kit::icons::{self, icon};
 use crate::kit::theme::{MonoStyled as _, hairline, ink};
@@ -85,6 +86,7 @@ pub struct Loaded {
 pub enum Shown {
     Pending,
     Ready(Loaded),
+    Outside(OutsideInfo),
     Failed(SharedString),
 }
 
@@ -92,9 +94,11 @@ type Waiter = Box<dyn FnOnce(&mut App)>;
 
 enum State {
     Pending(Vec<(EntityId, Waiter)>),
+    WaitingForRoots,
     Ready(Loaded),
     /// Shown as it is while it draws again for a wider column.
     Sharpening(Loaded, Vec<(EntityId, Waiter)>),
+    Outside(OutsideInfo),
     Failed(SharedString, Instant),
 }
 
@@ -123,10 +127,11 @@ pub fn lookup(key: &Key) -> Shown {
             Some(entry) => {
                 entry.used = now;
                 match &entry.state {
-                    State::Pending(_) => Shown::Pending,
+                    State::Pending(_) | State::WaitingForRoots => Shown::Pending,
                     State::Ready(loaded) | State::Sharpening(loaded, _) => {
                         Shown::Ready(loaded.clone())
                     }
+                    State::Outside(info) => Shown::Outside(info.clone()),
                     State::Failed(reason, _) => Shown::Failed(reason.clone()),
                 }
             }
@@ -143,7 +148,7 @@ pub fn request<T: 'static>(
     key: Key,
     width: f32,
     cx: &mut Context<T>,
-    load: impl FnOnce(&mut Context<T>) -> Task<Result<Loaded, SharedString>>,
+    load: impl FnOnce(&mut Context<T>) -> Task<Result<Loaded, LoadError>>,
     on_ready: impl FnOnce(&mut T, &mut Context<T>) + 'static,
 ) {
     let entity = cx.entity_id();
@@ -199,7 +204,7 @@ pub fn request<T: 'static>(
     .detach();
 }
 
-fn land(key: Key, loaded: Result<Loaded, SharedString>, cx: &mut App) {
+fn land(key: Key, loaded: Result<Loaded, LoadError>, cx: &mut App) {
     let waiters = STORE.with(|store| {
         let mut store = store.borrow_mut();
         let waiters = match store.entries.get_mut(&key) {
@@ -208,7 +213,9 @@ fn land(key: Key, loaded: Result<Loaded, SharedString>, cx: &mut App) {
                     (Ok(loaded), _) => State::Ready(loaded),
                     // A failed redraw keeps what showed.
                     (Err(_), State::Sharpening(shown, _)) => State::Ready(shown.clone()),
-                    (Err(reason), _) => State::Failed(reason, Instant::now()),
+                    (Err(LoadError::WaitingForRoots), _) => State::WaitingForRoots,
+                    (Err(LoadError::Outside(info)), _) => State::Outside(info),
+                    (Err(LoadError::Failed(reason)), _) => State::Failed(reason, Instant::now()),
                 };
                 match std::mem::replace(&mut entry.state, state) {
                     State::Pending(waiters) | State::Sharpening(_, waiters) => waiters,
@@ -238,6 +245,85 @@ fn land(key: Key, loaded: Result<Loaded, SharedString>, cx: &mut App) {
     }
 }
 
+/// Mark every outside file-preview entry for `(scope, folder)` as `Granting`.
+pub fn begin_grant(scope: &str, folder: &str) -> GrantTransition {
+    STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        let mut already = false;
+        let mut started = false;
+        for (key, entry) in &mut store.entries {
+            if key.scope.as_ref() != scope {
+                continue;
+            }
+            if let State::Outside(info) = &mut entry.state
+                && info
+                    .folder
+                    .as_deref()
+                    .is_some_and(|f| image_source::same_folder(f, folder))
+            {
+                if info.status == GrantStatus::Granting {
+                    already = true;
+                } else {
+                    info.status = GrantStatus::Granting;
+                    started = true;
+                }
+            }
+        }
+        if already {
+            GrantTransition::AlreadyGranting
+        } else if started {
+            GrantTransition::Started
+        } else {
+            GrantTransition::None
+        }
+    })
+}
+
+/// Record a host refusal/error on every outside file-preview entry matching `(scope, folder)`.
+pub fn fail_grant(scope: &str, folder: &str, message: SharedString) -> usize {
+    STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        let mut updated = 0;
+        for (key, entry) in &mut store.entries {
+            if key.scope.as_ref() != scope {
+                continue;
+            }
+            if let State::Outside(info) = &mut entry.state
+                && info
+                    .folder
+                    .as_deref()
+                    .is_some_and(|f| image_source::same_folder(f, folder))
+            {
+                info.status = GrantStatus::Refused(message.clone());
+                updated += 1;
+            }
+        }
+        updated
+    })
+}
+
+/// Evict waiting and outside file-preview entries for `scope` so the active
+/// transcript reloads them against updated roots.
+pub fn evict_outside(scope: &str, include_refused: bool) -> usize {
+    STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        let before = store.entries.len();
+        store.entries.retain(|key, entry| {
+            if key.scope.as_ref() != scope {
+                return true;
+            }
+            match &entry.state {
+                State::WaitingForRoots => false,
+                State::Outside(info) => {
+                    !include_refused && matches!(info.status, GrantStatus::Refused(_))
+                }
+                _ => true,
+            }
+        });
+        before - store.entries.len()
+    })
+}
+
 /// Opens a clicked preview (the surface decides where: the Files browser,
 /// the system viewer, the artifact viewer).
 pub type OpenHandler = Rc<dyn Fn(Key, &mut Window, &mut App)>;
@@ -247,6 +333,7 @@ pub type OpenHandler = Rc<dyn Fn(Key, &mut Window, &mut App)>;
 pub struct FilePreviewUi {
     pub scope: SharedString,
     pub on_open: OpenHandler,
+    pub on_grant: Option<GrantHandler>,
     /// The reply column's width (points): how many of a PDF's pages fit
     /// side by side ([`super::preview_size::pdf_row`]).
     pub column: f32,
@@ -309,6 +396,14 @@ pub fn render(src: &str, kind: Kind, ctx: BlockCtx) -> AnyElement {
     };
     match lookup(&key) {
         Shown::Pending => chip(kind, &name, Some("Loading…".into()), theme).into_any_element(),
+        Shown::Outside(info) => super::image::outside_card(
+            id,
+            kind_icon(kind),
+            &name,
+            &info,
+            ui.on_grant.as_ref(),
+            theme,
+        ),
         Shown::Failed(reason) => chip(kind, &name, Some(reason), theme).into_any_element(),
         Shown::Ready(loaded) => match &loaded.body {
             Body::Table(table) => {
@@ -674,5 +769,84 @@ mod tests {
         let widths = column_widths(&table);
         assert_eq!(widths[0], CHAR_W + 16.0);
         assert_eq!(widths[1], 40.0 * CHAR_W + 16.0);
+    }
+
+    #[gpui::test]
+    fn outside_preview_grant_transitions_and_refusal(cx: &mut gpui::TestAppContext) {
+        struct Host;
+        let host = cx.new(|_| Host);
+        let scope: SharedString = "outside-preview-test".into();
+        let key_csv = Key {
+            scope: scope.clone(),
+            src: "/tmp/report.csv".into(),
+        };
+        let key_home = Key {
+            scope: scope.clone(),
+            src: "/Users/alice/secret.pdf".into(),
+        };
+
+        for (key, path) in [
+            (key_csv.clone(), "/tmp/report.csv"),
+            (key_home.clone(), "/Users/alice/secret.pdf"),
+        ] {
+            host.update(cx, |_, cx| {
+                request(
+                    key,
+                    512.0,
+                    cx,
+                    move |_| {
+                        Task::ready(Err(LoadError::Outside(OutsideInfo::from_path(
+                            path.into(),
+                            Some("/Users/alice"),
+                            true,
+                        ))))
+                    },
+                    |_, _| {},
+                )
+            });
+        }
+        cx.run_until_parked();
+
+        assert!(matches!(
+            lookup(&key_csv),
+            Shown::Outside(info)
+                if info.allow_label.as_deref() == Some("Allow /tmp")
+                    && info.status == GrantStatus::Idle
+        ));
+
+        // Host refusal on $HOME surfaces inline; retrying a transient refusal
+        // moves back through Granting and evicts cleanly on success.
+        assert_eq!(
+            begin_grant(&scope, "/Users/alice"),
+            GrantTransition::Started
+        );
+        assert_eq!(
+            fail_grant(
+                &scope,
+                "/Users/alice",
+                "Cannot grant access to the home folder. Grant a specific subfolder instead."
+                    .into()
+            ),
+            1
+        );
+        assert!(matches!(
+            lookup(&key_home),
+            Shown::Outside(info)
+                if matches!(info.status, GrantStatus::Refused(ref msg) if msg.contains("home folder"))
+        ));
+
+        assert_eq!(begin_grant(&scope, "/tmp"), GrantTransition::Started);
+        assert_eq!(
+            begin_grant(&scope, "/tmp"),
+            GrantTransition::AlreadyGranting
+        );
+        assert_eq!(evict_outside(&scope, false), 1);
+        assert!(matches!(lookup(&key_csv), Shown::Pending));
+        assert!(matches!(
+            lookup(&key_home),
+            Shown::Outside(info) if matches!(info.status, GrantStatus::Refused(_))
+        ));
+
+        assert_eq!(evict_outside(&scope, true), 1);
     }
 }

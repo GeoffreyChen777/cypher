@@ -922,15 +922,47 @@ impl Shell {
         if slot.state.read(cx).workspace_chat_selected() {
             return self.open_workspace_file_link(sid, link, window, cx);
         }
-        let context = crate::files::context_for(slot.state.read(cx));
+        let state = slot.state.read(cx);
+        let here = state
+            .selected_chat_row()
+            .is_some_and(|chat| state.local_device_id.as_deref() == Some(chat.device_id.as_str()));
+        let home = crate::files::chat_home(state);
+        let expanded = crate::files::links::expand_tilde(&link.path, home.as_deref())
+            .unwrap_or_else(|| link.path.clone());
+        let context = crate::files::context_for(state);
         let resolved = match &context {
-            Ok(context) => crate::files::links::resolve(&link.path, &context.cwd),
-            Err(_) => Err(link.path.clone()),
+            Ok(context) => {
+                let base = crate::files::links::expand_tilde(&context.cwd, home.as_deref())
+                    .unwrap_or_else(|| context.cwd.clone());
+                crate::files::roots::resolve_in_root(&expanded, &base)
+            }
+            Err(_) => Err(expanded.clone()),
         };
         let path = match resolved {
             Ok(path) => path,
             Err(outside) => {
-                let here = context.as_ref().is_ok_and(|c| c.target.is_none());
+                // Check session-scoped read-only folder grants (and canonical
+                // default root aliases) before falling back to local reveal.
+                if let Ok(contexts) = crate::files::link_contexts(state)
+                    && expanded.starts_with('/')
+                    && let Some((root, relative)) =
+                        crate::files::roots::containing(&contexts.roots, &expanded)
+                    && let Some(ix) = contexts.roots.iter().position(|r| std::ptr::eq(r, root))
+                {
+                    if root.read_only {
+                        if !link.dir && !relative.is_empty() {
+                            let display = crate::files::roots::display(root, &relative);
+                            let grant_ctx = contexts.contexts[ix].clone();
+                            self.show_read_only_in_files(
+                                sid, grant_ctx, relative, display, &link, window, cx,
+                            );
+                            return;
+                        }
+                    } else {
+                        self.show_in_files(sid, relative, &link, window, cx);
+                        return;
+                    }
+                }
                 reveal_if_here(&outside, here || context.is_err(), cx);
                 return;
             }
@@ -941,9 +973,10 @@ impl Shell {
     /// A workspace's own chat's file link: an absolute path opens in the
     /// root it lies in; a relative one in the first root that has it — the
     /// chat's folder, then each granted project — else in the chat's
-    /// folder (which then says it is missing). The root becomes the one
-    /// Files and Git show. A path outside every root never opens in Files:
-    /// one on this device is revealed instead.
+    /// folder (which then says it is missing). A writable root becomes the one
+    /// Files and Git show; a session-scoped `read_only` grant opens read-only
+    /// without switching the writable root picker. A path outside every root
+    /// never opens in Files: one on this device is revealed instead.
     fn open_workspace_file_link(
         &mut self,
         sid: SlotId,
@@ -958,18 +991,31 @@ impl Shell {
         let here = state
             .selected_chat_row()
             .is_some_and(|chat| state.local_device_id.as_deref() == Some(chat.device_id.as_str()));
+        let home = crate::files::chat_home(state);
+        let expanded = crate::files::links::expand_tilde(&link.path, home.as_deref())
+            .unwrap_or_else(|| link.path.clone());
         let engine = state.engine().cloned();
         let Ok(contexts) = crate::files::link_contexts(state) else {
             // The roots are on their way: an absolute path can still be
             // revealed.
-            reveal_if_here(&link.path, here, cx);
+            reveal_if_here(&expanded, here, cx);
             return;
         };
-        let candidates = crate::files::roots::candidates(&contexts.roots, &link.path);
+        let candidates = crate::files::roots::candidates(&contexts.roots, &expanded);
         let Some((ix, relative)) = candidates.first().cloned() else {
-            reveal_if_here(&link.path, here, cx);
+            reveal_if_here(&expanded, here, cx);
             return;
         };
+        if contexts.roots[ix].read_only {
+            if link.dir || relative.is_empty() {
+                reveal_if_here(&expanded, here, cx);
+                return;
+            }
+            let display = crate::files::roots::display(&contexts.roots[ix], &relative);
+            let grant_ctx = contexts.contexts[ix].clone();
+            return self
+                .show_read_only_in_files(sid, grant_ctx, relative, display, &link, window, cx);
+        }
         let fallback = (contexts.roots[ix].space_id.clone(), relative);
         let (Some(engine), true) = (engine, candidates.len() > 1) else {
             let (root, relative) = fallback;
@@ -977,6 +1023,7 @@ impl Shell {
         };
         let tries: Vec<_> = candidates
             .into_iter()
+            .filter(|(ix, _)| !contexts.roots[*ix].read_only)
             .map(|(ix, relative)| {
                 let root = contexts.roots[ix].space_id.clone();
                 (contexts.contexts[ix].clone(), root, relative)
@@ -1017,6 +1064,52 @@ impl Shell {
         };
         state.update(cx, |state, cx| state.pick_file_root(root, cx));
         self.show_in_files(sid, path, link, window, cx);
+    }
+
+    /// Open a file inside a session-scoped read-only folder grant in the
+    /// slot's Files tab without changing the writable Files/Git root picker.
+    #[allow(clippy::too_many_arguments)]
+    fn show_read_only_in_files(
+        &mut self,
+        sid: SlotId,
+        context: crate::files::FilesContext,
+        relative: String,
+        display: String,
+        link: &crate::files::links::FileLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_dock_open(sid, cx);
+        let Some(slot) = self.tiles.slots.get(&sid) else {
+            return;
+        };
+        let shown = match self.resolved_dock_active(slot, cx) {
+            DockSurface::Files(id) => Some(id),
+            _ => slot.dock.surfaces.iter().find_map(|surface| match surface {
+                DockSurface::Files(id) if slot.files.contains_key(id) => Some(*id),
+                _ => None,
+            }),
+        };
+        match shown {
+            Some(id) => self.set_dock_active(sid, DockSurface::Files(id), cx),
+            None => self.add_files_surface(sid, window, cx),
+        }
+        let panel = self
+            .tiles
+            .slots
+            .get(&sid)
+            .and_then(|slot| match slot.dock.active {
+                DockSurface::Files(id) => slot.files.get(&id).cloned(),
+                _ => None,
+            });
+        if let Some(panel) = panel {
+            panel.update(cx, |panel, cx| {
+                let lines = link
+                    .line
+                    .map(|first| (first, link.end_line.unwrap_or(first)));
+                panel.open_read_only_link(context, relative, display, lines, cx)
+            });
+        }
     }
 
     /// Open `path` (relative to the Files root) in the slot's Files tab.

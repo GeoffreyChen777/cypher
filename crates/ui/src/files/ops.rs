@@ -1063,14 +1063,16 @@ impl FilesPanel {
     }
 
     pub(super) fn reveal_in_finder(&self, path: &str, cx: &mut Context<Self>) {
-        if self.is_local() {
-            cx.reveal_path(std::path::Path::new(&self.absolute_path(path)));
+        if self.file_is_local(path) {
+            let (full, _) = self.file_absolute_and_root(path);
+            cx.reveal_path(std::path::Path::new(&full));
         }
     }
 
     pub(super) fn open_with_default_app(&self, path: &str, cx: &mut Context<Self>) {
-        if self.is_local() {
-            cx.open_with_system(std::path::Path::new(&self.absolute_path(path)));
+        if self.file_is_local(path) {
+            let (full, _) = self.file_absolute_and_root(path);
+            cx.open_with_system(std::path::Path::new(&full));
         }
     }
 

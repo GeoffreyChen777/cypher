@@ -17,9 +17,11 @@ use gpui::{
     div, img, prelude::*, px,
 };
 
-use super::ToolItem;
+use super::{RowKind, ToolItem};
 use crate::files::{FilesContext, LinkContexts};
-use crate::markdown::image::{self, ImageUi, Key, Loaded, Origin, Shown};
+use crate::markdown::image::{
+    self, GrantTransition, ImageUi, Key, LoadError, Loaded, Origin, OutsideInfo, Shown,
+};
 use crate::markdown::image_source::{self, Format, MAX_BYTES, Rejection, Source};
 use crate::markdown::parser::Block;
 use cypher_proto::ToolCall;
@@ -44,6 +46,7 @@ impl Transcript {
     pub(super) fn image_ui(&self, cx: &mut Context<Self>) -> ImageUi {
         let scope = self.image_scope(cx);
         let entity = cx.weak_entity();
+        let grant_entity = cx.weak_entity();
         ImageUi {
             scope,
             on_open: std::rc::Rc::new(
@@ -72,7 +75,100 @@ impl Transcript {
                         .ok();
                 },
             ),
+            on_grant: Some(std::rc::Rc::new(
+                move |folder: SharedString, _window: &mut Window, cx: &mut gpui::App| {
+                    grant_entity
+                        .update(cx, |this, cx| this.grant_outside_folder(folder, cx))
+                        .ok();
+                },
+            )),
         }
+    }
+
+    /// Ask the selected chat's host to persist a session-scoped read-only
+    /// grant for `folder` (`GrantChatReadRoot`). Deduplicates concurrent clicks
+    /// for the same `(chat, folder)`, shows `Allowing…` across matching cards
+    /// while in flight, evicts `.outside` entries and reloads on success, or
+    /// surfaces the host's refusal message inline.
+    pub(super) fn grant_outside_folder(&mut self, folder: SharedString, cx: &mut Context<Self>) {
+        let Some(chat_id) = self
+            .state
+            .read(cx)
+            .selected_chat_row()
+            .map(|chat| chat.id.clone())
+        else {
+            return;
+        };
+        let img = image::begin_grant(&chat_id, folder.as_ref());
+        let prev = crate::markdown::file_card::begin_grant(&chat_id, folder.as_ref());
+        if matches!(img, GrantTransition::AlreadyGranting)
+            || matches!(prev, GrantTransition::AlreadyGranting)
+        {
+            self.remeasure_media_rows(cx);
+            return;
+        }
+        if img == GrantTransition::None && prev == GrantTransition::None {
+            return;
+        }
+        self.remeasure_media_rows(cx);
+        let scope = chat_id.clone();
+        let grant_folder = folder.to_string();
+        let task = self.state.update(cx, |state, cx| {
+            state.grant_chat_read_root(chat_id, grant_folder, cx)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| match result {
+                Ok(_) => {
+                    this.reload_outside_for_scope(&scope, cx);
+                }
+                Err(message) => {
+                    image::fail_grant(&scope, folder.as_ref(), message.clone());
+                    crate::markdown::file_card::fail_grant(&scope, folder.as_ref(), message);
+                    this.remeasure_media_rows(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Evict `.outside` (non-refused) and waiting entries across the image,
+    /// file-preview, and code-ref caches for `scope` and remeasure media rows
+    /// so every now-allowed preview reloads automatically.
+    pub(super) fn reload_outside_for_scope(&mut self, scope: &str, cx: &mut Context<Self>) {
+        let evicted = image::evict_outside(scope, false)
+            + crate::markdown::file_card::evict_outside(scope, false)
+            + self.evict_outside_code_refs(scope);
+        if evicted > 0 {
+            self.remeasure_media_rows(cx);
+        }
+    }
+
+    /// Remeasure every transcript row containing images, file previews, or
+    /// image tool thumbnails so cards switch cleanly between pending, outside,
+    /// granting, refused, and loaded layouts.
+    pub(super) fn remeasure_media_rows(&mut self, cx: &mut Context<Self>) {
+        for (ix, row) in self.rows.iter().enumerate() {
+            let has_media = match &row.kind {
+                RowKind::Markdown { tree, block_ix }
+                | RowKind::LiveMarkdown { tree, block_ix }
+                | RowKind::ThoughtBlock { tree, block_ix, .. } => {
+                    tree.blocks.get(*block_ix).is_some_and(|top| {
+                        !image::sources(&top.block).is_empty()
+                            || super::file_previews::has_previews(&top.block)
+                    })
+                }
+                RowKind::ToolGroup { tools, .. } => {
+                    tools.iter().any(|tool| tool_image(tool).is_some())
+                }
+                _ => false,
+            };
+            if has_media {
+                self.list.remeasure_items(ix..ix + 1);
+            }
+        }
+        cx.notify();
     }
 
     /// The reply column's width that previews fill, rounded up to a
@@ -146,14 +242,15 @@ impl Transcript {
         src: &str,
         width: f32,
         cx: &mut Context<Self>,
-    ) -> Task<Result<Loaded, SharedString>> {
+    ) -> Task<Result<Loaded, LoadError>> {
         let state = self.state.read(cx);
         let contexts = crate::files::link_contexts(state);
+        let roots_loading = state.file_roots_loading();
         let engine = state.engine().cloned();
         let home = chat_home(state);
         let cwd = state.selected_chat_row().and_then(|chat| chat.cwd.clone());
         let roots: Vec<String> = match &contexts {
-            Ok(contexts) => contexts.contexts.iter().map(|c| c.root.clone()).collect(),
+            Ok(contexts) => contexts.image_roots(),
             Err(_) => Vec::new(),
         };
         let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
@@ -168,13 +265,24 @@ impl Transcript {
         let http = cx.http_client();
         match source {
             Source::Local { candidates, .. } => {
+                if contexts.is_err() && roots_loading {
+                    return Task::ready(Err(LoadError::WaitingForRoots));
+                }
                 let (Ok(contexts), Some(engine)) = (contexts, engine) else {
-                    return Task::ready(Err("not connected to the session's files".into()));
+                    return Task::ready(Err(LoadError::Failed(
+                        "not connected to the session's files".into(),
+                    )));
                 };
-                let tries: Vec<(FilesContext, String, String)> = candidates
-                    .into_iter()
-                    .filter_map(|candidate| locate(&contexts, &candidate.root, candidate.path))
-                    .collect();
+                let mut tries: Vec<(FilesContext, String, String)> = Vec::new();
+                for candidate in candidates {
+                    if let Some(entry) = locate(&contexts, &candidate.root, candidate.path)
+                        && !tries.iter().any(|(existing_ctx, existing_rel, _)| {
+                            existing_ctx == &entry.0 && existing_rel == &entry.1
+                        })
+                    {
+                        tries.push(entry);
+                    }
+                }
                 cx.spawn(async move |_, cx| {
                     let mut reason: SharedString = "not found".into();
                     for (context, relative, open) in tries {
@@ -188,46 +296,64 @@ impl Transcript {
                         .await
                         {
                             Ok((bytes, _)) => {
-                                return decode(bytes, Origin::File(open), width, cx).await;
+                                return decode(bytes, Origin::File(open), width, cx)
+                                    .await
+                                    .map_err(LoadError::Failed);
                             }
                             Err(message) if message.starts_with("Too large") => {
-                                return Err(too_large());
+                                return Err(LoadError::Failed(too_large()));
                             }
                             // Not there: the next candidate.
                             Err(message) => {
-                                if message.contains("needs an update") {
+                                if message.contains("needs an update")
+                                    || message.contains("Sensitive files")
+                                    || message.contains("Folder access")
+                                {
                                     reason = message;
                                 }
                             }
                         }
                     }
-                    Err(reason)
+                    Err(LoadError::Failed(reason))
                 })
             }
-            Source::Outside { .. } => Task::ready(Err("outside the session's folders".into())),
+            Source::Outside { path } => {
+                if roots_loading {
+                    return Task::ready(Err(LoadError::WaitingForRoots));
+                }
+                Task::ready(Err(LoadError::Outside(OutsideInfo::from_path(
+                    path,
+                    home.as_deref(),
+                    cwd.is_some(),
+                ))))
+            }
             Source::Remote { url } => cx.spawn(async move |_, cx| {
-                let bytes = fetch(http, &url).await?;
-                decode(bytes, Origin::Url(url), width, cx).await
+                let bytes = fetch(http, &url).await.map_err(LoadError::Failed)?;
+                decode(bytes, Origin::Url(url), width, cx)
+                    .await
+                    .map_err(LoadError::Failed)
             }),
             Source::Data { payload, .. } => cx.spawn(async move |_, cx| {
                 if payload.len() as u64 / 4 * 3 > MAX_BYTES {
-                    return Err(too_large());
+                    return Err(LoadError::Failed(too_large()));
                 }
                 let bytes = cx
                     .background_executor()
                     .spawn(async move {
                         base64::engine::general_purpose::STANDARD
                             .decode(payload.trim().as_bytes())
-                            .map_err(|_| SharedString::from("unreadable data"))
+                            .map_err(|_| LoadError::Failed(SharedString::from("unreadable data")))
                     })
                     .await?;
-                decode(bytes, Origin::Inline, width, cx).await
+                decode(bytes, Origin::Inline, width, cx)
+                    .await
+                    .map_err(LoadError::Failed)
             }),
-            Source::Rejected(Rejection::Insecure) => {
-                Task::ready(Err("not loaded over insecure http".into()))
-            }
+            Source::Rejected(Rejection::Insecure) => Task::ready(Err(LoadError::Failed(
+                "not loaded over insecure http".into(),
+            ))),
             Source::Rejected(Rejection::Unsupported) | Source::NotImage => {
-                Task::ready(Err("unsupported".into()))
+                Task::ready(Err(LoadError::Failed("unsupported".into())))
             }
         }
     }
@@ -481,14 +607,10 @@ fn svg_page(key: &Key, alt: &str) -> Option<crate::markdown::artifact::ArtifactO
 }
 
 /// The home folder of the selected chat's host, for `~` in the paths its
-/// replies name: known only when that host is this device. A `~` path still
-/// reads only inside the chat's roots ([`image_source::local_candidates`]).
+/// replies name: `$HOME` on this device, or inferred from a `~` `chat.cwd`
+/// paired with the canonical default root on a remote host.
 pub(super) fn chat_home(state: &crate::state::AppState) -> Option<String> {
-    state
-        .selected_chat_row()
-        .filter(|chat| state.local_device_id.as_deref() == Some(chat.device_id.as_str()))
-        .and_then(|_| std::env::var("HOME").ok())
-        .filter(|home| home.starts_with('/'))
+    crate::files::chat_home(state)
 }
 
 /// The image a finished call read or wrote (a `readFile` of a png, a
@@ -517,17 +639,32 @@ pub(super) fn tool_image(tool: &ToolItem) -> Option<&str> {
 }
 
 /// The context of `root` among the chat's, the path in it, and the path its
-/// link handler opens (a workspace chat's are absolute).
+/// link handler opens (multi-root chats use absolute paths). Matches both exact
+/// root paths and macOS `/tmp` ↔ `/private/tmp` and `/var` ↔ `/private/var`
+/// aliases back to the canonical `FilesContext` (with `root_grant_id` or
+/// `root_space_id`).
 pub(super) fn locate(
     contexts: &LinkContexts,
     root: &str,
     relative: String,
 ) -> Option<(FilesContext, String, String)> {
-    let trim = |path: &str| path.trim_end_matches('/').to_owned();
+    fn trim(path: &str) -> &str {
+        path.trim_end_matches('/')
+    }
+    let target = trim(root);
+    let alias = crate::files::roots::macos_path_alias(target);
     let ix = contexts
         .contexts
         .iter()
-        .position(|context| trim(&context.root) == trim(root))?;
+        .position(|context| trim(&context.root) == target)
+        .or_else(|| {
+            alias.as_deref().and_then(|alias| {
+                contexts
+                    .contexts
+                    .iter()
+                    .position(|context| trim(&context.root) == alias)
+            })
+        })?;
     let context = contexts.contexts[ix].clone();
     let open = match contexts.roots.get(ix) {
         Some(root) if contexts.multi_root() => crate::files::roots::join(root, &relative),
@@ -884,5 +1021,236 @@ mod tests {
                 .unwrap()
                 .starts_with("too large")
         );
+    }
+
+    #[test]
+    fn macos_aliases_map_back_to_granted_root_context() {
+        let mut state = crate::state::AppState::new();
+        state.chats.push(cypher_proto::Chat {
+            id: "c-mac".into(),
+            device_id: "dev-1".into(),
+            cwd: Some("/work/repo".into()),
+            space_id: Some("s1".into()),
+            ..crate::test_fixtures::chat()
+        });
+        state.selected_chat = Some("c-mac".into());
+        state.local_device_id = Some("dev-1".into());
+        state.set_file_roots_for_test(vec![
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: None,
+                read_only: false,
+                name: "repo".into(),
+                path: "/work/repo".into(),
+                checkout_id: None,
+            },
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: Some("grant-tmp".into()),
+                read_only: true,
+                name: "tmp".into(),
+                path: "/private/tmp".into(),
+                checkout_id: None,
+            },
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: Some("grant-var".into()),
+                read_only: true,
+                name: "T".into(),
+                path: "/private/var/folders/ab/T".into(),
+                checkout_id: None,
+            },
+        ]);
+
+        let contexts = crate::files::link_contexts(&state).unwrap();
+        let roots = contexts.image_roots();
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+
+        // /tmp/shot.png classifies against the /tmp alias and locates the
+        // canonical /private/tmp FilesContext carrying rootGrantId.
+        let Source::Local { candidates, .. } = image_source::classify(
+            "/tmp/shot.png",
+            &image_source::Context {
+                cwd: Some("/work/repo"),
+                roots: &root_refs,
+                home: None,
+            },
+        ) else {
+            panic!("expected /tmp/shot.png to match granted /private/tmp");
+        };
+        assert_eq!(candidates.len(), 1);
+        let (ctx, rel, open) = locate(&contexts, &candidates[0].root, candidates[0].path.clone())
+            .expect("locate /tmp alias");
+        assert_eq!(ctx.root, "/private/tmp");
+        assert_eq!(ctx.root_grant_id.as_deref(), Some("grant-tmp"));
+        assert_eq!(ctx.root_space_id, None);
+        assert_eq!(rel, "shot.png");
+        assert_eq!(open, "/private/tmp/shot.png");
+        let params = ctx.params(&rel);
+        assert_eq!(params["rootGrantId"], "grant-tmp");
+        assert!(!params.contains_key("rootSpaceId"));
+
+        // /var/folders/ab/T/clip.png also maps back to /private/var/folders/ab/T.
+        let Source::Local { candidates, .. } = image_source::classify(
+            "/var/folders/ab/T/clip.png",
+            &image_source::Context {
+                cwd: Some("/work/repo"),
+                roots: &root_refs,
+                home: None,
+            },
+        ) else {
+            panic!("expected /var path to match granted /private/var");
+        };
+        let (ctx, rel, _) = locate(&contexts, &candidates[0].root, candidates[0].path.clone())
+            .expect("locate /var alias");
+        assert_eq!(ctx.root_grant_id.as_deref(), Some("grant-var"));
+        assert_eq!(rel, "clip.png");
+    }
+
+    #[test]
+    fn remote_tilde_home_is_inferred_for_granted_roots() {
+        let mut state = crate::state::AppState::new();
+        state.local_device_id = Some("local-dev".into());
+        state.chats.push(cypher_proto::Chat {
+            id: "c-remote".into(),
+            device_id: "remote-dev".into(),
+            cwd: Some("~/code/app".into()),
+            space_id: Some("s1".into()),
+            ..crate::test_fixtures::chat()
+        });
+        state.selected_chat = Some("c-remote".into());
+        state.set_file_roots_for_test(vec![
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: None,
+                read_only: false,
+                name: "app".into(),
+                path: "/Users/alice/code/app".into(),
+                checkout_id: None,
+            },
+            cypher_proto::ChatFileRoot {
+                space_id: None,
+                grant_id: Some("grant-desktop".into()),
+                read_only: true,
+                name: "Desktop".into(),
+                path: "/Users/alice/Desktop".into(),
+                checkout_id: None,
+            },
+        ]);
+
+        let home = chat_home(&state);
+        assert_eq!(home.as_deref(), Some("/Users/alice"));
+
+        let contexts = crate::files::link_contexts(&state).unwrap();
+        let roots = contexts.image_roots();
+        let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        let Source::Local { candidates, .. } = image_source::classify(
+            "~/Desktop/shot.png",
+            &image_source::Context {
+                cwd: Some("~/code/app"),
+                roots: &root_refs,
+                home: home.as_deref(),
+            },
+        ) else {
+            panic!("expected ~/Desktop/shot.png to match remote Desktop grant");
+        };
+        let (ctx, rel, _) = locate(&contexts, &candidates[0].root, candidates[0].path.clone())
+            .expect("locate remote Desktop grant");
+        assert_eq!(ctx.root_grant_id.as_deref(), Some("grant-desktop"));
+        assert_eq!(ctx.target.as_deref(), Some("remote-dev"));
+        assert_eq!(rel, "shot.png");
+    }
+
+    #[gpui::test]
+    fn transcript_sync_evicts_outside_images_and_previews_when_roots_update(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            cx.set_global(crate::kit::theme::Theme::for_appearance(
+                crate::kit::theme::Appearance::Dark,
+            ));
+        });
+        let chat_id = "c-auto-reload";
+        let state = cx.new(|_| {
+            let mut s = crate::state::AppState::new();
+            s.chats.push(cypher_proto::Chat {
+                id: chat_id.into(),
+                cwd: Some("/work/repo".into()),
+                space_id: Some("s1".into()),
+                ..crate::test_fixtures::chat()
+            });
+            s.selected_chat = Some(chat_id.into());
+            s
+        });
+        let transcript = cx.new(|cx| Transcript::for_side_chat(state.clone(), cx));
+        let img_key = Key {
+            scope: chat_id.into(),
+            src: "/tmp/shot.png".into(),
+        };
+        let preview_key = Key {
+            scope: chat_id.into(),
+            src: "/tmp/report.csv".into(),
+        };
+
+        // Seed outside entries (simulating initial render before ListChatFileRoots
+        // or before the user grants /tmp).
+        transcript.update(cx, |this, cx| {
+            image::request(
+                img_key.clone(),
+                256.0,
+                cx,
+                |cx| this.load_image("/tmp/shot.png", 256.0, cx),
+                |_, _| {},
+            );
+            crate::markdown::file_card::request(
+                preview_key.clone(),
+                256.0,
+                cx,
+                |_| {
+                    Task::ready(Err(LoadError::Outside(OutsideInfo::from_path(
+                        "/tmp/report.csv".into(),
+                        None,
+                        true,
+                    ))))
+                },
+                |_, _| {},
+            );
+        });
+        cx.run_until_parked();
+        assert!(matches!(image::lookup(&img_key), Shown::Outside(_)));
+        assert!(matches!(
+            crate::markdown::file_card::lookup(&preview_key),
+            crate::markdown::file_card::Shown::Outside(_)
+        ));
+
+        // Simulate ListChatFileRoots / GrantChatReadRoot updating cached roots
+        // and notifying subscribers: Transcript::sync evicts both .outside entries.
+        state.update(cx, |s, cx| {
+            s.set_file_roots_for_test(vec![
+                cypher_proto::ChatFileRoot {
+                    space_id: None,
+                    grant_id: None,
+                    read_only: false,
+                    name: "repo".into(),
+                    path: "/work/repo".into(),
+                    checkout_id: None,
+                },
+                cypher_proto::ChatFileRoot {
+                    space_id: None,
+                    grant_id: Some("grant-tmp".into()),
+                    read_only: true,
+                    name: "tmp".into(),
+                    path: "/private/tmp".into(),
+                    checkout_id: None,
+                },
+            ]);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(matches!(image::lookup(&img_key), Shown::Pending));
+        assert!(matches!(
+            crate::markdown::file_card::lookup(&preview_key),
+            crate::markdown::file_card::Shown::Pending
+        ));
     }
 }
