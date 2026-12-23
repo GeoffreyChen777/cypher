@@ -39,6 +39,8 @@ import { ProcessGroups } from "../claude-driver/pgroups.ts";
 import type { Question } from "../claude-driver/claude-host.ts";
 import type { ChatTranslation } from "../claude-driver/translation.ts";
 import { AcpClient, RpcError, isAuthError } from "./acp-client.ts";
+import { McpHttpServer } from "./mcp-http.ts";
+import type { McpHttpServerLike, McpHttpServerOptions, McpHttpTool } from "./mcp-http.ts";
 import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { AGY_POINTERS, AgyPolicy, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
@@ -145,6 +147,10 @@ export interface DriverDeps {
   pidFile?: string;
   /** A child run's subagent profile (PI_SUBAGENT_AGENT), named in the reason a call outside it is denied with. */
   agent?: string;
+  /** Force legacy stdio `mcp-bridge.mjs` instead of the in-process HTTP MCP server (default: env `CYPHER_AGY_MCP_STDIO`). */
+  mcpStdio?: boolean;
+  /** Test seam: override construction of the loopback HTTP MCP server (e.g., simulate bind failure). */
+  createMcpHttp?: (options: McpHttpServerOptions) => McpHttpServerLike;
 }
 
 /** agy's artifact folders, one per conversation (generate_image and agy's plans land there; probe 2026-12-11). */
@@ -261,6 +267,9 @@ export class Driver {
   private server: Server | undefined;
   private runDir: string | undefined;
   socketPath: string | undefined;
+  /** In-process loopback Streamable HTTP MCP server (undefined when using legacy stdio `mcp-bridge.mjs`). */
+  mcpHttp: McpHttpServerLike | undefined;
+  private useStdioMcp = false;
   /** Session ids this driver created or resumed: the hook's conversationId must be one of them. */
   private sessions = new Set<string>();
   private sessionId: string | undefined;
@@ -338,6 +347,9 @@ export class Driver {
   private stops = 0;
   /** Cypher's bash runs each command in its own recorded process group (as on Claude, runtimes.md §6.3). */
   private groupsMade: ProcessGroups | undefined;
+  /** Active background-activity sources (e.g. `subagents`, `delivery`); transitions emit `backgroundActivity`. */
+  private backgroundSources = new Set<string>();
+  private backgroundActivityActive = false;
 
   constructor(deps: DriverDeps) {
     this.deps = deps;
@@ -366,6 +378,28 @@ export class Driver {
 
   ready(): void {
     this.deps.write({ type: "ready", wire: WIRE, driver: DRIVER_VERSION, runtime: "agy" });
+  }
+
+  /**
+   * Track a named background-activity source (pending background subagent runs/outbox or an
+   * in-flight background delivery turn) and emit `{ type: "backgroundActivity", active }` only
+   * on idle ↔ active transitions so Layer 1's warm-pool reaper exempts this session until settled.
+   */
+  setBackgroundActivity(source: string, active: boolean): void {
+    if (active) this.backgroundSources.add(source);
+    else this.backgroundSources.delete(source);
+    this.syncBackgroundActivity();
+  }
+
+  get hasBackgroundActivity(): boolean {
+    return this.backgroundActivityActive;
+  }
+
+  private syncBackgroundActivity(): void {
+    const next = !this.closing && this.backgroundSources.size > 0;
+    if (next === this.backgroundActivityActive) return;
+    this.backgroundActivityActive = next;
+    this.deps.write({ type: "backgroundActivity", active: next });
   }
 
   private emit(lines: Line[]): void {
@@ -541,6 +575,7 @@ export class Driver {
     if (!available) return this.failStart(unenforced(made.status?.problem));
     this.permissionsMade = made;
     this.config = config;
+    this.useStdioMcp = this.deps.mcpStdio ?? envBool(process.env.CYPHER_AGY_MCP_STDIO);
     this.ownerServers = Object.keys(config.mcpServers ?? {});
     this.chatHost = new ClaudeChatHost(() => this.conversation);
     if (config.persistSession !== false && this.deps.sidecarFile) {
@@ -649,12 +684,26 @@ export class Driver {
       const init = await this.launch({ chat: true });
       const version = String(init?.agentInfo?.version ?? "");
       if (version && !TESTED_AGY.includes(version)) this.deps.write({ type: "event", event: { type: "notice", level: "warning", text: `Antigravity ${version} is untested with Cypher (tested: ${TESTED_AGY.join(", ")}).` } });
-      const base = { cwd: config.cwd, mcpServers: [this.cypherServer(), ...acpServers(config.mcpServers ?? {})] };
-      const append = this.addendum();
+      const openSession = async () => {
+        const base = { cwd: config.cwd, mcpServers: [this.cypherServer(), ...acpServers(config.mcpServers ?? {})] };
+        const append = this.addendum();
+        if (options.forkFrom) return this.acp!.request("session/fork", { ...base, sessionId: options.forkFrom });
+        if (options.resume) return this.acp!.request("session/resume", { ...base, sessionId: options.resume });
+        return this.acp!.request("session/new", { ...base, ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}) });
+      };
       let result: any;
-      if (options.forkFrom) result = await this.acp!.request("session/fork", { ...base, sessionId: options.forkFrom });
-      else if (options.resume) result = await this.acp!.request("session/resume", { ...base, sessionId: options.resume });
-      else result = await this.acp!.request("session/new", { ...base, ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}) });
+      try {
+        result = await openSession();
+      } catch (error) {
+        if (this.mcpHttp && !this.useStdioMcp && isMcpHttpRejection(error)) {
+          this.log(`mcp-http: agy rejected HTTP MCP transport (${error instanceof Error ? error.message : String(error)}); falling back to stdio mcp-bridge.mjs`);
+          await this.closeMcpHttp();
+          this.useStdioMcp = true;
+          result = await openSession();
+        } else {
+          throw error;
+        }
+      }
       const sessionId = String(result?.sessionId ?? options.resume ?? "");
       this.sessionId = sessionId;
       this.ownSession(sessionId);
@@ -694,9 +743,26 @@ export class Driver {
     if (currentValue(options, "mode") !== undefined) await set("mode", "default");
   }
 
-  /** Cypher's MCP server: the stdio bridge agy spawns, proxying to this driver's socket. */
+  /** Cypher's MCP server: in-process loopback Streamable HTTP by default, or legacy stdio bridge on fallback/opt-out. */
   private cypherServer(): any {
+    if (this.mcpHttp && !this.useStdioMcp) {
+      return this.mcpHttp.acpConfig(CYPHER_SERVER);
+    }
     return { name: CYPHER_SERVER, command: this.deps.node, args: [this.deps.mcpBridge], env: [{ name: "CYPHER_AGY_SOCKET", value: this.socketPath ?? "" }] };
+  }
+
+  private async closeMcpHttp(): Promise<void> {
+    const server = this.mcpHttp;
+    this.mcpHttp = undefined;
+    if (server) await server.close().catch(() => {});
+  }
+
+  private listTools(): McpHttpTool[] {
+    return this.tools.map((tool) => ({
+      name: tool.name,
+      description: agyToolDescription(tool.name, tool.description),
+      inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })),
+    }));
   }
 
   /**
@@ -746,6 +812,23 @@ export class Driver {
       server.listen(this.socketPath, () => resolve());
     });
     chmodSync(this.socketPath, 0o600);
+    if (!this.useStdioMcp) {
+      const options: McpHttpServerOptions = {
+        listTools: () => this.listTools(),
+        callTool: (name, args, signal) => this.callTool(name, args, signal),
+        log: (line) => this.log(line),
+      };
+      const httpServer = this.deps.createMcpHttp ? this.deps.createMcpHttp(options) : new McpHttpServer(options);
+      try {
+        await httpServer.listen();
+        this.mcpHttp = httpServer;
+      } catch (error) {
+        this.log(`mcp-http: loopback server could not start (${error instanceof Error ? error.message : String(error)}); falling back to stdio mcp-bridge.mjs`);
+        await httpServer.close().catch(() => {});
+        this.mcpHttp = undefined;
+        this.useStdioMcp = true;
+      }
+    }
   }
 
   private connection(socket: Socket): void {
@@ -801,7 +884,7 @@ export class Driver {
       case "hook":
         return this.hook(message.input, signal);
       case "tools/list":
-        return { tools: this.tools.map((tool) => ({ name: tool.name, description: agyToolDescription(tool.name, tool.description), inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })) })) };
+        return { tools: this.listTools() };
       case "tools/call":
         return { result: await this.callTool(String(message.name ?? ""), message.arguments ?? {}, signal) };
       default:
@@ -1019,6 +1102,7 @@ export class Driver {
     if (child !== this.child) return;
     this.child = undefined;
     this.needsRestart = true;
+    this.setBackgroundActivity("delivery", false);
     if (this.interruptTimer) {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
@@ -1083,6 +1167,7 @@ export class Driver {
    */
   deliver(text: string): boolean {
     if (!this.mapper || !this.acp || this.acp.isClosed || this.closing || this.needsRestart) return false;
+    this.setBackgroundActivity("delivery", true);
     this.prompt(text, [], false);
     return true;
   }
@@ -1137,6 +1222,10 @@ export class Driver {
       clearTimeout(this.interruptTimer);
       this.interruptTimer = undefined;
     }
+    const finishEmit = () => {
+      this.emit(out);
+      if (!this.mapper!.turnOpen) this.setBackgroundActivity("delivery", false);
+    };
     if (this.translation) {
       const doneLine = out.find((line: any) => line?.event?.type === "done") as any;
       const steered = out.some((line: any) => line?.event?.type === "steered");
@@ -1150,11 +1239,11 @@ export class Driver {
         void this.translation
           .settle(aborted)
           .catch(() => {})
-          .finally(() => this.emit(out));
+          .finally(finishEmit);
         return;
       }
     }
-    this.emit(out);
+    finishEmit();
   }
 
   /** A driver-handled or refused command's answer (mirrors claude-driver/driver.ts `commandReply`). */
@@ -1214,6 +1303,7 @@ export class Driver {
   private stopAgy(): void {
     const child = this.child;
     this.child = undefined;
+    this.setBackgroundActivity("delivery", false);
     if (child) {
       try {
         child.stdin?.end();
@@ -1248,6 +1338,8 @@ export class Driver {
   async close(): Promise<void> {
     if (this.closing) return;
     this.closing = true;
+    this.backgroundSources.clear();
+    this.syncBackgroundActivity();
     this.withdrawAll();
     if (this.acp && this.sessionId && !this.acp.isClosed) {
       await Promise.race([this.acp.request("session/close", { sessionId: this.sessionId }).catch(() => {}), new Promise((resolve) => setTimeout(resolve, 2000).unref())]);
@@ -1255,6 +1347,7 @@ export class Driver {
     this.stopAgy();
     this.groupsMade?.reapAll();
     this.deps.closed?.(this);
+    await this.closeMcpHttp();
     this.server?.close();
     if (this.runDir) rmSync(this.runDir, { recursive: true, force: true });
     this.deps.exit?.(0);
@@ -1328,4 +1421,16 @@ function optionValues(options: any[], id: string): { value: string; name?: strin
 function canonical(value: unknown): string {
   const sort = (item: any): any => (Array.isArray(item) ? item.map(sort) : item && typeof item === "object" ? Object.fromEntries(Object.keys(item).sort().map((key) => [key, sort(item[key])])) : item);
   return JSON.stringify(sort(value ?? {}));
+}
+
+function envBool(value: string | undefined): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized !== "" && normalized !== "0" && normalized !== "false";
+}
+
+function isMcpHttpRejection(error: unknown): boolean {
+  if (isAuthError(error)) return false;
+  if (!(error instanceof RpcError)) return false;
+  return error.code === -32602 || /\b(mcp|http|transport|streamable|unsupported)\b/i.test(error.message);
 }

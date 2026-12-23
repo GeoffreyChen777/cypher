@@ -56,6 +56,13 @@ pub enum DriverFrame {
     },
     /// The Antigravity driver's answer to `listModels` (§Q5), as sent.
     AgyModels(Value),
+    /// Driver-reported transition of in-memory / pending background activity
+    /// (for example, pending background subagent outbox or delivery turns),
+    /// wired into `RunControls::background_activity` so Layer 1's warm-pool
+    /// reaper exempts parked sessions until settled.
+    BackgroundActivity {
+        active: bool,
+    },
     /// A frame type this harness does not know (logged and ignored: the wire
     /// is forward compatible within a major).
     Unknown(String),
@@ -166,6 +173,15 @@ pub fn decode_frame(value: Value) -> Result<DriverFrame, BadFrame> {
             want: value.get("want").and_then(Value::as_str).map(str::to_owned),
         },
         "agyModels" => DriverFrame::AgyModels(value),
+        "backgroundActivity" => {
+            let active = value
+                .get("active")
+                .and_then(Value::as_bool)
+                .ok_or_else(|| {
+                    BadFrame("driver `backgroundActivity` frame without boolean `active`".into())
+                })?;
+            DriverFrame::BackgroundActivity { active }
+        }
         _ => DriverFrame::Unknown(kind),
     })
 }

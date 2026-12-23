@@ -332,7 +332,7 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # The Antigravity driver: its mapper against agy-acp-v1.json and tool-kinds-v1.json, the driver
 # against a fake `agy acp` running the real plugin gate and bridges (fail-closed cases included),
 # and the staged driver (ready, listModels against the fake, from the bundle alone).
-"$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
+"$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/mcp-http.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/agy-driver/driver.staged.test.mjs"
 # agy's runtime module imports the bundled Pi: what it offers a run, and its judge (N5, A11).

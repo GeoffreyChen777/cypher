@@ -153,11 +153,20 @@ pub(crate) enum Handshake {
     Interrupted,
 }
 
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct Run {
     flavor: &'static Flavor,
     event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     control: mpsc::UnboundedSender<Value>,
     request_input: InputFn,
+    background_activity: Arc<AtomicBool>,
     /// The CC session id: the resume id until the driver reports its own.
     session_id: Option<String>,
     started: bool,
@@ -212,6 +221,10 @@ impl Run {
                 self.refuse(AGY_RECONNECT).await
             }
             Ok(DriverFrame::Auth { .. } | DriverFrame::AgyModels(_)) => Flow::Continue,
+            Ok(DriverFrame::BackgroundActivity { active }) => {
+                self.background_activity.store(active, Ordering::Release);
+                Flow::Continue
+            }
             Ok(DriverFrame::Ready { .. }) => {
                 tracing::warn!(
                     driver = self.flavor.agent_name,
@@ -510,6 +523,7 @@ pub(crate) async fn run_session(session: Session) {
         host,
         background_activity,
     } = controls;
+    let _clear_background_activity = ClearOnDrop(background_activity.clone());
     let pgid = child.id();
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = emit(
@@ -616,6 +630,7 @@ pub(crate) async fn run_session(session: Session) {
         event_tx,
         control: control.clone(),
         request_input: Arc::new(request_input),
+        background_activity: background_activity.clone(),
         session_id: resume,
         started: false,
         in_turn: true,
