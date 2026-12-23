@@ -81,4 +81,60 @@ final class TranscriptScrollMotionTests: XCTestCase {
         XCTAssertFalse(motion.blocksContentFollowing(now: 2.1))
         XCTAssertTrue(motion.blocksPositioning(now: 2.1), "A measured clamp must not cancel the stream's spring")
     }
+
+    func testLayoutShrinkDuringIdleCannotReengageBottomPin() {
+        var motion = TranscriptScrollMotion()
+        // Settled idle reader (e.g. unpinned mid-chat when toggling a docked sidebar).
+        XCTAssertFalse(motion.allowsPinReengagement(now: 10, widthReflowUntil: 0))
+
+        // Active user drag or momentum toward bottom MAY re-engage the pin.
+        motion.changed(to: .interacting, now: 10)
+        XCTAssertTrue(motion.allowsPinReengagement(now: 10.05, widthReflowUntil: 0))
+        motion.changed(to: .decelerating, now: 10.1)
+        XCTAssertTrue(motion.allowsPinReengagement(now: 10.2, widthReflowUntil: 0))
+
+        // Immediate bounce tail after user flick may re-engage ONLY outside an active width reflow.
+        motion.changed(to: .idle, now: 10.5)
+        XCTAssertTrue(motion.allowsPinReengagement(now: 10.55, widthReflowUntil: 0))
+        XCTAssertFalse(
+            motion.allowsPinReengagement(now: 10.55, widthReflowUntil: 10.9),
+            "Width-change reflow immediately after a scroll must not hijack an unpinned reader")
+
+        // Once settled, layout shrinks alone must never re-engage the pin.
+        motion.didSettle()
+        XCTAssertFalse(motion.allowsPinReengagement(now: 11.0, widthReflowUntil: 0))
+
+        // Programmatic scroll (.animating -> .idle) must NEVER allow pin re-engagement.
+        motion.changed(to: .animating, now: 12.0)
+        XCTAssertFalse(motion.allowsPinReengagement(now: 12.05, widthReflowUntil: 0))
+        motion.changed(to: .idle, now: 12.1)
+        XCTAssertFalse(
+            motion.allowsPinReengagement(now: 12.15, widthReflowUntil: 0),
+            "Programmatic jumps (such as reveal/round jumps) must not re-engage the bottom pin")
+    }
+
+    @MainActor
+    func testTopmostVisibleRowIdUsesDocumentOrderAndFallback() {
+        let documentOrder = ["u29", "a29#0", "u30", "a30#0", "a30#1", "u31"]
+        // iOS `onScrollTargetVisibilityChange` can report visible ids in arbitrary order.
+        XCTAssertEqual(
+            TranscriptView.topmostVisibleRowId(
+                visibleIds: ["a30#1", "u31", "u30", "a30#0"],
+                in: documentOrder,
+                fallbackRoundRowId: "u29"),
+            "u30")
+        // Empty or stale ids fall back to the active round prompt id.
+        XCTAssertEqual(
+            TranscriptView.topmostVisibleRowId(
+                visibleIds: [],
+                in: documentOrder,
+                fallbackRoundRowId: "u30"),
+            "u30")
+        XCTAssertEqual(
+            TranscriptView.topmostVisibleRowId(
+                visibleIds: ["removed-row"],
+                in: documentOrder,
+                fallbackRoundRowId: "u30"),
+            "u30")
+    }
 }

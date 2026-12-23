@@ -64,6 +64,22 @@ final class ScrollState {
     @ObservationIgnored var correctionGeneration: UInt64 = 0
     /// Set by TranscriptView; SessionView invokes it on didShow/didHide.
     @ObservationIgnored var requestCorrection: () -> Void = {}
+    /// Effective reading-column width (`min(containerWidth, maxContentWidth)`),
+    /// used to detect sidebar/rotation reflows that change wrapped row heights.
+    @ObservationIgnored var readingWidth: CGFloat = 0
+    /// Currently visible transcript row ids in top-to-bottom order (updated by
+    /// `onScrollTargetVisibilityChange`, non-observable so scrolling never
+    /// invalidates `TranscriptView.body`).
+    @ObservationIgnored var visibleRowIds: [String] = []
+    /// Active width-change reflow stabilization deadline; suppresses mid-reflow
+    /// animated `correctPin` springs and false re-pins while the dedicated
+    /// width-settle task holds the bottom or visible-row anchor.
+    @ObservationIgnored var widthReflowUntil: TimeInterval = 0
+    /// Visible top row anchored across an unpinned width change (retained across
+    /// back-to-back panel toggles until the reflow settles or the user scrolls).
+    @ObservationIgnored var widthAnchorId: String?
+    /// Monotonic token cancelling older width-reflow settle passes.
+    @ObservationIgnored var widthReflowGeneration: UInt64 = 0
 }
 
 struct JumpToBottomButton: View {

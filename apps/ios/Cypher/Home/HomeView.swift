@@ -535,6 +535,38 @@ struct HomeView: View {
             showNewSpace = true
         }
         applyWorkspaceLaunchSheet()
+        applyDemoPanelScript()
+    }
+
+    /// Animation rig: schedules scripted tablet-shell panel toggles and
+    /// transcript reveals (`-demo-panel-script t:action,...`) in demo mode so
+    /// panel animations and scroll anchoring can be verified via video capture.
+    private func applyDemoPanelScript() {
+        guard model.demo != nil, let script = model.launchPanelScript, !script.isEmpty else { return }
+        model.launchPanelScript = nil
+        for item in script.split(separator: ",") {
+            let parts = item.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count >= 2, let delay = Double(parts[0]), delay >= 0 else { continue }
+            let action = parts[1]
+            let arg1 = parts.count > 2 ? parts[2] : ""
+            let arg2 = parts.count > 3 ? parts[3] : ""
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(delay))
+                switch action {
+                case "toggleLeft":
+                    shell.toggleLeftSidebar()
+                case "openRight":
+                    let page = BotPage(launchSpec: "board:\(arg2)", botId: arg1) ?? .needsYou
+                    shell.openRightDetail(.botPage(botId: arg1, page: page))
+                case "closeRight":
+                    shell.closeRightDetail()
+                case "reveal":
+                    shell.revealTranscriptEntry(arg2, in: arg1)
+                default:
+                    break
+                }
+            }
+        }
     }
 
     /// Launch rig on tablet/Duo: `-sheet board[:<spec>]` opens the workspace

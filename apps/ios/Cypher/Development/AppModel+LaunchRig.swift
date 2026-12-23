@@ -155,6 +155,9 @@ extension AppModel {
                 launchViewport = CGSize(width: width, height: height)
             }
         }
+        if let ix = args.firstIndex(of: "-demo-panel-script"), ix + 1 < args.count {
+            launchPanelScript = args[ix + 1]
+        }
         // Screenshot rig: `-demo-orientation landscape|portrait` requests a
         // scene geometry update once the window scene is active.
         if let ix = args.firstIndex(of: "-demo-orientation"), ix + 1 < args.count {

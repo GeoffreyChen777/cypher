@@ -352,6 +352,13 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
     let rightTrailingInset: CGFloat
     let canvasWidth: CGFloat
     let canvasOffsetX: CGFloat
+    /// Horizontal offset from the shell container's center to the resting center
+    /// of the center canvas: `(dockedLeftSlot - dockedRightSlot) / 2`.
+    /// Center-anchoring the canvas keeps its resting frame at
+    /// `[dockedLeftSlot .. containerWidth - dockedRightSlot]` while gliding
+    /// smoothly without jumping offscreen or bleeding behind Duo's Vertical Bar
+    /// when `canvasWidth` snaps on panel toggles.
+    let canvasCenterShift: CGFloat
     let leftOffsetX: CGFloat
     let isLeftDocked: Bool
     let isLeftVisible: Bool
@@ -387,6 +394,7 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
         let dockedLeftSlot = isLeftDocked ? (inset + leftWidth + gap) : 0
         let dockedRightSlot = isRightDocked ? (rightCanvasGap + rightWidth + rightTrailingInset) : 0
         let canvasWidth = max(0, width - dockedLeftSlot - dockedRightSlot)
+        let canvasCenterShift = (dockedLeftSlot - dockedRightSlot) / 2
         let leftOffsetX = isLeftVisible ? inset : -(leftWidth + inset + max(0, leadingOcclusion) + 24)
 
         return TabletShellLayoutMetrics(
@@ -398,6 +406,7 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
             rightTrailingInset: rightTrailingInset,
             canvasWidth: canvasWidth,
             canvasOffsetX: dockedLeftSlot,
+            canvasCenterShift: canvasCenterShift,
             leftOffsetX: leftOffsetX,
             isLeftDocked: isLeftDocked,
             isLeftVisible: isLeftVisible,

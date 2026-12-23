@@ -61,6 +61,7 @@ struct TranscriptView: View {
     @State private var settled = false
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var hydrationTask: Task<Void, Never>?
+    @State private var widthReflowTask: Task<Void, Never>?
     /// Tags this view's pad reports: the ScrollState outlives view identities,
     /// and another identity's pad frame must never count as ours.
     @State private var padOwner = UUID()
@@ -99,358 +100,416 @@ struct TranscriptView: View {
         let rounds = allRounds
         let earlierRoundCount = store.earlierRounds.count
         let ambientScroll = hostedInGlassPanel ? nil : tabletShell?.ambientScroll
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                if floor > 0 || store.hasEarlier {
-                    // Reached mid-gesture as a rule: the page above shows once
-                    // the scroll rests. A tap (or VoiceOver) asks at once.
-                    EarlierMessagesLoader { pageEarlier(now: true) }
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.frame(in: .global).maxY
-                        } action: { [scroll] in
-                            scroll.loaderMaxY = $0
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 0) {
+                    if floor > 0 || store.hasEarlier {
+                        // Reached mid-gesture as a rule: the page above shows once
+                        // the scroll rests. A tap (or VoiceOver) asks at once.
+                        EarlierMessagesLoader { pageEarlier(now: true) }
+                            .onGeometryChange(for: CGFloat.self) {
+                                $0.frame(in: .global).maxY
+                            } action: { [scroll] in
+                                scroll.loaderMaxY = $0
+                            }
+                            .onDisappear { [scroll] in scroll.loaderMaxY = nil }
+                    }
+                    // Scrolling up from the current topic's first message
+                    // reaches the newest earlier topic's card.
+                    if floor == 0, !store.hasEarlier, let topicLead, !topicLead.items.isEmpty {
+                        TopicLeadView(lead: topicLead)
+                    }
+                    let lastEntryId = allRows.last?.entryId
+                    let lastRowId = rows.last?.id
+                    // Set before the reveal that re-renders this body.
+                    let revealAnchor = scroll.revealAnchorId
+                    ForEach(rows) { row in
+                        let isLast = row.id == lastRowId
+                        rowView(
+                            row, lastEntryId: lastEntryId, earlierRounds: earlierRoundCount,
+                            revealAnchor: revealAnchor
+                        )
+                        // Fold the 44pt bottom pad into the last ForEach row so
+                        // `scrollTo(lastRowId, anchor: .bottom)` ALWAYS resolves
+                        // (even if narrowing pushes it past LazyVStack's window)
+                        // and lands flush on the pad's bottom (`err == 0`) with
+                        // zero 44pt drop-and-snap bounce, while keeping a uniform
+                        // view type so streaming new rows never recreate the row.
+                        .padding(.bottom, isLast ? 44 : 0)
+                        .overlay(alignment: .bottom) {
+                            if isLast {
+                                bottomPadProbe
+                            }
                         }
-                        .onDisappear { [scroll] in scroll.loaderMaxY = nil }
+                        .id(row.id)
+                    }
+                    if rows.isEmpty {
+                        bottomPadProbe
+                    }
                 }
-                // Scrolling up from the current topic's first message
-                // reaches the newest earlier topic's card.
-                if floor == 0, !store.hasEarlier, let topicLead, !topicLead.items.isEmpty {
-                    TopicLeadView(lead: topicLead)
+                .scrollTargetLayout()
+                .frame(maxWidth: Self.maxContentWidth)
+                .frame(maxWidth: .infinity)
+            }
+            .accessibilityIdentifier("chat-transcript")
+            // The indicator would run through the turn scrubber's ticks; it
+            // steps aside only while they show.
+            .scrollIndicators(turns.revealed ? .hidden : .automatic)
+            .scrollPosition($scrollPosition)
+            .scrollEdgeEffectStyle(.soft, for: .bottom)
+            .defaultScrollAnchor(.bottom)
+            // Track visible row ids without observing state on scroll frames so
+            // unpinned readers stay anchored across width changes. Ignore empty
+            // transient clears and mid-reflow churn so the last steady visible
+            // set stays intact until width stabilization finishes.
+            .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.1) { [scroll] ids in
+                guard !ids.isEmpty else { return }
+                guard Date().timeIntervalSinceReferenceDate >= scroll.widthReflowUntil else { return }
+                scroll.visibleRowIds = ids
+            }
+            // Drag past the composer and the keyboard follows the finger down —
+            // the Messages-style interactive dismissal.
+            .scrollDismissesKeyboard(.interactively)
+            // Tap anywhere in the transcript to put the keyboard away (t3's
+            // tap-to-blur; TapGesture already cancels on drag-sized movement).
+            // Simultaneous so fold toggles and row buttons still receive theirs.
+            .simultaneousGesture(
+                SpatialTapGesture(coordinateSpace: .global).onEnded { event in
+                    TranscriptKeyboardDismissal.dismiss(at: event.location)
                 }
-                let lastEntryId = allRows.last?.entryId
-                // Set before the reveal that re-renders this body.
-                let revealAnchor = scroll.revealAnchorId
-                ForEach(rows) { row in
-                    rowView(
-                        row, lastEntryId: lastEntryId, earlierRounds: earlierRoundCount,
-                        revealAnchor: revealAnchor
-                    ).id(row.id)
+            )
+            // Held invisible until it has settled at the bottom, then faded in.
+            // The settling itself is unavoidable (see settleToBottom) — what is
+            // avoidable is WATCHING it: painting mid-settle is what read as the
+            // transcript sliding on load.
+            //
+            // Both fades are SCOPED to their own paint. A value-keyed animation on
+            // this whole view swept the scroll view's re-anchoring into the fade
+            // when rows landed while hidden — a programmatic scroll whose phase
+            // never returns to idle, which blocked the settle and every later
+            // correctPin for the life of the view.
+            .animation(reduceMotion ? nil : Motion.fadeQuick) { $0.opacity(settled ? 1 : 0) }
+            // While a big transcript is finding its bottom, show the skeleton — a
+            // black void here read as "the session is broken" (and on a slow
+            // settle it WAS multiple seconds of void).
+            .overlay {
+                ZStack {
+                    if !settled {
+                        TranscriptSkeleton()
+                            .background(Theme.bg)
+                    }
                 }
-                Color.clear.frame(height: 44)  // bottom pad clears the fade + floating status strip
-                    // The pad's on-screen frame is the one bottom-position
-                    // reading the keyboard can't distort (see correctPin).
-                    .onGeometryChange(for: CGFloat.self) {
-                        $0.frame(in: .global).maxY
-                    } action: { [scroll, padOwner] new in
-                        scroll.padGlobalMaxY = new
-                        scroll.padOwner = padOwner
+                .motionAnimation(Motion.fadeQuick, value: settled)
+            }
+            .background(Theme.bg)
+            .task {
+                windowHold.engage(store)
+                // SessionView calls this on keyboard didShow/didHide — the one
+                // forced correction that ends each keyboard transition.
+                scroll.requestCorrection = { correctPin(force: true) }
+                // Warm sessions already have rows at first layout, and `onChange`
+                // never fires for an initial value — this is the only hook for them.
+                fixWindow()
+                await settleToBottom()
+                pageEarlier()  // a first window shorter than the screen
+            }
+            .onChange(of: allRows.isEmpty) { _, isEmpty in
+                // Projection is off-main, so a cached transcript usually lands after
+                // the pass above ran on an empty list. Only ever hides a transcript
+                // that has never been shown — re-hiding a visible one is what made
+                // it blink out mid-typing. `hydrated` is the one-shot: it seeds
+                // true for stores that have already revealed content, so this
+                // fires exactly once, on a fresh store's first non-empty rows.
+                if !isEmpty { fixWindow() }
+                guard !isEmpty, !hydrated else { return }
+                hydrated = true
+                settled = false
+                // The empty list's pad frame is stale for the landed rows — and on
+                // an empty list aligned to the bottom it sits right on the
+                // boundary, faking convergence. Cleared HERE, before the new
+                // layout reports; clearing inside the async settle raced that
+                // report, and a transcript that landed already in place never
+                // moved to report again (a full-budget loader).
+                scroll.padGlobalMaxY = 0
+                hydrationTask?.cancel()
+                hydrationTask = Task {
+                    await settleToBottom()
+                    pageEarlier()
+                }
+            }
+            .onChange(of: "\(revealEntry?.entryId ?? "")#\(revealEntry?.token ?? 0)#\(store.revision)", initial: true) {
+                landReveal()
+            }
+            // A page the store read above the shown rows: shown at once if the
+            // reader is resting near the top.
+            .onChange(of: allRows.first?.id) {
+                if !landPendingRound() { pageEarlier() }
+            }
+            .onScrollGeometryChange(for: TranscriptLayoutGeometry.self) { geo in
+                TranscriptLayoutGeometry(
+                    contentHeight: geo.contentSize.height,
+                    readingWidth: Self.quantizedReadingWidth(geo.containerSize.width))
+            } action: { [scroll] old, new in
+                scroll.contentHeight = new.contentHeight
+                if handleReadingWidthIfChanged(new.readingWidth, scrollProxy: scrollProxy) {
+                    return
+                }
+                if scroll.revealPending, new.contentHeight != old.contentHeight {
+                    // The page above just laid out. Every row the reader had moved
+                    // down by its height, so the offset follows by the same and
+                    // nothing on screen moves. A short transcript sits on the
+                    // bottom edge, not at an offset: re-pin it there instead.
+                    scroll.revealPending = false
+                    if scroll.pinned, old.contentHeight <= scroll.viewportHeight {
+                        scroll.revealAnchorId = nil
+                        jumpToBottomRow()
+                    } else {
+                        revealScroll(to: scroll.scrollY + new.contentHeight - old.contentHeight)
+                    }
+                }
+                // Estimated row heights keep resolving after the settle, and a
+                // SHRINK leaves the held offset past the content — a black
+                // viewport until the user's scroll clamps it (t3 re-pins on
+                // itemLayout for exactly this). Keep a pinned feed glued through
+                // reflows; never touch a user's in-flight drag.
+                if scroll.pinned, !scroll.userScrolling, new.contentHeight < old.contentHeight - 1 {
+                    correctPin()
+                }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) { geo in
+                // In ScrollPosition's space, not UIKit's: `contentOffset` counts
+                // the top inset (the nav bar — it reads -116 at the top), while
+                // `scrollTo(y:)` takes the content y shown at the inset-adjusted
+                // top. Mixing them landed every measured nudge one top inset
+                // short: clamped to 0 on short transcripts, parked a nav bar
+                // above the tail on long ones — so the reveal never converged
+                // (the ~3s loader on open) and the pin left the tail under the
+                // composer.
+                geo.contentOffset.y + geo.contentInsets.top
+            } action: { [scroll, ambientScroll] _, new in
+                scroll.scrollY = new
+                ambientScroll?.update(scrollY: new)
+                scroll.motion.geometryChanged(now: Date().timeIntervalSinceReferenceDate)
+                if scroll.revealAnchorId != nil { queueRevealSettle() }
+                if new < scroll.viewportHeight * Self.earlierPrefetchViewports { pageEarlier() }
+            }
+            .onScrollGeometryChange(for: CGFloat.self) {
+                $0.containerSize.height + $0.contentInsets.bottom
+            } action: { [scroll] _, new in
+                scroll.viewportHeight = new
+                // The viewport resized under the content — keyboard up/down, the
+                // composer's capsule↔card morph, the question-panel swap. t3's
+                // rule for exactly this ("keyboardLiftBehavior=whenAtEnd" +
+                // inset re-report on remount): a feed pinned at the end follows
+                // the new bottom IMMEDIATELY; an unpinned reader stays put —
+                // unless the resize stranded the offset past the content (blank
+                // viewport), which is clamped back to the bottom. Without this,
+                // focusing the composer could leave the transcript scrolled out
+                // of range (blank until touched) or resting a viewport short
+                // (content "appears" only when the next resize brought it back).
+                guard !scroll.userScrolling else { return }  // their drag wins
+                if scroll.pinned || scroll.distanceFromBottom < -1 {
+                    // t3's keyboardLiftBehavior=whenAtEnd: no per-frame chasing
+                    // while the boundary animates (that fight was the stutter,
+                    // and the edge math lies by the keyboard inset anyway) —
+                    // correctPin trails the transition and lands one measured,
+                    // animated lift when the boundary goes quiet.
+                    correctPin()
+                }
+            }
+            .onScrollPhaseChange { [scroll] _, newPhase in
+                // Desktop rule: the pin breaks only on USER input (wheel-up/drag),
+                // never on streaming growth. Phases track the gesture.
+                scroll.motion.changed(to: newPhase, now: Date().timeIntervalSinceReferenceDate)
+                // Invalidate callbacks queued by a previous gesture/transition.
+                // In particular, a second touch starts at tracking, not interacting.
+                scroll.correctionGeneration &+= 1
+                scroll.correctionScheduled = false
+                if newPhase != .idle {
+                    cancelWidthReflow()
+                }
+                // A gesture can END stranded past the content (a shrink landed
+                // mid-drag; the in-flight clamps all yield to the user). Once the
+                // scroll view goes quiet there is no later geometry event to
+                // catch it — clamp here or the viewport stays blank.
+                if newPhase == .idle {
+                    correctPin()  // self-gates: pinned re-glue or stranded clamp
+                    pageEarlier()  // self-gates too: trails the bounce's quiet
+                }
+            }
+            .onScrollGeometryChange(for: TranscriptDistanceGeometry.self) { geo in
+                // Inset-proof distance: visibleRect is already contentInsets-
+                // adjusted, so this is 0 at the VISUAL bottom whether or not the
+                // keyboard is up. The old offset+insets formula double-counted
+                // the keyboard inset (~keyboard-height at the bottom), which
+                // both pinned the jump button on and put the 70pt re-stick band
+                // permanently out of reach while typing. Unclamped on purpose:
+                // negative can be native rubber-banding; only treat it as a
+                // stranded layout after the motion/quiet gate releases.
+                TranscriptDistanceGeometry(
+                    distance: geo.contentSize.height - geo.visibleRect.maxY,
+                    readingWidth: Self.quantizedReadingWidth(geo.containerSize.width))
+            } action: { [scroll] old, new in
+                scroll.distanceFromBottom = new.distance
+                if handleReadingWidthIfChanged(new.readingWidth, scrollProxy: scrollProxy) {
+                    return
+                }
+                let now = Date().timeIntervalSinceReferenceDate
+                if scroll.userScrolling, new.distance > old.distance + 1, new.distance > 2 {
+                    scroll.pinned = false
+                } else if scroll.motion.allowsPinReengagement(now: now, widthReflowUntil: scroll.widthReflowUntil),
+                    !scroll.pinned, new.distance <= Self.stickThreshold, new.distance < old.distance
+                {
+                    // Re-stick only on user scroll toward the bottom inside the 70pt
+                    // band, never on layout/width-reflow shrinks.
+                    scroll.pinned = true
+                } else if !scroll.userScrolling {
+                    if new.distance < -1 {
+                        // Stranded past the content end (blank viewport). The
+                        // measured corrector resolves it — and self-defers while
+                        // the composer boundary is mid-transition, so it never
+                        // fights a keyboard animation the way raw edge-scrolls
+                        // here used to.
+                        correctPin()
+                    } else if scroll.pinned, new.distance > old.distance + 1, new.distance > Self.stickThreshold {
+                        // The bottom moved out from under a pinned feed with no
+                        // user input — estimated heights resolving AFTER the
+                        // settle loop exited. Growth-only (`new > old`), so the
+                        // streamed-append spring, which closes the distance frame
+                        // by frame, is never fought.
                         correctPin()
                     }
-            }
-            .frame(maxWidth: Self.maxContentWidth)
-            .frame(maxWidth: .infinity)
-        }
-        .accessibilityIdentifier("chat-transcript")
-        // The indicator would run through the turn scrubber's ticks; it
-        // steps aside only while they show.
-        .scrollIndicators(turns.revealed ? .hidden : .automatic)
-        .scrollPosition($scrollPosition)
-        .scrollEdgeEffectStyle(.soft, for: .bottom)
-        .defaultScrollAnchor(.bottom)
-        // Drag past the composer and the keyboard follows the finger down —
-        // the Messages-style interactive dismissal.
-        .scrollDismissesKeyboard(.interactively)
-        // Tap anywhere in the transcript to put the keyboard away (t3's
-        // tap-to-blur; TapGesture already cancels on drag-sized movement).
-        // Simultaneous so fold toggles and row buttons still receive theirs.
-        .simultaneousGesture(
-            SpatialTapGesture(coordinateSpace: .global).onEnded { event in
-                TranscriptKeyboardDismissal.dismiss(at: event.location)
-            }
-        )
-        // Held invisible until it has settled at the bottom, then faded in.
-        // The settling itself is unavoidable (see settleToBottom) — what is
-        // avoidable is WATCHING it: painting mid-settle is what read as the
-        // transcript sliding on load.
-        //
-        // Both fades are SCOPED to their own paint. A value-keyed animation on
-        // this whole view swept the scroll view's re-anchoring into the fade
-        // when rows landed while hidden — a programmatic scroll whose phase
-        // never returns to idle, which blocked the settle and every later
-        // correctPin for the life of the view.
-        .animation(reduceMotion ? nil : Motion.fadeQuick) { $0.opacity(settled ? 1 : 0) }
-        // While a big transcript is finding its bottom, show the skeleton — a
-        // black void here read as "the session is broken" (and on a slow
-        // settle it WAS multiple seconds of void).
-        .overlay {
-            ZStack {
-                if !settled {
-                    TranscriptSkeleton()
-                        .background(Theme.bg)
                 }
+                // The only observable write, and only at the threshold crossing —
+                // it re-renders the tiny jump button, never this body. Gated on
+                // the PIN, not just distance: with the keyboard up, UIKit
+                // double-counts the bottom inset (t3's "nativeInsetOvercount"),
+                // so distance reads ~keyboard-height at the visual bottom and the
+                // raw threshold kept the button up for a pinned feed.
+                let show = !scroll.pinned && new.distance > Self.jumpThreshold
+                if scroll.showJump != show { scroll.showJump = show }
+                let atBottom = scroll.pinned || new.distance <= Self.stickThreshold
+                if turns.atBottom != atBottom { turns.atBottom = atBottom }
             }
-            .motionAnimation(Motion.fadeQuick, value: settled)
-        }
-        .background(Theme.bg)
-        .task {
-            windowHold.engage(store)
-            // SessionView calls this on keyboard didShow/didHide — the one
-            // forced correction that ends each keyboard transition.
-            scroll.requestCorrection = { correctPin(force: true) }
-            // Warm sessions already have rows at first layout, and `onChange`
-            // never fires for an initial value — this is the only hook for them.
-            fixWindow()
-            await settleToBottom()
-            pageEarlier()  // a first window shorter than the screen
-        }
-        .onChange(of: allRows.isEmpty) { _, isEmpty in
-            // Projection is off-main, so a cached transcript usually lands after
-            // the pass above ran on an empty list. Only ever hides a transcript
-            // that has never been shown — re-hiding a visible one is what made
-            // it blink out mid-typing. `hydrated` is the one-shot: it seeds
-            // true for stores that have already revealed content, so this
-            // fires exactly once, on a fresh store's first non-empty rows.
-            if !isEmpty { fixWindow() }
-            guard !isEmpty, !hydrated else { return }
-            hydrated = true
-            settled = false
-            // The empty list's pad frame is stale for the landed rows — and on
-            // an empty list aligned to the bottom it sits right on the
-            // boundary, faking convergence. Cleared HERE, before the new
-            // layout reports; clearing inside the async settle raced that
-            // report, and a transcript that landed already in place never
-            // moved to report again (a full-budget loader).
-            scroll.padGlobalMaxY = 0
-            hydrationTask?.cancel()
-            hydrationTask = Task {
-                await settleToBottom()
-                pageEarlier()
-            }
-        }
-        .onChange(of: "\(revealEntry?.entryId ?? "")#\(revealEntry?.token ?? 0)#\(store.revision)", initial: true) {
-            landReveal()
-        }
-        // A page the store read above the shown rows: shown at once if the
-        // reader is resting near the top.
-        .onChange(of: allRows.first?.id) {
-            if !landPendingRound() { pageEarlier() }
-        }
-        .onScrollGeometryChange(for: CGFloat.self) {
-            $0.contentSize.height
-        } action: { [scroll] old, new in
-            scroll.contentHeight = new
-            if scroll.revealPending, new != old {
-                // The page above just laid out. Every row the reader had moved
-                // down by its height, so the offset follows by the same and
-                // nothing on screen moves. A short transcript sits on the
-                // bottom edge, not at an offset: re-pin it there instead.
-                scroll.revealPending = false
-                if scroll.pinned, old <= scroll.viewportHeight {
-                    scroll.revealAnchorId = nil
-                    jumpToBottomRow()
-                } else {
-                    revealScroll(to: scroll.scrollY + new - old)
-                }
-            }
-            // Estimated row heights keep resolving after the settle, and a
-            // SHRINK leaves the held offset past the content — a black
-            // viewport until the user's scroll clamps it (t3 re-pins on
-            // itemLayout for exactly this). Keep a pinned feed glued through
-            // reflows; never touch a user's in-flight drag.
-            if scroll.pinned, !scroll.userScrolling, new < old - 1 {
-                correctPin()
-            }
-        }
-        .onScrollGeometryChange(for: CGFloat.self) { geo in
-            // In ScrollPosition's space, not UIKit's: `contentOffset` counts
-            // the top inset (the nav bar — it reads -116 at the top), while
-            // `scrollTo(y:)` takes the content y shown at the inset-adjusted
-            // top. Mixing them landed every measured nudge one top inset
-            // short: clamped to 0 on short transcripts, parked a nav bar
-            // above the tail on long ones — so the reveal never converged
-            // (the ~3s loader on open) and the pin left the tail under the
-            // composer.
-            geo.contentOffset.y + geo.contentInsets.top
-        } action: { [scroll, ambientScroll] _, new in
-            scroll.scrollY = new
-            ambientScroll?.update(scrollY: new)
-            scroll.motion.geometryChanged(now: Date().timeIntervalSinceReferenceDate)
-            if scroll.revealAnchorId != nil { queueRevealSettle() }
-            if new < scroll.viewportHeight * Self.earlierPrefetchViewports { pageEarlier() }
-        }
-        .onScrollGeometryChange(for: CGFloat.self) {
-            $0.containerSize.height + $0.contentInsets.bottom
-        } action: { [scroll] _, new in
-            scroll.viewportHeight = new
-            // The viewport resized under the content — keyboard up/down, the
-            // composer's capsule↔card morph, the question-panel swap. t3's
-            // rule for exactly this ("keyboardLiftBehavior=whenAtEnd" +
-            // inset re-report on remount): a feed pinned at the end follows
-            // the new bottom IMMEDIATELY; an unpinned reader stays put —
-            // unless the resize stranded the offset past the content (blank
-            // viewport), which is clamped back to the bottom. Without this,
-            // focusing the composer could leave the transcript scrolled out
-            // of range (blank until touched) or resting a viewport short
-            // (content "appears" only when the next resize brought it back).
-            guard !scroll.userScrolling else { return }  // their drag wins
-            if scroll.pinned || scroll.distanceFromBottom < -1 {
-                // t3's keyboardLiftBehavior=whenAtEnd: no per-frame chasing
-                // while the boundary animates (that fight was the stutter,
-                // and the edge math lies by the keyboard inset anyway) —
-                // correctPin trails the transition and lands one measured,
-                // animated lift when the boundary goes quiet.
-                correctPin()
-            }
-        }
-        .onScrollPhaseChange { [scroll] _, newPhase in
-            // Desktop rule: the pin breaks only on USER input (wheel-up/drag),
-            // never on streaming growth. Phases track the gesture.
-            scroll.motion.changed(to: newPhase, now: Date().timeIntervalSinceReferenceDate)
-            // Invalidate callbacks queued by a previous gesture/transition.
-            // In particular, a second touch starts at tracking, not interacting.
-            scroll.correctionGeneration &+= 1
-            scroll.correctionScheduled = false
-            // A gesture can END stranded past the content (a shrink landed
-            // mid-drag; the in-flight clamps all yield to the user). Once the
-            // scroll view goes quiet there is no later geometry event to
-            // catch it — clamp here or the viewport stays blank.
-            if newPhase == .idle {
-                correctPin()  // self-gates: pinned re-glue or stranded clamp
-                pageEarlier()  // self-gates too: trails the bounce's quiet
-            }
-        }
-        .onScrollGeometryChange(for: CGFloat.self) { geo in
-            // Inset-proof distance: visibleRect is already contentInsets-
-            // adjusted, so this is 0 at the VISUAL bottom whether or not the
-            // keyboard is up. The old offset+insets formula double-counted
-            // the keyboard inset (~keyboard-height at the bottom), which
-            // both pinned the jump button on and put the 70pt re-stick band
-            // permanently out of reach while typing. Unclamped on purpose:
-            // negative can be native rubber-banding; only treat it as a
-            // stranded layout after the motion/quiet gate releases.
-            geo.contentSize.height - geo.visibleRect.maxY
-        } action: { [scroll] old, new in
-            scroll.distanceFromBottom = new
-            if scroll.userScrolling, new > old + 1, new > 2 {
-                scroll.pinned = false
-            } else if !scroll.pinned, new <= Self.stickThreshold, new < old {
-                // Re-stick only when moving TOWARD the bottom inside the 70pt
-                // band, else the pin would be unbreakable.
-                scroll.pinned = true
-            } else if !scroll.userScrolling {
-                if new < -1 {
-                    // Stranded past the content end (blank viewport). The
-                    // measured corrector resolves it — and self-defers while
-                    // the composer boundary is mid-transition, so it never
-                    // fights a keyboard animation the way raw edge-scrolls
-                    // here used to.
+            .onChange(of: contentSignature(rows)) {
+                // Until the reveal, settleToBottom owns positioning (it follows
+                // growth by measurement). An animated scroll started while the
+                // transcript is hidden never reports its phase back to idle —
+                // `.animating` stuck for the view's life, which blocked the settle
+                // (a ~4s loader when a cold transcript landed late) and every
+                // later correctPin. `hydrated` covers the first rows arriving
+                // before the rows-arrived handler has flipped `settled`.
+                guard settled, hydrated else { return }
+                // A page shown above: the reveal positions for it.
+                guard !scroll.revealPending else { return }
+                guard scroll.pinned else { return }
+                guard !scroll.keyboardTransitioning,
+                    !scroll.motion.blocksContentFollowing(now: Date().timeIntervalSinceReferenceDate)
+                else {
+                    // The idle correction uses the latest geometry, coalescing
+                    // all tokens that arrived while the user owned the scroll.
                     correctPin()
-                } else if scroll.pinned, new > old + 1, new > Self.stickThreshold {
-                    // The bottom moved out from under a pinned feed with no
-                    // user input — estimated heights resolving AFTER the
-                    // settle loop exited. Growth-only (`new > old`), so the
-                    // streamed-append spring, which closes the distance frame
-                    // by frame, is never fought.
-                    correctPin()
+                    return
                 }
-            }
-            // The only observable write, and only at the threshold crossing —
-            // it re-renders the tiny jump button, never this body. Gated on
-            // the PIN, not just distance: with the keyboard up, UIKit
-            // double-counts the bottom inset (t3's "nativeInsetOvercount"),
-            // so distance reads ~keyboard-height at the visual bottom and the
-            // raw threshold kept the button up for a pinned feed.
-            let show = !scroll.pinned && new > Self.jumpThreshold
-            if scroll.showJump != show { scroll.showJump = show }
-            let atBottom = scroll.pinned || new <= Self.stickThreshold
-            if turns.atBottom != atBottom { turns.atBottom = atBottom }
-        }
-        .onChange(of: contentSignature(rows)) {
-            // Until the reveal, settleToBottom owns positioning (it follows
-            // growth by measurement). An animated scroll started while the
-            // transcript is hidden never reports its phase back to idle —
-            // `.animating` stuck for the view's life, which blocked the settle
-            // (a ~4s loader when a cold transcript landed late) and every
-            // later correctPin. `hydrated` covers the first rows arriving
-            // before the rows-arrived handler has flipped `settled`.
-            guard settled, hydrated else { return }
-            // A page shown above: the reveal positions for it.
-            guard !scroll.revealPending else { return }
-            guard scroll.pinned else { return }
-            guard !scroll.keyboardTransitioning,
-                !scroll.motion.blocksContentFollowing(now: Date().timeIntervalSinceReferenceDate)
-            else {
-                // The idle correction uses the latest geometry, coalescing
-                // all tokens that arrived while the user owned the scroll.
-                correctPin()
-                return
-            }
-            if reduceMotion {
-                scrollPosition.scrollTo(edge: .bottom)
-            } else {
-                // correctPin must not snap-cancel this spring mid-flight.
-                scroll.animatingUntil = Date().timeIntervalSinceReferenceDate + 0.35
-                withAnimation(.spring(duration: 0.3)) {
+                if reduceMotion {
                     scrollPosition.scrollTo(edge: .bottom)
-                }
-            }
-        }
-        .overlay(alignment: .top) {
-            // Compact phone has a translucent floating nav bar (~98pt) so it
-            // needs a taller dissolve; tablet/Duo center canvases either have
-            // a self-owned header stacked above or run frameless and only need
-            // a thin top-edge dissolve; glass-panel sessions clip cleanly under
-            // RightPanelHeader with no opaque fog.
-            if !hostedInGlassPanel {
-                let isTabletCanvas = tabletShell != nil && shellTier.isTabletShell
-                if isTabletCanvas {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Theme.bg, location: 0),
-                            .init(color: Theme.bg.opacity(0.45), location: 0.4),
-                            .init(color: Theme.bg.opacity(0), location: 1),
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                    .frame(height: 24)
-                    .ignoresSafeArea(edges: .top)
-                    .allowsHitTesting(false)
                 } else {
-                    LinearGradient(
-                        stops: [
-                            .init(color: Theme.bg, location: 0),
-                            .init(color: Theme.bg.opacity(0.85), location: 0.45),
-                            .init(color: Theme.bg.opacity(0), location: 1),
-                        ],
-                        startPoint: .top, endPoint: .bottom
-                    )
-                    .frame(height: 130)
-                    .ignoresSafeArea(edges: .top)
-                    .allowsHitTesting(false)
+                    // correctPin must not snap-cancel this spring mid-flight.
+                    scroll.animatingUntil = Date().timeIntervalSinceReferenceDate + 0.35
+                    withAnimation(.spring(duration: 0.3)) {
+                        scrollPosition.scrollTo(edge: .bottom)
+                    }
                 }
             }
-        }
-        .overlay(alignment: .trailing) {
-            // Revealed with the transcript: it indexes rows being settled.
-            if rounds.count > 1, settled {
-                TurnScrubber(rounds: rounds, tracker: turns) { jumpToRound($0) }
-                    .transition(.opacity)
-            }
-        }
-        // The bottom dissolve lives on SessionView's composer inset (one
-        // continuous gradient from above the status strip to the physical
-        // bottom edge) — a second ramp here would double-darken the rows
-        // right where they slide under the glass.
-        .overlay(alignment: .bottomTrailing) {
-            // Jump-to-bottom floats ABOVE the fades. A child view so only IT
-            // observes the show flag — the transcript body stays out of the
-            // per-frame scroll path.
-            JumpToBottomButton(scroll: scroll) {
-                scroll.pinned = true
-                scroll.animatingUntil = Date().timeIntervalSinceReferenceDate + 0.4
-                withAnimation(.spring(duration: 0.35)) {
-                    scrollPosition.scrollTo(edge: .bottom)
+            .overlay(alignment: .top) {
+                // Compact phone has a translucent floating nav bar (~98pt) so it
+                // needs a taller dissolve; tablet/Duo center canvases either have
+                // a self-owned header stacked above or run frameless and only need
+                // a thin top-edge dissolve; glass-panel sessions clip cleanly under
+                // RightPanelHeader with no opaque fog.
+                if !hostedInGlassPanel {
+                    let isTabletCanvas = tabletShell != nil && shellTier.isTabletShell
+                    if isTabletCanvas {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Theme.bg, location: 0),
+                                .init(color: Theme.bg.opacity(0.45), location: 0.4),
+                                .init(color: Theme.bg.opacity(0), location: 1),
+                            ],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                        .frame(height: 24)
+                        .ignoresSafeArea(edges: .top)
+                        .allowsHitTesting(false)
+                    } else {
+                        LinearGradient(
+                            stops: [
+                                .init(color: Theme.bg, location: 0),
+                                .init(color: Theme.bg.opacity(0.85), location: 0.45),
+                                .init(color: Theme.bg.opacity(0), location: 1),
+                            ],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                        .frame(height: 130)
+                        .ignoresSafeArea(edges: .top)
+                        .allowsHitTesting(false)
+                    }
                 }
             }
-            .padding(.trailing, 16)
+            .overlay(alignment: .trailing) {
+                // Revealed with the transcript: it indexes rows being settled.
+                if rounds.count > 1, settled {
+                    TurnScrubber(rounds: rounds, tracker: turns) { jumpToRound($0) }
+                        .transition(.opacity)
+                }
+            }
+            // The bottom dissolve lives on SessionView's composer inset (one
+            // continuous gradient from above the status strip to the physical
+            // bottom edge) — a second ramp here would double-darken the rows
+            // right where they slide under the glass.
+            .overlay(alignment: .bottomTrailing) {
+                // Jump-to-bottom floats ABOVE the fades. A child view so only IT
+                // observes the show flag — the transcript body stays out of the
+                // per-frame scroll path.
+                JumpToBottomButton(scroll: scroll) {
+                    scroll.pinned = true
+                    scroll.animatingUntil = Date().timeIntervalSinceReferenceDate + 0.4
+                    withAnimation(.spring(duration: 0.35)) {
+                        scrollPosition.scrollTo(edge: .bottom)
+                    }
+                }
+                .padding(.trailing, 16)
+            }
+            .onDisappear {
+                hydrationTask?.cancel()
+                hydrationTask = nil
+                cancelWidthReflow()
+                scroll.correctionGeneration &+= 1
+                scroll.correctionScheduled = false
+                scroll.requestCorrection = {}
+            }
         }
-        .onDisappear {
-            hydrationTask?.cancel()
-            hydrationTask = nil
-            scroll.correctionGeneration &+= 1
-            scroll.correctionScheduled = false
-            scroll.requestCorrection = {}
-        }
+    }
+
+    /// Bottom 44pt geometry probe attached to the last row (or directly when
+    /// empty) so `correctPin` measures the true pad bottom while `scrollTo`
+    /// targeting `lastRowId` includes the pad atomically.
+    private var bottomPadProbe: some View {
+        Color.clear
+            .frame(height: 44)
+            .allowsHitTesting(false)
+            .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .global).maxY
+            } action: { [scroll, padOwner] new in
+                scroll.padGlobalMaxY = new
+                scroll.padOwner = padOwner
+                correctPin()
+            }
+            .onDisappear { [scroll, padOwner] in
+                if scroll.padOwner == padOwner {
+                    scroll.padGlobalMaxY = 0
+                }
+            }
     }
 
     /// One trailing correction, invalidated by the next touch or view exit.
@@ -494,6 +553,10 @@ struct TranscriptView: View {
         // keyboard) with a gap between them, and a quiet-gap glide firing
         // between the two was the double-adjust stutter. SessionView requests
         // exactly one forced correction on didShow/didHide.
+        // While a reading-width reflow settle task is actively stabilizing the
+        // bottom pin or visible-row anchor, yield so mid-reflow frames with
+        // out-of-sync scrollY/padMaxY never trigger a spring jump or lockout.
+        guard force || now >= scroll.widthReflowUntil else { return }
         guard force || !scroll.keyboardTransitioning else { return }
         guard now >= scroll.animatingUntil else {
             scheduleCorrection(after: scroll.animatingUntil - now)
@@ -517,6 +580,8 @@ struct TranscriptView: View {
         //      feed (an unpinned reader mid-history always measures > 0).
         let error = pad - scroll.insetTopGlobalY
         guard error < -2 || (scroll.pinned && error > 2) else { return }
+        // Avoid scrolling past y = 0 when a short transcript sits above the boundary.
+        if error < 0, scroll.scrollY <= 0.5 { return }
         // A keyboard-sized lift reads as motion — glide it. Tiny nudges (late
         // row measurements) stay instant and invisible. So does anything
         // while the transcript is hidden for its reveal, or longer than a
@@ -534,6 +599,165 @@ struct TranscriptView: View {
         } else {
             scrollPosition.scrollTo(y: scroll.scrollY + error)
         }
+    }
+
+    /// Effective text-wrapping column width quantized to 0.5pt so sub-pixel
+    /// jitter never triggers reflow stabilization.
+    private static func quantizedReadingWidth(_ containerWidth: CGFloat) -> CGFloat {
+        guard containerWidth.isFinite, containerWidth > 0 else { return 0 }
+        return min((containerWidth * 2).rounded() / 2, Self.maxContentWidth)
+    }
+
+    /// Cancels any active width-reflow stabilization (for example when the user
+    /// touches the transcript or the view disappears).
+    private func cancelWidthReflow() {
+        widthReflowTask?.cancel()
+        widthReflowTask = nil
+        scroll.widthReflowGeneration &+= 1
+        scroll.widthReflowUntil = 0
+        scroll.widthAnchorId = nil
+    }
+
+    /// Detects reading-column width changes (e.g. toggling a docked sidebar or
+    /// rotating) and runs a dedicated stabilization pass so:
+    /// - Pinned chats converge cleanly back to the exact bottom without firing
+    ///   mid-reflow springs or stranding on stale pad coordinates.
+    /// - Unpinned readers stay anchored on the top visible message across
+    ///   both narrowing and widening instead of jumping across the transcript.
+    ///
+    /// Returns true when a width change was handled and the caller should skip
+    /// its immediate `correctPin()` for this mid-reflow frame.
+    private func handleReadingWidthIfChanged(_ nextWidth: CGFloat, scrollProxy: ScrollViewProxy) -> Bool {
+        guard nextWidth > 0 else { return false }
+        let previousWidth = scroll.readingWidth
+        if previousWidth <= 0 {
+            scroll.readingWidth = nextWidth
+            return false
+        }
+        guard abs(nextWidth - previousWidth) > 1 else { return false }
+        scroll.readingWidth = nextWidth
+
+        guard settled, hydrated, !scroll.userScrolling else { return false }
+        if !scroll.motion.isMoving {
+            scroll.motion.didSettle()
+        }
+
+        let now = Date().timeIntervalSinceReferenceDate
+        let wasPinned = scroll.pinned
+        let allRows = transcriptRows()
+        let shown = shownRows(allRows, from: shownStart(of: allRows))
+        let anchorId: String? =
+            if wasPinned {
+                nil
+            } else if now < scroll.widthReflowUntil, let existing = scroll.widthAnchorId {
+                existing
+            } else {
+                Self.topmostVisibleRowId(
+                    visibleIds: scroll.visibleRowIds,
+                    in: shown.lazy.map(\.id),
+                    fallbackRoundRowId: turns.current.flatMap { ix in
+                        let rounds = allRounds
+                        return rounds.indices.contains(ix) ? rounds[ix].rowId : nil
+                    })
+            }
+
+        widthReflowTask?.cancel()
+        scroll.widthReflowGeneration &+= 1
+        let generation = scroll.widthReflowGeneration
+        scroll.widthReflowUntil = now + 0.35
+        scroll.animatingUntil = 0
+        scroll.widthAnchorId = anchorId
+
+        if wasPinned {
+            if let lastId = shown.last?.id {
+                // Release any prior concrete `y` or stale id in `scrollPosition`,
+                // then target the last ForEach row directly. Because the 44pt
+                // bottom pad lives inside `lastId`, `scrollProxy.scrollTo` always
+                // resolves even when narrowing pushes the tail below LazyVStack's
+                // realization window and lands flush on `insetTopGlobalY` (`err == 0`)
+                // on frame 0 without overshooting like `edge: .bottom`.
+                scrollPosition = ScrollPosition(idType: String.self)
+                scrollPosition.scrollTo(id: lastId, anchor: .bottom)
+                scrollProxy.scrollTo(lastId, anchor: .bottom)
+            }
+            widthReflowTask = Task { @MainActor in
+                // Check after 1 display frame (16ms) so late row-height changes
+                // converge invisibly without a multi-frame stall.
+                try? await Task.sleep(for: .milliseconds(16))
+                var cleanTicks = 0
+                for _ in 0..<12 {
+                    guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
+                    guard scroll.pinned, !scroll.userScrolling, !scroll.keyboardTransitioning else { break }
+                    if !scroll.motion.isMoving {
+                        if let pad = padFrame, scroll.insetTopGlobalY > 0 {
+                            let error = pad - scroll.insetTopGlobalY
+                            if abs(error) < 1.5 || (error < 0 && scroll.scrollY <= 0.5) {
+                                cleanTicks += 1
+                                if cleanTicks >= 2 { break }
+                            } else {
+                                cleanTicks = 0
+                                if abs(error) > 200, let lastId = transcriptRows().last?.id {
+                                    scrollPosition.scrollTo(id: lastId, anchor: .bottom)
+                                    scrollProxy.scrollTo(lastId, anchor: .bottom)
+                                    try? await Task.sleep(for: .milliseconds(24))
+                                    continue
+                                }
+                                scrollPosition.scrollTo(y: max(0, scroll.scrollY + error))
+                            }
+                        } else if let lastId = transcriptRows().last?.id {
+                            cleanTicks = 0
+                            scrollPosition.scrollTo(id: lastId, anchor: .bottom)
+                            scrollProxy.scrollTo(lastId, anchor: .bottom)
+                            try? await Task.sleep(for: .milliseconds(24))
+                            continue
+                        }
+                    }
+                    try? await Task.sleep(for: .milliseconds(24))
+                }
+                guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
+                scroll.widthReflowUntil = 0
+                scroll.widthAnchorId = nil
+                widthReflowTask = nil
+                correctPin()
+            }
+        } else if let anchorId {
+            scrollPosition.scrollTo(id: anchorId, anchor: .top)
+            scrollProxy.scrollTo(anchorId, anchor: .top)
+            widthReflowTask = Task { @MainActor in
+                for delayMs in [48, 120, 200] {
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
+                    guard !scroll.pinned, !scroll.userScrolling else { break }
+                    scrollProxy.scrollTo(anchorId, anchor: .top)
+                }
+                guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
+                scroll.widthReflowUntil = 0
+                scroll.widthAnchorId = nil
+                widthReflowTask = nil
+                // If widening shrank content past the viewport end, clamp without re-pinning.
+                if scroll.distanceFromBottom < -1 {
+                    correctPin()
+                }
+            }
+        } else {
+            scroll.widthReflowUntil = 0
+            return false
+        }
+        return true
+    }
+
+    /// Resolves the topmost visible row id in strict document order because
+    /// iOS's `onScrollTargetVisibilityChange` does not guarantee sorted order.
+    static func topmostVisibleRowId<S: Sequence>(
+        visibleIds: [String], in rowIds: S, fallbackRoundRowId: String? = nil
+    ) -> String? where S.Element == String {
+        if !visibleIds.isEmpty {
+            let set = Set(visibleIds)
+            if let match = rowIds.first(where: { set.contains($0) }) {
+                return match
+            }
+        }
+        return fallbackRoundRowId
     }
 
     /// The rendered rows: the store's cached build with closed toggles
@@ -1021,6 +1245,20 @@ struct TranscriptView: View {
             }
         }
     }
+}
+
+/// Combined `contentSize.height` and quantized reading width so width-change
+/// stabilization runs atomically before any mid-reflow height correction.
+private struct TranscriptLayoutGeometry: Equatable {
+    let contentHeight: CGFloat
+    let readingWidth: CGFloat
+}
+
+/// Combined bottom distance and quantized reading width so distance callbacks
+/// cannot race ahead of width-change stabilization.
+private struct TranscriptDistanceGeometry: Equatable {
+    let distance: CGFloat
+    let readingWidth: CGFloat
 }
 
 /// The top of a transcript with earlier messages: the page above appears

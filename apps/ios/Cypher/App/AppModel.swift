@@ -85,6 +85,9 @@ final class AppModel {
     /// `883x669` / `669x951` for unfolded Duo) when headless simulators cannot
     /// rotate or unfold via `simctl`.
     var launchViewport: CGSize?
+    /// Animation rig: `-demo-panel-script <t:action,...>` schedules tablet-shell
+    /// panel toggles and transcript reveals for headless video verification.
+    @ObservationIgnored var launchPanelScript: String?
 
     /// Fork retries reuse their request id (the host dedupes on it); a
     /// definite answer retires it (shell.rs fork_request_ids).
