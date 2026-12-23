@@ -759,6 +759,7 @@ final class AdaptiveShellTests: XCTestCase {
             hasVerticalRail: false)
         XCTAssertEqual(ipadResting.canvasWidth, 1_076)
         XCTAssertEqual(ipadResting.canvasOffsetX, 300)
+        XCTAssertEqual(ipadResting.canvasCenterShift, 150)
 
         ipad.setRightPanelOpen(true)
         let ipadThreeCol = TabletShellLayoutMetrics.resolve(
@@ -768,6 +769,7 @@ final class AdaptiveShellTests: XCTestCase {
             hasVerticalRail: false)
         XCTAssertEqual(ipadThreeCol.canvasWidth, 694)
         XCTAssertEqual(ipadThreeCol.canvasOffsetX, 300)
+        XCTAssertEqual(ipadThreeCol.canvasCenterShift, -41)
         XCTAssertEqual(ipadThreeCol.rightWidth, 368)
         XCTAssertEqual(ipadThreeCol.rightTrailingInset, 10)
 
@@ -836,5 +838,16 @@ final class AdaptiveShellTests: XCTestCase {
         // Opening the right panel DOES invalidate right-panel observers.
         controller.openRightDetail(.botPage(botId: "bot-atlas", page: .activity))
         XCTAssertTrue(rightInvalidated.withLock { $0 })
+    }
+
+    func testHorizontalSlideEffectInterpolatesAnimatableDataAndTranslatesX() {
+        var effect = HorizontalSlideEffect(x: 10)
+        XCTAssertEqual(effect.animatableData, 10)
+        effect.animatableData = -155
+        XCTAssertEqual(effect.x, -155)
+        let transform = effect.effectValue(size: CGSize(width: 286, height: 800))
+        XCTAssertTrue(transform.isAffine)
+        XCTAssertEqual(transform.m31, -155)
+        XCTAssertEqual(transform.m32, 0)
     }
 }

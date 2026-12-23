@@ -56,8 +56,13 @@ enum TabletGlassPanelStyle {
     /// Slightly wider gap beside the Duo hinge crease when the right panel opens.
     static let duoRightCanvasGap: CGFloat = 6
 
-    /// Snappy spring curve scoped strictly to GPU panel slide transforms and scrim fade.
-    static let panelAnimation: Animation = .snappy(duration: 0.24, extraBounce: 0)
+    /// Critically damped spring curve scoped strictly to GPU panel slide
+    /// transforms and scrim fade (zero overshoot so sliding panels never cross
+    /// into horizontal safe areas or vibrate at rest).
+    static let panelAnimation: Animation = .smooth(duration: 0.26, extraBounce: 0)
+    /// Settling margin before culling offscreen panel glass/backdrop after a
+    /// `panelAnimation` slide finishes.
+    static let panelSettleDelay: Duration = .milliseconds(360)
 
     /// Resolves the Right Detail Panel width for `tier`, aligning to the Duo
     /// physical hinge crease when the vertical bar is active in `.twoColumn`.
@@ -397,6 +402,26 @@ private struct SidebarAmbientBackdrop: View {
     }
 #endif
 
+/// Scoped GPU horizontal translation `GeometryEffect`.
+///
+/// SwiftUI's built-in `.offset(x:)` does not interpolate inside the closure-based
+/// `.animation(_:body:)` modifier when state changes without `withAnimation`, causing
+/// panels to snap instantaneously. A `GeometryEffect` with `animatableData` smoothly
+/// interpolates strictly inside `.animation(_:body:)` while preserving hit-testing and
+/// global coordinate frames and leaving `.frame(width:)` un-animated (single layout pass).
+struct HorizontalSlideEffect: GeometryEffect {
+    var x: CGFloat
+
+    var animatableData: CGFloat {
+        get { x }
+        set { x = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: x, y: 0))
+    }
+}
+
 /// Leading toolbar button on tablet tiers that toggles the left sidebar
 /// (collapses/restores when docked; opens/closes the slide-over drawer when
 /// hidden or auto-tucked).
@@ -489,11 +514,21 @@ struct TabletShellView<
 
             ZStack(alignment: .topLeading) {
                 // Layer 0: Center canvas. Width snaps ONCE per panel toggle (zero
-                // per-frame TextKit reflow); ONLY the horizontal position slides on GPU.
+                // per-frame TextKit reflow); centered in the shell container and
+                // translated by `canvasCenterShift` so its resting frame stays at
+                // `[dockedLeft .. containerWidth - dockedRight]` while clipping
+                // strictly inside the shell bounds (never bleeding into Duo's rail).
+                // The outer shell already cleared horizontal safe areas and Duo
+                // occlusions, so `.ignoresSafeArea(edges: .horizontal)` prevents
+                // UIKit scroll views from double-applying horizontal safe-area
+                // insets during a horizontal slide transform.
                 canvas
+                    .ignoresSafeArea(edges: .horizontal)
                     .frame(width: metrics.canvasWidth, height: metrics.containerHeight)
                     .clipped()
-                    .animation(panelAnimation) { $0.offset(x: metrics.canvasOffsetX) }
+                    .animation(panelAnimation) { $0.modifier(HorizontalSlideEffect(x: metrics.canvasCenterShift)) }
+                    .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .top)
+                    .clipped()
                     .zIndex(0)
 
                 // Layer 2: Scrim behind open drawers (pure GPU opacity fade).
@@ -524,7 +559,7 @@ struct TabletShellView<
                     .accessibilityHidden(!metrics.isLeftVisible)
                     .environment(\.pauseSpinnerAnimations, !metrics.isLeftVisible)
                     .opacity(leftHiddenSettled && !metrics.isLeftVisible ? 0 : 1)
-                    .animation(panelAnimation) { $0.offset(x: metrics.leftOffsetX) }
+                    .animation(panelAnimation) { $0.modifier(HorizontalSlideEffect(x: metrics.leftOffsetX)) }
                     .zIndex(leftAboveScrim ? 3 : 1)
 
                 // Layer 1 (docked) or 3 (drawer): Right Detail Panel.
@@ -547,6 +582,8 @@ struct TabletShellView<
                         .transition(.move(edge: .trailing))
                     }
                 }
+                .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .trailing)
+                .clipped()
                 .animation(panelAnimation, value: metrics.isRightVisible)
                 .zIndex(rightAboveScrim ? 3 : 1)
             }
@@ -595,7 +632,7 @@ struct TabletShellView<
         }
         leftWasDrawer = (old == .drawer)
         leftSettleTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(270))
+            try? await Task.sleep(for: TabletGlassPanelStyle.panelSettleDelay)
             guard !Task.isCancelled else { return }
             leftHiddenSettled = true
             leftWasDrawer = false
@@ -616,7 +653,7 @@ struct TabletShellView<
         }
         rightWasDrawer = true
         rightSettleTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(270))
+            try? await Task.sleep(for: TabletGlassPanelStyle.panelSettleDelay)
             guard !Task.isCancelled else { return }
             rightWasDrawer = false
         }

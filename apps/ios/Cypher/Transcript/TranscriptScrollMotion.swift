@@ -10,6 +10,9 @@ struct TranscriptScrollMotion {
     static let quietInterval: TimeInterval = 0.15
     private(set) var phase: ScrollPhase = .idle
     private(set) var waitingForQuiet = false
+    /// True only when the current quiet tail followed user-driven scrolling
+    /// (`tracking` / `interacting` / `decelerating`), never a programmatic `.animating` scroll.
+    private(set) var waitingAfterUserScroll = false
     private(set) var quietUntil: TimeInterval = 0
 
     var userScrolling: Bool {
@@ -22,6 +25,9 @@ struct TranscriptScrollMotion {
         self.phase = phase
         if phase != .idle {
             waitingForQuiet = true
+            if userScrolling {
+                waitingAfterUserScroll = true
+            }
         } else if waitingForQuiet {
             quietUntil = now + Self.quietInterval
         }
@@ -43,5 +49,17 @@ struct TranscriptScrollMotion {
         phase == .animating ? false : blocksPositioning(now: now)
     }
 
-    mutating func didSettle() { waitingForQuiet = false }
+    mutating func didSettle() {
+        waitingForQuiet = false
+        waitingAfterUserScroll = false
+    }
+
+    /// Whether a decreasing `distanceFromBottom` into the re-stick band may
+    /// re-engage the bottom pin. Only user-driven scrolling (or its immediate
+    /// bounce tail outside an active width-reflow window) may re-stick; layout
+    /// shrinks or programmatic scrolls must never hijack an unpinned reader.
+    func allowsPinReengagement(now: TimeInterval, widthReflowUntil: TimeInterval) -> Bool {
+        if userScrolling { return true }
+        return waitingAfterUserScroll && now < quietUntil && now >= widthReflowUntil
+    }
 }
