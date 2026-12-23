@@ -542,11 +542,6 @@ struct TabletShellView<
                 // per-frame TextKit reflow); centered in the shell container and
                 // translated by `canvasCenterShift` so its resting frame stays at
                 // `[dockedLeft .. containerWidth - dockedRight]` while clipping
-                // strictly inside the shell bounds (never bleeding into Duo's rail).
-                // The outer shell already cleared horizontal safe areas and Duo
-                // occlusions, so `.ignoresSafeArea(edges: .horizontal)` prevents
-                // UIKit scroll views from double-applying horizontal safe-area
-                // insets during a horizontal slide transform.
                 // Layer 0: Center canvas. Width and resting slot snap ONCE per
                 // panel toggle (zero per-frame TextKit reflow) while
                 // `CanvasCenterGlideEffect` (`GeometryEffect`) smoothly glides
@@ -606,7 +601,11 @@ struct TabletShellView<
 
                 // Layer 1 (docked) or 3 (drawer): Right Detail Panel.
                 // Scoped pure `.move(edge: .trailing)` GPU slide (no `.scale` or
-                // offscreen group `.opacity` over Liquid Glass).
+                // offscreen group `.opacity` over Liquid Glass). Extend the
+                // clipping container into the bottom safe area (matching the
+                // left sidebar) so horizontal clipping keeps closing slides out
+                // of Duo's Vertical Bar without slicing off the card's bottom
+                // rounded border.
                 ZStack(alignment: .trailing) {
                     Color.clear
                         .allowsHitTesting(false)
@@ -620,12 +619,13 @@ struct TabletShellView<
                         .padding(.top, inset)
                         .padding(.trailing, metrics.rightTrailingInset)
                         .padding(.bottom, inset)
-                        .ignoresSafeArea(edges: .bottom)
                         .transition(.move(edge: .trailing))
                     }
                 }
-                .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .trailing)
+                .frame(width: metrics.containerWidth, alignment: .trailing)
+                .frame(maxHeight: .infinity)
                 .clipped()
+                .ignoresSafeArea(edges: .bottom)
                 .animation(panelAnimation, value: metrics.isRightVisible)
                 .zIndex(rightAboveScrim ? 3 : 1)
             }
