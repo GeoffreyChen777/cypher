@@ -69,11 +69,16 @@ struct ConnectionListPage: View {
 struct FlightRing: View {
     /// Whether anything of it still moves at `now`.
     let moving: (Int64) -> Bool
+    @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { context in
-            ProgressRing(
-                state: moving(Int64(context.date.timeIntervalSince1970 * 1000)) ? .running : .waiting)
+        if pauseSpinnerAnimations {
+            ProgressRing(state: .waiting)
+        } else {
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                ProgressRing(
+                    state: moving(Int64(context.date.timeIntervalSince1970 * 1000)) ? .running : .waiting)
+            }
         }
     }
 }

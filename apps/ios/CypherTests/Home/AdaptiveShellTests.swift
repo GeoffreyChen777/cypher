@@ -1,5 +1,7 @@
+import Observation
 import SwiftUI
 import XCTest
+import os
 @testable import Cypher
 
 final class AdaptiveShellTests: XCTestCase {
@@ -699,5 +701,130 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(BotStyle.hue("teal"), 185)
         XCTAssertNil(BotStyle.hue(nil))
         XCTAssertNil(BotStyle.hue("unknown"))
+    }
+
+    // MARK: - Non-reflowing shell geometry, bitmap backdrop cache, and granular observation
+
+    func testTabletShellLayoutMetricsResolveExactRestingGeometryForDuoAndIPad() {
+        // Duo unfolded landscape (867x669, .twoColumn, vertical rail active):
+        var duo = AdaptiveShellState(usableWidth: 867)
+        let duoResting = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 867, height: 669),
+            layout: duo,
+            hasRightPanelContent: false,
+            hasVerticalRail: true)
+        XCTAssertEqual(duoResting.canvasWidth, 567)
+        XCTAssertEqual(duoResting.canvasOffsetX, 300)
+        XCTAssertEqual(duoResting.leftOffsetX, 10)
+        XCTAssertTrue(duoResting.isLeftDocked)
+        XCTAssertTrue(duoResting.isLeftVisible)
+        XCTAssertFalse(duoResting.isRightVisible)
+        XCTAssertFalse(duoResting.showsScrim)
+
+        // Opening right panel auto-tucks left sidebar and aligns right edge to Duo hinge.
+        duo.setRightPanelOpen(true)
+        let duoRightOpen = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 867, height: 669),
+            layout: duo,
+            hasRightPanelContent: true,
+            hasVerticalRail: true)
+        XCTAssertEqual(duoRightOpen.canvasWidth, 477)
+        XCTAssertEqual(duoRightOpen.canvasOffsetX, 0)
+        XCTAssertEqual(duoRightOpen.rightWidth, 380)
+        XCTAssertEqual(duoRightOpen.rightTrailingInset, 4)
+        XCTAssertFalse(duoRightOpen.isLeftVisible)
+        XCTAssertLessThan(duoRightOpen.leftOffsetX, -300)
+        XCTAssertTrue(duoRightOpen.isRightVisible)
+        XCTAssertFalse(duoRightOpen.showsScrim)
+
+        // Opening left drawer over docked right panel does not shift or resize canvas.
+        duo.toggleLeftSidebar()
+        let duoLeftDrawer = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 867, height: 669),
+            layout: duo,
+            hasRightPanelContent: true,
+            hasVerticalRail: true)
+        XCTAssertEqual(duoLeftDrawer.canvasWidth, 477)
+        XCTAssertEqual(duoLeftDrawer.canvasOffsetX, 0)
+        XCTAssertEqual(duoLeftDrawer.leftOffsetX, 10)
+        XCTAssertTrue(duoLeftDrawer.isLeftDrawer)
+        XCTAssertTrue(duoLeftDrawer.showsScrim)
+
+        // iPad 13" landscape (.threeColumn, no vertical rail):
+        var ipad = AdaptiveShellState(usableWidth: 1_376)
+        let ipadResting = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 1_376, height: 1_032),
+            layout: ipad,
+            hasRightPanelContent: false,
+            hasVerticalRail: false)
+        XCTAssertEqual(ipadResting.canvasWidth, 1_076)
+        XCTAssertEqual(ipadResting.canvasOffsetX, 300)
+
+        ipad.setRightPanelOpen(true)
+        let ipadThreeCol = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 1_376, height: 1_032),
+            layout: ipad,
+            hasRightPanelContent: true,
+            hasVerticalRail: false)
+        XCTAssertEqual(ipadThreeCol.canvasWidth, 694)
+        XCTAssertEqual(ipadThreeCol.canvasOffsetX, 300)
+        XCTAssertEqual(ipadThreeCol.rightWidth, 368)
+        XCTAssertEqual(ipadThreeCol.rightTrailingInset, 10)
+
+        // Duo unfolded portrait (.portraitOverlay): drawers never resize or offset canvas.
+        var portrait = AdaptiveShellState(usableWidth: 669)
+        portrait.toggleLeftSidebar()
+        let portraitLeft = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            layout: portrait,
+            hasRightPanelContent: false,
+            hasVerticalRail: true)
+        XCTAssertEqual(portraitLeft.canvasWidth, 669)
+        XCTAssertEqual(portraitLeft.canvasOffsetX, 0)
+        XCTAssertTrue(portraitLeft.isLeftDrawer)
+        XCTAssertTrue(portraitLeft.showsScrim)
+    }
+
+    @MainActor
+    func testSidebarAmbientTileCacheReusesBitmapAcrossScrollAndSameBucket() {
+        let cache = SidebarAmbientTileCache.shared
+        let first = cache.tile(workspaceHue: 277, isDark: false, width: 286, height: 720)
+        let rendersAfterFirst = cache.renders
+        XCTAssertGreaterThan(first.size.width, 0)
+        XCTAssertGreaterThan(first.size.height, 0)
+        XCTAssertEqual(first.scale, 1.0)
+
+        // Repeated call in the same bucket hits cache with zero extra renders.
+        let second = cache.tile(workspaceHue: 277, isDark: false, width: 286, height: 720)
+        XCTAssertEqual(cache.renders, rendersAfterFirst)
+        XCTAssertTrue(first === second)
+
+        // Switching theme renders a distinct tile.
+        let dark = cache.tile(workspaceHue: 277, isDark: true, width: 286, height: 720)
+        XCTAssertEqual(cache.renders, rendersAfterFirst + 1)
+        XCTAssertFalse(first === dark)
+    }
+
+    @MainActor
+    func testControllerGranularObservationIsolatesUnrelatedPanelToggles() {
+        let controller = TabletShellController(usableWidth: 1_376)
+        let rightInvalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = controller.isRightPanelOpen
+            _ = controller.rightDetailTarget
+        } onChange: {
+            rightInvalidated.withLock { $0 = true }
+        }
+
+        // Collapsing and restoring the left sidebar in three-column mode must
+        // NOT invalidate observers that only read right-panel properties.
+        controller.toggleLeftSidebar()
+        XCTAssertFalse(rightInvalidated.withLock { $0 })
+        controller.toggleLeftSidebar()
+        XCTAssertFalse(rightInvalidated.withLock { $0 })
+
+        // Opening the right panel DOES invalidate right-panel observers.
+        controller.openRightDetail(.botPage(botId: "bot-atlas", page: .activity))
+        XCTAssertTrue(rightInvalidated.withLock { $0 })
     }
 }

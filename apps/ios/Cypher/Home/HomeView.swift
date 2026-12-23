@@ -100,7 +100,9 @@ struct HomeView: View {
     }
 
     /// True on `.portraitOverlay`, `.twoColumn`, and `.threeColumn`.
-    private var isTablet: Bool { shell.tier.isTabletShell }
+    /// Derived from `shellSize` (not `shell.tier`) so toggling left/right
+    /// panels never invalidates `HomeView.body`.
+    private var isTablet: Bool { AdaptiveShellTier(usableWidth: shellSize.width).isTabletShell }
 
     /// The workspace currently represented in the tablet `ContextSwitcher`.
     private var activeWorkspace: Bot? {
@@ -175,6 +177,7 @@ struct HomeView: View {
                 duoVerticalRail = metrics
             }
             .allowsHitTesting(false)
+            ShellInspectorSyncBridge(shell: shell, inspector: inspector)
         }
     }
 
@@ -194,7 +197,7 @@ struct HomeView: View {
         TabletShellView(
             shell: shell,
             liveTier: tier,
-            hasRightPanelContent: shell.rightDetailTarget != nil || inspector.shown,
+            inspector: inspector,
             occlusionInsets: occlusionInsets,
             sidebarAmbientHue: mode == .workspaces ? BotStyle.hue(activeWorkspace?.color) : nil
         ) {
@@ -205,8 +208,12 @@ struct HomeView: View {
             DetailColumn(path: $path, probe: navigation, inspectorHost: inspector) {
                 detailPlaceholder
             }
-        } rightPanel: {
-            RightDetailHost(shell: shell, inspector: inspector, onOpenRoute: open)
+        } rightPanel: { target, inspectorContent in
+            RightDetailHost(
+                shell: shell,
+                target: target,
+                inspectorContent: inspectorContent,
+                onOpenRoute: open)
         }
         .environment(\.tabletShell, shell)
         .onAppear {
@@ -348,7 +355,7 @@ struct HomeView: View {
     /// The detail column with nothing selected.
     @ViewBuilder private var detailPlaceholder: some View {
         VStack(spacing: 0) {
-            if shell.tier.isTabletShell {
+            if isTablet {
                 TabletCanvasHeader(shell: shell) {
                     CanvasHeaderTitle(title: mode.title)
                 }
@@ -372,7 +379,7 @@ struct HomeView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .toolbar(shell.tier.isTabletShell ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(isTablet ? .hidden : .automatic, for: .navigationBar)
     }
 
     private var sessionPlaceholder: some View {
@@ -577,22 +584,6 @@ struct HomeView: View {
             .onChange(of: botsKey) { _, _ in
                 if isTablet, mode == .workspaces, path.isEmpty {
                     selectDefaultWorkspaceIfNeeded()
-                }
-            }
-            .onChange(of: inspector.shown) { _, shown in
-                if shown {
-                    shell.clearRightDetail()
-                    shell.setRightPanelOpen(true)
-                } else if shell.rightDetailTarget == nil {
-                    shell.setRightPanelOpen(false)
-                }
-            }
-            .onChange(of: shell.rightDetailTarget) { _, target in
-                if target != nil {
-                    if inspector.shown { inspector.hide() }
-                    shell.setRightPanelOpen(true)
-                } else if !inspector.shown {
-                    shell.setRightPanelOpen(false)
                 }
             }
             // Notification taps navigate from `onChange`, NOT a `.task` on
@@ -1348,5 +1339,34 @@ struct HomeView: View {
                 .listRowBackground(Color.clear)
             }
         }
+    }
+}
+
+/// Zero-UI observer bridge that keeps `TabletShellController` and `DetailInspector`
+/// synchronized without subscribing `HomeView.body` to `inspector.shown` or
+/// `shell.rightDetailTarget`.
+private struct ShellInspectorSyncBridge: View {
+    let shell: TabletShellController
+    let inspector: DetailInspector
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: inspector.shown) { _, shown in
+                if shown {
+                    shell.clearRightDetail()
+                    shell.setRightPanelOpen(true)
+                } else if shell.rightDetailTarget == nil {
+                    shell.setRightPanelOpen(false)
+                }
+            }
+            .onChange(of: shell.rightDetailTarget) { _, target in
+                if target != nil {
+                    if inspector.shown { inspector.hide() }
+                    shell.setRightPanelOpen(true)
+                } else if !inspector.shown {
+                    shell.setRightPanelOpen(false)
+                }
+            }
     }
 }

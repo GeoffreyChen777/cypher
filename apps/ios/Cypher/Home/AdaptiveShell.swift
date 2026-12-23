@@ -339,21 +339,103 @@ final class CanvasScrollAmbientModel {
     }
 }
 
+/// Pure geometry metrics for `TabletShellView`'s non-reflowing 3-zone layout.
+/// Resolves each zone's target width and GPU translation offsets so the center
+/// canvas lays out ONCE at its resting width instead of re-wrapping TextKit
+/// rows across 20 intermediate widths during panel open/close animations.
+struct TabletShellLayoutMetrics: Equatable, Sendable {
+    let containerWidth: CGFloat
+    let containerHeight: CGFloat
+    let leftWidth: CGFloat
+    let rightWidth: CGFloat
+    let leftInset: CGFloat
+    let rightTrailingInset: CGFloat
+    let canvasWidth: CGFloat
+    let canvasOffsetX: CGFloat
+    let leftOffsetX: CGFloat
+    let isLeftDocked: Bool
+    let isLeftVisible: Bool
+    let isLeftDrawer: Bool
+    let isRightVisible: Bool
+    let isRightDrawer: Bool
+    let showsScrim: Bool
+
+    static func resolve(
+        containerSize: CGSize,
+        layout: AdaptiveShellState,
+        hasRightPanelContent: Bool,
+        hasVerticalRail: Bool
+    ) -> TabletShellLayoutMetrics {
+        let width = max(0, containerSize.width)
+        let height = max(0, containerSize.height)
+        let inset = TabletGlassPanelStyle.outerInset
+        let gap = TabletGlassPanelStyle.canvasGap
+        let rightCanvasGap = hasVerticalRail ? TabletGlassPanelStyle.duoRightCanvasGap : gap
+        let rightTrailingInset = TabletGlassPanelStyle.rightPanelTrailingInset(hasVerticalRail: hasVerticalRail)
+        let leftWidth = layout.leftSidebarWidth
+        let rightWidth = TabletGlassPanelStyle.rightPanelWidth(for: layout.tier, hasVerticalRail: hasVerticalRail)
+
+        let isLeftDocked = layout.leftPresentation == .docked
+        let isLeftDrawer = layout.leftPresentation == .drawer
+        let isLeftVisible = isLeftDocked || isLeftDrawer
+
+        let isRightDocked = layout.rightPresentation == .docked && hasRightPanelContent
+        let isRightDrawer = layout.rightPresentation == .drawer && hasRightPanelContent
+        let isRightVisible = isRightDocked || isRightDrawer
+
+        let dockedLeftSlot = isLeftDocked ? (inset + leftWidth + gap) : 0
+        let dockedRightSlot = isRightDocked ? (rightCanvasGap + rightWidth + rightTrailingInset) : 0
+        let canvasWidth = max(0, width - dockedLeftSlot - dockedRightSlot)
+        let leftOffsetX = isLeftVisible ? inset : -(leftWidth + inset + 24)
+
+        return TabletShellLayoutMetrics(
+            containerWidth: width,
+            containerHeight: height,
+            leftWidth: leftWidth,
+            rightWidth: rightWidth,
+            leftInset: inset,
+            rightTrailingInset: rightTrailingInset,
+            canvasWidth: canvasWidth,
+            canvasOffsetX: dockedLeftSlot,
+            leftOffsetX: leftOffsetX,
+            isLeftDocked: isLeftDocked,
+            isLeftVisible: isLeftVisible,
+            isLeftDrawer: isLeftDrawer,
+            isRightVisible: isRightVisible,
+            isRightDrawer: isRightDrawer,
+            showsScrim: isLeftDrawer || isRightDrawer)
+    }
+}
+
 /// Shared observable controller for the tablet shell, exposed through SwiftUI
 /// environment (`\.tabletShell`) so sidebars, canvas headers, and right-detail
 /// hosts coordinate cleanly across Steps 1–3.
+///
+/// Publishes granular layout properties (`tier`, `isRightPanelOpen`,
+/// `leftPresentation`, `rightPresentation`, `showsSidebarToggle`, `showsScrim`)
+/// instead of a single monolithic `state` value so toggling one panel only
+/// invalidates the views that depend on the field that actually changed.
 @MainActor
 @Observable
 final class TabletShellController {
-    private(set) var state: AdaptiveShellState
-    private(set) var usableWidth: CGFloat
+    @ObservationIgnored private var _state: AdaptiveShellState
+    @ObservationIgnored private(set) var usableWidth: CGFloat
+
+    private(set) var tier: AdaptiveShellTier
+    private(set) var isRightPanelOpen: Bool
+    private(set) var leftPresentation: ShellPanelPresentation
+    private(set) var rightPresentation: ShellPanelPresentation
+    private(set) var isLeftSidebarAutoTucked: Bool
+    private(set) var showsScrim: Bool
+    private(set) var showsSidebarToggle: Bool
+
     /// Active item presented in the Right Detail Panel outside the session's
     /// own `DetailInspector` (board pages, history search, workspace-started
     /// live sessions, read-only threads).
     private(set) var rightDetailTarget: RightDetailTarget?
     /// Most recently opened right-panel detail target per workspace so toggling
     /// the right panel back open from the canvas header restores it.
-    private(set) var lastWorkspaceTargetByBot: [String: RightDetailTarget] = [:]
+    @ObservationIgnored private(set) var lastWorkspaceTargetByBot: [String: RightDetailTarget] = [:]
     /// Latest history-search reveal request targeting a center canvas chat.
     private(set) var pendingReveal: PendingTranscriptReveal?
     @ObservationIgnored private var nextRevealToken = 0
@@ -370,31 +452,43 @@ final class TabletShellController {
     @ObservationIgnored var onOpenRoute: ((Route) -> Void)?
 
     init(usableWidth: CGFloat = 0) {
+        let initial = AdaptiveShellState(usableWidth: usableWidth)
         self.usableWidth = usableWidth
-        self.state = AdaptiveShellState(usableWidth: usableWidth)
+        self._state = initial
+        self.tier = initial.tier
+        self.isRightPanelOpen = initial.isRightPanelOpen
+        self.leftPresentation = initial.leftPresentation
+        self.rightPresentation = initial.rightPresentation
+        self.isLeftSidebarAutoTucked = initial.isLeftSidebarAutoTucked
+        self.showsScrim = initial.showsScrim
+        self.showsSidebarToggle = initial.showsSidebarToggle
     }
 
-    var tier: AdaptiveShellTier { state.tier }
-    var isRightPanelOpen: Bool { state.isRightPanelOpen }
-    var leftPresentation: ShellPanelPresentation { state.leftPresentation }
-    var rightPresentation: ShellPanelPresentation { state.rightPresentation }
-    var isLeftSidebarAutoTucked: Bool { state.isLeftSidebarAutoTucked }
-    var isLeftSidebarVisible: Bool { state.isLeftSidebarVisible }
-    var isLeftSidebarDocked: Bool { state.isLeftSidebarDocked }
-    var isLeftSidebarDrawer: Bool { state.isLeftSidebarDrawer }
-    var isRightPanelVisible: Bool { state.isRightPanelVisible }
-    var isRightPanelDocked: Bool { state.isRightPanelDocked }
-    var isRightPanelDrawer: Bool { state.isRightPanelDrawer }
-    var showsScrim: Bool { state.showsScrim }
-    var showsSidebarToggle: Bool { state.showsSidebarToggle }
-    var leftSidebarWidth: CGFloat { state.leftSidebarWidth }
-    var rightPanelWidth: CGFloat { state.rightPanelWidth }
+    /// Snapshot of the current shell state (observes the granular presentation
+    /// fields so layout containers react whenever any panel presentation changes).
+    var state: AdaptiveShellState {
+        _ = tier
+        _ = leftPresentation
+        _ = rightPresentation
+        _ = isRightPanelOpen
+        return _state
+    }
+
+    var isLeftSidebarVisible: Bool { leftPresentation != .hidden }
+    var isLeftSidebarDocked: Bool { leftPresentation == .docked }
+    var isLeftSidebarDrawer: Bool { leftPresentation == .drawer }
+    var isRightPanelVisible: Bool { rightPresentation != .hidden }
+    var isRightPanelDocked: Bool { rightPresentation == .docked }
+    var isRightPanelDrawer: Bool { rightPresentation == .drawer }
+    var leftSidebarWidth: CGFloat { tier.leftSidebarWidth }
+    var rightPanelWidth: CGFloat { tier.rightPanelWidth }
 
     /// Computes layout for `liveTier` synchronously so the first frame after a
     /// geometry update never flashes a stale tier.
     func effectiveState(for liveTier: AdaptiveShellTier) -> AdaptiveShellState {
-        guard state.tier != liveTier else { return state }
-        var copy = state
+        let current = state
+        guard current.tier != liveTier else { return current }
+        var copy = current
         copy.update(tier: liveTier)
         return copy
     }
@@ -403,58 +497,60 @@ final class TabletShellController {
         if usableWidth != width {
             usableWidth = width
         }
-        state.update(usableWidth: width)
+        mutateState { $0.update(usableWidth: width) }
     }
 
     func update(tier newTier: AdaptiveShellTier) {
-        state.update(tier: newTier)
+        mutateState { $0.update(tier: newTier) }
     }
 
     func toggleLeftSidebar() {
-        let wasRightOpen = state.isRightPanelOpen
-        state.toggleLeftSidebar()
-        if wasRightOpen, !state.isRightPanelOpen {
+        let wasRightOpen = _state.isRightPanelOpen
+        mutateState { $0.toggleLeftSidebar() }
+        if wasRightOpen, !_state.isRightPanelOpen {
             rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }
 
     func openLeftSidebar() {
-        let wasRightOpen = state.isRightPanelOpen
-        state.openLeftSidebar()
-        if wasRightOpen, !state.isRightPanelOpen {
+        let wasRightOpen = _state.isRightPanelOpen
+        mutateState { $0.openLeftSidebar() }
+        if wasRightOpen, !_state.isRightPanelOpen {
             rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }
 
     func closeLeftDrawer() {
-        state.closeLeftDrawer()
+        mutateState { $0.closeLeftDrawer() }
     }
 
     func setRightPanelOpen(_ open: Bool) {
-        let wasOpen = state.isRightPanelOpen
-        state.setRightPanelOpen(open)
-        if wasOpen, !state.isRightPanelOpen {
+        let wasOpen = _state.isRightPanelOpen
+        mutateState { $0.setRightPanelOpen(open) }
+        if wasOpen, !_state.isRightPanelOpen {
             rightDetailTarget = nil
             onRightPanelClosed?()
         }
     }
 
     func toggleRightPanel() {
-        setRightPanelOpen(!state.isRightPanelOpen)
+        setRightPanelOpen(!_state.isRightPanelOpen)
     }
 
     /// Opens `target` in the Right Detail Panel, replacing any currently shown
     /// item and dismissing a slide-over left drawer if open.
     func openRightDetail(_ target: RightDetailTarget) {
-        rightDetailTarget = target
+        if rightDetailTarget != target {
+            rightDetailTarget = target
+        }
         if case .botPage(_, .overview) = target {
             // `BotOverviewPage` is phone-only and never stored as a tablet reopen target.
         } else {
             lastWorkspaceTargetByBot[target.botId] = target
         }
-        state.setRightPanelOpen(true)
+        mutateState { $0.setRightPanelOpen(true) }
     }
 
     /// Resolves which right-panel item to reopen for `botId` when the user
@@ -496,7 +592,7 @@ final class TabletShellController {
     /// Toggles `target` in the Right Detail Panel: tapping the already-open
     /// item closes the panel; tapping another item replaces it directly.
     func toggleRightDetail(_ target: RightDetailTarget) {
-        if rightDetailTarget == target, state.isRightPanelOpen {
+        if rightDetailTarget == target, _state.isRightPanelOpen {
             closeRightDetail()
         } else {
             openRightDetail(target)
@@ -505,8 +601,10 @@ final class TabletShellController {
 
     /// Clears `rightDetailTarget` and closes the Right Detail Panel.
     func closeRightDetail() {
-        rightDetailTarget = nil
-        if state.isRightPanelOpen {
+        if rightDetailTarget != nil {
+            rightDetailTarget = nil
+        }
+        if _state.isRightPanelOpen {
             setRightPanelOpen(false)
         }
     }
@@ -515,15 +613,34 @@ final class TabletShellController {
     /// when another right-panel owner such as `DetailInspector` takes over, or
     /// after the shell already closed the panel).
     func clearRightDetail() {
-        rightDetailTarget = nil
+        if rightDetailTarget != nil {
+            rightDetailTarget = nil
+        }
     }
 
     func dismissDrawers() {
-        let closedRight = state.dismissDrawers()
+        var closedRight = false
+        mutateState { closedRight = $0.dismissDrawers() }
         if closedRight {
             rightDetailTarget = nil
             onRightPanelClosed?()
         }
+    }
+
+    private func mutateState(_ body: (inout AdaptiveShellState) -> Void) {
+        var next = _state
+        body(&next)
+        guard next != _state else { return }
+        _state = next
+        if tier != next.tier { tier = next.tier }
+        if isRightPanelOpen != next.isRightPanelOpen { isRightPanelOpen = next.isRightPanelOpen }
+        if leftPresentation != next.leftPresentation { leftPresentation = next.leftPresentation }
+        if rightPresentation != next.rightPresentation { rightPresentation = next.rightPresentation }
+        if isLeftSidebarAutoTucked != next.isLeftSidebarAutoTucked {
+            isLeftSidebarAutoTucked = next.isLeftSidebarAutoTucked
+        }
+        if showsScrim != next.showsScrim { showsScrim = next.showsScrim }
+        if showsSidebarToggle != next.showsSidebarToggle { showsSidebarToggle = next.showsSidebarToggle }
     }
 }
 

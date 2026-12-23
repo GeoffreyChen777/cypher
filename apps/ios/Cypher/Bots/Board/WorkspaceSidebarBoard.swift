@@ -188,7 +188,7 @@ struct WorkspaceSidebarBoard: View {
 
         return VStack(spacing: 0) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
+                LazyVStack(alignment: .leading, spacing: 10) {
                     if let notice {
                         noticeBanner(notice, bot: bot)
                     }
@@ -689,7 +689,7 @@ struct WorkspaceSidebarBoard: View {
             }
 
             if !isCollapsed {
-                VStack(alignment: .leading, spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(projects) { load in
                         projectBlock(load, bot: bot, activeTarget: activeTarget)
                     }
@@ -890,7 +890,7 @@ struct WorkspaceSidebarBoard: View {
                     }
 
                     if !isCollapsed {
-                        VStack(alignment: .leading, spacing: 2) {
+                        LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(slice.visible) { row in
                                 connectionRow(row, bot: bot, activeTarget: activeTarget)
                             }
@@ -1116,9 +1116,7 @@ struct WorkspaceSidebarBoard: View {
     // MARK: - Helpers
 
     private func toggle(_ target: RightDetailTarget) {
-        withAnimation(Motion.resize) {
-            shell.toggleRightDetail(target)
-        }
+        shell.toggleRightDetail(target)
     }
 
     private func toggleExpanded(_ key: String) {

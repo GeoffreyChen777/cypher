@@ -257,13 +257,15 @@ struct SessionView: View {
                         )
                         .onGeometryChange(for: SessionViewMetrics.self) {
                             SessionViewMetrics(
-                                width: $0.size.width,
-                                height: $0.size.height,
-                                trailingSafeArea: $0.safeAreaInsets.trailing)
+                                width: ($0.size.width * 2).rounded() / 2,
+                                height: ($0.size.height * 2).rounded() / 2,
+                                trailingSafeArea: ($0.safeAreaInsets.trailing * 2).rounded() / 2)
                         } action: {
-                            viewWidth = $0.width
-                            viewHeight = $0.height
-                            trailingSafeArea = $0.trailingSafeArea
+                            if abs(viewWidth - $0.width) > 0.5 { viewWidth = $0.width }
+                            if abs(viewHeight - $0.height) > 0.5 { viewHeight = $0.height }
+                            if abs(trailingSafeArea - $0.trailingSafeArea) > 0.5 {
+                                trailingSafeArea = $0.trailingSafeArea
+                            }
                         }
                 } else {
                     VStack(spacing: 12) {
@@ -333,26 +335,9 @@ struct SessionView: View {
     private func framelessWorkspaceControls(
         _ chat: Chat, bot: Bot, shell: TabletShellController
     ) -> some View {
-        GlassEffectContainer(spacing: 8) {
-            HStack(spacing: 8) {
-                if shell.showsSidebarToggle {
-                    CanvasHeaderSidebarToggleButton(shell: shell)
-                        .glassEffect(.regular.interactive(), in: Circle())
-                }
-                Spacer(minLength: 0)
-                HStack(spacing: 2) {
-                    tabletWorkspaceHeaderTrailing(chat, bot: bot, shell: shell)
-                }
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .glassEffect(.regular.interactive(), in: Capsule())
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
+        FramelessWorkspaceControlsView(bot: bot, shell: shell) {
+            workspaceMenuItems(chat, bot: bot)
         }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("tablet-workspace-controls")
     }
 
     @ViewBuilder
@@ -394,13 +379,15 @@ struct SessionView: View {
         }
     }
 
-    /// What the Duo vertical bar rail depends on: republished when it changes.
+    /// What the Duo vertical bar rail depends on: republished when the screen
+    /// identity or menu actions change. Panel open/close state and `needs`
+    /// counts are observed inside `DuoWorkspaceVerticalRailActionsView` so
+    /// toggling left/right panels never re-evaluates `SessionView.body` or
+    /// recreates the vertical rail glass pill.
     private var verticalRailKey: String {
-        let needs = workspaceBot.map { model.data?.needsYouCount(botId: $0.id) ?? 0 } ?? 0
-        return [
+        [
             "\(usesTabletCanvasHeader)", "\(duoVerticalRail.isActive)", chatId,
-            workspaceBot?.id ?? "", "\(workspaceBot?.paused ?? false)", "\(needs)",
-            "\(tabletShell?.isRightPanelOpen ?? false)", tabletShell?.rightDetailTarget?.id ?? "",
+            workspaceBot?.id ?? "", "\(workspaceBot?.paused ?? false)",
             "\(inspectorShown)", "\(inspectorPane)", workspaceDestination?.id ?? "",
             sideChat.map { "\(ObjectIdentifier($0))" } ?? "", "\(chat?.archived ?? false)",
             "\(chat?.isEncrypted ?? false)", "\(chat?.isReadOnlyThread ?? false)",
@@ -418,54 +405,16 @@ struct SessionView: View {
         if let bot = workspaceBot, let tabletShell {
             verticalRailHost.present(
                 owner: chatId,
-                content: AnyView(duoWorkspaceVerticalRailActions(chat, bot: bot, shell: tabletShell)))
+                content: AnyView(
+                    DuoWorkspaceVerticalRailActionsView(bot: bot, shell: tabletShell) {
+                        workspaceMenuItems(chat, bot: bot)
+                    }))
         } else if !chat.isReadOnlyThread {
             verticalRailHost.present(
                 owner: chatId,
                 content: AnyView(duoSessionVerticalRailActions(chat)))
         } else {
             verticalRailHost.withdraw(owner: chatId)
-        }
-    }
-
-    @ViewBuilder
-    private func duoWorkspaceVerticalRailActions(
-        _ chat: Chat, bot: Bot, shell: TabletShellController
-    ) -> some View {
-        let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
-        let historyActive = shell.isRightPanelOpen && shell.rightDetailTarget == .history(botId: bot.id)
-        let detailOpenForBot = shell.isRightPanelOpen && shell.rightDetailTarget?.botId == bot.id
-
-        DuoVerticalRailIconButton(
-            symbol: "sidebar.trailing",
-            label: detailOpenForBot ? "Hide Details" : "Show Details",
-            value: needs > 0 ? WorkspaceChatText.needsYou(needs) : "",
-            active: detailOpenForBot,
-            badgeCount: !detailOpenForBot ? needs : 0,
-            identifier: "workspace-board",
-            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
-        ) {
-            withAnimation(Motion.resize) {
-                if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
-                    shell.closeRightDetail()
-                } else {
-                    shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
-                }
-            }
-        }
-        DuoVerticalRailIconButton(
-            symbol: "magnifyingglass",
-            label: "Search History",
-            active: historyActive,
-            identifier: "workspace-history",
-            shortcut: KeyboardShortcut("f", modifiers: [.command, .shift])
-        ) {
-            withAnimation(Motion.resize) {
-                shell.toggleRightDetail(.history(botId: bot.id))
-            }
-        }
-        DuoVerticalRailMenuButton(label: "Workspace menu", identifier: "workspace-menu") {
-            workspaceMenuItems(chat, bot: bot)
         }
     }
 
@@ -531,38 +480,7 @@ struct SessionView: View {
 
     @ViewBuilder
     private func tabletWorkspaceHeaderTrailing(_ chat: Chat, bot: Bot, shell: TabletShellController) -> some View {
-        let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
-        let historyActive = shell.isRightPanelOpen && shell.rightDetailTarget == .history(botId: bot.id)
-        let detailOpenForBot = shell.isRightPanelOpen && shell.rightDetailTarget?.botId == bot.id
-        CanvasHeaderIconButton(
-            symbol: "magnifyingglass",
-            label: "Search History",
-            active: historyActive,
-            identifier: "workspace-history",
-            shortcut: KeyboardShortcut("f", modifiers: [.command, .shift])
-        ) {
-            withAnimation(Motion.resize) {
-                shell.toggleRightDetail(.history(botId: bot.id))
-            }
-        }
-        CanvasHeaderIconButton(
-            symbol: "sidebar.trailing",
-            label: detailOpenForBot ? "Hide Details" : "Show Details",
-            value: needs > 0 ? WorkspaceChatText.needsYou(needs) : "",
-            active: detailOpenForBot,
-            showAttentionDot: !detailOpenForBot && needs > 0,
-            identifier: "workspace-board",
-            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
-        ) {
-            withAnimation(Motion.resize) {
-                if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
-                    shell.closeRightDetail()
-                } else {
-                    shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
-                }
-            }
-        }
-        CanvasHeaderMenuButton(label: "Workspace menu", identifier: "workspace-menu") {
+        TabletWorkspaceHeaderTrailingView(bot: bot, shell: shell) {
             workspaceMenuItems(chat, bot: bot)
         }
     }
@@ -848,9 +766,7 @@ struct SessionView: View {
                 } else {
                     page
                 }
-            withAnimation(Motion.resize) {
-                tabletShell.openRightDetail(.botPage(botId: botId, page: effectivePage))
-            }
+            tabletShell.openRightDetail(.botPage(botId: botId, page: effectivePage))
             return
         }
         let target = BoardTarget(botId: botId, page: page)
@@ -883,9 +799,7 @@ struct SessionView: View {
                     openRoute(.bot(botId))
                 }
             case .openInRightPanel(let target):
-                withAnimation(Motion.resize) {
-                    tabletShell.openRightDetail(target)
-                }
+                tabletShell.openRightDetail(target)
             case .openSessionInCanvas(let targetId):
                 if let onOpenRoute = tabletShell.onOpenRoute {
                     onOpenRoute(.chat(targetId))
@@ -1227,7 +1141,7 @@ struct SessionView: View {
     /// standalone `SessionWindow`'s regular-width inspector; compact stack
     /// keeps sheets.
     private var docked: Bool {
-        if let tabletShell { return tabletShell.tier.isTabletShell }
+        if tabletShell != nil { return shellTier.isTabletShell }
         return detailInspector != nil && sizeClass == .regular
     }
 
@@ -1798,131 +1712,144 @@ struct SessionView: View {
             catalogError: catalog.error,
             modelAvailable: HarnessCatalog.chatModelAvailable(
                 catalog.models(for: chat.deviceId), model: chat.config?.model, harness: chat.config?.harness ?? ""))
-        return TimelineView(.periodic(from: .now, by: 1)) { _ in
-            let now = nowMs()
-            // The working strip wins, as the desktop's working trailer does;
-            // a recovery an engine left behind stops showing once stale.
-            let recovery =
-                status == .working
-                ? nil : sessionRow(chat: chat)?.recovery.flatMap { $0.isLive(now: now) ? $0 : nil }
-            let progress =
-                connection == .ready && recovery == nil && status == .working ? sessionRow(chat: chat)?.progress : nil
-            // An extension's latest notice (a rate-limit warning): a quiet
-            // line where the strip is otherwise quiet, after the elapsed
-            // time while a turn works without a progress bar.
-            let notice =
-                connection == .ready && recovery == nil && status != .errored && progress == nil
-                ? shownNotice(chat: chat, now: now) : nil
-            // Every state but a quiet, connected session draws something here.
-            let showing =
-                connection != .ready || status == .working || status == .errored || recovery != nil
-                || notice != nil
-            HStack(spacing: 6) {
-                if connection != .ready {
-                    SessionConnectionIndicator(
-                        phase: connection, reason: catalog.reason, retryRevision: connectionRetry
-                    ) {
-                        connectionRetry += 1
-                        model.foregrounded()
-                    }
-                } else if let recovery {
-                    let text = recovery.trailerText(now: now)
+        let row = sessionRow(chat: chat)
+        let needsTick = status == .working || row?.recovery != nil || row?.notice != nil
+        return Group {
+            if needsTick {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    statusStripContent(chat: chat, connection: connection, status: status, now: nowMs())
+                }
+            } else {
+                statusStripContent(chat: chat, connection: connection, status: status, now: nowMs())
+            }
+        }
+    }
+
+    private func statusStripContent(
+        chat: Chat, connection: SessionConnectionPhase, status: SessionStatus?, now: Int64
+    ) -> some View {
+        // The working strip wins, as the desktop's working trailer does;
+        // a recovery an engine left behind stops showing once stale.
+        let recovery =
+            status == .working
+            ? nil : sessionRow(chat: chat)?.recovery.flatMap { $0.isLive(now: now) ? $0 : nil }
+        let progress =
+            connection == .ready && recovery == nil && status == .working ? sessionRow(chat: chat)?.progress : nil
+        // An extension's latest notice (a rate-limit warning): a quiet
+        // line where the strip is otherwise quiet, after the elapsed
+        // time while a turn works without a progress bar.
+        let notice =
+            connection == .ready && recovery == nil && status != .errored && progress == nil
+            ? shownNotice(chat: chat, now: now) : nil
+        // Every state but a quiet, connected session draws something here.
+        let showing =
+            connection != .ready || status == .working || status == .errored || recovery != nil
+            || notice != nil
+        return HStack(spacing: 6) {
+            if connection != .ready {
+                SessionConnectionIndicator(
+                    phase: connection, reason: catalog.reason, retryRevision: connectionRetry
+                ) {
+                    connectionRetry += 1
+                    model.foregrounded()
+                }
+            } else if let recovery {
+                let text = recovery.trailerText(now: now)
+                WorkingSpinner()
+                Text("\(text.word)…")
+                    .font(Theme.sans(12))
+                    .foregroundStyle(Theme.textMuted)
+                    .layoutPriority(1)
+                Text(text.tail)
+                    .font(Theme.sans(11))
+                    .foregroundStyle(Theme.textFaint)
+                    .monospacedDigit()
+                    .truncationMode(.tail)
+            } else {
+                switch status {
+                case .working:
                     WorkingSpinner()
-                    Text("\(text.word)…")
+                    let startedAt = sessionStartedAt(chat: chat)
+                    let elapsed = (now - startedAt) / 1000
+                    Text("\(Motion.flavourWord(seed: Motion.flavourSeed(chat.id), elapsedSecs: elapsed))…")
                         .font(Theme.sans(12))
                         .foregroundStyle(Theme.textMuted)
                         .layoutPriority(1)
-                    Text(text.tail)
+                    Text(Motion.formatElapsed(elapsed))
                         .font(Theme.sans(11))
                         .foregroundStyle(Theme.textFaint)
                         .monospacedDigit()
-                        .truncationMode(.tail)
-                } else {
-                    switch status {
-                    case .working:
-                        WorkingSpinner()
-                        let startedAt = sessionStartedAt(chat: chat)
-                        let elapsed = (now - startedAt) / 1000
-                        Text("\(Motion.flavourWord(seed: Motion.flavourSeed(chat.id), elapsedSecs: elapsed))…")
-                            .font(Theme.sans(12))
-                            .foregroundStyle(Theme.textMuted)
-                            .layoutPriority(1)
-                        Text(Motion.formatElapsed(elapsed))
+                        .fixedSize()
+                    if let notice {
+                        Text(notice.displayText)
+                            .font(Theme.sans(11))
+                            .foregroundStyle(Theme.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .accessibilityIdentifier("session-notice")
+                    }
+                    if let progress {
+                        RunProgressBar(progress: progress)
+                            .frame(minWidth: 40, maxWidth: .infinity)
+                            .padding(.leading, 2)
+                        Text("\(progress.shownPercent)%")
                             .font(Theme.sans(11))
                             .foregroundStyle(Theme.textFaint)
                             .monospacedDigit()
                             .fixedSize()
-                        if let notice {
-                            Text(notice.displayText)
-                                .font(Theme.sans(11))
-                                .foregroundStyle(Theme.textFaint)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .accessibilityIdentifier("session-notice")
-                        }
-                        if let progress {
-                            RunProgressBar(progress: progress)
-                                .frame(minWidth: 40, maxWidth: .infinity)
-                                .padding(.leading, 2)
-                            Text("\(progress.shownPercent)%")
-                                .font(Theme.sans(11))
-                                .foregroundStyle(Theme.textFaint)
-                                .monospacedDigit()
-                                .fixedSize()
-                                .accessibilityHidden(true)  // the bar's value reads it
-                        }
-                    case .errored:
-                        // An Antigravity turn that couldn't start says why
-                        // and where to fix it (the host's warning notice).
-                        let agyError = sessionRow(chat: chat)?.notice
-                            .flatMap { $0.isLive(now: now) ? NoticeText.antigravityTurnError($0.text) : nil }
-                        Text(agyError ?? "Run failed")
+                            .accessibilityHidden(true)  // the bar's value reads it
+                    }
+                case .errored:
+                    // An Antigravity turn that couldn't start says why
+                    // and where to fix it (the host's warning notice).
+                    let agyError = sessionRow(chat: chat)?.notice
+                        .flatMap { $0.isLive(now: now) ? NoticeText.antigravityTurnError($0.text) : nil }
+                    Text(agyError ?? "Run failed")
+                        .font(Theme.sans(11))
+                        .foregroundStyle(Theme.danger)
+                        .lineLimit(2)
+                        .accessibilityIdentifier("session-run-failed")
+                default:
+                    if let notice {
+                        Text(notice.displayText)
                             .font(Theme.sans(11))
-                            .foregroundStyle(Theme.danger)
-                            .lineLimit(2)
-                            .accessibilityIdentifier("session-run-failed")
-                    default:
-                        if let notice {
-                            Text(notice.displayText)
-                                .font(Theme.sans(11))
+                            .foregroundStyle(Theme.textFaint)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .accessibilityIdentifier("session-notice")
+                        Button {
+                            dismissedNotice = (chat.id, notice.at)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9, weight: .semibold))
                                 .foregroundStyle(Theme.textFaint)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                                .accessibilityIdentifier("session-notice")
-                            Button {
-                                dismissedNotice = (chat.id, notice.at)
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 9, weight: .semibold))
-                                    .foregroundStyle(Theme.textFaint)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dismiss")
-                            .accessibilityIdentifier("session-notice-dismiss")
-                        } else {
-                            EmptyView()
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Dismiss")
+                        .accessibilityIdentifier("session-notice-dismiss")
+                    } else {
+                        EmptyView()
                     }
                 }
             }
-            .modifier(StatusCapsule(active: showing))
-            .contentShape(Capsule())
-            .onTapGesture { if progress != nil { showingProgress = true } }
-            .accessibilityElement(children: progress != nil ? .combine : .contain)
-            .accessibilityAddTraits(progress != nil ? .isButton : [])
-            .accessibilityHint(progress != nil ? "Shows the turn's steps" : "")
-            .accessibilityIdentifier(progress != nil ? "run-progress" : "")
-            .popover(
-                isPresented: Binding(
-                    get: { showingProgress && progress != nil }, set: { showingProgress = $0 })
-            ) {
-                if let progress { RunProgressCard(progress: progress) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, 16)  // the capsule on the composer's edge, its text on the composer's
         }
+        .modifier(StatusCapsule(active: showing))
+        .contentShape(Capsule())
+        .onTapGesture { if progress != nil { showingProgress = true } }
+        .accessibilityElement(children: progress != nil ? .combine : .contain)
+        .accessibilityAddTraits(progress != nil ? .isButton : [])
+        .accessibilityHint(progress != nil ? "Shows the turn's steps" : "")
+        .accessibilityIdentifier(progress != nil ? "run-progress" : "")
+        .popover(
+            isPresented: Binding(
+                get: { showingProgress && progress != nil }, set: { showingProgress = $0 })
+        ) {
+            if let progress { RunProgressCard(progress: progress) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 16)  // the capsule on the composer's edge, its text on the composer's
     }
 
     /// The chat's extension notice the strip shows at `now`: live and not
@@ -1963,6 +1890,127 @@ struct StatusCapsule: ViewModifier {
         } else {
             content
                 .frame(height: 28)
+        }
+    }
+}
+
+/// Isolated Duo Vertical Bar workspace action buttons so toggling left/right
+/// panels or changing `needs` counts only updates these buttons instead of
+/// re-evaluating `SessionView.body` or recreating the rail's `AnyView`.
+private struct DuoWorkspaceVerticalRailActionsView<MenuContent: View>: View {
+    @Environment(AppModel.self) private var model
+    let bot: Bot
+    let shell: TabletShellController
+    @ViewBuilder var menuContent: MenuContent
+
+    var body: some View {
+        let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
+        let isOpen = shell.isRightPanelOpen
+        let target = shell.rightDetailTarget
+        let historyActive = isOpen && target == .history(botId: bot.id)
+        let detailOpenForBot = isOpen && target?.botId == bot.id
+
+        DuoVerticalRailIconButton(
+            symbol: "sidebar.trailing",
+            label: detailOpenForBot ? "Hide Details" : "Show Details",
+            value: needs > 0 ? WorkspaceChatText.needsYou(needs) : "",
+            active: detailOpenForBot,
+            badgeCount: !detailOpenForBot ? needs : 0,
+            identifier: "workspace-board",
+            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
+        ) {
+            if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
+                shell.closeRightDetail()
+            } else {
+                shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
+            }
+        }
+        DuoVerticalRailIconButton(
+            symbol: "magnifyingglass",
+            label: "Search History",
+            active: historyActive,
+            identifier: "workspace-history",
+            shortcut: KeyboardShortcut("f", modifiers: [.command, .shift])
+        ) {
+            shell.toggleRightDetail(.history(botId: bot.id))
+        }
+        DuoVerticalRailMenuButton(label: "Workspace menu", identifier: "workspace-menu") {
+            menuContent
+        }
+    }
+}
+
+/// Isolated iPad frameless workspace floating controls so toggling sidebar or
+/// right detail panels never invalidates `SessionView.body`.
+private struct FramelessWorkspaceControlsView<MenuContent: View>: View {
+    let bot: Bot
+    let shell: TabletShellController
+    @ViewBuilder var menuContent: MenuContent
+
+    var body: some View {
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                CanvasHeaderSidebarSlot(shell: shell)
+                Spacer(minLength: 0)
+                HStack(spacing: 2) {
+                    TabletWorkspaceHeaderTrailingView(bot: bot, shell: shell) {
+                        menuContent
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .glassEffect(.regular.interactive(), in: Capsule())
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tablet-workspace-controls")
+    }
+}
+
+/// Isolated trailing workspace header controls so observing `shell.isRightPanelOpen`
+/// and `shell.rightDetailTarget` stays out of `SessionView.body`.
+private struct TabletWorkspaceHeaderTrailingView<MenuContent: View>: View {
+    @Environment(AppModel.self) private var model
+    let bot: Bot
+    let shell: TabletShellController
+    @ViewBuilder var menuContent: MenuContent
+
+    var body: some View {
+        let needs = model.data?.needsYouCount(botId: bot.id) ?? 0
+        let isOpen = shell.isRightPanelOpen
+        let target = shell.rightDetailTarget
+        let historyActive = isOpen && target == .history(botId: bot.id)
+        let detailOpenForBot = isOpen && target?.botId == bot.id
+
+        CanvasHeaderIconButton(
+            symbol: "magnifyingglass",
+            label: "Search History",
+            active: historyActive,
+            identifier: "workspace-history",
+            shortcut: KeyboardShortcut("f", modifiers: [.command, .shift])
+        ) {
+            shell.toggleRightDetail(.history(botId: bot.id))
+        }
+        CanvasHeaderIconButton(
+            symbol: "sidebar.trailing",
+            label: detailOpenForBot ? "Hide Details" : "Show Details",
+            value: needs > 0 ? WorkspaceChatText.needsYou(needs) : "",
+            active: detailOpenForBot,
+            showAttentionDot: !detailOpenForBot && needs > 0,
+            identifier: "workspace-board",
+            shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
+        ) {
+            if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
+                shell.closeRightDetail()
+            } else {
+                shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
+            }
+        }
+        CanvasHeaderMenuButton(label: "Workspace menu", identifier: "workspace-menu") {
+            menuContent
         }
     }
 }

@@ -35,6 +35,7 @@ struct ProgressRing: View {
     var total = 0
     var size: CGFloat = 15
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
 
     /// Once round and a rest (motion.rs `RING_ORBIT`).
     static let period: Double = 1.6
@@ -64,8 +65,9 @@ struct ProgressRing: View {
     private var moving: Bool { state == .running || state == .stopping }
 
     var body: some View {
-        TimelineView(.animation(paused: !moving || reduceMotion)) { timeline in
-            let phase = moving && !reduceMotion ? timeline.date.timeIntervalSinceReferenceDate / Self.period : 0
+        let paused = !moving || reduceMotion || pauseSpinnerAnimations
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
+            let phase = !paused ? timeline.date.timeIntervalSinceReferenceDate / Self.period : 0
             Canvas { context, canvas in
                 draw(&context, canvas, phase: phase)
             }

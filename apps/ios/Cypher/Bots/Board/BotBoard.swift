@@ -51,6 +51,7 @@ struct BotBoard: View {
         let close = close ?? { dismiss() }
         NavigationStack(path: $path) {
             BotPageView(botId: botId, page: initial)
+                .id(initial)
                 .environment(\.rightPanelIsSubpage, false)
                 .toolbar {
                     if !hostedInGlassPanel {
@@ -70,6 +71,11 @@ struct BotBoard: View {
                     BotThreadPage(chatId: $0.chatId)
                         .environment(\.rightPanelIsSubpage, true)
                 }
+        }
+        .onChange(of: initial) { _, _ in
+            if !path.isEmpty {
+                path = NavigationPath()
+            }
         }
         .environment(\.openBotChat, openChat)
         .environment(\.rightPanelClose, hostedInGlassPanel ? RightPanelCloseAction(perform: close) : nil)

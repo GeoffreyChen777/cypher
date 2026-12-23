@@ -35,38 +35,15 @@ struct SubagentsAccessory: View {
     @State private var pendingChild: SubagentPanelEntry?
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { _ in
-            let entries = model.subagents(for: parent, store: store, now: nowMs())
-            let counts = SubagentProjection.counts(entries)
-            if counts.total > 0 {
-                Button {
-                    showDetails = true
-                } label: {
-                    HStack(spacing: 5) {
-                        if counts.running > 0 {
-                            MiniSpinner()
-                        } else {
-                            Image(systemName: counts.lead.symbol).foregroundStyle(counts.lead.color)
-                        }
-                        Text(counts.compact)
-                            .lineLimit(1).truncationMode(.tail)
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .font(Theme.sans(11, weight: .medium))
-                    .foregroundStyle(Theme.textMuted)
-                    .modifier(StatusCapsule(interactive: true))
-                    // The capsule is 28pt; the tap target stays 44.
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+        let initialEntries = model.subagents(for: parent, store: store, now: nowMs())
+        let needsTick = initialEntries.contains { $0.status == .running || $0.status == .starting }
+        Group {
+            if needsTick {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    accessoryButton(entries: model.subagents(for: parent, store: store, now: nowMs()))
                 }
-                .buttonStyle(.plain)
-                // Hugs its label, so the status strip beside it keeps the
-                // rest of the row (the progress bar's room).
-                .modifier(HuggingWidth(maxWidth: maxWidth))
-                .accessibilityIdentifier("subagents-trigger")
-                .accessibilityLabel("Subagents: \(counts.summary)")
-                .accessibilityHint("Show progress and open child sessions")
+            } else {
+                accessoryButton(entries: initialEntries)
             }
         }
         .sheet(
@@ -94,6 +71,41 @@ struct SubagentsAccessory: View {
             }
         }
         .onDisappear { showDetails = false }
+    }
+
+    @ViewBuilder
+    private func accessoryButton(entries: [SubagentPanelEntry]) -> some View {
+        let counts = SubagentProjection.counts(entries)
+        if counts.total > 0 {
+            Button {
+                showDetails = true
+            } label: {
+                HStack(spacing: 5) {
+                    if counts.running > 0 {
+                        MiniSpinner()
+                    } else {
+                        Image(systemName: counts.lead.symbol).foregroundStyle(counts.lead.color)
+                    }
+                    Text(counts.compact)
+                        .lineLimit(1).truncationMode(.tail)
+                    Image(systemName: "chevron.up")
+                        .font(.system(size: 8, weight: .semibold))
+                }
+                .font(Theme.sans(11, weight: .medium))
+                .foregroundStyle(Theme.textMuted)
+                .modifier(StatusCapsule(interactive: true))
+                // The capsule is 28pt; the tap target stays 44.
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            // Hugs its label, so the status strip beside it keeps the
+            // rest of the row (the progress bar's room).
+            .modifier(HuggingWidth(maxWidth: maxWidth))
+            .accessibilityIdentifier("subagents-trigger")
+            .accessibilityLabel("Subagents: \(counts.summary)")
+            .accessibilityHint("Show progress and open child sessions")
+        }
     }
 }
 

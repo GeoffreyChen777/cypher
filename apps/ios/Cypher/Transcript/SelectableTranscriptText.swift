@@ -715,11 +715,13 @@ final class TranscriptSelectionCoordinator: NSObject, UITextViewDelegate {
             let offered = offered ?? natural
             width = max(1, wraps ? min(offered, natural) : natural)
         }
-        if let height = heights[width] { return CGSize(width: width, height: height) }
+        let cacheKey = (width * 2).rounded() / 2
+        if let height = heights[cacheKey] { return CGSize(width: width, height: height) }
         let height = ceil(TranscriptTextMeasurer.shared.height(of: displayed, width: width))
-        // A rotation or split view brings a few widths; never a lot of them.
-        if heights.count >= 8 { heights.removeAll() }
-        heights[width] = height
+        // Keep enough resting widths (docked, tucked, right-open, portrait, landscape)
+        // without wiping the cache during transient resizes.
+        if heights.count >= 24 { heights.removeAll(keepingCapacity: true) }
+        heights[cacheKey] = height
         return CGSize(width: width, height: height)
     }
 

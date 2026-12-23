@@ -74,7 +74,7 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
                 emptyProjectsState
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 8) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         if snapshot.cards.isEmpty && archived.isEmpty {
                             filteredOrSearchEmptyState(options: options)
                         } else {
@@ -202,7 +202,7 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
                 showDevice: showDevice)
 
             if hasBody {
-                VStack(alignment: .leading, spacing: 1) {
+                LazyVStack(alignment: .leading, spacing: 1) {
                     if flat {
                         let chats = card.allChats
                         let statusSlot = chats.contains { model.indicator(for: $0) != .idle }
