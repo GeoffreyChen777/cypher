@@ -2,8 +2,35 @@
 // status glyphs, error and input chips (transcript.rs row renderers).
 
 import SwiftUI
+import os
 
 // MARK: - User bubble (transcript.rs:1671)
+
+/// Caches a user bubble's parsed attachments and styled `NSAttributedString`
+/// so parent re-renders never rebuild `Mentions.inlineRuns` or `TranscriptTextStyle.inline`.
+@MainActor
+private final class UserBubbleTextMemo {
+    private var lastRaw: String?
+    private var lastParsed = ParsedUserMessage(text: "", attachments: [])
+    private var lastAttributed = NSAttributedString()
+
+    func resolve(_ raw: String) -> (parsed: ParsedUserMessage, attributed: NSAttributedString) {
+        if lastRaw == raw {
+            return (lastParsed, lastAttributed)
+        }
+        let parsed = parseUserMessageImages(raw)
+        let attributed: NSAttributedString =
+            if parsed.text.isEmpty {
+                NSAttributedString()
+            } else {
+                TranscriptTextStyle.inline(Mentions.inlineRuns(parsed.text))
+            }
+        lastRaw = raw
+        lastParsed = parsed
+        lastAttributed = attributed
+        return (parsed, attributed)
+    }
+}
 
 struct UserBubble: View {
     @Environment(\.commentDrafts) private var commentDrafts
@@ -16,12 +43,14 @@ struct UserBubble: View {
     var comments: [MessageComment] = []
     /// The chat's host device — where attachment files live (read-back key).
     var deviceId = ""
+    @State private var memo = UserBubbleTextMemo()
 
     var body: some View {
         // Attachment refs ride the message text (message-attachments.ts
         // transport); split them out and render thumbnails above the bubble,
         // exactly like the desktop's user rows.
-        let parsed = parseUserMessageImages(text)
+        let resolved = memo.resolve(text)
+        let parsed = resolved.parsed
         VStack(alignment: .trailing, spacing: 4) {
             if isSteer {
                 Label("Steer", systemImage: "arrow.turn.down.right")
@@ -51,7 +80,7 @@ struct UserBubble: View {
                         UserComments(comments: comments)
                     }
                     if !parsed.text.isEmpty {
-                        bubble(parsed.text)
+                        bubble(resolved.attributed)
                     }
                 }
             }
@@ -60,27 +89,24 @@ struct UserBubble: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
 
-    private func bubble(_ text: String) -> some View {
-        SelectableTranscriptText(
-            attributed: TranscriptTextStyle.inline(
-                Mentions.inlineRuns(text)), hugsContent: true
-        )
-        .environment(\.commentDrafts, pending ? nil : commentDrafts)
-        .padding(.horizontal, 16)
-        // Optical centering for the native text line box: move
-        // the text up 1pt while preserving the bubble's height.
-        .padding(.top, 9)
-        .padding(.bottom, 11)
-        .background(
-            Theme.userBubble.opacity(isSteer ? 0.55 : 1),
-            in: RoundedRectangle(cornerRadius: Theme.bubbleRadius)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.bubbleRadius)
-                .strokeBorder(isSteer ? Theme.border : .clear, lineWidth: 1)
-                .allowsHitTesting(false)
-        }
-        .frame(maxWidth: TranscriptView.maxContentWidth * 0.8, alignment: .trailing)
+    private func bubble(_ attributed: NSAttributedString) -> some View {
+        SelectableTranscriptText(attributed: attributed, hugsContent: true)
+            .environment(\.commentDrafts, pending ? nil : commentDrafts)
+            .padding(.horizontal, 16)
+            // Optical centering for the native text line box: move
+            // the text up 1pt while preserving the bubble's height.
+            .padding(.top, 9)
+            .padding(.bottom, 11)
+            .background(
+                Theme.userBubble.opacity(isSteer ? 0.55 : 1),
+                in: RoundedRectangle(cornerRadius: Theme.bubbleRadius)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: Theme.bubbleRadius)
+                    .strokeBorder(isSteer ? Theme.border : .clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .frame(maxWidth: TranscriptView.maxContentWidth * 0.8, alignment: .trailing)
     }
 }
 
@@ -532,16 +558,25 @@ enum SummaryHeaderMetrics {
         return String(value).count
     }
 
+    private static let iconWidthCache = OSAllocatedUnfairLock(initialState: [String: CGFloat]())
+
     static func singleIconWidth(iconId: String, isOutcome: Bool) -> CGFloat {
         if isOutcome {
             return iconSize
         }
+        if let cached = iconWidthCache.withLock({ $0[iconId] }) {
+            return cached
+        }
         let symbol = ToolCatalogue.shared.icon(iconId).sfSymbol
         let config = UIImage.SymbolConfiguration(pointSize: sfSymbolPointSize, weight: .regular)
+        let measured: CGFloat
         if let width = UIImage(systemName: symbol, withConfiguration: config)?.size.width {
-            return max(iconSize, ceil(width))
+            measured = max(iconSize, ceil(width))
+        } else {
+            measured = fallbackIconWidth
         }
-        return fallbackIconWidth
+        iconWidthCache.withLock { $0[iconId] = measured }
+        return measured
     }
 
     static func itemWidth(_ item: ToolSummaryItem) -> CGFloat {
@@ -1127,29 +1162,43 @@ struct ToolStatusIcon: View {
 
 /// The desktop's rotating status arc (`loaders::status_arc`), shared by
 /// `ToolStatusIcon` and live `ThoughtHeaderToggle` capsules (held still under
-/// Reduce Motion).
+/// Reduce Motion). Drawn in `Canvas` to avoid per-frame SVG path parsing.
 struct RunningArcGlyph: View {
     var size: CGFloat = 12
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
+        let paused = reduceMotion || pauseSpinnerAnimations
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let turns =
-                reduceMotion ? 0 : timeline.date.timeIntervalSinceReferenceDate / ToolStatusIcon.spinPeriod
-            ZStack {
-                stroked(StatusGlyph(track: true), Theme.textMuted).opacity(0.25)
-                stroked(StatusGlyph(data: "M8 2.5a5.5 5.5 0 0 1 5.5 5.5"), Theme.textMuted)
+                paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / ToolStatusIcon.spinPeriod
+            let startDeg = (turns.truncatingRemainder(dividingBy: 1) * 360) - 90
+            Canvas { context, canvas in
+                let side = min(canvas.width, canvas.height)
+                let strokeWidth = 1.6 * side / 16
+                let radius = (5.5 / 16) * side
+                guard radius > 0 else { return }
+                let center = CGPoint(x: canvas.width / 2, y: canvas.height / 2)
+                let style = StrokeStyle(lineWidth: strokeWidth, lineCap: .round, lineJoin: .round)
+
+                var track = Path()
+                track.addEllipse(
+                    in: CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
+                context.stroke(track, with: .color(Theme.textMuted.opacity(0.25)), style: style)
+
+                var arc = Path()
+                arc.addArc(
+                    center: center,
+                    radius: radius,
+                    startAngle: .degrees(startDeg),
+                    endAngle: .degrees(startDeg + 90),
+                    clockwise: false)
+                context.stroke(arc, with: .color(Theme.textMuted), style: style)
             }
-            .rotationEffect(.degrees(turns.truncatingRemainder(dividingBy: 1) * 360))
         }
         .frame(width: size, height: size)
-    }
-
-    private func stroked(_ glyph: StatusGlyph, _ color: Color) -> some View {
-        glyph
-            .stroke(color, style: StrokeStyle(lineWidth: 1.6 * size / 16, lineCap: .round, lineJoin: .round))
-            .frame(width: size, height: size)
     }
 }
 

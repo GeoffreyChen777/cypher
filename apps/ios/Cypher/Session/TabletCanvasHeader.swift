@@ -36,9 +36,8 @@ struct TabletCanvasHeader<Title: View, Trailing: View>: View {
                     )
                     .glassEffect(.regular.interactive(), in: Circle())
                 }
-                if !usesVerticalRail, shell.showsSidebarToggle {
-                    CanvasHeaderSidebarToggleButton(shell: shell)
-                        .glassEffect(.regular.interactive(), in: Circle())
+                if !usesVerticalRail {
+                    CanvasHeaderSidebarSlot(shell: shell)
                 }
                 if let onReturnToParent {
                     CanvasHeaderIconButton(
@@ -270,11 +269,22 @@ struct DuoVerticalRailMenuButton<MenuContent: View>: View {
     }
 }
 
+/// Isolates `shell.showsSidebarToggle` observation from `TabletCanvasHeader`.
+struct CanvasHeaderSidebarSlot: View {
+    let shell: TabletShellController
+
+    var body: some View {
+        if shell.showsSidebarToggle {
+            CanvasHeaderSidebarToggleButton(shell: shell)
+                .glassEffect(.regular.interactive(), in: Circle())
+        }
+    }
+}
+
 /// Leading sidebar toggle styled for `TabletCanvasHeader`. Shown only when the
 /// left sidebar is not docked (`shell.showsSidebarToggle`).
 struct CanvasHeaderSidebarToggleButton: View {
     let shell: TabletShellController
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         CanvasHeaderIconButton(
@@ -283,9 +293,7 @@ struct CanvasHeaderSidebarToggleButton: View {
             active: shell.isLeftSidebarDrawer,
             identifier: "sidebar-toggle"
         ) {
-            withAnimation(reduceMotion ? nil : Motion.resize) {
-                shell.toggleLeftSidebar()
-            }
+            shell.toggleLeftSidebar()
         }
     }
 }

@@ -31,69 +31,83 @@ enum GradientSpin {
 }
 
 /// 3×3 working indicator for the status strip (cell 2.5, arrow-up wave).
+/// Drawn directly in `Canvas` so animation frames never diff SwiftUI
+/// `VStack`/`HStack`/`ForEach` subgraphs.
 struct WorkingSpinner: View {
     var cellSize: CGFloat = 2.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
 
-    var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
-            grid(time: t)
+    private static let distances: [[Double]] = (0..<3).map { row in
+        (0..<3).map { col in
+            let dx = Double(col - 1)
+            let dy = Double(2 - row)
+            return (dx * dx + dy * dy).squareRoot() / 2.5
         }
     }
 
-    private func grid(time: Double) -> some View {
-        VStack(spacing: cellSize * 0.8) {
-            ForEach(0..<3, id: \.self) { row in
-                HStack(spacing: cellSize * 0.8) {
-                    ForEach(0..<3, id: \.self) { col in
-                        let dx = Double(col - 1)
-                        let dy = Double(2 - row)  // distance from bottom-center
-                        let dist = (dx * dx + dy * dy).squareRoot() / 2.5
-                        Rectangle()
-                            .fill(GradientSpin.rowTints[row])
-                            .frame(width: cellSize, height: cellSize)
-                            .opacity(GradientSpin.opacity(phase: time - dist))
+    var body: some View {
+        let gap = cellSize * 0.8
+        let side = cellSize * 3 + gap * 2
+        let paused = reduceMotion || pauseSpinnerAnimations
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
+            let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
+            Canvas { context, _ in
+                for row in 0..<3 {
+                    let color = GradientSpin.rowTints[row]
+                    let y = CGFloat(row) * (cellSize + gap)
+                    for col in 0..<3 {
+                        let x = CGFloat(col) * (cellSize + gap)
+                        let alpha = GradientSpin.opacity(phase: t - Self.distances[row][col])
+                        context.fill(
+                            Path(CGRect(x: x, y: y, width: cellSize, height: cellSize)),
+                            with: .color(color.opacity(alpha)))
                     }
                 }
             }
         }
+        .frame(width: side, height: side)
     }
 }
 
 /// 2×3 mini spinner — cells snake clockwise around the perimeter ring
 /// (loaders.rs mini_gradient_spinner). Used in session rows / tabs.
+/// Drawn directly in `Canvas` so idle working indicators avoid per-frame
+/// SwiftUI AttributeGraph & tuple-metadata churn.
 struct MiniSpinner: View {
     var cellSize: CGFloat = 2.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
 
-    // Perimeter order for a 2-wide × 3-tall grid, clockwise.
-    private static let ring: [(row: Int, col: Int)] = [
-        (0, 0), (0, 1), (1, 1), (2, 1), (2, 0), (1, 0),
+    // Perimeter phase offsets for a 2-wide × 3-tall grid, clockwise.
+    private static let phases: [[Double]] = [
+        [0.0 / 6.0, 1.0 / 6.0],
+        [5.0 / 6.0, 2.0 / 6.0],
+        [4.0 / 6.0, 3.0 / 6.0],
     ]
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
-            grid(time: t)
-        }
-    }
-
-    private func grid(time: Double) -> some View {
-        VStack(spacing: cellSize * 0.8) {
-            ForEach(0..<3, id: \.self) { row in
-                HStack(spacing: cellSize * 0.8) {
-                    ForEach(0..<2, id: \.self) { col in
-                        let ix = Self.ring.firstIndex { $0 == (row, col) } ?? 0
-                        let phase = Double(ix) / Double(Self.ring.count)
-                        Rectangle()
-                            .fill(GradientSpin.rowTints[row])
-                            .frame(width: cellSize, height: cellSize)
-                            .opacity(GradientSpin.opacity(phase: time - phase))
+        let gap = cellSize * 0.8
+        let width = cellSize * 2 + gap
+        let height = cellSize * 3 + gap * 2
+        let paused = reduceMotion || pauseSpinnerAnimations
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
+            let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
+            Canvas { context, _ in
+                for row in 0..<3 {
+                    let color = GradientSpin.rowTints[row]
+                    let y = CGFloat(row) * (cellSize + gap)
+                    for col in 0..<2 {
+                        let x = CGFloat(col) * (cellSize + gap)
+                        let alpha = GradientSpin.opacity(phase: t - Self.phases[row][col])
+                        context.fill(
+                            Path(CGRect(x: x, y: y, width: cellSize, height: cellSize)),
+                            with: .color(color.opacity(alpha)))
                     }
                 }
             }
         }
+        .frame(width: width, height: height)
     }
 }
 
@@ -102,23 +116,34 @@ struct MiniSpinner: View {
 struct CypherPulse: View {
     var cellSize: CGFloat = 6
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { timeline in
-            let t = timeline.date.timeIntervalSinceReferenceDate
-            HStack(spacing: cellSize / 2) {
-                ForEach(0..<5, id: \.self) { ix in
-                    let phase = (t / Motion.cypherPulsePeriod - Double(ix) * (0.15 / 2.4))
+        let gap = cellSize / 2
+        let width = cellSize * 5 + gap * 4
+        let paused = reduceMotion || pauseSpinnerAnimations
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
+            let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate
+            Canvas { context, _ in
+                let baseColor = Theme.text
+                let corner = cellSize * 0.25
+                for ix in 0..<5 {
+                    let raw = (t / Motion.cypherPulsePeriod - Double(ix) * (0.15 / 2.4))
                         .truncatingRemainder(dividingBy: 1)
+                    let phase = raw < 0 ? raw + 1 : raw
                     let wave = (1 - cos(phase * 2 * .pi)) / 2
-                    RoundedRectangle(cornerRadius: cellSize * 0.25)
-                        .fill(Theme.text)
-                        .frame(width: cellSize, height: cellSize)
-                        .opacity(0.08 + 0.92 * wave)
-                        .scaleEffect(0.9 + 0.1 * wave)
+                    let scale = CGFloat(0.9 + 0.1 * wave)
+                    let scaled = cellSize * scale
+                    let inset = (cellSize - scaled) / 2
+                    let x = CGFloat(ix) * (cellSize + gap) + inset
+                    let rect = CGRect(x: x, y: inset, width: scaled, height: scaled)
+                    context.fill(
+                        Path(roundedRect: rect, cornerRadius: corner * scale),
+                        with: .color(baseColor.opacity(0.08 + 0.92 * wave)))
                 }
             }
         }
+        .frame(width: width, height: cellSize)
     }
 }
 

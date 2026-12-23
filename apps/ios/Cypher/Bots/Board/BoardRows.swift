@@ -215,14 +215,33 @@ struct WorkRow: View {
 
 // MARK: - Markdown
 
+/// Caches parsed markdown blocks for `BotMarkdown` so re-renders inside the
+/// Right Detail Panel never re-parse unchanged markdown on the main thread.
+@MainActor
+private final class BotMarkdownMemo {
+    private var lastText: String?
+    private var lastBlocks: [TopBlock] = []
+
+    func parse(_ text: String) -> [TopBlock] {
+        if lastText == text {
+            return lastBlocks
+        }
+        let blocks = MarkdownParser.parse(text)
+        lastText = text
+        lastBlocks = blocks
+        return blocks
+    }
+}
+
 /// Agent-written markdown (a request, a summary, a step note, a result) in
 /// the transcript's blocks, at a page's reading size.
 struct BotMarkdown: View {
     let text: String
     var cacheKey = "bot-md"
+    @State private var memo = BotMarkdownMemo()
 
     var body: some View {
-        let blocks = MarkdownParser.parse(text)
+        let blocks = memo.parse(text)
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { ix, top in
                 MarkdownBlockView(block: top.block, cacheKey: "\(cacheKey)/\(ix)")

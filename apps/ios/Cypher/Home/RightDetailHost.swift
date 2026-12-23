@@ -31,24 +31,24 @@ extension TabletChatOpenAction {
 }
 
 /// Unified Right Detail Panel host mounted inside `TabletShellView`'s right zone.
+/// Receives its active `target` and `inspectorContent` snapshots from
+/// `TabletShellView` so closing the right panel keeps its content intact while
+/// sliding offscreen (instead of flashing blank on frame 0).
 struct RightDetailHost: View {
     @Environment(AppModel.self) private var model
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let shell: TabletShellController
-    let inspector: DetailInspector
+    let target: RightDetailTarget?
+    let inspectorContent: AnyView?
     let onOpenRoute: (Route) -> Void
 
     var body: some View {
         ZStack {
-            if let target = shell.rightDetailTarget {
+            if let target {
                 targetContent(for: target)
-                    .transition(.opacity)
-            } else if let content = inspector.content {
-                content
-                    .transition(.opacity)
+            } else if let inspectorContent {
+                inspectorContent
             }
         }
-        .animation(reduceMotion ? nil : Motion.fadeQuick, value: shell.rightDetailTarget?.id)
     }
 
     @ViewBuilder
@@ -64,7 +64,9 @@ struct RightDetailHost: View {
                 },
                 close: closeRightDetail
             )
-            .id(target.id)
+            // Keep one warm NavigationStack per workspace so switching sidebar
+            // items swaps the page content without recreating UINavigationController.
+            .id("bot-board:\(botId)")
             .environment(\.openBotChat, { chatId in openChat(chatId, activeBotId: botId) })
             .environment(\.openBotPage, { nextPage in openPage(nextPage, botId: botId) })
             .environment(
@@ -142,9 +144,7 @@ struct RightDetailHost: View {
 
     private func openPage(_ page: BotPage, botId: String) {
         let effectivePage = normalizedPage(page, botId: botId)
-        withAnimation(reduceMotion ? nil : Motion.resize) {
-            shell.openRightDetail(.botPage(botId: botId, page: effectivePage))
-        }
+        shell.openRightDetail(.botPage(botId: botId, page: effectivePage))
     }
 
     private func handleHistoryJump(_ jump: TopicJump, bot: Bot) {
@@ -155,9 +155,7 @@ struct RightDetailHost: View {
             }
         } else {
             let entryId = jump.entryId.isEmpty ? nil : jump.entryId
-            withAnimation(reduceMotion ? nil : Motion.resize) {
-                shell.openRightDetail(.botPage(botId: bot.id, page: .topic(jump.segmentId, entryId: entryId)))
-            }
+            shell.openRightDetail(.botPage(botId: bot.id, page: .topic(jump.segmentId, entryId: entryId)))
         }
     }
 
@@ -176,9 +174,7 @@ struct RightDetailHost: View {
             closeRightDetail()
             onOpenRoute(.bot(botId))
         case .openInRightPanel(let target):
-            withAnimation(reduceMotion ? nil : Motion.resize) {
-                shell.openRightDetail(target)
-            }
+            shell.openRightDetail(target)
         case .openSessionInCanvas(let id):
             closeRightDetail()
             onOpenRoute(.chat(id))
@@ -186,9 +182,7 @@ struct RightDetailHost: View {
     }
 
     private func closeRightDetail() {
-        withAnimation(reduceMotion ? nil : Motion.resize) {
-            shell.closeRightDetail()
-        }
+        shell.closeRightDetail()
     }
 }
 
