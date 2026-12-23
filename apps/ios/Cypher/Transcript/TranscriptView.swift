@@ -120,33 +120,32 @@ struct TranscriptView: View {
                         TopicLeadView(lead: topicLead)
                     }
                     let lastEntryId = allRows.last?.entryId
+                    let lastRowId = rows.last?.id
                     // Set before the reveal that re-renders this body.
                     let revealAnchor = scroll.revealAnchorId
                     ForEach(rows) { row in
+                        let isLast = row.id == lastRowId
                         rowView(
                             row, lastEntryId: lastEntryId, earlierRounds: earlierRoundCount,
                             revealAnchor: revealAnchor
-                        ).id(row.id)
-                    }
-                    Color.clear.frame(height: 44)  // bottom pad clears the fade + floating status strip
-                        .id(BottomPadAnchor.bottom)
-                        // The pad's on-screen frame is the one bottom-position
-                        // reading the keyboard can't distort (see correctPin).
-                        .onGeometryChange(for: CGFloat.self) {
-                            $0.frame(in: .global).maxY
-                        } action: { [scroll, padOwner] new in
-                            scroll.padGlobalMaxY = new
-                            scroll.padOwner = padOwner
-                            correctPin()
-                        }
-                        // Clear stale pad coordinates when LazyVStack unrealizes the
-                        // pad (e.g. width narrowing shoves it below the viewport), so
-                        // correctPin never compares against an old on-screen maxY.
-                        .onDisappear { [scroll, padOwner] in
-                            if scroll.padOwner == padOwner {
-                                scroll.padGlobalMaxY = 0
+                        )
+                        // Fold the 44pt bottom pad into the last ForEach row so
+                        // `scrollTo(lastRowId, anchor: .bottom)` ALWAYS resolves
+                        // (even if narrowing pushes it past LazyVStack's window)
+                        // and lands flush on the pad's bottom (`err == 0`) with
+                        // zero 44pt drop-and-snap bounce, while keeping a uniform
+                        // view type so streaming new rows never recreate the row.
+                        .padding(.bottom, isLast ? 44 : 0)
+                        .overlay(alignment: .bottom) {
+                            if isLast {
+                                bottomPadProbe
                             }
                         }
+                        .id(row.id)
+                    }
+                    if rows.isEmpty {
+                        bottomPadProbe
+                    }
                 }
                 .scrollTargetLayout()
                 .frame(maxWidth: Self.maxContentWidth)
@@ -492,6 +491,27 @@ struct TranscriptView: View {
         }
     }
 
+    /// Bottom 44pt geometry probe attached to the last row (or directly when
+    /// empty) so `correctPin` measures the true pad bottom while `scrollTo`
+    /// targeting `lastRowId` includes the pad atomically.
+    private var bottomPadProbe: some View {
+        Color.clear
+            .frame(height: 44)
+            .allowsHitTesting(false)
+            .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .global).maxY
+            } action: { [scroll, padOwner] new in
+                scroll.padGlobalMaxY = new
+                scroll.padOwner = padOwner
+                correctPin()
+            }
+            .onDisappear { [scroll, padOwner] in
+                if scroll.padOwner == padOwner {
+                    scroll.padGlobalMaxY = 0
+                }
+            }
+    }
+
     /// One trailing correction, invalidated by the next touch or view exit.
     /// Re-checking the gate on wake also handles geometry that arrives after
     /// the idle phase callback, without clamping an unfinished rubber-band.
@@ -649,22 +669,23 @@ struct TranscriptView: View {
         scroll.widthAnchorId = anchorId
 
         if wasPinned {
-            if padFrame != nil {
-                // Target the realized bottom pad directly so its bottom lands
-                // flush on `insetTopGlobalY` (`err == 0`) instead of parking
-                // `lastId` 44pt too low and bouncing back up on the settle tick.
-                scrollPosition.scrollTo(id: BottomPadAnchor.bottom, anchor: .bottom)
-                scrollProxy.scrollTo(BottomPadAnchor.bottom, anchor: .bottom)
-            } else if let lastId = shown.last?.id {
+            if let lastId = shown.last?.id {
+                // Release any prior concrete `y` or stale id in `scrollPosition`,
+                // then target the last ForEach row directly. Because the 44pt
+                // bottom pad lives inside `lastId`, `scrollProxy.scrollTo` always
+                // resolves even when narrowing pushes the tail below LazyVStack's
+                // realization window and lands flush on `insetTopGlobalY` (`err == 0`)
+                // on frame 0 without overshooting like `edge: .bottom`.
+                scrollPosition = ScrollPosition(idType: String.self)
                 scrollPosition.scrollTo(id: lastId, anchor: .bottom)
                 scrollProxy.scrollTo(lastId, anchor: .bottom)
             }
             widthReflowTask = Task { @MainActor in
-                // Wait one layout cycle before reading pad/scrollY so we never
-                // mix a stale pre-scrollTo `scrollY` with a fresh `padFrame`.
-                try? await Task.sleep(for: .milliseconds(64))
+                // Check after 1 display frame (16ms) so late row-height changes
+                // converge invisibly without a multi-frame stall.
+                try? await Task.sleep(for: .milliseconds(16))
                 var cleanTicks = 0
-                for _ in 0..<8 {
+                for _ in 0..<12 {
                     guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
                     guard scroll.pinned, !scroll.userScrolling, !scroll.keyboardTransitioning else { break }
                     if !scroll.motion.isMoving {
@@ -675,10 +696,10 @@ struct TranscriptView: View {
                                 if cleanTicks >= 2 { break }
                             } else {
                                 cleanTicks = 0
-                                if abs(error) > 200 {
-                                    scrollPosition.scrollTo(id: BottomPadAnchor.bottom, anchor: .bottom)
-                                    scrollProxy.scrollTo(BottomPadAnchor.bottom, anchor: .bottom)
-                                    try? await Task.sleep(for: .milliseconds(64))
+                                if abs(error) > 200, let lastId = transcriptRows().last?.id {
+                                    scrollPosition.scrollTo(id: lastId, anchor: .bottom)
+                                    scrollProxy.scrollTo(lastId, anchor: .bottom)
+                                    try? await Task.sleep(for: .milliseconds(24))
                                     continue
                                 }
                                 scrollPosition.scrollTo(y: max(0, scroll.scrollY + error))
@@ -687,11 +708,11 @@ struct TranscriptView: View {
                             cleanTicks = 0
                             scrollPosition.scrollTo(id: lastId, anchor: .bottom)
                             scrollProxy.scrollTo(lastId, anchor: .bottom)
-                            try? await Task.sleep(for: .milliseconds(64))
+                            try? await Task.sleep(for: .milliseconds(24))
                             continue
                         }
                     }
-                    try? await Task.sleep(for: .milliseconds(40))
+                    try? await Task.sleep(for: .milliseconds(24))
                 }
                 guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
                 scroll.widthReflowUntil = 0
@@ -1224,13 +1245,6 @@ struct TranscriptView: View {
             }
         }
     }
-}
-
-/// Distinct non-String scroll target id for the 44pt bottom pad so pinned
-/// width reflows land directly on the pad bottom without colliding with row
-/// String ids in `onScrollTargetVisibilityChange`.
-private enum BottomPadAnchor: Hashable {
-    case bottom
 }
 
 /// Combined `contentSize.height` and quantized reading width so width-change

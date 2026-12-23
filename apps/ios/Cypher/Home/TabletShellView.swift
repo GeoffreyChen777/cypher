@@ -422,14 +422,16 @@ struct HorizontalSlideEffect: GeometryEffect {
     }
 }
 
-/// Render-only horizontal glide for the center canvas.
+/// Scoped GPU horizontal glide `GeometryEffect` for the center canvas.
 ///
-/// Keeps the underlying `NavigationStack` / UIKit view stationary at its resting
-/// frame (zero `UIView.transform`, exact hit-testing, and never colliding with
-/// Duo's trailing Vertical Bar safe area during transitions) while gliding the
-/// rendered layer smoothly from `animatedCenter` to `targetCenter` via GPU
-/// `.visualEffect`.
-struct CanvasCenterGlideModifier: ViewModifier, Animatable {
+/// Keeps the underlying `NavigationStack` / UIKit view rooted at its exact
+/// resting slot `[dockedLeft .. containerWidth - dockedRight - railClearance]`
+/// (`ProjectionTransform.identity` at rest, exact hit-testing, and `maxX`
+/// strictly `< containerWidth` throughout `openLeft` so UIKit never transiently
+/// attaches/detaches Duo's 84pt trailing Vertical Bar safe area) while smoothly
+/// interpolating `animatedCenter` inside `.animation(_:body:)` from the prior
+/// visual center to `targetCenter` without any frame-0 snap or blank gap.
+struct CanvasCenterGlideEffect: GeometryEffect {
     var animatedCenter: CGFloat
     let targetCenter: CGFloat
 
@@ -440,11 +442,8 @@ struct CanvasCenterGlideModifier: ViewModifier, Animatable {
 
     var visualDelta: CGFloat { animatedCenter - targetCenter }
 
-    func body(content: Content) -> some View {
-        let delta = visualDelta
-        content.visualEffect { view, _ in
-            view.offset(x: delta)
-        }
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        ProjectionTransform(CGAffineTransform(translationX: visualDelta, y: 0))
     }
 }
 
@@ -549,14 +548,13 @@ struct TabletShellView<
                 // UIKit scroll views from double-applying horizontal safe-area
                 // insets during a horizontal slide transform.
                 // Layer 0: Center canvas. Width and resting slot snap ONCE per
-                // panel toggle (zero per-frame TextKit reflow) while the
-                // rendered layer glides smoothly from its prior visual center
-                // via GPU-only `.visualEffect` (`CanvasCenterGlideModifier`).
-                // Keeping the underlying `NavigationStack` stationary inside
-                // `[0 .. containerWidth - railClearance]` prevents UIKit from
-                // transiently attaching/detaching Duo's 84pt trailing Vertical
-                // Bar safe area (which otherwise caused a 2-pass width pulse
-                // and transcript scroll bounce at animation completion).
+                // panel toggle (zero per-frame TextKit reflow) while
+                // `CanvasCenterGlideEffect` (`GeometryEffect`) smoothly glides
+                // the canvas from its prior visual center to `delta == 0` at
+                // rest. Leaving `railClearance` (`1pt`) on Duo when the right
+                // panel is closed keeps `maxX < containerWidth` throughout
+                // `openLeft` so `UINavigationController` never triggers a
+                // 2-pass `567 -> 483 -> 567` safe-area width bounce at settle.
                 let railClearance: CGFloat = (hasVerticalRail && !metrics.isRightVisible) ? 1 : 0
                 canvas
                     .frame(
@@ -567,7 +565,7 @@ struct TabletShellView<
                     .padding(.leading, metrics.canvasOffsetX)
                     .animation(panelAnimation) {
                         $0.modifier(
-                            CanvasCenterGlideModifier(
+                            CanvasCenterGlideEffect(
                                 animatedCenter: metrics.canvasCenterShift,
                                 targetCenter: metrics.canvasCenterShift))
                     }
