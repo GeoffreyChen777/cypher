@@ -456,9 +456,11 @@ struct TabletShellView<
     /// backdrop completely when resting hidden without tearing down the view).
     @State private var leftHiddenSettled = false
     @State private var leftSettleTask: Task<Void, Never>?
-    /// Keeps a closing drawer above the fading scrim until its slide-out ends.
-    @State private var leftClosingAsDrawer = false
-    @State private var rightClosingAsDrawer = false
+    /// Remembers whether each side panel was last presented as a drawer so the
+    /// very first frame of a drawer dismissal stays above the fading scrim (and
+    /// keeps the docked backdrop off) before `.onChange` runs.
+    @State private var leftWasDrawer = false
+    @State private var rightWasDrawer = false
     @State private var rightSettleTask: Task<Void, Never>?
 
     private var panelAnimation: Animation? {
@@ -478,9 +480,12 @@ struct TabletShellView<
                 containerSize: proxy.size,
                 layout: layout,
                 hasRightPanelContent: hasRightPanelContent,
-                hasVerticalRail: hasVerticalRail)
-            let leftAboveScrim = metrics.isLeftDrawer || (!metrics.isLeftVisible && leftClosingAsDrawer)
-            let rightAboveScrim = metrics.isRightDrawer || (!metrics.isRightVisible && rightClosingAsDrawer)
+                hasVerticalRail: hasVerticalRail,
+                leadingOcclusion: occlusionInsets.leading)
+            let leftAboveScrim = metrics.isLeftDrawer || (!metrics.isLeftVisible && leftWasDrawer)
+            let rightAboveScrim = metrics.isRightDrawer || (!metrics.isRightVisible && rightWasDrawer)
+            let effectiveRightPresentation: ShellPanelPresentation =
+                metrics.isRightDrawer ? .drawer : (metrics.isRightVisible ? .docked : .hidden)
 
             ZStack(alignment: .topLeading) {
                 // Layer 0: Center canvas. Width snaps ONCE per panel toggle (zero
@@ -510,7 +515,7 @@ struct TabletShellView<
                 // Never destroyed/recreated on toggle; glides via GPU transform only.
                 let showsBackdrop =
                     metrics.isLeftDocked
-                    || (!metrics.isLeftVisible && !leftHiddenSettled && !leftClosingAsDrawer)
+                    || (!metrics.isLeftVisible && !leftHiddenSettled && !leftWasDrawer)
                 leftSidebar(width: metrics.leftWidth, showsBackdrop: showsBackdrop)
                     .padding(.top, inset)
                     .padding(.bottom, inset)
@@ -549,9 +554,8 @@ struct TabletShellView<
             .onChange(of: layout.leftPresentation, initial: true) { old, next in
                 handleLeftPresentationChange(from: old, to: next)
             }
-            .onChange(of: metrics.isRightVisible) { wasVisible, isVisible in
-                handleRightVisibilityChange(
-                    wasVisible: wasVisible, isVisible: isVisible, wasDrawer: layout.tier == .portraitOverlay)
+            .onChange(of: effectiveRightPresentation, initial: true) { old, next in
+                handleRightPresentationChange(from: old, to: next)
             }
         }
         .padding(.top, occlusionInsets.top)
@@ -581,38 +585,40 @@ struct TabletShellView<
         leftSettleTask?.cancel()
         if next != .hidden {
             leftHiddenSettled = false
-            leftClosingAsDrawer = false
+            leftWasDrawer = (next == .drawer)
             return
         }
         if !animateLayout || reduceMotion {
             leftHiddenSettled = true
-            leftClosingAsDrawer = false
+            leftWasDrawer = false
             return
         }
-        leftClosingAsDrawer = (old == .drawer)
+        leftWasDrawer = (old == .drawer)
         leftSettleTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(270))
             guard !Task.isCancelled else { return }
             leftHiddenSettled = true
-            leftClosingAsDrawer = false
+            leftWasDrawer = false
         }
     }
 
-    private func handleRightVisibilityChange(wasVisible: Bool, isVisible: Bool, wasDrawer: Bool) {
+    private func handleRightPresentationChange(
+        from old: ShellPanelPresentation, to next: ShellPanelPresentation
+    ) {
         rightSettleTask?.cancel()
-        if isVisible {
-            rightClosingAsDrawer = false
+        if next != .hidden {
+            rightWasDrawer = (next == .drawer)
             return
         }
-        guard wasVisible, wasDrawer, animateLayout, !reduceMotion else {
-            rightClosingAsDrawer = false
+        guard old == .drawer, animateLayout, !reduceMotion else {
+            rightWasDrawer = false
             return
         }
-        rightClosingAsDrawer = true
+        rightWasDrawer = true
         rightSettleTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(270))
             guard !Task.isCancelled else { return }
-            rightClosingAsDrawer = false
+            rightWasDrawer = false
         }
     }
 

@@ -364,7 +364,8 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
         containerSize: CGSize,
         layout: AdaptiveShellState,
         hasRightPanelContent: Bool,
-        hasVerticalRail: Bool
+        hasVerticalRail: Bool,
+        leadingOcclusion: CGFloat = 0
     ) -> TabletShellLayoutMetrics {
         let width = max(0, containerSize.width)
         let height = max(0, containerSize.height)
@@ -386,7 +387,7 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
         let dockedLeftSlot = isLeftDocked ? (inset + leftWidth + gap) : 0
         let dockedRightSlot = isRightDocked ? (rightCanvasGap + rightWidth + rightTrailingInset) : 0
         let canvasWidth = max(0, width - dockedLeftSlot - dockedRightSlot)
-        let leftOffsetX = isLeftVisible ? inset : -(leftWidth + inset + 24)
+        let leftOffsetX = isLeftVisible ? inset : -(leftWidth + inset + max(0, leadingOcclusion) + 24)
 
         return TabletShellLayoutMetrics(
             containerWidth: width,

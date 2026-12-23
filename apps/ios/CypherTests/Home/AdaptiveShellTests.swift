@@ -783,6 +783,16 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(portraitLeft.canvasOffsetX, 0)
         XCTAssertTrue(portraitLeft.isLeftDrawer)
         XCTAssertTrue(portraitLeft.showsScrim)
+
+        // Leading occlusion (e.g. rotated Duo rail) pushes the hidden left sidebar fully offscreen.
+        portrait.closeLeftDrawer()
+        let portraitLeadingRail = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            layout: portrait,
+            hasRightPanelContent: false,
+            hasVerticalRail: true,
+            leadingOcclusion: 60)
+        XCTAssertLessThan(portraitLeadingRail.leftOffsetX, -(portraitLeadingRail.leftWidth + 60))
     }
 
     @MainActor
