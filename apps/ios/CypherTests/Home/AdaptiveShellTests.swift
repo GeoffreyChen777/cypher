@@ -850,4 +850,13 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(transform.m31, -155)
         XCTAssertEqual(transform.m32, 0)
     }
+
+    func testCanvasCenterGlideModifierInterpolatesDeltaToZeroAtRest() {
+        var glide = CanvasCenterGlideModifier(animatedCenter: 0, targetCenter: 150)
+        XCTAssertEqual(glide.visualDelta, -150)
+        glide.animatableData = 75
+        XCTAssertEqual(glide.visualDelta, -75)
+        glide.animatableData = 150
+        XCTAssertEqual(glide.visualDelta, 0)
+    }
 }

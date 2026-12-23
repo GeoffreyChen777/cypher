@@ -129,6 +129,7 @@ struct TranscriptView: View {
                         ).id(row.id)
                     }
                     Color.clear.frame(height: 44)  // bottom pad clears the fade + floating status strip
+                        .id(BottomPadAnchor.bottom)
                         // The pad's on-screen frame is the one bottom-position
                         // reading the keyboard can't distort (see correctPin).
                         .onGeometryChange(for: CGFloat.self) {
@@ -648,9 +649,13 @@ struct TranscriptView: View {
         scroll.widthAnchorId = anchorId
 
         if wasPinned {
-            if let lastId = shown.last?.id {
-                // Update `scrollPosition` first so any prior concrete `y` offset
-                // is released before `scrollProxy` lands on `lastId`.
+            if padFrame != nil {
+                // Target the realized bottom pad directly so its bottom lands
+                // flush on `insetTopGlobalY` (`err == 0`) instead of parking
+                // `lastId` 44pt too low and bouncing back up on the settle tick.
+                scrollPosition.scrollTo(id: BottomPadAnchor.bottom, anchor: .bottom)
+                scrollProxy.scrollTo(BottomPadAnchor.bottom, anchor: .bottom)
+            } else if let lastId = shown.last?.id {
                 scrollPosition.scrollTo(id: lastId, anchor: .bottom)
                 scrollProxy.scrollTo(lastId, anchor: .bottom)
             }
@@ -671,10 +676,8 @@ struct TranscriptView: View {
                             } else {
                                 cleanTicks = 0
                                 if abs(error) > 200 {
-                                    if let lastId = transcriptRows().last?.id {
-                                        scrollPosition.scrollTo(id: lastId, anchor: .bottom)
-                                        scrollProxy.scrollTo(lastId, anchor: .bottom)
-                                    }
+                                    scrollPosition.scrollTo(id: BottomPadAnchor.bottom, anchor: .bottom)
+                                    scrollProxy.scrollTo(BottomPadAnchor.bottom, anchor: .bottom)
                                     try? await Task.sleep(for: .milliseconds(64))
                                     continue
                                 }
@@ -1221,6 +1224,13 @@ struct TranscriptView: View {
             }
         }
     }
+}
+
+/// Distinct non-String scroll target id for the 44pt bottom pad so pinned
+/// width reflows land directly on the pad bottom without colliding with row
+/// String ids in `onScrollTargetVisibilityChange`.
+private enum BottomPadAnchor: Hashable {
+    case bottom
 }
 
 /// Combined `contentSize.height` and quantized reading width so width-change

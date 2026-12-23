@@ -422,6 +422,32 @@ struct HorizontalSlideEffect: GeometryEffect {
     }
 }
 
+/// Render-only horizontal glide for the center canvas.
+///
+/// Keeps the underlying `NavigationStack` / UIKit view stationary at its resting
+/// frame (zero `UIView.transform`, exact hit-testing, and never colliding with
+/// Duo's trailing Vertical Bar safe area during transitions) while gliding the
+/// rendered layer smoothly from `animatedCenter` to `targetCenter` via GPU
+/// `.visualEffect`.
+struct CanvasCenterGlideModifier: ViewModifier, Animatable {
+    var animatedCenter: CGFloat
+    let targetCenter: CGFloat
+
+    var animatableData: CGFloat {
+        get { animatedCenter }
+        set { animatedCenter = newValue }
+    }
+
+    var visualDelta: CGFloat { animatedCenter - targetCenter }
+
+    func body(content: Content) -> some View {
+        let delta = visualDelta
+        content.visualEffect { view, _ in
+            view.offset(x: delta)
+        }
+    }
+}
+
 /// Leading toolbar button on tablet tiers that toggles the left sidebar
 /// (collapses/restores when docked; opens/closes the slide-over drawer when
 /// hidden or auto-tucked).
@@ -522,12 +548,30 @@ struct TabletShellView<
                 // occlusions, so `.ignoresSafeArea(edges: .horizontal)` prevents
                 // UIKit scroll views from double-applying horizontal safe-area
                 // insets during a horizontal slide transform.
+                // Layer 0: Center canvas. Width and resting slot snap ONCE per
+                // panel toggle (zero per-frame TextKit reflow) while the
+                // rendered layer glides smoothly from its prior visual center
+                // via GPU-only `.visualEffect` (`CanvasCenterGlideModifier`).
+                // Keeping the underlying `NavigationStack` stationary inside
+                // `[0 .. containerWidth - railClearance]` prevents UIKit from
+                // transiently attaching/detaching Duo's 84pt trailing Vertical
+                // Bar safe area (which otherwise caused a 2-pass width pulse
+                // and transcript scroll bounce at animation completion).
+                let railClearance: CGFloat = (hasVerticalRail && !metrics.isRightVisible) ? 1 : 0
                 canvas
-                    .ignoresSafeArea(edges: .horizontal)
-                    .frame(width: metrics.canvasWidth, height: metrics.containerHeight)
+                    .frame(
+                        width: max(0, metrics.canvasWidth - railClearance),
+                        height: metrics.containerHeight
+                    )
                     .clipped()
-                    .animation(panelAnimation) { $0.modifier(HorizontalSlideEffect(x: metrics.canvasCenterShift)) }
-                    .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .top)
+                    .padding(.leading, metrics.canvasOffsetX)
+                    .animation(panelAnimation) {
+                        $0.modifier(
+                            CanvasCenterGlideModifier(
+                                animatedCenter: metrics.canvasCenterShift,
+                                targetCenter: metrics.canvasCenterShift))
+                    }
+                    .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .topLeading)
                     .clipped()
                     .zIndex(0)
 
