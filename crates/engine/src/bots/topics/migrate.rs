@@ -281,6 +281,7 @@ impl Bots {
                 } else {
                     progress.to.clone()
                 }),
+                worktree_path: None,
             })
             .collect();
         for batch in rows.chunks(ROWS_PER_BATCH) {

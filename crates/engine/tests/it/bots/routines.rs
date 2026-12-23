@@ -167,9 +167,11 @@ fn routine_def(id: &str, bot: &Bot, prompt: &str, schedule: Schedule) -> BotRout
         enabled: true,
         write_notes: false,
         work_directly: false,
+        topic_chat_id: None,
         created_at: 0,
         updated_at: 0,
         run_requested_at: None,
+        last_seen_run_at: None,
         thread_chat_id: None,
         manual_chat_id: None,
         worktree_path: None,
@@ -1441,6 +1443,7 @@ async fn the_workspace_chat_runs_deletes_and_stops_what_the_owner_could() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     core.workspace
         .put_record(

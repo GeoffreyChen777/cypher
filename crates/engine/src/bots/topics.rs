@@ -347,6 +347,7 @@ impl Bots {
             seal: None,
             prev: None,
             next: None,
+            worktree_path: None,
         }
     }
 

@@ -272,6 +272,67 @@ impl RpcClient {
         serde_json::from_value(value).map_err(|e| RpcError::BadParams(e.to_string()))
     }
 
+    async fn call_targeted<Req: serde::Serialize, Res: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        request: &Req,
+        target_device_id: Option<&str>,
+    ) -> Result<Res, RpcError> {
+        let mut params = serde_json::to_value(request)
+            .map_err(|e| RpcError::BadParams(format!("serialize params: {e}")))?;
+        if let Some(target) = target_device_id.filter(|id| !id.trim().is_empty())
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert(
+                "targetDeviceId".into(),
+                serde_json::Value::String(target.into()),
+            );
+        }
+        self.call_as(method, params).await
+    }
+
+    /// Open a new parallel topic in a workspace on its host device.
+    pub async fn open_workspace_topic(
+        &self,
+        request: &cypher_proto::OpenWorkspaceTopicRequest,
+        target_device_id: Option<&str>,
+    ) -> Result<cypher_proto::OpenWorkspaceTopicReply, RpcError> {
+        self.call_targeted(
+            crate::methods::OPEN_WORKSPACE_TOPIC,
+            request,
+            target_device_id,
+        )
+        .await
+    }
+
+    /// Archive (close) one open topic of a workspace on its host device.
+    pub async fn archive_workspace_topic(
+        &self,
+        request: &cypher_proto::ArchiveWorkspaceTopicRequest,
+        target_device_id: Option<&str>,
+    ) -> Result<cypher_proto::ArchiveWorkspaceTopicReply, RpcError> {
+        self.call_targeted(
+            crate::methods::ARCHIVE_WORKSPACE_TOPIC,
+            request,
+            target_device_id,
+        )
+        .await
+    }
+
+    /// Focus one open topic of a workspace on its host device (`Bot.chatId`).
+    pub async fn focus_workspace_topic(
+        &self,
+        request: &cypher_proto::FocusWorkspaceTopicRequest,
+        target_device_id: Option<&str>,
+    ) -> Result<cypher_proto::FocusWorkspaceTopicReply, RpcError> {
+        self.call_targeted(
+            crate::methods::FOCUS_WORKSPACE_TOPIC,
+            request,
+            target_device_id,
+        )
+        .await
+    }
+
     /// Streaming request: items arrive on the receiver; it closes when the server sends
     /// `{done}` or `{err}`, or the connection drops. Dropping the receiver cancels the
     /// stream server-side (the reader notices the dead channel and sends `{id, cancel}`).

@@ -85,6 +85,11 @@ pub struct BotSegment {
     /// Set when it starts closing: the topic after it (a resumed rollover reuses it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+    /// Linked worktree path created by the host when this topic's direct
+    /// project work needed isolation from another open topic writing to the
+    /// same checkout. Host-written only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
 }
 
 impl BotSegment {

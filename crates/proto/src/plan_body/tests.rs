@@ -48,6 +48,7 @@ fn work(instruction: &str, steps: Vec<WorkStep>) -> BotWork {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     }
 }
 

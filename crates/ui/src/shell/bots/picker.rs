@@ -1051,6 +1051,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         state.bot_records = BotRecords {
             work: vec![work],
@@ -1179,6 +1180,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         let records = BotRecords {
             work: vec![

@@ -917,6 +917,7 @@ impl Bots {
             proposed_level: Some(proposed_level),
             level_quote,
             applied_level: None,
+            last_seen_at: None,
         };
         // The row keeps previews; what they cut goes to the chat doc first
         // (docs/design/plan-body.md §4), so no device sees a row whose body

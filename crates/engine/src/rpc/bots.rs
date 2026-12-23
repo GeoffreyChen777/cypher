@@ -318,8 +318,11 @@ impl EngineRpc {
                     &routine.id.clone(),
                     &routine,
                     Fields::ExceptClearing {
-                        drop: &[p::BotRoutine::HOST_FIELDS, &["runRequestedAt", "runNote"]]
-                            .concat(),
+                        drop: &[
+                            p::BotRoutine::HOST_FIELDS,
+                            p::BotRoutine::OWNER_CONTROL_FIELDS,
+                        ]
+                        .concat(),
                         clear: p::BotRoutine::OWNER_OPTIONAL_FIELDS,
                     },
                 )

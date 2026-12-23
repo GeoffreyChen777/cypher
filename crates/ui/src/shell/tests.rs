@@ -2450,6 +2450,7 @@ fn a_cut_plans_page_shows_the_preview_until_its_body_arrives(cx: &mut gpui::Test
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     state.update(vcx, |s, cx| {
         s.connection = ConnectionStatus::Ready;
@@ -2667,6 +2668,7 @@ fn needs_you_counts_records_and_worker_questions_across_bots() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     let records = cypher_proto::BotRecords {
         work: vec![

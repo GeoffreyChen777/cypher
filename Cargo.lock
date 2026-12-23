@@ -1942,6 +1942,7 @@ dependencies = [
  "cypher-doc",
  "cypher-env",
  "cypher-net",
+ "cypher-proto",
  "cypher-secrets",
  "cypher-trust",
  "futures",

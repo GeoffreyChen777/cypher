@@ -1027,6 +1027,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         }
     }
 

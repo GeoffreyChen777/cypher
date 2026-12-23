@@ -683,6 +683,7 @@ mod tests {
             seal: None,
             prev: None,
             next: None,
+            worktree_path: None,
         }
     }
 
@@ -826,6 +827,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
             steered: Vec::new(),
         };
         let mut undone = decision("d1", 5);

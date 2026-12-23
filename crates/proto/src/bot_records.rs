@@ -531,6 +531,12 @@ pub struct BotWork {
     /// workspace-write, what its sessions were started with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_level: Option<SandboxLevel>,
+    /// Owner-written: when the owner last opened/acknowledged this finished
+    /// work item (epoch ms). Compared against `ended_at` (else `created_at`)
+    /// so just-finished unread work stays on its topic's child spine until
+    /// seen on any device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<i64>,
 }
 
 /// The most of the owner's words a proposal's level cites.
@@ -538,8 +544,13 @@ pub const LEVEL_QUOTE_MAX: usize = LINE_MAX;
 
 impl BotWork {
     /// The fields only an owner device writes.
-    pub const OWNER_FIELDS: &'static [&'static str] =
-        &["decision", "stopRequestedAt", "timeAddedMinutes", "level"];
+    pub const OWNER_FIELDS: &'static [&'static str] = &[
+        "decision",
+        "stopRequestedAt",
+        "timeAddedMinutes",
+        "level",
+        "lastSeenAt",
+    ];
 
     /// The level the plan runs at: the owner's choice, else what it was
     /// proposed at, else (rows from before levels) workspace-write.
@@ -704,6 +715,26 @@ impl BotWork {
     /// Awaiting the owner's approval: proposed, and nobody decided yet.
     pub fn awaiting_approval(&self) -> bool {
         self.state == WorkState::Proposed && self.decision.is_none()
+    }
+
+    /// When a finished work item ended, falling back to `created_at` for
+    /// older rows that lack `ended_at`.
+    pub fn finished_at(&self) -> i64 {
+        self.ended_at.unwrap_or(self.created_at)
+    }
+
+    /// Whether a finished work item (`Done`, `Failed`, `Stopped`) has not yet
+    /// been seen/acknowledged by the owner (`last_seen_at`). Live and
+    /// cancelled plans never read as finished-unread.
+    pub fn is_unread(&self) -> bool {
+        if !matches!(
+            self.state,
+            WorkState::Done | WorkState::Failed | WorkState::Stopped
+        ) {
+            return false;
+        }
+        self.last_seen_at
+            .is_none_or(|seen| self.finished_at() > seen)
     }
 
     /// Every session the orchestration started, in step order.
@@ -1186,10 +1217,23 @@ impl RoutineTarget {
     }
 }
 
+/// Where a routine lives in the two-zone workspace hierarchy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RoutineScope {
+    /// Standing workspace-wide routine shown in the lower Workspace Base.
+    #[default]
+    Workspace,
+    /// Topic-scoped routine nested under an open topic's child spine
+    /// (`BotRoutine::topic_chat_id` is `Some`).
+    Topic,
+}
+
 /// A bot job run by hand or on a schedule, in the background. Scheduled runs reuse
 /// one standing session (`threadChatId`); each Run now gets a fresh one
-/// (`manualChatId`), kept until the next replaces it. Its output is posted
-/// in the bot chat either way.
+/// (`manualChatId`), kept until the next replaces it. Topic-scoped routines post
+/// into their topic; standing routines surface an unread dot in Workspace Base
+/// until opened.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotRoutine {
@@ -1224,6 +1268,11 @@ pub struct BotRoutine {
     /// Anything that asks for approval waits for the owner in Needs you.
     #[serde(default)]
     pub work_directly: bool,
+    /// Topic chat this routine is scoped to; `None` = standing workspace
+    /// routine in the lower Workspace Base, `Some(chat_id)` = topic-scoped
+    /// routine nested under that topic's child spine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_chat_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     /// Owner-written: run once now.
@@ -1235,6 +1284,11 @@ pub struct BotRoutine {
     /// repeats it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_note: Option<RunNote>,
+    /// Owner-written: when the owner last opened/read a standing routine's
+    /// finished run (epoch ms). Compared against `last_run`'s end time so a
+    /// finished run shows an unread dot until opened on any device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_run_at: Option<i64>,
     // Host-written (the bot's device for a workspace routine, the
     // project's for a project routine):
     /// The standing session scheduled runs reuse.
@@ -1306,8 +1360,39 @@ impl BotRoutine {
         })
     }
 
+    /// Whether this routine is scoped to a topic or stands at the workspace base.
+    pub fn scope(&self) -> RoutineScope {
+        if self
+            .topic_chat_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+        {
+            RoutineScope::Topic
+        } else {
+            RoutineScope::Workspace
+        }
+    }
+
+    /// Whether the routine's latest finished run (`Done` or `Failed`) has not
+    /// yet been seen by the owner (`last_seen_run_at`).
+    pub fn has_unread_run(&self) -> bool {
+        let Some(run) = &self.last_run else {
+            return false;
+        };
+        if !matches!(run.outcome, RunOutcome::Done | RunOutcome::Failed) {
+            return false;
+        }
+        let finished_at = run.ended_at.unwrap_or(run.at);
+        self.last_seen_run_at.is_none_or(|seen| finished_at > seen)
+    }
+
     /// The owner's optional fields: a save that leaves one out clears it.
-    pub const OWNER_OPTIONAL_FIELDS: &'static [&'static str] = &["model", "thinking", "fast"];
+    pub const OWNER_OPTIONAL_FIELDS: &'static [&'static str] =
+        &["model", "thinking", "fast", "topicChatId"];
+
+    /// Owner-written control/read-state fields that a definition save leaves alone.
+    pub const OWNER_CONTROL_FIELDS: &'static [&'static str] =
+        &["runRequestedAt", "runNote", "lastSeenRunAt"];
 
     /// The fields the host writes; everything else is the owner's.
     pub const HOST_FIELDS: &'static [&'static str] = &[
@@ -1322,6 +1407,12 @@ impl BotRoutine {
         self.name = clip(&self.name, TITLE_MAX);
         self.prompt = clip(&self.prompt, PROMPT_MAX);
         self.model = clip_opt(&self.model, MODEL_ID_MAX);
+        self.topic_chat_id = self
+            .topic_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
         if let Some(note) = &mut self.run_note {
             note.text = clip(&note.text, RUN_NOTE_MAX);
         }
@@ -1353,6 +1444,59 @@ impl BotRoutine {
         }
         self.schedule.validate()
     }
+}
+
+/// Shared parameter schema for the `save_routine` workspace tool and RPCs.
+/// Accepts snake_case (agent tool calls) as well as camelCase aliases for
+/// multi-word fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveRoutineParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub name: String,
+    pub prompt: String,
+    pub schedule: Schedule,
+    /// May write the workspace's memory (named for the notebook it replaced;
+    /// `write_memory` and `writeNotes` read the same).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "write_memory",
+        alias = "writeNotes"
+    )]
+    pub write_notes: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "workDirectly"
+    )]
+    pub work_directly: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Where it runs: a project's name or id; empty for this workspace;
+    /// left out, as before (a new routine runs in the workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// A thinking level; "" goes back to following the default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fast: Option<bool>,
+    /// Explicit topic chat id to scope this routine to (`""` clears it to
+    /// standing workspace scope).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        alias = "topicChatId"
+    )]
+    pub topic_chat_id: Option<String>,
+    /// Explicit scope override (`"topic"` or `"workspace"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<RoutineScope>,
 }
 
 fn yes() -> bool {
@@ -2100,6 +2244,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         work.clamp();
         let units = serde_json::to_string(&work).unwrap().encode_utf16().count();
@@ -2373,6 +2518,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         // The proposal as the engine stores it: nothing has run yet.
         let proposed = |detail: &str| {
@@ -2482,6 +2628,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         let before = work.clone();
         work.clamp();
@@ -2536,6 +2683,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         let states = |w: &BotWork| w.steps.iter().map(|s| s.state).collect::<Vec<_>>();
         use StepState::{Asking, Done, Failed, Pending, Running, Skipped};
@@ -2608,6 +2756,7 @@ mod tests {
             proposed_level: None,
             level_quote: None,
             applied_level: None,
+            last_seen_at: None,
         };
         records.work = vec![
             work("plan", WorkState::Proposed, vec![]),

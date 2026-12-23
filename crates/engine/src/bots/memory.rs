@@ -476,10 +476,12 @@ impl Bots {
                 .work_directly
                 .or(existing.as_ref().map(|r| r.work_directly))
                 .unwrap_or(false),
+            topic_chat_id: existing.as_ref().and_then(|r| r.topic_chat_id.clone()),
             created_at: existing.as_ref().map_or(now, |r| r.created_at),
             updated_at: now,
             run_requested_at: None,
             run_note: None,
+            last_seen_run_at: None,
             thread_chat_id: None,
             manual_chat_id: None,
             worktree_path: None,
@@ -503,7 +505,7 @@ impl Bots {
             &routine.id,
             &routine,
             Fields::ExceptClearing {
-                drop: &[BotRoutine::HOST_FIELDS, &["runRequestedAt", "runNote"]].concat(),
+                drop: &[BotRoutine::HOST_FIELDS, BotRoutine::OWNER_CONTROL_FIELDS].concat(),
                 clear: BotRoutine::OWNER_OPTIONAL_FIELDS,
             },
         )?;

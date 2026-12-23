@@ -1285,6 +1285,7 @@ async fn a_blocked_goal_in_a_plan_session_needs_the_owner() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     rig.core
         .workspace
