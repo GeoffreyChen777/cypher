@@ -65,6 +65,7 @@ pub fn controls_answering(
         steering: steer_rx,
         interrupt: token.clone(),
         host: RunHostContext::default(),
+        background_activity: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     (controls, steer_tx, token)
 }

@@ -3,6 +3,9 @@
 //! through a Node driver, the [`claude`] module) and a mock for tests and dev rigs.
 //! Protocol notes: docs/design/pi-rpc.md.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tokio::sync::{mpsc, oneshot};
@@ -274,6 +277,12 @@ pub struct RunControls {
     /// Host-side run context (chat identity + run profile). Non-serialized
     /// internal seam — see [`RunHostContext`].
     pub host: RunHostContext,
+    /// Run-level atomic flag toggled by the harness/driver while this run
+    /// holds un-persisted or in-flight background work (for example, an
+    /// in-memory background outbox in `agy-driver`) that makes evicting a
+    /// parked session unsafe. Created by the engine and shared with
+    /// `RunHandle`.
+    pub background_activity: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -331,6 +340,16 @@ pub trait Harness: Send + Sync {
     /// next driver starts.
     fn pending_fast_mode(&self, _chat_id: &str) -> Option<bool> {
         None
+    }
+    /// Whether `chat_id` currently has live harness-managed background
+    /// activity (such as detached `cmd &` shell process groups recorded in
+    /// the chat's pid file, or an in-memory driver background outbox) that
+    /// makes evicting its parked run unsafe.
+    ///
+    /// Called synchronously during warm-pool LRU and memory-pressure checks;
+    /// implementations must stay fast and non-blocking.
+    fn has_background_activity(&self, _chat_id: &str) -> bool {
+        false
     }
     /// Drop cached model/command discovery so the next probe reflects a
     /// changed agent config (Pi package enablement). No-op for harnesses

@@ -15,6 +15,7 @@ pub(super) fn start_side_chat(rpc: &EngineRpc, params: Value) -> Result<RpcReply
 
 pub(super) async fn send_side_chat(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     let p: SendSideChatParams = parse_params(params)?;
+    rpc.sessions.note_focused_chat(&p.side_chat_id);
     rpc.side_chats
         .send(&p.side_chat_id, p.request, p.message_id)
         .await

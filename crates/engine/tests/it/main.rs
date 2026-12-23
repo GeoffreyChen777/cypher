@@ -97,6 +97,7 @@ mod turns {
     mod goals;
     mod input_translation;
     mod lost_runs;
+    mod memory_pool;
     mod model_switch;
     mod projectless;
     mod queue_first_attachments;

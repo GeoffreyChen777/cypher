@@ -401,6 +401,7 @@ pub(crate) async fn collect_text(
             one_shot: true,
             ..Default::default()
         },
+        background_activity: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut stream = harness.run(request, controls).await?;
     let mut text = String::new();

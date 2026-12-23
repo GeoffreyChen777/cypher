@@ -941,6 +941,7 @@ pub async fn run_session(session: Session) {
         mut steering,
         interrupt,
         host,
+        background_activity: _,
     } = controls;
     let _host = host; // child env was already applied at spawn; kept for clarity
     let request_input = std::sync::Arc::new(request_input);

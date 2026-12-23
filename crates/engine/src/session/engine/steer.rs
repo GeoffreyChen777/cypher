@@ -56,16 +56,9 @@ impl SessionsEngine {
     ) -> Result<SteerOutcome, EngineError> {
         let target = lock(&self.inner.runs)
             .get(chat_id)
-            .filter(|h| h.steerable)
-            .map(|h| {
-                (
-                    h.run_id.clone(),
-                    h.steer_tx.clone(),
-                    h.routed_steers.clone(),
-                    h.launch.harness,
-                )
-            });
-        let Some((run_id, steer_tx, ledger, harness)) = target else {
+            .filter(|h| h.steerable && !h.evicting)
+            .map(|h| (h.run_id.clone(), h.launch.harness));
+        let Some((run_id, harness)) = target else {
             return Ok(SteerOutcome::NotSteerable);
         };
         // A table command the engine answers itself is answered here too,
@@ -100,10 +93,18 @@ impl SessionsEngine {
         // message, settled status]: the phantom "completed" flash).
         let effective =
             agent_prompt_for(harness, agent_prompt.clone()).unwrap_or_else(|| prompt.to_string());
-        let sent = {
-            let mut ledger = lock(&ledger);
+        let ledger = {
+            let mut runs = lock(&self.inner.runs);
+            let Some(h) = runs
+                .get_mut(chat_id)
+                .filter(|h| h.run_id == run_id && h.steerable && !h.evicting)
+            else {
+                return Ok(SteerOutcome::NotSteerable);
+            };
+            let ledger = h.routed_steers.clone();
+            let mut l = lock(&ledger);
             // Unstripped: an orphan re-dispatch strips for its own harness.
-            ledger.push_back(RoutedSteer {
+            l.push_back(RoutedSteer {
                 prompt: prompt.to_string(),
                 agent_prompt: agent_prompt.clone(),
                 attachments: attachments.clone(),
@@ -114,17 +115,21 @@ impl SessionsEngine {
                 message_id: message_id.clone(),
                 attachments,
             };
-            let ok = steer_tx.try_send(message).is_ok();
-            if !ok {
+            let ok = h.steer_tx.try_send(message).is_ok();
+            if ok {
+                h.parked_since = None;
+                h.provisional = false;
+            } else {
                 // Mailbox closed (runtime mid-teardown / non-steering
                 // harness): drop the exact entry we just added.
-                ledger.retain(|s| s.message_id != user_id);
+                l.retain(|s| s.message_id != user_id);
             }
-            ok
+            drop(l);
+            ok.then_some(ledger)
         };
-        if !sent {
+        let Some(ledger) = ledger else {
             return Ok(SteerOutcome::NotSteerable);
-        }
+        };
         let handle = self.doc_handle(chat_id)?;
         handle.write_user_prompt(&user_id, prompt, &comments, now_ms())?;
         // A routed steer is a turn too. Fired here (not only on the confirmed

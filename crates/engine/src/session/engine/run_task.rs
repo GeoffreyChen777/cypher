@@ -216,18 +216,17 @@ enum Flow {
     Retried,
 }
 
-/// PERSISTENT SESSION: a completed turn on a steerable harness parks instead
-/// of ending the run — the child and its steering mailbox stay warm, and the
-/// next user message (dispatch routes into a live run) starts the next turn
-/// with zero respawn/resume latency. A session parked this long with nobody
-/// coming back is reaped.
-const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
-
+/// Persistent sessions park between turns so follow-up prompts avoid respawn
+/// latency; idle grace is tiered per chat class ([`crate::session::memory_pool`])
+/// and bounded globally by the warm-pool LRU cap and OS memory-pressure eviction.
 /// The run's event sources, polled by [`RunLoop::next`].
 struct RunIo {
     stream: futures::stream::BoxStream<'static, Result<AgentEvent, cypher_harness::HarnessError>>,
     engine_rx: mpsc::UnboundedReceiver<AgentEvent>,
     cancel_rx: watch::Receiver<bool>,
+    /// Notifies a parked run whenever user focus or idle policy changes so it
+    /// immediately re-evaluates its tiered idle deadline.
+    focus_rx: watch::Receiver<Option<String>>,
     /// Liveness heartbeat: this loop RUNNING is proof the harness stream is
     /// open, so freshness must not depend on events arriving. Silent stretches
     /// are normal and UNBOUNDED — a long tool call, redacted thinking, an
@@ -269,11 +268,13 @@ struct RunLoop<'r> {
     /// signed-out runtime, a missing plugin) or died before it could start:
     /// the steers it took in are not re-dispatched ([`Self::finish`]).
     turn_began: bool,
-    /// `Some(when)` = parked idle since then (see [`SESSION_IDLE`]).
+    /// `Some(when)` = parked idle since then.
     idle_since: Option<tokio::time::Instant>,
-    /// How long this run may stay parked: [`SESSION_IDLE`], shorter for a
-    /// native Claude child chat (`NATIVE_CHILD_IDLE`).
+    /// Tiered idle grace for this run, refreshed on park and focus changes.
     idle_limit: std::time::Duration,
+    /// When the idle reaper defers (active background work or a racing steer),
+    /// wait at least until this instant before checking again (no busy-spin).
+    idle_defer_until: Option<tokio::time::Instant>,
     /// TURN-QUIESCE WATCHDOG: a harness that loses a turn's Done — the agent
     /// finished but its turn-end never arrives — strands Working forever: the
     /// live heartbeat keeps the row fresh, and there is no per-turn timeout by
@@ -381,6 +382,7 @@ pub(super) async fn drive_run(
         stream,
         engine_rx,
         cancel_rx,
+        focus_rx: inner.subscribe_focus(),
         live_heartbeat,
         progress_tick,
     };
@@ -439,11 +441,10 @@ impl<'r> RunLoop<'r> {
         resume_state: RunResumeState,
     ) -> Self {
         let quiesce = scope.inner.quiesce_windows();
-        let idle_limit = scope
-            .inner
-            .idle_limit(scope.chat_id, scope.harness_id, SESSION_IDLE);
+        let idle_limit = scope.inner.idle_limit(scope.chat_id, scope.harness_id);
         Self {
             idle_limit,
+            idle_defer_until: None,
             scope,
             doc,
             seg: Segment::new(doc, device_id),
@@ -493,12 +494,20 @@ impl<'r> RunLoop<'r> {
                 self.on_progress_tick();
                 Step::Continue
             }
-            // Idle reaper: a parked persistent session nobody returned to in
-            // 30 minutes releases its child. The turn was finalized at Done,
-            // so this end is clean — no aborted stamp.
-            _ = tokio::time::sleep_until(
-                self.idle_since.map(|at| at + self.idle_limit).unwrap_or_else(tokio::time::Instant::now)
-            ), if self.idle_since.is_some() => Step::End(self.reap_idle()),
+            // Focus or idle-policy change while parked: re-evaluate the tiered
+            // idle limit immediately (e.g. focused 12m -> unfocused 3m, or vice versa).
+            changed = io.focus_rx.changed(), if self.idle_since.is_some() => {
+                if changed.is_ok() {
+                    io.focus_rx.borrow_and_update();
+                    self.refresh_idle_limit();
+                }
+                Step::Continue
+            }
+            // Idle reaper: a parked persistent session past its tiered idle
+            // limit releases its child cleanly — no aborted stamp.
+            _ = tokio::time::sleep_until(self.idle_deadline()), if self.idle_since.is_some() => {
+                self.on_idle_timeout()
+            }
             Some(event) = io.engine_rx.recv() => Step::Event(event),
             next = io.stream.next() => self.on_stream_item(next),
             _ = tokio::time::sleep_until(self.seg.flush_at), if self.seg.dirty => {
@@ -506,8 +515,7 @@ impl<'r> RunLoop<'r> {
                 Step::Continue
             }
             _ = tokio::time::sleep_until(self.quiesce_deadline()), if self.quiesce_armed() => {
-                self.on_quiesce();
-                Step::Continue
+                self.on_quiesce()
             }
         }
     }
@@ -578,17 +586,49 @@ impl<'r> RunLoop<'r> {
             Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
     }
 
-    fn reap_idle(&self) -> SessionStatus {
-        let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
-        tracing::info!(chat = %chat_id, "reaping idle persistent session");
-        if let Some(token) = lock(&inner.runs)
-            .get(chat_id)
-            .filter(|h| h.run_id == self.scope.run_id)
-            .map(|h| h.interrupt_token.clone())
-        {
-            token.cancel();
+    fn idle_deadline(&self) -> tokio::time::Instant {
+        let base = self
+            .idle_since
+            .map(|at| at + self.idle_limit)
+            .unwrap_or_else(tokio::time::Instant::now);
+        match self.idle_defer_until {
+            Some(defer) => base.max(defer),
+            None => base,
         }
-        SessionStatus::Idle
+    }
+
+    fn refresh_idle_limit(&mut self) {
+        self.idle_limit = self
+            .scope
+            .inner
+            .idle_limit(self.scope.chat_id, self.scope.harness_id);
+    }
+
+    fn on_idle_timeout(&mut self) -> Step {
+        let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
+        if inner.has_background_activity(chat_id) {
+            let defer = self.idle_limit.clamp(
+                std::time::Duration::from_millis(200),
+                std::time::Duration::from_secs(5),
+            );
+            self.idle_defer_until = Some(tokio::time::Instant::now() + defer);
+            tracing::debug!(
+                chat = %chat_id,
+                defer_ms = defer.as_millis() as u64,
+                "deferring idle reap while background activity is active"
+            );
+            return Step::Continue;
+        }
+        let Some(token) = inner.try_begin_idle_reap(chat_id, self.scope.run_id) else {
+            // A steer or resume raced right ahead of the idle timer: back off
+            // briefly so the loop receives `Steered` without spinning.
+            self.idle_defer_until =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_millis(50));
+            return Step::Continue;
+        };
+        tracing::info!(chat = %chat_id, "reaping idle persistent session");
+        token.cancel();
+        Step::End(SessionStatus::Idle)
     }
 
     fn on_stream_item(
@@ -680,7 +720,7 @@ impl<'r> RunLoop<'r> {
             })
     }
 
-    fn on_quiesce(&mut self) {
+    fn on_quiesce(&mut self) -> Step {
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
         // The window actually applied and the silence actually measured: the
         // configured turn window alone misreported a self-turn park as a
@@ -705,8 +745,11 @@ impl<'r> RunLoop<'r> {
                 host.flush_chat_sync(chat_id);
             }
         }
-        self.park();
-        self.quiesced_turn = outstanding;
+        if self.park(outstanding) {
+            Step::End(SessionStatus::Idle)
+        } else {
+            Step::Continue
+        }
     }
 
     /// Process one event: projections, filters, the startup retry, steer
@@ -984,15 +1027,29 @@ impl<'r> RunLoop<'r> {
     }
 
     /// Park the turn: the persistent session idles with child and mailbox warm,
-    /// and the next entry starts empty.
-    fn park(&mut self) {
+    /// and the next entry starts empty. Returns `true` if the warm-pool LRU cap
+    /// immediately evicted this run (e.g., `CYPHER_MAX_PARKED_SESSIONS=0`).
+    fn park(&mut self, provisional: bool) -> bool {
         self.seg.reset(new_id());
         self.idle_since = Some(tokio::time::Instant::now());
+        self.idle_defer_until = None;
         self.self_continued_turn = false;
-        self.quiesced_turn = false;
+        self.quiesced_turn = provisional;
+        self.refresh_idle_limit();
         self.scope
             .inner
             .set_status(self.scope.chat_id, SessionStatus::Idle, false);
+        self.scope
+            .inner
+            .mark_parked(self.scope.chat_id, self.scope.run_id, provisional)
+    }
+
+    fn clear_park(&mut self) {
+        self.idle_since = None;
+        self.idle_defer_until = None;
+        self.scope
+            .inner
+            .clear_parked(self.scope.chat_id, self.scope.run_id);
     }
 
     /// Reopen a parked session for the event at hand: a fresh entry (the
@@ -1000,7 +1057,7 @@ impl<'r> RunLoop<'r> {
     /// and Working. `self_continued` picks the watchdog window the turn runs
     /// on from here.
     fn reopen(&mut self, self_continued: bool) {
-        self.idle_since = None;
+        self.clear_park();
         self.quiesced_turn = false;
         self.self_continued_turn = self_continued;
         self.seg.entry_id = new_id();
@@ -1080,12 +1137,12 @@ impl<'r> RunLoop<'r> {
         }
         match event {
             AgentEvent::Steered { .. } => {
-                self.idle_since = None;
+                self.clear_park();
                 inner.set_status(chat_id, SessionStatus::Working, true);
                 Gate::Pass
             }
             AgentEvent::Done { .. } => {
-                self.idle_since = None;
+                self.clear_park();
                 Gate::Pass
             }
             // A question with NO turn behind it (post-turn permission
@@ -1102,7 +1159,7 @@ impl<'r> RunLoop<'r> {
                     )
                 });
                 if live {
-                    self.idle_since = None;
+                    self.clear_park();
                     Gate::Pass
                 } else {
                     let resolver = lock(&inner.runs)
@@ -1223,7 +1280,9 @@ impl<'r> RunLoop<'r> {
             }
             // Resume-retry is strictly a first-turn concern.
             self.saw_session_started = true;
-            self.park();
+            if self.park(false) {
+                return DoneFlow::End(SessionStatus::Idle);
+            }
             return DoneFlow::Park;
         }
         DoneFlow::End(match status {

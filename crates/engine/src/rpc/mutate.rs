@@ -449,6 +449,7 @@ impl EngineRpc {
                 Ok(())
             }
             MutateParams::MarkChatSeen { chat_id, at } => {
+                self.sessions.note_focused_chat(&chat_id);
                 let at = at
                     .and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
                     .unwrap_or_else(chrono::Utc::now);

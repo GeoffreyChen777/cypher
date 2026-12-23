@@ -281,8 +281,8 @@ impl Harness for ClaudeHarness {
         {
             tracing::warn!(chat = %chat_id, error = %err, "could not write the live level file");
         }
-        if let Some((_, control)) = crate::lock(&self.live).get(chat_id) {
-            let _ = control.send(wire::level_frame(level));
+        if let Some(entry) = crate::lock(&self.live).get(chat_id) {
+            let _ = entry.control.send(wire::level_frame(level));
         }
         true
     }
@@ -291,7 +291,7 @@ impl Harness for ClaudeHarness {
     fn set_fast_mode(&self, chat_id: &str, enabled: bool) -> bool {
         let live = crate::lock(&self.live)
             .get(chat_id)
-            .map(|(_, control)| control.send(wire::fast_mode_frame(enabled)).is_ok())
+            .map(|entry| entry.control.send(wire::fast_mode_frame(enabled)).is_ok())
             .unwrap_or(false);
         if !live {
             crate::lock(&self.pending_fast).insert(chat_id.to_owned(), enabled);
@@ -300,6 +300,10 @@ impl Harness for ClaudeHarness {
     }
     fn pending_fast_mode(&self, chat_id: &str) -> Option<bool> {
         crate::lock(&self.pending_fast).get(chat_id).copied()
+    }
+    fn has_background_activity(&self, chat_id: &str) -> bool {
+        session::live_has_background_activity(&self.live, chat_id)
+            || reap::has_live_groups(&pid_file(&self.state_dir, Some(chat_id)))
     }
 
     async fn run(

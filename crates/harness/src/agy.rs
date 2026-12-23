@@ -570,10 +570,14 @@ impl Harness for AgyHarness {
         {
             tracing::warn!(chat = %chat_id, error = %err, "could not write the live level file");
         }
-        if let Some((_, control)) = crate::lock(&self.live).get(chat_id) {
-            let _ = control.send(crate::claude::wire::level_frame(level));
+        if let Some(entry) = crate::lock(&self.live).get(chat_id) {
+            let _ = entry.control.send(crate::claude::wire::level_frame(level));
         }
         true
+    }
+    fn has_background_activity(&self, chat_id: &str) -> bool {
+        session::live_has_background_activity(&self.live, chat_id)
+            || crate::claude::reap::has_live_groups(&self.pid_file(Some(chat_id)))
     }
 
     async fn run(

@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,7 +68,19 @@ type InputFn = Arc<
     >,
 >;
 
-pub(crate) type Live = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Value>)>>>;
+pub(crate) struct LiveEntry {
+    pub token: u64,
+    pub control: mpsc::UnboundedSender<Value>,
+    pub background_activity: Arc<AtomicBool>,
+}
+
+pub(crate) type Live = Arc<Mutex<HashMap<String, LiveEntry>>>;
+
+pub(crate) fn live_has_background_activity(live: &Live, chat_id: &str) -> bool {
+    crate::lock(live)
+        .get(chat_id)
+        .is_some_and(|entry| entry.background_activity.load(Ordering::Acquire))
+}
 
 pub(crate) struct Session {
     pub flavor: &'static Flavor,
@@ -495,6 +508,7 @@ pub(crate) async fn run_session(session: Session) {
         mut steering,
         interrupt,
         host,
+        background_activity,
     } = controls;
     let pgid = child.id();
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
@@ -515,7 +529,14 @@ pub(crate) async fn run_session(session: Session) {
     };
     let (control, writer) = spawn_writer(stdin);
     if let Some(chat) = host.chat_id.clone() {
-        crate::lock(&live).insert(chat, (live_token, control.clone()));
+        crate::lock(&live).insert(
+            chat,
+            LiveEntry {
+                token: live_token,
+                control: control.clone(),
+                background_activity: background_activity.clone(),
+            },
+        );
     }
     let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::Instant::now() + handshake_timeout;
@@ -701,7 +722,7 @@ async fn finish(
         let mut live = crate::lock(live);
         if live
             .get(chat)
-            .is_some_and(|(token, _)| *token == live_token)
+            .is_some_and(|entry| entry.token == live_token)
         {
             live.remove(chat);
         }

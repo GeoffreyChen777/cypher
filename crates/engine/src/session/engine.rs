@@ -43,6 +43,10 @@ use crate::bots::profile::UnattendedStop;
 use crate::host::doc_host::{ChatDocHandle, ChatOrigin, DocHost};
 use crate::registry::HarnessRegistry;
 use crate::session::journal::RunJournal;
+use crate::session::memory_pool::{
+    BackgroundActivityHook, DEFAULT_IDLE_BACKGROUND, IdleLimits, MemoryPressureWatcher,
+    PressureDebouncer, classify_chat, is_background_chat, max_parked_sessions_from_env,
+};
 use crate::util::{new_id, now_ms};
 
 use crate::util::lock;
@@ -166,6 +170,25 @@ struct RunHandle {
     routed_steers: Arc<Mutex<std::collections::VecDeque<RoutedSteer>>>,
     /// What the harness process was launched with (routed turns reuse it).
     launch: LaunchConfig,
+    /// When this run entered `park()` cleanly; `None` while working or
+    /// tearing down. Synchronized under [`Inner::runs`].
+    parked_since: Option<std::time::Instant>,
+    /// Monotonic sequence assigned when entering `park()`, for deterministic
+    /// LRU tie-breaking when two sessions park within the same instant.
+    parked_seq: u64,
+    /// True while parked provisionally by the turn-quiesce watchdog with a
+    /// prompt-owned turn's `Done` still outstanding (exempt from LRU and
+    /// memory-pressure eviction).
+    provisional: bool,
+    /// True once clean eviction (LRU, memory pressure, idle reaper, recycle,
+    /// or stale-settings retirement) has committed to tearing down this run.
+    /// Synchronized under [`Inner::runs`] so concurrent steers/dispatches
+    /// never race a cancelling child.
+    evicting: bool,
+    /// Shared run-level atomic toggled by the harness/driver (or tests) while
+    /// this run holds un-persisted or in-flight background activity (e.g. an
+    /// in-memory background outbox).
+    background_activity: Arc<AtomicBool>,
 }
 
 struct Inner {
@@ -280,13 +303,39 @@ struct Inner {
     /// The native Claude runtime's per-chat fork/handoff state (§8, §9).
     native: OnceLock<Arc<crate::session::native::NativeStore>>,
     /// How long a finished native Claude CHILD chat stays parked before its
-    /// driver closes; unset: [`NATIVE_CHILD_IDLE`].
+    /// driver closes when explicitly overridden by tests via
+    /// [`SessionsEngine::set_native_child_idle`].
     native_child_idle: OnceLock<std::time::Duration>,
+    /// Most recently interacted / focused user-facing chat id. Notifies
+    /// parked runs so focus transitions re-evaluate their idle deadline.
+    focused_tx: watch::Sender<Option<String>>,
+    /// Test seam: fixed tiered idle limits; unset reads [`IdleLimits::from_env`].
+    idle_limits: Mutex<Option<IdleLimits>>,
+    /// Test seam: fixed warm-pool parked-session cap; unset reads
+    /// [`max_parked_sessions_from_env`].
+    max_parked_sessions: Mutex<Option<usize>>,
+    /// Monotonic counter for [`RunHandle::parked_seq`].
+    next_park_seq: AtomicU64,
+    /// Optional engine-level hook returning `true` when a chat has background
+    /// activity that exempts it from eviction.
+    background_activity_hook: Mutex<Option<BackgroundActivityHook>>,
+    /// OS memory-pressure watcher; stopped cleanly on shutdown and `Drop`.
+    pressure_watcher: Mutex<Option<MemoryPressureWatcher>>,
+    /// Debouncer for OS-driven memory-pressure eviction triggers.
+    pressure_debouncer: Mutex<PressureDebouncer>,
     /// Host memory of the chats' goals (docs/design/commands.md §3).
     goals: goal::GoalRuntime,
     /// A workspace chat in topics (docs/design/workspace-segments.md): the
     /// bot service's side, wired at assembly. Absent in bare tests.
     topics: OnceLock<Arc<dyn TopicsHook>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Some(watcher) = lock(&self.pressure_watcher).take() {
+            watcher.stop();
+        }
+    }
 }
 
 /// What the sessions engine asks the workspace topics host
@@ -316,11 +365,11 @@ pub trait TopicsHook: Send + Sync {
     fn permission_seed(&self, chat_id: &str) -> Option<String>;
 }
 
-/// A native Claude child chat's idle grace: its parent already has the
-/// result and a Claude child has no messaging channel, so its driver (Node +
-/// a CC child, ~250 MB) closes this long after its last turn instead of
-/// the 30 minutes of an ordinary parked session. A later send resumes it.
-pub(crate) const NATIVE_CHILD_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+/// Default idle grace for child chats (generalized across all runtimes via
+/// [`DEFAULT_IDLE_BACKGROUND`], 20s). Kept for legacy references alongside
+/// [`SessionsEngine::set_native_child_idle`].
+#[allow(dead_code)]
+pub(crate) const NATIVE_CHILD_IDLE: std::time::Duration = DEFAULT_IDLE_BACKGROUND;
 
 /// Who may write a chat's status row (see [`Inner::status_owners`]).
 #[derive(Clone, Copy)]
@@ -504,44 +553,59 @@ impl SessionsEngine {
         registry: Arc<HarnessRegistry>,
     ) -> Self {
         let (sessions_tx, _) = watch::channel(Vec::new());
-        Self {
-            inner: Arc::new(Inner {
-                device_id,
-                journal,
-                registry,
-                doc_host: Mutex::new(None),
-                runs: Mutex::new(HashMap::new()),
-                hubs: Mutex::new(HashMap::new()),
-                statuses: Mutex::new(HashMap::new()),
-                sessions_tx,
-                publish_order: Mutex::new(()),
-                child_channels: Mutex::new(HashMap::new()),
-                spent_child_channels: Mutex::new(HashMap::new()),
-                forwarded: Mutex::new(HashMap::new()),
-                held_statuses: Mutex::new(HashMap::new()),
-                status_owners: Mutex::new(HashMap::new()),
-                finish_hook: Mutex::new(None),
-                orphans_unread: Mutex::new(HashSet::new()),
-                open_asks: Mutex::new(HashMap::new()),
-                goal_asks: Mutex::new(HashMap::new()),
-                done_seqs: Mutex::new(HashMap::new()),
-                last_requests: Mutex::new(HashMap::new()),
-                harness_sessions: Mutex::new(HashMap::new()),
-                titles: OnceLock::new(),
-                turn_listener: OnceLock::new(),
-                memory: OnceLock::new(),
-                unattended_listeners: Mutex::new(Vec::new()),
-                ephemeral: Mutex::new(HashSet::new()),
-                ephemeral_tx: Mutex::new(HashMap::new()),
-                plugin_epoch: AtomicU64::new(0),
-                pi_package_epoch: AtomicU64::new(0),
-                quiesce: OnceLock::new(),
-                native: OnceLock::new(),
-                native_child_idle: OnceLock::new(),
-                goals: goal::GoalRuntime::default(),
-                topics: OnceLock::new(),
-            }),
-        }
+        let (focused_tx, _) = watch::channel(None);
+        let inner = Arc::new(Inner {
+            device_id,
+            journal,
+            registry,
+            doc_host: Mutex::new(None),
+            runs: Mutex::new(HashMap::new()),
+            hubs: Mutex::new(HashMap::new()),
+            statuses: Mutex::new(HashMap::new()),
+            sessions_tx,
+            publish_order: Mutex::new(()),
+            child_channels: Mutex::new(HashMap::new()),
+            spent_child_channels: Mutex::new(HashMap::new()),
+            forwarded: Mutex::new(HashMap::new()),
+            held_statuses: Mutex::new(HashMap::new()),
+            status_owners: Mutex::new(HashMap::new()),
+            finish_hook: Mutex::new(None),
+            orphans_unread: Mutex::new(HashSet::new()),
+            open_asks: Mutex::new(HashMap::new()),
+            goal_asks: Mutex::new(HashMap::new()),
+            done_seqs: Mutex::new(HashMap::new()),
+            last_requests: Mutex::new(HashMap::new()),
+            harness_sessions: Mutex::new(HashMap::new()),
+            titles: OnceLock::new(),
+            turn_listener: OnceLock::new(),
+            memory: OnceLock::new(),
+            unattended_listeners: Mutex::new(Vec::new()),
+            ephemeral: Mutex::new(HashSet::new()),
+            ephemeral_tx: Mutex::new(HashMap::new()),
+            plugin_epoch: AtomicU64::new(0),
+            pi_package_epoch: AtomicU64::new(0),
+            quiesce: OnceLock::new(),
+            native: OnceLock::new(),
+            native_child_idle: OnceLock::new(),
+            focused_tx,
+            idle_limits: Mutex::new(None),
+            max_parked_sessions: Mutex::new(None),
+            next_park_seq: AtomicU64::new(1),
+            background_activity_hook: Mutex::new(None),
+            pressure_watcher: Mutex::new(None),
+            pressure_debouncer: Mutex::new(PressureDebouncer::default()),
+            goals: goal::GoalRuntime::default(),
+            topics: OnceLock::new(),
+        });
+        let weak = Arc::downgrade(&inner);
+        let watcher = MemoryPressureWatcher::start(Arc::new(move || {
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            inner.on_os_memory_pressure();
+        }));
+        *lock(&inner.pressure_watcher) = Some(watcher);
+        Self { inner }
     }
 
     /// Wire the doc host (called once at engine assembly; the two services are mutually
@@ -709,6 +773,94 @@ impl SessionsEngine {
     /// Test seam: a native Claude child's idle grace ([`NATIVE_CHILD_IDLE`]).
     pub fn set_native_child_idle(&self, idle: std::time::Duration) {
         let _ = self.inner.native_child_idle.set(idle);
+        self.inner.notify_idle_policy_changed();
+    }
+
+    /// Test seam: override tiered idle limits instead of reading
+    /// `CYPHER_IDLE_*_SECS` from the environment. Wakes parked runs so they
+    /// re-evaluate their deadline immediately.
+    pub fn set_idle_limits(&self, limits: IdleLimits) {
+        *lock(&self.inner.idle_limits) = Some(limits);
+        self.inner.notify_idle_policy_changed();
+    }
+
+    /// Current idle grace duration for `chat_id` running on `harness`.
+    pub fn idle_limit_for(&self, chat_id: &str, harness: HarnessId) -> std::time::Duration {
+        self.inner.idle_limit(chat_id, harness)
+    }
+
+    /// Test seam: override the global parked-session warm-pool LRU cap
+    /// (including `0` to immediately reap on park) instead of reading
+    /// `CYPHER_MAX_PARKED_SESSIONS` / physical RAM.
+    pub fn set_max_parked_sessions(&self, cap: usize) {
+        *lock(&self.inner.max_parked_sessions) = Some(cap);
+    }
+
+    /// Effective parked-session warm-pool cap.
+    pub fn max_parked_sessions(&self) -> usize {
+        self.inner.max_parked_sessions()
+    }
+
+    /// Record `chat_id` as the active / focused user-facing chat.
+    /// Background/bot/child/pass chats are ignored so they can never steal
+    /// focus from the user's active chat. Notifies parked runs on change so
+    /// their idle timers reflect the focus transition immediately.
+    pub fn note_focused_chat(&self, chat_id: &str) {
+        self.inner.note_focused_chat(chat_id);
+    }
+
+    /// Clear the currently focused chat (every user-facing chat uses the
+    /// unfocused tier until focused again).
+    pub fn clear_focused_chat(&self) {
+        self.inner.clear_focused_chat();
+    }
+
+    /// The currently tracked focused user-facing chat id, if any.
+    pub fn focused_chat(&self) -> Option<String> {
+        self.inner.focused_tx.borrow().clone()
+    }
+
+    /// Whether `chat_id` currently has active background work that makes
+    /// evicting its parked run unsafe:
+    /// 1. Run-level background activity flag (`RunControls::background_activity`,
+    ///    e.g., pending in-memory driver background outbox).
+    /// 2. Harness-level background activity (`Harness::has_background_activity`,
+    ///    e.g., live detached `cmd &` shell process groups in `pids.jsonl`).
+    /// 3. Live in-flight subagents whose parent/ancestor is `chat_id` (either
+    ///    projected `SubagentRunStatus::Running` on `chat_id`'s status row, or
+    ///    an active/unparked child run in `runs`).
+    /// 4. Optional engine-level hook (`Self::set_background_activity_hook`).
+    pub fn has_background_activity(&self, chat_id: &str) -> bool {
+        self.inner.has_background_activity(chat_id)
+    }
+
+    /// Set or clear the live run's `background_activity` atomic flag for
+    /// `chat_id` (the same atomic exposed to harnesses on
+    /// `RunControls::background_activity`). Returns `false` if no live run
+    /// exists for `chat_id`.
+    pub fn set_run_background_activity(&self, chat_id: &str, active: bool) -> bool {
+        let Some(flag) = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| h.background_activity.clone())
+        else {
+            return false;
+        };
+        flag.store(active, Ordering::Release);
+        true
+    }
+
+    /// Register (or clear) an optional engine-level background activity hook
+    /// consulted by [`Self::has_background_activity`].
+    pub fn set_background_activity_hook(&self, hook: Option<BackgroundActivityHook>) {
+        *lock(&self.inner.background_activity_hook) = hook;
+    }
+
+    /// Immediately clean-reap all eligible parked sessions in response to
+    /// memory pressure (sparing active, awaiting-input, provisionally
+    /// quiesced, and background-active runs). Logs the reclaimed count and
+    /// returns how many parked runs were evicted.
+    pub fn evict_parked_for_memory_pressure(&self) -> usize {
+        self.inner.evict_parked_for_memory_pressure()
     }
 
     /// Wire the memory service (called once at engine assembly).
@@ -1270,46 +1422,52 @@ impl SessionsEngine {
         // spawns with the new ones.
         self.retire_stale_run(chat_id, &LaunchConfig::of_request(harness_id, &request))
             .await?;
-        let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
-            (
-                h.run_id.clone(),
-                h.steerable,
-                h.steer_tx.clone(),
-                h.routed_steers.clone(),
-            )
-        });
-        if let Some((run_id, steerable, steer_tx, ledger)) = routed {
-            let user_id = message_id.clone().unwrap_or_else(new_id);
-            // The ledger entry and the mailbox send are atomic under the
-            // ledger lock: the entry goes in BEFORE try_send, so the run
-            // task can never observe an accepted mailbox message without its
-            // ledger entry (the parked-pi path emits Steered immediately on
-            // mailbox receive, and the exit drain must always find what it
-            // owns). A failed send rolls the exact entry back while still
-            // holding the lock, then falls through to a fresh run below.
-            let sent = if steerable {
-                let mut ledger = lock(&ledger);
-                ledger.push_back(RoutedSteer {
-                    prompt: request.prompt.clone(),
-                    agent_prompt: agent_prompt.clone(),
-                    attachments: request.attachments.clone(),
-                    message_id: user_id.clone(),
-                });
-                let message = SteerMessage {
-                    prompt: effective.clone(),
-                    message_id: message_id.clone(),
-                    attachments: request.attachments.clone(),
+        let routed = {
+            let mut runs = lock(&self.inner.runs);
+            runs.get_mut(chat_id).map(|h| {
+                let run_id = h.run_id.clone();
+                let steerable = h.steerable;
+                let evicting = h.evicting;
+                let ledger = h.routed_steers.clone();
+                let user_id = message_id.clone().unwrap_or_else(new_id);
+                // The ledger entry, mailbox send, and un-park transition are
+                // atomic under `runs` -> `routed_steers`: eviction checks both
+                // `parked_since` and `routed_steers` under `runs`, so an
+                // accepted steer can never race a clean eviction (and once
+                // eviction sets `evicting`, we never write into the dying
+                // mailbox). A failed send rolls the exact entry back while
+                // still holding the lock, then falls through to a fresh run.
+                let sent = if steerable && !evicting {
+                    let mut l = lock(&ledger);
+                    l.push_back(RoutedSteer {
+                        prompt: request.prompt.clone(),
+                        agent_prompt: agent_prompt.clone(),
+                        attachments: request.attachments.clone(),
+                        message_id: user_id.clone(),
+                    });
+                    let message = SteerMessage {
+                        prompt: effective.clone(),
+                        message_id: message_id.clone(),
+                        attachments: request.attachments.clone(),
+                    };
+                    let ok = h.steer_tx.try_send(message).is_ok();
+                    if ok {
+                        h.parked_since = None;
+                        h.provisional = false;
+                    } else {
+                        // Mailbox closed (runtime mid-teardown / non-steering
+                        // harness): drop the exact entry we just added.
+                        l.retain(|s| s.message_id != user_id);
+                    }
+                    ok
+                } else {
+                    false
                 };
-                let ok = steer_tx.try_send(message).is_ok();
-                if !ok {
-                    // Mailbox closed (runtime mid-teardown / non-steering
-                    // harness): drop the exact entry we just added.
-                    ledger.retain(|s| s.message_id != user_id);
-                }
-                ok
-            } else {
-                false
-            };
+                let was_idle = self.inner.is_idle_status(chat_id);
+                (run_id, steerable, evicting, was_idle, user_id, ledger, sent)
+            })
+        };
+        if let Some((run_id, steerable, evicting, was_idle, user_id, ledger, sent)) = routed {
             if sent {
                 let handle = self.doc_handle(chat_id)?;
                 handle.write_user_prompt(&user_id, &visible_prompt, &comments, now_ms())?;
@@ -1340,9 +1498,24 @@ impl SessionsEngine {
                 // below (write_user_message dedupes by id).
                 message_id = Some(user_id);
             }
-            // Mailbox closed (runtime mid-teardown / non-steering harness) or
-            // the routed run died with the message reclaimed: replace it.
-            self.interrupt(chat_id).await?;
+            if evicting || (steerable && was_idle) {
+                // Clean eviction / dying parked run: wait for its clean exit
+                // WITHOUT flipping `cancel_tx` (which would stamp Interrupted).
+                for _ in 0..500 {
+                    if !self.is_live(chat_id, &run_id) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                if self.is_live(chat_id, &run_id) {
+                    tracing::warn!(chat = %chat_id, "evicting parked run did not exit in time; interrupting");
+                    self.interrupt(chat_id).await?;
+                }
+            } else {
+                // Mailbox closed (runtime mid-teardown / non-steering harness)
+                // or active run replaced: interrupt it.
+                self.interrupt(chat_id).await?;
+            }
         }
 
         // `claude-code` is the native Claude runtime only for chats marked
@@ -1450,6 +1623,7 @@ impl SessionsEngine {
                 answer_rx
             })
         };
+        let background_activity = Arc::new(AtomicBool::new(false));
         let controls = RunControls {
             request_input,
             steering: steer_rx,
@@ -1461,6 +1635,7 @@ impl SessionsEngine {
                 native_fork,
                 ..self.inner.host_context(chat_id)
             },
+            background_activity: background_activity.clone(),
         };
 
         lock(&self.inner.runs).insert(
@@ -1475,6 +1650,11 @@ impl SessionsEngine {
                 pending_inputs,
                 routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 launch: LaunchConfig::of_request(harness_id, &request),
+                parked_since: None,
+                parked_seq: 0,
+                provisional: false,
+                evicting: false,
+                background_activity,
             },
         );
         // This run owns the row from here: an older run still finishing
@@ -1624,18 +1804,22 @@ impl SessionsEngine {
             Recycle::AllRuntimes => self.inner.plugin_epoch.fetch_add(1, Ordering::SeqCst),
         };
         let idle: Vec<(String, CancellationToken, String)> = {
-            lock(&self.inner.runs)
-                .iter()
-                .filter(|&(_id, handle)| what.ends(handle.launch.harness))
-                .filter(|&(id, _handle)| self.inner.run_status(id) == Some(SessionStatus::Idle))
-                .map(|(id, handle)| {
-                    (
+            let mut runs = lock(&self.inner.runs);
+            let mut out = Vec::new();
+            for (id, handle) in runs.iter_mut() {
+                if what.ends(handle.launch.harness)
+                    && self.inner.run_status(id) == Some(SessionStatus::Idle)
+                {
+                    handle.evicting = true;
+                    handle.parked_since = None;
+                    out.push((
                         id.clone(),
                         handle.interrupt_token.clone(),
                         handle.run_id.clone(),
-                    )
-                })
-                .collect()
+                    ));
+                }
+            }
+            out
         };
         for (chat_id, token, run_id) in idle {
             // Idle-reaper path: cancel the harness child only. Do not flip the
@@ -1650,8 +1834,12 @@ impl SessionsEngine {
         }
     }
 
-    /// Graceful shutdown: interrupt every live run so streaming entries settle.
+    /// Graceful shutdown: stop the OS memory-pressure watcher and interrupt
+    /// every live run so streaming entries settle.
     pub async fn shutdown(&self) {
+        if let Some(watcher) = lock(&self.inner.pressure_watcher).take() {
+            watcher.stop();
+        }
         // The turns this interrupts are not the goals' stops: an active goal
         // continues after the restart (§3.7).
         self.goal_shutting_down();
@@ -1817,26 +2005,339 @@ impl Inner {
         })
     }
 
-    /// How long a run of `chat_id` on `harness` may stay parked: `default`,
-    /// or [`NATIVE_CHILD_IDLE`] for a native Claude child chat.
-    pub(crate) fn idle_limit(
+    /// Whether `chat_id` is a memory consolidation pass or topic summary close
+    /// pass (even if only tagged via the runtime hook).
+    fn is_pass(&self, chat_id: &str, chat: Option<&cypher_proto::Chat>) -> bool {
+        if chat.is_some_and(|c| c.is_memory_pass()) {
+            return true;
+        }
+        if let Some(chat) = chat
+            && self
+                .topics
+                .get()
+                .is_some_and(|t| t.pass_env(chat).is_some())
+        {
+            return true;
+        }
+        self.memory
+            .get()
+            .is_some_and(|m| m.run_env(chat_id).is_some())
+    }
+
+    /// Whether `chat_id` belongs to the background/ephemeral tier (and must
+    /// never steal user focus).
+    fn is_background_chat(&self, chat_id: &str) -> bool {
+        let chat = self
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten());
+        let is_pass = self.is_pass(chat_id, chat.as_ref());
+        is_pass || chat.as_ref().is_some_and(|c| is_background_chat(c, false))
+    }
+
+    fn note_focused_chat(&self, chat_id: &str) {
+        if chat_id.is_empty() || self.is_background_chat(chat_id) {
+            return;
+        }
+        if self.focused_tx.borrow().as_deref() == Some(chat_id) {
+            return;
+        }
+        self.focused_tx.send_replace(Some(chat_id.to_string()));
+    }
+
+    fn clear_focused_chat(&self) {
+        if self.focused_tx.borrow().is_none() {
+            return;
+        }
+        self.focused_tx.send_replace(None);
+    }
+
+    fn notify_idle_policy_changed(&self) {
+        self.focused_tx.send_modify(|_| {});
+    }
+
+    pub(super) fn subscribe_focus(&self) -> watch::Receiver<Option<String>> {
+        self.focused_tx.subscribe()
+    }
+
+    fn idle_limits(&self) -> IdleLimits {
+        lock(&self.idle_limits).unwrap_or_else(IdleLimits::from_env)
+    }
+
+    fn max_parked_sessions(&self) -> usize {
+        lock(&self.max_parked_sessions).unwrap_or_else(max_parked_sessions_from_env)
+    }
+
+    /// Tiered idle grace for a run of `chat_id` on `harness`:
+    /// - Background / ephemeral (20s default): `BotThread::Routine`,
+    ///   `RoutineSession`, `Work`, `Peer`, `Segment`, `Unknown`, memory & topic
+    ///   summary passes, and ALL runtime subagent child chats (Pi, Antigravity,
+    ///   Native Claude; explicit `set_native_child_idle` still overrides native
+    ///   Claude children for existing tests).
+    /// - Focused chat (12m default).
+    /// - Unfocused ordinary chats & non-focused open workspace topics (3m default).
+    pub(crate) fn idle_limit(&self, chat_id: &str, harness: HarnessId) -> std::time::Duration {
+        let chat = self
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten());
+        if harness == HarnessId::ClaudeCode
+            && chat
+                .as_ref()
+                .is_some_and(|c| c.is_child() && c.is_claude_native())
+            && let Some(&override_idle) = self.native_child_idle.get()
+        {
+            return override_idle;
+        }
+        let is_pass = self.is_pass(chat_id, chat.as_ref());
+        let is_focused = self.focused_tx.borrow().as_deref() == Some(chat_id);
+        let tier = classify_chat(chat.as_ref(), is_pass, is_focused);
+        self.idle_limits().for_tier(tier)
+    }
+
+    /// True iff `chat_id`'s run AND displayed status are both `Idle` (neither
+    /// `Working`, nor `AwaitingInput`, nor holding a forwarded subagent ask).
+    /// Lock order: `held_statuses` -> `statuses` (strictly below `runs`).
+    pub(super) fn is_idle_status(&self, chat_id: &str) -> bool {
+        let held = lock(&self.held_statuses);
+        if held.contains_key(chat_id) {
+            return false;
+        }
+        lock(&self.statuses)
+            .get(chat_id)
+            .is_some_and(|s| s.status == SessionStatus::Idle)
+    }
+
+    /// Whether `chat_id` has live background activity that exempts its parked
+    /// run from eviction (never holds `runs` across workspace/harness/hook calls).
+    pub(super) fn has_background_activity(&self, chat_id: &str) -> bool {
+        let (run_flag, run_harness, active_others) = {
+            let runs = lock(&self.runs);
+            let run_flag = runs.get(chat_id).map(|h| h.background_activity.clone());
+            let run_harness = runs.get(chat_id).map(|h| h.launch.harness);
+            let active_others: Vec<String> = runs
+                .iter()
+                .filter(|(id, h)| {
+                    id.as_str() != chat_id && (h.parked_since.is_none() || h.provisional)
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            (run_flag, run_harness, active_others)
+        };
+        if run_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+            return true;
+        }
+        if lock(&self.statuses).get(chat_id).is_some_and(|s| {
+            s.subagents
+                .iter()
+                .any(|run| run.status == SubagentRunStatus::Running)
+        }) {
+            return true;
+        }
+        if !active_others.is_empty()
+            && let Some(ws) = self.workspace()
+        {
+            for other_id in &active_others {
+                let mut cursor = other_id.clone();
+                for _ in 0..MAX_FORWARD_DEPTH {
+                    let Some(parent) = ws
+                        .chat(&cursor)
+                        .ok()
+                        .flatten()
+                        .and_then(|c| c.parent_chat_id().map(str::to_owned))
+                    else {
+                        break;
+                    };
+                    if parent == chat_id {
+                        return true;
+                    }
+                    cursor = parent;
+                }
+            }
+        }
+        if let Some(harness_id) = run_harness {
+            if self
+                .registry
+                .resolved(harness_id)
+                .is_some_and(|h| h.has_background_activity(chat_id))
+            {
+                return true;
+            }
+        } else if self
+            .registry
+            .ready_harnesses()
+            .into_iter()
+            .any(|h| h.has_background_activity(chat_id))
+        {
+            return true;
+        }
+        let hook = lock(&self.background_activity_hook).clone();
+        hook.is_some_and(|hook| hook(chat_id))
+    }
+
+    /// Record that `run_id` entered `park()`. For non-provisional parks,
+    /// enforces the global warm-pool LRU cap and returns `true` if `run_id`
+    /// itself was immediately evicted (e.g., `CYPHER_MAX_PARKED_SESSIONS=0`).
+    pub(super) fn mark_parked(&self, chat_id: &str, run_id: &str, provisional: bool) -> bool {
+        let already_evicting = {
+            let mut runs = lock(&self.runs);
+            let Some(h) = runs.get_mut(chat_id).filter(|h| h.run_id == run_id) else {
+                return false;
+            };
+            if h.evicting {
+                true
+            } else if !provisional && !lock(&h.routed_steers).is_empty() {
+                // A steer is already waiting in the mailbox for this run.
+                h.parked_since = None;
+                h.provisional = false;
+                return false;
+            } else {
+                h.parked_since = Some(std::time::Instant::now());
+                h.parked_seq = self.next_park_seq.fetch_add(1, Ordering::Relaxed);
+                h.provisional = provisional;
+                false
+            }
+        };
+        if already_evicting {
+            return true;
+        }
+        if provisional {
+            return false;
+        }
+        let cap = self.max_parked_sessions();
+        let evicted = self.evict_parked_runs(Some(cap), "warm_pool_lru");
+        evicted
+            .iter()
+            .any(|(ev_chat, ev_run)| ev_chat == chat_id && ev_run == run_id)
+    }
+
+    /// Clear parked metadata when `run_id` resumes from park.
+    pub(super) fn clear_parked(&self, chat_id: &str, run_id: &str) {
+        let mut runs = lock(&self.runs);
+        if let Some(h) = runs.get_mut(chat_id).filter(|h| h.run_id == run_id) {
+            h.parked_since = None;
+            h.provisional = false;
+        }
+    }
+
+    /// Atomically commit idle-timer reaping for `run_id` under `runs`.
+    /// Returns `None` if a concurrent steer or status transition already
+    /// resumed the run.
+    pub(super) fn try_begin_idle_reap(
         &self,
         chat_id: &str,
-        harness: HarnessId,
-        default: std::time::Duration,
-    ) -> std::time::Duration {
-        let native_child = harness == HarnessId::ClaudeCode
-            && self
-                .workspace()
-                .and_then(|ws| ws.chat(chat_id).ok().flatten())
-                .is_some_and(|chat| chat.is_child() && chat.is_claude_native());
-        if !native_child {
-            return default;
+        run_id: &str,
+    ) -> Option<CancellationToken> {
+        let mut runs = lock(&self.runs);
+        let h = runs.get_mut(chat_id).filter(|h| h.run_id == run_id)?;
+        if h.evicting {
+            return Some(h.interrupt_token.clone());
         }
-        self.native_child_idle
-            .get()
-            .copied()
-            .unwrap_or(NATIVE_CHILD_IDLE)
+        if h.parked_since.is_none()
+            || !lock(&h.routed_steers).is_empty()
+            || !self.is_idle_status(chat_id)
+        {
+            return None;
+        }
+        h.evicting = true;
+        h.parked_since = None;
+        Some(h.interrupt_token.clone())
+    }
+
+    /// Cleanly evict eligible parked runs.
+    /// - `limit = Some(cap)`: keep at most `cap` eligible parked runs, evicting
+    ///   the oldest (`parked_since` ascending, tie-broken by `parked_seq` then
+    ///   `chat_id`).
+    /// - `limit = None`: evict ALL eligible parked runs (OS memory pressure).
+    ///
+    /// Evicts via `interrupt_token.cancel()` ONLY — NEVER flips `cancel_tx`.
+    fn evict_parked_runs(
+        &self,
+        limit: Option<usize>,
+        reason: &'static str,
+    ) -> Vec<(String, String)> {
+        let mut candidates: Vec<(std::time::Instant, u64, String, String)> = {
+            let runs = lock(&self.runs);
+            runs.iter()
+                .filter_map(|(chat_id, h)| {
+                    let parked_since = h.parked_since?;
+                    if h.provisional
+                        || h.evicting
+                        || h.background_activity.load(Ordering::Acquire)
+                        || !lock(&h.routed_steers).is_empty()
+                    {
+                        return None;
+                    }
+                    Some((
+                        parked_since,
+                        h.parked_seq,
+                        chat_id.clone(),
+                        h.run_id.clone(),
+                    ))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+
+        let mut eligible: Vec<(String, String)> = Vec::with_capacity(candidates.len());
+        for (_, _, chat_id, run_id) in candidates {
+            if !self.is_idle_status(&chat_id) || self.has_background_activity(&chat_id) {
+                continue;
+            }
+            eligible.push((chat_id, run_id));
+        }
+
+        if let Some(cap) = limit {
+            let to_evict = eligible.len().saturating_sub(cap);
+            if to_evict == 0 {
+                return Vec::new();
+            }
+            eligible.truncate(to_evict);
+        }
+
+        let mut evicted = Vec::with_capacity(eligible.len());
+        for (chat_id, run_id) in eligible {
+            let token = {
+                let mut runs = lock(&self.runs);
+                let Some(h) = runs.get_mut(&chat_id).filter(|h| h.run_id == run_id) else {
+                    continue;
+                };
+                if h.parked_since.is_none()
+                    || h.provisional
+                    || h.evicting
+                    || h.background_activity.load(Ordering::Acquire)
+                    || !lock(&h.routed_steers).is_empty()
+                    || !self.is_idle_status(&chat_id)
+                {
+                    continue;
+                }
+                h.evicting = true;
+                h.parked_since = None;
+                h.interrupt_token.clone()
+            };
+            tracing::info!(chat = %chat_id, reason, "evicting parked persistent session");
+            // Clean-reap path: cancel harness token ONLY; never flip `cancel_tx`.
+            token.cancel();
+            evicted.push((chat_id, run_id));
+        }
+        evicted
+    }
+
+    fn on_os_memory_pressure(&self) {
+        let should_run = lock(&self.pressure_debouncer).should_trigger(std::time::Instant::now());
+        if !should_run {
+            tracing::debug!("memory pressure trigger debounced");
+            return;
+        }
+        self.evict_parked_for_memory_pressure();
+    }
+
+    fn evict_parked_for_memory_pressure(&self) -> usize {
+        let evicted = self.evict_parked_runs(None, "memory_pressure");
+        let reclaimed = evicted.len();
+        tracing::info!(reclaimed, "memory pressure: evicted parked sessions");
+        reclaimed
     }
 
     fn quiesce_windows(&self) -> QuiesceWindows {

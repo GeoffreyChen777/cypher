@@ -147,6 +147,9 @@ impl Rig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pi_package_change_recycles_pi_runs_only() {
     let rig = rig();
+    // Hold all three parked runs simultaneously even on <=8 GiB hosts (default
+    // warm-pool cap is 2) so `recycle_idle_sessions` itself recycles `c-pi`.
+    rig.core.sessions.set_max_parked_sessions(4);
     rig.parked_chat(
         "c-pi",
         "pi",
@@ -184,6 +187,7 @@ async fn a_pi_package_change_recycles_pi_runs_only() {
     for harness in [HarnessId::Pi, HarnessId::ClaudeCode, HarnessId::Antigravity] {
         assert_eq!(rig.count(harness, "start"), 1, "{harness:?}");
     }
+    assert!(rig.core.sessions.has_run("c-pi"));
 
     rig.core
         .sessions

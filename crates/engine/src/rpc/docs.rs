@@ -43,6 +43,7 @@ pub(super) fn fail_uploads(rpc: &EngineRpc, params: Value) -> Result<RpcReply, R
 
 pub(super) fn watch_doc_messages(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     let p: ChatParams = parse_params(params)?;
+    rpc.sessions.note_focused_chat(&p.chat_id);
     let handle = rpc.doc_host.open(&p.chat_id).map_err(failed)?;
     Ok(RpcReply::Stream(doc_messages_stream(
         handle.watch_messages(),

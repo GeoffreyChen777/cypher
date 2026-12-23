@@ -103,6 +103,7 @@ pub(super) fn set_chat_goal(rpc: &EngineRpc, params: Value) -> Result<RpcReply, 
 /// `NoteComposing {chatId}`: the owner is typing in the chat (§3.5).
 pub(super) fn note_composing(rpc: &EngineRpc, params: Value) -> Result<RpcReply, RpcError> {
     let p: ChatParams = parse_params(params)?;
+    rpc.sessions.note_focused_chat(&p.chat_id);
     rpc.sessions.note_composing(&p.chat_id);
     RpcReply::ok()
 }
