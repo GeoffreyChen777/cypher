@@ -52,12 +52,7 @@ struct WorkListPage: View {
             Section {
                 ForEach(items) { work in
                     NavigationLink(value: BotPage.workItem(work.id)) {
-                        HStack(spacing: 8) {
-                            WorkRow(work: work)
-                            if work.isUnread {
-                                UnreadDot(size: 6)
-                            }
-                        }
+                        WorkRow(work: work)
                     }
                     .accessibilityIdentifier("work-\(work.id)")
                 }
@@ -189,9 +184,7 @@ struct WorkItemPage: View {
                     WorkMark(work: work)
                 } line: {
                     VStack(alignment: .leading, spacing: 6) {
-                        if let topicContext,
-                            topicContext.topicColourIndex != nil || (topicContext.topicTitle?.isEmpty == false)
-                        {
+                        if let topicContext, topicContext.topicTitle?.isEmpty == false {
                             TopicSourceTag(context: topicContext, fontSize: 12.5)
                                 .accessibilityIdentifier("work-source-topic")
                         }

@@ -485,17 +485,10 @@ impl Shell {
                 .flex_row()
                 .items_center()
                 .gap(px(5.0))
-                .child(
-                    div()
-                        .debug_selector({
-                            let id = job.id.clone();
-                            move || format!("bot-job-unread-{id}")
-                        })
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(theme.accent.opacity(0.9)),
-                )
+                .child(super::topics::quiet_unread_dot(theme).debug_selector({
+                    let id = job.id.clone();
+                    move || format!("bot-job-unread-{id}")
+                }))
                 .child(card_corner(note, None, theme))
                 .into_any_element()
         } else {
@@ -509,6 +502,10 @@ impl Shell {
             selected,
             theme,
         )
+        .when(row.unread && !selected, |el| {
+            el.font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+        })
         .debug_selector(move || selector.clone())
         .when(dim, |el| el.opacity(0.55))
         .on_click(cx.listener(move |this, _, _, cx| this.open_bot_routine(&routine_id, true, cx)))
@@ -774,7 +771,7 @@ impl Shell {
                 })
                 .and_then(|tid| {
                     super::topics::topic_badge_for_chat(state, &bot.id, tid)
-                        .map(|(col, title)| (tid.to_string(), col, title))
+                        .map(|title| (tid.to_string(), title))
                 })
         };
         let is_standing = scoped_topic.is_none();
@@ -787,26 +784,16 @@ impl Shell {
             model.as_deref(),
         );
         let subtitle: Option<AnyElement> = match (&scoped_topic, !line.is_empty()) {
-            (Some((_, colour, topic_title)), _) => Some(
+            (Some((_, topic_title)), _) => Some(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(if line.is_empty() {
-                                format!("Scoped to {topic_title}")
-                            } else {
-                                format!("{topic_title} · {line}")
-                            })),
-                    )
+                    .truncate()
+                    .child(SharedString::from(if line.is_empty() {
+                        format!("Scoped to {topic_title}")
+                    } else {
+                        format!("{topic_title} · {line}")
+                    }))
                     .into_any_element(),
             ),
             (None, true) => Some(

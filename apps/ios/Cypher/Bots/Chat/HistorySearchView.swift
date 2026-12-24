@@ -312,15 +312,8 @@ struct HistorySearchView: View {
                 ForEach(items) { work in
                     let context = model.data?.topicContext(chatId: work.chatId, botId: bot.id)
                     let row = VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 8) {
-                            WorkRow(work: work)
-                            if work.isUnread {
-                                UnreadDot(size: 6)
-                            }
-                        }
-                        if let context,
-                            context.topicColourIndex != nil || (context.topicTitle?.isEmpty == false)
-                        {
+                        WorkRow(work: work)
+                        if let context, context.topicTitle?.isEmpty == false {
                             TopicSourceTag(context: context, fontSize: 11.5)
                                 .padding(.leading, BoardRowMetrics.textInset)
                         }

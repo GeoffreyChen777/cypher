@@ -170,7 +170,6 @@ struct WorkspaceSidebarBoard: View {
         let needRows = data.boardNeedRows(bot)
         let focusedChatId = model.focusedTopicChatId(for: bot)
         let openTopicsList = data.openTopics(of: bot, primaryChat: focusedChatId)
-        let topicColoursMap = data.openTopicColours(of: bot.id)
         let projects = data.boardProjects(bot)
         let archivedTopicsList = data.archivedTopics(of: bot.id)
         let shortcuts = data.shortcuts(of: bot.id)
@@ -208,7 +207,6 @@ struct WorkspaceSidebarBoard: View {
                         bot: bot,
                         data: data,
                         topics: openTopicsList,
-                        colours: topicColoursMap,
                         focusedChatId: focusedChatId,
                         activeTarget: activeTarget,
                         isFocused: focusedCard == .topics)
@@ -387,8 +385,8 @@ struct WorkspaceSidebarBoard: View {
         .sidebarCardPlate(isFocused: isFocused)
     }
 
-    /// Aggregated Needs you row with source-Topic 8 pt palette dot + topic title
-    /// context and quiet summary. NO inline approve/decline buttons (`[d-5c0bdddb11]`);
+    /// Aggregated Needs you row with semantic glyph, muted source-Topic title
+    /// subtitle, and quiet summary. NO inline approve/decline buttons (`[d-5c0bdddb11]`);
     /// tapping opens detail in Right Panel (or focuses the asking topic chat).
     private func needRow(
         _ row: BoardNeedRow,
@@ -404,8 +402,7 @@ struct WorkspaceSidebarBoard: View {
             } else {
                 row.at.map { relativeTime($0) }
             }
-        let hasTopicContext =
-            row.topicContext.topicColourIndex != nil || (row.topicContext.topicTitle?.isEmpty == false)
+        let hasTopicContext = row.topicContext.topicTitle?.isEmpty == false
 
         return Button {
             if case .chat(let chatId) = row.item {
@@ -458,7 +455,6 @@ struct WorkspaceSidebarBoard: View {
         bot: Bot,
         data: any WorkspaceData,
         topics: [BotSegment],
-        colours: [String: Int],
         focusedChatId: String,
         activeTarget: RightDetailTarget?,
         isFocused: Bool
@@ -518,15 +514,15 @@ struct WorkspaceSidebarBoard: View {
                                 .accessibilityIdentifier("board-topics-cap-hint")
                         }
                         ForEach(displayedTopics) { segment in
-                            let colourIx = colours[segment.chatId] ?? topicColourIndex(seq: segment.seq)
                             let activity = data.topicActivity(for: segment.chatId, tree: tree, now: now)
+                            let indicator = data.chat(id: segment.chatId).map { model.indicator(for: $0) } ?? .idle
                             let children = data.topicSpineChildren(of: segment.chatId, tree: tree, now: now)
                             topicRowWithSpine(
                                 segment: segment,
                                 bot: bot,
                                 data: data,
-                                colourIndex: colourIx,
                                 activity: activity,
+                                indicator: indicator,
                                 children: children,
                                 isFocusedTopic: segment.chatId == focusedChatId,
                                 canArchive: !topics.isEmpty,
@@ -546,8 +542,8 @@ struct WorkspaceSidebarBoard: View {
         segment: BotSegment,
         bot: Bot,
         data: any WorkspaceData,
-        colourIndex: Int,
         activity: TopicActivity,
+        indicator: ChatIndicator,
         children: [TopicSpineChild],
         isFocusedTopic: Bool,
         canArchive: Bool,
@@ -567,19 +563,19 @@ struct WorkspaceSidebarBoard: View {
             } label: {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .center, spacing: Self.rowMarkGap) {
-                        TopicDot(colourIndex: colourIndex, size: 8)
+                        TopicLeadingMark(status: activity.status, indicator: indicator, isFocused: isFocusedTopic)
                             .frame(width: Self.rowMarkWidth)
                         Text(singleLine(segment.cardTitle))
                             .font(
                                 Theme.sans(
                                     12.5, weight: isFocusedTopic ? .semibold : .regular, relativeTo: .footnote)
                             )
-                            .foregroundStyle(isFocusedTopic ? Theme.text : Theme.text.opacity(0.86))
+                            .foregroundStyle(
+                                isFocusedTopic || activity.status == .unread ? Theme.text : Theme.text.opacity(0.86)
+                            )
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if activity.status != .idle {
-                            TopicStatusMark(status: activity.status)
-                        } else if let cornerTime {
+                        if let cornerTime {
                             Text(cornerTime)
                                 .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
                                 .foregroundStyle(Theme.textFaint)
@@ -664,10 +660,11 @@ struct WorkspaceSidebarBoard: View {
         let isSelected = activeTarget == target
         let work = child.kind == .work ? data.work(id: child.id) : nil
         let routine = child.kind == .routine ? data.routine(id: child.id) : nil
-        // Main-parity icon-only status: no status words ("approval", "waiting",
-        // "done", "running", "asking"); keep only elapsed/relative time, next
-        // scheduled run time, or a quiet unread dot.
-        let showUnreadDot = child.status == .unread
+        // Main-parity icon-only status: no status words or bright blue dots;
+        // finished unread Work shows green check / red X on the left and quiet
+        // relative time on the right; unread Routines use medium title + subtle
+        // 4.5 pt neutral dot beside the next schedule time.
+        let showRoutineUnread = child.kind == .routine && child.status == .unread
         let note: String? =
             switch child.kind {
             case .work:
@@ -677,7 +674,9 @@ struct WorkspaceSidebarBoard: View {
                         BotTime.span(now - (work.startedAt ?? work.createdAt))
                     case .awaitingInput:
                         relativeTime(work.createdAt)
-                    case .waiting, .unread, .idle:
+                    case .unread:
+                        relativeTime(work.endedAt ?? work.createdAt)
+                    case .waiting, .idle:
                         nil
                     }
                 } else {
@@ -688,9 +687,9 @@ struct WorkspaceSidebarBoard: View {
                     switch child.status {
                     case .running:
                         routine.lastRun.map { BotTime.span(now - $0.at) }
-                    case .awaitingInput, .unread:
+                    case .awaitingInput:
                         nil
-                    case .idle, .waiting:
+                    case .unread, .idle, .waiting:
                         if case .next(let at) = BoardRoutineState(routine, now: now) {
                             BotTime.next(at, now: now)
                         } else {
@@ -719,13 +718,17 @@ struct WorkspaceSidebarBoard: View {
                 SpineChildMark(child: child, work: work, routine: routine)
                     .frame(width: 14)
                 Text(singleLine(child.title))
-                    .font(Theme.sans(12, weight: isSelected ? .medium : .regular, relativeTo: .caption))
-                    .foregroundStyle(isSelected ? Theme.text : Theme.textMuted)
+                    .font(
+                        Theme.sans(
+                            12, weight: isSelected || showRoutineUnread ? .medium : .regular, relativeTo: .caption)
+                    )
+                    .foregroundStyle(isSelected || showRoutineUnread ? Theme.text : Theme.textMuted)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if showUnreadDot {
-                    UnreadDot(size: 6)
-                } else if let note {
+                if showRoutineUnread {
+                    UnreadDot()
+                }
+                if let note {
                     Text(note)
                         .font(Theme.sans(10, weight: .medium, relativeTo: .caption2))
                         .foregroundStyle(Theme.textFaint)
@@ -860,7 +863,7 @@ struct WorkspaceSidebarBoard: View {
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if unread {
-                    UnreadDot(size: 6)
+                    UnreadDot()
                 }
                 Text(note)
                     .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))

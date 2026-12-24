@@ -12,9 +12,8 @@ struct WorkspaceTitle: View {
     /// The mark of the workspace's chat (its current topic) in its header
     /// (`EncryptionBadge.forHeader`).
     var encryption = EncryptionBadge.none
-    /// Optional focused open topic title and palette dot (shown on compact phone).
+    /// Optional focused open topic title (shown on compact phone).
     var topicTitle: String? = nil
-    var topicColourIndex: Int? = nil
 
     var body: some View {
         HStack(spacing: 8) {
@@ -29,16 +28,11 @@ struct WorkspaceTitle: View {
                     EncryptedHeaderMark(badge: encryption, host: device)
                 }
                 if let topicTitle, !topicTitle.isEmpty {
-                    HStack(spacing: 4) {
-                        if let topicColourIndex {
-                            TopicDot(colourIndex: topicColourIndex, size: 6.5)
-                        }
-                        Text(singleLine(topicTitle))
-                            .font(Theme.sans(10.5))
-                            .foregroundStyle(Theme.textMuted.opacity(0.75))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
+                    Text(singleLine(topicTitle))
+                        .font(Theme.sans(10.5))
+                        .foregroundStyle(Theme.textMuted.opacity(0.75))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 } else {
                     Text("Workspace · \(device)")
                         .font(Theme.sans(10.5))

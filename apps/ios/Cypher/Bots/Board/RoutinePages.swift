@@ -107,7 +107,7 @@ struct RoutineRow: View {
                 RoutineMark(routine: routine, state: state)
             }
             if routine.hasUnreadRun {
-                UnreadDot(size: 6)
+                UnreadDot()
             }
         }
         .opacity(state.dim ? 0.55 : 1)
@@ -301,9 +301,7 @@ struct RoutinePage: View {
                     RoutineMark(routine: routine, state: state, flagFailed: false)
                 } line: {
                     VStack(alignment: .leading, spacing: 5) {
-                        if let topicContext,
-                            topicContext.topicColourIndex != nil || (topicContext.topicTitle?.isEmpty == false)
-                        {
+                        if let topicContext, topicContext.topicTitle?.isEmpty == false {
                             TopicSourceTag(context: topicContext, fontSize: 12.5)
                                 .accessibilityIdentifier("routine-source-topic")
                         }

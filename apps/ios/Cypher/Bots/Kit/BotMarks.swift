@@ -308,72 +308,33 @@ struct BotQuote: View {
     }
 }
 
-// MARK: - Parallel Topics palette & quiet marks
+// MARK: - Parallel Topics quiet marks
 
-/// Adaptive sRGB colors for `topicPalette` (`crates/proto/src/parallel_topics.rs`).
-/// Used ONLY for 8 pt circular topic dots and source-topic context dots —
-/// never glowing borders or colored frames.
-enum TopicPaletteStyle {
-    static func color(index: Int) -> Color {
-        let count = topicPalette.count
-        let normalized = ((index % count) + count) % count
-        let hue = topicPalette[normalized]
-        return Theme.adaptive(light: hexColor(hue.light), dark: hexColor(hue.dark))
-    }
-
-    private static func hexColor(_ rgb: UInt32) -> Color {
-        let r = Double((rgb >> 16) & 0xFF) / 255.0
-        let g = Double((rgb >> 8) & 0xFF) / 255.0
-        let b = Double(rgb & 0xFF) / 255.0
-        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
-    }
-}
-
-/// Stable 8 pt circular palette dot identifying an open Topic.
-struct TopicDot: View {
-    let colourIndex: Int
-    var size: CGFloat = 8
-
-    var body: some View {
-        Circle()
-            .fill(TopicPaletteStyle.color(index: colourIndex))
-            .frame(width: size, height: size)
-            .accessibilityHidden(true)
-    }
-}
-
-/// Quiet unread indicator dot (6 pt) for finished unread `Work` and unread
-/// standing `Routine` runs.
+/// Ultra-subtle 4.5 pt neutral dot indicating an unread `Routine` run (never
+/// bright accent blue).
 struct UnreadDot: View {
-    var size: CGFloat = 6
+    var size: CGFloat = 4.5
 
     var body: some View {
         Circle()
-            .fill(Theme.accent)
+            .fill(Theme.textMuted.opacity(0.45))
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
 }
 
-/// Source-topic context badge: optional 8 pt circular palette dot (open topic)
-/// + muted topic title. Renders nothing for workspace-wide items with no topic.
+/// Quiet muted source-topic title. Renders nothing for workspace-wide items
+/// with no topic title.
 struct TopicSourceTag: View {
     let context: NeedsYouTopicContext
     var fontSize: CGFloat = 11.5
 
     var body: some View {
-        if context.topicColourIndex != nil || (context.topicTitle?.isEmpty == false) {
-            HStack(spacing: 5) {
-                if let ix = context.topicColourIndex {
-                    TopicDot(colourIndex: ix, size: 8)
-                }
-                if let title = context.topicTitle, !title.isEmpty {
-                    Text(singleLine(title))
-                        .font(Theme.sans(fontSize, weight: .medium, relativeTo: .caption2))
-                        .foregroundStyle(Theme.textMuted)
-                        .lineLimit(1)
-                }
-            }
+        if let title = context.topicTitle, !title.isEmpty {
+            Text(singleLine(title))
+                .font(Theme.sans(fontSize, weight: .medium, relativeTo: .caption2))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1)
         }
     }
 }
@@ -398,25 +359,34 @@ struct TopicWorktreeChip: View {
     }
 }
 
-/// Quiet live status mark for an open Topic row (ProgressRing spinner / amber
-/// awaiting dot / subtle unread dot).
-struct TopicStatusMark: View {
+/// Restrained in-place leading mark for an open Topic row: a thin monochrome
+/// chat glyph at rest that switches directly into Cypher's semantic status mark
+/// while working, awaiting input, or holding an unseen finish/failure.
+struct TopicLeadingMark: View {
     let status: TopicStatus
+    var indicator: ChatIndicator = .idle
+    var isFocused = false
 
     var body: some View {
         switch status {
         case .working:
             ProgressRing(state: .running, size: 12)
         case .awaitingInput:
-            Circle()
-                .fill(Theme.warning)
-                .frame(width: 6.5, height: 6.5)
+            BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
                 .accessibilityLabel("Waiting on you")
         case .unread:
-            UnreadDot(size: 6)
-                .accessibilityLabel("Unread")
+            if indicator == .errored {
+                BoardGlyph(symbol: "xmark.circle", color: Theme.danger)
+                    .accessibilityLabel("Failed")
+            } else {
+                BoardGlyph(symbol: "checkmark", color: Theme.success)
+                    .accessibilityLabel("Done")
+            }
         case .idle:
-            EmptyView()
+            Image(systemName: "bubble.left")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(isFocused ? Theme.text.opacity(0.85) : Theme.textMuted.opacity(0.75))
+                .accessibilityHidden(true)
         }
     }
 }

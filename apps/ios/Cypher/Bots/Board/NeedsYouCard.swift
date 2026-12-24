@@ -207,9 +207,7 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
 
     private func headLabel(opens: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let topicContext,
-                topicContext.topicColourIndex != nil || (topicContext.topicTitle?.isEmpty == false)
-            {
+            if let topicContext, topicContext.topicTitle?.isEmpty == false {
                 TopicSourceTag(context: topicContext, fontSize: 12)
             }
             HStack(alignment: .firstTextBaseline, spacing: 6) {

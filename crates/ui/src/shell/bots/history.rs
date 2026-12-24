@@ -551,24 +551,14 @@ impl Shell {
                                                     transcript::single_line(&w.title),
                                                 )),
                                         )
-                                        .when_some(topic_ctx, |el, (colour, topic_title)| {
+                                        .when_some(topic_ctx, |el, topic_title| {
                                             el.child(
                                                 div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .children(colour.map(|ix| {
-                                                        super::topics::topic_dot(ix, theme)
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(px(11.5))
-                                                            .text_color(theme.text_muted)
-                                                            .child(SharedString::from(topic_title)),
-                                                    ),
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(topic_title)),
                                             )
                                         }),
                                 )

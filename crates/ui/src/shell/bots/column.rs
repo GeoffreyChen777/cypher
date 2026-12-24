@@ -101,12 +101,12 @@ impl Shell {
         let sid = self.board.beside_slot?;
         let chat_id = self.board_beside_chat()?.to_string();
         let theme = Theme::of(cx).clone();
-        let (bot_id, colour, title) = {
+        let (bot_id, title) = {
             let state = self.state.read(cx);
             let bot = current_bot(&state.bots, self.settings.botboard_bot.as_deref())?;
-            let (colour, title) = super::topics::topic_badge_for_chat(state, &bot.id, &chat_id)
-                .unwrap_or((Some(0), "Topic".to_string()));
-            (bot.id.clone(), colour, title)
+            let title = super::topics::topic_badge_for_chat(state, &bot.id, &chat_id)
+                .unwrap_or_else(|| "Topic".to_string());
+            (bot.id.clone(), title)
         };
         let card_bg = crate::appearance::chat_style::panel_background(
             crate::appearance::chat_style::settings(cx),
@@ -139,7 +139,6 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .children(colour.map(|ix| super::topics::topic_dot(ix, &theme)))
             .child(
                 div()
                     .flex_1()
@@ -380,7 +379,7 @@ impl Shell {
                         .text_color(theme.text.opacity(0.9))
                         .child(SharedString::from(transcript::single_line(&bot.name))),
                 )
-                .when_some(topic_badge, |el, (colour, title)| {
+                .when_some(topic_badge, |el, title| {
                     el.child(
                         div()
                             .flex_none()
@@ -388,7 +387,6 @@ impl Shell {
                             .text_color(theme.text_faint)
                             .child("·"),
                     )
-                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
                     .child(
                         div()
                             .min_w_0()

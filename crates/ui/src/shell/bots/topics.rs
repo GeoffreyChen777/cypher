@@ -20,36 +20,24 @@ use super::board::{ROW_MARGIN, ROW_MARK_INSET, card_corner, card_glyph};
 use super::items::work_mark;
 use super::panel::PanelHead;
 use super::*;
-#[cfg(test)]
-use cypher_proto::aggregated_needs_you;
 use cypher_proto::{
     ArchiveWorkspaceTopicReply, ArchiveWorkspaceTopicRequest, BotRoutine, BotSegment, BotWork,
     FocusWorkspaceTopicReply, FocusWorkspaceTopicRequest, OpenTopicsCap, OpenWorkspaceTopicReply,
-    OpenWorkspaceTopicRequest, SpineChildKind, SpineChildStatus, TOPIC_PALETTE, TopicActivity,
-    TopicSpineChild, TopicStatus, all_open_topics, card_title, open_topic_colours, open_topics,
-    standing_routine_is_unread, standing_routines, topic_spine_children,
+    OpenWorkspaceTopicRequest, SpineChildKind, SpineChildStatus, TopicActivity, TopicSpineChild,
+    TopicStatus, all_open_topics, card_title, open_topics, standing_routine_is_unread,
+    standing_routines, topic_spine_children,
 };
+#[cfg(test)]
+use cypher_proto::{aggregated_needs_you, open_topic_colours};
 
-/// Subtle palette colour for a topic's 8 px dot and source-topic pings.
-/// Used strictly as dots — never glowing borders or coloured frames.
-pub(super) fn topic_hue_color(index: usize, theme: &Theme) -> gpui::Hsla {
-    let hue = TOPIC_PALETTE[index % TOPIC_PALETTE.len()];
-    let hex = if theme.appearance.is_dark() {
-        hue.dark
-    } else {
-        hue.light
-    };
-    gpui::rgb(hex).into()
-}
-
-/// An 8 px circular dot in the topic's assigned palette colour.
-pub(super) fn topic_dot(index: usize, theme: &Theme) -> AnyElement {
+/// Ultra-subtle 4.5 px neutral dot indicating an unread Routine run (never
+/// bright accent blue).
+pub(super) fn quiet_unread_dot(theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
-        .size(px(8.0))
+        .size(px(4.5))
         .rounded_full()
-        .bg(topic_hue_color(index, theme))
-        .into_any_element()
+        .bg(theme.text_muted.opacity(0.45))
 }
 
 /// Short label for a topic's linked worktree path (its final path component).
@@ -96,6 +84,7 @@ pub(in crate::shell) struct OpenTopicRow {
     pub chat_id: String,
     pub seq: u32,
     pub title: String,
+    #[cfg(test)]
     pub colour_index: usize,
     pub status: TopicStatus,
     pub indicator: ChatIndicator,
@@ -136,6 +125,7 @@ pub(in crate::shell) fn project_two_zone_sidebar(
     let asking = |chat_id: &str| super::chat_asking(state, &tree, chat_id, now);
 
     let all_open = all_open_topics(&records.segments, &bot.id);
+    #[cfg(test)]
     let colours = open_topic_colours(&all_open);
     let primary_for_order = (!focused_chat.is_empty()).then_some(focused_chat);
     let visible = open_topics(&records.segments, &bot.id, primary_for_order, |cid| {
@@ -172,6 +162,7 @@ pub(in crate::shell) fn project_two_zone_sidebar(
             chat_id: seg.chat_id.clone(),
             seq: seg.seq,
             title,
+            #[cfg(test)]
             colour_index: colours.get(seg.chat_id.as_str()).copied().unwrap_or(0),
             status: act.status,
             indicator,
@@ -217,6 +208,7 @@ pub(in crate::shell) fn project_two_zone_sidebar(
             chat_id: bot.chat_id.clone(),
             seq: 1,
             title,
+            #[cfg(test)]
             colour_index: 0,
             status: act.status,
             indicator,
@@ -260,32 +252,27 @@ pub(in crate::shell) fn project_two_zone_sidebar(
     }
 }
 
-/// Colour index and display title for an open or archived topic of `bot_id`,
-/// for showing subtle source-topic context in detail headers.
+/// Display title for an open or archived topic of `bot_id`, for showing quiet
+/// source-topic context in detail headers.
 pub(super) fn topic_badge_for_chat(
     state: &crate::state::AppState,
     bot_id: &str,
     chat_id: &str,
-) -> Option<(Option<usize>, String)> {
+) -> Option<String> {
     let records = &state.bot_records;
-    let all_open = all_open_topics(&records.segments, bot_id);
-    let colours = open_topic_colours(&all_open);
     if let Some(seg) = records
         .segments
         .iter()
         .find(|s| s.bot_id == bot_id && s.chat_id == chat_id && !s.is_range())
     {
-        return Some((
-            colours.get(seg.chat_id.as_str()).copied(),
-            transcript::single_line(&card_title(seg)),
-        ));
+        return Some(transcript::single_line(&card_title(seg)));
     }
     state
         .bots
         .iter()
         .find(|b| b.id == bot_id && b.chat_id == chat_id)
         .map(|_| {
-            let title = state
+            state
                 .chats
                 .iter()
                 .find(|c| c.id == chat_id)
@@ -293,8 +280,7 @@ pub(super) fn topic_badge_for_chat(
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .map(transcript::single_line)
-                .unwrap_or_else(|| "Topic 1".to_string());
-            (Some(0), title)
+                .unwrap_or_else(|| "Topic 1".to_string())
         })
 }
 
@@ -681,10 +667,10 @@ impl Shell {
         }
     }
 
-    /// Render the Upper Zone's **Topics** section: open topics with subtle
-    /// 8 px palette dots, zero-jitter hover actions, soft-cap hint at >= 5,
-    /// and strictly shallow 2-level child spines for live/unread `Work` and
-    /// live topic-scoped `Routine` items.
+    /// Render the Upper Zone's **Topics** section: open topics with restrained
+    /// monochrome icons switching in-place to live status marks, zero-jitter
+    /// hover actions, soft-cap hint at >= 5, and strictly shallow 2-level child
+    /// spines for live/unread `Work` and live topic-scoped `Routine` items.
     pub(super) fn render_topics_card(
         &self,
         bot: &Bot,
@@ -735,38 +721,49 @@ impl Shell {
                 crate::kit::theme::wash(0.0)
             };
             let target_bg = if topic.focused { selected_bg } else { hover_bg };
-            let rest_text = if topic.focused {
+            let rest_text = if topic.focused || topic.status == TopicStatus::Unread {
                 theme.text
             } else {
                 theme.text.opacity(0.82)
             };
 
-            // Quiet right status mark (fades out cleanly as hover actions fade in,
-            // inside the same fixed space — zero layout shift).
-            let status_mark_el: Option<AnyElement> = match topic.status {
+            // Restrained in-place leading mark: thin monochrome chat icon at
+            // rest, switching directly into main's semantic status mark while
+            // working, awaiting input, or holding an unseen finish/failure.
+            let leading_mark: AnyElement = match topic.status {
                 TopicStatus::Working => {
                     super::super::render::status_mark(ChatIndicator::Working, ticker, theme)
+                        .unwrap_or_else(|| {
+                            card_glyph(icons::CHAT_ROUND_LINE, theme.text_muted.opacity(0.68))
+                        })
                 }
-                TopicStatus::AwaitingInput => Some(
-                    div()
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(theme.warning)
-                        .into_any_element(),
+                TopicStatus::AwaitingInput => card_glyph(icons::QUESTION_CIRCLE, theme.warning),
+                TopicStatus::Unread => {
+                    if topic.indicator == ChatIndicator::Errored {
+                        card_glyph(icons::CLOSE_CIRCLE, theme.danger)
+                    } else {
+                        icon(icons::CHECK)
+                            .size(px(11.0))
+                            .flex_none()
+                            .text_color(theme.success.opacity(0.9))
+                            .into_any_element()
+                    }
+                }
+                TopicStatus::Idle => card_glyph(
+                    icons::CHAT_ROUND_LINE,
+                    if topic.focused {
+                        theme.text.opacity(0.82)
+                    } else {
+                        theme.text_muted.opacity(0.68)
+                    },
                 ),
-                TopicStatus::Unread => Some(
-                    div()
-                        .flex_none()
-                        .size(px(6.0))
-                        .rounded_full()
-                        .bg(theme.accent.opacity(0.9))
-                        .into_any_element(),
-                ),
-                TopicStatus::Idle => topic
-                    .beside
-                    .then(|| card_glyph(icons::DIFF_SPLIT, theme.text_muted.opacity(0.65))),
             };
+
+            // Quiet right corner: keep only the split icon when open beside
+            // (fades out cleanly as hover actions fade in).
+            let right_mark_el: Option<AnyElement> = topic
+                .beside
+                .then(|| card_glyph(icons::DIFF_SPLIT, theme.text_muted.opacity(0.65)));
 
             let bot_id_focus = bot.id.clone();
             let chat_id_focus = topic.chat_id.clone();
@@ -934,7 +931,7 @@ impl Shell {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .child(topic_dot(topic.colour_index, theme)),
+                                        .child(leading_mark),
                                 )
                                 .child(
                                     div()
@@ -949,7 +946,7 @@ impl Shell {
                                         .child(SharedString::from(topic.title.clone())),
                                 ),
                         )
-                        .child(
+                        .children(right_mark_el.map(|mark| {
                             div()
                                 .flex_none()
                                 .min_w(px(14.0))
@@ -957,8 +954,8 @@ impl Shell {
                                 .items_center()
                                 .justify_end()
                                 .opacity(1.0 - hover_t)
-                                .children(status_mark_el),
-                        ),
+                                .child(mark)
+                        })),
                 )
                 .children(worktree_line)
                 .children(hover_actions);
@@ -999,8 +996,9 @@ impl Shell {
                                 }
                             };
                             // Main-parity icon-only status: never render status words
-                            // ("approve", "asking", "waiting"); keep only duration/time
-                            // or the subtle unread dot on the right.
+                            // or noisy blue dots; finished unread Work already shows
+                            // green check / red X on the left and quiet relative time
+                            // on the right.
                             let corner: Option<AnyElement> = match child.status {
                                 SpineChildStatus::Running => work.map(|w| {
                                     let elapsed = crate::transcript::bot_plan::format_span(
@@ -1015,14 +1013,16 @@ impl Shell {
                                         theme,
                                     )
                                 }),
-                                SpineChildStatus::Unread => Some(
-                                    div()
-                                        .flex_none()
-                                        .size(px(5.5))
-                                        .rounded_full()
-                                        .bg(theme.accent.opacity(0.9))
-                                        .into_any_element(),
-                                ),
+                                SpineChildStatus::Unread => work.map(|w| {
+                                    card_corner(
+                                        super::items::ago(
+                                            w.ended_at.unwrap_or(w.created_at),
+                                            Utc::now(),
+                                        ),
+                                        None,
+                                        theme,
+                                    )
+                                }),
                                 SpineChildStatus::Waiting | SpineChildStatus::Idle => None,
                             };
                             let key = format!("bot-spine-work-{work_id}");
@@ -1035,6 +1035,7 @@ impl Shell {
                                     transcript::single_line(&child.title),
                                     corner,
                                     selected,
+                                    false,
                                     theme,
                                 )
                                 .debug_selector(move || selector.clone())
@@ -1078,8 +1079,22 @@ impl Shell {
                                 }
                                 _ => spine_fallback_mark(child.kind, child.status, ticker, theme),
                             };
-                            // Main-parity icon-only status: no "running"/"asking"/"manual"
-                            // words; show elapsed run span, unread dot, or next schedule time.
+                            // Main-parity icon-only status: show elapsed run span,
+                            // next schedule time, and (for unread routines) an
+                            // ultra-subtle neutral 4.5 px dot beside the schedule.
+                            let routine_unread = child.status == SpineChildStatus::Unread;
+                            let next_label = routine.and_then(|r| {
+                                let next = super::schedule::next_run(
+                                    &r.schedule,
+                                    r.enabled,
+                                    r.next_run_at,
+                                    &now_local,
+                                )?;
+                                Some(super::schedule::state_note(
+                                    super::schedule::JobState::Next(next),
+                                    &now_local,
+                                ))
+                            });
                             let corner: Option<AnyElement> = match child.status {
                                 SpineChildStatus::Running => {
                                     routine.and_then(|r| r.last_run.as_ref()).map(|run| {
@@ -1096,28 +1111,17 @@ impl Shell {
                                 SpineChildStatus::Unread => Some(
                                     div()
                                         .flex_none()
-                                        .size(px(5.5))
-                                        .rounded_full()
-                                        .bg(theme.accent.opacity(0.9))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(quiet_unread_dot(theme))
+                                        .children(next_label.map(|n| card_corner(n, None, theme)))
                                         .into_any_element(),
                                 ),
-                                SpineChildStatus::Idle | SpineChildStatus::Waiting => routine
-                                    .and_then(|r| {
-                                        let next = super::schedule::next_run(
-                                            &r.schedule,
-                                            r.enabled,
-                                            r.next_run_at,
-                                            &now_local,
-                                        )?;
-                                        Some(card_corner(
-                                            super::schedule::state_note(
-                                                super::schedule::JobState::Next(next),
-                                                &now_local,
-                                            ),
-                                            None,
-                                            theme,
-                                        ))
-                                    }),
+                                SpineChildStatus::Idle | SpineChildStatus::Waiting => {
+                                    next_label.map(|n| card_corner(n, None, theme))
+                                }
                             };
                             let key = format!("bot-spine-routine-{routine_id}");
                             let selector = key.clone();
@@ -1129,6 +1133,7 @@ impl Shell {
                                     transcript::single_line(&child.title),
                                     corner,
                                     selected,
+                                    routine_unread,
                                     theme,
                                 )
                                 .debug_selector(move || selector.clone())
@@ -1661,6 +1666,7 @@ fn spine_child_row(
     title: String,
     corner: Option<AnyElement>,
     selected: bool,
+    emphasize: bool,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
     let hover = crate::appearance::surface_style::sidebar_hover(theme);
@@ -1671,7 +1677,7 @@ fn spine_child_row(
         crate::kit::theme::wash(0.0)
     };
     let hover_bg = if selected { selected_wash } else { hover };
-    let rest_text = if selected {
+    let rest_text = if selected || emphasize {
         theme.text
     } else {
         theme.text.opacity(0.78)
@@ -1705,6 +1711,9 @@ fn spine_child_row(
                 .truncate()
                 .text_size(px(12.0))
                 .line_height(px(15.0))
+                .when(emphasize && !selected, |el| {
+                    el.font_weight(gpui::FontWeight::MEDIUM)
+                })
                 .child(SharedString::from(title)),
         )
         .children(corner)

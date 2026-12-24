@@ -717,8 +717,7 @@ struct SessionView: View {
             WorkspaceTitle(
                 bot: bot, device: model.deviceName(bot.hostDeviceId),
                 encryption: model.headerEncryptionBadge(for: chat),
-                topicTitle: openCount > 1 ? topicContext?.topicTitle : nil,
-                topicColourIndex: openCount > 1 ? topicContext?.topicColourIndex : nil
+                topicTitle: openCount > 1 ? topicContext?.topicTitle : nil
             )
             // The avatar's tile reads as part of Back without a gap as
             // wide as a session title's.

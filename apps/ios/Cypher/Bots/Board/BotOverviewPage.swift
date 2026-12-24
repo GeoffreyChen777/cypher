@@ -1,13 +1,13 @@
 // Compact iPhone & Folded iPhone Duo workspace board sheet (`BotOverviewPage`):
 // dual-tab layout splitting the two-zone Parallel Topics hierarchy so compact
 // screens avoid an overly long combined scroll:
-// - `话题线` (Upper Zone): aggregated Needs you (source-Topic dot + title,
-//   NO inline approve/decline buttons) + open Topics (8 pt palette dots,
-//   worktree chip, status mark, swipe-to-archive) + shallow 2-level child
-//   spine (live/unread Work & topic-scoped Routines).
-// - `工作区底座` (Lower Zone): standing Routines (with unread dots), Projects,
-//   Connections, Shortcuts, History (archived Topics w/ executed Work + Work
-//   filter), Decisions, Activity, and Memory.
+// - `话题线` (Upper Zone): aggregated Needs you (semantic glyph + muted source-
+//   Topic title, NO inline approve/decline buttons) + open Topics (restrained
+//   in-place leading status mark, worktree chip, swipe-to-archive) + shallow
+//   2-level child spine (live/unread Work & topic-scoped Routines).
+// - `工作区底座` (Lower Zone): standing Routines (subtle neutral unread dot),
+//   Projects, Connections, Shortcuts, History (archived Topics w/ executed Work
+//   + Work filter), Decisions, Activity, and Memory.
 
 import SwiftUI
 
@@ -230,7 +230,6 @@ struct BotOverviewPage: View {
     private func activeTopics(_ data: any WorkspaceData, _ bot: Bot) -> some View {
         let focusedChatId = model.focusedTopicChatId(for: bot)
         let topics = data.openTopics(of: bot, primaryChat: focusedChatId)
-        let colours = data.openTopicColours(of: bot.id)
         let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
         let displayedTopics: [BotSegment] =
             topics.isEmpty
@@ -251,8 +250,8 @@ struct BotOverviewPage: View {
                     .accessibilityIdentifier("board-topics-cap-hint")
             }
             ForEach(displayedTopics) { segment in
-                let colourIx = colours[segment.chatId] ?? topicColourIndex(seq: segment.seq)
                 let activity = data.topicActivity(for: segment.chatId, tree: tree, now: now)
+                let indicator = data.chat(id: segment.chatId).map { model.indicator(for: $0) } ?? .idle
                 let children = data.topicSpineChildren(of: segment.chatId, tree: tree, now: now)
                 let isFocused = segment.chatId == focusedChatId
 
@@ -260,7 +259,7 @@ struct BotOverviewPage: View {
                     model.selectWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
                     dismiss()
                 } label: {
-                    topicRowLabel(segment: segment, colourIndex: colourIx, activity: activity, isFocused: isFocused)
+                    topicRowLabel(segment: segment, activity: activity, indicator: indicator, isFocused: isFocused)
                 }
                 .tint(Theme.text)
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -304,13 +303,13 @@ struct BotOverviewPage: View {
 
     private func topicRowLabel(
         segment: BotSegment,
-        colourIndex: Int,
         activity: TopicActivity,
+        indicator: ChatIndicator,
         isFocused: Bool
     ) -> some View {
         let wtLabel = worktreeChipLabel(segment.worktreePath)
         return HStack(alignment: .center, spacing: 10) {
-            TopicDot(colourIndex: colourIndex, size: 8)
+            TopicLeadingMark(status: activity.status, indicator: indicator, isFocused: isFocused)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
@@ -329,9 +328,7 @@ struct BotOverviewPage: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            if activity.status != .idle {
-                TopicStatusMark(status: activity.status)
-            } else {
+            if activity.status == .idle {
                 Text(BotTime.ago(segment.lastAt ?? segment.openedAt))
                     .font(Theme.sans(13, relativeTo: .subheadline))
                     .foregroundStyle(Theme.textFaint)
@@ -355,7 +352,7 @@ struct BotOverviewPage: View {
             }
         let work = child.kind == .work ? data.work(id: child.id) : nil
         let routine = child.kind == .routine ? data.routine(id: child.id) : nil
-        let showUnreadDot = child.status == .unread
+        let showRoutineUnread = child.kind == .routine && child.status == .unread
         let note: String? =
             switch child.kind {
             case .work:
@@ -365,7 +362,9 @@ struct BotOverviewPage: View {
                         BotTime.span(now - (work.startedAt ?? work.createdAt))
                     case .awaitingInput:
                         BotTime.ago(work.createdAt)
-                    case .waiting, .unread, .idle:
+                    case .unread:
+                        BotTime.ago(work.endedAt ?? work.createdAt)
+                    case .waiting, .idle:
                         nil
                     }
                 } else {
@@ -376,9 +375,9 @@ struct BotOverviewPage: View {
                     switch child.status {
                     case .running:
                         routine.lastRun.map { BotTime.span(now - $0.at) }
-                    case .awaitingInput, .unread:
+                    case .awaitingInput:
                         nil
-                    case .idle, .waiting:
+                    case .unread, .idle, .waiting:
                         if case .next(let at) = BoardRoutineState(routine, now: now) {
                             BotTime.next(at, now: now)
                         } else {
@@ -399,13 +398,14 @@ struct BotOverviewPage: View {
                 SpineChildMark(child: child, work: work, routine: routine)
                     .frame(width: 16)
                 Text(singleLine(child.title))
-                    .font(Theme.sans(14.5, relativeTo: .subheadline))
-                    .foregroundStyle(Theme.textMuted)
+                    .font(Theme.sans(14.5, weight: showRoutineUnread ? .medium : .regular, relativeTo: .subheadline))
+                    .foregroundStyle(showRoutineUnread ? Theme.text : Theme.textMuted)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if showUnreadDot {
-                    UnreadDot(size: 6)
-                } else if let note {
+                if showRoutineUnread {
+                    UnreadDot()
+                }
+                if let note {
                     Text(note)
                         .font(Theme.sans(12, relativeTo: .caption))
                         .foregroundStyle(Theme.textFaint)
@@ -447,12 +447,7 @@ struct BotOverviewPage: View {
             ForEach(routines.prefix(Self.routineRows)) { routine in
                 let unread = standingRoutineIsUnread(routine)
                 NavigationLink(value: BotPage.routine(routine.id)) {
-                    HStack(spacing: 8) {
-                        RoutineRow(routine: routine)
-                        if unread {
-                            UnreadDot(size: 6)
-                        }
-                    }
+                    RoutineRow(routine: routine)
                 }
                 .simultaneousGesture(
                     TapGesture().onEnded {

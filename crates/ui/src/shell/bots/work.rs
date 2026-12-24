@@ -908,7 +908,7 @@ impl Shell {
             super::topics::topic_badge_for_chat(state, &work.bot_id, &work.chat_id)
         };
         let subtitle: Option<AnyElement> = match (source_topic, place) {
-            (Some((colour, topic_title)), Some(place)) => Some(
+            (Some(topic_title), Some(place)) => Some(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -916,7 +916,6 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
                     .child(
                         div()
                             .min_w_0()
@@ -927,22 +926,12 @@ impl Shell {
                     .child(place)
                     .into_any_element(),
             ),
-            (Some((colour, topic_title)), None) => Some(
+            (Some(topic_title), None) => Some(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(topic_title)),
-                    )
+                    .truncate()
+                    .child(SharedString::from(topic_title))
                     .into_any_element(),
             ),
             (None, Some(place)) => Some(place.into_any_element()),

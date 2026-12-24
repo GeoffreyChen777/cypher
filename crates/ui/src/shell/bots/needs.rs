@@ -992,12 +992,9 @@ impl Shell {
                     }
                     _ => open.as_ref() == Some(&PanelItem::Need(item.key.clone())),
                 };
-                // Subtle 8 px palette color dot when tied to an open Topic,
-                // else the item's quiet glyph.
-                let mark = match item.topic.topic_colour_index {
-                    Some(ix) => super::topics::topic_dot(ix, theme),
-                    None => card_glyph(item.glyph, item.ink(theme)),
-                };
+                // Restore main's semantic glyph (checklist / shield / question
+                // / flag); the quiet subtitle underneath carries the source topic.
+                let mark = card_glyph(item.glyph, item.ink(theme));
                 let context_line = item
                     .topic
                     .topic_title
@@ -1292,17 +1289,12 @@ impl Shell {
             Some(topic_title) if !topic_title.is_empty() => topic_title.to_string(),
             _ => item.source.clone(),
         };
-        let topic_ping = item
-            .topic
-            .topic_colour_index
-            .map(|ix| super::topics::topic_dot(ix, theme));
         div()
             .h(px(22.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(7.0))
-            .children(topic_ping)
             .child(
                 icon(item.glyph)
                     .size(px(13.0))
