@@ -307,3 +307,171 @@ struct BotQuote: View {
         .padding(.vertical, 4)
     }
 }
+
+// MARK: - Parallel Topics palette & quiet marks
+
+/// Adaptive sRGB colors for `topicPalette` (`crates/proto/src/parallel_topics.rs`).
+/// Used ONLY for 8 pt circular topic dots and source-topic context dots —
+/// never glowing borders or colored frames.
+enum TopicPaletteStyle {
+    static func color(index: Int) -> Color {
+        let count = topicPalette.count
+        let normalized = ((index % count) + count) % count
+        let hue = topicPalette[normalized]
+        return Theme.adaptive(light: hexColor(hue.light), dark: hexColor(hue.dark))
+    }
+
+    private static func hexColor(_ rgb: UInt32) -> Color {
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
+    }
+}
+
+/// Stable 8 pt circular palette dot identifying an open Topic.
+struct TopicDot: View {
+    let colourIndex: Int
+    var size: CGFloat = 8
+
+    var body: some View {
+        Circle()
+            .fill(TopicPaletteStyle.color(index: colourIndex))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Quiet unread indicator dot (6 pt) for finished unread `Work` and unread
+/// standing `Routine` runs.
+struct UnreadDot: View {
+    var size: CGFloat = 6
+
+    var body: some View {
+        Circle()
+            .fill(Theme.accent)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Source-topic context badge: optional 8 pt circular palette dot (open topic)
+/// + muted topic title. Renders nothing for workspace-wide items with no topic.
+struct TopicSourceTag: View {
+    let context: NeedsYouTopicContext
+    var fontSize: CGFloat = 11.5
+
+    var body: some View {
+        if context.topicColourIndex != nil || (context.topicTitle?.isEmpty == false) {
+            HStack(spacing: 5) {
+                if let ix = context.topicColourIndex {
+                    TopicDot(colourIndex: ix, size: 8)
+                }
+                if let title = context.topicTitle, !title.isEmpty {
+                    Text(singleLine(title))
+                        .font(Theme.sans(fontSize, weight: .medium, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(1)
+                }
+            }
+        }
+    }
+}
+
+/// Subtle neutral chip displaying a linked worktree name when an open Topic
+/// runs in an isolated git worktree (`BotSegment.worktreePath != nil`).
+struct TopicWorktreeChip: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 8.5, weight: .semibold))
+            Text(label)
+                .font(Theme.sans(10, weight: .medium, relativeTo: .caption2))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Theme.textMuted)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(Theme.text.opacity(0.06), in: Capsule())
+    }
+}
+
+/// Quiet live status mark for an open Topic row (ProgressRing spinner / amber
+/// awaiting dot / subtle unread dot).
+struct TopicStatusMark: View {
+    let status: TopicStatus
+
+    var body: some View {
+        switch status {
+        case .working:
+            ProgressRing(state: .running, size: 12)
+        case .awaitingInput:
+            Circle()
+                .fill(Theme.warning)
+                .frame(width: 6.5, height: 6.5)
+                .accessibilityLabel("Waiting on you")
+        case .unread:
+            UnreadDot(size: 6)
+                .accessibilityLabel("Unread")
+        case .idle:
+            EmptyView()
+        }
+    }
+}
+
+/// Quiet status mark for a shallow 2-level Topic spine child (`Work` or
+/// topic-scoped `Routine`).
+struct SpineChildMark: View {
+    let child: TopicSpineChild
+    var work: BotWork? = nil
+
+    var body: some View {
+        switch child.kind {
+        case .work:
+            if let work, child.status == .running || child.status == .waiting {
+                let (done, total) = work.progress
+                ProgressRing(state: child.status == .waiting ? .waiting : .running, done: done, total: total, size: 12)
+            } else {
+                switch child.status {
+                case .awaitingInput:
+                    if work?.awaitingApproval == true {
+                        Image(systemName: "checklist")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(Theme.warning)
+                    } else {
+                        Image(systemName: "questionmark.circle")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(Theme.warning)
+                    }
+                case .running:
+                    ProgressRing(state: .running, size: 12)
+                case .waiting:
+                    ProgressRing(state: .waiting, size: 12)
+                case .unread:
+                    UnreadDot(size: 6)
+                case .idle:
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Theme.textFaint)
+                }
+            }
+        case .routine:
+            switch child.status {
+            case .awaitingInput:
+                Image(systemName: "questionmark.circle")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Theme.warning)
+            case .running:
+                ProgressRing(state: .running, size: 12)
+            case .unread:
+                UnreadDot(size: 6)
+            case .idle, .waiting:
+                Image(systemName: "clock")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Theme.textFaint)
+            }
+        }
+    }
+}

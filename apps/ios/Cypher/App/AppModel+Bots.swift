@@ -35,10 +35,104 @@ extension AppModel {
         return live ? store.sendSteer(prompt: text) : store.sendRun(prompt: text, chat: chat)
     }
 
-    /// Sends a shortcut request to a workspace's active conversation chat.
+    /// Currently focused open topic chat id for `bot`, preferring local
+    /// parallel-topic selection when it still refers to an open topic, else
+    /// falling back to `bot.chatId`.
+    func focusedTopicChatId(for bot: Bot) -> String {
+        if let focused = focusedTopicChatByBot[bot.id], let data {
+            let openIds = Set(data.allOpenTopics(of: bot.id).map(\.chatId))
+            if openIds.contains(focused) || (openIds.isEmpty && focused == bot.chatId),
+                data.chat(id: focused) != nil
+            {
+                return focused
+            }
+        }
+        return bot.chatId
+    }
+
+    /// The `Chat` currently focused in the workspace's center canvas.
+    func focusedTopicChat(for bot: Bot) -> Chat? {
+        data?.chat(id: focusedTopicChatId(for: bot)) ?? data?.botChat(bot)
+    }
+
+    /// Open a new parallel topic in `botId`, focusing it immediately and
+    /// recording any non-blocking soft-cap notice.
+    @discardableResult
+    func openWorkspaceTopic(
+        botId: String, title: String? = nil, prompt: String? = nil, fromRoutineId: String? = nil,
+        model: String? = nil, thinking: String? = nil, fast: Bool? = nil
+    ) async throws -> OpenWorkspaceTopicReply {
+        let reply = try await workspaceData().openWorkspaceTopic(
+            botId: botId, title: title, prompt: prompt, fromRoutineId: fromRoutineId,
+            model: model, thinking: thinking, fast: fast)
+        focusedTopicChatByBot[botId] = reply.chatId
+        if let warning = reply.softCapWarning, !warning.isEmpty {
+            topicSoftCapNoticeByBot[botId] = warning
+        } else if reply.openTopicCount < openTopicsSoftCap {
+            topicSoftCapNoticeByBot[botId] = nil
+        }
+        return reply
+    }
+
+    /// Archive an open parallel topic and update local focus cleanly.
+    @discardableResult
+    func archiveWorkspaceTopic(botId: String, chatId: String) async throws -> ArchiveWorkspaceTopicReply {
+        let reply = try await workspaceData().archiveWorkspaceTopic(botId: botId, chatId: chatId)
+        topicDrafts[chatId] = nil
+        if focusedTopicChatByBot[botId] == chatId || bot(id: botId)?.chatId == chatId {
+            if let next = reply.primaryChatId, !next.isEmpty {
+                focusedTopicChatByBot[botId] = next
+            } else {
+                focusedTopicChatByBot[botId] = nil
+            }
+        }
+        if let cap = data?.openTopicsCap(of: botId), !cap.reached {
+            topicSoftCapNoticeByBot[botId] = nil
+        }
+        return reply
+    }
+
+    /// Focus an open topic in `botId` (`FocusWorkspaceTopic`), updating local
+    /// focus immediately for zero-latency switching.
+    @discardableResult
+    func focusWorkspaceTopic(botId: String, chatId: String) async throws -> FocusWorkspaceTopicReply {
+        let previous = focusedTopicChatByBot[botId]
+        focusedTopicChatByBot[botId] = chatId
+        do {
+            let reply = try await workspaceData().focusWorkspaceTopic(botId: botId, chatId: chatId)
+            focusedTopicChatByBot[botId] = reply.primaryChatId
+            return reply
+        } catch {
+            if focusedTopicChatByBot[botId] == chatId {
+                focusedTopicChatByBot[botId] = previous
+            }
+            throw error
+        }
+    }
+
+    /// Immediate local topic switch with background `FocusWorkspaceTopic` sync
+    /// (so reading a cached open topic works smoothly even while offline).
+    func selectWorkspaceTopic(botId: String, chatId: String) {
+        focusedTopicChatByBot[botId] = chatId
+        Task { @MainActor in
+            _ = try? await data?.focusWorkspaceTopic(botId: botId, chatId: chatId)
+        }
+    }
+
+    /// Mark a finished work item seen (`markBotWorkSeen`).
+    func markBotWorkSeen(workId: String, at: Int64? = nil) async throws {
+        try await workspaceData().markBotWorkSeen(workId: workId, at: at)
+    }
+
+    /// Mark a routine's latest finished run seen (`markBotRoutineSeen`).
+    func markBotRoutineSeen(routineId: String, at: Int64? = nil) async throws {
+        try await workspaceData().markBotRoutineSeen(routineId: routineId, at: at)
+    }
+
+    /// Sends a shortcut request to a workspace's currently focused topic chat.
     @discardableResult
     func sendWorkspaceShortcutRequest(_ text: String, bot: Bot) -> Bool {
-        guard let chat = data?.botChat(bot) else { return false }
+        guard let chat = focusedTopicChat(for: bot) else { return false }
         return sendChatRequest(text, chat: chat)
     }
 }

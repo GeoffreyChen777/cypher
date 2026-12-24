@@ -42,6 +42,8 @@ enum BotPage: Hashable, Sendable {
     case decisions(segmentId: String?)
     /// An earlier topic's conversation, read-only, landing on `entryId`.
     case topic(String, entryId: String? = nil)
+    /// Archived topics & work history search.
+    case history
 
     /// The page that settles a Needs you item; nil for the workspace's own
     /// question, which is answered in its chat.
@@ -101,6 +103,7 @@ enum BotPage: Hashable, Sendable {
         case ("topic", let id?):
             // A legacy range's id holds a colon of its own (`<chatId>:<n>`).
             self = .topic(rest.map { "\(id):\($0)" } ?? id)
+        case ("history", nil): self = .history
         case ("memory-file", let path?):
             // The split stops at two colons; the rest is the path's own.
             self = .memoryFile(.workspace(botId: botId), path: rest.map { "\(path):\($0)" } ?? path)

@@ -27,20 +27,19 @@ final class WorkspaceBoardUITests: XCTestCase {
         capture(app, "approval-approved")
     }
 
-    func testARowsIconButtonsDecideInPlaceWithoutOpeningTheRow() {
+    func testTappingANeedsYouRowOpensItsDetailWithoutInlineButtons() {
         let app = board("overview")
-        let approve = app.buttons["row-approve-approval:approval-staging"]
-        XCTAssertTrue(approve.waitForHittable(timeout: Self.launch), "Approve is a button on the row")
-        XCTAssertTrue(app.buttons["row-decline-approval:approval-staging"].isHittable, "so is Decline")
-        approve.tap()
-        // Decided where it stands: the row leaves Needs you and the board
-        // stays on the overview (the tap didn't open the approval).
-        XCTAssertTrue(approve.wait(until: "exists == false", timeout: 15), "the approved row leaves Needs you")
-        XCTAssertFalse(
-            app.descendants(matching: .any)["approval-status"].waitForExistence(timeout: 3),
-            "the icon's tap is the button's alone, not the row's")
-        XCTAssertTrue(app.descendants(matching: .any)["board-needs-header"].exists)
-        capture(app, "row-approved")
+        XCTAssertTrue(app.descendants(matching: .any)["board-needs-header"].waitForExistence(timeout: Self.launch))
+        // `[d-5c0bdddb11]`: no inline approve/decline buttons on Needs you rows.
+        XCTAssertFalse(app.buttons["row-approve-approval:approval-staging"].exists)
+        XCTAssertFalse(app.buttons["row-decline-approval:approval-staging"].exists)
+        let row = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Start a session in webapp'"))
+            .firstMatch
+        XCTAssertTrue(row.waitForHittable(timeout: 5))
+        row.tap()
+        XCTAssertTrue(app.descendants(matching: .any)["approval-status"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["decision-approve"].waitForHittable(timeout: 5))
+        capture(app, "row-opened-detail")
     }
 
     func testAPermissionCardShowsEveryOptionAsAButton() {
@@ -104,19 +103,6 @@ final class WorkspaceBoardUITests: XCTestCase {
         }
         XCTAssertEqual(capsule.midY, circle.midY, accuracy: 1, "Run once stands level with the circles")
         capture(app, "decision-heights")
-        app.terminate()
-
-        let overview = board("overview")
-        let rowApprove = overview.buttons["row-approve-approval:approval-staging"]
-        XCTAssertTrue(rowApprove.waitForHittable(timeout: Self.launch))
-        // The board opens at the sheet's middle height, which iOS draws a
-        // little scaled down: measure it at full height.
-        overview.swipeUp(velocity: .slow)
-        XCTAssertTrue(rowApprove.waitForHittable(timeout: 5))
-        let rowDecline = overview.buttons["row-decline-approval:approval-staging"]
-        print("decision heights: row-approve=\(rowApprove.frame.height) row-decline=\(rowDecline.frame.height)")
-        XCTAssertEqual(rowApprove.frame.height, circle.height, accuracy: 1, "a row's ✓ is as tall")
-        XCTAssertEqual(rowDecline.frame.height, circle.height, accuracy: 1, "so is its ✕")
     }
 
     func testReviewingAnAnswerEditsAndSendsIt() {

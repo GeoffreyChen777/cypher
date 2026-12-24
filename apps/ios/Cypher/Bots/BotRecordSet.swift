@@ -103,9 +103,17 @@ extension BotRecords {
             }
         }
         // Likewise a routine's session: its run may have ended while what it
-        // asks stays open (a blocked goal outlives its run).
+        // asks stays open (a blocked goal outlives its run). Sort `Option<i64>`
+        // with nil < any value, matching Rust `Option::cmp`.
         for routine in routines.filter({ $0.botId == botId })
-            .sorted(by: { ($0.lastRun?.at ?? 0) < ($1.lastRun?.at ?? 0) })
+            .sorted(by: { lhs, rhs in
+                switch (lhs.lastRun?.at, rhs.lastRun?.at) {
+                case (nil, nil): false
+                case (nil, .some): true
+                case (.some, nil): false
+                case (.some(let a), .some(let b)): a < b
+                }
+            })
         {
             for session in routine.sessionIds where asking(session) {
                 items.append(.asking(chatId: session, workId: nil))

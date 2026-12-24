@@ -168,6 +168,7 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
     let title: String
     /// Lines the title may take; nil on the item's own page.
     var titleLines: Int? = 3
+    var topicContext: NeedsYouTopicContext? = nil
     var link: NeedsCardLink?
     var linkId: String?
     @ViewBuilder var content: Content
@@ -206,6 +207,11 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
 
     private func headLabel(opens: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let topicContext,
+                topicContext.topicColourIndex != nil || (topicContext.topicTitle?.isEmpty == false)
+            {
+                TopicSourceTag(context: topicContext, fontSize: 12)
+            }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 if let lineIcon {
                     LineIconView(lineIcon, size: 14, color: tint)
@@ -255,12 +261,14 @@ struct NeedsYouCard<Content: View, Actions: View>: View {
 extension NeedsYouCard where Actions == EmptyView {
     init(
         symbol: String, tint: Color = Theme.warning, lineIcon: LineIcon? = nil, source: String, at: Int64? = nil,
-        title: String, titleLines: Int? = 3, link: NeedsCardLink? = nil, linkId: String? = nil,
+        title: String, titleLines: Int? = 3, topicContext: NeedsYouTopicContext? = nil,
+        link: NeedsCardLink? = nil, linkId: String? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.init(
             symbol: symbol, tint: tint, lineIcon: lineIcon, source: source, at: at, title: title,
-            titleLines: titleLines, link: link, linkId: linkId, content: content, actions: { EmptyView() })
+            titleLines: titleLines, topicContext: topicContext, link: link, linkId: linkId,
+            content: content, actions: { EmptyView() })
     }
 }
 

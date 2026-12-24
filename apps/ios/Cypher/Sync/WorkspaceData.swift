@@ -164,6 +164,19 @@ protocol WorkspaceData: AnyObject {
     func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply
     /// The frozen digest a topic's agent started with; nil for none.
     func topicDigest(bot: Bot, chatId: String) async throws -> String?
+    /// Open a new parallel topic in workspace `botId` (`OpenWorkspaceTopic`).
+    func openWorkspaceTopic(
+        botId: String, title: String?, prompt: String?, fromRoutineId: String?,
+        model: String?, thinking: String?, fast: Bool?
+    ) async throws -> OpenWorkspaceTopicReply
+    /// Close/archive an open parallel topic (`ArchiveWorkspaceTopic`).
+    func archiveWorkspaceTopic(botId: String, chatId: String) async throws -> ArchiveWorkspaceTopicReply
+    /// Focus an open parallel topic as the workspace's primary chat (`FocusWorkspaceTopic`).
+    func focusWorkspaceTopic(botId: String, chatId: String) async throws -> FocusWorkspaceTopicReply
+    /// Mark a finished work item seen by the owner (`Mutate markBotWorkSeen`).
+    func markBotWorkSeen(workId: String, at: Int64?) async throws
+    /// Mark a routine's latest finished run seen by the owner (`Mutate markBotRoutineSeen`).
+    func markBotRoutineSeen(routineId: String, at: Int64?) async throws
 }
 
 extension Chat {
@@ -208,6 +221,19 @@ extension WorkspaceData {
         throw BotActionError.topicsUnavailable
     }
     func topicDigest(bot: Bot, chatId: String) async throws -> String? { nil }
+    func openWorkspaceTopic(
+        botId: String, title: String? = nil, prompt: String? = nil, fromRoutineId: String? = nil
+    ) async throws -> OpenWorkspaceTopicReply {
+        try await openWorkspaceTopic(
+            botId: botId, title: title, prompt: prompt, fromRoutineId: fromRoutineId,
+            model: nil, thinking: nil, fast: nil)
+    }
+    func markBotWorkSeen(workId: String) async throws {
+        try await markBotWorkSeen(workId: workId, at: nil)
+    }
+    func markBotRoutineSeen(routineId: String) async throws {
+        try await markBotRoutineSeen(routineId: routineId, at: nil)
+    }
     /// Pause, resume or clear (the goal strip's buttons).
     func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {
         try await setChatGoal(deviceId: deviceId, chatId: chatId, action: action, objective: nil, answer: nil).reply

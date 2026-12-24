@@ -105,6 +105,10 @@ struct BotSegment: Codable, Hashable, Identifiable, Sendable {
     var pass: TopicPass?
     var prev: String?
     var next: String?
+    /// Linked worktree path created by the host when this topic's direct
+    /// project work needed isolation from another open topic writing to the
+    /// same checkout. Host-written only.
+    var worktreePath: String?
 
     /// A range of a legacy doc rather than a whole doc.
     var isRange: Bool { range != nil || id != chatId }
@@ -150,7 +154,7 @@ struct TopicPass: Codable, Hashable, Sendable {
 extension BotSegment {
     private enum CodingKeys: String, CodingKey {
         case id, botId, chatId, seq, state, reason, openedAt, closedAt, range, firstAt, lastAt
-        case entries, ownerMessages, bytes, title, summary, summaryState, pass, prev, next
+        case entries, ownerMessages, bytes, title, summary, summaryState, pass, prev, next, worktreePath
     }
 
     init(from decoder: Decoder) throws {
@@ -177,6 +181,7 @@ extension BotSegment {
         pass = try? c.decodeIfPresent(TopicPass.self, forKey: .pass)
         prev = try c.decodeIfPresent(String.self, forKey: .prev)
         next = try c.decodeIfPresent(String.self, forKey: .next)
+        worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
     }
 }
 

@@ -154,8 +154,25 @@ struct BotWork: Codable, Hashable, Identifiable, Sendable {
     var levelQuote: String?
     /// The level the host last gave the plan's sessions.
     var appliedLevel: String?
+    /// Owner-written: when the owner last opened/acknowledged this finished
+    /// work item (epoch ms). Compared against `finishedAt` so just-finished
+    /// unread work stays on its topic's child spine until seen on any device.
+    var lastSeenAt: Int64?
 
     var isLive: Bool { state == .proposed || state == .running }
+
+    /// When a finished work item ended, falling back to `createdAt` for older
+    /// rows that lack `endedAt` (bot_records.rs `finished_at`).
+    var finishedAt: Int64 { endedAt ?? createdAt }
+
+    /// Whether a finished work item (`done`, `failed`, `stopped`) has not yet
+    /// been seen/acknowledged by the owner (`lastSeenAt`). Live and cancelled
+    /// plans never read as finished-unread (bot_records.rs `is_unread`).
+    var isUnread: Bool {
+        guard state == .done || state == .failed || state == .stopped else { return false }
+        guard let seen = lastSeenAt else { return true }
+        return finishedAt > seen
+    }
 
     /// Its whole limit: its own (else `fallback`, the workspace's) plus
     /// what the owner added (bot_records.rs `limit_minutes`).
@@ -269,7 +286,7 @@ extension BotWork {
         case id, botId, title, instruction, summary, steps, state, chatId, toolCallId, threadChatId
         case createdAt, startedAt, endedAt, result, decision, stopRequestedAt
         case timeLimitMinutes, timeAddedMinutes, coordinatorChoice, bodyRev, resultRev, steered
-        case level, proposedLevel, levelQuote, appliedLevel
+        case level, proposedLevel, levelQuote, appliedLevel, lastSeenAt
     }
 
     init(from decoder: Decoder) throws {
@@ -303,6 +320,7 @@ extension BotWork {
         proposedLevel = (try? c.decodeIfPresent(String.self, forKey: .proposedLevel)) ?? nil
         levelQuote = (try? c.decodeIfPresent(String.self, forKey: .levelQuote)) ?? nil
         appliedLevel = (try? c.decodeIfPresent(String.self, forKey: .appliedLevel)) ?? nil
+        lastSeenAt = (try? c.decodeIfPresent(Int64.self, forKey: .lastSeenAt)) ?? nil
         closeSteps()
     }
 }
@@ -635,6 +653,16 @@ extension RoutineTarget: Codable {
     }
 }
 
+/// Where a routine lives in the two-zone workspace hierarchy
+/// (bot_records.rs `RoutineScope`).
+enum RoutineScope: String, Codable, Hashable, Sendable {
+    /// Standing workspace-wide routine shown in the lower Workspace Base.
+    case workspace
+    /// Topic-scoped routine nested under an open topic's child spine
+    /// (`BotRoutine.topicChatId` is non-empty).
+    case topic
+}
+
 /// A workspace job run by hand or on a schedule, in the background (registry kind
 /// `botRoutines`). Scheduled runs reuse one standing session
 /// (`threadChatId`); each Run now gets a fresh one (`manualChatId`).
@@ -668,6 +696,33 @@ struct BotRoutine: Codable, Hashable, Identifiable, Sendable {
     var worktreePath: String?
     var lastRun: RunRecord?
     var nextRunAt: Int64?
+    /// Topic chat this routine is scoped to; nil = standing workspace routine
+    /// in the lower Workspace Base, non-empty = topic-scoped routine nested
+    /// under that topic's child spine.
+    var topicChatId: String?
+    /// Owner-written: when the owner last opened/read a finished run
+    /// (epoch ms). Compared against `lastRun`'s end time so a finished run
+    /// shows an unread dot until opened on any device.
+    var lastSeenRunAt: Int64?
+
+    /// Whether this routine is scoped to a topic or stands at the workspace
+    /// base (bot_records.rs `BotRoutine::scope`).
+    var scope: RoutineScope {
+        if let topicChatId, !topicChatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .topic
+        }
+        return .workspace
+    }
+
+    /// Whether the routine's latest finished run (`done` or `failed`) has not
+    /// yet been seen by the owner (`lastSeenRunAt`) (bot_records.rs
+    /// `BotRoutine::has_unread_run`).
+    var hasUnreadRun: Bool {
+        guard let run = lastRun, run.outcome == .done || run.outcome == .failed else { return false }
+        let finishedAt = run.endedAt ?? run.at
+        guard let seen = lastSeenRunAt else { return true }
+        return finishedAt > seen
+    }
 
     /// Its runs' model, thinking and Fast mode, as far as it names them.
     var sessionChoice: SessionChoice {
@@ -712,7 +767,7 @@ extension BotRoutine {
     private enum CodingKeys: String, CodingKey {
         case id, botId, name, prompt, target, model, thinking, fast, schedule, enabled, writeNotes, workDirectly
         case createdAt, updatedAt, runRequestedAt, runNote, threadChatId, manualChatId, worktreePath, lastRun
-        case nextRunAt
+        case nextRunAt, topicChatId, lastSeenRunAt
     }
 
     init(from decoder: Decoder) throws {
@@ -738,6 +793,8 @@ extension BotRoutine {
         worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
         lastRun = try c.decodeIfPresent(RunRecord.self, forKey: .lastRun)
         nextRunAt = try c.decodeIfPresent(Int64.self, forKey: .nextRunAt)
+        topicChatId = (try? c.decodeIfPresent(String.self, forKey: .topicChatId)) ?? nil
+        lastSeenRunAt = (try? c.decodeIfPresent(Int64.self, forKey: .lastSeenRunAt)) ?? nil
     }
 }
 

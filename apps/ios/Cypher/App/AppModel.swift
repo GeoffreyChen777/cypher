@@ -95,6 +95,15 @@ final class AppModel {
     /// Drafts waiting for a session's composer (a fork's or a restart's
     /// edited prompt).
     @ObservationIgnored var pendingDrafts: [String: String] = [:]
+    /// Per-topic composer drafts preserved when switching between open topics.
+    @ObservationIgnored var topicDrafts: [String: String] = [:]
+    /// Per-topic unpinned scroll anchor entry id preserved across open topic switches.
+    @ObservationIgnored var topicScrollAnchors: [String: String] = [:]
+    /// Currently focused open topic chat id per workspace (local immediate
+    /// selection synchronized with `FocusWorkspaceTopic` / `Bot.chatId`).
+    var focusedTopicChatByBot: [String: String] = [:]
+    /// Non-blocking soft-cap notice returned by `OpenWorkspaceTopic`, by botId.
+    var topicSoftCapNoticeByBot: [String: String] = [:]
     /// Returned drafts already put into a composer (`takeReturnedDraft`), by
     /// chat id and notice time.
     @ObservationIgnored var returnedDrafts: Set<String> = []

@@ -51,8 +51,15 @@ struct WorkListPage: View {
         if !items.isEmpty {
             Section {
                 ForEach(items) { work in
-                    NavigationLink(value: BotPage.workItem(work.id)) { WorkRow(work: work) }
-                        .accessibilityIdentifier("work-\(work.id)")
+                    NavigationLink(value: BotPage.workItem(work.id)) {
+                        HStack(spacing: 8) {
+                            WorkRow(work: work)
+                            if work.isUnread {
+                                UnreadDot(size: 6)
+                            }
+                        }
+                    }
+                    .accessibilityIdentifier("work-\(work.id)")
                 }
             } header: {
                 ListSectionHeader(title: title)
@@ -83,6 +90,10 @@ struct WorkItemPage: View {
         if let work = model.data?.work(id: workId) {
             page(work)
                 .task(id: BodyWatch(work)) { await watchBodies(BodyWatch(work)) }
+                .task(id: work.isUnread) {
+                    guard work.isUnread else { return }
+                    try? await model.markBotWorkSeen(workId: work.id)
+                }
         } else {
             BotEmptyState(
                 symbol: "list.bullet.indent", title: "Work gone", hint: "It was deleted on another device."
@@ -171,32 +182,42 @@ struct WorkItemPage: View {
             // project every step works in. Counts and times are not
             // repeated here: the steps show how far it is.
             Section {
+                let topicContext = model.data?.topicContext(chatId: work.chatId, botId: work.botId)
                 BotItemHeader(
                     status: work.statusWord, title: work.title, details: work.times(), statusIdentifier: "work-status"
                 ) {
                     WorkMark(work: work)
                 } line: {
-                    // The level it runs at, while it may still change: a
-                    // change reaches its running sessions at once.
-                    if work.isLive {
-                        HStack(spacing: 8) {
-                            PlanLevelPicker(level: work.effectiveLevel, identifier: "work-level") { level in
-                                actions.run {
-                                    try await model.workspaceData().setWorkLevel(workId: work.id, level: level.sandbox)
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let topicContext,
+                            topicContext.topicColourIndex != nil || (topicContext.topicTitle?.isEmpty == false)
+                        {
+                            TopicSourceTag(context: topicContext, fontSize: 12.5)
+                                .accessibilityIdentifier("work-source-topic")
+                        }
+                        // The level it runs at, while it may still change: a
+                        // change reaches its running sessions at once.
+                        if work.isLive {
+                            HStack(spacing: 8) {
+                                PlanLevelPicker(level: work.effectiveLevel, identifier: "work-level") { level in
+                                    actions.run {
+                                        try await model.workspaceData().setWorkLevel(
+                                            workId: work.id, level: level.sandbox)
+                                    }
+                                }
+                                .disabled(actions.busy)
+                                if work.levelPending {
+                                    Text("Applying…")
+                                        .font(Theme.sans(12.5, relativeTo: .footnote))
+                                        .foregroundStyle(Theme.textFaint)
+                                        .accessibilityIdentifier("work-level-pending")
                                 }
                             }
-                            .disabled(actions.busy)
-                            if work.levelPending {
-                                Text("Applying…")
-                                    .font(Theme.sans(12.5, relativeTo: .footnote))
-                                    .foregroundStyle(Theme.textFaint)
-                                    .accessibilityIdentifier("work-level-pending")
+                            if phase.awaiting, let quote = nonEmpty(work.levelQuote) {
+                                Text("“\(quote)”")
+                                    .lineLimit(3)
+                                    .accessibilityIdentifier("work-level-quote")
                             }
-                        }
-                        if phase.awaiting, let quote = nonEmpty(work.levelQuote) {
-                            Text("“\(quote)”")
-                                .lineLimit(3)
-                                .accessibilityIdentifier("work-level-quote")
                         }
                     }
                 }
