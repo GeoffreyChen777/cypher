@@ -297,6 +297,7 @@ struct PillFrame {
 struct PillParts {
     pill: gpui::Div,
     strip: Option<gpui::Div>,
+    new_topic_button: Option<AnyElement>,
     send_button: AnyElement,
     edge_ring: Option<AnyElement>,
     cluster_dy: f32,
@@ -623,6 +624,65 @@ impl Composer {
         }
     }
 
+    /// Quiet 1-click "New topic" button shown in the composer bar while a
+    /// workspace's focused topic is `Working`, beside the default Steer/Stop
+    /// button so the owner can branch into a parallel topic without waiting.
+    fn render_busy_new_topic_button(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let bot_id = busy_new_topic_bot_id(self.state.read(cx), &self.transport, self.run_live(cx))?;
+        let has_draft = !self.input.read(cx).text().trim().is_empty();
+        let tip: SharedString = if has_draft {
+            "Start a new topic with this message".into()
+        } else {
+            "Start a new parallel topic".into()
+        };
+        let key = format!("composer-new-topic-{}", cx.entity_id());
+        Some(
+            div()
+                .id("composer-new-topic")
+                .debug_selector(|| "composer-new-topic".into())
+                .flex_none()
+                .h(px(26.0))
+                .px(px(9.0))
+                .rounded_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .cursor_pointer()
+                .bg(motion::hover_blend(
+                    &key,
+                    crate::kit::theme::ink(0.05),
+                    crate::kit::theme::ink(0.11),
+                ))
+                .on_hover(motion::hover_listener(key.clone()))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| BusyTopicTooltip(tip.clone())).into()
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.trigger_new_topic(bot_id.clone(), cx);
+                }))
+                .child(
+                    crate::kit::icons::icon(crate::kit::icons::PLUS)
+                        .size(px(11.0))
+                        .flex_none()
+                        .text_color(motion::hover_blend(&key, theme.text_muted, theme.text)),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(motion::hover_blend(&key, theme.text_muted, theme.text))
+                        .child(SharedString::from("New topic")),
+                )
+                .into_any_element(),
+        )
+    }
+
     /// The pill and everything inside it, in the frame's layout mode.
     fn render_pill(
         &mut self,
@@ -631,6 +691,7 @@ impl Composer {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
+        let new_topic_button = self.render_busy_new_topic_button(theme, cx);
         let send_button = self.render_send_button(mode, cx);
         // Attaching lives in the `/` menu (Attach files), not on the pill;
         // paste and drop feed the same strip.
@@ -697,6 +758,7 @@ impl Composer {
         let parts = PillParts {
             pill,
             strip,
+            new_topic_button,
             send_button,
             edge_ring,
             cluster_dy,
@@ -727,6 +789,7 @@ impl Composer {
         let PillParts {
             pill,
             strip,
+            new_topic_button,
             send_button,
             edge_ring,
             cluster_dy,
@@ -767,6 +830,7 @@ impl Composer {
                     .pt(px(4.0))
                     .pb(px(10.0))
                     .child(div().flex_1().min_w_0().child(self.pickers.clone()))
+                    .children(new_topic_button)
                     .child(send_button),
             )
             .children(edge_ring)
@@ -790,6 +854,7 @@ impl Composer {
         let PillParts {
             pill,
             strip,
+            new_topic_button,
             send_button,
             edge_ring,
             cluster_dy,
@@ -840,6 +905,7 @@ impl Composer {
                             .relative()
                             .top(px(-cluster_dy))
                             .child(div().min_w_0().child(self.pickers.clone()))
+                            .children(new_topic_button)
                             .child(send_button),
                     ),
             )
@@ -921,6 +987,28 @@ impl Composer {
             ));
         }
         container
+    }
+}
+
+/// Compact tooltip for the busy workspace composer's "New topic" button.
+struct BusyTopicTooltip(SharedString);
+
+impl Render for BusyTopicTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        motion::fade_quick(
+            "composer-new-topic-tooltip",
+            div()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .border_1()
+                .border_color(theme.border_strong)
+                .bg(theme.surface_raised)
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child(self.0.clone()),
+        )
     }
 }
 

@@ -505,10 +505,14 @@ impl Shell {
             .bot_row(bot_id, cx)
             .ok_or_else(|| "The workspace was deleted.".to_string())?;
         self.open_bot(bot_id, cx);
+        let board_is_bot_topic = self.board_chat().is_some_and(|cid| {
+            let state = self.state.read(cx);
+            super::is_open_workspace_topic(state, &bot.id, cid)
+        });
         let composer = self
             .board
             .slot
-            .filter(|_| self.board_chat() == Some(bot.chat_id.as_str()))
+            .filter(|_| board_is_bot_topic)
             .and_then(|sid| self.tiles.slots.get(&sid))
             .map(|slot| slot.composer.clone())
             .ok_or_else(|| "The workspace's chat isn't ready yet.".to_string())?;

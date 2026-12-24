@@ -48,10 +48,12 @@ pub enum FileRoots<'a> {
 }
 
 impl AppState {
-    /// Whether the selected chat is a workspace's own chat.
+    /// Whether the selected chat is a workspace's own chat (including any open
+    /// parallel topic).
     pub fn workspace_chat_selected(&self) -> bool {
-        self.selected_chat_row()
-            .is_some_and(|chat| roots::is_workspace_chat(chat, &self.bots))
+        self.selected_chat_row().is_some_and(|chat| {
+            roots::is_open_workspace_chat(chat, &self.bots, &self.bot_records.segments)
+        })
     }
 
     pub fn file_roots(&self) -> FileRoots<'_> {
@@ -184,7 +186,7 @@ impl AppState {
     /// `None` while it has no checkout to show.
     pub fn git_chat_row(&self) -> Option<Cow<'_, Chat>> {
         let chat = self.selected_chat_row()?;
-        if !roots::is_workspace_chat(chat, &self.bots) {
+        if !roots::is_open_workspace_chat(chat, &self.bots, &self.bot_records.segments) {
             return Some(Cow::Borrowed(chat));
         }
         self.git_root()
@@ -212,7 +214,7 @@ impl AppState {
 
     fn roots_key(&self) -> Option<String> {
         let chat = self.selected_chat_row()?;
-        roots::list_key(chat, &self.bots, &self.spaces)
+        roots::list_key_with_segments(chat, &self.bots, &self.bot_records.segments, &self.spaces)
     }
 
     fn apply_file_roots(&mut self, key: Option<String>, list: Vec<ChatFileRoot>) {
@@ -312,11 +314,13 @@ impl AppState {
         else {
             return;
         };
-        let is_workspace = roots::is_workspace_chat(&chat, &self.bots);
+        let is_workspace =
+            roots::is_open_workspace_chat(&chat, &self.bots, &self.bot_records.segments);
         let name = if is_workspace {
+            let bot_id = chat.bot.as_ref().map(|m| m.bot_id.as_str());
             self.bots
                 .iter()
-                .find(|bot| bot.chat_id == chat.id)
+                .find(|bot| Some(bot.id.as_str()) == bot_id || bot.chat_id == chat.id)
                 .map(|bot| bot.name.clone())
                 .unwrap_or_default()
         } else {

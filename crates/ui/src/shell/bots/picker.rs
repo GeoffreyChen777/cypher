@@ -65,7 +65,9 @@ impl NeedTally {
             match need {
                 Need::Record(cypher_proto::NeedsYou::Plan(_)) => tally.plans += 1,
                 Need::Record(cypher_proto::NeedsYou::Approval(_)) => tally.approvals += 1,
-                Need::Chat | Need::Record(cypher_proto::NeedsYou::Asking { .. }) => {
+                Need::Chat
+                | Need::TopicChat(_)
+                | Need::Record(cypher_proto::NeedsYou::Asking { .. }) => {
                     tally.questions += 1
                 }
                 Need::Record(cypher_proto::NeedsYou::Review(_)) => tally.reviews += 1,
@@ -309,21 +311,41 @@ fn unread_tip(names: &[String]) -> Option<String> {
 
 /// How the list shows `bot`.
 fn bot_line(state: &crate::state::AppState, bot: &Bot, now: chrono::DateTime<Utc>) -> BotLine {
-    let chat = state.chats.iter().find(|c| c.id == bot.chat_id);
-    let chat_status = chat.map(|c| state.display_status_for(c, now));
+    let primary_chat = state.chats.iter().find(|c| c.id == bot.chat_id);
+    let mut open_chat_ids: Vec<&str> =
+        cypher_proto::all_open_topics(&state.bot_records.segments, &bot.id)
+            .into_iter()
+            .map(|seg| seg.chat_id.as_str())
+            .collect();
+    if !open_chat_ids.contains(&bot.chat_id.as_str()) {
+        open_chat_ids.push(bot.chat_id.as_str());
+    }
+    let mut any_working = false;
+    let mut any_unread = false;
+    for chat_id in &open_chat_ids {
+        if let Some(chat) = state.chats.iter().find(|c| c.id == *chat_id) {
+            let status = state.display_status_for(chat, now);
+            if status == ChatIndicator::Working {
+                any_working = true;
+            }
+            if chat.is_user_facing() && status == ChatIndicator::Completed {
+                any_unread = true;
+            }
+        }
+    }
+    let primary_status = primary_chat.map(|c| state.display_status_for(c, now));
     BotLine {
-        // Working: its chat's turn, or a plan it is carrying out in the
+        // Working: any open topic's turn, or a plan it is carrying out in the
         // background.
-        status: if bot_is_working(&state.bot_records, &bot.id) {
+        status: if bot_is_working(&state.bot_records, &bot.id) || any_working {
             Some(ChatIndicator::Working)
         } else {
-            chat_status
+            primary_status
         },
         needs: NeedTally::of(&bot_needs(state, bot, now)),
-        unread: chat.is_some_and(|c| c.is_user_facing())
-            && chat_status == Some(ChatIndicator::Completed),
+        unread: any_unread,
         online: state.device_online(&bot.host_device_id, now),
-        mark: chat.map_or(cypher_proto::EncryptionBadge::None, |chat| {
+        mark: primary_chat.map_or(cypher_proto::EncryptionBadge::None, |chat| {
             cypher_proto::EncryptionBadge::for_chat(chat, state.encryption.as_ref())
         }),
         bot: bot.clone(),

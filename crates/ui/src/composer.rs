@@ -82,6 +82,15 @@ pub enum ComposerEvent {
     OpenMemory {
         scope: cypher_proto::MemoryScope,
     },
+    /// Busy workspace topic composer's 1-click "New topic" button: opens a
+    /// new parallel topic (sending the composer's non-empty draft as its
+    /// initial prompt and clearing the old draft, or opening a fresh empty
+    /// topic when blank).
+    OpenNewTopic {
+        bot_id: String,
+        prompt: Option<String>,
+        source_chat_id: Option<String>,
+    },
     /// A prompt was sent optimistically — give the transcript its exact row
     /// identity so it can anchor the prompt at the top with the reply's
     /// reserved space below it.
@@ -89,6 +98,25 @@ pub enum ComposerEvent {
         chat_id: String,
         message_id: String,
     },
+}
+
+/// Whether the composer should show the quiet 1-click "New topic" button:
+/// only in the main composer while a workspace's open topic is actively
+/// `Working` (`run_live`). Returns the owning workspace's `bot_id`.
+pub fn busy_new_topic_bot_id(
+    state: &AppState,
+    transport: &ComposerTransport,
+    run_live: bool,
+) -> Option<String> {
+    if !run_live || !matches!(transport, ComposerTransport::Main) {
+        return None;
+    }
+    let chat = state.selected_chat_row()?;
+    if !crate::files::roots::is_open_workspace_chat(chat, &state.bots, &state.bot_records.segments)
+    {
+        return None;
+    }
+    chat.bot.as_ref().map(|m| m.bot_id.clone())
 }
 
 /// Where this Composer's turns go. [`ComposerTransport::Main`] is the normal
@@ -952,6 +980,27 @@ impl Composer {
             pickers.clear_checkout_target();
             cx.notify();
         });
+    }
+
+    /// Busy workspace composer's 1-click "New topic": take any non-empty draft
+    /// text as the new topic's initial prompt (clearing the old draft) and ask
+    /// the shell to call `OpenWorkspaceTopic`.
+    pub(crate) fn trigger_new_topic(&mut self, bot_id: String, cx: &mut Context<Self>) {
+        let draft = self.input.read(cx).text().trim().to_string();
+        let source_chat_id = self.state.read(cx).selected_chat.clone();
+        let prompt = if draft.is_empty() {
+            None
+        } else {
+            self.input.update(cx, |input, cx| input.set_text("", cx));
+            self.drafts.remove(&self.current_key);
+            Some(draft)
+        };
+        cx.emit(ComposerEvent::OpenNewTopic {
+            bot_id,
+            prompt,
+            source_chat_id,
+        });
+        cx.notify();
     }
 
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {

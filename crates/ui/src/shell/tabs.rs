@@ -346,6 +346,8 @@ impl Shell {
             self.open_bot(&bot_id, cx);
             if hidden {
                 self.show_panel(bots::PanelItem::Thread(chat_id), cx);
+            } else {
+                self.focus_workspace_topic_ui(&bot_id, &chat_id, cx);
             }
             return;
         }

@@ -15,16 +15,18 @@
 //! rest is on its way. Approve does not wait for it (D5). The sidebar's
 //! card and Needs you keep to the row.
 
-use super::board::{card_corner, card_item};
 use super::items::{
-    ago, arrow_in, mark_cell, project_label, section_head, section_rule, session_mark,
-    session_word, step_mark, trailing, work_mark,
+    arrow_in, mark_cell, project_label, section_head, section_rule, session_mark, session_word,
+    step_mark, trailing, work_mark,
 };
 use super::panel::{PanelHead, PanelItem};
 use super::*;
 use crate::transcript::bot_plan::{PlanPhase, format_span, phase_line, plan_phase, step_span};
-use cypher_proto::{BotWork, PlanText, StepState, WorkBodies, WorkState};
+use cypher_proto::{BotWork, PlanText, StepState, WorkBodies};
+#[cfg(test)]
+use cypher_proto::WorkState;
 
+#[cfg(test)]
 use super::board::CARD_SHORT;
 
 /// The line under a preview whose full plan is on its way.
@@ -121,7 +123,8 @@ fn loading_line(text: &'static str, theme: &Theme) -> gpui::Div {
         .child(text)
 }
 
-/// A bot's work as its card lists it.
+/// A bot's work as its card lists it (kept for unit-test coverage of sorting).
+#[cfg(test)]
 pub(super) struct WorkCard<'a> {
     /// Under way, always shown: running plans (newest start first), then
     /// approved plans that have not started yet (oldest approval first,
@@ -135,6 +138,7 @@ pub(super) struct WorkCard<'a> {
     pub hidden: usize,
 }
 
+#[cfg(test)]
 pub(super) fn work_card<'a>(
     records: &'a cypher_proto::BotRecords,
     bot_id: &'a str,
@@ -401,114 +405,6 @@ fn flow_number(n: usize, theme: &Theme) -> AnyElement {
 }
 
 impl Shell {
-    /// A running item on the card: its progress ring (the steps done, with
-    /// the spinner in it), its title and how long it has run, then the step
-    /// it is on.
-    fn running_row(
-        &self,
-        work: &BotWork,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let now = Utc::now().timestamp_millis();
-        let item = PanelItem::WorkItem(work.id.clone());
-        let selected = self.board.panel.as_ref() == Some(&item);
-        let elapsed = format_span(now - work.started_at.unwrap_or(work.created_at));
-        let stopping = plan_phase(work) == PlanPhase::Stopping;
-        let detail = div()
-            .pt(px(2.0))
-            .min_w_0()
-            .truncate()
-            .text_size(px(11.0))
-            .line_height(px(14.0))
-            .text_color(theme.text_muted.opacity(0.85))
-            .child(SharedString::from(if stopping {
-                "Stopping…".to_string()
-            } else {
-                current_step_line(work)
-            }))
-            .into_any_element();
-        super::board::card_item_detail(
-            &format!("bot-work-{}", work.id),
-            Some(work_mark(work, self.pulse_ticker.entity_id(), theme)),
-            transcript::single_line(&work.title),
-            Some(card_corner(elapsed, None, theme)),
-            Some(detail),
-            selected,
-            theme,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| this.open_panel(item.clone(), cx)))
-    }
-
-    /// An item that is not running, on the card: its mark, its title and
-    /// when it ended; an approved plan that has not started says it waits
-    /// (for a free slot, or for the workspace to be resumed).
-    fn settled_row(
-        &self,
-        work: &BotWork,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let item = PanelItem::WorkItem(work.id.clone());
-        let selected = self.board.panel.as_ref() == Some(&item);
-        let corner = if work.state == WorkState::Proposed {
-            "waiting".to_string()
-        } else {
-            ago(work.ended_at.unwrap_or(work.created_at), Utc::now())
-        };
-        card_item(
-            &format!("bot-work-{}", work.id),
-            Some(work_mark(work, self.pulse_ticker.entity_id(), theme)),
-            transcript::single_line(&work.title),
-            Some(card_corner(corner, None, theme)),
-            selected,
-            theme,
-        )
-        .on_click(cx.listener(move |this, _, _, cx| this.open_panel(item.clone(), cx)))
-    }
-
-    /// The sidebar card; `None` when there is nothing to show. What is
-    /// under way always shows; of what ended, the last few, and the rest
-    /// in place on "N more" ([`work_card`]).
-    pub(super) fn render_work_card(
-        &self,
-        bot: &Bot,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let expanded = self.list_expanded("work");
-        let (live, ended, hidden) = {
-            let state = self.state.read(cx);
-            let card = work_card(&state.bot_records, &bot.id, expanded);
-            let own = |list: Vec<&BotWork>| list.into_iter().cloned().collect::<Vec<_>>();
-            (own(card.live), own(card.ended), card.hidden)
-        };
-        if live.is_empty() && ended.is_empty() && hidden == 0 {
-            return None;
-        }
-        let header = self.card_header(
-            "work",
-            "bot-work-header",
-            "Work",
-            live.len(),
-            None,
-            None,
-            theme,
-            cx,
-        );
-        let mut rows: Vec<AnyElement> = Vec::new();
-        for w in live.iter().chain(&ended) {
-            let row = if w.state == WorkState::Running {
-                self.running_row(w, theme, cx)
-            } else {
-                self.settled_row(w, theme, cx)
-            };
-            rows.push(row.into_any_element());
-        }
-        rows.extend(self.more_row("work".into(), hidden, theme, cx));
-        Some(self.fold_card("work", header, rows, theme))
-    }
-
     /// The detail panel for this card's items; `None` when the item no
     /// longer resolves.
     pub(super) fn render_work_panel(
@@ -1007,14 +903,53 @@ impl Shell {
                 .when_some(request, |el, request| {
                     el.tooltip(move |_, cx| cx.new(|_| RequestTip(request.clone())).into())
                 });
-        // Under the title only the one project every step works in.
-        super::items::item_header(
-            status,
-            controls,
-            title,
-            place.map(IntoElement::into_any_element),
-            theme,
-        )
+        let source_topic = {
+            let state = self.state.read(cx);
+            super::topics::topic_badge_for_chat(state, &work.bot_id, &work.chat_id)
+        };
+        let subtitle: Option<AnyElement> = match (source_topic, place) {
+            (Some((colour, topic_title)), Some(place)) => Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(topic_title)),
+                    )
+                    .child(div().flex_none().text_color(theme.text_faint).child("·"))
+                    .child(place)
+                    .into_any_element(),
+            ),
+            (Some((colour, topic_title)), None) => Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(topic_title)),
+                    )
+                    .into_any_element(),
+            ),
+            (None, Some(place)) => Some(place.into_any_element()),
+            (None, None) => None,
+        };
+        // Under the title: source topic badge and (when shared) the project.
+        super::items::item_header(status, controls, title, subtitle, theme)
     }
 
     /// The plan's permission level picker ([`crate::plan_level`]) under

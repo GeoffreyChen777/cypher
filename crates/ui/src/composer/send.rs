@@ -179,7 +179,7 @@ impl Composer {
     /// goal after its run ended, a question its run died under — is idle
     /// here, so an answer typed into it goes out as an ordinary send
     /// (docs/design/commands.md §18.1).
-    fn run_live(&self, cx: &App) -> bool {
+    pub(super) fn run_live(&self, cx: &App) -> bool {
         let s = self.state.read(cx);
         s.selected_chat
             .as_deref()

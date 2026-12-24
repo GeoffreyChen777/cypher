@@ -357,7 +357,12 @@ impl Shell {
         + 'static,
     ) {
         #[cfg(test)]
-        self.board.calls.push((method.to_string(), params.clone()));
+        {
+            self.board.calls.push((method.to_string(), params.clone()));
+            if let Some(reply) = self.board.call_replies.pop_front() {
+                return done(self, reply.map_err(CallError::Failed), cx);
+            }
+        }
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             return done(
                 self,

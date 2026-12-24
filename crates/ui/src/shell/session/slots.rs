@@ -16,32 +16,36 @@ impl Shell {
     }
 
     /// The slot keyboard actions go to: the focused group's active tab's,
-    /// or on the Botboard its conversation's.
+    /// or on the Botboard its focused conversation column's.
     pub(in crate::shell) fn focused_slot(&self) -> Option<SlotId> {
         if self.botboard() {
+            if self.board.beside_focused {
+                return self.board.beside_slot.or(self.board.slot);
+            }
             return self.board.slot;
         }
         self.slot_for_tab(self.workspace.focused_tab()?)
     }
 
     /// The tab main's selection follows: the focused tile's, or on the
-    /// Botboard its conversation's.
+    /// Botboard its focused conversation column's.
     fn followed_tab(&self) -> Option<TabKey> {
         if self.botboard() {
-            let sid = self.board.slot?;
+            let sid = self.focused_slot()?;
             return self.tiles.slots.get(&sid).map(|slot| slot.tab.clone());
         }
         self.workspace.focused_tab().cloned()
     }
 
     /// The slots on screen: the visible tiles', or the Botboard's (its
-    /// conversation and the session its panel shows live).
+    /// primary topic, optional beside topic, and any live session in its panel).
     fn shown_slots(&self) -> Vec<SlotId> {
         if self.botboard() {
             return self
                 .board
                 .slot
                 .into_iter()
+                .chain(self.board.beside_slot)
                 .chain(self.board.session_slot)
                 .collect();
         }
@@ -63,6 +67,7 @@ impl Shell {
             return self
                 .board_chat()
                 .into_iter()
+                .chain(self.board_beside_chat())
                 .chain(panel)
                 .map(str::to_string)
                 .collect();
@@ -227,10 +232,7 @@ impl Shell {
                             this.open_bot_post(entry_id, cx);
                         }
                         crate::transcript::TranscriptEvent::OpenBotRoutine { routine_id } => {
-                            this.show_panel(
-                                super::bots::PanelItem::Routine(routine_id.clone()),
-                                cx,
-                            );
+                            this.open_bot_routine(routine_id, false, cx);
                         }
                         crate::transcript::TranscriptEvent::OpenTopic { .. }
                         | crate::transcript::TranscriptEvent::RetryTopicSummary { .. }
@@ -630,9 +632,13 @@ impl Shell {
             (TabKey::Session(bound), None) if self.chat_awaited(&bound, cx) => {
                 slot_state.update(cx, |s, cx| s.select_chat(Some(bound), cx));
             }
-            // The Botboard's conversation went (its bot was deleted): the
-            // board moves to another bot. A kept one is let go.
-            (TabKey::Session(_), None) if self.board.slot == Some(sid) => self.sync_board(cx),
+            // The Botboard's conversation went (its bot or topic was deleted):
+            // the board moves to another open topic or bot. A kept one is let go.
+            (TabKey::Session(_), None)
+                if self.board.slot == Some(sid) || self.board.beside_slot == Some(sid) =>
+            {
+                self.sync_board(cx)
+            }
             (TabKey::Session(_), None) if self.board.kept.holds(sid) => {
                 self.board.kept.forget(sid);
                 self.dispose_slot(sid, cx);
@@ -708,6 +714,18 @@ impl Shell {
                 }
             }
             ComposerEvent::OpenMemory { scope } => self.open_memory_settings(scope.clone(), cx),
+            ComposerEvent::OpenNewTopic {
+                bot_id,
+                prompt,
+                source_chat_id,
+            } => self.open_workspace_topic_request(
+                bot_id,
+                None,
+                prompt.clone(),
+                None,
+                source_chat_id.clone(),
+                cx,
+            ),
             // Every send glides the prompt to the viewport top and reserves
             // the reply's space below it (notes-app parity).
             ComposerEvent::Sent {

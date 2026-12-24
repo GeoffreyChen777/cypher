@@ -60,13 +60,16 @@ pub(in crate::shell) fn side_toggle(
 }
 
 impl Shell {
-    /// The workspace column on the Botboard (see the module docs).
+    /// The workspace column on the Botboard (see the module docs): primary
+    /// topic card, optional clean 2-column beside split card (zero glowing
+    /// borders), and the right detail panel.
     pub(in crate::shell) fn render_botboard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chat = self.render_board_chat(window, cx);
+        let beside = self.render_beside_topic_column(window, cx);
         let panel = self.render_panel_column(window, cx);
         div()
             .id("botboard")
@@ -82,8 +85,108 @@ impl Shell {
             .flex()
             .flex_row()
             .child(chat)
+            .children(beside)
             .children(panel)
             .into_any_element()
+    }
+
+    /// Optional clean 2-column split card for a second open topic ("Open
+    /// beside"), reusing the exact native card surface with zero glowing
+    /// borders or coloured frames.
+    fn render_beside_topic_column(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sid = self.board.beside_slot?;
+        let chat_id = self.board_beside_chat()?.to_string();
+        let theme = Theme::of(cx).clone();
+        let (bot_id, colour, title) = {
+            let state = self.state.read(cx);
+            let bot = current_bot(&state.bots, self.settings.botboard_bot.as_deref())?;
+            let (colour, title) = super::topics::topic_badge_for_chat(state, &bot.id, &chat_id)
+                .unwrap_or((Some(0), "Topic".to_string()));
+            (bot.id.clone(), colour, title)
+        };
+        let card_bg = crate::appearance::chat_style::panel_background(
+            crate::appearance::chat_style::settings(cx),
+            &theme,
+            true,
+        );
+        let promote_bot = bot_id.clone();
+        let promote_chat = chat_id.clone();
+        let close_btn = super::items::icon_button(
+            "botboard-beside-close",
+            icons::CLOSE,
+            "Close split",
+            &theme,
+        )
+        .debug_selector(|| "botboard-beside-close".into())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, _, cx| this.close_topic_beside(cx)));
+        let swap_btn = super::items::icon_button(
+            "botboard-beside-swap",
+            icons::ARROW_LEFT,
+            "Focus as primary topic",
+            &theme,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.focus_workspace_topic_ui(&promote_bot, &promote_chat, cx);
+        }));
+        let header = div()
+            .flex_none()
+            .h(px(TILE_HEADER_HEIGHT))
+            .w_full()
+            .px(px(14.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .children(colour.map(|ix| super::topics::topic_dot(ix, &theme)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text.opacity(0.9))
+                    .child(SharedString::from(title)),
+            )
+            .child(swap_btn)
+            .child(close_btn);
+        let body = self.render_session(sid, window, cx);
+        Some(
+            div()
+                .id("botboard-beside")
+                .debug_selector(|| "botboard-beside".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl(px(PANEL_GAP))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(PANEL_CORNER_RADIUS))
+                        .bg(card_bg)
+                        .shadow_sm()
+                        .overflow_hidden()
+                        .relative()
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            if !this.board.beside_focused {
+                                this.board.beside_focused = true;
+                                this.sync_follow(cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(header)
+                        .child(div().flex_1().min_h_0().relative().flex().child(body)),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The conversation card: the bot's header over its session area, or the
@@ -129,6 +232,13 @@ impl Shell {
             .shadow_sm()
             .overflow_hidden()
             .relative()
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.board.beside_focused {
+                    this.board.beside_focused = false;
+                    this.sync_follow(cx);
+                    cx.notify();
+                }
+            }))
             .child(header)
             .children(migration_warnings)
             .child(div().flex_1().min_h_0().relative().flex().child(body))
@@ -219,13 +329,26 @@ impl Shell {
     /// tabs, and the window's drag region like any top-row tile header. It
     /// clears the window controls while the sidebar is collapsed.
     fn render_board_header(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let bot = {
+        let (bot, topic_badge) = {
             let state = self.state.read(cx);
-            self.settings
+            let bot = self
+                .settings
                 .botboard_bot
                 .as_deref()
                 .and_then(|id| state.bots.iter().find(|b| b.id == id))
-                .cloned()
+                .cloned();
+            let badge = bot.as_ref().and_then(|bot| {
+                let open_count =
+                    cypher_proto::all_open_topics(&state.bot_records.segments, &bot.id).len();
+                let chat_id = self
+                    .board_chat()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| bot.chat_id.clone());
+                (open_count > 0)
+                    .then(|| super::topics::topic_badge_for_chat(state, &bot.id, &chat_id))
+                    .flatten()
+            });
+            (bot, badge)
         };
         let sidebar_now = self.eval_tween(self.motion.sidebar_tween, self.sidebar_target());
         let card_left = sidebar_now + self.workspace_left_inset();
@@ -253,13 +376,32 @@ impl Shell {
                 ))
                 .child(
                     div()
-                        .min_w_0()
+                        .flex_none()
+                        .max_w(px(180.0))
                         .truncate()
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text.opacity(0.9))
                         .child(SharedString::from(transcript::single_line(&bot.name))),
                 )
+                .when_some(topic_badge, |el, (colour, title)| {
+                    el.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_faint)
+                            .child("·"),
+                    )
+                    .children(colour.map(|ix| super::topics::topic_dot(ix, theme)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(title)),
+                    )
+                })
                 .child(div().flex_1())
                 .child(self.render_board_actions(&bot, theme, cx))
             });
@@ -313,7 +455,7 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .children(self.render_topic_actions(theme, cx))
+            .children(self.render_topic_actions(&bot.id, theme, cx))
             .child(activity)
             .child(pause)
             .child(settings)

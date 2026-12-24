@@ -16,9 +16,304 @@
 //! - The divider's **What I was handed** is fetched from the host
 //!   (`GetTopicDigest`) the first time it opens.
 
+use super::board::{ROW_MARGIN, ROW_MARK_INSET, card_corner, card_glyph};
+use super::items::work_mark;
 use super::panel::PanelHead;
 use super::*;
-use cypher_proto::{BotSegment, card_title};
+use cypher_proto::{
+    ArchiveWorkspaceTopicReply, ArchiveWorkspaceTopicRequest, BotRoutine, BotSegment, BotWork,
+    FocusWorkspaceTopicReply, FocusWorkspaceTopicRequest, OpenTopicsCap, OpenWorkspaceTopicReply,
+    OpenWorkspaceTopicRequest, SpineChildKind, SpineChildStatus, TOPIC_PALETTE, TopicActivity,
+    TopicSpineChild, TopicStatus, all_open_topics, card_title, open_topic_colours, open_topics,
+    open_topics_cap, standing_routine_is_unread, standing_routines, topic_spine_children,
+};
+#[cfg(test)]
+use cypher_proto::aggregated_needs_you;
+
+/// Subtle palette colour for a topic's 8 px dot and source-topic pings.
+/// Used strictly as dots — never glowing borders or coloured frames.
+pub(super) fn topic_hue_color(index: usize, theme: &Theme) -> gpui::Hsla {
+    let hue = TOPIC_PALETTE[index % TOPIC_PALETTE.len()];
+    let hex = if theme.appearance.is_dark() {
+        hue.dark
+    } else {
+        hue.light
+    };
+    gpui::rgb(hex).into()
+}
+
+/// An 8 px circular dot in the topic's assigned palette colour.
+pub(super) fn topic_dot(index: usize, theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .size(px(8.0))
+        .rounded_full()
+        .bg(topic_hue_color(index, theme))
+        .into_any_element()
+}
+
+/// Short label for a topic's linked worktree path (its final path component).
+pub(super) fn worktree_chip_label(path: &str) -> String {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|part| !part.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Live activity snapshot of a topic chat for [`open_topics`] sorting.
+pub(super) fn topic_activity(
+    state: &crate::state::AppState,
+    chat_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> TopicActivity {
+    let Some(chat) = state.chats.iter().find(|c| c.id == chat_id) else {
+        return TopicActivity::default();
+    };
+    let indicator = state.display_status_for(chat, now);
+    let last_activity_at = chat
+        .last_message_at
+        .or_else(|| {
+            state
+                .session_for(chat_id)
+                .and_then(|s| s.started_at.or(Some(s.updated_at)))
+        })
+        .unwrap_or(chat.created_at)
+        .timestamp_millis();
+    TopicActivity {
+        status: TopicStatus::of(indicator),
+        last_activity_at,
+    }
+}
+
+/// One open Topic row projected into the Upper Zone's `Topics` section, with
+/// its strictly shallow 2-level child spine (`children`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::shell) struct OpenTopicRow {
+    pub segment_id: String,
+    pub chat_id: String,
+    pub seq: u32,
+    pub title: String,
+    pub colour_index: usize,
+    pub status: TopicStatus,
+    pub indicator: ChatIndicator,
+    pub worktree_label: Option<String>,
+    pub focused: bool,
+    pub beside: bool,
+    pub children: Vec<TopicSpineChild>,
+}
+
+/// Pure, deterministic projection of the Desktop Botboard's two-zone sidebar.
+#[derive(Debug, Clone)]
+pub(in crate::shell) struct TwoZoneProjection {
+    #[cfg(test)]
+    pub needs: Vec<cypher_proto::AggregatedNeedsYouItem>,
+    pub open_topics: Vec<OpenTopicRow>,
+    pub hidden_open_topics: Vec<OpenTopicRow>,
+    pub cap: OpenTopicsCap,
+    pub standing_routines: Vec<BotRoutine>,
+    #[cfg(test)]
+    pub project_ids: Vec<String>,
+    #[cfg(test)]
+    pub connection_ids: Vec<String>,
+}
+
+/// Derive the two-zone sidebar structure for `bot` from `state`:
+/// - Upper Zone: aggregated **Needs you** + **Topics** (up to soft cap 5,
+///   with stable palette indices and shallow 2-level child spines).
+/// - Lower Zone: standing global **Routines** (never duplicating topic-scoped
+///   routines of open topics), **Projects**, and **Connections**.
+pub(in crate::shell) fn project_two_zone_sidebar(
+    state: &crate::state::AppState,
+    bot: &Bot,
+    focused_chat: &str,
+    beside_chat: Option<&str>,
+    now: chrono::DateTime<Utc>,
+) -> TwoZoneProjection {
+    let records = &state.bot_records;
+    let tree = state.chat_tree();
+    let asking = |chat_id: &str| super::chat_asking(state, &tree, chat_id, now);
+
+    let all_open = all_open_topics(&records.segments, &bot.id);
+    let colours = open_topic_colours(&all_open);
+    let cap = open_topics_cap(&records.segments, &bot.id);
+    let primary_for_order = (!focused_chat.is_empty()).then_some(focused_chat);
+    let visible = open_topics(&records.segments, &bot.id, primary_for_order, |cid| {
+        Some(topic_activity(state, cid, now))
+    });
+
+    let build_row = |seg: &BotSegment| -> OpenTopicRow {
+        let act = topic_activity(state, &seg.chat_id, now);
+        let indicator = state
+            .chats
+            .iter()
+            .find(|c| c.id == seg.chat_id)
+            .map(|c| state.display_status_for(c, now))
+            .unwrap_or(ChatIndicator::Idle);
+        let title = match seg.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+            Some(t) => transcript::single_line(t),
+            None => state
+                .chats
+                .iter()
+                .find(|c| c.id == seg.chat_id)
+                .and_then(|c| c.title.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(transcript::single_line)
+                .unwrap_or_else(|| card_title(seg)),
+        };
+        OpenTopicRow {
+            segment_id: seg.id.clone(),
+            chat_id: seg.chat_id.clone(),
+            seq: seg.seq,
+            title,
+            colour_index: colours.get(seg.chat_id.as_str()).copied().unwrap_or(0),
+            status: act.status,
+            indicator,
+            worktree_label: seg.worktree_path.as_deref().map(worktree_chip_label),
+            focused: seg.chat_id == focused_chat,
+            beside: beside_chat == Some(seg.chat_id.as_str()),
+            children: topic_spine_children(&seg.chat_id, &records.work, &records.routines, asking),
+        }
+    };
+
+    let mut visible_rows: Vec<OpenTopicRow> = visible.iter().map(|seg| build_row(seg)).collect();
+    let visible_ids: std::collections::HashSet<&str> =
+        visible.iter().map(|s| s.chat_id.as_str()).collect();
+    let hidden_rows: Vec<OpenTopicRow> = all_open
+        .iter()
+        .filter(|seg| !visible_ids.contains(seg.chat_id.as_str()))
+        .map(|seg| build_row(seg))
+        .collect();
+
+    // Legacy / freshly created workspace without segment rows yet: show its
+    // primary chat as a single open topic so live Work and scoped routines stay
+    // reachable on its 2-level spine.
+    let mut open_topic_ids: Vec<String> = all_open.iter().map(|s| s.chat_id.clone()).collect();
+    if visible_rows.is_empty() && !bot.chat_id.is_empty() {
+        let act = topic_activity(state, &bot.chat_id, now);
+        let indicator = state
+            .chats
+            .iter()
+            .find(|c| c.id == bot.chat_id)
+            .map(|c| state.display_status_for(c, now))
+            .unwrap_or(ChatIndicator::Idle);
+        let title = state
+            .chats
+            .iter()
+            .find(|c| c.id == bot.chat_id)
+            .and_then(|c| c.title.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(transcript::single_line)
+            .unwrap_or_else(|| "Topic 1".to_string());
+        visible_rows.push(OpenTopicRow {
+            segment_id: bot.chat_id.clone(),
+            chat_id: bot.chat_id.clone(),
+            seq: 1,
+            title,
+            colour_index: 0,
+            status: act.status,
+            indicator,
+            worktree_label: None,
+            focused: bot.chat_id == focused_chat,
+            beside: beside_chat == Some(bot.chat_id.as_str()),
+            children: topic_spine_children(&bot.chat_id, &records.work, &records.routines, asking),
+        });
+        open_topic_ids.push(bot.chat_id.clone());
+    }
+
+    #[cfg(test)]
+    let needs = aggregated_needs_you(records, &bot.id, Some(&bot.chat_id), asking);
+    let standing = standing_routines(&records.routines, &bot.id, &open_topic_ids)
+        .into_iter()
+        .cloned()
+        .collect();
+    #[cfg(test)]
+    let project_ids = state
+        .spaces_sorted()
+        .into_iter()
+        .filter(|s| bot.scope.sees_space(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+    #[cfg(test)]
+    let connection_ids = super::network::live_connections(&records.connections, &bot.id)
+        .into_iter()
+        .map(|c| c.id.clone())
+        .collect();
+
+    TwoZoneProjection {
+        #[cfg(test)]
+        needs,
+        open_topics: visible_rows,
+        hidden_open_topics: hidden_rows,
+        cap,
+        standing_routines: standing,
+        #[cfg(test)]
+        project_ids,
+        #[cfg(test)]
+        connection_ids,
+    }
+}
+
+/// Colour index and display title for an open or archived topic of `bot_id`,
+/// for showing subtle source-topic context in detail headers.
+pub(super) fn topic_badge_for_chat(
+    state: &crate::state::AppState,
+    bot_id: &str,
+    chat_id: &str,
+) -> Option<(Option<usize>, String)> {
+    let records = &state.bot_records;
+    let all_open = all_open_topics(&records.segments, bot_id);
+    let colours = open_topic_colours(&all_open);
+    if let Some(seg) = records
+        .segments
+        .iter()
+        .find(|s| s.bot_id == bot_id && s.chat_id == chat_id && !s.is_range())
+    {
+        return Some((
+            colours.get(seg.chat_id.as_str()).copied(),
+            transcript::single_line(&card_title(seg)),
+        ));
+    }
+    state
+        .bots
+        .iter()
+        .find(|b| b.id == bot_id && b.chat_id == chat_id)
+        .map(|_| {
+            let title = state
+                .chats
+                .iter()
+                .find(|c| c.id == chat_id)
+                .and_then(|c| c.title.as_deref())
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(transcript::single_line)
+                .unwrap_or_else(|| "Topic 1".to_string());
+            (Some(0), title)
+        })
+}
+
+/// Executed work items attached to an archived topic (`work.chat_id == chat_id`),
+/// newest first, excluding rejected/cancelled proposals.
+pub(super) fn topic_executed_works<'a>(
+    works: &'a [BotWork],
+    bot_id: &str,
+    chat_id: &str,
+) -> Vec<&'a BotWork> {
+    let mut rows: Vec<&BotWork> = works
+        .iter()
+        .filter(|w| {
+            w.bot_id == bot_id
+                && w.chat_id == chat_id
+                && w.state != cypher_proto::WorkState::Cancelled
+        })
+        .collect();
+    rows.sort_by_key(|w| std::cmp::Reverse(w.ended_at.or(w.started_at).unwrap_or(w.created_at)));
+    rows
+}
 
 /// The workspace settings' "New topic after" choices (`Bot.topics`), in
 /// minutes; 0 is never.
@@ -65,6 +360,856 @@ pub(in crate::shell) struct TopicsUi {
 }
 
 impl Shell {
+    /// Focus an open parallel topic in the center chat immediately (preserving
+    /// per-topic draft and scroll via [`super::kept`]) and call
+    /// `FocusWorkspaceTopic` so `Bot.chatId` stays synced for older clients.
+    pub(in crate::shell) fn focus_workspace_topic_ui(
+        &mut self,
+        bot_id: &str,
+        chat_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.bot_row(bot_id, cx) else {
+            return;
+        };
+        let current_focused = self.focused_topic_chat(bot_id, cx);
+        if self.board.beside_topic.as_deref() == Some(chat_id) {
+            self.board.beside_topic = current_focused.filter(|prev| prev != chat_id);
+        }
+        self.board
+            .focused_topics
+            .insert(bot_id.to_string(), chat_id.to_string());
+        self.board.beside_focused = false;
+        self.sync_board(cx);
+        self.tiles.focus_pending = true;
+
+        let req = FocusWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            chat_id: chat_id.to_string(),
+        };
+        let mut params = serde_json::to_value(&req).unwrap_or_default();
+        if !bot.host_device_id.trim().is_empty()
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert(
+                "targetDeviceId".into(),
+                serde_json::Value::String(bot.host_device_id.clone()),
+            );
+        }
+        self.board_call(
+            methods::FOCUS_WORKSPACE_TOPIC,
+            params,
+            cx,
+            move |this, result, cx| match result {
+                Ok(value) => {
+                    let _ = serde_json::from_value::<FocusWorkspaceTopicReply>(value);
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "focus workspace topic failed");
+                    // Only surface unexpected failures (offline host keeps local view usable).
+                    if matches!(err, super::parts::CallError::Failed(_)) {
+                        this.sidebar.notice = Some(err.to_string().into());
+                        cx.notify();
+                    }
+                }
+            },
+        );
+    }
+
+    /// Open a new parallel topic in `bot_id` via `OpenWorkspaceTopic`,
+    /// optionally seeded with an initial `prompt` or `from_routine_id`, and
+    /// focus the newly created topic once the host replies.
+    pub(in crate::shell) fn open_workspace_topic_request(
+        &mut self,
+        bot_id: &str,
+        title: Option<String>,
+        prompt: Option<String>,
+        from_routine_id: Option<String>,
+        restore_source_chat: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.bot_row(bot_id, cx) else {
+            return;
+        };
+        let prompt_clean = prompt
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        let restore_prompt = prompt_clean.clone();
+        let req = OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title,
+            prompt: prompt_clean,
+            from_routine_id,
+            model: None,
+            thinking: None,
+            fast: None,
+        };
+        let mut params = serde_json::to_value(&req).unwrap_or_default();
+        if !bot.host_device_id.trim().is_empty()
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert(
+                "targetDeviceId".into(),
+                serde_json::Value::String(bot.host_device_id.clone()),
+            );
+        }
+        let target_bot_id = bot.id.clone();
+        self.board_call(
+            methods::OPEN_WORKSPACE_TOPIC,
+            params,
+            cx,
+            move |this, result, cx| match result {
+                Ok(value) => match serde_json::from_value::<OpenWorkspaceTopicReply>(value) {
+                    Ok(reply) => {
+                        this.expect_chat(&reply.chat_id);
+                        this.board
+                            .focused_topics
+                            .insert(target_bot_id.clone(), reply.chat_id.clone());
+                        this.board.beside_focused = false;
+                        this.board.soft_cap_notice =
+                            reply.soft_cap_warning.map(|w| (target_bot_id.clone(), w));
+                        this.sync_board(cx);
+                        this.tiles.focus_pending = true;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.sidebar.notice =
+                            Some(format!("Couldn't read new topic reply: {err}").into());
+                        cx.notify();
+                    }
+                },
+                Err(err) => {
+                    // Restore cleared draft text if opening the new topic failed.
+                    if let (Some(src_chat), Some(draft)) = (restore_source_chat, restore_prompt)
+                        && let Some(sid) = this.slot_for_chat(&src_chat, cx)
+                        && let Some(composer) =
+                            this.tiles.slots.get(&sid).map(|s| s.composer.clone())
+                    {
+                        composer.update(cx, |composer, cx| {
+                            if composer.current_draft(cx).trim().is_empty() {
+                                composer.seed_draft(&src_chat, draft, cx);
+                            }
+                        });
+                    }
+                    this.sidebar.notice = Some(err.to_string().into());
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Archive (close) one open topic via `ArchiveWorkspaceTopic` without
+    /// disturbing sibling open topics; refreshes focused topic and promoted
+    /// standing routines cleanly when the host replies.
+    pub(in crate::shell) fn archive_workspace_topic_ui(
+        &mut self,
+        bot_id: &str,
+        chat_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bot) = self.bot_row(bot_id, cx) else {
+            return;
+        };
+        let req = ArchiveWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            chat_id: chat_id.to_string(),
+        };
+        let mut params = serde_json::to_value(&req).unwrap_or_default();
+        if !bot.host_device_id.trim().is_empty()
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert(
+                "targetDeviceId".into(),
+                serde_json::Value::String(bot.host_device_id.clone()),
+            );
+        }
+        let target_bot_id = bot.id.clone();
+        self.board_call(
+            methods::ARCHIVE_WORKSPACE_TOPIC,
+            params,
+            cx,
+            move |this, result, cx| match result {
+                Ok(value) => match serde_json::from_value::<ArchiveWorkspaceTopicReply>(value) {
+                    Ok(reply) => {
+                        if this.board.beside_topic.as_deref() == Some(reply.closed_chat_id.as_str())
+                        {
+                            this.board.beside_topic = None;
+                            this.board.beside_focused = false;
+                        }
+                        if this
+                            .board
+                            .focused_topics
+                            .get(&target_bot_id)
+                            .map(String::as_str)
+                            == Some(reply.closed_chat_id.as_str())
+                            && let Some(primary) = reply.primary_chat_id
+                        {
+                            this.expect_chat(&primary);
+                            this.board
+                                .focused_topics
+                                .insert(target_bot_id.clone(), primary);
+                        }
+                        this.sync_board(cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.sidebar.notice =
+                            Some(format!("Couldn't read archive reply: {err}").into());
+                        cx.notify();
+                    }
+                },
+                Err(err) => {
+                    this.sidebar.notice = Some(err.to_string().into());
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Open `chat_id` in a clean 2-column split beside the focused topic (or
+    /// close the split if `chat_id` is already open beside).
+    pub(in crate::shell) fn open_topic_beside(
+        &mut self,
+        bot_id: &str,
+        chat_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.board.beside_topic.as_deref() == Some(chat_id) {
+            self.close_topic_beside(cx);
+            return;
+        }
+        if self.focused_topic_chat(bot_id, cx).as_deref() == Some(chat_id) {
+            return;
+        }
+        self.board.beside_topic = Some(chat_id.to_string());
+        self.board.beside_focused = false;
+        self.sync_board(cx);
+    }
+
+    /// Close the 2-column beside split, keeping the focused topic intact.
+    pub(in crate::shell) fn close_topic_beside(&mut self, cx: &mut Context<Self>) {
+        if self.board.beside_topic.is_none() && self.board.beside_slot.is_none() {
+            return;
+        }
+        self.board.beside_topic = None;
+        self.board.beside_focused = false;
+        self.sync_board(cx);
+    }
+
+    /// Mark a finished work item seen (`MarkBotWorkSeen`), collapsing it off
+    /// its topic's live child spine once synced.
+    pub(in crate::shell) fn mark_bot_work_seen(&mut self, work_id: &str, cx: &mut Context<Self>) {
+        self.board_mutate(
+            serde_json::json!({ "op": "markBotWorkSeen", "workId": work_id }),
+            cx,
+        );
+    }
+
+    /// Mark a routine's latest run seen (`MarkBotRoutineSeen`), clearing its
+    /// unread indicator dot cleanly.
+    pub(in crate::shell) fn mark_bot_routine_seen(
+        &mut self,
+        routine_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.board_mutate(
+            serde_json::json!({ "op": "markBotRoutineSeen", "routineId": routine_id }),
+            cx,
+        );
+    }
+
+    /// Open a routine in the Right Detail Panel WITHOUT changing the focused
+    /// center topic, and dispatch `markBotRoutineSeen` if its latest run is
+    /// unread.
+    pub(in crate::shell) fn open_bot_routine(
+        &mut self,
+        routine_id: &str,
+        toggle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let unread = self
+            .state
+            .read(cx)
+            .bot_records
+            .routines
+            .iter()
+            .find(|r| r.id == routine_id)
+            .is_some_and(standing_routine_is_unread);
+        let item = PanelItem::Routine(routine_id.to_string());
+        let closing = toggle && self.board.panel.as_ref() == Some(&item);
+        if toggle {
+            self.open_panel(item, cx);
+        } else {
+            self.show_panel(item, cx);
+        }
+        if unread && !closing {
+            self.mark_bot_routine_seen(routine_id, cx);
+        }
+    }
+
+    /// Render the Upper Zone's **Topics** section: open topics with subtle
+    /// 8 px palette dots, zero-jitter hover actions, soft-cap hint at >= 5,
+    /// and strictly shallow 2-level child spines for live/unread `Work` and
+    /// live topic-scoped `Routine` items.
+    pub(super) fn render_topics_card(
+        &self,
+        bot: &Bot,
+        projection: &TwoZoneProjection,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ticker = self.pulse_ticker.entity_id();
+        let open_panel = self.board.panel.clone();
+        let expanded = self.list_expanded("topics");
+        let bot_id_for_new = bot.id.clone();
+
+        // Header: "Topics", subtle soft-cap hint when open_count >= 5, and
+        // always-reachable quiet "+ New topic" button.
+        let cap = projection.cap;
+        let cap_hint = cap.reached.then(|| {
+            let label = format!("{}/{}", cap.open_count, cap.soft_cap);
+            let tint = if cap.exceeded {
+                theme.warning.opacity(0.9)
+            } else {
+                theme.text_muted.opacity(0.65)
+            };
+            div()
+                .id("bot-topics-cap-hint")
+                .debug_selector(|| "bot-topics-cap-hint".into())
+                .flex_none()
+                .text_size(px(10.5))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(tint)
+                .tooltip(|_, cx| {
+                    cx.new(|_| {
+                        super::super::session::FindTooltip(
+                            "Soft cap is 5 open topics. Archive finished topics to stay focused."
+                                .into(),
+                        )
+                    })
+                    .into()
+                })
+                .child(SharedString::from(label))
+        });
+
+        let new_key = "bot-topics-new";
+        let new_btn = div()
+            .id(new_key)
+            .debug_selector(|| new_key.into())
+            .flex_none()
+            .h(px(22.0))
+            .px(px(6.0))
+            .mr(px(-4.0))
+            .rounded(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .bg(motion::hover_blend(
+                new_key,
+                crate::kit::theme::wash(0.0),
+                crate::kit::theme::wash(0.10),
+            ))
+            .on_hover(motion::hover_listener(new_key))
+            .tooltip(|_, cx| {
+                cx.new(|_| super::super::session::FindTooltip("New parallel topic".into()))
+                    .into()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.open_workspace_topic_request(&bot_id_for_new, None, None, None, None, cx);
+            }))
+            .child(
+                icon(icons::PLUS)
+                    .size(px(11.0))
+                    .text_color(motion::hover_blend(
+                        new_key,
+                        theme.text_muted.opacity(0.85),
+                        theme.text,
+                    )),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(motion::hover_blend(
+                        new_key,
+                        theme.text_muted.opacity(0.85),
+                        theme.text,
+                    ))
+                    .child(SharedString::from("New topic")),
+            );
+
+        let header = super::board::header_frame(
+            "bot-topics-header",
+            "Topics",
+            self.card_focused("topics", cx),
+            theme,
+        )
+        .pr(px(7.0))
+        .children(cap_hint)
+        .child(div().flex_1())
+        .child(new_btn);
+
+        let rows_iter = projection.open_topics.iter().chain(
+            if expanded {
+                projection.hidden_open_topics.as_slice()
+            } else {
+                &[]
+            }
+            .iter(),
+        );
+        let can_split = projection.open_topics.len() + projection.hidden_open_topics.len() > 1;
+        let state_ref = self.state.read(cx);
+        let now_ms = Utc::now().timestamp_millis();
+        let now_local = chrono::Local::now();
+
+        let mut elements: Vec<AnyElement> = Vec::new();
+        for topic in rows_iter {
+            let row_key = format!("bot-topic-{}", topic.chat_id);
+            let hover_t = motion::hover_t(&row_key);
+            let hover_bg = crate::appearance::surface_style::sidebar_hover(theme);
+            let selected_bg = crate::appearance::surface_style::sidebar_selected(theme);
+            let rest_bg = if topic.focused {
+                selected_bg
+            } else {
+                crate::kit::theme::wash(0.0)
+            };
+            let target_bg = if topic.focused { selected_bg } else { hover_bg };
+            let rest_text = if topic.focused {
+                theme.text
+            } else {
+                theme.text.opacity(0.82)
+            };
+
+            // Quiet right status mark (fades out cleanly as hover actions fade in,
+            // inside the same fixed space — zero layout shift).
+            let status_mark_el: Option<AnyElement> = match topic.status {
+                TopicStatus::Working => {
+                    super::super::render::status_mark(ChatIndicator::Working, ticker, theme)
+                }
+                TopicStatus::AwaitingInput => Some(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme.warning)
+                        .into_any_element(),
+                ),
+                TopicStatus::Unread => Some(
+                    div()
+                        .flex_none()
+                        .size(px(6.0))
+                        .rounded_full()
+                        .bg(theme.accent.opacity(0.9))
+                        .into_any_element(),
+                ),
+                TopicStatus::Idle => topic.beside.then(|| {
+                    div()
+                        .flex_none()
+                        .text_size(px(10.0))
+                        .text_color(theme.text_muted.opacity(0.65))
+                        .child(SharedString::from("split"))
+                        .into_any_element()
+                }),
+            };
+
+            let bot_id_focus = bot.id.clone();
+            let chat_id_focus = topic.chat_id.clone();
+            let bot_id_beside = bot.id.clone();
+            let chat_id_beside = topic.chat_id.clone();
+            let bot_id_archive = bot.id.clone();
+            let chat_id_archive = topic.chat_id.clone();
+            let is_beside = topic.beside;
+            let is_focused = topic.focused;
+
+            let beside_key = format!("bot-topic-beside-{}", topic.chat_id);
+            let archive_key = format!("bot-topic-archive-{}", topic.chat_id);
+            let selector_topic = row_key.clone();
+            let selector_archive = archive_key.clone();
+            let selector_beside = beside_key.clone();
+
+            // Absolute right-aligned hover actions overlay: never changes row
+            // height or shifts the title column.
+            let hover_actions = (hover_t > 0.01).then(|| {
+                let beside_btn = (can_split && !is_focused).then(|| {
+                    let tip = if is_beside {
+                        "Close split"
+                    } else {
+                        "Open beside"
+                    };
+                    div()
+                        .id(SharedString::from(beside_key.clone()))
+                        .debug_selector(move || selector_beside.clone())
+                        .flex_none()
+                        .size(px(20.0))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(motion::hover_blend(
+                            &beside_key,
+                            crate::kit::theme::wash(0.0),
+                            crate::kit::theme::wash(0.14),
+                        ))
+                        .on_hover(motion::hover_listener(beside_key.clone()))
+                        .tooltip(move |_, cx| {
+                            cx.new(|_| super::super::session::FindTooltip(tip.into()))
+                                .into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_topic_beside(&bot_id_beside, &chat_id_beside, cx);
+                        }))
+                        .child(icon(icons::DIFF_SPLIT).size(px(11.0)).text_color(
+                            if is_beside {
+                                theme.text
+                            } else {
+                                motion::hover_blend(&beside_key, theme.text_muted, theme.text)
+                            },
+                        ))
+                });
+                let archive_btn = div()
+                    .id(SharedString::from(archive_key.clone()))
+                    .debug_selector(move || selector_archive.clone())
+                    .flex_none()
+                    .size(px(20.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(motion::hover_blend(
+                        &archive_key,
+                        crate::kit::theme::wash(0.0),
+                        crate::kit::theme::wash(0.14),
+                    ))
+                    .on_hover(motion::hover_listener(archive_key.clone()))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| super::super::session::FindTooltip("Archive topic".into()))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.archive_workspace_topic_ui(&bot_id_archive, &chat_id_archive, cx);
+                    }))
+                    .child(
+                        icon(icons::ARCHIVE_MINIMALISTIC)
+                            .size(px(11.0))
+                            .text_color(motion::hover_blend(
+                                &archive_key,
+                                theme.text_muted,
+                                theme.text,
+                            )),
+                    );
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(4.0))
+                    .pl(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(2.0))
+                    .opacity(hover_t)
+                    .children(beside_btn)
+                    .child(archive_btn)
+            });
+
+            // Subtle worktree chip sub-line when the host isolated this topic
+            // onto a linked worktree.
+            let worktree_line = topic.worktree_label.as_ref().map(|wt| {
+                div()
+                    .mt(px(2.0))
+                    .pl(px(14.0 + 9.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        icon(icons::GIT_WORKTREE)
+                            .size(px(10.0))
+                            .flex_none()
+                            .text_color(theme.text_muted.opacity(0.65)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(10.5))
+                            .line_height(px(13.0))
+                            .text_color(theme.text_muted.opacity(0.75))
+                            .child(SharedString::from(wt.clone())),
+                    )
+            });
+
+            let topic_row = div()
+                .id(SharedString::from(row_key.clone()))
+                .debug_selector(move || selector_topic.clone())
+                .relative()
+                .flex()
+                .flex_col()
+                .rounded(px(8.0))
+                .mx(px(ROW_MARGIN))
+                .mb(px(2.0))
+                .pl(px(ROW_MARK_INSET))
+                .pr(px(8.0))
+                .py(px(6.0))
+                .cursor_pointer()
+                .text_color(motion::hover_blend(&row_key, rest_text, theme.text))
+                .bg(motion::hover_blend(&row_key, rest_bg, target_bg))
+                .on_hover(motion::hover_listener(row_key.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.focus_workspace_topic_ui(&bot_id_focus, &chat_id_focus, cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(9.0))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .size(px(14.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(topic_dot(topic.colour_index, theme)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .line_height(px(16.0))
+                                        .when(topic.focused, |el| {
+                                            el.font_weight(gpui::FontWeight::MEDIUM)
+                                        })
+                                        .child(SharedString::from(topic.title.clone())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w(px(14.0))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .opacity(1.0 - hover_t)
+                                .children(status_mark_el),
+                        ),
+                )
+                .children(worktree_line)
+                .children(hover_actions);
+
+            elements.push(topic_row.into_any_element());
+
+            // Shallow 2-level child spine directly under this open topic when
+            // it has live/unread Work or live topic-scoped Routines. Never
+            // nests deeper than 2 levels.
+            if !topic.children.is_empty() {
+                let mut spine_rows: Vec<AnyElement> = Vec::with_capacity(topic.children.len());
+                for child in &topic.children {
+                    match child.kind {
+                        SpineChildKind::Work => {
+                            let work_id = child.id.clone();
+                            let work = state_ref
+                                .bot_records
+                                .work
+                                .iter()
+                                .find(|w| w.id == work_id);
+                            let selected = open_panel.as_ref().and_then(PanelItem::work_page)
+                                == Some(work_id.as_str());
+                            let mark = match work {
+                                Some(w) => work_mark(w, ticker, theme),
+                                None => spine_fallback_mark(child.kind, child.status, ticker, theme),
+                            };
+                            let corner: Option<AnyElement> = match child.status {
+                                SpineChildStatus::AwaitingInput => {
+                                    let word = if work.is_some_and(|w| w.awaiting_approval()) {
+                                        "approve"
+                                    } else {
+                                        "asking"
+                                    };
+                                    Some(card_corner(word, Some(theme.warning), theme))
+                                }
+                                SpineChildStatus::Running => work.map(|w| {
+                                    let elapsed = crate::transcript::bot_plan::format_span(
+                                        now_ms - w.started_at.unwrap_or(w.created_at),
+                                    );
+                                    card_corner(elapsed, None, theme)
+                                }),
+                                SpineChildStatus::Waiting => {
+                                    Some(card_corner("waiting", None, theme))
+                                }
+                                SpineChildStatus::Unread => Some(
+                                    div()
+                                        .flex_none()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(theme.accent.opacity(0.9))
+                                        .into_any_element(),
+                                ),
+                                SpineChildStatus::Idle => None,
+                            };
+                            let key = format!("bot-spine-work-{work_id}");
+                            let selector = key.clone();
+                            let click_id = work_id.clone();
+                            spine_rows.push(
+                                spine_child_row(
+                                    &key,
+                                    mark,
+                                    transcript::single_line(&child.title),
+                                    corner,
+                                    selected,
+                                    theme,
+                                )
+                                .debug_selector(move || selector.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_bot_work_from_sidebar(&click_id, cx);
+                                }))
+                                .into_any_element(),
+                            );
+                        }
+                        SpineChildKind::Routine => {
+                            let routine_id = child.id.clone();
+                            let routine = state_ref
+                                .bot_records
+                                .routines
+                                .iter()
+                                .find(|r| r.id == routine_id);
+                            let selected =
+                                open_panel.as_ref() == Some(&PanelItem::Routine(routine_id.clone()));
+                            let mark = spine_fallback_mark(child.kind, child.status, ticker, theme);
+                            let corner: Option<AnyElement> = match child.status {
+                                SpineChildStatus::Running => {
+                                    Some(card_corner("running", None, theme))
+                                }
+                                SpineChildStatus::AwaitingInput => {
+                                    Some(card_corner("asking", Some(theme.warning), theme))
+                                }
+                                SpineChildStatus::Unread => Some(
+                                    div()
+                                        .flex_none()
+                                        .size(px(5.5))
+                                        .rounded_full()
+                                        .bg(theme.accent.opacity(0.9))
+                                        .into_any_element(),
+                                ),
+                                SpineChildStatus::Idle | SpineChildStatus::Waiting => {
+                                    routine.and_then(|r| {
+                                        let next = super::schedule::next_run(
+                                            &r.schedule,
+                                            r.enabled,
+                                            r.next_run_at,
+                                            &now_local,
+                                        );
+                                        let state = if let Some(at) = next {
+                                            super::schedule::JobState::Next(at)
+                                        } else if r.schedule == cypher_proto::Schedule::Manual {
+                                            super::schedule::JobState::Manual
+                                        } else {
+                                            return None;
+                                        };
+                                        Some(card_corner(
+                                            super::schedule::state_note(state, &now_local),
+                                            None,
+                                            theme,
+                                        ))
+                                    })
+                                }
+                            };
+                            let key = format!("bot-spine-routine-{routine_id}");
+                            let selector = key.clone();
+                            let click_id = routine_id.clone();
+                            spine_rows.push(
+                                spine_child_row(
+                                    &key,
+                                    mark,
+                                    transcript::single_line(&child.title),
+                                    corner,
+                                    selected,
+                                    theme,
+                                )
+                                .debug_selector(move || selector.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_bot_routine(&click_id, true, cx);
+                                }))
+                                .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                elements.push(
+                    div()
+                        .id(SharedString::from(format!("bot-spine-{}", topic.chat_id)))
+                        .ml(px(ROW_MARGIN + ROW_MARK_INSET + 7.0))
+                        .mr(px(ROW_MARGIN))
+                        .pl(px(9.0))
+                        .mb(px(4.0))
+                        .border_l_1()
+                        .border_color(crate::kit::theme::hairline(0.10))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .children(spine_rows)
+                        .into_any_element(),
+                );
+            }
+        }
+
+        elements.extend(self.more_row(
+            "topics".into(),
+            projection.hidden_open_topics.len(),
+            theme,
+            cx,
+        ));
+
+        if let Some((notice_bot, warning)) = self.board.soft_cap_notice.as_ref()
+            && notice_bot == &bot.id
+        {
+            elements.push(
+                div()
+                    .id("bot-topics-soft-cap-warning")
+                    .mx(px(ROW_MARGIN + 4.0))
+                    .mt(px(2.0))
+                    .px(px(8.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(crate::kit::theme::ink(0.035))
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .text_color(theme.text_muted)
+                    .cursor_pointer()
+                    .tooltip(|_, cx| {
+                        cx.new(|_| super::super::session::FindTooltip("Dismiss".into()))
+                            .into()
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.board.soft_cap_notice = None;
+                        cx.notify();
+                    }))
+                    .child(SharedString::from(warning.clone()))
+                    .into_any_element(),
+            );
+        }
+
+        super::board::card_with_rows(header, elements, theme)
+    }
+
     /// The board slot's chat moved to a new topic of the same workspace:
     /// hand the old slot's unsent draft, staged files and terminal to the
     /// new topic (the old slot was disposed, which stashed them), and keep
@@ -197,7 +1342,7 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<(PanelHead, gpui::Div)> {
-        let (segment, decisions): (BotSegment, usize) = {
+        let (segment, decisions, executed_works): (BotSegment, usize, Vec<BotWork>) = {
             let state = self.state.read(cx);
             let records = &state.bot_records;
             let segment = records
@@ -209,7 +1354,11 @@ impl Shell {
             // undone or superseded one is not a decision any more.
             let decisions =
                 cypher_proto::topic_card_decisions(&records.decisions, &bot.id, &segment.id).len();
-            (segment, decisions)
+            let executed_works = topic_executed_works(&records.work, &bot.id, &segment.chat_id)
+                .into_iter()
+                .cloned()
+                .collect();
+            (segment, decisions, executed_works)
         };
         let card = crate::transcript::topic_card(
             &segment,
@@ -234,7 +1383,7 @@ impl Shell {
                         E::OpenBotWork { work_id } => this.open_bot_work(work_id, cx),
                         E::OpenBotPost { entry_id } => this.open_bot_post(entry_id, cx),
                         E::OpenBotRoutine { routine_id } => {
-                            this.show_panel(PanelItem::Routine(routine_id.clone()), cx)
+                            this.open_bot_routine(routine_id, false, cx)
                         }
                         _ => {}
                     }
@@ -314,6 +1463,58 @@ impl Shell {
             Some(text) => Some(text.clone()),
             None => card.summary_note.map(str::to_owned),
         };
+        let ticker = self.pulse_ticker.entity_id();
+        let now = Utc::now();
+        let executed_section = (!executed_works.is_empty()).then(|| {
+            let mut list = div()
+                .flex_none()
+                .mx(px(16.0))
+                .py(px(8.0))
+                .border_b_1()
+                .border_color(crate::kit::theme::hairline(0.06))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .pb(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from("EXECUTED WORK")),
+                );
+            for w in executed_works {
+                let work_id = w.id.clone();
+                let key = format!("topic-panel-work-{work_id}");
+                let selector = key.clone();
+                let when = super::items::ago(
+                    w.ended_at.or(w.started_at).unwrap_or(w.created_at),
+                    now,
+                );
+                list = list.child(
+                    super::items::item_row(&key, false)
+                        .debug_selector(move || selector.clone())
+                        .py(px(4.0))
+                        .px(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_bot_work(&work_id, cx);
+                        }))
+                        .child(super::items::mark_cell(work_mark(&w, ticker, theme)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.5))
+                                .text_color(theme.text)
+                                .child(SharedString::from(transcript::single_line(&w.title))),
+                        )
+                        .child(super::items::trailing(when, theme.text_faint))
+                        .child(super::items::arrow_in(&key, theme)),
+                );
+            }
+            list
+        });
         let body = div()
             .size_full()
             .flex()
@@ -333,6 +1534,7 @@ impl Shell {
                     .text_color(theme.text_muted)
                     .child(SharedString::from(text))
             }))
+            .children(executed_section)
             .child(div().flex_1().min_h_0().child(view));
         Some((
             PanelHead {
@@ -353,10 +1555,11 @@ impl Shell {
             .retain(|chat, _| peeks.contains_key(chat));
     }
 
-    /// The header's buttons of a workspace in topics: History, Decisions and
-    /// New topic.
+    /// The header's buttons of a workspace in topics: Roll over (`/topic`),
+    /// History, Decisions and Memory.
     pub(super) fn render_topic_actions(
         &self,
+        bot_id: &str,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
@@ -376,10 +1579,26 @@ impl Shell {
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| this.open_panel(PanelItem::Decisions(None), cx)));
+        let memory_bot = bot_id.to_string();
+        let memory = super::items::icon_button(
+            "bot-header-memory",
+            icons::BOOK,
+            "Workspace memory",
+            theme,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_memory_settings(
+                cypher_proto::MemoryScope::Workspace {
+                    bot_id: memory_bot.clone(),
+                },
+                cx,
+            )
+        }));
         let new_topic = super::items::icon_button(
             "bot-header-new-topic",
             icons::RESTART,
-            "New topic: start fresh, keeping what matters",
+            "New topic: roll over this topic (/topic)",
             theme,
         )
         .debug_selector(|| "bot-header-new-topic".into())
@@ -389,6 +1608,7 @@ impl Shell {
             new_topic.into_any_element(),
             history.into_any_element(),
             decisions.into_any_element(),
+            memory.into_any_element(),
         ]
     }
 
@@ -429,6 +1649,84 @@ impl Shell {
         self.open_history(cx);
         true
     }
+}
+
+/// Quiet fallback mark for a topic spine child row.
+fn spine_fallback_mark(
+    kind: SpineChildKind,
+    status: SpineChildStatus,
+    ticker: gpui::EntityId,
+    theme: &Theme,
+) -> AnyElement {
+    use super::items::{RingState, ring_mark};
+    match (kind, status) {
+        (_, SpineChildStatus::Running) => ring_mark(RingState::Running, (0, 0), ticker, theme),
+        (_, SpineChildStatus::Waiting) => ring_mark(RingState::Waiting, (0, 0), ticker, theme),
+        (SpineChildKind::Work, SpineChildStatus::AwaitingInput) => {
+            card_glyph(icons::CHECKLIST, theme.warning)
+        }
+        (SpineChildKind::Routine, SpineChildStatus::AwaitingInput) => {
+            ring_mark(RingState::Asking, (0, 0), ticker, theme)
+        }
+        (SpineChildKind::Work, _) => card_glyph(icons::CHECK, theme.success),
+        (SpineChildKind::Routine, _) => card_glyph(icons::REFRESH, theme.text_muted.opacity(0.8)),
+    }
+}
+
+/// One compact child row inside an open topic's shallow 2-level spine.
+fn spine_child_row(
+    key: &str,
+    mark: AnyElement,
+    title: String,
+    corner: Option<AnyElement>,
+    selected: bool,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let hover = crate::appearance::surface_style::sidebar_hover(theme);
+    let selected_wash = crate::appearance::surface_style::sidebar_selected(theme);
+    let rest_bg = if selected {
+        selected_wash
+    } else {
+        crate::kit::theme::wash(0.0)
+    };
+    let hover_bg = if selected { selected_wash } else { hover };
+    let rest_text = if selected {
+        theme.text
+    } else {
+        theme.text.opacity(0.78)
+    };
+    div()
+        .id(SharedString::from(key.to_string()))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .text_color(motion::hover_blend(key, rest_text, theme.text))
+        .bg(motion::hover_blend(key, rest_bg, hover_bg))
+        .on_hover(motion::hover_listener(key.to_string()))
+        .child(
+            div()
+                .flex_none()
+                .size(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(mark),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(12.0))
+                .line_height(px(15.0))
+                .child(SharedString::from(title)),
+        )
+        .children(corner)
 }
 
 #[cfg(test)]

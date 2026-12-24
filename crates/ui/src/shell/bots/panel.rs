@@ -18,6 +18,9 @@ pub(in crate::shell) enum PanelItem {
     Project(String),
     /// Everything that needs the owner, each item answered in place.
     NeedsYou,
+    /// One single Needs you item (approval, permission/question, blocked goal,
+    /// or device key), keyed by its stable NeedItem key.
+    Need(String),
     /// A plan awaiting approval (work id).
     Plan(String),
     /// A peer answer drafted in Review mode (exchange id).
@@ -111,8 +114,8 @@ impl Shell {
     /// draft being edited) goes with it.
     pub(super) fn drop_panel_extras(&mut self) {
         match self.board.panel.as_ref() {
-            // The page prunes its own, to the sessions that still ask.
-            Some(PanelItem::NeedsYou) => {}
+            // The Needs you page (or single need card) prunes its own peeks.
+            Some(PanelItem::NeedsYou | PanelItem::Need(_)) => {}
             Some(PanelItem::Thread(chat_id)) => {
                 let keep = chat_id.clone();
                 self.board.peeks.retain(|id, _| *id == keep);
@@ -139,7 +142,7 @@ impl Shell {
         {
             self.board.plan_body = None;
         }
-        if self.board.panel != Some(PanelItem::NeedsYou) {
+        if !matches!(self.board.panel, Some(PanelItem::NeedsYou | PanelItem::Need(_))) {
             self.board.needs_focus = None;
             self.board.needs_decided = false;
             self.board.needs_follow_up = None;
@@ -260,6 +263,14 @@ impl Shell {
             PanelItem::NeedsYou => {
                 let page = self.render_needs_page(&bot, &theme, window, cx);
                 return Some(motion::fade_quick("bot-panel-needs", page).into_any_element());
+            }
+            // A single Needs you item card in the Right Detail Panel.
+            PanelItem::Need(key) => {
+                let page = self.render_single_need_panel(&bot, key, &theme, window, cx)?;
+                return Some(
+                    motion::fade_quick(SharedString::from(format!("bot-panel-need-{key}")), page)
+                        .into_any_element(),
+                );
             }
             // A plan is a work item waiting on its approval: one page.
             PanelItem::Plan(id) => self.render_work_item(id, &theme, window, cx)?,

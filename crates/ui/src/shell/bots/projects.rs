@@ -253,7 +253,7 @@ impl Shell {
                 .child(section_head("Routines", false, theme));
             for r in routines {
                 let key = format!("bot-project-routine-{}", r.id);
-                let item = PanelItem::Routine(r.id.clone());
+                let routine_id = r.id.clone();
                 let (glyph, when) = super::schedule::routine_brief(&r);
                 let tint =
                     crate::appearance::space_style::space_color(space.color.as_deref(), theme)
@@ -261,9 +261,9 @@ impl Shell {
                 body = body.child(
                     hover_row(&key)
                         .cursor_pointer()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.open_panel(item.clone(), cx)),
-                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_bot_routine(&routine_id, false, cx)
+                        }))
                         .child(
                             div()
                                 .pt(px(3.0))

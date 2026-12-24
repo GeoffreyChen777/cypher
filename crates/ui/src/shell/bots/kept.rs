@@ -33,6 +33,11 @@ impl KeptSlots {
         self.kept.iter().any(|kept| kept.sid == sid)
     }
 
+    /// Whether `chat_id` currently has a kept (hidden) slot.
+    pub(in crate::shell) fn has_chat(&self, chat_id: &str) -> bool {
+        self.kept.iter().any(|kept| kept.chat_id == chat_id)
+    }
+
     /// Take `chat_id`'s slot back out to show it, with its side.
     pub(in crate::shell) fn take(&mut self, chat_id: &str) -> Option<(SlotId, BoardSide)> {
         let ix = self.kept.iter().position(|kept| kept.chat_id == chat_id)?;
