@@ -110,6 +110,50 @@ final class ComposerDraftTests: XCTestCase {
         draft.binding.wrappedValue = "next prompt"
         try await settle { editors(host.view).contains { text($0) == "next prompt" } }
     }
+
+    func testHuggingPillOutlineIsConcentricWithSendCircle() {
+        let metrics = HuggingPillMetrics.composer
+        let h = metrics.height
+        let gap = metrics.gap
+        let fillet = metrics.fillet
+        let w: CGFloat = 112
+        let r = h / 2
+        XCTAssertGreaterThan(metrics.overlap, 2.5, "Horn tips should wrap past the send circle's leading edge")
+        XCTAssertEqual(metrics.scoop - metrics.overlap, gap, accuracy: 0.001)
+
+        let shape = HuggingPillShape(gap: gap, fillet: fillet)
+        let path = shape.path(in: CGRect(x: 0, y: 0, width: w, height: h))
+        let bounds = path.boundingRect
+        XCTAssertEqual(bounds.minX, 0, accuracy: 0.05)
+        XCTAssertEqual(bounds.maxX, w, accuracy: 0.05)
+        XCTAssertEqual(bounds.minY, 0, accuracy: 0.05)
+        XCTAssertEqual(bounds.maxY, h, accuracy: 0.05)
+
+        // Adjacent send circle center when laid out with HStack(spacing: -metrics.overlap).
+        let sendCenter = CGPoint(x: w - metrics.overlap + r, y: r)
+        let rCut = r + gap
+        // Points just inside the pill left of the concave arc are contained;
+        // points inside the concentric clearance gap around the send circle are excluded.
+        let alpha = atan2(r - fillet, metrics.dx)
+        for step in -4...4 {
+            let angle = .pi + alpha * (CGFloat(step) / 5.0)
+            let insidePt = CGPoint(
+                x: sendCenter.x + (rCut + 0.5) * cos(angle),
+                y: sendCenter.y + (rCut + 0.5) * sin(angle))
+            let outsidePt = CGPoint(
+                x: sendCenter.x + (rCut - 0.5) * cos(angle),
+                y: sendCenter.y + (rCut - 0.5) * sin(angle))
+            XCTAssertTrue(
+                path.contains(insidePt),
+                "Expected point just left of concave arc to be inside: \(insidePt)")
+            XCTAssertFalse(
+                path.contains(outsidePt),
+                "Expected point inside send clearance gap to be outside: \(outsidePt)")
+        }
+        // Horn tip interior near top-right and bottom-right should be inside the pill.
+        XCTAssertTrue(path.contains(CGPoint(x: w - fillet, y: fillet)))
+        XCTAssertTrue(path.contains(CGPoint(x: w - fillet, y: h - fillet)))
+    }
 }
 
 private struct FocusComposerFixture: View {

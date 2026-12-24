@@ -189,19 +189,11 @@ struct ComposerShell<Chips: View>: View {
                     // under the attach / send circles.
                     .mask(chipEdgeMask)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    if onNewTopic != nil {
-                        newTopicButton
-                    }
-                    gaugedActionButton
+                    actionCluster
                 }
                 .padding(.top, 8)
             } else {
-                HStack(spacing: 8) {
-                    if onNewTopic != nil {
-                        newTopicButton
-                    }
-                    gaugedActionButton
-                }
+                actionCluster
             }
         }
         // 12pt right of the send button in both forms, room for the context
@@ -271,34 +263,48 @@ struct ComposerShell<Chips: View>: View {
         .id(editorRevision)
     }
 
-    /// 1-click "New topic" pill shown beside Steer/Stop while a workspace topic
-    /// is actively working, keeping existing Steer/Stop semantics untouched.
-    private var newTopicButton: some View {
-        Button {
+    /// Trailing action cluster: when a workspace topic is actively working, the
+    /// "New topic" button wraps concentrically around the circular Steer/Stop
+    /// button using negative spacing equal to its horn overlap.
+    @ViewBuilder
+    private var actionCluster: some View {
+        if onNewTopic != nil {
+            let metrics = HuggingPillMetrics.composer
+            HStack(spacing: -metrics.overlap) {
+                newTopicButton(metrics: metrics)
+                gaugedActionButton
+                    .zIndex(1)
+            }
+        } else {
+            gaugedActionButton
+        }
+    }
+
+    /// 1-click "New topic" button shown beside Steer/Stop while a workspace
+    /// topic is actively working: matches the send circle's height with an
+    /// inward concentric right arc hugging the circular send/stop button.
+    private func newTopicButton(metrics: HuggingPillMetrics) -> some View {
+        let shape = HuggingPillShape(gap: metrics.gap, fillet: metrics.fillet)
+        return Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onNewTopic?()
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 if openingNewTopic {
                     ProgressView()
                         .controlSize(.mini)
                         .tint(Theme.text)
-                } else {
-                    Image(systemName: "plus.bubble")
-                        .font(.system(size: 12, weight: .semibold))
                 }
                 Text("New topic")
-                    .font(Theme.sans(12.5, weight: .medium, relativeTo: .caption))
+                    .font(Theme.sans(13, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(Theme.text)
-            .padding(.horizontal, 11)
-            .frame(height: 36)
-            .background(whiteAlpha(0.08), in: Capsule())
-            .overlay(Capsule().strokeBorder(whiteAlpha(0.10), lineWidth: 0.75))
-            .contentShape(Capsule())
+            .foregroundStyle(Theme.text.opacity(0.9))
+            .padding(.leading, 14)
+            .padding(.trailing, 14 + metrics.scoop)
+            .frame(height: HuggingPillMetrics.defaultHeight)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HuggingPillButtonStyle(shape: shape))
         .disabled(busy || openingNewTopic)
         .fixedSize()
         .accessibilityLabel("New topic")
@@ -313,7 +319,7 @@ struct ComposerShell<Chips: View>: View {
             Image(systemName: "plus")
                 .font(.system(size: 16, weight: .medium))
                 .foregroundStyle(Theme.textMuted)
-                .frame(width: 40, height: 40)
+                .frame(width: HuggingPillMetrics.defaultHeight, height: HuggingPillMetrics.defaultHeight)
                 .background(whiteAlpha(0.06), in: Circle())
                 .overlay(Circle().strokeBorder(whiteAlpha(0.08), lineWidth: 1))
                 .contentShape(Circle())
@@ -381,7 +387,7 @@ struct ComposerShell<Chips: View>: View {
                         .foregroundStyle(buttonActive ? Theme.bg : Theme.textFaint)
                 }
             }
-            .frame(width: 40, height: 40)
+            .frame(width: HuggingPillMetrics.defaultHeight, height: HuggingPillMetrics.defaultHeight)
             .background(
                 buttonActive ? AnyShapeStyle(Theme.text) : AnyShapeStyle(whiteAlpha(0.10)),
                 in: Circle()
@@ -400,5 +406,127 @@ struct ComposerShell<Chips: View>: View {
     private var buttonActive: Bool {
         if showStop, !hasContent { return true }
         return sendEnabled && hasContent && !busy
+    }
+}
+
+/// Derived geometry for a `height`-tall pill whose trailing edge curves inward
+/// concentrically around an adjacent circular button of diameter `height`
+/// (ported from desktop `crates/ui/src/composer/render.rs` `hugging_pill_metrics`).
+struct HuggingPillMetrics: Equatable, Sendable {
+    /// Diameter of the circular send/steer/stop button and height of the
+    /// hugging "New topic" button beside it.
+    static let defaultHeight: CGFloat = 40
+    /// Concentric clearance between the circular send/stop button and the
+    /// hugging "New topic" button's concave right arc (matches desktop's
+    /// 2.75 / 28 ≈ 10% ratio on iOS's 40pt button).
+    static let defaultGap: CGFloat = 4
+    /// Tangent fillet radius at the top-right and bottom-right horn tips
+    /// (matches desktop's 1.5 / 28 ≈ 5% ratio).
+    static let defaultFillet: CGFloat = 2
+    /// Default geometry used by `ComposerShell`.
+    static let composer = HuggingPillMetrics(height: defaultHeight, gap: defaultGap, fillet: defaultFillet)
+
+    let height: CGFloat
+    let gap: CGFloat
+    let fillet: CGFloat
+    /// Horizontal center-to-center distance from each horn fillet to the send circle.
+    let dx: CGFloat
+    /// How far the top/bottom horn tips wrap horizontally past the send circle's leading edge.
+    let overlap: CGFloat
+    /// How far the concave waist indents inward from the horn tips' trailing edge.
+    let scoop: CGFloat
+
+    init(height: CGFloat, gap: CGFloat, fillet: CGFloat) {
+        self.height = max(0, height)
+        let r = self.height / 2
+        let clampedGap = max(0, gap)
+        let rCut = r + clampedGap
+        let rf = min(max(0, fillet), r * 0.45)
+        self.gap = clampedGap
+        self.fillet = rf
+        let sum = rCut + rf
+        let diff = r - rf
+        let dx = sqrt(max(0, sum * sum - diff * diff))
+        self.dx = dx
+        self.overlap = max(0, r + rf - dx)
+        self.scoop = max(0, rCut + rf - dx)
+    }
+}
+
+/// Left-rounded pill whose trailing edge curves inward concentrically around an
+/// adjacent circular send/stop button of diameter `rect.height`.
+struct HuggingPillShape: Shape, Sendable {
+    var gap: CGFloat
+    var fillet: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard rect.width > 1, rect.height > 1 else { return path }
+
+        let h = rect.height
+        let r = h / 2
+        let m = HuggingPillMetrics(height: h, gap: gap, fillet: fillet)
+        let rCut = r + m.gap
+        let rf = m.fillet
+        let dx = m.dx
+
+        let leftCX = rect.minX + min(r, rect.width * 0.5)
+        let filletX = max(leftCX, rect.maxX - rf)
+        let cutCX = filletX + dx
+        let midY = rect.midY
+        let alpha = Double(atan2(r - rf, dx))
+
+        // Screen coordinates (+x right, +y down): clockwise: false increases
+        // angle (visually clockwise); clockwise: true decreases angle (visually
+        // counter-clockwise, tracing the concave right cutout).
+        path.addArc(
+            center: CGPoint(x: leftCX, y: midY),
+            radius: r,
+            startAngle: .radians(.pi / 2),
+            endAngle: .radians(3 * .pi / 2),
+            clockwise: false
+        )
+        if rf > 0.01 {
+            path.addArc(
+                center: CGPoint(x: filletX, y: rect.minY + rf),
+                radius: rf,
+                startAngle: .radians(-.pi / 2),
+                endAngle: .radians(alpha),
+                clockwise: false
+            )
+        } else {
+            path.addLine(to: CGPoint(x: filletX, y: rect.minY))
+        }
+        path.addArc(
+            center: CGPoint(x: cutCX, y: midY),
+            radius: rCut,
+            startAngle: .radians(.pi + alpha),
+            endAngle: .radians(.pi - alpha),
+            clockwise: true
+        )
+        if rf > 0.01 {
+            path.addArc(
+                center: CGPoint(x: filletX, y: rect.maxY - rf),
+                radius: rf,
+                startAngle: .radians(-alpha),
+                endAngle: .radians(.pi / 2),
+                clockwise: false
+            )
+        } else {
+            path.addLine(to: CGPoint(x: filletX, y: rect.maxY))
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct HuggingPillButtonStyle: ButtonStyle {
+    let shape: HuggingPillShape
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(whiteAlpha(configuration.isPressed ? 0.14 : 0.08), in: shape)
+            .contentShape(shape)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
