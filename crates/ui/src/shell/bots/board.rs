@@ -46,8 +46,10 @@ fn project_key(space_id: &str) -> String {
     format!("project-{space_id}")
 }
 
-/// What a card's header offers at its end, on hover.
+/// What a card's header offers at its end, on hover (or always for Topics' `+`).
 pub(super) enum HeaderAction {
+    /// Open a new parallel topic in this workspace (icon-only `+`).
+    NewTopic(String),
     /// Add a routine: the form, in the panel.
     NewRoutine,
     /// Connect a workspace: the connect page, in the panel.
@@ -748,14 +750,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let button = action.map(|action| {
-            let (glyph, tip, open) = match &action {
-                HeaderAction::NewRoutine => (icons::PLUS, "New routine", false),
-                HeaderAction::Connect => (icons::PLUS, "Connect a workspace", false),
+            let (glyph, tip, open, selector) = match &action {
+                HeaderAction::NewTopic(_) => {
+                    (icons::PLUS, "New topic", true, Some("bot-topics-new"))
+                }
+                HeaderAction::NewRoutine => (icons::PLUS, "New routine", false, None),
+                HeaderAction::Connect => (icons::PLUS, "Connect a workspace", false, None),
             };
             let shown = if open { 1.0 } else { motion::hover_t(key) };
             let button_key = SharedString::from(format!("{key}-action"));
             div()
                 .id(button_key.clone())
+                .when_some(selector, |el, sel| el.debug_selector(move || sel.into()))
                 .flex_none()
                 .size(px(22.0))
                 .mr(px(-5.0))
@@ -777,6 +783,9 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     match &action {
+                        HeaderAction::NewTopic(bot_id) => {
+                            this.open_workspace_topic_request(bot_id, None, None, None, None, cx)
+                        }
                         HeaderAction::NewRoutine => this.open_job_form(
                             super::schedule::FormTarget::NewRoutine,
                             Some(window),

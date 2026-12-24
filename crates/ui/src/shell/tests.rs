@@ -5672,3 +5672,97 @@ fn history_lists_archived_topics_and_filters_work_across_topics() {
             .collect();
     assert_eq!(filtered, vec!["w2"]);
 }
+
+/// Clicking the Topics sidebar header collapses and expands the section, the
+/// header never draws a count badge even at 5+ topics, and the new-topic action
+/// is an icon-only `+` button that opens a parallel topic without toggling fold.
+#[gpui::test]
+fn topics_header_collapses_has_no_count_and_icon_only_new_button(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+            topic_chat("t4", false),
+            topic_chat("t5", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic 1", None),
+                parallel_segment("t2", 2, "open", "Topic 2", None),
+                parallel_segment("t3", 3, "open", "Topic 3", None),
+                parallel_segment("t4", 4, "open", "Topic 4", None),
+                parallel_segment("t5", 5, "open", "Topic 5", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-topics-cap-hint").is_none(),
+        "Topics header must not show a count badge"
+    );
+    let new_bounds = vcx
+        .debug_bounds("bot-topics-new")
+        .expect("icon-only '+' button on Topics header");
+    assert!(
+        new_bounds.size.width <= gpui::px(26.0),
+        "new-topic button should be icon-only, got width {:?}",
+        new_bounds.size.width
+    );
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+
+    // Clicking the '+' button dispatches OpenWorkspaceTopic without collapsing.
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+    vcx.simulate_click(new_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls
+            .iter()
+            .any(|(method, _)| method == cypher_rpc::methods::OPEN_WORKSPACE_TOPIC),
+        "clicking '+' should invoke OpenWorkspaceTopic: {calls:?}"
+    );
+
+    // Clicking the Topics header folds the topic rows away; clicking again restores them.
+    let header_bounds = vcx
+        .debug_bounds("bot-topics-header")
+        .expect("collapsible Topics header");
+    let title_point = gpui::point(
+        header_bounds.origin.x + gpui::px(24.0),
+        header_bounds.center().y,
+    );
+    vcx.simulate_click(title_point, Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("bot-topic-t1").is_none(),
+        "Topics rows should collapse when clicking the Topics header"
+    );
+
+    vcx.simulate_click(title_point, Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("bot-topic-t1").is_some(),
+        "Topics rows should expand again when clicking the Topics header"
+    );
+}

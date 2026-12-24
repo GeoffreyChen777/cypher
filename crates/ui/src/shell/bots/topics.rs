@@ -27,7 +27,7 @@ use cypher_proto::{
     FocusWorkspaceTopicReply, FocusWorkspaceTopicRequest, OpenTopicsCap, OpenWorkspaceTopicReply,
     OpenWorkspaceTopicRequest, SpineChildKind, SpineChildStatus, TOPIC_PALETTE, TopicActivity,
     TopicSpineChild, TopicStatus, all_open_topics, card_title, open_topic_colours, open_topics,
-    open_topics_cap, standing_routine_is_unread, standing_routines, topic_spine_children,
+    standing_routine_is_unread, standing_routines, topic_spine_children,
 };
 
 /// Subtle palette colour for a topic's 8 px dot and source-topic pings.
@@ -112,7 +112,6 @@ pub(in crate::shell) struct TwoZoneProjection {
     pub needs: Vec<cypher_proto::AggregatedNeedsYouItem>,
     pub open_topics: Vec<OpenTopicRow>,
     pub hidden_open_topics: Vec<OpenTopicRow>,
-    pub cap: OpenTopicsCap,
     pub standing_routines: Vec<BotRoutine>,
     #[cfg(test)]
     pub project_ids: Vec<String>,
@@ -138,7 +137,6 @@ pub(in crate::shell) fn project_two_zone_sidebar(
 
     let all_open = all_open_topics(&records.segments, &bot.id);
     let colours = open_topic_colours(&all_open);
-    let cap = open_topics_cap(&records.segments, &bot.id);
     let primary_for_order = (!focused_chat.is_empty()).then_some(focused_chat);
     let visible = open_topics(&records.segments, &bot.id, primary_for_order, |cid| {
         Some(topic_activity(state, cid, now))
@@ -254,7 +252,6 @@ pub(in crate::shell) fn project_two_zone_sidebar(
         needs,
         open_topics: visible_rows,
         hidden_open_topics: hidden_rows,
-        cap,
         standing_routines: standing,
         #[cfg(test)]
         project_ids,
@@ -698,96 +695,20 @@ impl Shell {
         let ticker = self.pulse_ticker.entity_id();
         let open_panel = self.board.panel.clone();
         let expanded = self.list_expanded("topics");
-        let bot_id_for_new = bot.id.clone();
 
-        // Header: "Topics", subtle soft-cap hint when open_count >= 5, and
-        // always-reachable quiet "+ New topic" button.
-        let cap = projection.cap;
-        let cap_hint = cap.reached.then(|| {
-            let label = format!("{}/{}", cap.open_count, cap.soft_cap);
-            let tint = if cap.exceeded {
-                theme.warning.opacity(0.9)
-            } else {
-                theme.text_muted.opacity(0.65)
-            };
-            div()
-                .id("bot-topics-cap-hint")
-                .debug_selector(|| "bot-topics-cap-hint".into())
-                .flex_none()
-                .text_size(px(10.5))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(tint)
-                .tooltip(|_, cx| {
-                    cx.new(|_| {
-                        super::super::session::FindTooltip(
-                            "Soft cap is 5 open topics. Archive finished topics to stay focused."
-                                .into(),
-                        )
-                    })
-                    .into()
-                })
-                .child(SharedString::from(label))
-        });
-
-        let new_key = "bot-topics-new";
-        let new_btn = div()
-            .id(new_key)
-            .debug_selector(|| new_key.into())
-            .flex_none()
-            .h(px(22.0))
-            .px(px(6.0))
-            .mr(px(-4.0))
-            .rounded(px(6.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .cursor_pointer()
-            .bg(motion::hover_blend(
-                new_key,
-                crate::kit::theme::wash(0.0),
-                crate::kit::theme::wash(0.10),
-            ))
-            .on_hover(motion::hover_listener(new_key))
-            .tooltip(|_, cx| {
-                cx.new(|_| super::super::session::FindTooltip("New parallel topic".into()))
-                    .into()
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.stop_propagation();
-                this.open_workspace_topic_request(&bot_id_for_new, None, None, None, None, cx);
-            }))
-            .child(
-                icon(icons::PLUS)
-                    .size(px(11.0))
-                    .text_color(motion::hover_blend(
-                        new_key,
-                        theme.text_muted.opacity(0.85),
-                        theme.text,
-                    )),
+        // Collapsible "Topics" header: no count badge, icon-only `+` action.
+        let header = self
+            .card_header(
+                "topics",
+                "bot-topics-header",
+                "Topics",
+                0,
+                Some(super::board::HeaderAction::NewTopic(bot.id.clone())),
+                None,
+                theme,
+                cx,
             )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(motion::hover_blend(
-                        new_key,
-                        theme.text_muted.opacity(0.85),
-                        theme.text,
-                    ))
-                    .child(SharedString::from("New topic")),
-            );
-
-        let header = super::board::header_frame(
-            "bot-topics-header",
-            "Topics",
-            self.card_focused("topics", cx),
-            theme,
-        )
-        .pr(px(7.0))
-        .children(cap_hint)
-        .child(div().flex_1())
-        .child(new_btn);
+            .debug_selector(|| "bot-topics-header".into());
 
         let rows_iter = projection.open_topics.iter().chain(
             if expanded {
@@ -842,14 +763,9 @@ impl Shell {
                         .bg(theme.accent.opacity(0.9))
                         .into_any_element(),
                 ),
-                TopicStatus::Idle => topic.beside.then(|| {
-                    div()
-                        .flex_none()
-                        .text_size(px(10.0))
-                        .text_color(theme.text_muted.opacity(0.65))
-                        .child(SharedString::from("split"))
-                        .into_any_element()
-                }),
+                TopicStatus::Idle => topic
+                    .beside
+                    .then(|| card_glyph(icons::DIFF_SPLIT, theme.text_muted.opacity(0.65))),
             };
 
             let bot_id_focus = bot.id.clone();
@@ -1062,29 +978,43 @@ impl Shell {
                             let selected = open_panel.as_ref().and_then(PanelItem::work_page)
                                 == Some(work_id.as_str());
                             let mark = match work {
+                                Some(w)
+                                    if child.status == SpineChildStatus::AwaitingInput
+                                        && !w.awaiting_approval() =>
+                                {
+                                    if w.state == cypher_proto::WorkState::Running {
+                                        super::items::ring_mark(
+                                            super::items::RingState::Asking,
+                                            w.progress(),
+                                            ticker,
+                                            theme,
+                                        )
+                                    } else {
+                                        card_glyph(icons::QUESTION_CIRCLE, theme.warning)
+                                    }
+                                }
                                 Some(w) => work_mark(w, ticker, theme),
                                 None => {
                                     spine_fallback_mark(child.kind, child.status, ticker, theme)
                                 }
                             };
+                            // Main-parity icon-only status: never render status words
+                            // ("approve", "asking", "waiting"); keep only duration/time
+                            // or the subtle unread dot on the right.
                             let corner: Option<AnyElement> = match child.status {
-                                SpineChildStatus::AwaitingInput => {
-                                    let word = if work.is_some_and(|w| w.awaiting_approval()) {
-                                        "approve"
-                                    } else {
-                                        "asking"
-                                    };
-                                    Some(card_corner(word, Some(theme.warning), theme))
-                                }
                                 SpineChildStatus::Running => work.map(|w| {
                                     let elapsed = crate::transcript::bot_plan::format_span(
                                         now_ms - w.started_at.unwrap_or(w.created_at),
                                     );
                                     card_corner(elapsed, None, theme)
                                 }),
-                                SpineChildStatus::Waiting => {
-                                    Some(card_corner("waiting", None, theme))
-                                }
+                                SpineChildStatus::AwaitingInput => work.map(|w| {
+                                    card_corner(
+                                        super::items::ago(w.created_at, Utc::now()),
+                                        None,
+                                        theme,
+                                    )
+                                }),
                                 SpineChildStatus::Unread => Some(
                                     div()
                                         .flex_none()
@@ -1093,7 +1023,7 @@ impl Shell {
                                         .bg(theme.accent.opacity(0.9))
                                         .into_any_element(),
                                 ),
-                                SpineChildStatus::Idle => None,
+                                SpineChildStatus::Waiting | SpineChildStatus::Idle => None,
                             };
                             let key = format!("bot-spine-work-{work_id}");
                             let selector = key.clone();
@@ -1123,14 +1053,46 @@ impl Shell {
                                 .find(|r| r.id == routine_id);
                             let selected = open_panel.as_ref()
                                 == Some(&PanelItem::Routine(routine_id.clone()));
-                            let mark = spine_fallback_mark(child.kind, child.status, ticker, theme);
+                            let mark = match (child.status, routine) {
+                                (SpineChildStatus::AwaitingInput, Some(r))
+                                    if r.last_run.as_ref().is_some_and(|run| {
+                                        run.outcome == cypher_proto::RunOutcome::Running
+                                    }) =>
+                                {
+                                    super::items::ring_mark(
+                                        super::items::RingState::Asking,
+                                        (0, 0),
+                                        ticker,
+                                        theme,
+                                    )
+                                }
+                                (SpineChildStatus::AwaitingInput, _) => {
+                                    card_glyph(icons::QUESTION_CIRCLE, theme.warning)
+                                }
+                                (SpineChildStatus::Idle | SpineChildStatus::Unread, Some(r))
+                                    if r.last_run.as_ref().is_some_and(|run| {
+                                        run.outcome == cypher_proto::RunOutcome::Failed
+                                    }) =>
+                                {
+                                    card_glyph(icons::CLOSE_CIRCLE, theme.danger)
+                                }
+                                _ => spine_fallback_mark(child.kind, child.status, ticker, theme),
+                            };
+                            // Main-parity icon-only status: no "running"/"asking"/"manual"
+                            // words; show elapsed run span, unread dot, or next schedule time.
                             let corner: Option<AnyElement> = match child.status {
                                 SpineChildStatus::Running => {
-                                    Some(card_corner("running", None, theme))
+                                    routine.and_then(|r| r.last_run.as_ref()).map(|run| {
+                                        card_corner(
+                                            crate::transcript::bot_plan::format_span(
+                                                now_ms - run.at,
+                                            ),
+                                            None,
+                                            theme,
+                                        )
+                                    })
                                 }
-                                SpineChildStatus::AwaitingInput => {
-                                    Some(card_corner("asking", Some(theme.warning), theme))
-                                }
+                                SpineChildStatus::AwaitingInput => None,
                                 SpineChildStatus::Unread => Some(
                                     div()
                                         .flex_none()
@@ -1146,16 +1108,12 @@ impl Shell {
                                             r.enabled,
                                             r.next_run_at,
                                             &now_local,
-                                        );
-                                        let state = if let Some(at) = next {
-                                            super::schedule::JobState::Next(at)
-                                        } else if r.schedule == cypher_proto::Schedule::Manual {
-                                            super::schedule::JobState::Manual
-                                        } else {
-                                            return None;
-                                        };
+                                        )?;
                                         Some(card_corner(
-                                            super::schedule::state_note(state, &now_local),
+                                            super::schedule::state_note(
+                                                super::schedule::JobState::Next(next),
+                                                &now_local,
+                                            ),
                                             None,
                                             theme,
                                         ))
@@ -1236,7 +1194,7 @@ impl Shell {
             );
         }
 
-        super::board::card_with_rows(header, elements, theme)
+        self.fold_card("topics", header, elements, theme)
     }
 
     /// The board slot's chat moved to a new topic of the same workspace:

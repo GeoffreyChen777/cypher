@@ -423,54 +423,57 @@ struct TopicStatusMark: View {
 
 /// Quiet status mark for a shallow 2-level Topic spine child (`Work` or
 /// topic-scoped `Routine`).
+/// Quiet state mark for a 2-level topic spine child (matching main's `WorkMark`
+/// and routine mark logic — icons only, no status text).
 struct SpineChildMark: View {
     let child: TopicSpineChild
     var work: BotWork? = nil
+    var routine: BotRoutine? = nil
 
     var body: some View {
         switch child.kind {
         case .work:
-            if let work, child.status == .running || child.status == .waiting {
-                let (done, total) = work.progress
-                ProgressRing(state: child.status == .waiting ? .waiting : .running, done: done, total: total, size: 12)
+            if let work {
+                if child.status == .awaitingInput, !work.awaitingApproval {
+                    if work.state == .running {
+                        let (done, total) = work.progress
+                        ProgressRing(state: .asking, done: done, total: total, size: 12)
+                    } else {
+                        BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
+                    }
+                } else {
+                    WorkMark(work: work)
+                }
             } else {
                 switch child.status {
                 case .awaitingInput:
-                    if work?.awaitingApproval == true {
-                        Image(systemName: "checklist")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Theme.warning)
-                    } else {
-                        Image(systemName: "questionmark.circle")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(Theme.warning)
-                    }
+                    BoardGlyph(symbol: "checklist", color: Theme.warning)
                 case .running:
                     ProgressRing(state: .running, size: 12)
                 case .waiting:
                     ProgressRing(state: .waiting, size: 12)
-                case .unread:
-                    UnreadDot(size: 6)
-                case .idle:
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Theme.textFaint)
+                case .unread, .idle:
+                    BoardGlyph(symbol: "checkmark", color: Theme.success)
                 }
             }
         case .routine:
             switch child.status {
             case .awaitingInput:
-                Image(systemName: "questionmark.circle")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(Theme.warning)
+                if routine?.lastRun?.outcome == .running {
+                    ProgressRing(state: .asking, size: 12)
+                } else {
+                    BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
+                }
             case .running:
                 ProgressRing(state: .running, size: 12)
-            case .unread:
-                UnreadDot(size: 6)
-            case .idle, .waiting:
-                Image(systemName: "clock")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Theme.textFaint)
+            case .waiting:
+                ProgressRing(state: .waiting, size: 12)
+            case .unread, .idle:
+                if routine?.lastRun?.outcome == .failed {
+                    BoardGlyph(symbol: "xmark.circle", color: Theme.danger)
+                } else {
+                    BoardGlyph(symbol: "arrow.trianglehead.2.clockwise", color: Theme.textMuted)
+                }
             }
         }
     }

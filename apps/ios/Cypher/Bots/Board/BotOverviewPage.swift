@@ -231,10 +231,7 @@ struct BotOverviewPage: View {
         let focusedChatId = model.focusedTopicChatId(for: bot)
         let topics = data.openTopics(of: bot, primaryChat: focusedChatId)
         let colours = data.openTopicColours(of: bot.id)
-        let cap = data.openTopicsCap(of: bot.id)
-        let softCapHint: String? =
-            model.topicSoftCapNoticeByBot[bot.id]
-            ?? (cap.reached ? "\(cap.openCount) open topics · archive finished ones to keep focus" : nil)
+        let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
         let displayedTopics: [BotSegment] =
             topics.isEmpty
             ? [
@@ -358,24 +355,39 @@ struct BotOverviewPage: View {
             }
         let work = child.kind == .work ? data.work(id: child.id) : nil
         let routine = child.kind == .routine ? data.routine(id: child.id) : nil
+        let showUnreadDot = child.status == .unread
         let note: String? =
             switch child.kind {
             case .work:
                 if let work {
-                    if work.state == .running {
+                    switch child.status {
+                    case .running:
                         BotTime.span(now - (work.startedAt ?? work.createdAt))
-                    } else if work.state == .proposed {
-                        work.awaitingApproval ? "approval" : "waiting"
-                    } else if work.isUnread {
-                        "done"
-                    } else {
-                        BotTime.ago(work.finishedAt)
+                    case .awaitingInput:
+                        BotTime.ago(work.createdAt)
+                    case .waiting, .unread, .idle:
+                        nil
                     }
                 } else {
                     nil
                 }
             case .routine:
-                routine.map { BoardRoutineState($0, now: now).note(now: now) }
+                if let routine {
+                    switch child.status {
+                    case .running:
+                        routine.lastRun.map { BotTime.span(now - $0.at) }
+                    case .awaitingInput, .unread:
+                        nil
+                    case .idle, .waiting:
+                        if case .next(let at) = BoardRoutineState(routine, now: now) {
+                            BotTime.next(at, now: now)
+                        } else {
+                            nil
+                        }
+                    }
+                } else {
+                    nil
+                }
             }
 
         return NavigationLink(value: page) {
@@ -384,17 +396,19 @@ struct BotOverviewPage: View {
                     .fill(Theme.border.opacity(0.65))
                     .frame(width: 1, height: 22)
                     .padding(.leading, 8)
-                SpineChildMark(child: child, work: work)
+                SpineChildMark(child: child, work: work, routine: routine)
                     .frame(width: 16)
                 Text(singleLine(child.title))
                     .font(Theme.sans(14.5, relativeTo: .subheadline))
                     .foregroundStyle(Theme.textMuted)
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if let note {
+                if showUnreadDot {
+                    UnreadDot(size: 6)
+                } else if let note {
                     Text(note)
                         .font(Theme.sans(12, relativeTo: .caption))
-                        .foregroundStyle(child.status == .awaitingInput ? Theme.warning : Theme.textFaint)
+                        .foregroundStyle(Theme.textFaint)
                         .monospacedDigit()
                 }
             }
