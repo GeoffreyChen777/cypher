@@ -7,8 +7,9 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { FAST_SERVICE_TIER, FAST_USAGE, FastModeSwitch, fastArgument, shouldApplyFastMode, supportsFastMode } from "../features/fast-mode.ts";
+import { defaultEnabled, FAST_SERVICE_TIER, FAST_USAGE, FastModeSwitch, fastArgument, requestedState, shouldApplyFastMode, supportsFastMode } from "../features/fast-mode.ts";
 import type { FastModeHost, ModelRef, SessionEntry } from "../features/fast-mode.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 export * from "../features/fast-mode.ts";
 
@@ -17,7 +18,8 @@ function modelName(model: ModelRef | undefined): string {
 }
 
 export default function cypherFastMode(pi: ExtensionAPI): void {
-  const fast = new FastModeSwitch();
+  const sessionCtx = currentSessionContext();
+  const fast = new FastModeSwitch(() => defaultEnabled(sessionCtx?.agentDir ?? sessionEnv(sessionCtx).PI_CODING_AGENT_DIR));
   const host = (ctx: ExtensionContext): FastModeHost => ({
     entries: () => ctx.sessionManager.getBranch() as SessionEntry[],
     appendEntry: (type, data) => pi.appendEntry(type, data),
@@ -43,7 +45,7 @@ export default function cypherFastMode(pi: ExtensionAPI): void {
   });
 
   pi.on("session_start", (_event, ctx) => {
-    fast.start(host(ctx));
+    fast.start(host(ctx), requestedState(sessionEnv(sessionCtx)));
   });
 
   pi.on("before_provider_request", (event, ctx) => {

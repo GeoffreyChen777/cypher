@@ -20,6 +20,7 @@ import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
 import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { hostEnv } from "./host.ts";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { globToRegExp } from "./glob.ts";
@@ -106,7 +107,7 @@ async function resolvesPublic(host: string): Promise<boolean> {
 
 function requireLandstrip(specifier: string): unknown {
   const bases: string[] = [];
-  const packageDir = process.env.PI_PACKAGE_DIR;
+  const packageDir = hostEnv().PI_PACKAGE_DIR ?? process.env.PI_PACKAGE_DIR;
   if (packageDir) {
     try {
       // The Runtime's `pi` is a symlink into npm/node_modules; resolve from its real location.

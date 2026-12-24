@@ -77,6 +77,7 @@ import {
 } from "./subagent-tasks.ts";
 import type { BackgroundMessage, PersistedTaskState, PersistedTaskStatus } from "./subagent-tasks.ts";
 import type { CypherTool, ToolCall, ToolResult } from "./tool.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 export { TASK_STATE_ENTRY, TASK_RESULT_DELIVERY_PREFIX, reconstructTaskStates as taskStates } from "./subagent-tasks.ts";
 export type { BackgroundMessage, PersistedTaskState as TaskState } from "./subagent-tasks.ts";
@@ -91,7 +92,7 @@ const MODEL_CHOICES_LISTED = 40;
 export const INCOMING_MESSAGE_TYPE = "pi_message_request";
 
 /** Is this run a subagent's own chat? Then it delegates no further (no `subagent`, no delegation section). */
-export function isChildRun(env: NodeJS.ProcessEnv = process.env): boolean {
+export function isChildRun(env: NodeJS.ProcessEnv = sessionEnv()): boolean {
   return env[ENV_ROLE] === ROLE_CHILD;
 }
 
@@ -343,7 +344,7 @@ export function delegationSection(entries: readonly unknown[], systemPrompt: str
 }
 
 /** The section a chat's prompt ends with: none in a child chat, which never delegates (`isChildRun`). */
-export function chatDelegationSection(entries: readonly unknown[], systemPrompt: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function chatDelegationSection(entries: readonly unknown[], systemPrompt: string, env: NodeJS.ProcessEnv = sessionEnv()): string | undefined {
   return isChildRun(env) ? undefined : delegationSection(entries, systemPrompt);
 }
 
@@ -563,6 +564,12 @@ export interface SubagentDeps {
   /** The messaging-channel root StartSubagent records (fixed, for tests; else one per process and session). */
   messageRoot?: string;
   mint?: () => string;
+  /**
+   * Notified on transitions between idle (`false`) and active/pending background work (`true`):
+   * running async subagents, recovered watched runs, undelivered background outbox results
+   * (`resultInjected === false`), or pending child→main reply edges.
+   */
+  onBackgroundActivity?(active: boolean): void;
 }
 
 /** The feature one parent chat runs: the tool, and what its adapter wires to its runtime's events and commands. */
@@ -596,6 +603,8 @@ export interface Subagents {
   retryable(): { runId: string; address: string; status: PersistedTaskStatus }[];
   /** The inspector's board. */
   board: CypherStatusPublisher;
+  /** Whether any background run, pending outbox delivery, or pending child→main reply is active. */
+  hasBackgroundActivity(): boolean;
 }
 
 const MESSAGE_ROOT_BASE = join(tmpdir(), `cypher-subagents-${typeof process.getuid === "function" ? process.getuid() : "user"}-${randomUUID()}`);
@@ -615,7 +624,7 @@ const DELIVERY_POLL_MS = 250;
 
 export function subagents(deps: SubagentDeps): Subagents {
   const mint = deps.mint ?? (() => randomUUID());
-  const env = deps.env ?? process.env;
+  const env = deps.env ?? sessionEnv();
   const connect = deps.connect ?? (() => connectFromEnv(env));
   /** This process: a run another process owned and left running is not being watched. */
   const ownerRuntimeId = randomUUID();
@@ -635,6 +644,24 @@ export function subagents(deps: SubagentDeps): Subagents {
   let root: string | undefined = deps.messageRoot;
   let router: MessageRouter | undefined;
   let routerState: MessageRouterState | undefined;
+  let bgActive = false;
+
+  const computeBackgroundActivity = (): boolean => {
+    if (!accepting) return false;
+    if (live.size > 0 || backgroundRuns.size > 0 || pendingMainReplyEdges.size > 0) return true;
+    for (const state of known.values()) {
+      if (state.mode === "async" && isTerminalTaskStatus(state.status) && state.resultInjected === false && Boolean(state.deliveryId)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const syncBackgroundActivity = (): void => {
+    const next = computeBackgroundActivity();
+    if (next === bgActive) return;
+    bgActive = next;
+    deps.onBackgroundActivity?.(next);
+  };
 
   const messageRoot = () => {
     if (!root) {
@@ -660,6 +687,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     } catch (error) {
       process.stderr.write(`subagent: the background run ${state.runId.slice(0, 8)} could not be recorded: ${errorText(error)}\n`);
     }
+    syncBackgroundActivity();
     return state;
   };
   const transition = (state: PersistedTaskState, patch: Partial<PersistedTaskState>): PersistedTaskState => record({ ...state, ...patch, version: TASK_STATE_VERSION, runId: state.runId, updatedAt: Math.max(Date.now(), state.updatedAt) });
@@ -819,7 +847,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     if (!accepting) throw new Error("This Pi session is shutting down and cannot accept new subagent tasks.");
     validateLaunchText("agent", agent.name);
     validateLaunchText("task", taskText, { allowEmpty: true });
-    const runCwd = normalizeCwd(cwdOverride ?? context.cwd ?? process.cwd());
+    const runCwd = normalizeCwd(cwdOverride ?? context.cwd ?? currentSessionContext()?.cwd ?? process.cwd());
     validateLaunchText("cwd", runCwd);
     const runId = mint();
     const address = resolveAddress(discoverAgents(deps.agentDirs()), agent, runId, requestedAddress);
@@ -852,6 +880,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     controllers.set(runId, controller);
     backgroundRuns.add(runId);
     live.set(runId, { runId, address, agent: agent.name, task: taskText, startedAt, updatedAt: startedAt });
+    syncBackgroundActivity();
     // The call returns a launch ack at once, so the board is the only thing that keeps the inspector's row alive.
     board.start({ runId, toolCallId, agent: agent.name, task: taskText, mode: "async", model: agent.model, startedAt });
     const token = generation;
@@ -879,6 +908,7 @@ export function subagents(deps: SubagentDeps): Subagents {
         activeRuns.remove(runId);
         // An early return above (a stale session) must never leave a runner on the board.
         board.settleIfLive(runId, "done");
+        syncBackgroundActivity();
       });
     return { runId, address };
   }
@@ -893,6 +923,8 @@ export function subagents(deps: SubagentDeps): Subagents {
       if (isTerminalTaskStatus(state.status)) {
         if (state.resultInjected === false && state.deliveryId) {
           recovering.add(state.runId);
+          known.set(state.runId, state);
+          syncBackgroundActivity();
           handOver(state);
         }
         continue;
@@ -908,6 +940,7 @@ export function subagents(deps: SubagentDeps): Subagents {
       board.start({ runId: state.runId, agent: state.agent, task: state.task, mode: "async", startedAt: state.startedAt });
       board.linkChild(state.runId, state.childChatId);
       live.set(state.runId, { runId: state.runId, address: state.address, agent: state.agent, task: state.task, startedAt: state.startedAt, updatedAt: owned.updatedAt });
+      syncBackgroundActivity();
       // The run's time limit outlives the process that started it: watched
       // again, the child is stopped at the recorded `timeoutAt`, as the first
       // process would have stopped it (subagent-host.ts's timeout).
@@ -937,6 +970,7 @@ export function subagents(deps: SubagentDeps): Subagents {
             client?.close();
             live.delete(state.runId);
             board.settleIfLive(state.runId, "done");
+            syncBackgroundActivity();
           }
         })(),
       );
@@ -951,6 +985,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     pendingMainReplyEdges.delete(messageId);
     if (pending.timer) clearTimeout(pending.timer);
     pending.release();
+    syncBackgroundActivity();
   };
   const trackMainReplyEdge = (msg: MessageRequest, release: () => void) => {
     releaseMainReplyEdge(msg.id);
@@ -958,6 +993,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     const timer = setTimeout(() => releaseMainReplyEdge(msg.id), Math.max(1000, deadline - Date.now() + 1000));
     timer.unref?.();
     pendingMainReplyEdges.set(msg.id, { release, timer });
+    syncBackgroundActivity();
   };
   const writeReplyTo = (msg: MessageRequest, content: string, at: string): boolean => {
     try {
@@ -1076,6 +1112,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     tool,
     board,
     recover,
+    hasBackgroundActivity: () => computeBackgroundActivity(),
 
     start(session) {
       generation++;
@@ -1089,6 +1126,7 @@ export function subagents(deps: SubagentDeps): Subagents {
       }
       router?.dispose();
       startRouter(messageRoot());
+      syncBackgroundActivity();
     },
 
     shutdown() {
@@ -1113,6 +1151,7 @@ export function subagents(deps: SubagentDeps): Subagents {
       recovering.clear();
       board.shutdown();
       sweepMessageRoots(MESSAGE_ROOT_BASE);
+      syncBackgroundActivity();
     },
 
     messagingTools: () => (deps.inject ? mainMessagingTools(() => routerState) : []),

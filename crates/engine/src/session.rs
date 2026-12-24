@@ -6,6 +6,7 @@ pub(crate) mod engine;
 pub mod forks;
 pub(crate) mod helper_model;
 pub mod journal;
+pub mod memory_pool;
 pub mod migrations;
 pub mod model_service;
 pub mod native;

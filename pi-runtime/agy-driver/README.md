@@ -38,7 +38,8 @@ JSONL (`protocol/vectors/agent-events-v1.json`) plus §4's additions; recorded A
 | `mapper.ts`, `tool-kinds.ts` | ACP → wire lines; agy tool → `ToolCall` |
 | `policy-host.ts` | the permission library's agy adapter (one table of agy tools) |
 | `hook-bridge.mjs` | the plugin gate's body: stdin → socket → decision; any failure prints deny |
-| `mcp-bridge.mjs` | Cypher's stdio MCP server for agy, proxying to the socket |
+| `mcp-http.ts` | Cypher's in-process loopback Streamable HTTP MCP server for agy (default, zero extra process) |
+| `mcp-bridge.mjs` | legacy stdio MCP server fallback (`CYPHER_AGY_MCP_STDIO=1` or HTTP fallback) |
 | `fake-agy.mjs` | test fixture (not shipped) |
 
 ## Tests

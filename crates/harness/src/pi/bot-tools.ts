@@ -16,52 +16,83 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CALL_TIMEOUT_MS = 60_000;
+const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
+
+type SessionContextView = {
+  chatId?: string;
+  botId?: string;
+  botWorkspaceRoots?: string;
+  engineSocket?: string;
+  engineClientModule?: string;
+  lockedTools?: readonly string[];
+  onClose?: (fn: () => void | Promise<void>) => void;
+};
+
+function currentSessionCtx(): SessionContextView | undefined {
+  const storage = (globalThis as Record<symbol, { getStore?: () => SessionContextView | undefined } | undefined>)[
+    SESSION_CONTEXT_SYMBOL
+  ];
+  return storage?.getStore?.();
+}
 
 type EngineClient = {
   call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<any>;
+  close?(): void;
 };
-
-let connecting: Promise<EngineClient> | undefined;
-
-function engine(): Promise<EngineClient> {
-  connecting ??= (async () => {
-    const module = process.env.CYPHER_ENGINE_CLIENT_MODULE;
-    if (!module) throw new Error("the Cypher engine is not reachable from this run");
-    const { connectEngine } = await import(pathToFileURL(module).href);
-    return connectEngine() as Promise<EngineClient>;
-  })().catch((error) => {
-    connecting = undefined;
-    throw error;
-  });
-  return connecting;
-}
 
 /** The engine's answer; `isError` when it refused the call or the call failed. */
 type Answer = { text: string; isError: boolean };
 
-async function botTool(
-  tool: string,
-  args: unknown,
-  timeoutMs = CALL_TIMEOUT_MS,
-  toolCallId?: string,
-): Promise<Answer> {
-  const client = await engine();
-  try {
-    const reply = await client.call(
-      "BotTool",
-      { chatId: process.env.CYPHER_CHAT_ID, tool, args, toolCallId },
-      { timeoutMs },
-    );
-    return {
-      text: typeof reply?.text === "string" ? reply.text : JSON.stringify(reply),
-      isError: reply?.isError === true,
-    };
-  } catch (error) {
-    // A dropped socket is redialed on the next call.
-    if (error instanceof Error && error.message.startsWith("Engine IPC")) connecting = undefined;
-    throw error;
-  }
+function createBotCaller(sessionCtx?: SessionContextView) {
+  let connecting: Promise<EngineClient> | undefined;
+  const reset = () => {
+    const pending = connecting;
+    connecting = undefined;
+    void pending?.then((client) => client.close?.(), () => {});
+  };
+  sessionCtx?.onClose?.(reset);
+  const engine = (): Promise<EngineClient> => {
+    connecting ??= (async () => {
+      const ctx = sessionCtx ?? currentSessionCtx();
+      const module = ctx ? ctx.engineClientModule : process.env.CYPHER_ENGINE_CLIENT_MODULE;
+      if (!module) throw new Error("the Cypher engine is not reachable from this run");
+      const { connectEngine } = await import(pathToFileURL(module).href);
+      const socketPath = ctx ? ctx.engineSocket : process.env.CYPHER_ENGINE_SOCKET;
+      return connectEngine(socketPath ? { socketPath } : {}) as Promise<EngineClient>;
+    })().catch((error) => {
+      connecting = undefined;
+      throw error;
+    });
+    return connecting;
+  };
+  return async function callBotTool(
+    tool: string,
+    args: unknown,
+    timeoutMs = CALL_TIMEOUT_MS,
+    toolCallId?: string,
+  ): Promise<Answer> {
+    const ctx = sessionCtx ?? currentSessionCtx();
+    const chatId = ctx ? ctx.chatId : process.env.CYPHER_CHAT_ID;
+    const client = await engine();
+    try {
+      const reply = await client.call(
+        "BotTool",
+        { chatId, tool, args, toolCallId },
+        { timeoutMs },
+      );
+      return {
+        text: typeof reply?.text === "string" ? reply.text : JSON.stringify(reply),
+        isError: reply?.isError === true,
+      };
+    } catch (error) {
+      // A dropped socket is redialed on the next call.
+      if (error instanceof Error && error.message.startsWith("Engine IPC")) connecting = undefined;
+      throw error;
+    }
+  };
 }
+
+const standaloneBotTool = createBotCaller();
 
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }], details: undefined };
@@ -576,9 +607,10 @@ const GATE_TIMEOUT_MS = 11 * 60_000;
 type Entry = { type: string; customType?: string; data?: unknown };
 
 /** The checkouts the engine gave this run (CYPHER_BOT_WORKSPACE_ROOTS). */
-function wantedRoots(): string[] {
+function wantedRoots(sessionCtx?: SessionContextView): string[] {
+  const raw = sessionCtx ? sessionCtx.botWorkspaceRoots : process.env.CYPHER_BOT_WORKSPACE_ROOTS;
   try {
-    const parsed = JSON.parse(process.env.CYPHER_BOT_WORKSPACE_ROOTS ?? "[]");
+    const parsed = JSON.parse(raw ?? "[]");
     return Array.isArray(parsed) ? parsed.filter((path): path is string => typeof path === "string") : [];
   } catch {
     return [];
@@ -601,14 +633,18 @@ function recordedRoots(entries: readonly Entry[], chatId: string | undefined): s
   return roots;
 }
 
-function workDirectly(pi: ExtensionAPI): void {
+function workDirectly(
+  pi: ExtensionAPI,
+  sessionCtx: SessionContextView | undefined,
+  callBotTool: ReturnType<typeof createBotCaller>,
+): void {
   // Pi loads `-e` extensions before the Runtime's and runs their handlers in
   // that order, so these entries are on the branch when the permission
   // extension reloads its roots in its own session_start, on a chat's first
   // run too. The engine's list wins: roots it no longer grants are removed.
   pi.on("session_start", async (_event: unknown, ctx: any) => {
-    const chatId = process.env.CYPHER_CHAT_ID || undefined;
-    const wanted = wantedRoots();
+    const chatId = (sessionCtx ? sessionCtx.chatId : process.env.CYPHER_CHAT_ID) || undefined;
+    const wanted = wantedRoots(sessionCtx);
     const current = recordedRoots((ctx.sessionManager?.getBranch() ?? []) as Entry[], chatId);
     for (const path of current) {
       if (!wanted.includes(path)) pi.appendEntry(ROOT_ENTRY, { path, action: "remove", chatId });
@@ -625,7 +661,7 @@ function workDirectly(pi: ExtensionAPI): void {
     const input = (event.input ?? {}) as Record<string, unknown>;
     const field = (key: string) => (typeof input[key] === "string" ? (input[key] as string).slice(0, 2_000) : undefined);
     try {
-      const verdict = await botTool(
+      const verdict = await callBotTool(
         "direct_tool",
         { tool: event.toolName, command: field("command"), path: field("path") ?? field("file_path") },
         GATE_TIMEOUT_MS,
@@ -660,19 +696,23 @@ const READ_ONLY = new Set([
   "list_connections",
 ]);
 
+function buildBotDescriptors(callBotTool: ReturnType<typeof createBotCaller>): BotTool[] {
+  return TOOLS.map((tool) => ({
+    ...tool,
+    ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
+    async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
+      try {
+        const answer = await callBotTool(tool.name, args ?? {}, tool.timeoutMs, toolUseId);
+        return answer.isError ? failure(answer.text) : text(answer.text);
+      } catch (error) {
+        return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+  }));
+}
+
 /** Every bot tool with its handler: one `BotTool` call to the engine. */
-export const BOT_TOOL_DESCRIPTORS: BotTool[] = TOOLS.map((tool) => ({
-  ...tool,
-  ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
-  async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
-    try {
-      const answer = await botTool(tool.name, args ?? {}, tool.timeoutMs, toolUseId);
-      return answer.isError ? failure(answer.text) : text(answer.text);
-    } catch (error) {
-      return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  },
-}));
+export const BOT_TOOL_DESCRIPTORS: BotTool[] = buildBotDescriptors(standaloneBotTool);
 
 /** The Pi adapter (as pi-runtime/tools/pi.ts): the descriptor's model-facing fields, and `execute` calling its handler. */
 function registerPi(pi: ExtensionAPI, tools: readonly BotTool[]): void {
@@ -686,7 +726,14 @@ function registerPi(pi: ExtensionAPI, tools: readonly BotTool[]): void {
 }
 
 export default function cypherBotTools(pi: ExtensionAPI): void {
-  if (!process.env.CYPHER_BOT_ID) return;
-  workDirectly(pi);
-  registerPi(pi, BOT_TOOL_DESCRIPTORS);
+  const sessionCtx = currentSessionCtx();
+  const botId = sessionCtx ? sessionCtx.botId : process.env.CYPHER_BOT_ID;
+  if (!botId) return;
+  const callBotTool = sessionCtx ? createBotCaller(sessionCtx) : standaloneBotTool;
+  workDirectly(pi, sessionCtx, callBotTool);
+  const descriptors = sessionCtx ? buildBotDescriptors(callBotTool) : BOT_TOOL_DESCRIPTORS;
+  const offered = sessionCtx?.lockedTools
+    ? descriptors.filter((tool) => sessionCtx.lockedTools!.includes(tool.name))
+    : descriptors;
+  registerPi(pi, offered);
 }

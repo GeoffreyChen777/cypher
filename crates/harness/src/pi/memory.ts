@@ -17,44 +17,74 @@ import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CALL_TIMEOUT_MS = 30_000;
+const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
+
+type SessionContextView = {
+  chatId?: string;
+  memoryEnabled?: boolean;
+  engineSocket?: string;
+  engineClientModule?: string;
+  lockedTools?: readonly string[];
+  onClose?: (fn: () => void | Promise<void>) => void;
+};
+
+function currentSessionCtx(): SessionContextView | undefined {
+  const storage = (globalThis as Record<symbol, { getStore?: () => SessionContextView | undefined } | undefined>)[
+    SESSION_CONTEXT_SYMBOL
+  ];
+  return storage?.getStore?.();
+}
 
 type EngineClient = {
   call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<any>;
+  close?(): void;
 };
-
-let connecting: Promise<EngineClient> | undefined;
-
-function engine(): Promise<EngineClient> {
-  connecting ??= (async () => {
-    const module = process.env.CYPHER_ENGINE_CLIENT_MODULE;
-    if (!module) throw new Error("the Cypher engine is not reachable from this run");
-    const { connectEngine } = await import(pathToFileURL(module).href);
-    return connectEngine() as Promise<EngineClient>;
-  })().catch((error) => {
-    connecting = undefined;
-    throw error;
-  });
-  return connecting;
-}
 
 /** The engine's answer; `isError` when it refused the call or the call failed (rpc/memory.rs, as `BotTool`'s). */
 type Answer = { text: string; isError: boolean };
 
-async function memoryTool(tool: string, args: unknown, toolCallId?: string): Promise<Answer> {
-  const client = await engine();
-  try {
-    const reply = await client.call(
-      "MemoryTool",
-      { chatId: process.env.CYPHER_CHAT_ID, tool, args, toolCallId },
-      { timeoutMs: CALL_TIMEOUT_MS },
-    );
-    return { text: typeof reply?.text === "string" ? reply.text : JSON.stringify(reply), isError: reply?.isError === true };
-  } catch (error) {
-    // A dropped socket is redialed on the next call.
-    if (error instanceof Error && error.message.startsWith("Engine IPC")) connecting = undefined;
-    throw error;
-  }
+function createMemoryCaller(sessionCtx?: SessionContextView) {
+  let connecting: Promise<EngineClient> | undefined;
+  const reset = () => {
+    const pending = connecting;
+    connecting = undefined;
+    void pending?.then((client) => client.close?.(), () => {});
+  };
+  sessionCtx?.onClose?.(reset);
+  const engine = (): Promise<EngineClient> => {
+    connecting ??= (async () => {
+      const ctx = sessionCtx ?? currentSessionCtx();
+      const module = ctx ? ctx.engineClientModule : process.env.CYPHER_ENGINE_CLIENT_MODULE;
+      if (!module) throw new Error("the Cypher engine is not reachable from this run");
+      const { connectEngine } = await import(pathToFileURL(module).href);
+      const socketPath = ctx ? ctx.engineSocket : process.env.CYPHER_ENGINE_SOCKET;
+      return connectEngine(socketPath ? { socketPath } : {}) as Promise<EngineClient>;
+    })().catch((error) => {
+      connecting = undefined;
+      throw error;
+    });
+    return connecting;
+  };
+  return async function callMemoryTool(tool: string, args: unknown, toolCallId?: string): Promise<Answer> {
+    const ctx = sessionCtx ?? currentSessionCtx();
+    const chatId = ctx ? ctx.chatId : process.env.CYPHER_CHAT_ID;
+    const client = await engine();
+    try {
+      const reply = await client.call(
+        "MemoryTool",
+        { chatId, tool, args, toolCallId },
+        { timeoutMs: CALL_TIMEOUT_MS },
+      );
+      return { text: typeof reply?.text === "string" ? reply.text : JSON.stringify(reply), isError: reply?.isError === true };
+    } catch (error) {
+      // A dropped socket is redialed on the next call.
+      if (error instanceof Error && error.message.startsWith("Engine IPC")) connecting = undefined;
+      throw error;
+    }
+  };
 }
+
+const standaloneMemoryTool = createMemoryCaller();
 
 function text(value: string) {
   return { content: [{ type: "text" as const, text: value }], details: undefined };
@@ -144,19 +174,23 @@ const TOOLS = [
 /** Searching and reading history only read: they may run beside other calls. */
 const READ_ONLY = new Set(["search_history", "read_history"]);
 
+function buildMemoryDescriptors(callMemoryTool: ReturnType<typeof createMemoryCaller>): MemoryTool[] {
+  return TOOLS.map((tool) => ({
+    ...tool,
+    ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
+    async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
+      try {
+        const answer = await callMemoryTool(tool.name, args ?? {}, toolUseId);
+        return answer.isError ? failure(answer.text) : text(answer.text);
+      } catch (error) {
+        return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    },
+  }));
+}
+
 /** Every memory tool with its handler: one `MemoryTool` call to the engine. */
-export const MEMORY_TOOL_DESCRIPTORS: MemoryTool[] = TOOLS.map((tool) => ({
-  ...tool,
-  ...(READ_ONLY.has(tool.name) ? { readOnly: true } : {}),
-  async handler(args: unknown, { toolUseId }: ToolCall): Promise<ToolResult> {
-    try {
-      const answer = await memoryTool(tool.name, args ?? {}, toolUseId);
-      return answer.isError ? failure(answer.text) : text(answer.text);
-    } catch (error) {
-      return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  },
-}));
+export const MEMORY_TOOL_DESCRIPTORS: MemoryTool[] = buildMemoryDescriptors(standaloneMemoryTool);
 
 /** The Pi adapter (as pi-runtime/tools/pi.ts): the descriptor's model-facing fields, and `execute` calling its handler. */
 function registerPi(pi: ExtensionAPI, tools: readonly MemoryTool[]): void {
@@ -170,6 +204,14 @@ function registerPi(pi: ExtensionAPI, tools: readonly MemoryTool[]): void {
 }
 
 export default function cypherMemory(pi: ExtensionAPI): void {
-  if (!process.env.CYPHER_MEMORY || !process.env.CYPHER_CHAT_ID) return;
-  registerPi(pi, MEMORY_TOOL_DESCRIPTORS);
+  const sessionCtx = currentSessionCtx();
+  const enabled = sessionCtx
+    ? sessionCtx.memoryEnabled === true && Boolean(sessionCtx.chatId)
+    : Boolean(process.env.CYPHER_MEMORY && process.env.CYPHER_CHAT_ID);
+  if (!enabled) return;
+  const descriptors = sessionCtx ? buildMemoryDescriptors(createMemoryCaller(sessionCtx)) : MEMORY_TOOL_DESCRIPTORS;
+  const offered = sessionCtx?.lockedTools
+    ? descriptors.filter((tool) => sessionCtx.lockedTools!.includes(tool.name))
+    : descriptors;
+  registerPi(pi, offered);
 }

@@ -19,6 +19,7 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
 import type { TranslationModel, TranslationModels, TranslationStream } from "./translation.ts";
+import { sessionEnv } from "../session-context.ts";
 
 /** The Claude subscription's provider id on the wire (cypher-proto `CLAUDE_SUBSCRIPTION_PROVIDER`). */
 export const CLAUDE_BRIDGE = "claude-bridge";
@@ -153,7 +154,7 @@ export function oneOffDir(): string {
  * beside Pi in the npm tree `PI_PACKAGE_DIR` points into (`<runtime>/pi` →
  * `npm/node_modules/@earendil-works/pi-coding-agent`).
  */
-export function agentSdkEntry(env: Record<string, string | undefined> = process.env): string | undefined {
+export function agentSdkEntry(env: Record<string, string | undefined> = sessionEnv()): string | undefined {
   const candidates: string[] = [];
   if (env.CYPHER_PI_RUNTIME_STAGE) candidates.push(join(env.CYPHER_PI_RUNTIME_STAGE, "npm", "node_modules"));
   if (env.PI_PACKAGE_DIR) {

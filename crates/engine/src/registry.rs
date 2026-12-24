@@ -687,6 +687,27 @@ impl HarnessRegistry {
         }
     }
 
+    /// Return the already-instantiated harness for `id`, without triggering
+    /// lazy factories or enablement errors. Used by fast read-only probes
+    /// (such as background-activity checks during warm-pool eviction).
+    pub fn resolved(&self, id: HarnessId) -> Option<Arc<dyn Harness>> {
+        match self.slots().get(&id) {
+            Some(Slot::Ready(harness)) => Some(harness.clone()),
+            _ => None,
+        }
+    }
+
+    /// Every already-instantiated harness registered in this registry.
+    pub fn ready_harnesses(&self) -> Vec<Arc<dyn Harness>> {
+        self.slots()
+            .values()
+            .filter_map(|slot| match slot {
+                Slot::Ready(harness) => Some(harness.clone()),
+                Slot::Lazy { .. } => None,
+            })
+            .collect()
+    }
+
     /// The models `ListModels` answers for `id`. Pi's catalogue also lists
     /// the Claude runtime's own models under the Claude subscription's wire
     /// name (`claude-bridge/<cc id>`, [`cypher_proto::CLAUDE_SUBSCRIPTION_PROVIDER`],

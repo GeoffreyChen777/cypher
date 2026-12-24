@@ -126,6 +126,12 @@ cp "$SPEC/provider-service.mjs" "$STAGE/"
 # The background model service of the engine's helper completions (progress
 # readings, titles, summaries; docs/design/runtimes.md §15.18).
 cp "$SPEC/model-service.mjs" "$STAGE/"
+# The shared multiplexed Pi worker (Layer 2b): hosts multiple isolated Pi
+# sessions inside one Node process with per-session AsyncLocalStorage context
+# and detached bash process-group ownership.
+cp "$SPEC/pi-worker.mjs" "$STAGE/"
+cp "$SPEC/session-context.ts" "$STAGE/"
+cp "$SPEC/session-pgroups.ts" "$STAGE/"
 
 # A private production dependency tree: Pi and every Cypher-curated extension
 # are exact-version locked. npm runs only at build time, never on first launch.
@@ -268,6 +274,9 @@ PI_PACKAGE_DIR="$STAGE/pi" \
 "$STAGE/bin/node" --test "$SPEC/model-service.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/model-service.staged.test.mjs"
+"$STAGE/bin/node" --test "$SPEC/pi-worker.test.mjs"
+CYPHER_PI_RUNTIME_STAGE="$STAGE" CYPHER_STAGED_SCRATCH="$OUT_DIR" \
+  "$STAGE/bin/node" --test "$SPEC/pi-worker.staged.test.mjs"
 # Subagents on the shared Cypher tool (docs/design/runtimes.md §6.4, §15.15): the
 # tool, its host, the board, the outbox and the messaging channel against a fake
 # engine, then the bundled extension in a real Pi parent (what Pi receives is the
@@ -332,7 +341,7 @@ CYPHER_PI_RUNTIME_STAGE="$STAGE" \
 # The Antigravity driver: its mapper against agy-acp-v1.json and tool-kinds-v1.json, the driver
 # against a fake `agy acp` running the real plugin gate and bridges (fail-closed cases included),
 # and the staged driver (ready, listModels against the fake, from the bundle alone).
-"$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
+"$STAGE/bin/node" --test "$SPEC/agy-driver/mapper.test.mjs" "$SPEC/agy-driver/mcp-http.test.mjs" "$SPEC/agy-driver/driver.test.mjs"
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/agy-driver/driver.staged.test.mjs"
 # agy's runtime module imports the bundled Pi: what it offers a run, and its judge (N5, A11).

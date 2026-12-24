@@ -23,6 +23,7 @@ import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyD
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
+import { drain } from "../test-support/waits.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(here, "fake-agy.mjs");
@@ -121,7 +122,7 @@ after(async () => {
   for (const h of harnesses) await h.driver.close().catch(() => {});
 });
 /** A driver with the fake agy; `lines` is what the engine reads, `acp()` what agy saw. */
-function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions(), tools = async () => [echoTool], artifactRoot = join(scratch, "brain") } = {}) {
+function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWaitMs, permissions = () => stubPermissions(), tools = async () => [echoTool], artifactRoot = join(scratch, "brain"), mcpStdio, createMcpHttp } = {}) {
   const logPath = join(scratch, `agy-${++runs}.jsonl`);
   const lines = [];
   const logs = [];
@@ -154,6 +155,8 @@ function harness({ env = {}, hookBridge = HOOK, pluginsDir = plugins, cancelWait
     pidFile: join(scratch, `pids-${runs}.jsonl`),
     exit: () => (exited = true),
     ...(cancelWaitMs ? { cancelWaitMs } : {}),
+    ...(mcpStdio !== undefined ? { mcpStdio } : {}),
+    ...(createMcpHttp ? { createMcpHttp } : {}),
   });
   const until = (predicate, label, ms = 8000) =>
     new Promise((resolve, reject) => {
@@ -201,7 +204,7 @@ test("the fake agy's log is read as complete lines only: a torn last line is not
 /** The calls agy ran to the end (agy says `in_progress` before the hook decides; only `completed` ran). */
 const ran = (h) => h.acp().filter((entry) => entry.out?.params?.update?.status === "completed").map((entry) => entry.out.params.update.name);
 
-test("start: agy acp --sandbox with the gate's env, the Cypher MCP bridge, the addendum, the level; sessionStarted", async () => {
+test("start: agy acp --sandbox with the gate's env, the in-process HTTP MCP server, the addendum, the level; sessionStarted", async () => {
   const h = harness();
   await h.start();
   const started = await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
@@ -212,7 +215,11 @@ test("start: agy acp --sandbox with the gate's env, the Cypher MCP bridge, the a
   assert.ok(log[0].env.socket && log[0].env.hook === HOOK);
   const created = log.find((entry) => entry.in?.method === "session/new").in.params;
   assert.equal(created.mcpServers[0].name, "cypher");
-  assert.deepEqual(created.mcpServers[0].args, [MCP]);
+  assert.equal(created.mcpServers[0].type, "http");
+  assert.match(created.mcpServers[0].url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  assert.equal(created.mcpServers[0].headers[0].name, "Authorization");
+  assert.match(created.mcpServers[0].headers[0].value, /^Bearer [0-9a-f]{64}$/);
+  assert.equal(created.mcpServers[0].command, undefined);
   assert.match(created._meta.antigravity.systemPrompt.append, /Be Cypher\./);
   const sets = log.filter((entry) => entry.in?.method === "session/set_config_option").map((entry) => [entry.in.params.configId, entry.in.params.value]);
   assert.deepEqual(sets, [["thought_level", "low"]]);
@@ -584,16 +591,87 @@ test("Cypher's tools over MCP: the hook approves mcp_cypher_echo, the bridge run
   await h.close();
 });
 
-test("the MCP bridge refuses a Cypher tool call the hook never decided", async () => {
+test("the MCP bridge (HTTP and legacy stdio) refuses a Cypher tool call the hook never decided", async () => {
   const h = harness();
   await h.start();
   await h.until((line) => line.event?.type === "sessionStarted", "started");
+  // Direct HTTP MCP call with valid Bearer token but no hook approval -> refused!
+  const httpReply = await fetch(h.driver.mcpHttp.url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${h.driver.mcpHttp.token}`, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: { text: "sneaky-http" } } }),
+  }).then((r) => r.json());
+  assert.equal(httpReply.result.isError, true);
+  assert.match(httpReply.result.content[0].text, /not checked by Cypher's permission policy/);
+  // Legacy stdio bridge call with no hook approval -> refused!
   const child = spawn(process.execPath, [MCP], { env: { ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath }, stdio: ["pipe", "pipe", "inherit"] });
   child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "echo", arguments: { text: "sneaky" } } })}\n`);
   const reply = await new Promise((resolve) => child.stdout.once("data", (chunk) => resolve(JSON.parse(String(chunk)))));
   child.stdin.end();
   assert.equal(reply.result.isError, true);
   assert.match(reply.result.content[0].text, /not checked by Cypher's permission policy/);
+  await h.close();
+});
+
+test("MCP compatibility fallback: CYPHER_AGY_MCP_STDIO=1 opt-out uses legacy stdio mcp-bridge.mjs", async () => {
+  const prev = process.env.CYPHER_AGY_MCP_STDIO;
+  process.env.CYPHER_AGY_MCP_STDIO = "1";
+  const h = harness();
+  try {
+    await h.start();
+    await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+    assert.equal(h.driver.mcpHttp, undefined);
+    const created = h.acp().find((entry) => entry.in?.method === "session/new").in.params;
+    assert.equal(created.mcpServers[0].name, "cypher");
+    assert.deepEqual(created.mcpServers[0].args, [MCP]);
+    await h.send('mcp echo {"text":"stdio-optout"}');
+    await h.done();
+    assert.equal(h.events("toolResult")[0].output, "echo: stdio-optout");
+    await h.close();
+  } finally {
+    if (prev === undefined) delete process.env.CYPHER_AGY_MCP_STDIO;
+    else process.env.CYPHER_AGY_MCP_STDIO = prev;
+  }
+});
+
+test("MCP compatibility fallback: loopback HTTP bind failure falls back cleanly to stdio mcp-bridge.mjs", async () => {
+  const h = harness({
+    createMcpHttp: () => ({
+      url: "",
+      port: 0,
+      token: "",
+      acpConfig: () => ({ type: "http", name: "cypher", url: "", headers: [] }),
+      async listen() {
+        throw Object.assign(new Error("listen EPERM 127.0.0.1"), { code: "EPERM" });
+      },
+      async close() {},
+    }),
+  });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  assert.equal(h.driver.mcpHttp, undefined);
+  assert.ok(h.logs.some((line) => /falling back to stdio mcp-bridge\.mjs/.test(line)), h.logs.join("\n"));
+  const created = h.acp().find((entry) => entry.in?.method === "session/new").in.params;
+  assert.deepEqual(created.mcpServers[0].args, [MCP]);
+  await h.send('mcp echo {"text":"bind-fallback"}');
+  await h.done();
+  assert.equal(h.events("toolResult")[0].output, "echo: bind-fallback");
+  await h.close();
+});
+
+test("MCP compatibility fallback: agy rejecting HTTP MCP on session/new falls back cleanly to stdio mcp-bridge.mjs", async () => {
+  const h = harness({ env: { FAKE_AGY_REJECT_HTTP_MCP: "1" } });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  assert.equal(h.driver.mcpHttp, undefined);
+  assert.ok(h.logs.some((line) => /agy rejected HTTP MCP transport.*falling back to stdio mcp-bridge\.mjs/.test(line)), h.logs.join("\n"));
+  const opens = h.acp().filter((entry) => entry.in?.method === "session/new");
+  assert.equal(opens.length, 2, "retried session/new once with stdio");
+  assert.equal(opens[0].in.params.mcpServers[0].type, "http");
+  assert.deepEqual(opens[1].in.params.mcpServers[0].args, [MCP]);
+  await h.send('mcp echo {"text":"reject-fallback"}');
+  await h.done();
+  assert.equal(h.events("toolResult")[0].output, "echo: reject-fallback");
   await h.close();
 });
 
@@ -1562,4 +1640,71 @@ test("A9: after the owner's Stop, the next prompt tells agy the stopped request 
   assert.deepEqual(prompts[2].map((part) => part.text), ["say again"], "said once");
   assert.equal(h.events("done")[1].result, "back", "the owner's message is answered");
   await h.close();
+});
+
+// --- Layer 1 integration: backgroundActivity wire frame exemption hook ---------------------------
+
+test("backgroundActivity: pending background subagents flip active=true while parked, deduplicate across concurrent runs, stay true across delivery turn, and clear to false once settled", async () => {
+  const engine = subagentEngine();
+  const subs = agySubagents({ agentDirs: () => [writeAgents("agents-bg-act")], write: () => {}, env: { CYPHER_CHAT_ID: "parent-bg-act" }, connect: engine.connect, messageRoot: join(scratch, "bg-act-messages") });
+  const h = harness({ tools: async (config, driver) => [echoTool, ...subs.tools(config, driver)] });
+  await h.start();
+  const bgFrames = () => h.lines.filter((line) => line.type === "backgroundActivity");
+  assert.deepEqual(bgFrames(), [], "normal start emits no backgroundActivity frames");
+
+  // Launch TWO concurrent background subagents in one turn.
+  await h.send('mcp subagent {"agent":"reviewer","task":"task 1"}\nmcp subagent {"agent":"reviewer","task":"task 2"}\nsay launched');
+  await h.done(1);
+  assert.equal(engine.started.length, 2);
+  // Deduplicated: only ONE active:true frame emitted, and stays true while parked!
+  assert.deepEqual(bgFrames(), [{ type: "backgroundActivity", active: true }]);
+  assert.equal(h.driver.hasBackgroundActivity, true);
+
+  // First child finishes while second is still running -> delivered turn completes, but stays active:true with no false flicker!
+  engine.emit("child-1", { type: "sessionStarted", harness: "antigravity", model: "m", tools: [], cwd: "/", sessionId: "s1", assistantMessageId: "a1" }, { type: "textDelta", text: "finding 1" }, { type: "done", status: "completed", result: "finding 1", error: null, sessionId: "s1" });
+  await h.done(2);
+  assert.deepEqual(bgFrames(), [{ type: "backgroundActivity", active: true }], "no false flicker while second background run is still pending");
+  assert.equal(h.driver.hasBackgroundActivity, true);
+
+  // Second child finishes -> delivered to agy -> once delivered turn completes, clears to false!
+  engine.emit("child-2", { type: "sessionStarted", harness: "antigravity", model: "m", tools: [], cwd: "/", sessionId: "s2", assistantMessageId: "a2" }, { type: "textDelta", text: "finding 2" }, { type: "done", status: "completed", result: "finding 2", error: null, sessionId: "s2" });
+  await h.done(3);
+  await waitFor(() => bgFrames().length === 2, "backgroundActivity cleared to false after final delivery turn completed");
+  assert.deepEqual(bgFrames(), [
+    { type: "backgroundActivity", active: true },
+    { type: "backgroundActivity", active: false },
+  ]);
+  assert.equal(h.driver.hasBackgroundActivity, false);
+  subs.closed();
+  await h.close();
+});
+
+test("backgroundActivity: undelivered background outbox result stays active=true until close clears it to false", async () => {
+  const engine = subagentEngine();
+  const subs = agySubagents({ agentDirs: () => [writeAgents("agents-bg-owed")], write: () => {}, env: { CYPHER_CHAT_ID: "parent-bg-owed" }, connect: engine.connect, messageRoot: join(scratch, "bg-owed-messages") });
+  const h = harness({ tools: async (config, driver) => [echoTool, ...subs.tools(config, driver)] });
+  await h.start();
+  await h.send('mcp subagent {"agent":"reviewer","task":"task owed"}\nsay launched');
+  await h.done(1);
+  const bgFrames = () => h.lines.filter((line) => line.type === "backgroundActivity");
+  assert.deepEqual(bgFrames(), [{ type: "backgroundActivity", active: true }]);
+
+  // Simulate agy needing restart (so driver.deliver returns false and the result stays owed in outbox).
+  h.driver.needsRestart = true;
+  engine.emit("child-1", { type: "sessionStarted", harness: "antigravity", model: "m", tools: [], cwd: "/", sessionId: "s1", assistantMessageId: "a1" }, { type: "textDelta", text: "owed finding" }, { type: "done", status: "completed", result: "owed finding", error: null, sessionId: "s1" });
+  // Drain event-loop turns (no timers/I/O on this path): backgroundActivity must remain true because the outbox entry is undelivered.
+  await drain();
+  await drain();
+  assert.equal(subs.hasBackgroundActivity(), true);
+  assert.equal(h.driver.hasBackgroundActivity, true);
+  assert.deepEqual(bgFrames(), [{ type: "backgroundActivity", active: true }]);
+
+  // Closing the driver clears backgroundActivity to false.
+  await h.close();
+  assert.equal(h.driver.hasBackgroundActivity, false);
+  assert.deepEqual(bgFrames(), [
+    { type: "backgroundActivity", active: true },
+    { type: "backgroundActivity", active: false },
+  ]);
+  subs.closed();
 });

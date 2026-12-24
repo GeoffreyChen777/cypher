@@ -108,8 +108,9 @@ function runHook(input) {
   });
 }
 
-/** One MCP call on the session's `cypher` server (spawned per call, as a minimal client). */
+/** One MCP call on the session's `cypher` server (in-process HTTP MCP, or spawned stdio bridge). */
 async function mcpCall(server, name, args) {
+  if (server?.type === "http") return mcpHttpCall(server, name, args);
   const env = { ...process.env };
   for (const pair of server.env ?? []) env[pair.name] = pair.value;
   const child = spawn(server.command, server.args ?? [], { env, stdio: ["pipe", "pipe", "inherit"] });
@@ -146,6 +147,38 @@ async function mcpCall(server, name, args) {
     return { content: [{ type: "text", text: 'MCP tool call to server "cypher" timed out after 3m0s: context deadline exceeded' }], isError: true };
   }
   child.stdin.end();
+  return reply.result;
+}
+
+async function mcpHttpCall(server, name, args) {
+  const baseHeaders = { "content-type": "application/json", accept: "application/json, text/event-stream" };
+  for (const pair of server.headers ?? []) baseHeaders[pair.name] = pair.value;
+  let sessionId;
+  const post = async (body, signal) => {
+    const headers = { ...baseHeaders, ...(sessionId ? { "mcp-session-id": sessionId } : {}) };
+    const response = await fetch(server.url, { method: "POST", headers, body: JSON.stringify(body), signal });
+    const sid = response.headers.get("mcp-session-id");
+    if (sid) sessionId = sid;
+    if (response.status === 202 || response.status === 204) return null;
+    if (!response.ok) throw new Error(`HTTP MCP error ${response.status}`);
+    return await response.json();
+  };
+  await post({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fake-agy", version: "0" } } });
+  await post({ jsonrpc: "2.0", method: "notifications/initialized", params: {} });
+  const limit = Number(process.env.FAKE_AGY_MCP_TIMEOUT_MS || 0);
+  const ac = new AbortController();
+  const pending = post({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name, arguments: args } }, ac.signal);
+  // Keep any late rejection handled if we race past it.
+  pending.catch(() => {});
+  const reply = limit ? await Promise.race([pending, new Promise((resolve) => setTimeout(() => resolve(undefined), limit))]) : await pending;
+  if (!reply) {
+    log({ mcpTimeout: { name } });
+    if (!process.env.FAKE_AGY_MCP_TIMEOUT_QUIET) {
+      ac.abort();
+      await post({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 2, reason: "context deadline exceeded" } }).catch(() => {});
+    }
+    return { content: [{ type: "text", text: 'MCP tool call to server "cypher" timed out after 3m0s: context deadline exceeded' }], isError: true };
+  }
   return reply.result;
 }
 
@@ -307,6 +340,9 @@ async function handle(frame) {
     case "session/resume":
     case "session/fork": {
       if (process.env.FAKE_AGY_SIGNED_OUT) return send({ id: frame.id, error: { code: -32000, message: "Authentication required" } });
+      if (process.env.FAKE_AGY_REJECT_HTTP_MCP && (params.mcpServers ?? []).some((item) => item?.type === "http")) {
+        return send({ id: frame.id, error: { code: -32602, message: "Unsupported MCP server transport: http" } });
+      }
       const id = method === "session/resume" ? params.sessionId : `a9e1c2d3-000${nextSession++}-4000-8000-00000000000${nextSession}`;
       sessions.set(id, { id, cwd: params.cwd, mcpServers: params.mcpServers ?? [] });
       return send({ id: frame.id, result: { sessionId: id, configOptions: CONFIG(state.model, state.level, state.mode), _meta: { antigravity: { tier: "free-tier" } } } });

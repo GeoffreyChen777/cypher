@@ -19,6 +19,7 @@ import { readdir } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { pathToFileURL } from "node:url";
+import { hostEnv } from "./host.ts";
 import { globBase, globToRegExp, hasGlob } from "./glob.ts";
 import { expandPattern, isUnder, matchPatterns, compilePatterns } from "./paths.ts";
 import { CONSENT_HOME_FOLDERS, PROTECTED_HOME_FOLDERS } from "./protected-home.ts";
@@ -119,7 +120,7 @@ export type RipgrepFetch = () => Promise<string | undefined>;
  * GitHub releases), its offline switch (`PI_OFFLINE`) and its install dir (`<agentDir>/bin`, where
  * `findRipgrep` looks first) are Pi's. Undefined when the package dir has no such module.
  */
-export function piRipgrepFetch(packageDir: string | undefined = process.env.PI_PACKAGE_DIR): RipgrepFetch | undefined {
+export function piRipgrepFetch(packageDir: string | undefined = hostEnv().PI_PACKAGE_DIR ?? process.env.PI_PACKAGE_DIR): RipgrepFetch | undefined {
   if (!packageDir) return undefined;
   const module = join(packageDir, "dist", "utils", "tools-manager.js");
   if (!existsSync(module)) return undefined;

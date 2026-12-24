@@ -155,7 +155,15 @@ impl SessionsEngine {
             "launch settings changed; ending parked session so the next turn respawns"
         );
         // Harness token only: flipping the engine cancel watch would stamp
-        // the parked turn aborted.
+        // the parked turn aborted. Mark evicting under `runs` so concurrent
+        // steers cannot race the retiring process.
+        {
+            let mut runs = lock(&self.inner.runs);
+            if let Some(h) = runs.get_mut(chat_id).filter(|h| h.run_id == run_id) {
+                h.evicting = true;
+                h.parked_since = None;
+            }
+        }
         token.cancel();
         for _ in 0..500 {
             if !self.is_live(chat_id, &run_id) {

@@ -124,6 +124,18 @@ impl DocHost {
                 Some(format!("/{name} runs only when a person sends it")),
             ));
         }
+        // Human interaction (author == None) focuses the chat for tiered idle
+        // reaping; agent/bot/routine/subagent/goal commands never steal focus.
+        if entry.author.is_none()
+            && matches!(
+                entry.payload,
+                SessionCommandPayload::Run { .. }
+                    | SessionCommandPayload::Steer { .. }
+                    | SessionCommandPayload::RespondInput { .. }
+            )
+        {
+            sessions.note_focused_chat(chat_id);
+        }
         // The chat's goal hears every message (docs/design/commands.md §3.5):
         // its own start a goal-owned turn, any other wakes it; a manual
         // message carries the goal contract when the agent lacks it (§3.3).

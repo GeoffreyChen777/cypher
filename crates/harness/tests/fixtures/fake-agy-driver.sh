@@ -19,8 +19,15 @@ park() {
     case "$LINE" in
       *'"type":"close"'*) exit 0 ;;
       *'"type":"send"'*)
-        out '{"type":"event","event":{"type":"textDelta","text":"next turn"}}'
-        out '{"type":"event","event":{"type":"done","status":"completed","result":"next turn","error":null,"sessionId":"a9e1c2d3-0001-4000-8000-000000000001"}}' ;;
+        case "$LINE" in
+          *settle-bg*)
+            out '{"type":"backgroundActivity","active":false}'
+            out '{"type":"event","event":{"type":"textDelta","text":"settled"}}'
+            out '{"type":"event","event":{"type":"done","status":"completed","result":"settled","error":null,"sessionId":"a9e1c2d3-0001-4000-8000-000000000001"}}' ;;
+          *)
+            out '{"type":"event","event":{"type":"textDelta","text":"next turn"}}'
+            out '{"type":"event","event":{"type":"done","status":"completed","result":"next turn","error":null,"sessionId":"a9e1c2d3-0001-4000-8000-000000000001"}}' ;;
+        esac ;;
     esac
   done
   exit 0
@@ -55,6 +62,15 @@ case "$LINE" in
   *scenario:plugin*)
     out '{"type":"plugin","state":"stale","want":"0.2.0"}'
     park ;;
+  *scenario:bg-outbox*)
+    out '{"type":"backgroundActivity","active":true}'
+    out '{"type":"event","event":{"type":"done","status":"completed","result":"bg started","error":null,"sessionId":"a9e1c2d3-0001-4000-8000-000000000001"}}'
+    park ;;
+  *scenario:bg-crash*)
+    out '{"type":"backgroundActivity","active":true}'
+    out '{"type":"event","event":{"type":"textDelta","text":"partial"}}'
+    printf 'agy exited: bg boom\n' >&2
+    exit 3 ;;
   *scenario:crash*)
     out '{"type":"event","event":{"type":"textDelta","text":"partial"}}'
     printf 'agy exited: boom\n' >&2

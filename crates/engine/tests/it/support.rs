@@ -41,6 +41,7 @@ pub struct TestHarness {
     live_levels: Option<LiveLevels>,
     fast_modes: Option<FastModes>,
     commands: Vec<cypher_proto::SlashCommand>,
+    background_activity: Option<cypher_engine::BackgroundActivityHook>,
 }
 
 /// The `/` menu Fast mode toggles a harness was given: (chat id, enabled).
@@ -68,7 +69,18 @@ impl TestHarness {
             live_levels: None,
             fast_modes: None,
             commands: Vec::new(),
+            background_activity: None,
         }
+    }
+
+    /// Report harness-level background activity for a chat (e.g., detached
+    /// shell pgroups or driver background outbox).
+    pub fn background_activity(
+        mut self,
+        check: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.background_activity = Some(Arc::new(check));
+        self
     }
 
     /// What the harness lists for `ListCommands` (a Pi's discovery).
@@ -155,6 +167,11 @@ impl Harness for TestHarness {
             .rev()
             .find(|(chat, _)| chat == chat_id)
             .map(|(_, on)| *on)
+    }
+    fn has_background_activity(&self, chat_id: &str) -> bool {
+        self.background_activity
+            .as_ref()
+            .is_some_and(|check| check(chat_id))
     }
     async fn run(
         &self,

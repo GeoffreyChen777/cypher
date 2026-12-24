@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,7 +68,19 @@ type InputFn = Arc<
     >,
 >;
 
-pub(crate) type Live = Arc<Mutex<HashMap<String, (u64, mpsc::UnboundedSender<Value>)>>>;
+pub(crate) struct LiveEntry {
+    pub token: u64,
+    pub control: mpsc::UnboundedSender<Value>,
+    pub background_activity: Arc<AtomicBool>,
+}
+
+pub(crate) type Live = Arc<Mutex<HashMap<String, LiveEntry>>>;
+
+pub(crate) fn live_has_background_activity(live: &Live, chat_id: &str) -> bool {
+    crate::lock(live)
+        .get(chat_id)
+        .is_some_and(|entry| entry.background_activity.load(Ordering::Acquire))
+}
 
 pub(crate) struct Session {
     pub flavor: &'static Flavor,
@@ -140,11 +153,20 @@ pub(crate) enum Handshake {
     Interrupted,
 }
 
+struct ClearOnDrop(Arc<AtomicBool>);
+
+impl Drop for ClearOnDrop {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 struct Run {
     flavor: &'static Flavor,
     event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     control: mpsc::UnboundedSender<Value>,
     request_input: InputFn,
+    background_activity: Arc<AtomicBool>,
     /// The CC session id: the resume id until the driver reports its own.
     session_id: Option<String>,
     started: bool,
@@ -199,6 +221,10 @@ impl Run {
                 self.refuse(AGY_RECONNECT).await
             }
             Ok(DriverFrame::Auth { .. } | DriverFrame::AgyModels(_)) => Flow::Continue,
+            Ok(DriverFrame::BackgroundActivity { active }) => {
+                self.background_activity.store(active, Ordering::Release);
+                Flow::Continue
+            }
             Ok(DriverFrame::Ready { .. }) => {
                 tracing::warn!(
                     driver = self.flavor.agent_name,
@@ -495,7 +521,9 @@ pub(crate) async fn run_session(session: Session) {
         mut steering,
         interrupt,
         host,
+        background_activity,
     } = controls;
+    let _clear_background_activity = ClearOnDrop(background_activity.clone());
     let pgid = child.id();
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = emit(
@@ -515,7 +543,14 @@ pub(crate) async fn run_session(session: Session) {
     };
     let (control, writer) = spawn_writer(stdin);
     if let Some(chat) = host.chat_id.clone() {
-        crate::lock(&live).insert(chat, (live_token, control.clone()));
+        crate::lock(&live).insert(
+            chat,
+            LiveEntry {
+                token: live_token,
+                control: control.clone(),
+                background_activity: background_activity.clone(),
+            },
+        );
     }
     let mut lines = BufReader::new(stdout).lines();
     let deadline = tokio::time::Instant::now() + handshake_timeout;
@@ -595,6 +630,7 @@ pub(crate) async fn run_session(session: Session) {
         event_tx,
         control: control.clone(),
         request_input: Arc::new(request_input),
+        background_activity: background_activity.clone(),
         session_id: resume,
         started: false,
         in_turn: true,
@@ -701,7 +737,7 @@ async fn finish(
         let mut live = crate::lock(live);
         if live
             .get(chat)
-            .is_some_and(|(token, _)| *token == live_token)
+            .is_some_and(|entry| entry.token == live_token)
         {
             live.remove(chat);
         }

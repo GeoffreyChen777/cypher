@@ -57,6 +57,7 @@ export interface AgySubagents {
   promptSection(driver: Driver): string | undefined;
   note(driver: Driver): string | undefined;
   command(name: string, args: string, driver: Driver): CommandReply | undefined;
+  hasBackgroundActivity(): boolean;
   closed(): void;
 }
 
@@ -103,6 +104,7 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
         },
         store: { entries: () => entries(driver), append: (type, data) => driver.chatHost?.appendEntry(type, data) },
         status: (text) => options.write({ type: "event", event: subagentStatusEvent(text) }),
+        onBackgroundActivity: (active) => driver.setBackgroundActivity?.("subagents", active),
         env,
         ...(options.connect ? { connect: options.connect } : {}),
         ...(options.messageRoot !== undefined ? { messageRoot: options.messageRoot } : {}),
@@ -133,6 +135,7 @@ export function agySubagents(options: AgySubagentsOptions): AgySubagents {
       return delegationNote(now);
     },
     command: (name, args) => feature?.command(name, args),
+    hasBackgroundActivity: () => feature?.hasBackgroundActivity() ?? false,
     closed() {
       feature?.shutdown();
     },

@@ -788,3 +788,120 @@ fn persistent_spawn_sets_sidecar_and_explain_module_while_one_shot_skips_sidecar
         .any(|(k, v)| k == agy::ENV_SIDECAR_FILE && v.is_some());
     assert!(!has_sidecar, "one-shot run must not receive sidecar env");
 }
+
+#[test]
+fn background_activity_wire_frame_decodes_and_rejects_non_bool() {
+    use cypher_harness::claude::wire::{DriverFrame, decode_frame};
+    assert!(matches!(
+        decode_frame(serde_json::json!({ "type": "backgroundActivity", "active": true })),
+        Ok(DriverFrame::BackgroundActivity { active: true })
+    ));
+    assert!(matches!(
+        decode_frame(serde_json::json!({ "type": "backgroundActivity", "active": false })),
+        Ok(DriverFrame::BackgroundActivity { active: false })
+    ));
+    assert!(decode_frame(serde_json::json!({ "type": "backgroundActivity" })).is_err());
+    assert!(
+        decode_frame(serde_json::json!({ "type": "backgroundActivity", "active": "yes" })).is_err()
+    );
+}
+
+#[tokio::test]
+async fn background_activity_wire_frame_toggles_run_controls_and_clears_on_settle_and_exit() {
+    use std::sync::atomic::Ordering;
+
+    let rig = Rig::new();
+    let (mut controls, steer, _token) = controls_answering("Allow once");
+    let flag = controls.background_activity.clone();
+    controls.host = host("chat-bg-wire");
+    assert!(!flag.load(Ordering::Acquire));
+    assert!(!rig.harness.has_background_activity("chat-bg-wire"));
+
+    let mut stream = Box::pin(
+        rig.harness
+            .run(request("scenario:bg-outbox", None), controls)
+            .await
+            .expect("run starts"),
+    );
+    // Wait for first turn Done (session is now parked with pending background outbox).
+    let mut got_done = false;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("event in time")
+    {
+        if matches!(ev.expect("stream event"), AgentEvent::Done { .. }) {
+            got_done = true;
+            break;
+        }
+    }
+    assert!(got_done);
+    assert!(
+        flag.load(Ordering::Acquire),
+        "RunControls::background_activity must be true while parked with pending outbox"
+    );
+    assert!(
+        rig.harness.has_background_activity("chat-bg-wire"),
+        "AgyHarness::has_background_activity must reflect pending outbox while parked"
+    );
+
+    // Send settle turn: driver emits backgroundActivity active:false and completes.
+    steer
+        .send(cypher_harness::SteerMessage {
+            prompt: "settle-bg".into(),
+            message_id: None,
+            attachments: Vec::new(),
+        })
+        .await
+        .expect("steer sent");
+    let mut got_settle_done = false;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("settle event in time")
+    {
+        if matches!(ev.expect("stream event"), AgentEvent::Done { .. }) {
+            got_settle_done = true;
+            break;
+        }
+    }
+    assert!(got_settle_done);
+    assert!(
+        !flag.load(Ordering::Acquire),
+        "RunControls::background_activity must clear to false once settled"
+    );
+    assert!(
+        !rig.harness.has_background_activity("chat-bg-wire"),
+        "AgyHarness::has_background_activity must clear to false once settled"
+    );
+
+    drop(steer);
+    while stream.next().await.is_some() {}
+
+    // Crash while backgroundActivity=true must still clear the flag on session end.
+    let (mut crash_controls, crash_steer, _crash_token) = controls_answering("Allow once");
+    let crash_flag = crash_controls.background_activity.clone();
+    crash_controls.host = host("chat-bg-crash");
+    drop(crash_steer);
+    let crash_stream = rig
+        .harness
+        .run(request("scenario:bg-crash", None), crash_controls)
+        .await
+        .expect("crash run starts");
+    let crash_events: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(15),
+        crash_stream
+            .map(|r| r.expect("stream event"))
+            .collect::<Vec<_>>(),
+    )
+    .await
+    .expect("crash finished");
+    assert_eq!(dones(&crash_events).len(), 1);
+    assert_eq!(dones(&crash_events)[0].0, DoneStatus::Errored);
+    assert!(
+        !crash_flag.load(Ordering::Acquire),
+        "RunControls::background_activity must clear on session crash/exit"
+    );
+    assert!(
+        !rig.harness.has_background_activity("chat-bg-crash"),
+        "AgyHarness::has_background_activity must clear on session crash/exit"
+    );
+}

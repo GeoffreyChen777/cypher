@@ -677,6 +677,125 @@ impl PiHarness {
         }
         Ok((child, stderr_tail))
     }
+
+    /// Build the [`worker_pool::WorkerOpenSpec`] for one multiplexed session
+    /// inside a shared Pi worker, mirroring [`Self::spawn_command_with_config`]
+    /// and [`Self::spawn_child`] from the same launch rules.
+    pub(super) fn worker_open_spec(
+        &self,
+        cwd: &str,
+        host: &RunHostContext,
+        append_system_prompt_text: Option<String>,
+        launch: Launch<'_>,
+    ) -> Result<worker_pool::WorkerOpenSpec, HarnessError> {
+        let Launch {
+            model: requested_model,
+            thinking: requested_thinking,
+            sandbox,
+            fast,
+        } = launch;
+        let support = support_dir(self.support_dir.as_deref())?;
+        let mut extensions = vec![
+            support.join(support::CHAT_RENDERING).display().to_string(),
+            support.join(support::EXPLAIN).display().to_string(),
+            support.join(support::MEMORY).display().to_string(),
+        ];
+        if matches!(host.profile, RunProfile::Bot(_)) {
+            extensions.push(support.join(support::BOT_TOOLS).display().to_string());
+        }
+        let profile = profile_launch(host, None, &support);
+        let (tools, no_mcp) = if let Some(locked) = locked_tools(&host.profile) {
+            (Some(locked.tools), !locked.mcp)
+        } else if let RunProfile::Child(child) = &host.profile {
+            (child_tools(child, host.memory_prompt.is_some()), false)
+        } else {
+            (None, false)
+        };
+        let child = host.profile.child();
+        let launch_model = child
+            .and_then(|c| c.model.as_deref())
+            .or(requested_model)
+            .filter(|model| concrete_model(model))
+            .map(str::to_owned);
+        let launch_thinking = launch_model.as_ref().and_then(|_| {
+            child
+                .and_then(|c| c.thinking.as_deref())
+                .or(requested_thinking)
+                .map(str::to_owned)
+        });
+        let mut env = HashMap::new();
+        if let Some(agent_dir) = &self.agent_dir {
+            env.insert(ENV_AGENT_DIR.to_string(), agent_dir.display().to_string());
+        }
+        if let Some(package_dir) = &self.package_dir {
+            env.insert(
+                ENV_PACKAGE_DIR.to_string(),
+                package_dir.display().to_string(),
+            );
+        }
+        env.insert(
+            "CYPHER_ENGINE_CLIENT_MODULE".to_string(),
+            support.join(support::ENGINE_CLIENT).display().to_string(),
+        );
+        if let Some(level) = sandbox {
+            env.insert(
+                ENV_PERMISSION_LEVEL.to_string(),
+                permission_level(level).to_string(),
+            );
+        }
+        if let Some(fast) = fast {
+            env.insert(
+                ENV_FAST_MODE.to_string(),
+                if fast { "on" } else { "off" }.to_string(),
+            );
+        }
+        if let Some(words) = host.owner_words.as_deref().filter(|w| !w.is_empty()) {
+            env.insert(ENV_OWNER_WORDS.to_string(), words.to_string());
+        }
+        if let Some(chat_id) = host.chat_id.as_deref().filter(|s| !s.is_empty()) {
+            env.insert(ENV_CYPHER_CHAT_ID.to_string(), chat_id.to_string());
+        }
+        if let Some(task_id) = host.task_id.as_deref().filter(|s| !s.is_empty()) {
+            env.insert(ENV_CYPHER_TASK_ID.to_string(), task_id.to_string());
+        }
+        if let Some(url) = self.engine_socket.as_deref().filter(|s| !s.is_empty()) {
+            env.insert(ENV_CYPHER_ENGINE_SOCKET.to_string(), url.to_string());
+            env.insert(
+                ENV_CYPHER_SUBAGENT_BRIDGE.to_string(),
+                SUBAGENT_BRIDGE_VERSION.to_string(),
+            );
+        }
+        for (key, value) in profile.env {
+            env.insert(key.to_string(), value);
+        }
+        let mut permission_level_file = None;
+        if let (Some(agent_dir), Some(chat_id)) = (
+            self.agent_dir.as_deref(),
+            host.chat_id.as_deref().filter(|id| !id.is_empty()),
+        ) {
+            permission_level_file = Some(level_file(agent_dir, chat_id).display().to_string());
+            if let Some(level) = sandbox
+                && let Err(err) = write_level_file(agent_dir, chat_id, level)
+            {
+                tracing::warn!(chat = %chat_id, error = %err, "could not write the live level file");
+            }
+        }
+        Ok(worker_pool::WorkerOpenSpec {
+            cwd: cwd.to_owned(),
+            session_dir: self.session_dir.display().to_string(),
+            agent_dir: self.agent_dir.as_ref().map(|p| p.display().to_string()),
+            package_dir: self.package_dir.as_ref().map(|p| p.display().to_string()),
+            extensions,
+            tools,
+            no_mcp,
+            append_system_prompt: None,
+            append_system_prompt_text,
+            model: launch_model,
+            thinking: launch_thinking,
+            permission_level_file,
+            env,
+        })
+    }
 }
 
 #[cfg(test)]

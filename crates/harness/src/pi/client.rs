@@ -87,6 +87,38 @@ impl PiClient {
         )
     }
 
+    /// Build a `PiClient` over multiplexed channels (used by [`super::worker_pool::PiWorkerPool`]
+    /// where multiple Pi sessions share one Node worker process).
+    pub fn from_channels(
+        writer: mpsc::UnboundedSender<String>,
+        mut inbound: mpsc::UnboundedReceiver<Value>,
+    ) -> (Self, mpsc::Receiver<Incoming>) {
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let (incoming_tx, incoming_rx) = mpsc::channel(256);
+        let pending_reader = Arc::clone(&pending);
+        tokio::spawn(async move {
+            let mut eof = true;
+            while let Some(msg) = inbound.recv().await {
+                if !route_message(msg, &pending_reader, &incoming_tx).await {
+                    eof = false;
+                    break;
+                }
+            }
+            crate::lock(&pending_reader).take();
+            if eof {
+                let _ = incoming_tx.send(Incoming::Eof).await;
+            }
+        });
+        (
+            Self {
+                next_id: Arc::new(AtomicI64::new(0)),
+                pending,
+                writer,
+            },
+            incoming_rx,
+        )
+    }
+
     /// Send a command and await its response (`type: "response"` with the
     /// matching id). `success: false` becomes an error; a child exit before
     /// the response does too.
@@ -234,66 +266,75 @@ async fn read_lines(stdout: ChildStdout, pending: &Pending, tx: &mpsc::Sender<In
             tracing::debug!("non-JSON stdout line (skipped)");
             continue;
         };
-        match msg.get("type").and_then(Value::as_str) {
-            Some("response") => {
-                let Some(id) = msg.get("id").and_then(Value::as_str).map(str::to_owned) else {
-                    continue;
-                };
-                let waiter = crate::lock(pending)
-                    .as_mut()
-                    .and_then(|waiters| waiters.remove(&id));
-                let Some(waiter) = waiter else {
-                    // A fire-and-forget command's response: nobody awaits it.
-                    continue;
-                };
-                let outcome = if msg.get("success").and_then(Value::as_bool).unwrap_or(false) {
-                    Ok(msg.get("data").cloned().unwrap_or(Value::Null))
-                } else {
-                    Err(msg
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| format!("pi command failed: {msg}")))
-                };
-                match waiter {
-                    Waiter::Reply(sender) => {
-                        let _ = sender.send(outcome);
-                    }
-                    Waiter::Ordered => {
-                        let response = Incoming::Response {
-                            id,
-                            result: outcome,
-                        };
-                        if tx.send(response).await.is_err() {
-                            return false;
-                        }
+        if !route_message(msg, pending, tx).await {
+            return false;
+        }
+    }
+    true
+}
+
+/// Route one parsed RPC message: responses resolve waiters, UI requests and
+/// agent events forward in order. Returns `false` if the receiver closed.
+async fn route_message(msg: Value, pending: &Pending, tx: &mpsc::Sender<Incoming>) -> bool {
+    match msg.get("type").and_then(Value::as_str) {
+        Some("response") => {
+            let Some(id) = msg.get("id").and_then(Value::as_str).map(str::to_owned) else {
+                return true;
+            };
+            let waiter = crate::lock(pending)
+                .as_mut()
+                .and_then(|waiters| waiters.remove(&id));
+            let Some(waiter) = waiter else {
+                // A fire-and-forget command's response: nobody awaits it.
+                return true;
+            };
+            let outcome = if msg.get("success").and_then(Value::as_bool).unwrap_or(false) {
+                Ok(msg.get("data").cloned().unwrap_or(Value::Null))
+            } else {
+                Err(msg
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("pi command failed: {msg}")))
+            };
+            match waiter {
+                Waiter::Reply(sender) => {
+                    let _ = sender.send(outcome);
+                }
+                Waiter::Ordered => {
+                    let response = Incoming::Response {
+                        id,
+                        result: outcome,
+                    };
+                    if tx.send(response).await.is_err() {
+                        return false;
                     }
                 }
             }
-            Some("extension_ui_request") => {
-                let id = msg
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let method = msg
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                let incoming = Incoming::UiRequest {
-                    id,
-                    method,
-                    payload: msg,
-                };
-                if tx.send(incoming).await.is_err() {
-                    return false;
-                }
+        }
+        Some("extension_ui_request") => {
+            let id = msg
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let method = msg
+                .get("method")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let incoming = Incoming::UiRequest {
+                id,
+                method,
+                payload: msg,
+            };
+            if tx.send(incoming).await.is_err() {
+                return false;
             }
-            _ => {
-                if tx.send(Incoming::Event(msg)).await.is_err() {
-                    return false;
-                }
+        }
+        _ => {
+            if tx.send(Incoming::Event(msg)).await.is_err() {
+                return false;
             }
         }
     }

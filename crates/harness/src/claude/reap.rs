@@ -174,6 +174,25 @@ fn ours(pgid: i32, recorded: &Recorded) -> Option<bool> {
     }
 }
 
+/// Whether `path` (a chat's `pids.jsonl`) currently records at least one live
+/// process group belonging to this chat (an active shell call or a detached
+/// `cmd &` background job whose group still has live members). Read-only:
+/// never signals or modifies the file.
+#[cfg(unix)]
+pub fn has_live_groups(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    open_groups(&text)
+        .into_iter()
+        .any(|(pgid, recorded)| ours(pgid, &recorded).is_some())
+}
+
+#[cfg(not(unix))]
+pub fn has_live_groups(_path: &Path) -> bool {
+    false
+}
+
 /// Sweep one pid file: kill the live groups it recorded, then empty it.
 /// Blocking (it waits up to `grace` for SIGTERM to work); call from a
 /// blocking context.
@@ -308,6 +327,10 @@ mod tests {
             format!("{{\"op\":\"spawn\",\"pgid\":{pgid},\"pid\":{pgid},\"startMs\":{started},\"toolUseId\":\"t\"}}\n"),
         )
         .unwrap();
+        assert!(
+            has_live_groups(&pids),
+            "live detached background job must be detected without mutating pids.jsonl"
+        );
         let reaped = sweep_file(&pids, Duration::from_secs(2));
         assert_eq!(reaped.len(), 1);
         assert_eq!(reaped[0].pgid, pgid);
@@ -317,6 +340,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(!group_alive(pgid));
+        assert!(!has_live_groups(&pids));
         // SAFETY: probing a pid with signal 0.
         assert_ne!(unsafe { libc::kill(background, 0) }, 0);
         assert_eq!(std::fs::read_to_string(&pids).unwrap(), "");
