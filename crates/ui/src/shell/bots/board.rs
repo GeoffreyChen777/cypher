@@ -159,11 +159,13 @@ pub(super) fn card_of(
             }
         }
         PanelItem::NewRoutine => "schedule",
-        // The log opens from the chat header.
-        PanelItem::Activity => "chat",
+        // Global Workspace views open from the sidebar header toolbar into the
+        // centered sheet, so no sidebar card floats under them.
+        PanelItem::Activity
+        | PanelItem::Topic(_)
+        | PanelItem::History
+        | PanelItem::Decisions(_) => "chat",
         PanelItem::Connection(_) | PanelItem::Invite => "network",
-        // Workspace base links (History / Decisions / Archived topic).
-        PanelItem::Topic(_) | PanelItem::History | PanelItem::Decisions(_) => "workspace-meta",
         PanelItem::Thread(chat_id) => match thread_kind(chat_id) {
             Some(
                 cypher_proto::BotThread::Routine { routine_id }
@@ -202,8 +204,8 @@ impl Shell {
     ///   top-level card.
     /// - Subtle `zone-div` hairline.
     /// - **Lower Zone (Shared Workspace Base)**: directly visible standing
-    ///   `Routines`, `Projects`, `Connections`, and quick links for `History`,
-    ///   `Decisions`, and `Memory`.
+    ///   `Routines`, `Projects`, and `Connections` (`History`, `Decisions`,
+    ///   and `Memory` live in the sidebar header Workspace toolbar).
     pub(in crate::shell) fn render_board_sidebar(
         &mut self,
         theme: &Theme,
@@ -259,22 +261,23 @@ impl Shell {
                     "topics",
                     self.render_topics_card(bot, &projection, theme, cx),
                 ));
-                // Subtle zone-div hairline separating Upper Zone from Shared Workspace Base.
-                out.push(SidebarEntry::ZoneDiv);
                 // Lower Zone: directly visible Shared Workspace Base.
+                let mut lower: Vec<SidebarEntry> = Vec::new();
                 if let Some(schedule) =
                     self.render_schedule_card(bot, &projection.standing_routines, theme, cx)
                 {
-                    out.push(SidebarEntry::Card("schedule", schedule));
+                    lower.push(SidebarEntry::Card("schedule", schedule));
                 }
                 if let Some(projects) = self.render_projects_card(bot, theme, cx) {
-                    out.push(SidebarEntry::Card("projects", projects));
+                    lower.push(SidebarEntry::Card("projects", projects));
                 }
                 if let Some(network) = self.render_network_card(bot, theme, cx) {
-                    out.push(SidebarEntry::Card("network", network));
+                    lower.push(SidebarEntry::Card("network", network));
                 }
-                if let Some(meta) = self.render_workspace_base_links(bot, theme, cx) {
-                    out.push(SidebarEntry::Card("workspace-meta", meta));
+                if !lower.is_empty() {
+                    // Subtle zone-div hairline separating Upper Zone from Shared Workspace Base.
+                    out.push(SidebarEntry::ZoneDiv);
+                    out.extend(lower);
                 }
                 out
             }
@@ -361,86 +364,6 @@ impl Shell {
                 }
             }));
         column.child(list).into_any_element()
-    }
-
-    /// Lower Zone quiet access rows for Workspace History, Decisions and
-    /// Memory so every shared workspace resource is directly reachable from
-    /// the sidebar.
-    fn render_workspace_base_links(
-        &self,
-        bot: &Bot,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let (archived_topics, active_decisions) = {
-            let state = self.state.read(cx);
-            let archived = state
-                .bot_records
-                .segments
-                .iter()
-                .filter(|s| s.bot_id == bot.id && s.state != cypher_proto::SegmentState::Open)
-                .count();
-            let decisions =
-                cypher_proto::active_decisions(&state.bot_records.decisions, &bot.id).len();
-            (archived, decisions)
-        };
-        let open = self.board.panel.clone();
-        let history_selected = matches!(open, Some(PanelItem::History | PanelItem::Topic(_)));
-        let decisions_selected = matches!(open, Some(PanelItem::Decisions(_)));
-        let memory_bot = bot.id.clone();
-
-        let history_row = card_item(
-            "bot-base-history",
-            Some(card_glyph(icons::MAGNIFER, theme.text_muted.opacity(0.82))),
-            "History",
-            (archived_topics > 0).then(|| card_corner(archived_topics.to_string(), None, theme)),
-            history_selected,
-            theme,
-        )
-        .debug_selector(|| "bot-base-history".into())
-        .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)))
-        .into_any_element();
-
-        let decisions_row = card_item(
-            "bot-base-decisions",
-            Some(card_glyph(icons::FLAG, theme.text_muted.opacity(0.82))),
-            "Decisions",
-            (active_decisions > 0).then(|| card_corner(active_decisions.to_string(), None, theme)),
-            decisions_selected,
-            theme,
-        )
-        .debug_selector(|| "bot-base-decisions".into())
-        .on_click(cx.listener(|this, _, _, cx| this.open_panel(PanelItem::Decisions(None), cx)))
-        .into_any_element();
-
-        let memory_row = card_item(
-            "bot-base-memory",
-            Some(card_glyph(icons::BOOK, theme.text_muted.opacity(0.82))),
-            "Memory",
-            None,
-            false,
-            theme,
-        )
-        .debug_selector(|| "bot-base-memory".into())
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.open_memory_settings(
-                cypher_proto::MemoryScope::Workspace {
-                    bot_id: memory_bot.clone(),
-                },
-                cx,
-            )
-        }))
-        .into_any_element();
-
-        Some(
-            card(theme)
-                .pt(px(2.0))
-                .pb(px(GROUP_CARD_BODY_PADDING))
-                .child(history_row)
-                .child(decisions_row)
-                .child(memory_row)
-                .into_any_element(),
-        )
     }
 
     /// The notice line under the picker ([`board_notice`]), `None` while

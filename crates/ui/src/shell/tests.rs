@@ -3966,7 +3966,11 @@ fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
         rail_dock.center().y,
     );
 
-    // 2. At default sidebar width (256px), all 6 toolbar actions fold into `…`.
+    // 2. At default sidebar width (256px), all 6 toolbar actions fold into `…`,
+    //    and redundant bottom sidebar History / Decisions / Memory rows are gone.
+    assert!(vcx.debug_bounds("bot-base-history").is_none());
+    assert!(vcx.debug_bounds("bot-base-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-base-memory").is_none());
     let more = vcx
         .debug_bounds("bot-toolbar-more")
         .expect("overflow menu trigger at default sidebar width");
