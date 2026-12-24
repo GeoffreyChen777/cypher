@@ -343,7 +343,8 @@ impl Pickers {
             }
             TextInputEvent::Submitted => this.on_search_submit(cx),
             // Pasted images/files don't apply to a search box.
-            TextInputEvent::PastedImages(_)
+            TextInputEvent::ModSubmitted
+            | TextInputEvent::PastedImages(_)
             | TextInputEvent::PastedPaths(_)
             | TextInputEvent::CursorMoved
             | TextInputEvent::ViewportChanged

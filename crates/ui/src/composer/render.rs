@@ -625,8 +625,9 @@ impl Composer {
     }
 
     /// Quiet 1-click "New topic" button shown in the composer bar while a
-    /// workspace's focused topic is `Working`, beside the default Steer/Stop
-    /// button so the owner can branch into a parallel topic without waiting.
+    /// workspace's focused topic is `Working`, matching the send circle's
+    /// height with an inward concentric right arc hugging the circular
+    /// send/stop button and showing the `⌘↵` shortcut inline.
     fn render_busy_new_topic_button(
         &self,
         theme: &Theme,
@@ -635,41 +636,77 @@ impl Composer {
         let bot_id =
             busy_new_topic_bot_id(self.state.read(cx), &self.transport, self.run_live(cx))?;
         let has_draft = !self.input.read(cx).text().trim().is_empty();
-        let tip: SharedString = if has_draft {
-            "Start a new topic with this message".into()
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘↵"
         } else {
-            "Start a new parallel topic".into()
+            "Ctrl↵"
+        };
+        let tip: SharedString = if has_draft {
+            format!("Start a new topic with this message ({shortcut})").into()
+        } else {
+            format!("Start a new parallel topic ({shortcut})").into()
         };
         let key = format!("composer-new-topic-{}", cx.entity_id());
+        // Both compact and expanded action clusters place `4.0px` (`gap(4.0)`)
+        // between `new_topic_button` and `send_button`. Extending the painted
+        // canvas `4.0 + overlap` past the button's layout box wraps the concave
+        // right arc concentrically around `send_button` without negative flex
+        // margins or extra flex wrappers.
+        const CLUSTER_GAP: f32 = 4.0;
+        let (_, overlap, _) = hugging_pill_metrics(SEND_BUTTON_SIZE, HUG_GAP, HUG_FILLET);
+        let overhang = CLUSTER_GAP + overlap;
+        let waist_beyond_box = (CLUSTER_GAP - HUG_GAP).max(0.0);
+        let fill = motion::hover_blend(
+            &key,
+            crate::kit::theme::ink(0.06),
+            crate::kit::theme::ink(0.12),
+        );
+        let shape = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                if width <= 1.0 || height <= 1.0 {
+                    return;
+                }
+                let ox = f32::from(bounds.origin.x);
+                let oy = f32::from(bounds.origin.y);
+                let points: Vec<_> = hugging_pill_outline(width, height, HUG_GAP, HUG_FILLET)
+                    .into_iter()
+                    .map(|(x, y)| gpui::point(px(ox + x), px(oy + y)))
+                    .collect();
+                let mut builder = gpui::PathBuilder::fill();
+                builder.add_polygon(&points, true);
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, fill);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left_0()
+        .right(px(-overhang));
         Some(
             div()
                 .id("composer-new-topic")
                 .debug_selector(|| "composer-new-topic".into())
+                .relative()
                 .flex_none()
-                .h(px(26.0))
-                .px(px(9.0))
-                .rounded_full()
+                .h(px(SEND_BUTTON_SIZE))
+                .pl(px(11.0))
+                .pr(px((11.0 - waist_beyond_box).max(6.0)))
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
+                .gap(px(5.0))
                 .cursor_pointer()
-                .bg(motion::hover_blend(
-                    &key,
-                    crate::kit::theme::ink(0.05),
-                    crate::kit::theme::ink(0.11),
-                ))
                 .on_hover(motion::hover_listener(key.clone()))
                 .tooltip(move |_, cx| cx.new(|_| BusyTopicTooltip(tip.clone())).into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.trigger_new_topic(bot_id.clone(), cx);
                 }))
-                .child(
-                    crate::kit::icons::icon(crate::kit::icons::PLUS)
-                        .size(px(11.0))
-                        .flex_none()
-                        .text_color(motion::hover_blend(&key, theme.text_muted, theme.text)),
-                )
+                .child(shape)
                 .child(
                     div()
                         .whitespace_nowrap()
@@ -677,6 +714,17 @@ impl Composer {
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(motion::hover_blend(&key, theme.text_muted, theme.text))
                         .child(SharedString::from("New topic")),
+                )
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .text_size(px(10.5))
+                        .text_color(motion::hover_blend(
+                            &key,
+                            theme.text_muted.opacity(0.65),
+                            theme.text_muted,
+                        ))
+                        .child(SharedString::from(shortcut)),
                 )
                 .into_any_element(),
         )
@@ -989,6 +1037,88 @@ impl Composer {
     }
 }
 
+/// Concentric gap between the circular send/stop button and the hugging
+/// "New topic" button's concave right arc.
+const HUG_GAP: f32 = 2.75;
+/// Smooth tangent fillet radius at the top-right and bottom-right horn tips
+/// where the top/bottom edges meet the concave circular arc.
+const HUG_FILLET: f32 = 1.5;
+
+/// Derived geometry for a `height`-tall pill whose right edge curves inward
+/// concentrically around a circular button of diameter `height`:
+/// `(dx, overlap, scoop)` where `dx` is the horizontal center-to-center
+/// distance from the horn fillet to the send circle, `overlap` is how far the
+/// horn tips wrap past the send circle's left edge, and `scoop` is how far the
+/// concave waist indents from the button's right edge.
+pub(super) fn hugging_pill_metrics(height: f32, gap: f32, fillet: f32) -> (f32, f32, f32) {
+    let r = height / 2.0;
+    let r_cut = r + gap.max(0.0);
+    let rf = fillet.clamp(0.0, r * 0.45);
+    let dx = ((r_cut + rf).powi(2) - (r - rf).powi(2)).max(0.0).sqrt();
+    let overlap = (r + rf - dx).max(0.0);
+    let scoop = (r_cut + rf - dx).max(0.0);
+    (dx, overlap, scoop)
+}
+
+/// Closed clockwise polygon outline (origin `(0, 0)`, +x right, +y down) for a
+/// left-rounded pill with an inward circular right arc of radius `height/2 + gap`
+/// concentrically hugging a circular send button of diameter `height`.
+pub(super) fn hugging_pill_outline(
+    width: f32,
+    height: f32,
+    gap: f32,
+    fillet: f32,
+) -> Vec<(f32, f32)> {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let r = height / 2.0;
+    let r_cut = r + gap.max(0.0);
+    let rf = fillet.clamp(0.0, r * 0.45);
+    let (dx, _, _) = hugging_pill_metrics(height, gap, rf);
+    let left_cx = r.min(width * 0.5);
+    let fillet_x = (width - rf).max(left_cx);
+    let cut_cx = fillet_x + dx;
+    let alpha = (r - rf).atan2(dx);
+
+    let mut pts = Vec::with_capacity(68);
+    // 1. Left semicircle: bottom (pi/2) -> left (pi) -> top (3*pi/2).
+    const LEFT_STEPS: usize = 24;
+    for i in 0..=LEFT_STEPS {
+        let t = i as f32 / LEFT_STEPS as f32;
+        let a = FRAC_PI_2 + PI * t;
+        pts.push((left_cx + r * a.cos(), r + r * a.sin()));
+    }
+    // 2. Top-right convex fillet: top (-pi/2) -> tangent (+alpha).
+    const FILLET_STEPS: usize = 8;
+    if rf > 0.01 {
+        for i in 0..=FILLET_STEPS {
+            let t = i as f32 / FILLET_STEPS as f32;
+            let a = -FRAC_PI_2 + (FRAC_PI_2 + alpha) * t;
+            pts.push((fillet_x + rf * a.cos(), rf + rf * a.sin()));
+        }
+    } else {
+        pts.push((fillet_x, 0.0));
+    }
+    // 3. Concave right arc hugging the send circle: top tangent (pi + alpha)
+    //    counter-clockwise through the waist (pi) to bottom tangent (pi - alpha).
+    const CUT_STEPS: usize = 24;
+    for i in 1..CUT_STEPS {
+        let t = i as f32 / CUT_STEPS as f32;
+        let a = (PI + alpha) - (2.0 * alpha) * t;
+        pts.push((cut_cx + r_cut * a.cos(), r + r_cut * a.sin()));
+    }
+    // 4. Bottom-right convex fillet: tangent (-alpha) -> bottom (+pi/2).
+    if rf > 0.01 {
+        for i in 0..=FILLET_STEPS {
+            let t = i as f32 / FILLET_STEPS as f32;
+            let a = -alpha + (FRAC_PI_2 + alpha) * t;
+            pts.push((fillet_x + rf * a.cos(), height - rf + rf * a.sin()));
+        }
+    } else {
+        pts.push((fillet_x, height));
+    }
+    pts
+}
+
 /// Compact tooltip for the busy workspace composer's "New topic" button.
 struct BusyTopicTooltip(SharedString);
 
@@ -1157,4 +1287,46 @@ fn delivery_failure_notice(
                         .text_color(theme.danger_muted.opacity(0.9)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hugging_pill_outline_is_concentric_with_send_circle() {
+        let h = SEND_BUTTON_SIZE;
+        let w = 104.0;
+        let r = h / 2.0;
+        let (_, overlap, scoop) = hugging_pill_metrics(h, HUG_GAP, HUG_FILLET);
+        assert!(
+            overlap > 2.0,
+            "horn tips should wrap past the send circle's left edge: {overlap}"
+        );
+        assert!(
+            (scoop - overlap - HUG_GAP).abs() < 1e-4,
+            "scoop ({scoop}) - overlap ({overlap}) should equal HUG_GAP ({HUG_GAP})"
+        );
+        let pts = hugging_pill_outline(w, h, HUG_GAP, HUG_FILLET);
+        assert!(pts.len() >= 50);
+        // Bounding height matches the send circle's exact diameter.
+        let min_y = pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+        let max_y = pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max);
+        assert!(min_y.abs() < 1e-4);
+        assert!((max_y - h).abs() < 1e-4);
+        // Every vertex along the concave right arc lies at exact radius
+        // `r + HUG_GAP` from the adjacent send circle's center `(w - overlap + r, r)`.
+        let send_cx = w - overlap + r;
+        let send_cy = r;
+        let concave_start = 25 + 9; // left semicircle (25) + top-right fillet (9)
+        let concave_end = concave_start + 23; // 23 interior vertices on the concave arc
+        for &(x, y) in &pts[concave_start..concave_end] {
+            let dist = ((x - send_cx).powi(2) + (y - send_cy).powi(2)).sqrt();
+            assert!(
+                (dist - (r + HUG_GAP)).abs() < 0.01,
+                "concave arc vertex ({x:.3}, {y:.3}) distance {dist:.4} != {:.4}",
+                r + HUG_GAP
+            );
+        }
+    }
 }

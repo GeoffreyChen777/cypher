@@ -61,6 +61,7 @@ actions!(
         Paste,
         Newline,
         Submit,
+        ModSubmit,
         Undo,
         Redo,
         MentionTab,
@@ -198,6 +199,15 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("tab", MentionTab, Some("Composer")),
         KeyBinding::new("escape", MentionEscape, Some("Composer")),
         KeyBinding::new("shift-enter", Newline, Some("Composer")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            ModSubmit,
+            Some("Composer"),
+        ),
         KeyBinding::new("backspace", Backspace, ctx),
         KeyBinding::new("delete", Delete, ctx),
         KeyBinding::new("left", Left, ctx),
@@ -340,6 +350,7 @@ pub fn init(cx: &mut App) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextInputEvent {
     Submitted,
+    ModSubmitted,
     Edited,
     CursorMoved,
     ViewportChanged,
@@ -940,6 +951,7 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::newline))
             .on_action(cx.listener(Self::submit))
+            .on_action(cx.listener(Self::mod_submit))
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

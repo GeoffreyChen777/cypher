@@ -5680,6 +5680,11 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
     let btn = vcx
         .debug_bounds("composer-new-topic")
         .expect("quiet New topic button in busy composer");
+    assert!(
+        (f32::from(btn.size.height) - 28.0).abs() <= 0.5,
+        "New topic hugging button height ({:?}) should match the 28px send circle",
+        btn.size.height
+    );
     vcx.simulate_click(btn.center(), Default::default());
     vcx.run_until_parked();
 
@@ -5696,6 +5701,46 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
     assert_eq!(call_with_prompt.1["botId"], "bob");
     assert_eq!(call_with_prompt.1["prompt"], "investigate flaky CI");
 
+    // Pressing Cmd+Enter (Ctrl+Enter on non-macOS) inside the focused composer
+    // triggers the same New topic handoff with the current draft.
+    shell.update(vcx, |shell, cx| {
+        shell.focus_workspace_topic_ui("bob", "bob-chat", cx);
+        shell.board_calls_for_test();
+        shell.board.call_replies.push_back(Ok(serde_json::json!({
+            "segmentId": "seg-new-kbd",
+            "chatId": "t-new-kbd",
+            "seq": 3,
+            "colourIndex": 2,
+            "openCount": 3
+        })));
+    });
+    composer.update(vcx, |c, cx| {
+        c.seed_draft("bob-chat", "via cmd enter".into(), cx)
+    });
+    vcx.update(|window, cx| {
+        composer.focus_handle(cx).focus(window, cx);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "",
+        "Cmd+Enter clears the draft after handing off to a new topic"
+    );
+    let calls_kbd = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let call_kbd = calls_kbd
+        .iter()
+        .find(|(m, _)| m == methods::OPEN_WORKSPACE_TOPIC)
+        .expect("OpenWorkspaceTopic call from Cmd+Enter");
+    assert_eq!(call_kbd.1["botId"], "bob");
+    assert_eq!(call_kbd.1["prompt"], "via cmd enter");
+
     // Clicking again while focused on a working topic with an empty draft opens
     // a fresh empty Topic (no prompt field).
     shell.update(vcx, |shell, cx| {
@@ -5704,9 +5749,9 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
         shell.board.call_replies.push_back(Ok(serde_json::json!({
             "segmentId": "seg-new-2",
             "chatId": "t-new-2",
-            "seq": 3,
-            "colourIndex": 2,
-            "openCount": 3
+            "seq": 4,
+            "colourIndex": 3,
+            "openCount": 4
         })));
     });
     vcx.update(|window, _| window.refresh());

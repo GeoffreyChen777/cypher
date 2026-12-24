@@ -100,15 +100,10 @@ pub enum ComposerEvent {
     },
 }
 
-/// Whether the composer should show the quiet 1-click "New topic" button:
-/// only in the main composer while a workspace's open topic is actively
-/// `Working` (`run_live`). Returns the owning workspace's `bot_id`.
-pub fn busy_new_topic_bot_id(
-    state: &AppState,
-    transport: &ComposerTransport,
-    run_live: bool,
-) -> Option<String> {
-    if !run_live || !matches!(transport, ComposerTransport::Main) {
+/// Owning workspace `bot_id` when the main composer is on an open workspace
+/// topic (used both by the running composer's `New topic` button and `⌘↵`).
+pub fn workspace_topic_bot_id(state: &AppState, transport: &ComposerTransport) -> Option<String> {
+    if !matches!(transport, ComposerTransport::Main) {
         return None;
     }
     let chat = state.selected_chat_row()?;
@@ -117,6 +112,20 @@ pub fn busy_new_topic_bot_id(
         return None;
     }
     chat.bot.as_ref().map(|m| m.bot_id.clone())
+}
+
+/// Whether the composer should show the quiet 1-click "New topic" button:
+/// only in the main composer while a workspace's open topic is actively
+/// `Working` (`run_live`). Returns the owning workspace's `bot_id`.
+pub fn busy_new_topic_bot_id(
+    state: &AppState,
+    transport: &ComposerTransport,
+    run_live: bool,
+) -> Option<String> {
+    if !run_live {
+        return None;
+    }
+    workspace_topic_bot_id(state, transport)
 }
 
 /// Where this Composer's turns go. [`ComposerTransport::Main`] is the normal
@@ -1003,6 +1012,17 @@ impl Composer {
         cx.notify();
     }
 
+    /// `⌘↵` (Ctrl+Enter on non-macOS) inside a workspace topic's composer:
+    /// opens a new parallel topic (sending the current draft when non-empty).
+    pub(crate) fn on_mod_submit(&mut self, cx: &mut Context<Self>) {
+        if self.wizard.is_some() {
+            return;
+        }
+        if let Some(bot_id) = workspace_topic_bot_id(self.state.read(cx), &self.transport) {
+            self.trigger_new_topic(bot_id, cx);
+        }
+    }
+
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         Self::with_transport(state, ComposerTransport::Main, cx)
     }
@@ -1119,6 +1139,7 @@ impl Composer {
             );
         let input_events = cx.subscribe(&input, |this: &mut Self, _, event, cx| match event {
             TextInputEvent::Submitted => this.on_submit(cx),
+            TextInputEvent::ModSubmitted => this.on_mod_submit(cx),
             TextInputEvent::Edited | TextInputEvent::CursorMoved => this.on_input_edited(cx),
             TextInputEvent::ViewportChanged => cx.notify(),
             // The slash popup and the mention popup share the input's
