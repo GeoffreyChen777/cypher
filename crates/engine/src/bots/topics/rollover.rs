@@ -373,16 +373,25 @@ impl Bots {
             ) else {
                 continue;
             };
+            if reason == SegmentReason::Idle
+                && self.topic_has_protected_children(&live_bot.id, &chat_id)
+            {
+                continue;
+            }
             let remaining: Vec<&BotSegment> = p::all_open_topics(&live_rows, &live_bot.id)
                 .into_iter()
                 .filter(|s| s.chat_id != chat_id)
                 .collect();
-            if request.is_none() && !remaining.is_empty() {
-                // Other open topics remain: close this idle/oversized topic
-                // cleanly without creating a new empty replacement topic.
+            if reason == SegmentReason::Idle && !remaining.is_empty() {
+                // Other open topics remain: auto-archive this idle topic cleanly
+                // without creating a new empty replacement topic.
                 self.close_open_topic_without_replacement(&live_bot, &current, &remaining, now)
                     .await?;
             } else {
+                // Oversized topics (`Size`), explicit `/topic` requests (`Owner`),
+                // and idle auto-archive of the sole remaining open topic roll over
+                // in-place so the workspace never drops an active conversation or
+                // loses its last open chat.
                 let first = request.as_ref().and_then(|r| self.first_message(r));
                 let next_seq = live_rows.iter().map(|s| s.seq).max().unwrap_or(0) + 1;
                 self.roll(&live_bot, &current, next_seq, reason, first, ignore, now)
@@ -390,6 +399,24 @@ impl Bots {
             }
         }
         Ok(())
+    }
+
+    /// Whether `chat_id` still owns active/unread `Work`, enabled/live
+    /// topic-scoped `Routine`s, or pending `Needs you` items that must exempt
+    /// it from idle auto-archiving.
+    pub(super) fn topic_has_protected_children(&self, bot_id: &str, chat_id: &str) -> bool {
+        let records = self.inner.workspace.read_bot_records();
+        let sessions = self.inner.workspace.read_sessions().unwrap_or_default();
+        let asking = |cid: &str| {
+            sessions.iter().any(|s| s.chat_id == cid && row_asks(s))
+                || has_open_question(&self.inner.doc_host, cid)
+        };
+        if !p::topic_spine_children(chat_id, &records.work, &records.routines, asking).is_empty() {
+            return true;
+        }
+        p::aggregated_needs_you(&records, bot_id, None, asking)
+            .into_iter()
+            .any(|item| item.topic.topic_chat_id.as_deref() == Some(chat_id))
     }
 
     /// `/topic`'s text with the command it came in.
@@ -611,6 +638,14 @@ impl Bots {
             .chat(&progress.from)?
             .ok_or_else(|| EngineError::Other("the closing topic's chat is gone".into()))?;
         let new_chat = new_topic_chat(bot, &from_chat, &progress.to, progress.at);
+        let closing_row = progress
+            .from_segment
+            .as_deref()
+            .and_then(|id| segment(workspace, id));
+        let carry_same_topic = progress.reason == SegmentReason::Size;
+        let carry_title = carry_same_topic
+            .then(|| closing_row.as_ref().and_then(|row| row.title.clone()))
+            .flatten();
         let new_row = BotSegment {
             id: progress.to.clone(),
             bot_id: bot.id.clone(),
@@ -619,6 +654,7 @@ impl Bots {
             state: SegmentState::Open,
             reason: progress.reason,
             opened_at: progress.at,
+            title: carry_title,
             prev: Some(progress.prev.clone()),
             ..Bots::first_row(bot)
         };
@@ -647,11 +683,8 @@ impl Bots {
             None => None,
         };
         let plans = self.live_plans_of(bot, &progress.from);
-        let to_promote = self.active_topic_routines(&bot.id, &progress.from);
-        let closed_segment_for_log = progress
-            .from_segment
-            .as_deref()
-            .and_then(|id| segment(workspace, id));
+        let active_routines = self.active_topic_routines(&bot.id, &progress.from);
+        let update_primary = progress.migration || bot.chat_id == progress.from;
         let new_row_fields = record_fields(&new_row, Fields::All)?;
         let closed_marker = BotChat::thread(&bot.id, BotOrigin::Owner, BotThread::Segment);
         workspace.batch(|doc| -> Result<(), cypher_doc::DocError> {
@@ -659,7 +692,9 @@ impl Bots {
                 doc.upsert_chat(&new_chat)?;
             }
             doc.put_record(p::KIND_BOT_SEGMENTS, &progress.to, new_row_fields)?;
-            doc.set_bot_chat_id(&bot.id, &progress.to)?;
+            if update_primary {
+                doc.set_bot_chat_id(&bot.id, &progress.to)?;
+            }
             doc.set_chat_bot_marker(&progress.from, &closed_marker)?;
             if let (Some(id), Some(fields)) = (&progress.from_segment, closed) {
                 doc.put_record(p::KIND_BOT_SEGMENTS, id, fields)?;
@@ -669,15 +704,20 @@ impl Bots {
                 fields.insert("chatId".into(), serde_json::json!(progress.to));
                 doc.update_record(p::KIND_BOT_WORK, &work.id, fields)?;
             }
-            for routine in &to_promote {
+            for routine in &active_routines {
                 let mut fields = serde_json::Map::new();
-                fields.insert("topicChatId".into(), serde_json::Value::Null);
+                let next_topic = if carry_same_topic {
+                    serde_json::json!(progress.to)
+                } else {
+                    serde_json::Value::Null
+                };
+                fields.insert("topicChatId".into(), next_topic);
                 doc.update_record(p::KIND_BOT_ROUTINES, &routine.id, fields)?;
             }
             Ok(())
         })?;
-        if let Some(ref closed_seg) = closed_segment_for_log {
-            self.log_promoted_routines(bot, closed_seg, &to_promote);
+        if !carry_same_topic && let Some(ref closed_seg) = closing_row {
+            self.log_promoted_routines(bot, closed_seg, &active_routines);
         }
         self.release_write_leases(&progress.from);
         Ok(())
@@ -948,8 +988,15 @@ mod tests {
     }
 
     #[test]
-    fn idle_needs_six_quiet_hours_and_enough_said() {
-        let settings = TopicSettings::default();
+    fn idle_is_off_by_default_and_triggers_when_opted_in() {
+        let default_settings = TopicSettings::default();
+        assert_eq!(default_settings.idle_minutes, 0);
+        assert_eq!(
+            due(&facts(), &default_settings, false, 0, 14 * 24 * H),
+            None
+        );
+
+        let settings = TopicSettings { idle_minutes: 360 };
         assert_eq!(due(&facts(), &settings, false, 0, 5 * H), None);
         assert_eq!(
             due(&facts(), &settings, false, 0, 6 * H),
@@ -974,8 +1021,12 @@ mod tests {
             due(&facts(), &settings, false, 3 * H, 9 * H),
             Some(SegmentReason::Idle)
         );
-        let off = TopicSettings { idle_minutes: 0 };
-        assert_eq!(due(&facts(), &off, false, 0, 70 * H), None);
+        let three_days = TopicSettings { idle_minutes: 4320 };
+        assert_eq!(due(&facts(), &three_days, false, 0, 71 * H), None);
+        assert_eq!(
+            due(&facts(), &three_days, false, 0, 72 * H),
+            Some(SegmentReason::Idle)
+        );
     }
 
     #[test]

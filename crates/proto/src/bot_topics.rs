@@ -21,7 +21,13 @@ pub const TOPIC_SUMMARY_MAX: usize = 1_500;
 pub const DECISION_TEXT_MAX: usize = 300;
 pub const DECISION_WORDS_MAX: usize = 200;
 pub const DECISIONS_ACTIVE_MAX: usize = 300;
-pub const DEFAULT_IDLE_MINUTES: u32 = 360;
+/// Parallel topics stay open by default (`0` = off) so stepping away never
+/// silently archives an in-progress topic. Owners can opt into an idle
+/// auto-archive period in Workspace settings.
+pub const DEFAULT_IDLE_MINUTES: u32 = 0;
+/// Fallback idle-gap threshold (6 h) used only when splitting a legacy
+/// pre-topics monolithic workspace chat into historical ranges.
+pub const LEGACY_MIGRATION_IDLE_MINUTES: u32 = 360;
 pub const SOFT_BYTES: u64 = 1 << 20;
 pub const HARD_BYTES: u64 = 4 << 20;
 pub const IDLE_MIN_OWNER_MESSAGES: u32 = 4;
@@ -1815,7 +1821,10 @@ mod tests {
     fn topic_settings_default_and_off() {
         let parsed: TopicSettings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(parsed.is_default());
-        assert_eq!(parsed.idle_ms(), Some(360 * 60_000));
-        assert_eq!(TopicSettings { idle_minutes: 0 }.idle_ms(), None);
+        assert_eq!(parsed.idle_minutes, 0);
+        assert_eq!(parsed.idle_ms(), None);
+        let opt_in = TopicSettings { idle_minutes: 4320 };
+        assert!(!opt_in.is_default());
+        assert_eq!(opt_in.idle_ms(), Some(4320 * 60_000));
     }
 }

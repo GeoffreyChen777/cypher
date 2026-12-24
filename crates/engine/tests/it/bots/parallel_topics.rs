@@ -1156,8 +1156,10 @@ async fn archive_topic_promotes_routines_advances_primary_and_tends_independentl
     assert_eq!(rig.segment(&topic_3).unwrap().state, SegmentState::Open);
     assert_eq!(rig.routine("r-t1-active").topic_chat_id, None);
 
-    // Independent `tend_topics`: open Topic 4 alongside Topic 3; make Topic 3 idle
-    // beyond the idle threshold while Topic 4 is recently active.
+    // Independent `tend_topics`: open Topic 4 alongside Topic 3; verify default
+    // (`idle_minutes == 0`) NEVER auto-archives idle topics, opt-in idle
+    // exempts topics with live/unread work or active topic-scoped routines, and
+    // once those settle an idle topic closes cleanly without replacement.
     let topic_4 = rig
         .open_topic(p::OpenWorkspaceTopicRequest {
             bot_id: bot.id.clone(),
@@ -1167,7 +1169,7 @@ async fn archive_topic_promotes_routines_advances_primary_and_tends_independentl
         .await
         .chat_id;
     let t0 = p::now_ms();
-    let idle = p::TopicSettings::default().idle_ms().unwrap_or(6 * H);
+    let three_days_ms: i64 = 3 * 24 * H;
     for i in 0..p::IDLE_MIN_OWNER_MESSAGES {
         push_owner_message(
             &rig.core,
@@ -1181,14 +1183,147 @@ async fn archive_topic_promotes_routines_advances_primary_and_tends_independentl
             &topic_4,
             &format!("u-fresh-{i}"),
             &format!("recent question {i}"),
-            t0 + idle + i64::from(i) * 1_000,
+            t0 + three_days_ms + i64::from(i) * 1_000,
         );
     }
 
-    // At `t0 + idle + 1h`, Topic 3 has been idle longer than the threshold while
-    // Topic 4 was active only 1h ago. `tend_topics` should close Topic 3 WITHOUT
-    // opening a new empty replacement topic, leaving Topic 4 as the sole open topic.
-    rig.core.bots.topics_tick_at(t0 + idle + H).await;
+    // 1. Default setting (`idle_minutes == 0`): stepping away for 14 days keeps
+    // both Topic 3 and Topic 4 open.
+    assert_eq!(rig.bot(&bot.id).topics.idle_minutes, 0);
+    rig.core.bots.topics_tick_at(t0 + 14 * 24 * H).await;
+    assert_eq!(
+        p::all_open_topics(&rig.segments(&bot.id), &bot.id).len(),
+        2,
+        "default idle-off must never auto-archive open parallel topics"
+    );
+
+    // 2. Opt into 3-day idle auto-archive, but attach an unread finished Work
+    // and an enabled topic-scoped Routine to Topic 3: Topic 3 must be exempt!
+    rig.core
+        .workspace
+        .update_bot(
+            &bot.id,
+            &cypher_doc::BotUpdate {
+                topics: Some(p::TopicSettings { idle_minutes: 4320 }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let unread_work = BotWork {
+        id: "w-t3-unread".into(),
+        bot_id: bot.id.clone(),
+        title: "Finished unread check".into(),
+        instruction: "check".into(),
+        summary: None,
+        steps: Vec::new(),
+        state: WorkState::Done,
+        chat_id: topic_3.clone(),
+        tool_call_id: None,
+        thread_chat_id: None,
+        created_at: t0,
+        started_at: Some(t0),
+        ended_at: Some(t0 + 1_000),
+        result: Some("ok".into()),
+        decision: None,
+        stop_requested_at: None,
+        notify: false,
+        time_limit_minutes: None,
+        time_added_minutes: None,
+        warned_at: None,
+        coordinator_choice: Default::default(),
+        body_rev: None,
+        result_rev: None,
+        level: None,
+        proposed_level: None,
+        level_quote: None,
+        applied_level: None,
+        last_seen_at: None,
+        steered: Vec::new(),
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &unread_work.id,
+            &unread_work,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    let scoped_routine = BotRoutine {
+        id: "r-t3-active".into(),
+        bot_id: bot.id.clone(),
+        name: "Topic 3 watcher".into(),
+        prompt: "watch".into(),
+        target: p::RoutineTarget::Workspace,
+        model: None,
+        thinking: None,
+        fast: None,
+        schedule: p::Schedule::Manual,
+        enabled: true,
+        write_notes: false,
+        work_directly: false,
+        worktree_path: None,
+        topic_chat_id: Some(topic_3.clone()),
+        created_at: t0,
+        updated_at: t0,
+        run_requested_at: None,
+        run_note: None,
+        thread_chat_id: None,
+        manual_chat_id: None,
+        last_run: None,
+        last_seen_run_at: None,
+        next_run_at: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &scoped_routine.id,
+            &scoped_routine,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+
+    rig.core.bots.topics_tick_at(t0 + three_days_ms + H).await;
+    assert_eq!(
+        rig.segment(&topic_3).unwrap().state,
+        SegmentState::Open,
+        "topic with unread work + enabled scoped routine is exempt from idle auto-archive"
+    );
+
+    // Clear unread work (mark seen): still exempt while enabled scoped routine exists.
+    let mut seen_work = unread_work;
+    seen_work.last_seen_at = Some(t0 + 2_000);
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &seen_work.id,
+            &seen_work,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core.bots.topics_tick_at(t0 + three_days_ms + H).await;
+    assert_eq!(
+        rig.segment(&topic_3).unwrap().state,
+        SegmentState::Open,
+        "topic with enabled scoped routine remains exempt from idle auto-archive"
+    );
+
+    // Disable the scoped routine: now Topic 3 has no protected children, so
+    // `tend_topics` auto-archives Topic 3 WITHOUT opening an empty replacement.
+    let mut disabled_routine = scoped_routine;
+    disabled_routine.enabled = false;
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &disabled_routine.id,
+            &disabled_routine,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    rig.core.bots.topics_tick_at(t0 + three_days_ms + H).await;
     let rows = rig.segments(&bot.id);
     let open: Vec<&BotSegment> = p::all_open_topics(&rows, &bot.id);
     assert_eq!(
@@ -1711,6 +1846,197 @@ async fn direct_work_checkout_write_conflict_guard_provisions_isolated_worktree(
     assert_eq!(
         t4_write, "allow",
         "turn-end lease release lets Topic 4 write without conflict"
+    );
+
+    rig.core.shutdown().await;
+}
+
+// ── 8. Size rollover continues a parallel topic in-place ────────────────────
+
+#[tokio::test(flavor = "multi_thread")]
+async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus() {
+    let rig = Rig::new().await;
+    let bot = rig.create_bot(false, false).await;
+    let topic_1 = bot.chat_id.clone();
+
+    let topic_2 = rig
+        .open_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Billing latency".into()),
+            ..Default::default()
+        })
+        .await
+        .chat_id;
+
+    // Keep Topic 1 as the focused primary topic while Topic 2 grows past HARD_BYTES.
+    rig.focus_topic(&bot.id, &topic_1).await;
+    assert_eq!(rig.bot(&bot.id).chat_id, topic_1);
+
+    let now = p::now_ms();
+    // Attach a live Work and an enabled topic-scoped Routine to Topic 2.
+    let live_work = BotWork {
+        id: "w-t2-size".into(),
+        bot_id: bot.id.clone(),
+        title: "Add Redis read-through cache".into(),
+        instruction: "cache".into(),
+        summary: None,
+        steps: Vec::new(),
+        state: WorkState::Running,
+        chat_id: topic_2.clone(),
+        tool_call_id: None,
+        thread_chat_id: None,
+        created_at: now,
+        started_at: Some(now),
+        ended_at: None,
+        result: None,
+        decision: None,
+        stop_requested_at: None,
+        notify: false,
+        time_limit_minutes: None,
+        time_added_minutes: None,
+        warned_at: None,
+        coordinator_choice: Default::default(),
+        body_rev: None,
+        result_rev: None,
+        level: None,
+        proposed_level: None,
+        level_quote: None,
+        applied_level: None,
+        last_seen_at: None,
+        steered: Vec::new(),
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &live_work.id,
+            &live_work,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+    let scoped_routine = BotRoutine {
+        id: "r-t2-size".into(),
+        bot_id: bot.id.clone(),
+        name: "Watch billing p99".into(),
+        prompt: "watch".into(),
+        target: p::RoutineTarget::Workspace,
+        model: None,
+        thinking: None,
+        fast: None,
+        schedule: p::Schedule::Manual,
+        enabled: true,
+        write_notes: false,
+        work_directly: false,
+        worktree_path: None,
+        topic_chat_id: Some(topic_2.clone()),
+        created_at: now,
+        updated_at: now,
+        run_requested_at: None,
+        run_note: None,
+        thread_chat_id: None,
+        manual_chat_id: None,
+        last_run: None,
+        last_seen_run_at: None,
+        next_run_at: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_ROUTINES,
+            &scoped_routine.id,
+            &scoped_routine,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+
+    // Push incompressible payload into Topic 2 to exceed SOFT_BYTES (1 MiB) +
+    // a recognizable final turn for the tail handoff check, then tick after
+    // SOFT_QUIET_MS (15 min) so SegmentReason::Size fires cleanly.
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut chunk = String::with_capacity(256 * 1024);
+    for _ in 0..(256 * 1024) {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+        chunk.push((b'!' + ((state >> 56) as u8 % 94)) as char);
+    }
+    for i in 0..6 {
+        push_owner_message(
+            &rig.core,
+            &topic_2,
+            &format!("u-big-{i}"),
+            &chunk,
+            now + i * 100,
+        );
+    }
+    push_owner_message(
+        &rig.core,
+        &topic_2,
+        "u-tail-marker",
+        "KEEP_BILLING_TAIL_MARKER",
+        now + 1_000,
+    );
+
+    rig.core
+        .bots
+        .topics_tick_at(now + 1_000 + p::SOFT_QUIET_MS + 60_000)
+        .await;
+
+    let old_seg = rig.segment(&topic_2).expect("old topic 2 segment");
+    assert_eq!(old_seg.state, SegmentState::Closed);
+    let topic_2_next = old_seg
+        .next
+        .clone()
+        .expect("Size rollover must open a continuation segment instead of dropping the topic");
+    let next_seg = rig
+        .segment(&topic_2_next)
+        .expect("continuation segment exists");
+    assert_eq!(next_seg.state, SegmentState::Open);
+    assert_eq!(next_seg.reason, p::SegmentReason::Size);
+    assert_eq!(
+        next_seg.title.as_deref(),
+        Some("Billing latency"),
+        "Size rollover carries the topic title forward"
+    );
+
+    // Topic 1 stays primary (no focus hijacking) and both Topic 1 and Topic 2's
+    // continuation remain open.
+    assert_eq!(rig.bot(&bot.id).chat_id, topic_1);
+    let open_ids: Vec<String> = p::all_open_topics(&rig.segments(&bot.id), &bot.id)
+        .into_iter()
+        .map(|s| s.chat_id.clone())
+        .collect();
+    assert!(open_ids.contains(&topic_1));
+    assert!(open_ids.contains(&topic_2_next));
+    assert_eq!(open_ids.len(), 2);
+
+    // Live Work moved to the continuation and topic-scoped Routine stayed
+    // attached to the continuation (NOT promoted away to standing).
+    let moved_work: BotWork = rig
+        .core
+        .workspace
+        .record(p::KIND_BOT_WORK, &live_work.id)
+        .unwrap();
+    assert_eq!(moved_work.chat_id, topic_2_next);
+    assert_eq!(
+        rig.routine(&scoped_routine.id).topic_chat_id.as_deref(),
+        Some(topic_2_next.as_str()),
+        "Size rollover keeps topic-scoped routines attached to the continuing topic"
+    );
+
+    // Tail handoff carried recent turns into the continuation's first turn prompt.
+    rig.send(&topic_2_next, "continue billing");
+    let first = wait_for_some("continuation first turn", || {
+        rig.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|s| s.chat_id == topic_2_next && s.prompt.contains("continue billing"))
+            .cloned()
+    })
+    .await;
+    assert!(
+        first.prompt.contains("KEEP_BILLING_TAIL_MARKER"),
+        "expected recent turn tail in continuation first turn prompt: {}",
+        first.prompt
     );
 
     rig.core.shutdown().await;

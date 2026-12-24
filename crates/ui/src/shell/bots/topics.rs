@@ -320,15 +320,31 @@ pub(super) fn topic_executed_works<'a>(
     rows
 }
 
-/// The workspace settings' "New topic after" choices (`Bot.topics`), in
-/// minutes; 0 is never.
-pub(super) const IDLE_CHOICES: [(u32, &str); 5] = [
-    (120, "2 h"),
-    (360, "6 h"),
-    (720, "12 h"),
-    (1440, "24 h"),
-    (0, "Never"),
+/// The workspace settings' "Auto-archive idle topics" choices (`Bot.topics`),
+/// in minutes; 0 (Off) is the default so parallel topics stay open until
+/// archived by hand.
+pub(super) const IDLE_CHOICES: [(u32, &str); 4] = [
+    (0, "Off"),
+    (4_320, "3 d"),
+    (10_080, "7 d"),
+    (20_160, "14 d"),
 ];
+
+/// Human label for a saved `idle_minutes` value, including legacy custom
+/// values (e.g. `120 -> "2 h"`, `360 -> "6 h"`, `1440 -> "24 h"`) that are
+/// no longer in [`IDLE_CHOICES`].
+pub(super) fn format_idle_choice(minutes: u32) -> String {
+    if minutes == 0 {
+        return "Off".into();
+    }
+    if minutes >= 2_880 && minutes.is_multiple_of(1_440) {
+        return format!("{} d", minutes / 1_440);
+    }
+    if minutes.is_multiple_of(60) {
+        return format!("{} h", minutes / 60);
+    }
+    format!("{minutes} m")
+}
 
 /// What New topic sends (the engine-run command, docs/design/commands.md).
 pub(super) const NEW_TOPIC_COMMAND: &str = "/topic";
@@ -1762,11 +1778,17 @@ mod tests {
 
     #[test]
     fn idle_choices_include_the_default_and_never() {
+        assert_eq!(cypher_proto::DEFAULT_IDLE_MINUTES, 0);
         assert!(
             IDLE_CHOICES
                 .iter()
                 .any(|(m, _)| *m == cypher_proto::DEFAULT_IDLE_MINUTES)
         );
         assert!(IDLE_CHOICES.iter().any(|(m, _)| *m == 0));
+        assert_eq!(format_idle_choice(0), "Off");
+        assert_eq!(format_idle_choice(360), "6 h");
+        assert_eq!(format_idle_choice(1_440), "24 h");
+        assert_eq!(format_idle_choice(4_320), "3 d");
+        assert_eq!(format_idle_choice(90), "90 m");
     }
 }

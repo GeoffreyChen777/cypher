@@ -255,6 +255,30 @@ pub(super) fn is_open_workspace_topic(
             .any(|seg| seg.chat_id == chat_id)
 }
 
+/// When a focused or split parallel topic rolled over in-place (e.g. `Size`
+/// continuation), follow its closed segment's `next` chain to the live open
+/// successor so the user stays on the continuing topic.
+fn rolled_over_open_successor(
+    state: &crate::state::AppState,
+    bot_id: &str,
+    chat_id: &str,
+) -> Option<String> {
+    let mut cur = chat_id;
+    for _ in 0..8 {
+        let next = state
+            .bot_records
+            .segments
+            .iter()
+            .find(|s| s.bot_id == bot_id && !s.is_range() && s.chat_id == cur)
+            .and_then(|s| s.next.as_deref())?;
+        if is_open_workspace_topic(state, bot_id, next) {
+            return Some(next.to_string());
+        }
+        cur = next;
+    }
+    None
+}
+
 /// Whether `chat_id` waits on an answer: its own question or one in a
 /// subagent's child chat under it, however old its row
 /// ([`crate::state::AppState::plan_question_in`], docs/design/plan-asks.md).
@@ -534,6 +558,10 @@ impl Shell {
                         || self.chat_expected(focused))
                 {
                     focused.clone()
+                } else if let Some(next) =
+                    focused.and_then(|f| rolled_over_open_successor(state, &b.id, f))
+                {
+                    next
                 } else {
                     b.chat_id.clone()
                 }
@@ -668,17 +696,27 @@ impl Shell {
         let valid_beside = if self.botboard() {
             bot_id.and_then(|bot_id| {
                 let beside = self.board.beside_topic.as_deref()?;
-                if Some(beside) == primary_chat {
+                let state = self.state.read(cx);
+                let resolved = if is_open_workspace_topic(state, bot_id, beside) {
+                    beside.to_string()
+                } else {
+                    rolled_over_open_successor(state, bot_id, beside)?
+                };
+                if Some(resolved.as_str()) == primary_chat {
                     return None;
                 }
-                let state = self.state.read(cx);
-                let live = is_open_workspace_topic(state, bot_id, beside)
-                    && (state.chats.iter().any(|c| c.id == beside) || self.chat_expected(beside));
-                live.then(|| beside.to_string())
+                let live =
+                    state.chats.iter().any(|c| c.id == resolved) || self.chat_expected(&resolved);
+                live.then_some(resolved)
             })
         } else {
             None
         };
+        if let Some(ref resolved) = valid_beside
+            && self.board.beside_topic.as_deref() != Some(resolved.as_str())
+        {
+            self.board.beside_topic = Some(resolved.clone());
+        }
         if valid_beside.is_none() {
             if self.board.beside_topic.is_some() && !self.botboard() {
                 // Keep preference across Projects mode toggle; only hide slot.

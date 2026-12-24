@@ -46,6 +46,19 @@ extension AppModel {
             {
                 return focused
             }
+            // Follow an in-place Size rollover continuation (`segment.next`)
+            // when the focused parallel topic closed and opened a successor.
+            let segments = data.botRecords.segments.filter { $0.botId == bot.id }
+            var cur = focused
+            for _ in 0..<8 {
+                guard
+                    let next = segments.first(where: { !$0.isRange && $0.chatId == cur })?.next
+                else { break }
+                if openIds.contains(next), data.chat(id: next) != nil {
+                    return next
+                }
+                cur = next
+            }
         }
         return bot.chatId
     }
