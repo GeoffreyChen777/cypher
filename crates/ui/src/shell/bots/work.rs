@@ -906,9 +906,19 @@ impl Shell {
         let source_topic = {
             let state = self.state.read(cx);
             super::topics::topic_badge_for_chat(state, &work.bot_id, &work.chat_id)
-        };
+        }
+        .map(|topic_title| {
+            self.source_topic_label(
+                format!("bot-work-source-topic-{}", work.id),
+                &work.bot_id,
+                &work.chat_id,
+                topic_title,
+                theme,
+                cx,
+            )
+        });
         let subtitle: Option<AnyElement> = match (source_topic, place) {
-            (Some(topic_title), Some(place)) => Some(
+            (Some(topic_el), Some(place)) => Some(
                 div()
                     .flex_1()
                     .min_w_0()
@@ -916,24 +926,14 @@ impl Shell {
                     .flex_row()
                     .items_center()
                     .gap(px(6.0))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .child(SharedString::from(topic_title)),
-                    )
+                    .child(topic_el)
                     .child(div().flex_none().text_color(theme.text_faint).child("·"))
                     .child(place)
                     .into_any_element(),
             ),
-            (Some(topic_title), None) => Some(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(topic_title))
-                    .into_any_element(),
-            ),
+            (Some(topic_el), None) => {
+                Some(div().flex_1().min_w_0().child(topic_el).into_any_element())
+            }
             (None, Some(place)) => Some(place.into_any_element()),
             (None, None) => None,
         };

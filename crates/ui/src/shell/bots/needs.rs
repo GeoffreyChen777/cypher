@@ -1078,7 +1078,7 @@ impl Shell {
         let room = self.panel_width_in(window) - 2.0 * CARD_PAD;
         let now = Utc::now();
         let content = self.need_content(&item, room, theme, window, cx);
-        let head = self.need_head(&item, now, theme, cx);
+        let head = self.need_head(&bot.id, &item, now, theme, cx);
         let single_card = div()
             .flex_none()
             .rounded(px(PANEL_CORNER_RADIUS))
@@ -1205,7 +1205,7 @@ impl Shell {
             .into_iter()
             .map(|item| {
                 let content = self.need_content(&item, room, theme, window, cx);
-                let head = self.need_head(&item, now, theme, cx);
+                let head = self.need_head(&bot.id, &item, now, theme, cx);
                 card()
                     .p(px(CARD_PAD))
                     .pt(px(12.0))
@@ -1256,6 +1256,7 @@ impl Shell {
     /// session the way into it.
     fn need_head(
         &self,
+        bot_id: &str,
         item: &NeedItem,
         now: chrono::DateTime<Utc>,
         theme: &Theme,
@@ -1278,16 +1279,71 @@ impl Shell {
             }
             _ => None,
         };
-        let source_label = match item.topic.topic_title.as_deref() {
-            Some(topic_title)
-                if !topic_title.is_empty()
-                    && !item.source.is_empty()
-                    && item.source != topic_title =>
-            {
-                format!("{topic_title} · {}", item.source)
+        let source_el: AnyElement = match (
+            item.topic.topic_chat_id.as_deref(),
+            item.topic.topic_title.as_deref().filter(|t| !t.is_empty()),
+        ) {
+            (Some(topic_chat_id), Some(topic_title)) => {
+                let topic_el = self.source_topic_label(
+                    format!("bot-need-source-topic-{}", item.key),
+                    bot_id,
+                    topic_chat_id,
+                    topic_title.to_string(),
+                    theme,
+                    cx,
+                );
+                if !item.source.is_empty() && item.source != topic_title {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(topic_el)
+                        .child(div().flex_none().text_color(theme.text_faint).child("·"))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(item.source.clone())),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(topic_el)
+                        .into_any_element()
+                }
             }
-            Some(topic_title) if !topic_title.is_empty() => topic_title.to_string(),
-            _ => item.source.clone(),
+            (None, Some(topic_title)) => {
+                let label = if !item.source.is_empty() && item.source != topic_title {
+                    format!("{topic_title} · {}", item.source)
+                } else {
+                    topic_title.to_string()
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(label))
+                    .into_any_element()
+            }
+            _ => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(item.source.clone()))
+                .into_any_element(),
         };
         div()
             .h(px(22.0))
@@ -1301,15 +1357,7 @@ impl Shell {
                     .flex_none()
                     .text_color(item.ink(theme)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(source_label)),
-            )
+            .child(source_el)
             .children(
                 if item.waiting {
                     Some(WAITING_FOR_DEVICE.to_string())

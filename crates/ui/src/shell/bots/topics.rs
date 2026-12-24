@@ -379,6 +379,8 @@ impl Shell {
         let current_focused = self.focused_topic_chat(bot_id, cx);
         if self.board.beside_topic.as_deref() == Some(chat_id) {
             self.board.beside_topic = current_focused.filter(|prev| prev != chat_id);
+        } else if self.board.beside_parked.as_deref() == Some(chat_id) {
+            self.board.beside_parked = current_focused.filter(|prev| prev != chat_id);
         }
         self.board
             .focused_topics
@@ -540,6 +542,11 @@ impl Shell {
                             this.board.beside_topic = None;
                             this.board.beside_focused = false;
                         }
+                        if this.board.beside_parked.as_deref()
+                            == Some(reply.closed_chat_id.as_str())
+                        {
+                            this.board.beside_parked = None;
+                        }
                         if this
                             .board
                             .focused_topics
@@ -586,8 +593,9 @@ impl Shell {
         );
     }
 
-    /// Open `chat_id` in a clean 2-column split beside the focused topic (or
-    /// close the split if `chat_id` is already open beside).
+    /// Open `chat_id` in the right auxiliary slot beside the focused topic (or
+    /// close the split if `chat_id` is already open beside). Mutually exclusive
+    /// with the Detail Panel and Chat Dock.
     pub(in crate::shell) fn open_topic_beside(
         &mut self,
         bot_id: &str,
@@ -601,6 +609,14 @@ impl Shell {
         if self.focused_topic_chat(bot_id, cx).as_deref() == Some(chat_id) {
             return;
         }
+        self.board.beside_parked = None;
+        self.close_board_dock(cx);
+        if let Some(sid) = self.board.slot
+            && let Some(slot) = self.tiles.slots.get_mut(&sid)
+        {
+            slot.dock.tween = None;
+        }
+        self.close_panel_for_right_handoff(true, cx);
         self.board.beside_topic = Some(chat_id.to_string());
         self.board.beside_focused = false;
         self.sync_board(cx);
@@ -608,12 +624,78 @@ impl Shell {
 
     /// Close the 2-column beside split, keeping the focused topic intact.
     pub(in crate::shell) fn close_topic_beside(&mut self, cx: &mut Context<Self>) {
-        if self.board.beside_topic.is_none() && self.board.beside_slot.is_none() {
+        if self.board.beside_topic.is_none()
+            && self.board.beside_parked.is_none()
+            && self.board.beside_slot.is_none()
+        {
             return;
         }
         self.board.beside_topic = None;
+        self.board.beside_parked = None;
         self.board.beside_focused = false;
         self.sync_board(cx);
+    }
+
+    /// Quiet source-topic label for Detail Panel headers: plain muted text when
+    /// already focused on that topic (or when archived), or a subtle clickable
+    /// link that switches the left column to that open topic while keeping the
+    /// Detail Panel open on the right.
+    pub(super) fn source_topic_label(
+        &self,
+        id: impl Into<SharedString>,
+        bot_id: &str,
+        topic_chat_id: &str,
+        title: String,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_other_open = self.board_chat() != Some(topic_chat_id) && {
+            let state = self.state.read(cx);
+            super::is_open_workspace_topic(state, bot_id, topic_chat_id)
+        };
+        if !is_other_open {
+            return div()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(title))
+                .into_any_element();
+        }
+        let key: SharedString = id.into();
+        let selector = key.to_string();
+        let tip = SharedString::from(format!("Switch to {title}"));
+        let focus_bot = bot_id.to_string();
+        let focus_chat = topic_chat_id.to_string();
+        div()
+            .id(key.clone())
+            .debug_selector(move || selector.clone())
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0))
+            .cursor_pointer()
+            .text_color(motion::hover_blend(
+                key.as_ref(),
+                theme.text_muted,
+                theme.text,
+            ))
+            .on_hover(motion::hover_listener(key.to_string()))
+            .tooltip(move |_, cx| {
+                cx.new(|_| super::super::session::FindTooltip(tip.clone()))
+                    .into()
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.focus_workspace_topic_ui(&focus_bot, &focus_chat, cx);
+            }))
+            .child(div().min_w_0().truncate().child(SharedString::from(title)))
+            .child(
+                icon(icons::ARROW_RIGHT)
+                    .size(px(10.0))
+                    .flex_none()
+                    .opacity(0.65),
+            )
+            .into_any_element()
     }
 
     /// Mark a finished work item seen (`MarkBotWorkSeen`), collapsing it off

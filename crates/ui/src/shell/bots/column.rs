@@ -61,15 +61,23 @@ pub(in crate::shell) fn side_toggle(
 
 impl Shell {
     /// The workspace column on the Botboard (see the module docs): primary
-    /// topic card, optional clean 2-column beside split card (zero glowing
-    /// borders), and the right detail panel.
+    /// topic card plus ONE right auxiliary slot — either an open Beside Topic,
+    /// the Detail Panel, or the primary topic's Chat Dock (never both a Beside
+    /// Topic and a Detail Panel simultaneously).
     pub(in crate::shell) fn render_botboard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chat = self.render_board_chat(window, cx);
-        let beside = self.render_beside_topic_column(window, cx);
+        let beside = if self.board.panel.is_some()
+            || self.board.panel_last.is_some()
+            || self.board_dock_open()
+        {
+            None
+        } else {
+            self.render_beside_topic_column(window, cx)
+        };
         let panel = self.render_panel_column(window, cx);
         div()
             .id("botboard")
@@ -642,7 +650,10 @@ impl Shell {
             .min(room.max(crate::prefs::BOT_PANEL_MIN + PANEL_GAP))
     }
 
-    /// The chat's side panel button on the Botboard ([`side_toggle`]).
+    /// The chat's side panel button on the Botboard ([`side_toggle`]): shuts
+    /// whichever occupant currently holds the right auxiliary slot (Detail
+    /// Panel, Chat Dock, or Beside Topic — popping back to a parked Beside
+    /// Topic when closing Panel/Dock), else reopens the last right view.
     pub(in crate::shell) fn toggle_board_side(&mut self, sid: SlotId, cx: &mut Context<Self>) {
         let Some(slot) = self.tiles.slots.get(&sid) else {
             return;
@@ -650,19 +661,29 @@ impl Shell {
         let dock_open = slot.dock.open;
         let tabs = !self.dock_surface_rows(slot, cx).is_empty();
         let panel_open = self.board.panel.is_some();
-        match side_toggle(dock_open, panel_open, self.board.side, tabs) {
-            SideToggle::Close => {
-                if dock_open {
-                    self.toggle_dock(sid, cx);
-                }
-                self.close_panel(cx);
-            }
+        let beside_open = self.board.beside_topic.is_some();
+        if panel_open {
+            self.close_panel(cx);
+            return;
+        }
+        if dock_open {
+            self.toggle_dock(sid, cx);
+            return;
+        }
+        if beside_open {
+            self.close_topic_beside(cx);
+            return;
+        }
+        match side_toggle(false, false, self.board.side, tabs) {
+            SideToggle::Close => {}
             SideToggle::OpenDock => self.toggle_dock(sid, cx),
             SideToggle::OpenPanel => self.toggle_panel(cx),
         }
     }
 
-    /// Shut the Botboard chat's dock (the detail panel is opening).
+    /// Shut the Botboard chat's dock while another right-slot occupant (Detail
+    /// Panel or Beside Topic) is taking over, without restoring a parked beside
+    /// topic.
     pub(super) fn close_board_dock(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.board.slot else {
             return;
@@ -673,7 +694,7 @@ impl Shell {
             .get(&sid)
             .is_some_and(|slot| slot.dock.open)
         {
-            self.toggle_dock(sid, cx);
+            self.toggle_dock_inner(sid, false, cx);
         }
     }
 

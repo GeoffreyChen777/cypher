@@ -81,12 +81,20 @@ impl Shell {
         if self.board.panel.as_ref() == Some(&item) {
             return self.close_panel(cx);
         }
-        // The right side shows one thing: the chat's dock shuts.
+        // The right side is one auxiliary slot: shut the chat's dock and park
+        // any open beside topic (preserving its live slot & draft in `kept`).
         self.board.side = BoardSide::Panel;
         self.close_board_dock(cx);
+        let replaced_beside = self.park_beside_topic(cx);
         if self.board.panel.is_none() {
-            let from = self.eval_tween(self.board.panel_tween, 0.0);
-            self.board.panel_tween = Some(WidthTween::new(from, self.panel_span()));
+            if replaced_beside {
+                // Right slot was already occupied by the beside topic: swap in
+                // place so the primary topic doesn't bounce in width.
+                self.board.panel_tween = None;
+            } else {
+                let from = self.eval_tween(self.board.panel_tween, 0.0);
+                self.board.panel_tween = Some(WidthTween::new(from, self.panel_span()));
+            }
         }
         self.board.panel = Some(item);
         self.board.panel_last = None;
@@ -183,22 +191,46 @@ impl Shell {
         self.dismiss_hidden_comment_ui(cx);
     }
 
-    /// Slide the panel shut, its content kept until the tween ends.
+    /// Slide the panel shut, restoring any parked beside topic cleanly when
+    /// one was temporarily covered by the panel.
     pub(in crate::shell) fn close_panel(&mut self, cx: &mut Context<Self>) {
+        self.close_panel_inner(true, false, cx);
+    }
+
+    /// Close the panel while another occupant (Chat Dock or Beside Topic) is
+    /// taking over the right auxiliary slot, without popping `beside_parked`.
+    pub(in crate::shell) fn close_panel_for_right_handoff(
+        &mut self,
+        immediate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_panel_inner(false, immediate, cx);
+    }
+
+    fn close_panel_inner(&mut self, restore_beside: bool, immediate: bool, cx: &mut Context<Self>) {
         let Some(item) = self.board.panel.take() else {
             return;
         };
-        let from = self.eval_tween(self.board.panel_tween, self.panel_span());
-        self.board.panel_tween = Some(WidthTween::new(from, 0.0));
         self.board.needs_decided = false;
         self.board.needs_follow_up = None;
         // A form shut is a form dropped: the button does not bring it back.
         self.board.panel_recent =
             (!matches!(item, PanelItem::NewRoutine | PanelItem::Invite)).then(|| item.clone());
-        self.board.panel_last = Some(item);
         // The page keeps the text it has for the slide; nothing follows it.
         if let Some(watch) = self.board.plan_body.as_mut() {
             watch.stop();
+        }
+        let restored_beside = restore_beside && self.restore_parked_beside(cx);
+        if immediate || restored_beside {
+            // Direct swap in the single right slot: avoid a 3-column flash
+            // while the panel would otherwise slide out.
+            self.board.panel_tween = None;
+            self.board.panel_last = None;
+            self.drop_panel_extras();
+        } else {
+            let from = self.eval_tween(self.board.panel_tween, self.panel_span());
+            self.board.panel_tween = Some(WidthTween::new(from, 0.0));
+            self.board.panel_last = Some(item);
         }
         // A live session's slot stays for the slide; the rest goes now.
         self.sync_panel_session(cx);

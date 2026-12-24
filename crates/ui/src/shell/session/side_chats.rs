@@ -254,7 +254,13 @@ impl Shell {
         self.set_dock_active(sid, DockSurface::SideChat(id), cx);
         // Opening a side chat implies the dock is showing it — at its NORMAL
         // width (never a takeover/expanded dock: the conversation stays
-        // visible beside the side chat).
+        // visible beside the side chat). On the Botboard it takes the single
+        // right auxiliary slot.
+        if self.board.slot == Some(sid) {
+            self.board.side = super::super::bots::BoardSide::Dock;
+            self.park_beside_topic(cx);
+            self.close_panel_for_right_handoff(false, cx);
+        }
         if let Some(slot) = self.tiles.slots.get_mut(&sid) {
             slot.dock.expanded = false;
             slot.dock.open = true;

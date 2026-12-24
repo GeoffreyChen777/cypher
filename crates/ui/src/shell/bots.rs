@@ -59,8 +59,14 @@ pub(super) struct BoardUi {
     /// so the tile tree neither renders nor disposes it. Created on the
     /// first visit and kept through Projects mode.
     pub(super) slot: Option<SlotId>,
-    /// Optional 2-column split: a second open topic shown beside [`Self::slot`].
+    /// Optional 2-column split: a second open topic shown in the right
+    /// auxiliary slot beside [`Self::slot`] (mutually exclusive with the
+    /// detail panel and chat dock).
     pub(super) beside_topic: Option<String>,
+    /// Beside topic parked while a Detail Panel or Chat Dock temporarily takes
+    /// the single right auxiliary slot; restored cleanly when that panel/dock
+    /// closes (its live slot & draft stay alive in [`Self::kept`]).
+    pub(super) beside_parked: Option<String>,
     pub(super) beside_slot: Option<SlotId>,
     /// Whether keyboard actions target [`Self::beside_slot`] while split is open.
     pub(super) beside_focused: bool,
@@ -586,6 +592,7 @@ impl Shell {
         if current != self.settings.botboard_bot {
             self.settings.botboard_bot = current.clone();
             self.board.beside_topic = None;
+            self.board.beside_parked = None;
             self.board.beside_focused = false;
             self.close_panel_now(cx);
             self.schedule_save(cx);
@@ -686,6 +693,56 @@ impl Shell {
         cx.notify();
     }
 
+    /// Whether the Botboard primary topic's dock (Files / Git / side chats) is
+    /// currently occupying the right auxiliary slot.
+    pub(super) fn board_dock_open(&self) -> bool {
+        self.board
+            .slot
+            .and_then(|sid| self.tiles.slots.get(&sid))
+            .is_some_and(|slot| slot.dock.open)
+    }
+
+    /// Park any active beside topic when a Detail Panel or Chat Dock takes the
+    /// single right auxiliary slot, stashing its live slot into `kept` so its
+    /// draft and scroll offset stay intact. Returns whether a beside topic was
+    /// visibly open and just parked.
+    pub(super) fn park_beside_topic(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_beside = self.board.beside_topic.is_some() || self.board.beside_slot.is_some();
+        if let Some(chat_id) = self.board.beside_topic.take() {
+            self.board.beside_parked = Some(chat_id);
+        }
+        self.board.beside_focused = false;
+        if let Some(sid) = self.board.beside_slot.take() {
+            self.stash_board_slot(sid, cx);
+        }
+        had_beside
+    }
+
+    /// Restore a previously parked beside topic when the Detail Panel or Chat
+    /// Dock releases the right auxiliary slot. Returns whether a beside topic
+    /// is now visibly open in the right slot.
+    pub(super) fn restore_parked_beside(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.board.panel.is_some() || self.board_dock_open() {
+            return false;
+        }
+        let Some(parked) = self.board.beside_parked.take() else {
+            return false;
+        };
+        self.board.beside_topic = Some(parked);
+        self.board.beside_focused = false;
+        let bot_id = self.settings.botboard_bot.clone();
+        let primary = self.board_chat().map(str::to_string);
+        self.sync_beside_slot(bot_id.as_deref(), primary.as_deref(), cx);
+        self.sync_follow(cx);
+        if self.board.beside_topic.is_some() {
+            self.board.panel_last = None;
+            self.board.panel_tween = None;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Keep the optional 2-column split slot in step with `board.beside_topic`.
     fn sync_beside_slot(
         &mut self,
@@ -693,6 +750,24 @@ impl Shell {
         primary_chat: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        // Keep a parked beside topic healthy across rollovers or remote
+        // archives while a Detail Panel or Chat Dock owns the right slot.
+        if let (Some(bot_id), Some(parked)) = (bot_id, self.board.beside_parked.clone()) {
+            let state = self.state.read(cx);
+            if is_open_workspace_topic(state, bot_id, &parked) {
+                // Still open.
+            } else if let Some(next) = rolled_over_open_successor(state, bot_id, &parked) {
+                self.board.beside_parked = Some(next);
+            } else if !self.chat_expected(&parked) {
+                self.board.beside_parked = None;
+            }
+        }
+        // Single right auxiliary slot: never keep a beside slot live alongside
+        // an open Detail Panel or Chat Dock.
+        if self.board.panel.is_some() || self.board_dock_open() {
+            self.park_beside_topic(cx);
+            return;
+        }
         let valid_beside = if self.botboard() {
             bot_id.and_then(|bot_id| {
                 let beside = self.board.beside_topic.as_deref()?;
@@ -799,6 +874,7 @@ impl Shell {
             .is_some_and(|slot| slot.dock.open)
         {
             self.board.side = BoardSide::Dock;
+            self.park_beside_topic(cx);
             if self.board.panel.is_some() {
                 self.close_panel_now(cx);
             }

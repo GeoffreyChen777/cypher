@@ -5766,3 +5766,186 @@ fn topics_header_collapses_has_no_count_and_icon_only_new_button(cx: &mut gpui::
         "Topics rows should expand again when clicking the Topics header"
     );
 }
+
+/// Beside Topic, Detail Panel, and Chat Dock share one single right auxiliary
+/// slot: opening a Detail Panel or Chat Dock parks the Beside Topic (keeping
+/// its live slot and composer draft intact) and restores it when closed;
+/// opening a Beside Topic shuts an open Detail Panel; and clicking a non-focused
+/// source-topic link in a Detail Panel header switches the left column cleanly.
+#[gpui::test]
+fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use cypher_proto::WorkState;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic One", None),
+                parallel_segment("t2", 2, "open", "Topic Two", None),
+                parallel_segment("t3", 3, "open", "Topic Three", None),
+            ],
+            work: vec![parallel_work(
+                "w-t3",
+                "t3",
+                "Audit cache",
+                WorkState::Done,
+                Some(9_000),
+                None,
+            )],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let sid = shell.read_with(vcx, |s, _| s.board.slot.unwrap());
+
+    // 1. Open Topic Two beside Topic One, and type an unsent draft in Topic Two.
+    shell.update(vcx, |shell, cx| {
+        shell.open_topic_beside("bob", "t2", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    let beside_composer = shell.read_with(vcx, |s, _| {
+        s.tiles.slots[&s.board.beside_slot.unwrap()]
+            .composer
+            .clone()
+    });
+    beside_composer.update(vcx, |c, cx| {
+        c.seed_draft("t2", "unsent beside draft".into(), cx)
+    });
+
+    // 2. Opening a Detail Panel parks Topic Two instead of showing 3 canvas panes.
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w-t3".into()), cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("botboard-beside").is_none(),
+        "Beside Topic must not stay visible alongside the Detail Panel"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-t3".into())));
+        assert_eq!(s.board.beside_topic, None);
+        assert_eq!(s.board.beside_parked.as_deref(), Some("t2"));
+    });
+
+    // 3. The Detail Panel's source-topic link for non-focused Topic Three
+    //    switches the left primary column to Topic Three while keeping the panel open.
+    let src_bounds = vcx
+        .debug_bounds("bot-work-source-topic-w-t3")
+        .expect("clickable source-topic link for non-focused Topic Three");
+    vcx.simulate_click(src_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t3"));
+    assert!(
+        vcx.debug_bounds("bot-work-source-topic-w-t3").is_none(),
+        "once Topic Three is focused on the left, its source label is plain text"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-t3".into())));
+        assert_eq!(s.board.beside_parked.as_deref(), Some("t2"));
+    });
+
+    // 4. Closing the Detail Panel (via Esc / close_panel) restores Topic Two
+    //    into the right slot with its unsent draft preserved.
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.close_panel_on_escape(cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("botboard-beside").is_some(),
+        "closing the Detail Panel restores the parked Beside Topic"
+    );
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.board.panel, None);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+        assert_eq!(s.board.beside_parked, None);
+        let c = &s.tiles.slots[&s.board.beside_slot.unwrap()].composer;
+        assert_eq!(c.read(cx).current_draft(cx), "unsent beside draft");
+    });
+
+    // 5. Opening the Chat Dock parks Topic Two, and closing the Dock restores it.
+    let sid_t3 = shell.read_with(vcx, |s, _| s.board.slot.unwrap());
+    shell.update(vcx, |shell, cx| {
+        shell.toggle_dock(sid_t3, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_none());
+    shell.read_with(vcx, |s, _| {
+        assert!(s.board_dock_open());
+        assert_eq!(s.board.beside_parked.as_deref(), Some("t2"));
+    });
+
+    shell.update(vcx, |shell, cx| {
+        shell.toggle_board_side(sid_t3, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.board_dock_open());
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+    });
+
+    // 6. Pressing the rail side-panel button while Beside is open closes Beside.
+    shell.update(vcx, |shell, cx| {
+        shell.toggle_board_side(sid_t3, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_none());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.beside_topic, None);
+        assert_eq!(s.board.beside_parked, None);
+        assert_eq!(s.board.panel, None);
+    });
+
+    // 7. Opening a Beside Topic while a Detail Panel is open shuts the Detail Panel.
+    let _ = sid;
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::Activity, cx);
+        shell.open_topic_beside("bob", "t1", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, None);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t1"));
+    });
+}

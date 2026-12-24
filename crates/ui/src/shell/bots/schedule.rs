@@ -784,16 +784,38 @@ impl Shell {
             model.as_deref(),
         );
         let subtitle: Option<AnyElement> = match (&scoped_topic, !line.is_empty()) {
-            (Some((_, topic_title)), _) => Some(
+            (Some((tid, topic_title)), false) => Some(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(if line.is_empty() {
-                        format!("Scoped to {topic_title}")
-                    } else {
-                        format!("{topic_title} · {line}")
-                    }))
+                    .child(self.source_topic_label(
+                        format!("bot-routine-source-topic-{id}"),
+                        &bot.id,
+                        tid,
+                        topic_title.clone(),
+                        theme,
+                        cx,
+                    ))
+                    .into_any_element(),
+            ),
+            (Some((tid, topic_title)), true) => Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.source_topic_label(
+                        format!("bot-routine-source-topic-{id}"),
+                        &bot.id,
+                        tid,
+                        topic_title.clone(),
+                        theme,
+                        cx,
+                    ))
+                    .child(div().flex_none().text_color(theme.text_faint).child("·"))
+                    .child(div().min_w_0().truncate().child(SharedString::from(line)))
                     .into_any_element(),
             ),
             (None, true) => Some(

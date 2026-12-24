@@ -467,6 +467,15 @@ impl Shell {
     /// close button. Not gated on git: the dock is a surface HOST, and only
     /// the Git surface rows check git.
     pub(super) fn toggle_dock(&mut self, sid: SlotId, cx: &mut Context<Self>) {
+        self.toggle_dock_inner(sid, true, cx);
+    }
+
+    pub(super) fn toggle_dock_inner(
+        &mut self,
+        sid: SlotId,
+        restore_beside: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(slot) = self.tiles.slots.get(&sid) else {
             return;
         };
@@ -484,11 +493,13 @@ impl Shell {
             DockSurface::Diff(id) => slot.diffs.get(&id).cloned(),
             _ => None,
         };
-        // The Botboard's right side shows one thing: the chat's dock opening
-        // shuts the detail panel.
+        // The Botboard's right side is one auxiliary slot: the chat's dock
+        // opening shuts the detail panel and parks any open beside topic.
+        let mut swapped_beside = false;
         if open && self.board.slot == Some(sid) {
             self.board.side = super::bots::BoardSide::Dock;
-            self.close_panel(cx);
+            swapped_beside = self.park_beside_topic(cx);
+            self.close_panel_for_right_handoff(false, cx);
         }
         if let Some(slot) = self.tiles.slots.get_mut(&sid) {
             slot.dock.open = open;
@@ -497,6 +508,9 @@ impl Shell {
                 // bleed with the conversation gone read as a broken chat.
                 slot.dock.expanded = false;
             }
+        }
+        if !open && restore_beside && self.board.slot == Some(sid) {
+            swapped_beside = self.restore_parked_beside(cx);
         }
         if let Some(changes) = diff {
             if open {
@@ -511,7 +525,11 @@ impl Shell {
         if let Some(slot) = self.tiles.slots.get(&sid) {
             let to = self.dock_target(slot);
             if let Some(slot) = self.tiles.slots.get_mut(&sid) {
-                slot.dock.tween = Some(WidthTween::new(from, to));
+                slot.dock.tween = if swapped_beside {
+                    None
+                } else {
+                    Some(WidthTween::new(from, to))
+                };
             }
         }
         self.remember_slot_docks(sid, cx);
@@ -1856,10 +1874,11 @@ impl Shell {
         let bot_chat = self.slot_is_hidden_bot_thread(sid, cx);
         // No dock on the new-session canvas (nothing to host yet).
         let has_dock = slot.tab.chat_id().is_some() && !bot_chat;
-        // The Botboard's chat: its side panel button stands for the right
-        // side, the board's detail panel included.
+        // The Botboard's chat: its side panel button stands for the single
+        // right auxiliary slot (dock, detail panel, or beside topic).
         let board = self.board.slot == Some(sid);
-        let side_open = dock_open || (board && self.board.panel.is_some());
+        let side_open = dock_open
+            || (board && (self.board.panel.is_some() || self.board.beside_topic.is_some()));
         let terminal_open = slot.terminal_open;
         let group = self.workspace.find(&slot.tab).map(|(group, _)| group);
         let zoomed = group.is_some() && self.workspace.zoomed() == group;
