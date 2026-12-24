@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
@@ -35,7 +35,22 @@ const landstrip = createRequire(join(modules, "@landstrip", "landstrip", "packag
 const doctor = spawnSync(landstrip, ["doctor"], { encoding: "utf8" });
 const sandboxed = doctor.status === 0 && doctor.stdout.includes('"ok":true');
 
-const scratch = realpathSync(mkdtempSync(join(process.env.CYPHER_STAGED_SCRATCH || tmpdir(), "cypher-pi-worker-e2e-")));
+// Not under the temp directory: every sandboxed command may write /tmp, so
+// `externalFile` must live outside `tempDirs()` on both macOS and Linux.
+// `scripts/package-pi-runtime.sh` passes `CYPHER_STAGED_SCRATCH="$OUT_DIR"`;
+// run by hand, default to `<repo>/target` (writable in sandboxes) with a
+// `homedir()` fallback.
+const scratchBase = (() => {
+  if (process.env.CYPHER_STAGED_SCRATCH) return process.env.CYPHER_STAGED_SCRATCH;
+  const targetDir = join(repoRoot, "target");
+  try {
+    mkdirSync(targetDir, { recursive: true });
+    return targetDir;
+  } catch {
+    return homedir();
+  }
+})();
+const scratch = realpathSync(mkdtempSync(join(scratchBase, ".cypher-pi-worker-e2e-")));
 after(() => rmSync(scratch, { recursive: true, force: true }));
 
 const home = join(scratch, "home");
@@ -50,6 +65,10 @@ mkdirSync(agentDir, { recursive: true });
 mkdirSync(sessionDir, { recursive: true });
 writeFileSync(join(dirA, "a.txt"), "alpha-initial\n");
 writeFileSync(join(dirB, "b.txt"), "beta-initial\n");
+// Give each workspace its own git root so `discoverRoots` never walks up into
+// the enclosing repo when `scratch` lives under `target/` / `CYPHER_STAGED_SCRATCH`.
+spawnSync("git", ["init", "-q", dirA]);
+spawnSync("git", ["init", "-q", dirB]);
 writeFileSync(join(agentDir, "permissions.json"), JSON.stringify({ enabled: true }));
 writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ packages: [] }));
 
@@ -334,6 +353,9 @@ test("concurrent 2-session isolation in ONE real pi-worker (cwd, chatId, level, 
     assert.equal(readFileSync(join(dirA, "written-a.txt"), "utf8"), "from-A\n");
     assert.equal(readFileSync(join(dirA, "a.txt"), "utf8"), "alpha-patched\n");
     assert.equal(readFileSync(externalFile, "utf8"), "granted-to-A\n");
+    if (sandboxed) {
+      assert.ok(dialogs["iso-A"].length >= 1, "Session A should have prompted on externalFile before receiving chat grant");
+    }
 
     // Session B (read-only) did NOT write blocked-b.txt (when Landstrip sandbox is available).
     const dialogsBBeforeTurn2 = dialogs["iso-B"].length;

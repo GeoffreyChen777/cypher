@@ -275,7 +275,7 @@ PI_PACKAGE_DIR="$STAGE/pi" \
 CYPHER_PI_RUNTIME_STAGE="$STAGE" \
   "$STAGE/bin/node" --test "$SPEC/model-service.staged.test.mjs"
 "$STAGE/bin/node" --test "$SPEC/pi-worker.test.mjs"
-CYPHER_PI_RUNTIME_STAGE="$STAGE" \
+CYPHER_PI_RUNTIME_STAGE="$STAGE" CYPHER_STAGED_SCRATCH="$OUT_DIR" \
   "$STAGE/bin/node" --test "$SPEC/pi-worker.staged.test.mjs"
 # Subagents on the shared Cypher tool (docs/design/runtimes.md §6.4, §15.15): the
 # tool, its host, the board, the outbox and the messaging channel against a fake
