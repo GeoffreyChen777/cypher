@@ -26,6 +26,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import type { CypherTool, ToolCall, ToolResult } from "./tool.ts";
+import { sessionEnv } from "../session-context.ts";
 
 /** What the handler needs from the chat: its dialogs, whether it has any, the agent dir of `ask-user.json`. */
 export interface AskUserChat {
@@ -35,6 +36,8 @@ export interface AskUserChat {
   hasUI?: boolean;
   /** Where `ask-user.json` is read; default `PI_CODING_AGENT_DIR`, else `~/.pi/agent` (pi-ask-user's rule). */
   agentDir?: string;
+  /** Per-session environment overrides (`PI_ASK_USER_ALLOW_COMMENT`, `PI_CODING_AGENT_DIR`). */
+  env?: NodeJS.ProcessEnv;
 }
 
 const OPTION_SCHEMA = {
@@ -137,6 +140,7 @@ export function askUserTool(): CypherTool<AskParams, AskUserChat> {
       return askUserDialogs(args ?? {}, chat.dialogs(call.toolUseId), call.signal, {
         hasUI: chat.hasUI ?? true,
         agentDir: chat.agentDir,
+        env: chat.env,
         progress: call.progress,
       });
     },
@@ -396,7 +400,7 @@ function settingsAllowComment(agentDir: string): boolean | undefined {
 }
 
 /** The `allowComment` preference: the call's, else PI_ASK_USER_ALLOW_COMMENT, else `ask-user.json`, else off. */
-export function allowCommentPreference(param: unknown, env: NodeJS.ProcessEnv = process.env, agentDir?: string): boolean {
+export function allowCommentPreference(param: unknown, env: NodeJS.ProcessEnv = sessionEnv(), agentDir?: string): boolean {
   if (typeof param === "boolean") return param;
   const fromEnv = parseBooleanPreference(env.PI_ASK_USER_ALLOW_COMMENT);
   if (fromEnv !== undefined) return fromEnv;
@@ -422,7 +426,7 @@ const WAITING = "Waiting for user input...";
 export async function askUserDialogs(params: AskParams, ui: DialogUi, signal: AbortSignal | undefined, options: AskOptions = {}): Promise<ToolResult> {
   const text = (value: string, details: unknown): ToolResult => ({ content: [{ type: "text", text: value }], details });
   const hasUI = options.hasUI ?? true;
-  const allowComment = () => allowCommentPreference(params.allowComment, options.env ?? process.env, options.agentDir);
+  const allowComment = () => allowCommentPreference(params.allowComment, options.env ?? sessionEnv(), options.agentDir);
   if (params.questions != null) {
     if (signal?.aborted) return text("Cancelled", { kind: "batch", questions: [], answers: [], cancelled: true });
     const questions = normalizeBatchQuestions(params);

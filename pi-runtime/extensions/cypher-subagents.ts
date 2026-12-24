@@ -30,6 +30,7 @@ import { piStatusSink } from "../tools/subagent-status.ts";
 import { hasResultDelivery, BACKGROUND_EVENT_TYPE } from "../tools/subagent-tasks.ts";
 import { bundledAgentsDir, delegationSection, discoverAgents, isChildRun, SUBAGENT_COMMANDS, subagents, SUBAGENT_THINKING_LEVELS, updateAgentConfig } from "../tools/subagent.ts";
 import type { CommandReply, SubagentContext } from "../tools/subagent.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 type ModelContext = Pick<ExtensionContext, "model" | "modelRegistry"> & { scopedModels?: ReadonlyArray<{ model?: { provider?: string; id?: string } }> };
 
@@ -56,19 +57,24 @@ function contextOf(ctx: ExtensionContext): SubagentContext {
   };
 }
 
-export const agentDirs = () => [bundledAgentsDir(), join(getAgentDir(), "agents")];
+export const agentDirs = () => [bundledAgentsDir(), join(currentSessionContext()?.agentDir ?? getAgentDir(), "agents")];
 
 export default function cypherSubagents(pi: ExtensionAPI): void {
-  if (isChildRun()) {
-    registerPiTools(pi, childMessagingTools(), () => undefined);
+  const sessionCtx = currentSessionContext();
+  const env = sessionEnv(sessionCtx);
+  const dirs = () => [bundledAgentsDir(), join(sessionCtx?.agentDir ?? getAgentDir(), "agents")];
+  if (isChildRun(env)) {
+    registerPiTools(pi, childMessagingTools(env), () => undefined);
     return;
   }
 
   let session: ExtensionContext | undefined;
   const branch = () => (session?.sessionManager?.getBranch?.() ?? []) as readonly unknown[];
   const feature = subagents({
-    agentDirs,
+    env,
+    agentDirs: dirs,
     context: (chat) => chat as SubagentContext,
+    ...(sessionCtx ? { onBackgroundActivity: (active) => sessionCtx.setBackgroundActivity("subagents", active) } : {}),
     // A finished background run's message: a steer into a running turn, a turn of its own when idle.
     deliver: (_text, message) => {
       pi.sendMessage({ customType: BACKGROUND_EVENT_TYPE, content: message.text, display: true, details: message.details }, { triggerTurn: true, deliverAs: "steer" });
@@ -130,7 +136,7 @@ export default function cypherSubagents(pi: ExtensionAPI): void {
   pi.registerCommand("subagent-config", {
     description: describe("subagent-config"),
     handler: async (_args, ctx) => {
-      const agents = discoverAgents(agentDirs());
+      const agents = discoverAgents(dirs());
       if (agents.length === 0) {
         ctx.ui.notify("No subagents found", "info");
         return;
@@ -142,7 +148,7 @@ export default function cypherSubagents(pi: ExtensionAPI): void {
       if (field === "thinking") {
         const level = await ctx.ui.select(`Thinking level for ${agentName}:`, [...SUBAGENT_THINKING_LEVELS]);
         if (!level) return;
-        if (!updateAgentConfig(agentDirs(), agentName, "thinking", level)) {
+        if (!updateAgentConfig(dirs(), agentName, "thinking", level)) {
           ctx.ui.notify(`No built-in agent named "${agentName}"`, "warning");
           return;
         }
@@ -155,7 +161,7 @@ export default function cypherSubagents(pi: ExtensionAPI): void {
         }
         const model = await ctx.ui.select(`Model for ${agentName}:`, choices);
         if (!model) return;
-        if (!updateAgentConfig(agentDirs(), agentName, "model", model)) {
+        if (!updateAgentConfig(dirs(), agentName, "model", model)) {
           ctx.ui.notify(`No built-in agent named "${agentName}"`, "warning");
           return;
         }

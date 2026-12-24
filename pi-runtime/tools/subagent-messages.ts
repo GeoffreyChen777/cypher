@@ -18,6 +18,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 
 import type { CypherTool, ToolResult } from "./tool.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 // ============================================================================
 // Generic messaging system (no identity concept at the bottom layer)
@@ -329,26 +330,30 @@ interface ClientMeta {
 	childIndex: number;
 }
 
-function readClientMeta(): ClientMeta | undefined {
-	const root = process.env[ENV_CHANNEL_ROOT]?.trim();
-	const runId = process.env[ENV_RUN_ID]?.trim();
-	const agent = process.env[ENV_AGENT]?.trim();
-	const rawIndex = process.env[ENV_CHILD_INDEX]?.trim();
+function readClientMeta(env: NodeJS.ProcessEnv = sessionEnv()): ClientMeta | undefined {
+	const root = env[ENV_CHANNEL_ROOT]?.trim();
+	const runId = env[ENV_RUN_ID]?.trim();
+	const agent = env[ENV_AGENT]?.trim();
+	const rawIndex = env[ENV_CHILD_INDEX]?.trim();
 	if (!root || !runId || !agent || rawIndex === undefined || !/^\d+$/.test(rawIndex)) return undefined;
 	return { root, runId, agent, childIndex: Number(rawIndex) };
 }
 
 // Message ids with a live local reply waiter. `read_inbox` must not consume
 // reply files out from under a concurrent send_message(wait=true) call.
-const activeReplyWaits = new Set<string>();
+const standaloneReplyWaits = new Set<string>();
+function activeReplyWaits(): Set<string> {
+	return currentSessionContext()?.activeReplyWaits ?? standaloneReplyWaits;
+}
 
 function waitForReply(dir: string, messageId: string, deadline: number, signal?: AbortSignal): Promise<string> {
 	return new Promise((resolve, reject) => {
-		activeReplyWaits.add(messageId);
+		const waits = activeReplyWaits();
+		waits.add(messageId);
 		const file = replyPath(dir, messageId);
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const cleanup = () => {
-			activeReplyWaits.delete(messageId);
+			waits.delete(messageId);
 			if (timer) clearTimeout(timer);
 		};
 		const tick = () => {
@@ -392,8 +397,9 @@ async function sendMessageInternal(
 	wait: boolean,
 	timeoutMs: number,
 	signal?: AbortSignal,
+	env?: NodeJS.ProcessEnv,
 ): Promise<{ messageId: string; reply?: string }> {
-	const meta = readClientMeta();
+	const meta = readClientMeta(env);
 	if (!meta) throw new Error("Message channel is not available.");
 	hardenChannelRoot(meta.root);
 	const dir = channelDir(meta.root, meta.runId, meta.agent, meta.childIndex);
@@ -587,7 +593,8 @@ export function sweepMessageRoots(base: string, now = Date.now()): void {
 }
 
 /** The messaging tools of a child (subagent): `send_message`, `read_inbox`, `reply_message`. */
-export function childMessagingTools(): CypherTool[] {
+export function childMessagingTools(env?: NodeJS.ProcessEnv): CypherTool[] {
+	const resolveEnv = () => env ?? sessionEnv();
 	return [
 		{
 			name: TOOL_SEND,
@@ -612,6 +619,7 @@ export function childMessagingTools(): CypherTool[] {
 						params.wait !== false,
 						timeoutMs,
 						signal,
+						resolveEnv(),
 					);
 					if (reply !== undefined) {
 						return textResult(`Reply from ${params.to}:\n${reply}`);
@@ -628,7 +636,7 @@ export function childMessagingTools(): CypherTool[] {
 			description: "Read messages that others sent you.",
 			parameters: {"type":"object","properties":{}},
 			async handler() {
-				const meta = readClientMeta();
+				const meta = readClientMeta(resolveEnv());
 				if (!meta) return textResult("Message channel is not available.");
 				try {
 					return textResult(readInbox(meta));
@@ -643,7 +651,7 @@ export function childMessagingTools(): CypherTool[] {
 			description: "Reply to a received message (message_id comes from the received message).",
 			parameters: {"type":"object","required":["message_id","content"],"properties":{"message_id":{"type":"string","description":"The message id to reply to"},"content":{"type":"string","description":"Reply content"}}},
 			async handler(params: { message_id: string; content: string }) {
-				const meta = readClientMeta();
+				const meta = readClientMeta(resolveEnv());
 				if (!meta) return textResult("Message channel is not available.");
 				try {
 					hardenChannelRoot(meta.root);
@@ -683,7 +691,7 @@ function readInbox(meta: ClientMeta): string {
 		if (!f.endsWith(".json")) continue;
 		const id = f.slice(0, -".json".length);
 		// A live wait owns this reply; let waitForReply consume it.
-		if (activeReplyWaits.has(id)) continue;
+		if (activeReplyWaits().has(id)) continue;
 		const file = path.join(repliesDir, f);
 		try {
 			const reply = JSON.parse(fs.readFileSync(file, "utf-8")) as MessageReply;

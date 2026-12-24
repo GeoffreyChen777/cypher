@@ -17,6 +17,7 @@
 import { pathToFileURL } from "node:url";
 
 import type { CypherTool, ToolResult } from "./tool.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 /** pi-goal's limits (`src/tools.ts`, `src/runtime.ts`, `src/wait.ts`). */
 export const MAX_GOAL_ID_LENGTH = 128;
@@ -34,7 +35,10 @@ export const STOP_NOTE = "Stop working on this goal now: end your turn without f
 
 const CALL_TIMEOUT_MS = 30_000;
 
-type EngineClient = { call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<any> };
+type EngineClient = {
+  call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<any>;
+  close?(): void;
+};
 
 export interface GoalToolOptions {
   /** Pi: an accepted call ends the turn (`terminate: true`). Claude: the result says so instead. */
@@ -105,29 +109,38 @@ export const GOAL_TOOL_DEFINITIONS = [
   },
 ] as const;
 
-let connecting: Promise<EngineClient> | undefined;
-
-function engineFromEnv(env: NodeJS.ProcessEnv): () => Promise<EngineClient> {
-  return () => {
-    connecting ??= (async () => {
-      const module = env.CYPHER_ENGINE_CLIENT_MODULE;
-      if (!module) throw new Error("the Cypher engine is not reachable from this run");
-      const { connectEngine } = await import(pathToFileURL(module).href);
-      return (await connectEngine(env.CYPHER_ENGINE_SOCKET ? { socketPath: env.CYPHER_ENGINE_SOCKET } : {})) as EngineClient;
-    })().catch((error) => {
-      connecting = undefined;
-      throw error;
-    });
-    return connecting;
-  };
-}
-
+const resetters = new Set<() => void>();
 const text = (value: string): ToolResult => ({ content: [{ type: "text", text: value }] });
 
 /** The goal tools for one runtime's adapter. */
 export function goalTools(options: GoalToolOptions): CypherTool<Record<string, unknown>, unknown>[] {
-  const env = options.env ?? process.env;
-  const engine = options.engine ?? engineFromEnv(env);
+  const sessionCtx = currentSessionContext();
+  const env = options.env ?? sessionEnv(sessionCtx);
+  let connecting: Promise<EngineClient> | undefined;
+  const reset = () => {
+    const pending = connecting;
+    connecting = undefined;
+    void pending?.then((client) => client.close?.(), () => {});
+  };
+  resetters.add(reset);
+  sessionCtx?.onClose(() => {
+    resetters.delete(reset);
+    reset();
+  });
+  const engine =
+    options.engine ??
+    (() => {
+      connecting ??= (async () => {
+        const module = env.CYPHER_ENGINE_CLIENT_MODULE;
+        if (!module) throw new Error("the Cypher engine is not reachable from this run");
+        const { connectEngine } = await import(pathToFileURL(module).href);
+        return (await connectEngine(env.CYPHER_ENGINE_SOCKET ? { socketPath: env.CYPHER_ENGINE_SOCKET } : {})) as EngineClient;
+      })().catch((error) => {
+        connecting = undefined;
+        throw error;
+      });
+      return connecting;
+    });
   return GOAL_TOOL_DEFINITIONS.map((definition) => ({
     name: definition.name,
     label: definition.label,
@@ -157,5 +170,5 @@ export function goalTools(options: GoalToolOptions): CypherTool<Record<string, u
 
 /** Tests: forget the cached connection. */
 export function resetGoalEngine(): void {
-  connecting = undefined;
+  for (const reset of resetters) reset();
 }

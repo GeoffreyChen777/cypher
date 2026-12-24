@@ -56,3 +56,13 @@ export interface ChatHost {
   /** The level the engine holds this run to now (a sandbox wire name); undefined: the engine couldn't be asked. */
   levelNow?(): Promise<string | undefined>;
 }
+
+const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
+
+/** Active session env inside a multiplexed worker, or `process.env` when run standalone. */
+export function hostEnv(): NodeJS.ProcessEnv {
+  const storage = (globalThis as Record<symbol, { getStore?: () => { env?: NodeJS.ProcessEnv } | undefined } | undefined>)[
+    SESSION_CONTEXT_SYMBOL
+  ];
+  return storage?.getStore?.()?.env ?? process.env;
+}

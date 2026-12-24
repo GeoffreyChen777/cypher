@@ -19,13 +19,21 @@ function validateSocket(path) {
   }
 }
 
-export async function connectEngine({ socketPath = process.env.CYPHER_ENGINE_SOCKET,
-  timeoutMs = 5000 } = {}) {
-  validateSocket(socketPath);
-  if (!process.env.PI_PACKAGE_DIR) throw new Error("Isolated Pi Runtime package directory is missing");
-  const require = createRequire(join(realpathSync(process.env.PI_PACKAGE_DIR), "package.json"));
+const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
+
+function currentSessionCtx() {
+  return globalThis[SESSION_CONTEXT_SYMBOL]?.getStore?.();
+}
+
+export async function connectEngine({ socketPath, timeoutMs = 5000 } = {}) {
+  const ctx = currentSessionCtx();
+  const resolvedSocket = socketPath ?? (ctx ? ctx.engineSocket : process.env.CYPHER_ENGINE_SOCKET);
+  validateSocket(resolvedSocket);
+  const packageDir = ctx?.packageDir ?? process.env.PI_PACKAGE_DIR;
+  if (!packageDir) throw new Error("Isolated Pi Runtime package directory is missing");
+  const require = createRequire(join(realpathSync(packageDir), "package.json"));
   const WebSocket = require("ws");
-  const socket = new WebSocket(`ws+unix://${socketPath}:/ipc`, "cypher.rpc.v1", {
+  const socket = new WebSocket(`ws+unix://${resolvedSocket}:/ipc`, "cypher.rpc.v1", {
     handshakeTimeout: timeoutMs, maxPayload: 1024 * 1024, perMessageDeflate: false,
   });
   await new Promise((resolve, reject) => {

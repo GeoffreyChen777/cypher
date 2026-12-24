@@ -804,8 +804,8 @@ impl PiRun {
         Flow::Continue
     }
 
-    async fn on_eof(&mut self, child: &mut Child, stderr_tail: &StderrTail) -> Flow {
-        // A child death while PARKED (turn already settled) ends
+    async fn on_eof(&mut self, backend: &mut SessionBackend, stderr_tail: &StderrTail) -> Flow {
+        // A child/session end while PARKED (turn already settled) ends
         // the run cleanly — the engine treats a parked stream end
         // as such. Mid-turn, it is a crash.
         if self.done_sent && !self.in_turn {
@@ -824,7 +824,7 @@ impl PiRun {
                 .await;
         } else {
             self.done_sent = true;
-            let status = child.try_wait().ok().flatten();
+            let status = backend.try_exit_status();
             let _ = self
                 .event_tx
                 .send(Ok(AgentEvent::Done {
@@ -838,25 +838,39 @@ impl PiRun {
         Flow::Break
     }
 
-    fn on_interrupt(&mut self, child: &Child) -> Flow {
+    fn on_interrupt(&mut self, backend: &SessionBackend) -> Flow {
         self.interrupt_sent = true;
         self.interrupted = true;
         if self.in_turn {
             self.client.send("abort", Map::new());
             // Escalate if pi doesn't wind down (agent_settled) within
-            // the grace periods.
-            if let Some(pid) = child.id() {
-                let (interrupt_grace, kill_grace) = (self.interrupt_grace, self.kill_grace);
-                self.escalation = Some(tokio::spawn(async move {
-                    tokio::time::sleep(interrupt_grace).await;
-                    send_signal(pid, Signal::Term);
-                    tokio::time::sleep(kill_grace).await;
-                    send_signal(pid, Signal::Kill);
-                }));
+            // the grace periods. In shared-worker mode, escalate ONLY by
+            // closing this sessionKey — never kill the shared worker.
+            match backend {
+                SessionBackend::Standalone(child) => {
+                    if let Some(pid) = child.id() {
+                        let (interrupt_grace, kill_grace) = (self.interrupt_grace, self.kill_grace);
+                        self.escalation = Some(tokio::spawn(async move {
+                            tokio::time::sleep(interrupt_grace).await;
+                            send_signal(pid, Signal::Term);
+                            tokio::time::sleep(kill_grace).await;
+                            send_signal(pid, Signal::Kill);
+                        }));
+                    }
+                }
+                SessionBackend::Worker(handle) => {
+                    let control = handle.control();
+                    let interrupt_grace = self.interrupt_grace;
+                    self.escalation = Some(tokio::spawn(async move {
+                        tokio::time::sleep(interrupt_grace).await;
+                        control.force_close();
+                    }));
+                }
             }
         } else {
-            // Idle between turns: nothing to abort — the terminal
-            // bookkeeping below still guarantees Done { Interrupted }.
+            // Idle between turns (including Layer 1 warm-pool eviction):
+            // nothing to abort — when already parked (`done_sent`), finish
+            // cleanly closes the session with zero `aborted` stamp.
             return Flow::Break;
         }
         Flow::Continue
@@ -917,7 +931,7 @@ async fn prompt_response(
 /// mailbox, the interrupt token, and consumer liveness.
 pub async fn run_session(session: Session) {
     let Session {
-        mut child,
+        mut backend,
         client,
         mut incoming,
         event_tx,
@@ -933,8 +947,10 @@ pub async fn run_session(session: Session) {
         intercept,
         temp_prompt,
         mcp_servers,
+        live_guard,
     } = session;
-    // Dropped at the end of every path — the temp prompt file never leaks.
+    // Dropped at the end of every path — live registration & temp prompt never leak.
+    let _live_guard = live_guard;
     let _temp_prompt = TempPromptGuard(temp_prompt);
     let RunControls {
         request_input,
@@ -949,7 +965,7 @@ pub async fn run_session(session: Session) {
     let handshake = handshake(
         &client,
         &request,
-        &mut child,
+        &mut backend,
         &stderr_tail,
         &interrupt,
         handshake_timeout,
@@ -969,7 +985,7 @@ pub async fn run_session(session: Session) {
                 session_id: None,
             };
             let _ = event_tx.send(Ok(done)).await;
-            shutdown_child(&mut child, kill_grace).await;
+            backend.shutdown(kill_grace).await;
             return;
         }
     };
@@ -992,7 +1008,7 @@ pub async fn run_session(session: Session) {
     )
     .await
     {
-        shutdown_child(&mut child, kill_grace).await;
+        backend.shutdown(kill_grace).await;
         return;
     }
 
@@ -1018,7 +1034,7 @@ pub async fn run_session(session: Session) {
     .await
     {
         InterceptOutcome::Handled => {
-            shutdown_child(&mut child, kill_grace).await;
+            backend.shutdown(kill_grace).await;
             return;
         }
         InterceptOutcome::Passthrough => {}
@@ -1106,13 +1122,13 @@ pub async fn run_session(session: Session) {
                     run.on_ui_request(id, method, payload).await
                 }
                 Some(Incoming::Eof) | None => {
-                    run.on_eof(&mut child, &stderr_tail).await
+                    run.on_eof(&mut backend, &stderr_tail).await
                 }
             },
             steer = steering.recv(), if run.steering_open && !run.interrupted => {
                 run.on_steer(steer)
             }
-            _ = interrupt.cancelled(), if !run.interrupt_sent => run.on_interrupt(&child),
+            _ = interrupt.cancelled(), if !run.interrupt_sent => run.on_interrupt(&backend),
             _ = &mut run.no_activity,
                 if !run.agent_started && !run.done_sent && run.idle_prompt.is_none() =>
             {
@@ -1126,7 +1142,7 @@ pub async fn run_session(session: Session) {
         }
     }
 
-    run.finish(&mut child, &stderr_tail).await;
+    run.finish(&mut backend, &stderr_tail).await;
 }
 
 /// Handshake + session setup, raced against the interrupt and bounded by
@@ -1135,7 +1151,7 @@ pub async fn run_session(session: Session) {
 async fn handshake(
     client: &PiClient,
     request: &RunRequest,
-    child: &mut Child,
+    backend: &mut SessionBackend,
     stderr_tail: &StderrTail,
     interrupt: &CancellationToken,
     handshake_timeout: Duration,
@@ -1156,15 +1172,15 @@ async fn handshake(
         },
         _ = interrupt.cancelled() => return Err(None),
     };
-    let error = match child.try_wait() {
-        Ok(Some(status)) => {
+    let error = match backend.try_exit_status() {
+        Some(status) => {
             tokio::time::sleep(Duration::from_millis(200)).await;
             format!(
                 "{error}; {}",
                 crash_message(AGENT_NAME, Some(status), stderr_tail)
             )
         }
-        _ => match stderr_tail.snapshot() {
+        None => match stderr_tail.snapshot() {
             Some(tail) => format!("{error}; stderr: {tail}"),
             None => error.to_string(),
         },
@@ -1192,8 +1208,8 @@ pub(super) fn message_params(text: &str, attachments: &[String]) -> Map<String, 
 
 impl PiRun {
     /// Terminal bookkeeping once the loop ends: send the Done the run still
-    /// owes, stop the interrupt escalation, then reap the child.
-    async fn finish(self, child: &mut Child, stderr_tail: &StderrTail) {
+    /// owes, stop the interrupt escalation, then close the session / reap child.
+    async fn finish(self, backend: &mut SessionBackend, stderr_tail: &StderrTail) {
         // Terminal bookkeeping: never end the stream without a Done unless the
         // consumer already hung up.
         if !self.event_tx.is_closed() && !self.done_sent {
@@ -1208,7 +1224,7 @@ impl PiRun {
                     }))
                     .await;
             } else {
-                let status = child.try_wait().ok().flatten();
+                let status = backend.try_exit_status();
                 let _ = self
                     .event_tx
                     .send(Ok(AgentEvent::Done {
@@ -1221,13 +1237,12 @@ impl PiRun {
             }
         }
 
-        // Escalation dies BEFORE the child is reaped: after `shutdown_child`
-        // waits the pid, a still-armed SIGTERM/SIGKILL timer would fire at a
-        // freed (reusable) pid.
+        // Escalation dies BEFORE teardown: in standalone mode a still-armed
+        // SIGTERM/SIGKILL timer could fire at a reused pid after wait.
         if let Some(handle) = self.escalation {
             handle.abort();
         }
-        shutdown_child(child, self.kill_grace).await;
+        backend.shutdown(self.kill_grace).await;
     }
 }
 

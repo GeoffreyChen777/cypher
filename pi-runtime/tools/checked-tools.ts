@@ -45,6 +45,7 @@ import type { CommandDecision, Predecided } from "../policy/decide.ts";
 import { fromPiDefinition } from "./tool.ts";
 import { offersCheckedTool } from "./offered.ts";
 import type { CypherTool, ToolResult } from "./tool.ts";
+import { overlaySessionBashEnv } from "../session-context.ts";
 
 export { decideCommand };
 export type { CommandDecision, Predecided };
@@ -370,7 +371,7 @@ async function runBash(params: any, { signal, progress: onUpdate, toolUseId: id,
   const marked = (env: NodeJS.ProcessEnv) => (marker ? { ...env, [marker.name]: marker.value } : env);
   const operations = chat.bashOperations?.(id) as never;
   const outside = () =>
-    createBashToolDefinition(chat.cwd, { shellPath, commandPrefix, operations, spawnHook: (context) => ({ ...context, env: marked(context.env) }) });
+    createBashToolDefinition(chat.cwd, { shellPath, commandPrefix, operations, spawnHook: (context) => ({ ...context, env: marked(overlaySessionBashEnv(context.env)) }) });
   const command = String(params.command ?? "");
   const pre = chat.predecided?.(id);
   let decided: CommandDecision;
@@ -440,7 +441,7 @@ async function runSandboxed(
     spawnHook: (context) => ({
       command: wrapCommand(binary, policy.path, shell, context.command),
       cwd: context.cwd,
-      env: marked({ ...scrubEnv(context.env, st.config.envScrub), ...(viaProxy !== undefined ? st.proxyEnv(viaProxy) : {}) }),
+      env: marked({ ...scrubEnv(overlaySessionBashEnv(context.env), st.config.envScrub), ...(viaProxy !== undefined ? st.proxyEnv(viaProxy) : {}) }),
     }),
   });
   const forward = onUpdate

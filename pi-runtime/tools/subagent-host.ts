@@ -16,6 +16,7 @@
  */
 
 import { pathToFileURL } from "node:url";
+import { sessionEnv } from "../session-context.ts";
 
 /** The bridge protocol this module speaks (`CYPHER_SUBAGENT_BRIDGE`). */
 export const CYPHER_SUBAGENT_BRIDGE_VERSION = 2;
@@ -113,7 +114,7 @@ export class CypherHostUnavailable extends Error {
 }
 
 /** Is this Pi process a Cypher-hosted parent that can host its children? */
-export function cypherHostAvailable(env: NodeJS.ProcessEnv = process.env): boolean {
+export function cypherHostAvailable(env: NodeJS.ProcessEnv = sessionEnv()): boolean {
 	const version = Number.parseInt(env.CYPHER_SUBAGENT_BRIDGE ?? "", 10);
 	return (
 		Number.isInteger(version) &&
@@ -186,7 +187,7 @@ export async function spawnCypherHostedSubagent(
 	host: CypherHostOptions,
 	deps: HostDependencies = {},
 ): Promise<HostedResult> {
-	const env = deps.env ?? process.env;
+	const env = deps.env ?? sessionEnv();
 	const { agent, task, runId, childIndex, signal } = opts;
 	if (signal?.aborted) throw new Error("Subagent was aborted");
 	const address = opts.address ?? agent.name;

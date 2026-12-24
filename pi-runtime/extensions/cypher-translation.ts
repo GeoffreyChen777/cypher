@@ -16,12 +16,14 @@ import {
 } from "../features/translation.ts";
 import type { TranslationHost } from "../features/translation.ts";
 import { piHelperModels } from "../features/claude-one-off.ts";
+import { sessionEnv } from "../session-context.ts";
 
 export * from "../features/translation.ts";
 
 /** The module's host over Pi's context. `live` is read per event, as the
  *  extension always read the environment at the moment it published. */
 export function piTranslationHost(pi: ExtensionAPI, ctx: ExtensionContext): TranslationHost {
+  const env = sessionEnv();
   return {
     get model() {
       return ctx.model;
@@ -29,7 +31,7 @@ export function piTranslationHost(pi: ExtensionAPI, ctx: ExtensionContext): Tran
     get hasUI() {
       return ctx.hasUI;
     },
-    live: Boolean(process.env.CYPHER_ENGINE_SOCKET && process.env.CYPHER_CHAT_ID),
+    live: Boolean(env.CYPHER_ENGINE_SOCKET && env.CYPHER_CHAT_ID),
     sessionId: () => ctx.sessionManager?.getSessionId(),
     notify: (message, level) => ctx.ui.notify(message, level),
     // The side-band channel the Pi harness folds into the transcript

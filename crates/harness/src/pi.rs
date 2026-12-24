@@ -60,6 +60,9 @@ mod spawn;
 mod support;
 mod throughput;
 mod wire;
+pub mod worker_pool;
+
+pub use worker_pool::{WorkerLauncher, WorkerPoolConfig, WorkerPoolStats};
 
 use discovery::synthesize_commands;
 use models::{
@@ -90,9 +93,10 @@ use wire::{
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -254,6 +258,45 @@ pub struct PiHarness {
     /// pickers, titles, settings) wait for the probe running and share its
     /// answer instead of each starting a Pi (docs/design/relay-links-2.md).
     discovery_turn: tokio::sync::Mutex<()>,
+    /// Shared multiplexed Pi worker pool (Layer 2b): hosts concurrent Pi
+    /// sessions inside shared Node workers when `<runtime>/pi-worker.mjs` is
+    /// available and not opted out via `CYPHER_PI_SHARED_WORKER=0`.
+    worker_pool: worker_pool::PiWorkerPool,
+    /// True when a test installed a custom worker launcher seam.
+    custom_worker_launcher: bool,
+    /// Active Pi sessions indexed by `chat_id` for O(1) `has_background_activity`
+    /// queries and live `apply_level` frame delivery.
+    live: LivePiSessions,
+    next_live_token: AtomicU64,
+}
+
+type LivePiSessions = Arc<Mutex<HashMap<String, LivePiSession>>>;
+
+struct LivePiSession {
+    token: u64,
+    background_activity: Arc<AtomicBool>,
+    control: Option<worker_pool::WorkerSessionControl>,
+}
+
+/// Removes the live-session entry and clears `background_activity` on every exit path.
+pub(super) struct LiveSessionGuard {
+    live: LivePiSessions,
+    chat_id: String,
+    token: u64,
+    background_activity: Arc<AtomicBool>,
+}
+
+impl Drop for LiveSessionGuard {
+    fn drop(&mut self) {
+        self.background_activity.store(false, Ordering::SeqCst);
+        let mut map = crate::lock(&self.live);
+        if map
+            .get(&self.chat_id)
+            .is_some_and(|e| e.token == self.token)
+        {
+            map.remove(&self.chat_id);
+        }
+    }
 }
 
 /// [`PiHarness::models`]' state, behind one lock.
@@ -307,7 +350,100 @@ impl PiHarness {
             commands: Mutex::new(None),
             models: Mutex::new(ModelDiscovery::default()),
             discovery_turn: tokio::sync::Mutex::new(()),
+            worker_pool: worker_pool::PiWorkerPool::new(WorkerPoolConfig::default(), None),
+            custom_worker_launcher: false,
+            live: Arc::new(Mutex::new(HashMap::new())),
+            next_live_token: AtomicU64::new(0),
         }
+    }
+
+    fn refresh_worker_launcher(&self) {
+        if self.custom_worker_launcher {
+            return;
+        }
+        let launcher = worker_pool::runtime_worker_launcher(
+            self.package_dir.as_deref(),
+            self.executable.as_deref(),
+            self.agent_dir.as_deref(),
+        );
+        self.worker_pool.set_launcher(launcher);
+    }
+
+    fn register_live_session(
+        &self,
+        chat_id: Option<&str>,
+        background_activity: Arc<AtomicBool>,
+        control: Option<worker_pool::WorkerSessionControl>,
+    ) -> Option<LiveSessionGuard> {
+        let chat_id = chat_id.filter(|id| !id.is_empty())?.to_owned();
+        let token = self.next_live_token.fetch_add(1, Ordering::Relaxed) + 1;
+        crate::lock(&self.live).insert(
+            chat_id.clone(),
+            LivePiSession {
+                token,
+                background_activity: Arc::clone(&background_activity),
+                control,
+            },
+        );
+        Some(LiveSessionGuard {
+            live: Arc::clone(&self.live),
+            chat_id,
+            token,
+            background_activity,
+        })
+    }
+
+    fn should_use_shared_worker(&self, cwd: &str) -> bool {
+        if !worker_pool::shared_worker_enabled() {
+            return false;
+        }
+        if !self.custom_worker_launcher && !self.worker_pool.has_launcher() {
+            // Re-check dynamically so a Runtime installed or upgraded after
+            // PiHarness construction is picked up without restarting the engine.
+            self.refresh_worker_launcher();
+        }
+        if !self.worker_pool.has_launcher() {
+            return false;
+        }
+        if self.custom_worker_launcher {
+            return true;
+        }
+        let runtime_dir = self
+            .package_dir
+            .as_deref()
+            .and_then(Path::parent)
+            .or_else(|| {
+                self.executable
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+            });
+        worker_pool::extensions_safe_for_shared_worker(
+            Path::new(cwd),
+            self.agent_dir.as_deref(),
+            runtime_dir,
+        )
+    }
+
+    /// Tune the shared Pi worker pool configuration (cap, idle timeout, recycle limits).
+    pub fn with_worker_pool_config(mut self, config: WorkerPoolConfig) -> Self {
+        self.worker_pool = worker_pool::PiWorkerPool::new(config, None);
+        self.custom_worker_launcher = false;
+        self.refresh_worker_launcher();
+        self
+    }
+
+    /// Test seam: install a custom worker launcher (e.g. a fake worker script or
+    /// a private staged `pi-worker.mjs`).
+    pub fn with_worker_launcher(mut self, launcher: WorkerLauncher) -> Self {
+        self.custom_worker_launcher = true;
+        self.worker_pool.set_launcher(Some(launcher));
+        self
+    }
+
+    /// Inspect live shared-worker pool metrics (diagnostics & tests).
+    pub async fn worker_pool_stats(&self) -> WorkerPoolStats {
+        self.worker_pool.stats().await
     }
 
     /// Point pi children at the local engine IPC socket path (production
@@ -328,6 +464,7 @@ impl PiHarness {
     /// Use a fixed pi binary instead of PATH/known-location resolution.
     pub fn with_executable(mut self, path: impl Into<PathBuf>) -> Self {
         self.executable = Some(path.into());
+        self.refresh_worker_launcher();
         self
     }
 
@@ -340,6 +477,7 @@ impl PiHarness {
     ) -> Self {
         self.agent_dir = Some(agent_dir.into());
         self.package_dir = Some(package_dir.into());
+        self.refresh_worker_launcher();
         self
     }
 
@@ -396,21 +534,31 @@ impl Harness for PiHarness {
     /// otherwise nothing reads the file, and the engine ends a parked
     /// process at the old level before its next turn, as before.
     fn apply_level(&self, chat_id: &str, level: SandboxLevel) -> bool {
-        let (Some(agent_dir), Some(package_dir)) =
-            (self.agent_dir.as_deref(), self.package_dir.as_deref())
-        else {
-            return false;
+        let pushed_live = crate::lock(&self.live)
+            .get(chat_id)
+            .and_then(|entry| entry.control.as_ref())
+            .is_some_and(|control| control.send_level(level));
+        let Some(agent_dir) = self.agent_dir.as_deref() else {
+            return pushed_live;
+        };
+        let Some(package_dir) = self.package_dir.as_deref() else {
+            return pushed_live;
         };
         if !spawn::follows_live_levels(package_dir) {
-            return false;
+            return pushed_live;
         }
         match spawn::write_level_file(agent_dir, chat_id, level) {
             Ok(()) => true,
             Err(err) => {
                 tracing::warn!(chat = %chat_id, error = %err, "could not write the live level file");
-                false
+                pushed_live
             }
         }
+    }
+    fn has_background_activity(&self, chat_id: &str) -> bool {
+        crate::lock(&self.live)
+            .get(chat_id)
+            .is_some_and(|entry| entry.background_activity.load(Ordering::SeqCst))
     }
     fn display_name(&self) -> &str {
         "Pi"
@@ -494,6 +642,7 @@ impl Harness for PiHarness {
         let mut models = crate::lock(&self.models);
         models.cache = None;
         models.epoch += 1;
+        self.worker_pool.recycle_idle();
     }
 
     async fn run_slash(&self, prompt: &str) -> Result<String, HarnessError> {
@@ -524,52 +673,95 @@ impl Harness for PiHarness {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         // The session store must exist before pi is pointed at it.
         std::fs::create_dir_all(&self.session_dir)?;
-        // Child-subagent and bot runs append their profile's system prompt
-        // from a temp file (`--append-system-prompt` takes a path); owned by
-        // the run task so it is cleaned up when the run ends (even on early
-        // error).
-        let mut temp_prompt: Option<PathBuf> = None;
         // The owner's Settings → Agents → System prompt goes into the same
-        // file: appending anything makes Pi skip `APPEND_SYSTEM.md`.
+        // appended block: appending anything makes Pi skip `APPEND_SYSTEM.md`.
         let owner = self
             .agent_dir
             .as_deref()
             .and_then(crate::owner_system_prompt);
-        if let Some((name, prompt)) = controls.host.appended_prompt_with_owner(owner.as_deref()) {
-            temp_prompt = Some(match write_temp_prompt(&name, &prompt) {
-                Ok(path) => path,
-                Err(err) => {
-                    return Err(HarnessError::Io(err));
+        let appended_prompt = controls.host.appended_prompt_with_owner(owner.as_deref());
+
+        let (backend, client, incoming, stderr_tail, temp_prompt, live_guard) =
+            if self.should_use_shared_worker(&request.cwd) {
+                let spec = self.worker_open_spec(
+                    &request.cwd,
+                    &controls.host,
+                    appended_prompt.map(|(_, prompt)| prompt),
+                    spawn::Launch::of(&request),
+                )?;
+                let (handle, client, incoming) = self
+                    .worker_pool
+                    .open_session(spec, Arc::clone(&controls.background_activity))
+                    .await?;
+                let stderr_tail = handle.stderr_tail().clone();
+                let live_guard = self.register_live_session(
+                    controls.host.chat_id.as_deref(),
+                    Arc::clone(&controls.background_activity),
+                    Some(handle.control()),
+                );
+                (
+                    SessionBackend::Worker(handle),
+                    client,
+                    incoming,
+                    stderr_tail,
+                    None,
+                    live_guard,
+                )
+            } else {
+                // Child-subagent and bot runs append their profile's system prompt
+                // from a temp file (`--append-system-prompt` takes a path); owned by
+                // the run task so it is cleaned up when the run ends (even on early
+                // error).
+                let mut temp_prompt: Option<PathBuf> = None;
+                if let Some((name, prompt)) = appended_prompt {
+                    temp_prompt = Some(match write_temp_prompt(&name, &prompt) {
+                        Ok(path) => path,
+                        Err(err) => {
+                            return Err(HarnessError::Io(err));
+                        }
+                    });
                 }
-            });
-        }
-        let spawn = self
-            .spawn_child(
-                Some(&request.cwd),
-                &controls.host,
-                temp_prompt.as_ref(),
-                spawn::Launch::of(&request),
-            )
-            .await;
-        let (mut child, stderr_tail) = match spawn {
-            Ok(child) => child,
-            Err(err) => {
-                if let Some(path) = &temp_prompt {
-                    let _ = std::fs::remove_file(path);
-                    let _ = path.parent().map(std::fs::remove_dir);
-                }
-                return Err(err);
-            }
-        };
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| HarnessError::Protocol("pi child has no stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| HarnessError::Protocol("pi child has no stdout".into()))?;
-        let (client, incoming) = PiClient::new(stdin, stdout);
+                let spawn = self
+                    .spawn_child(
+                        Some(&request.cwd),
+                        &controls.host,
+                        temp_prompt.as_ref(),
+                        spawn::Launch::of(&request),
+                    )
+                    .await;
+                let (mut child, stderr_tail) = match spawn {
+                    Ok(child) => child,
+                    Err(err) => {
+                        if let Some(path) = &temp_prompt {
+                            let _ = std::fs::remove_file(path);
+                            let _ = path.parent().map(std::fs::remove_dir);
+                        }
+                        return Err(err);
+                    }
+                };
+                let stdin = child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| HarnessError::Protocol("pi child has no stdin".into()))?;
+                let stdout = child
+                    .stdout
+                    .take()
+                    .ok_or_else(|| HarnessError::Protocol("pi child has no stdout".into()))?;
+                let (client, incoming) = PiClient::new(stdin, stdout);
+                let live_guard = self.register_live_session(
+                    controls.host.chat_id.as_deref(),
+                    Arc::clone(&controls.background_activity),
+                    None,
+                );
+                (
+                    SessionBackend::Standalone(child),
+                    client,
+                    incoming,
+                    stderr_tail,
+                    temp_prompt,
+                    live_guard,
+                )
+            };
         let (event_tx, event_rx) = mpsc::channel::<Result<AgentEvent, HarnessError>>(256);
         // Which synthesized built-ins this run intercepts: a populated
         // discovery cache whose probe lists a same-name command hands it to
@@ -582,7 +774,7 @@ impl Harness for PiHarness {
         };
         let mcp_servers = mcp_server_names(self.agent_dir.as_deref(), &request.cwd);
         tokio::spawn(run_session(Session {
-            child,
+            backend,
             client,
             incoming,
             event_tx,
@@ -598,6 +790,7 @@ impl Harness for PiHarness {
             intercept,
             temp_prompt,
             mcp_servers,
+            live_guard,
         }));
 
         Ok(futures::stream::unfold(event_rx, |mut rx| async move {

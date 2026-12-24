@@ -17,8 +17,31 @@ pub(super) use {run::inline_images, setup::builtin_match, ui::ui_response_payloa
 
 use steer::{MailboxMessage, NextTurn, RoutedSteer};
 
+/// Backing execution transport for a Pi session: either a standalone `pi --mode rpc`
+/// child process or a multiplexed session inside a shared [`worker_pool::PiWorkerPool`] worker.
+pub(super) enum SessionBackend {
+    Standalone(Child),
+    Worker(worker_pool::WorkerSessionHandle),
+}
+
+impl SessionBackend {
+    pub(super) fn try_exit_status(&mut self) -> Option<std::process::ExitStatus> {
+        match self {
+            Self::Standalone(child) => child.try_wait().ok().flatten(),
+            Self::Worker(handle) => handle.exit_status(),
+        }
+    }
+
+    pub(super) async fn shutdown(&mut self, kill_grace: Duration) {
+        match self {
+            Self::Standalone(child) => shutdown_child(child, kill_grace).await,
+            Self::Worker(handle) => handle.close().await,
+        }
+    }
+}
+
 pub(super) struct Session {
-    pub(super) child: Child,
+    pub(super) backend: SessionBackend,
     pub(super) client: PiClient,
     pub(super) incoming: mpsc::Receiver<Incoming>,
     pub(super) event_tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
@@ -40,6 +63,9 @@ pub(super) struct Session {
     /// Configured MCP server names, read at run start, so MCP tool calls
     /// show the server under the name Settings uses ([`mcp_tool_parts`]).
     pub(super) mcp_servers: Vec<String>,
+    /// Registration guard in [`PiHarness::live`]; clears `background_activity`
+    /// and unregisters the live session on drop.
+    pub(super) live_guard: Option<LiveSessionGuard>,
 }
 
 type RequestInputFn = Box<

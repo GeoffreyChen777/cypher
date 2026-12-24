@@ -28,6 +28,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { CODEMODE_TOOL, scriptsStateData, SCRIPTS_STATE_ENTRY, scriptsState } from "../tools/codemode.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 // The switch's entry and its reading are shared with Claude chats, whose `codemode` is Cypher's
 // own tool (tools/codemode.ts, docs/design/commands.md §1.2).
@@ -60,8 +61,7 @@ export function configuredIndirectServers(mcpJson: unknown): boolean {
   });
 }
 
-function readMcpJson(): unknown {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
+function readMcpJson(agentDir: string | undefined = sessionEnv().PI_CODING_AGENT_DIR): unknown {
   if (!agentDir) return undefined;
   try {
     return JSON.parse(readFileSync(join(agentDir, "mcp.json"), "utf8"));
@@ -104,7 +104,9 @@ export function nextActiveTools(
 }
 
 export default function cypherCodemode(pi: ExtensionAPI): void {
-  const allowlisted = hasToolAllowlist(process.argv);
+  const sessionCtx = currentSessionContext();
+  const allowlisted = sessionCtx ? sessionCtx.hasToolAllowlist : hasToolAllowlist(process.argv);
+  const agentDir = () => sessionCtx?.agentDir ?? sessionEnv(sessionCtx).PI_CODING_AGENT_DIR;
   // undefined: leave the tool list as the run was started with it.
   let enabled: boolean | undefined;
   let addedToolSearch = false;
@@ -115,7 +117,7 @@ export default function cypherCodemode(pi: ExtensionAPI): void {
       enabled,
       pi.getActiveTools(),
       pi.getAllTools(),
-      configuredIndirectServers(readMcpJson()),
+      configuredIndirectServers(readMcpJson(agentDir())),
       addedToolSearch,
     );
     addedToolSearch = added;

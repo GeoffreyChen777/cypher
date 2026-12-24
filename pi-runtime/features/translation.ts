@@ -37,6 +37,7 @@
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 import type { AgentMessage, AssistantMessage } from "@earendil-works/pi-agent-core";
 import type { Api, Model, TextContent } from "@earendil-works/pi-ai";
 
@@ -160,7 +161,7 @@ const HISTORY_LIMIT = CONTEXT_EXCHANGES + 1;
 type Direction = "input" | "output";
 
 export function settings(): TranslationSettings {
-  const agentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = sessionEnv().PI_CODING_AGENT_DIR;
   if (!agentDir) return DEFAULTS;
   try {
     const parsed = JSON.parse(readFileSync(join(agentDir, SETTINGS_FILE), "utf8"));
@@ -179,6 +180,7 @@ export function settings(): TranslationSettings {
 
 interface EngineClient {
   call(method: string, params?: Record<string, unknown>): Promise<any>;
+  close?(): void;
 }
 
 interface LanguageDetection {
@@ -187,7 +189,52 @@ interface LanguageDetection {
   reliable?: boolean;
 }
 
-let detectorPromise: Promise<EngineClient | undefined> | undefined;
+interface TranslationSessionState {
+  detectorPromise: Promise<EngineClient | undefined> | undefined;
+  warnedModel: string | undefined;
+  warnedError: string | undefined;
+  lastUserLanguage: string | undefined;
+  undetectedUserText: string | undefined;
+  historySession: string | undefined;
+  history: Exchange[];
+  steps: Map<Promise<void>, AbortController>;
+  pendingAsks: Map<string, AskRecord>;
+}
+
+function createTranslationState(): TranslationSessionState {
+  return {
+    detectorPromise: undefined,
+    warnedModel: undefined,
+    warnedError: undefined,
+    lastUserLanguage: undefined,
+    undetectedUserText: undefined,
+    historySession: undefined,
+    history: [],
+    steps: new Map(),
+    pendingAsks: new Map(),
+  };
+}
+
+const standaloneTranslationState = createTranslationState();
+
+/** Per-session mutable translation state inside a shared worker, or module-level standalone. */
+function txState(): TranslationSessionState {
+  const ctx = currentSessionContext();
+  if (!ctx) return standaloneTranslationState;
+  if (!ctx.translationState) {
+    const state = createTranslationState();
+    ctx.translationState = state as unknown as Record<string, unknown>;
+    ctx.onClose(() => {
+      for (const controller of state.steps.values()) controller.abort();
+      state.steps.clear();
+      state.pendingAsks.clear();
+      const pending = state.detectorPromise;
+      state.detectorPromise = undefined;
+      void pending?.then((client) => client?.close?.(), () => {});
+    });
+  }
+  return ctx.translationState as unknown as TranslationSessionState;
+}
 
 /** `promise`, or `undefined` if it has not settled within `ms` — a rejection
  *  reads the same as a timeout, because every caller here treats both as "no
@@ -208,17 +255,19 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined>
 }
 
 async function detectLanguage(value: string): Promise<LanguageDetection | undefined> {
-  const modulePath = process.env.CYPHER_ENGINE_CLIENT_MODULE;
-  const socketPath = process.env.CYPHER_ENGINE_SOCKET;
+  const env = sessionEnv();
+  const modulePath = env.CYPHER_ENGINE_CLIENT_MODULE;
+  const socketPath = env.CYPHER_ENGINE_SOCKET;
   if (!modulePath || !socketPath) return undefined;
-  const pending = (detectorPromise ??= import(modulePath)
+  const state = txState();
+  const pending = (state.detectorPromise ??= import(modulePath)
     .then((module) => module.connectEngine({ socketPath }))
     .catch(() => undefined));
   const client = await withTimeout(pending, DETECT_TIMEOUT_MS);
   if (!client) {
     // A failed connect must not poison the process: the engine restarts
     // independently of this pi child, so let the next call reconnect.
-    if (detectorPromise === pending) detectorPromise = undefined;
+    if (state.detectorPromise === pending) state.detectorPromise = undefined;
     return undefined;
   }
   const detection = await withTimeout(
@@ -228,7 +277,7 @@ async function detectLanguage(value: string): Promise<LanguageDetection | undefi
   // A call that failed or timed out leaves a client that cannot be trusted:
   // drop it so detection resumes after the engine comes back instead of
   // silently staying off. A successful detection is always an object.
-  if (!detection && detectorPromise === pending) detectorPromise = undefined;
+  if (!detection && state.detectorPromise === pending) state.detectorPromise = undefined;
   return detection;
 }
 
@@ -350,18 +399,6 @@ function configuredModel(ctx: TranslationHost, id: string) {
   return ctx.models.find(id.slice(0, slash), id.slice(slash + 1));
 }
 
-/** Warn once per distinct failure: this runs on every eligible message, and a
- *  notification per message would bury the session in warnings. */
-let warnedModel: string | undefined;
-let warnedError: string | undefined;
-
-/** The language the user actually writes in, learned from their own messages so
- *  an `auto` source still knows where to translate answers back to. */
-let lastUserLanguage: string | undefined;
-/** The user's last request, kept while its language is still unknown: an answer
- *  asks again (the detector may answer by then) before it gives up. */
-let undetectedUserText: string | undefined;
-
 /** A Han ideograph, or a run of other letters (a word of any other script). */
 const HAN = /\p{Script=Han}/u;
 const TOKENS = /\p{Script=Han}|[^\P{L}\p{Script=Han}]+/gu;
@@ -381,17 +418,18 @@ export function scriptLanguage(text: string): string | undefined {
 /** Learn the user's language from one of their requests: the detector's
  *  reliable verdict, else the script rule. */
 function learnUserLanguage(text: string, detected: LanguageDetection | undefined): void {
+  const state = txState();
   if (detected?.reliable && typeof detected.language === "string") {
-    lastUserLanguage = detected.language;
-    undetectedUserText = undefined;
+    state.lastUserLanguage = detected.language;
+    state.undetectedUserText = undefined;
     return;
   }
   const local = scriptLanguage(text);
   if (local) {
-    lastUserLanguage = local;
-    undetectedUserText = undefined;
+    state.lastUserLanguage = local;
+    state.undetectedUserText = undefined;
   } else {
-    undetectedUserText = text;
+    state.undetectedUserText = text;
   }
 }
 
@@ -401,13 +439,14 @@ function learnUserLanguage(text: string, detected: LanguageDetection | undefined
  *  about once more here; without this, a prompt that was translated (an
  *  undetected prompt always is) drew an answer that silently was not. */
 async function userLanguage(): Promise<string | undefined> {
-  const pending = undetectedUserText;
+  const state = txState();
+  const pending = state.undetectedUserText;
   if (pending !== undefined) {
-    undetectedUserText = undefined;
+    state.undetectedUserText = undefined;
     const detected = await detectLanguage(pending);
-    if (detected?.reliable && typeof detected.language === "string") lastUserLanguage = detected.language;
+    if (detected?.reliable && typeof detected.language === "string") state.lastUserLanguage = detected.language;
   }
-  return lastUserLanguage;
+  return state.lastUserLanguage;
 }
 
 /** One side of an earlier turn, in both languages once it has been translated.
@@ -428,9 +467,6 @@ interface Exchange {
   assistant?: TurnText;
 }
 
-let historySession: string | undefined;
-let history: Exchange[] = [];
-
 function sessionId(ctx: TranslationHost): string | undefined {
   try {
     return ctx.sessionId();
@@ -442,12 +478,13 @@ function sessionId(ctx: TranslationHost): string | undefined {
 /** Scoped to one session: a switch, a fork or a new session must not inherit
  *  the previous branch's words. */
 function historyFor(ctx: TranslationHost): Exchange[] {
+  const state = txState();
   const id = sessionId(ctx);
-  if (id !== historySession) {
-    historySession = id;
-    history = [];
+  if (id !== state.historySession) {
+    state.historySession = id;
+    state.history = [];
   }
-  return history;
+  return state.history;
 }
 
 function remember(entries: Exchange[], exchange: Exchange): void {
@@ -836,16 +873,17 @@ async function translate(
 ): Promise<string | undefined> {
   const source = value.trim();
   if (!source || source.length > MAX_TRANSLATION_CHARS || !pair.toName) return undefined;
+  const state = txState();
   const configured = config.translationModel.trim();
   const model = configuredModel(ctx, configured);
   if (!model) {
-    if (!quiet && warnedModel !== configured) {
-      warnedModel = configured;
+    if (!quiet && state.warnedModel !== configured) {
+      state.warnedModel = configured;
       ctx.notify(`Translation model "${configured}" is not available.`, "warning");
     }
     return undefined;
   }
-  warnedModel = undefined;
+  state.warnedModel = undefined;
 
   const reference =
     source.length > CONTEXT_SKIP_SOURCE_CHARS
@@ -885,13 +923,13 @@ async function translate(
     // rejection would otherwise disable translation with no sign of it.
     if (result.stopReason === "error") {
       const detail = result.errorMessage ?? "the translation request failed";
-      if (!quiet && warnedError !== detail) {
-        warnedError = detail;
+      if (!quiet && state.warnedError !== detail) {
+        state.warnedError = detail;
         ctx.notify(`Translation failed: ${detail}`, "warning");
       }
       return undefined;
     }
-    warnedError = undefined;
+    state.warnedError = undefined;
     // No JSON envelope to unpack: the model answers with the translation and
     // nothing else. The skip signal that `shouldTranslate` used to carry is
     // the instruction to echo a message that is already in the destination
@@ -1227,8 +1265,9 @@ async function resolveAlignment(
   const model = configured ? configuredModel(ctx, configured) : undefined;
   if (!model || align.selected.length > MAX_TRANSLATION_CHARS) return { kind: "passage" };
   const pair = inputPair(config);
+  const detectedLang = txState().lastUserLanguage;
   const shown =
-    pair.fromName ?? (lastUserLanguage ? languageName(lastUserLanguage) : undefined);
+    pair.fromName ?? (detectedLang ? languageName(detectedLang) : undefined);
   const request = alignmentRequest(
     align,
     pair.toName ?? "its original language",
@@ -1494,9 +1533,6 @@ export async function transformFinalMessage(
   return { message: { ...assistant, content } };
 }
 
-/** Step translations still running, each with the means to abandon it. */
-const steps = new Map<Promise<void>, AbortController>();
-
 /** Translate what the model said alongside a tool call, without holding the
  *  tool up: Pi withholds the call until `message_end` returns, so this only
  *  starts the work, and `settleSteps` collects it before the run ends. */
@@ -1511,6 +1547,7 @@ function translateStep(
   if (!live || !config.translateIntermediateResponses || !config.translationModel.trim()) return;
   const original = responseText(message);
   if (!original.trim()) return;
+  const { steps } = txState();
   const controller = new AbortController();
   const work = (async () => {
     const pair = outputPair(config, await userLanguage());
@@ -1543,6 +1580,7 @@ function translateStep(
  *  half-translated. A run the user stopped does not wait — its translations
  *  are abandoned, and each one's last frame puts its statement back. */
 export async function settleSteps(event: { messages: readonly unknown[] }): Promise<void> {
+  const { steps } = txState();
   const last = event.messages[event.messages.length - 1] as AgentMessage | undefined;
   if (last?.role === "assistant" && (last as AssistantMessage).stopReason === "aborted") {
     for (const controller of steps.values()) controller.abort();
@@ -1823,9 +1861,6 @@ export function askResultText(
   return [`User answered ${answered} of ${questions.length} questions:`, ...lines].join("\n");
 }
 
-/** Translated calls waiting for their result, by tool call id. */
-const pendingAsks = new Map<string, AskRecord>();
-
 export async function translateAsk(
   event: { toolName: string; toolCallId: string; input: unknown },
   ctx: TranslationHost,
@@ -1856,7 +1891,7 @@ export async function translateAsk(
     ctx.notify("Translation skipped: the question could not be translated.", "warning");
     return undefined;
   }
-  pendingAsks.set(
+  txState().pendingAsks.set(
     event.toolCallId,
     rewriteAsk(input, original, withAskTexts(original, translated)),
   );
@@ -1872,6 +1907,7 @@ export async function translateAskResult(
   ctx: TranslationHost,
   config: TranslationSettings,
 ) {
+  const { pendingAsks } = txState();
   const record = pendingAsks.get(event.toolCallId);
   if (!record) return undefined;
   pendingAsks.delete(event.toolCallId);

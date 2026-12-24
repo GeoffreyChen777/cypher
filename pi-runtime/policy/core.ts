@@ -63,6 +63,7 @@ import type { FloorHit, FloorSubject } from "./floor.ts";
 import { describeGrade, gradesOf, kindGrades } from "./grades.ts";
 import { isUnder, PathContext } from "./paths.ts";
 import { above, levelFile, levelName, levelStamp, readLevelFile } from "./level.ts";
+import { hostEnv } from "./host.ts";
 import type { ChatHost, HostEntry, RequestHost, UiLike } from "./host.ts";
 import type { Classification } from "./paths.ts";
 import { decide, describe } from "./policy.ts";
@@ -695,6 +696,8 @@ export interface PermissionsInit {
   botName?: string;
   /** A read-only subagent's access (config.ts `ACCESS_CAPS`); by default `CYPHER_SUBAGENT_ACCESS`, as the engine passes it. */
   access?: AccessName;
+  /** Serialized seed grants (`CYPHER_PERMISSION_SEED`) for a new topic; undefined falls back to session env. */
+  permissionSeed?: string;
   /**
    * How ripgrep is fetched when neither the agent dir nor PATH has one (discover.ts `ripgrepFor`): the hosts
    * pass Pi's own (`piRipgrepFetch`), started at once and waited for before the first index. Tests pass none.
@@ -841,6 +844,9 @@ export class Permissions {
   private levelSeen = "";
   /** The level the run was moved to since it started; undefined while it is at the one it started with. */
   private liveLevel: LevelName | undefined;
+  /** Explicit seed grants passed at construction (`PermissionsInit.permissionSeed`). */
+  private readonly permissionSeed: string | undefined;
+  private readonly hasPermissionSeed: boolean;
   private cwd: string;
   private extraRoots: string[] = [];
   private baseRoots: string[] = [];
@@ -868,21 +874,24 @@ export class Permissions {
   private readonly commands = new Map<string, { command: string; ctx: RequestContext; domains: Set<string> }>();
 
   constructor(init: PermissionsInit) {
+    const env = hostEnv();
     this.scratchDirs = init.scratch ?? tempDirs();
     this.agentDir = init.agentDir;
     this.chatId = init.chatId;
     this.home = init.home ?? homedir();
     this.levelEnv = init.levelEnv;
-    this.botId = ("botId" in init ? init.botId : process.env.CYPHER_BOT_ID) || undefined;
-    this.botName = sanitizeWorkspaceName("botName" in init ? init.botName : process.env.CYPHER_BOT_NAME);
-    this.access = init.access ?? accessName(process.env[ACCESS_ENV]);
+    this.botId = ("botId" in init ? init.botId : env.CYPHER_BOT_ID) || undefined;
+    this.botName = sanitizeWorkspaceName("botName" in init ? init.botName : env.CYPHER_BOT_NAME);
+    this.access = init.access ?? accessName(env[ACCESS_ENV]);
+    this.hasPermissionSeed = "permissionSeed" in init;
+    this.permissionSeed = init.permissionSeed;
     this.levelPath = init.levelFile ?? levelFile(init.agentDir, init.chatId);
     this.ownerWords = init.ownerWords;
     this.cwd = init.cwd;
     this.audit = new AuditLog(init.agentDir, init.chatId);
     this.grants = new GrantStore(init.chatId);
     this.created = new CreatedStore(init.chatId, ledgerFile(init.agentDir, init.chatId));
-    this.taskId = init.taskId ?? (process.env.CYPHER_TASK_ID || undefined);
+    this.taskId = ("taskId" in init ? init.taskId : env.CYPHER_TASK_ID) || undefined;
     this.created.ledger.task = this.taskId;
     this.taint = new Ledger(init.agentDir ? taintFile(init.agentDir, init.chatId) : undefined, init.chatId);
     this.denials = new Denials(denialsFile(init.agentDir, init.chatId), init.chatId);
@@ -942,6 +951,26 @@ export class Permissions {
     return next;
   }
 
+  /** Apply a live level pushed directly from the trusted engine/harness control channel. */
+  applyLiveLevel(wireLevel: string): LevelName | undefined {
+    const parsed = levelName(wireLevel);
+    if (!parsed) return undefined;
+    const next = capLevel(parsed, this.access);
+    if (this.levelPath) this.levelSeen = levelStamp(this.levelPath);
+    if (next === this.level) return undefined;
+    const from = this.level;
+    this.liveLevel = next;
+    this.level = next;
+    this.sensitiveCache = undefined;
+    this.audit.write({ tool: "level", decision: "allow", decidedBy: "user", reason: `the permission level changed from ${from} to ${next}` });
+    return next;
+  }
+
+  /** This session's working directory (never `process.cwd()` in a shared worker). */
+  get currentCwd(): string {
+    return this.cwd;
+  }
+
   get roots(): readonly string[] {
     return this.paths.roots;
   }
@@ -989,7 +1018,8 @@ export class Permissions {
     this.grants.restore(entries);
     // A workspace chat's new topic keeps the grants the topic before it had,
     // imported once (the entries then carry them).
-    for (const grant of seedGrants(entries, process.env[SEED_ENV], this.chatId)) {
+    const seed = this.hasPermissionSeed ? this.permissionSeed : hostEnv()[SEED_ENV];
+    for (const grant of seedGrants(entries, seed, this.chatId)) {
       this.grants.add(grant);
       this.appendEntry?.(GRANT_ENTRY, grant);
     }

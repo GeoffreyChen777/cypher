@@ -18,14 +18,19 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { askUserTool } from "../tools/ask-user.ts";
 import type { AskUserChat } from "../tools/ask-user.ts";
 import { registerPiTools } from "../tools/pi.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 /** The Runtime's `skills/` (beside `extensions/`, as in the source tree). */
 export const SKILLS_DIR = join(dirname(fileURLToPath(import.meta.url)), "..", "skills");
 
 export default function cypherAskUser(pi: ExtensionAPI): void {
+  const sessionCtx = currentSessionContext();
+  const env = sessionEnv(sessionCtx);
   registerPiTools<AskUserChat>(pi, [askUserTool()], (ctx) => ({
     dialogs: () => ctx.ui as never,
     hasUI: Boolean(ctx.hasUI && ctx.ui),
+    ...(sessionCtx?.agentDir ? { agentDir: sessionCtx.agentDir } : {}),
+    env,
   }));
   pi.on("resources_discover", () => (existsSync(join(SKILLS_DIR, "ask-user", "SKILL.md")) ? { skillPaths: [join(SKILLS_DIR, "ask-user")] } : {}));
 }

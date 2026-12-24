@@ -37,32 +37,42 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { patchOps, Permissions, toolOverride } from "../policy/core.ts";
 import type { ChatHost, RequestHost } from "../policy/host.ts";
-import { permissionControlEnabled } from "../policy/config.ts";
+import { permissionControlEnabled, ACCESS_ENV, accessName } from "../policy/config.ts";
 import { piRipgrepFetch } from "../policy/discover.ts";
 import { OWNER_WORDS_ENV, parseOwnerWords } from "../policy/explicit.ts";
+import { SEED_ENV } from "../policy/grants.ts";
 import { piHelperModels } from "../features/claude-one-off.ts";
 import { checkedTools, OWN_TOOLS } from "../tools/checked-tools.ts";
 import type { CheckedChat } from "../tools/checked-tools.ts";
 import { registerPiTools } from "../tools/pi.ts";
+import { currentSessionContext, installSessionFsHook, sessionEnv } from "../session-context.ts";
 
-const FS_HOOK = Symbol.for("cypher.permissions.fs");
 const APPLY_PATCH = "apply_patch";
 export { OWN_TOOLS };
 
 export default function cypherPermissions(pi: ExtensionAPI): void {
-  if (!permissionControlEnabled(getAgentDir())) return;
+  const sessionCtx = currentSessionContext();
+  const agentDir = sessionCtx?.agentDir ?? getAgentDir();
+  if (!permissionControlEnabled(agentDir)) return;
+  const env = sessionEnv(sessionCtx);
   installPermissions(
     pi,
     (ctx) =>
       new Permissions({
-        agentDir: getAgentDir(),
-        chatId: process.env.CYPHER_CHAT_ID || undefined,
+        agentDir,
+        chatId: env.CYPHER_CHAT_ID || undefined,
         cwd: ctx.cwd,
-        levelEnv: process.env.CYPHER_PERMISSION_LEVEL,
+        levelEnv: env.CYPHER_PERMISSION_LEVEL,
+        ...(sessionCtx?.permissionLevelFile ? { levelFile: sessionCtx.permissionLevelFile } : {}),
+        botId: env.CYPHER_BOT_ID || undefined,
+        botName: env.CYPHER_BOT_NAME || undefined,
+        access: accessName(env[ACCESS_ENV]),
+        taskId: env.CYPHER_TASK_ID || undefined,
+        ...(sessionCtx ? { permissionSeed: env[SEED_ENV] || undefined } : {}),
         // What the owner wrote, as the engine knows it (agent-written briefs and steering left out).
-        ownerWords: parseOwnerWords(process.env[OWNER_WORDS_ENV]),
+        ownerWords: parseOwnerWords(env[OWNER_WORDS_ENV]),
         // A fresh agent dir gets Pi's ripgrep before the first sensitive-file index.
-        fetchRipgrep: piRipgrepFetch(),
+        fetchRipgrep: piRipgrepFetch(sessionCtx?.packageDir ?? env.PI_PACKAGE_DIR),
       }),
   );
 }
@@ -75,13 +85,26 @@ export default function cypherPermissions(pi: ExtensionAPI): void {
  * (tools/policy-calls.staged.test.mjs) passes the replay machine's.
  */
 export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string }) => Permissions): void {
+  const sessionCtx = currentSessionContext();
   let permissions: Permissions | undefined;
+  let pendingLiveLevel: string | undefined;
+
+  if (sessionCtx) {
+    sessionCtx.setLiveLevel = (wireLevel: string) => {
+      if (permissions) permissions.applyLiveLevel(wireLevel);
+      else pendingLiveLevel = wireLevel;
+    };
+  }
 
   const state = (ctx: { cwd: string; sessionManager?: ExtensionContext["sessionManager"] }): Permissions => {
     if (!permissions) {
       permissions = create(ctx);
       permissions.useHost(piChatHost(ctx));
       permissions.reload(ctx.cwd, ctx.sessionManager?.getBranch() ?? []);
+      if (pendingLiveLevel) {
+        permissions.applyLiveLevel(pendingLiveLevel);
+        pendingLiveLevel = undefined;
+      }
     }
     return permissions;
   };
@@ -103,13 +126,15 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
    * asked (no Cypher, an older one): the words it started with stand.
    */
   const ownerWordsNow = async () => {
-    const chatId = process.env.CYPHER_CHAT_ID;
-    const module = process.env.CYPHER_ENGINE_CLIENT_MODULE;
+    const env = sessionEnv(sessionCtx);
+    const chatId = env.CYPHER_CHAT_ID;
+    const module = env.CYPHER_ENGINE_CLIENT_MODULE;
+    const socketPath = env.CYPHER_ENGINE_SOCKET;
     if (!chatId || !module) return undefined;
     let client: { call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<{ words?: unknown } | undefined>; close(): void } | undefined;
     try {
       const { connectEngine } = await import(pathToFileURL(module).href);
-      client = await connectEngine({ timeoutMs: 2000 });
+      client = await connectEngine({ ...(socketPath ? { socketPath } : {}), timeoutMs: 2000 });
       const reply = await client!.call("OwnerWords", { chatId }, { timeoutMs: 3000 });
       return reply?.words ? parseOwnerWords(JSON.stringify(reply.words)) : undefined;
     } catch {
@@ -124,13 +149,15 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
    * the chat's level file changed. Undefined when the engine can't be asked: no higher level is taken.
    */
   const levelNow = async () => {
-    const chatId = process.env.CYPHER_CHAT_ID;
-    const module = process.env.CYPHER_ENGINE_CLIENT_MODULE;
+    const env = sessionEnv(sessionCtx);
+    const chatId = env.CYPHER_CHAT_ID;
+    const module = env.CYPHER_ENGINE_CLIENT_MODULE;
+    const socketPath = env.CYPHER_ENGINE_SOCKET;
     if (!chatId || !module) return undefined;
     let client: { call(method: string, params?: unknown, options?: { timeoutMs?: number }): Promise<{ level?: unknown } | undefined>; close(): void } | undefined;
     try {
       const { connectEngine } = await import(pathToFileURL(module).href);
-      client = await connectEngine({ timeoutMs: 2000 });
+      client = await connectEngine({ ...(socketPath ? { socketPath } : {}), timeoutMs: 2000 });
       const reply = await client!.call("PermissionLevel", { chatId }, { timeoutMs: 3000 });
       return typeof reply?.level === "string" ? reply.level : undefined;
     } catch {
@@ -202,13 +229,14 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
     branch: () => ctx.sessionManager.getBranch(),
     shell: shellSettings,
     factoryContext: ctx,
+    ...(sessionCtx?.pgroups ? { bashOperations: (toolUseId: string) => sessionCtx.pgroups!.operations(toolUseId, shellSettings().shell) } : {}),
   }));
 
   // --- apply_patch (pi-codex-tools) and other tools ----------------------------------
 
   const inflightKey = (id: string) => `call:${id}`;
 
-  (globalThis as Record<symbol, unknown>)[FS_HOOK] = {
+  installSessionFsHook(sessionCtx, {
     open: async (path: string, flags?: number | string, mode?: number) => {
       const st = permissions;
       if (!st || !st.enforcing) return nodeFs.open(path, flags as number, mode);
@@ -226,7 +254,7 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
       const st = permissions;
       if (st && st.enforcing) {
         let covered = false;
-        for (const approved of st.inflight.values()) if (approved.coversParentOf(st.paths.canonical(path, process.cwd()))) covered = true;
+        for (const approved of st.inflight.values()) if (approved.coversParentOf(st.paths.canonical(path, st.currentCwd))) covered = true;
         if (!covered) st.assert("write", path, undefined);
       }
       return nodeFs.mkdir(path, options as never);
@@ -236,7 +264,7 @@ export function installPermissions(pi: ExtensionAPI, create: (ctx: { cwd: string
       const canonical = st && st.enforcing ? st.assert("write", path, undefined) : path;
       return nodeFs.unlink(canonical);
     },
-  };
+  });
 
   pi.on("session_start", async (_event, ctx) => {
     const st = state(ctx);

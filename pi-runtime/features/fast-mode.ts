@@ -29,6 +29,7 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { sessionEnv } from "../session-context.ts";
 
 export const FAST_SERVICE_TIER = "priority";
 export const MINIMUM_GPT_VERSION = [5, 4];
@@ -81,7 +82,7 @@ export function shouldApplyFastMode(selected: ModelRef | undefined, payload: unk
 }
 
 /** The agent's default (`settings.json`), read again at every session start. */
-export function defaultEnabled(agentDir: string | undefined = process.env.PI_CODING_AGENT_DIR): boolean {
+export function defaultEnabled(agentDir: string | undefined = sessionEnv().PI_CODING_AGENT_DIR): boolean {
   if (!agentDir) return false;
   try {
     const settings = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8"));
@@ -105,7 +106,7 @@ export function sessionState(entries: SessionEntry[]): boolean | undefined {
 }
 
 /** What the run's environment asks for, if anything. */
-export function requestedState(env: Record<string, string | undefined> = process.env): boolean | undefined {
+export function requestedState(env: Record<string, string | undefined> = sessionEnv()): boolean | undefined {
   const value = env[REQUEST_ENV]?.trim().toLowerCase();
   if (value === "on") return true;
   if (value === "off") return false;

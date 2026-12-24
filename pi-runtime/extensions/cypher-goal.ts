@@ -11,7 +11,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 import { goalTools } from "../tools/goal.ts";
 import { registerPiTools } from "../tools/pi.ts";
+import { sessionEnv } from "../session-context.ts";
 
 export default function cypherGoal(pi: ExtensionAPI): void {
-  registerPiTools(pi, goalTools({ terminate: true }), () => undefined);
+  registerPiTools(pi, goalTools({ terminate: true, env: sessionEnv() }), () => undefined);
 }

@@ -1444,3 +1444,134 @@ async fn real_claude_and_agy_harnesses_detect_live_detached_pgroups() {
 
     core.shutdown().await;
 }
+
+/// Layer 1 + Layer 2b integration: a REAL `PiHarness` backed by a shared
+/// multiplexed worker inside `EngineCore`:
+/// - Multiplexes 2 concurrent Pi chats on 1 shared worker PID.
+/// - `backgroundActivity` reported by the worker exempts a parked chat from
+///   Layer 1 LRU warm-pool eviction (both `RunControls::background_activity`
+///   and `PiHarness::has_background_activity`).
+/// - Evicting a parked Pi chat sends `close` for ONLY that `sessionKey` (keeping
+///   the sibling chat warm on the same worker), stamps ZERO `aborted` entry in
+///   the chat transcript, and resumes cleanly via `switch_session` on next send.
+/// - Once all sessions close, the empty worker auto-stops after `idle_after`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pi_shared_worker_park_evict_resume_and_background_exemption() {
+    use cypher_harness::Harness;
+    use cypher_harness::pi::{PiHarness, WorkerPoolConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("worker-audit.jsonl");
+    let script = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../harness/tests/fixtures/fake-pi-worker.py");
+    let log_for_launcher = log_path.clone();
+    let pi = Arc::new(
+        PiHarness::new(dir.path().join("pi-sessions"))
+            .with_worker_pool_config(WorkerPoolConfig {
+                max_sessions_per_worker: 8,
+                idle_after: Duration::from_millis(180),
+                ..Default::default()
+            })
+            .with_worker_launcher(Arc::new(move || {
+                let mut cmd = tokio::process::Command::new("python3");
+                cmd.arg("-u")
+                    .arg(&script)
+                    .env("FAKE_WORKER_LOG", &log_for_launcher);
+                Some(cmd)
+            })),
+    );
+    let core = support::assemble_with(
+        &dir.path().join("data"),
+        HarnessId::Pi,
+        vec![pi.clone() as Arc<dyn Harness>],
+    );
+    core.sessions.set_max_parked_sessions(1);
+
+    for id in ["pi-w1", "pi-w2"] {
+        core.workspace
+            .import_chat_row(&make_chat(&core, id))
+            .unwrap();
+    }
+
+    // Chat 1 runs `bg_on` -> worker sets backgroundActivity=true and parks chat 1.
+    dispatch_and_park(&core, "pi-w1", HarnessId::Pi, "bg_on").await;
+    assert!(pi.has_background_activity("pi-w1"));
+    assert!(core.sessions.has_background_activity("pi-w1"));
+
+    // Chat 2 parks while warm-pool cap is 1: chat 1 MUST be exempted because of
+    // its active backgroundActivity! Both sessions share 1 worker PID!
+    dispatch_and_park(&core, "pi-w2", HarnessId::Pi, "hello-w2").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(
+        core.sessions.has_run("pi-w1"),
+        "parked Pi chat with worker backgroundActivity must be exempt from LRU eviction"
+    );
+    assert!(core.sessions.has_run("pi-w2"));
+    let stats_both = pi.worker_pool_stats().await;
+    assert_eq!(stats_both.live_workers, 1);
+    assert_eq!(stats_both.total_spawns, 1);
+    assert_eq!(stats_both.active_sessions, 2);
+
+    // Clear backgroundActivity on chat 1 via steered turn (`bg_off`):
+    // now BOTH chats are eligible parked with cap=1, so the oldest parked chat (pi-w2)
+    // is evicted cleanly while pi-w1 stays warm on the SAME worker!
+    core.sessions
+        .steer("pi-w1", "bg_off", None)
+        .await
+        .expect("steer bg_off");
+    wait_for_within(
+        || !pi.has_background_activity("pi-w1") && !core.sessions.has_run("pi-w2"),
+        "pi-w2 to be LRU-evicted after pi-w1 clears backgroundActivity",
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(core.sessions.has_run("pi-w1"), "pi-w1 must remain warm");
+    assert_eq!(status(&core, "pi-w2"), Some(SessionStatus::Idle));
+
+    // ZERO `aborted` transcript stamp on evicted pi-w2!
+    let w2_entries = entries(&core, "pi-w2");
+    assert!(
+        !w2_entries
+            .iter()
+            .any(|e| e.status == Some(MessageStatus::Aborted)),
+        "clean worker session eviction must never stamp aborted: {w2_entries:#?}"
+    );
+
+    // Sending a follow-up message on evicted pi-w2 resumes cleanly via `switch_session`
+    // on the shared worker (and now evicts pi-w1 under cap=1)!
+    dispatch_and_park(&core, "pi-w2", HarnessId::Pi, "resumed-w2").await;
+    wait_for_within(
+        || !core.sessions.has_run("pi-w1"),
+        "pi-w1 to be LRU-evicted once pi-w2 resumes",
+        Duration::from_secs(5),
+    )
+    .await;
+
+    // Verify audit log recorded `close` for pi-w2 AND `switch_session` on resume!
+    let audit = std::fs::read_to_string(&log_path).unwrap_or_default();
+    assert!(
+        audit.contains(r#""event":"close""#) && audit.contains(r#""chatId":"pi-w2""#),
+        "expected close frame for evicted pi-w2 in audit log:\n{audit}"
+    );
+    assert!(
+        audit.contains(r#""event":"switch_session""#),
+        "expected switch_session on pi-w2 resume in audit log:\n{audit}"
+    );
+
+    // Evict the last remaining chat (memory pressure) -> worker becomes empty and auto-stops after idle_after!
+    assert_eq!(core.sessions.evict_parked_for_memory_pressure(), 1);
+    wait_for_within(
+        || !core.sessions.has_run("pi-w2"),
+        "pi-w2 to evict under cap=0",
+        Duration::from_secs(5),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    let stats_idle = pi.worker_pool_stats().await;
+    assert_eq!(
+        stats_idle.live_workers, 0,
+        "empty shared worker must auto-stop after all Layer 1 sessions evict"
+    );
+
+    core.shutdown().await;
+}

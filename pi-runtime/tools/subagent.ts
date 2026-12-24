@@ -77,6 +77,7 @@ import {
 } from "./subagent-tasks.ts";
 import type { BackgroundMessage, PersistedTaskState, PersistedTaskStatus } from "./subagent-tasks.ts";
 import type { CypherTool, ToolCall, ToolResult } from "./tool.ts";
+import { currentSessionContext, sessionEnv } from "../session-context.ts";
 
 export { TASK_STATE_ENTRY, TASK_RESULT_DELIVERY_PREFIX, reconstructTaskStates as taskStates } from "./subagent-tasks.ts";
 export type { BackgroundMessage, PersistedTaskState as TaskState } from "./subagent-tasks.ts";
@@ -91,7 +92,7 @@ const MODEL_CHOICES_LISTED = 40;
 export const INCOMING_MESSAGE_TYPE = "pi_message_request";
 
 /** Is this run a subagent's own chat? Then it delegates no further (no `subagent`, no delegation section). */
-export function isChildRun(env: NodeJS.ProcessEnv = process.env): boolean {
+export function isChildRun(env: NodeJS.ProcessEnv = sessionEnv()): boolean {
   return env[ENV_ROLE] === ROLE_CHILD;
 }
 
@@ -343,7 +344,7 @@ export function delegationSection(entries: readonly unknown[], systemPrompt: str
 }
 
 /** The section a chat's prompt ends with: none in a child chat, which never delegates (`isChildRun`). */
-export function chatDelegationSection(entries: readonly unknown[], systemPrompt: string, env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function chatDelegationSection(entries: readonly unknown[], systemPrompt: string, env: NodeJS.ProcessEnv = sessionEnv()): string | undefined {
   return isChildRun(env) ? undefined : delegationSection(entries, systemPrompt);
 }
 
@@ -623,7 +624,7 @@ const DELIVERY_POLL_MS = 250;
 
 export function subagents(deps: SubagentDeps): Subagents {
   const mint = deps.mint ?? (() => randomUUID());
-  const env = deps.env ?? process.env;
+  const env = deps.env ?? sessionEnv();
   const connect = deps.connect ?? (() => connectFromEnv(env));
   /** This process: a run another process owned and left running is not being watched. */
   const ownerRuntimeId = randomUUID();
@@ -846,7 +847,7 @@ export function subagents(deps: SubagentDeps): Subagents {
     if (!accepting) throw new Error("This Pi session is shutting down and cannot accept new subagent tasks.");
     validateLaunchText("agent", agent.name);
     validateLaunchText("task", taskText, { allowEmpty: true });
-    const runCwd = normalizeCwd(cwdOverride ?? context.cwd ?? process.cwd());
+    const runCwd = normalizeCwd(cwdOverride ?? context.cwd ?? currentSessionContext()?.cwd ?? process.cwd());
     validateLaunchText("cwd", runCwd);
     const runId = mint();
     const address = resolveAddress(discoverAgents(deps.agentDirs()), agent, runId, requestedAddress);
