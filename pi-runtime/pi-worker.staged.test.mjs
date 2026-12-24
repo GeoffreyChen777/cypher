@@ -15,6 +15,7 @@
 //   CYPHER_PI_RUNTIME_STAGE=<stage> <stage>/bin/node --test <this file>
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
@@ -22,6 +23,22 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
+
+import { drain, progress } from "./test-support/waits.mjs";
+
+async function waitProcessGone(pid, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err?.code === "ESRCH") return;
+      throw err;
+    }
+    await drain();
+  }
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
 
 const stage = process.env.CYPHER_PI_RUNTIME_STAGE;
 assert.ok(stage, "CYPHER_PI_RUNTIME_STAGE must point at a staged Pi runtime");
@@ -139,6 +156,7 @@ function startWorker() {
 
   const frames = [];
   const listeners = new Set();
+  const incoming = progress();
   const rl = createInterface({ input: child.stdout });
   rl.on("line", (line) => {
     let parsed;
@@ -148,6 +166,7 @@ function startWorker() {
       return;
     }
     frames.push(parsed);
+    incoming.bump();
     for (const listener of [...listeners]) listener(parsed);
   });
 
@@ -155,56 +174,42 @@ function startWorker() {
     child.stdin.write(`${JSON.stringify(obj)}\n`);
   };
 
-  const waitFor = (predicate, label, timeoutMs = 45_000) => {
-    const existing = frames.find(predicate);
-    if (existing) return Promise.resolve(existing);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        listeners.delete(onFrame);
-        reject(new Error(`timed out waiting for ${label}\nstderr:\n${stderr}`));
-      }, timeoutMs);
-      const onFrame = (frame) => {
-        if (predicate(frame)) {
-          clearTimeout(timer);
-          listeners.delete(onFrame);
-          resolve(frame);
-        }
-      };
-      listeners.add(onFrame);
-    });
+  const waitFor = async (predicate, label) => {
+    let found;
+    await incoming.until(() => {
+      found = frames.find(predicate);
+      return found !== undefined;
+    }, `${label}\nstderr:\n${stderr}`);
+    return found;
   };
 
-  const waitNew = (predicate, label, timeoutMs = 45_000) =>
-    new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        listeners.delete(onFrame);
-        reject(new Error(`timed out waiting for ${label}\nstderr:\n${stderr}`));
-      }, timeoutMs);
-      const onFrame = (frame) => {
-        if (predicate(frame)) {
-          clearTimeout(timer);
-          listeners.delete(onFrame);
-          resolve(frame);
+  const waitNew = async (predicate, label) => {
+    const startIdx = frames.length;
+    let found;
+    await incoming.until(() => {
+      for (let i = startIdx; i < frames.length; i++) {
+        if (predicate(frames[i])) {
+          found = frames[i];
+          return true;
         }
-      };
-      listeners.add(onFrame);
-    });
+      }
+      return false;
+    }, `${label}\nstderr:\n${stderr}`);
+    return found;
+  };
 
   const stop = async () => {
     try {
       child.stdin.end();
     } catch {}
-    await new Promise((resolve) => {
-      if (child.exitCode !== null) return resolve();
-      const timer = setTimeout(() => {
+    if (child.exitCode === null) {
+      try {
+        await once(child, "exit", { signal: AbortSignal.timeout(5_000) });
+      } catch {
         child.kill("SIGKILL");
-        resolve();
-      }, 5_000);
-      child.once("exit", () => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
+        await once(child, "exit").catch(() => {});
+      }
+    }
     rl.close();
   };
 
@@ -455,7 +460,7 @@ test("detached bash pgroup reports backgroundActivity and closes cleanly without
       bgCleared,
       worker.waitFor((f) => f.type === "closed" && f.requestId === "close-bg-A", "close-bg-A"),
     ]);
-    await new Promise((r) => setTimeout(r, 80));
+    await waitProcessGone(bgPid);
     assert.throws(() => process.kill(bgPid, 0), { code: "ESRCH" }, "closing bg-A must kill its detached pgroup");
 
     const settledB = worker.waitNew((f) => f.type === "rpc" && f.sessionKey === "bg-B" && f.payload?.type === "agent_settled", "bg-B settle");

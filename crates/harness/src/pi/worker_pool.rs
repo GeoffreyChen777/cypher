@@ -480,6 +480,7 @@ struct PoolInner {
     total_spawns: AtomicU64,
     total_recycles: AtomicU64,
     total_crashes: AtomicU64,
+    state_changed: Notify,
 }
 
 /// Cloneable lightweight handle for interrupt escalation & live level updates
@@ -677,6 +678,7 @@ impl PiWorkerPool {
                 total_spawns: AtomicU64::new(0),
                 total_recycles: AtomicU64::new(0),
                 total_crashes: AtomicU64::new(0),
+                state_changed: Notify::new(),
             }),
         }
     }
@@ -716,6 +718,29 @@ impl PiWorkerPool {
         }
     }
 
+    /// Wait until [`Self::stats`] satisfies `pred` or `budget` elapses, waking
+    /// directly on pool state transitions (spawns, recycles, crashes, idle stops).
+    pub async fn wait_for_stats(
+        &self,
+        budget: Duration,
+        mut pred: impl FnMut(&WorkerPoolStats) -> bool,
+    ) -> Result<WorkerPoolStats, WorkerPoolStats> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            let notified = self.inner.state_changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let stats = self.stats().await;
+            if pred(&stats) {
+                return Ok(stats);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let stats = self.stats().await;
+                return if pred(&stats) { Ok(stats) } else { Err(stats) };
+            }
+        }
+    }
+
     /// Mark all live workers draining and stop any that are currently idle
     /// (called on `invalidate_discovery` so provider/extension updates take effect).
     pub fn recycle_idle(&self) {
@@ -738,6 +763,7 @@ impl PiWorkerPool {
             }
             for w in to_stop {
                 pool.total_recycles.fetch_add(1, Ordering::SeqCst);
+                pool.state_changed.notify_waiters();
                 w.send_shutdown();
                 drop(w);
             }
@@ -906,6 +932,7 @@ impl PiWorkerPool {
             slots.idle_generation = slots.idle_generation.wrapping_add(1);
         }
         workers.push(Arc::clone(&worker));
+        self.inner.state_changed.notify_waiters();
         Ok(worker)
     }
 
@@ -1118,6 +1145,8 @@ async fn worker_read_loop(
         let worker_id = worker.id;
         let mut workers = pool.workers.lock().await;
         workers.retain(|w| w.id != worker_id);
+        drop(workers);
+        pool.state_changed.notify_waiters();
     }
 }
 
@@ -1329,6 +1358,7 @@ async fn retire_empty_worker(
         } else {
             tracing::info!(worker_id = worker.id, pid = ?worker.pid, "stopping idle pi shared worker");
         }
+        pool.state_changed.notify_waiters();
         worker.send_shutdown();
         // Give the worker a brief window to exit cleanly on its own before Drop's SIGKILL.
         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);

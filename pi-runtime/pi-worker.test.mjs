@@ -32,15 +32,32 @@ import {
   translateAsk,
   translateAskResult,
 } from "./features/translation.ts";
+import { deferred, drain, progress } from "./test-support/waits.mjs";
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function waitProcessGone(pid, timeoutMs = 5_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch (err) {
+      if (err?.code === "ESRCH") return;
+      throw err;
+    }
+    await drain();
+  }
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
 
 test("worker protocol: multiplexes concurrent sessions, routes rpc/level/backgroundActivity, and isolates close", async () => {
   const emitted = [];
   const opened = new Map();
+  const frames = progress();
 
   const worker = createWorker({
-    write: (frame) => emitted.push(frame),
+    write: (frame) => {
+      emitted.push(frame);
+      frames.bump();
+    },
     memoryUsage: () => ({ rss: 42 * 1024 * 1024, heapUsed: 12 * 1024 * 1024 }),
     async openSession(frame, callbacks) {
       const state = {
@@ -86,7 +103,12 @@ test("worker protocol: multiplexes concurrent sessions, routes rpc/level/backgro
   const send = (obj) => input.write(`${JSON.stringify(obj)}\n`);
   send({ type: "open", requestId: "o1", sessionKey: "s1", cwd: "/tmp/a" });
   send({ type: "open", requestId: "o2", sessionKey: "s2", cwd: "/tmp/b" });
-  await sleep(25);
+  await frames.until(
+    () =>
+      emitted.some((f) => f.type === "open_result" && f.requestId === "o1") &&
+      emitted.some((f) => f.type === "open_result" && f.requestId === "o2"),
+    "both sessions opened",
+  );
 
   // Duplicate sessionKey is rejected cleanly without harming the existing session.
   send({ type: "open", requestId: "o2-dup", sessionKey: "s2", cwd: "/tmp/c" });
@@ -96,10 +118,10 @@ test("worker protocol: multiplexes concurrent sessions, routes rpc/level/backgro
   send({ type: "rpc", sessionKey: "s1", payload: { type: "bg_on" } });
   send({ type: "rpc", sessionKey: "s1", payload: { type: "bg_off" } });
   send({ type: "stats", requestId: "st1" });
-  await sleep(25);
+  await frames.until((() => emitted.some((f) => f.type === "stats" && f.requestId === "st1")), "stats st1");
 
   send({ type: "close", requestId: "c1", sessionKey: "s1" });
-  await sleep(25);
+  await frames.until(() => emitted.some((f) => f.type === "closed" && f.requestId === "c1"), "closed c1");
   // Session s2 stays alive after s1 closes.
   send({ type: "rpc", sessionKey: "s2", payload: { id: "p3", type: "prompt", message: "still-here" } });
   send({ type: "close", requestId: "c2", sessionKey: "s2" });
@@ -182,9 +204,12 @@ test("session-context: concurrent ALS sessions isolate env, bash env overlay, FS
       async unlink(p) { hookCalls.push(`B:unlink:${p}`); },
     });
 
+    const aEntered = deferred();
+    const bFinished = deferred();
     const [resA, resB] = await Promise.all([
       runWithSessionContext(ctxA, async () => {
-        await sleep(15);
+        aEntered.resolve();
+        await bFinished.promise;
         const env = sessionEnv();
         const bashEnv = overlaySessionBashEnv({
           PATH: "/usr/bin",
@@ -210,7 +235,7 @@ test("session-context: concurrent ALS sessions isolate env, bash env overlay, FS
         };
       }),
       runWithSessionContext(ctxB, async () => {
-        await sleep(5);
+        await aEntered.promise;
         const env = sessionEnv();
         const bashEnv = overlaySessionBashEnv({
           PATH: "/usr/bin",
@@ -220,6 +245,7 @@ test("session-context: concurrent ALS sessions isolate env, bash env overlay, FS
         });
         const hook = globalThis[FS_HOOK_SYMBOL];
         const openRes = await hook.open("/tmp/proj-b/file.txt");
+        bFinished.resolve();
         return {
           key: currentSessionContext()?.sessionKey,
           chatId: env.CYPHER_CHAT_ID,
@@ -306,7 +332,7 @@ test("session-pgroups: tracks detached background jobs per session and reaps onl
 
     // Closing session A kills ONLY session A's detached sleep; session B's survives.
     pgA.reapAll();
-    await sleep(80);
+    await waitProcessGone(pidA);
     assert.equal(pgA.hasBackgroundActivity(), false);
     assert.deepEqual(bgA, [true, false]);
     assert.throws(() => process.kill(pidA, 0), { code: "ESRCH" });
@@ -390,10 +416,13 @@ test("translation isolation: concurrent worker sessions keep separate language, 
 
   // Session A writes Chinese (learned locally via scriptLanguage -> cmn).
   // Session B writes English (no Chinese learned).
+  const aInputDone = deferred();
+  const bInputDone = deferred();
   await Promise.all([
     runWithSessionContext(ctxA, async () => {
       await transformInput({ text: "你好世界", source: "interactive" }, a.host, config);
-      await sleep(10);
+      aInputDone.resolve();
+      await bInputDone.promise;
       const outA = await transformFinalMessage(
         { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Answer A" }] } },
         a.host,
@@ -403,7 +432,8 @@ test("translation isolation: concurrent worker sessions keep separate language, 
     }),
     runWithSessionContext(ctxB, async () => {
       await transformInput({ text: "Please check build", source: "interactive" }, b.host, config);
-      await sleep(10);
+      bInputDone.resolve();
+      await aInputDone.promise;
       // Session B never learned Chinese from Session A -> no return language -> untouched!
       const outB = await transformFinalMessage(
         { message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Answer B" }] } },

@@ -23,6 +23,7 @@ import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyD
 import { chatPermissions } from "../claude-driver/claude-host.ts";
 import { Permissions } from "../policy/core.ts";
 import { levelFile } from "../policy/level.ts";
+import { drain } from "../test-support/waits.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const FAKE = join(here, "fake-agy.mjs");
@@ -1691,8 +1692,9 @@ test("backgroundActivity: undelivered background outbox result stays active=true
   // Simulate agy needing restart (so driver.deliver returns false and the result stays owed in outbox).
   h.driver.needsRestart = true;
   engine.emit("child-1", { type: "sessionStarted", harness: "antigravity", model: "m", tools: [], cwd: "/", sessionId: "s1", assistantMessageId: "a1" }, { type: "textDelta", text: "owed finding" }, { type: "done", status: "completed", result: "owed finding", error: null, sessionId: "s1" });
-  // Give promises time to settle; backgroundActivity must remain true because the outbox entry is undelivered!
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // Drain event-loop turns (no timers/I/O on this path): backgroundActivity must remain true because the outbox entry is undelivered.
+  await drain();
+  await drain();
   assert.equal(subs.hasBackgroundActivity(), true);
   assert.equal(h.driver.hasBackgroundActivity, true);
   assert.deepEqual(bgFrames(), [{ type: "backgroundActivity", active: true }]);

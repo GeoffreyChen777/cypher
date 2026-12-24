@@ -446,6 +446,15 @@ impl PiHarness {
         self.worker_pool.stats().await
     }
 
+    /// Wait until [`Self::worker_pool_stats`] satisfies `pred` or `budget` elapses.
+    pub async fn wait_for_worker_pool_stats(
+        &self,
+        budget: Duration,
+        pred: impl FnMut(&WorkerPoolStats) -> bool,
+    ) -> Result<WorkerPoolStats, WorkerPoolStats> {
+        self.worker_pool.wait_for_stats(budget, pred).await
+    }
+
     /// Point pi children at the local engine IPC socket path (production
     /// assembly). `None` keeps the harness standalone (tests, edge-less).
     pub fn with_engine_bridge(mut self, socket: Option<String>) -> Self {

@@ -295,7 +295,7 @@ async fn dispatch_and_park(core: &EngineCore, chat_id: &str, harness: HarnessId,
         .await
         .expect("dispatch");
     wait_for_within(
-        || core.sessions.has_run(chat_id) && status(core, chat_id) == Some(SessionStatus::Idle),
+        || core.sessions.is_parked(chat_id) && status(core, chat_id) == Some(SessionStatus::Idle),
         &format!("{chat_id} to park"),
         Duration::from_secs(10),
     )
@@ -526,13 +526,11 @@ async fn warm_pool_lru_cap_ordering_zero_cap_and_clean_resume() {
     }
 
     dispatch_and_park(&core, "c1", HarnessId::Pi, "first").await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
     dispatch_and_park(&core, "c2", HarnessId::Pi, "second").await;
     assert!(core.sessions.has_run("c1"));
     assert!(core.sessions.has_run("c2"));
 
     // Parking c3 brings eligible parked count to 3 > cap(2): oldest (c1) is evicted.
-    tokio::time::sleep(Duration::from_millis(20)).await;
     dispatch_and_park(&core, "c3", HarnessId::Pi, "third").await;
     wait_for_within(
         || !core.sessions.has_run("c1") && state.exit_count("c1") == 1,
@@ -1114,7 +1112,9 @@ async fn steer_and_dispatch_during_active_eviction_respawns_cleanly() {
     );
 
     // Queue a durable Steer command (exact production path) while the old run
-    // is STILL exiting, then release the old run's exit gate 50ms later.
+    // is STILL exiting, wait until DocHost's command runner starts processing
+    // it (observable via `note_focused_chat`), then release the old run's exit gate.
+    core.sessions.clear_focused_chat();
     core.doc_host
         .queue_command(
             "race-a",
@@ -1125,11 +1125,13 @@ async fn steer_and_dispatch_during_active_eviction_respawns_cleanly() {
             },
         )
         .expect("queue steer");
-    let release = gate.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        release.notify_one();
-    });
+    wait_for_within(
+        || core.sessions.focused_chat().as_deref() == Some("race-a"),
+        "DocHost to start draining Steer while old run is still exiting",
+        Duration::from_secs(5),
+    )
+    .await;
+    gate.notify_one();
 
     // Wait for the fresh respawn to complete Turn 2 with engine-owned resume!
     wait_for_within(
@@ -1501,7 +1503,6 @@ async fn pi_shared_worker_park_evict_resume_and_background_exemption() {
     // Chat 2 parks while warm-pool cap is 1: chat 1 MUST be exempted because of
     // its active backgroundActivity! Both sessions share 1 worker PID!
     dispatch_and_park(&core, "pi-w2", HarnessId::Pi, "hello-w2").await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
     assert!(
         core.sessions.has_run("pi-w1"),
         "parked Pi chat with worker backgroundActivity must be exempt from LRU eviction"
@@ -1566,8 +1567,10 @@ async fn pi_shared_worker_park_evict_resume_and_background_exemption() {
         Duration::from_secs(5),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(320)).await;
-    let stats_idle = pi.worker_pool_stats().await;
+    let stats_idle = pi
+        .wait_for_worker_pool_stats(Duration::from_secs(5), |s| s.live_workers == 0)
+        .await
+        .expect("empty shared worker must auto-stop after all Layer 1 sessions evict");
     assert_eq!(
         stats_idle.live_workers, 0,
         "empty shared worker must auto-stop after all Layer 1 sessions evict"

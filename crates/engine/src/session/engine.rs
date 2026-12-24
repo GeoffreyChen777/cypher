@@ -820,6 +820,13 @@ impl SessionsEngine {
         self.inner.focused_tx.borrow().clone()
     }
 
+    /// Whether `chat_id` currently has a warm run parked in the idle pool.
+    pub fn is_parked(&self, chat_id: &str) -> bool {
+        lock(&self.inner.runs)
+            .get(chat_id)
+            .is_some_and(|h| h.parked_since.is_some())
+    }
+
     /// Whether `chat_id` currently has active background work that makes
     /// evicting its parked run unsafe:
     /// 1. Run-level background activity flag (`RunControls::background_activity`,

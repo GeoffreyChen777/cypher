@@ -90,6 +90,23 @@ async fn start_run(harness: &PiHarness, cwd: &Path, chat_id: &str, prompt: &str)
     }
 }
 
+async fn next_started(
+    stream: &mut futures::stream::BoxStream<
+        'static,
+        Result<AgentEvent, cypher_harness::HarnessError>,
+    >,
+) {
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("session_started before timeout")
+    {
+        if matches!(item.expect("stream ok"), AgentEvent::SessionStarted { .. }) {
+            return;
+        }
+    }
+    panic!("stream ended before SessionStarted");
+}
+
 async fn next_done(
     stream: &mut futures::stream::BoxStream<
         'static,
@@ -238,8 +255,11 @@ async fn crash_containment_fails_only_crashed_worker_sessions_and_respawns_lazil
     let survivor_pid = stats.worker_pids[1];
     assert_ne!(victim_pid, survivor_pid);
 
-    // Wait briefly so w1_a and w1_b are mid-turn inside Worker #1, then SIGKILL Worker #1!
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Wait until both w1_a and w1_b are mid-turn inside Worker #1, then SIGKILL Worker #1!
+    tokio::join!(
+        next_started(&mut w1_a.events),
+        next_started(&mut w1_b.events),
+    );
     unsafe {
         libc::kill(victim_pid as i32, libc::SIGKILL);
     }
@@ -306,9 +326,14 @@ async fn empty_worker_recycles_on_completed_count_and_rss_watermark_and_idle_tim
         pids.push(text);
         h.interrupt.cancel();
         while h.events.next().await.is_some() {}
-        // Allow async recycle task to retire worker after session #2 closes.
+        // Wait for async recycle task to retire worker after session #2 closes.
         if i == 2 {
-            tokio::time::sleep(Duration::from_millis(120)).await;
+            harness_count
+                .wait_for_worker_pool_stats(Duration::from_secs(5), |s| {
+                    s.live_workers == 0 && s.total_recycles >= 1
+                })
+                .await
+                .expect("worker must recycle after 2 completed sessions");
         }
     }
     let stats_count = harness_count.worker_pool_stats().await;
@@ -336,9 +361,12 @@ async fn empty_worker_recycles_on_completed_count_and_rss_watermark_and_idle_tim
     let (_, t1, _) = next_done(&mut r1.events).await;
     r1.interrupt.cancel();
     while r1.events.next().await.is_some() {}
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    let stats_rss_mid = harness_rss.worker_pool_stats().await;
+    let stats_rss_mid = harness_rss
+        .wait_for_worker_pool_stats(Duration::from_secs(5), |s| {
+            s.live_workers == 0 && s.total_recycles == 1
+        })
+        .await
+        .expect("worker exceeding RSS cap must recycle when empty");
     assert_eq!(
         stats_rss_mid.live_workers, 0,
         "worker exceeding RSS cap must recycle when empty"
@@ -369,8 +397,10 @@ async fn empty_worker_recycles_on_completed_count_and_rss_watermark_and_idle_tim
     i1.interrupt.cancel();
     while i1.events.next().await.is_some() {}
 
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let stats_idle = harness_idle.worker_pool_stats().await;
+    let stats_idle = harness_idle
+        .wait_for_worker_pool_stats(Duration::from_secs(5), |s| s.live_workers == 0)
+        .await
+        .expect("empty worker must auto-stop after idle_after");
     assert_eq!(
         stats_idle.live_workers, 0,
         "empty worker must auto-stop after idle_after"
@@ -433,7 +463,7 @@ async fn live_level_background_activity_and_isolated_interrupt_escalation() {
     // 2. Interrupt escalation on a stuck session (`ignore_abort`) closes ONLY that session,
     //    never killing the shared worker or disturbing sibling `chat-bg`!
     let mut h_stuck = start_run(&harness, tmp.path(), "chat-stuck", "ignore_abort").await;
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    next_started(&mut h_stuck.events).await;
     h_stuck.interrupt.cancel();
     let (stuck_status, _, _) = next_done(&mut h_stuck.events).await;
     assert_eq!(stuck_status, DoneStatus::Interrupted);

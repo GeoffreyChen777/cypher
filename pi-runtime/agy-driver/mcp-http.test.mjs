@@ -290,16 +290,15 @@ test("cancellation: notifications/cancelled AND HTTP connection close both abort
       const key = String(args.key);
       started.get(key)?.();
       return await new Promise((resolve) => {
-        const timer = setTimeout(() => resolve({ content: [{ type: "text", text: "finished" }] }), 30_000);
-        signal.addEventListener(
-          "abort",
-          () => {
-            clearTimeout(timer);
-            aborted.get(key)?.();
-            resolve({ content: [{ type: "text", text: "aborted" }], isError: true });
-          },
-          { once: true },
-        );
+        const onAbort = () => {
+          aborted.get(key)?.();
+          resolve({ content: [{ type: "text", text: "aborted" }], isError: true });
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
       });
     },
   });
