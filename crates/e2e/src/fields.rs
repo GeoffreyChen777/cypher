@@ -258,6 +258,7 @@ pub const SEALED_FIELDS: &[RowRule] = &[
             "level",
             "proposedLevel",
             "appliedLevel",
+            "lastSeenAt",
         ],
     },
     RowRule {
@@ -308,6 +309,8 @@ pub const SEALED_FIELDS: &[RowRule] = &[
             "manualChatId",
             "worktreePath",
             "nextRunAt",
+            "topicChatId",
+            "lastSeenRunAt",
         ],
     },
     RowRule {
@@ -425,6 +428,7 @@ pub const SEALED_FIELDS: &[RowRule] = &[
             "seal",
             "prev",
             "next",
+            "worktreePath",
         ],
     },
     RowRule {

@@ -303,7 +303,11 @@ final class RoutineScheduleTests: XCTestCase {
         let demo = DemoDataset.standard()
         let ids = demo.routinesInOrder(of: DemoDataset.atlasId).map(\.id)
         XCTAssertEqual(
-            Set(ids), ["routine-brief", "routine-tests", "routine-triage", "routine-release", "routine-deps"])
+            Set(ids),
+            [
+                "routine-brief", "routine-tests", "routine-triage", "routine-release", "routine-deps",
+                "routine-flaky-watch",
+            ])
         XCTAssertEqual(ids.suffix(2), ["routine-triage", "routine-deps"], "manual, then switched off")
     }
 }

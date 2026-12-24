@@ -181,7 +181,7 @@ enum E2EFields {
             plain: [
                 "id", "botId", "state", "chatId", "toolCallId", "threadChatId", "createdAt", "startedAt", "endedAt",
                 "stopRequestedAt", "notify", "timeLimitMinutes", "timeAddedMinutes", "warnedAt", "coordinatorChoice",
-                "bodyRev", "resultRev", "level", "proposedLevel", "appliedLevel",
+                "bodyRev", "resultRev", "level", "proposedLevel", "appliedLevel", "lastSeenAt",
             ]),
         E2ERowRule(
             kind: "botNotes", key: .bot,
@@ -196,7 +196,7 @@ enum E2EFields {
             plain: [
                 "id", "botId", "target", "model", "thinking", "fast", "schedule", "enabled", "writeNotes",
                 "workDirectly", "createdAt", "updatedAt", "runRequestedAt", "threadChatId", "manualChatId",
-                "worktreePath", "nextRunAt",
+                "worktreePath", "nextRunAt", "topicChatId", "lastSeenRunAt",
             ]),
         E2ERowRule(
             kind: "botActivity", key: .bot, sealed: [("text", .omit)],
@@ -224,7 +224,7 @@ enum E2EFields {
             kind: "botSegments", key: .bot, sealed: [("title", .null), ("summary", .null)],
             plain: [
                 "id", "botId", "chatId", "seq", "state", "reason", "openedAt", "closedAt", "range", "firstAt", "lastAt",
-                "entries", "ownerMessages", "bytes", "summaryState", "pass", "seal", "prev", "next",
+                "entries", "ownerMessages", "bytes", "summaryState", "pass", "seal", "prev", "next", "worktreePath",
             ]),
         E2ERowRule(
             kind: "botDecisions", key: .bot,

@@ -1566,7 +1566,8 @@
           "resultRev",
           "level",
           "proposedLevel",
-          "appliedLevel"
+          "appliedLevel",
+          "lastSeenAt"
         ],
         "sealed": [
           {
@@ -1671,7 +1672,9 @@
           "threadChatId",
           "manualChatId",
           "worktreePath",
-          "nextRunAt"
+          "nextRunAt",
+          "topicChatId",
+          "lastSeenRunAt"
         ],
         "sealed": [
           {
@@ -1881,7 +1884,8 @@
           "pass",
           "seal",
           "prev",
-          "next"
+          "next",
+          "worktreePath"
         ],
         "sealed": [
           {
