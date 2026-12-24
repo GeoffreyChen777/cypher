@@ -160,9 +160,7 @@ impl Bots {
         }
         match tool {
             "list_routines" => self.list_routines(&chat.id),
-            "save_routine" => {
-                self.save_routine(&bot, &chat.id, args::<p::SaveRoutineParams>(raw)?)
-            }
+            "save_routine" => self.save_routine(&bot, &chat.id, args::<p::SaveRoutineParams>(raw)?),
             "run_routine" => {
                 let args = args::<RunRoutine>(raw)?;
                 let note = args

@@ -258,10 +258,7 @@ pub(in crate::shell) fn filter_history_work<'a>(
     bot_id: &str,
     query: &str,
 ) -> Vec<&'a cypher_proto::BotWork> {
-    let words: Vec<String> = query
-        .split_whitespace()
-        .map(|w| w.to_lowercase())
-        .collect();
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
     let mut rows: Vec<&cypher_proto::BotWork> = works
         .iter()
         .filter(|w| w.bot_id == bot_id)
@@ -534,13 +531,9 @@ impl Shell {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_bot_work(&work_id, cx);
                                 }))
-                                .child(
-                                    div()
-                                        .pt(px(2.0))
-                                        .child(super::items::mark_cell(super::items::work_mark(
-                                            w, ticker, theme,
-                                        ))),
-                                )
+                                .child(div().pt(px(2.0)).child(super::items::mark_cell(
+                                    super::items::work_mark(w, ticker, theme),
+                                )))
                                 .child(
                                     div()
                                         .flex_1()
@@ -580,7 +573,9 @@ impl Shell {
                                         }),
                                 )
                                 .child(super::items::trailing(when, theme.text_faint))
-                                .child(div().pt(px(4.0)).child(super::items::arrow_in(&key, theme))),
+                                .child(
+                                    div().pt(px(4.0)).child(super::items::arrow_in(&key, theme)),
+                                ),
                         );
                     }
                     body = body.child(list);

@@ -67,9 +67,7 @@ impl NeedTally {
                 Need::Record(cypher_proto::NeedsYou::Approval(_)) => tally.approvals += 1,
                 Need::Chat
                 | Need::TopicChat(_)
-                | Need::Record(cypher_proto::NeedsYou::Asking { .. }) => {
-                    tally.questions += 1
-                }
+                | Need::Record(cypher_proto::NeedsYou::Asking { .. }) => tally.questions += 1,
                 Need::Record(cypher_proto::NeedsYou::Review(_)) => tally.reviews += 1,
                 Need::DeviceKey(_) => tally.devices += 1,
             }

@@ -234,30 +234,25 @@ impl Bots {
             .filter(|s| matches!(s.summary_state, SummaryState::Done | SummaryState::Fallback))
             .and_then(|s| s.summary.clone());
         let live_sessions = self.inner.doc_host.sessions();
-        let sibling_topics = sibling_topics_line(
-            &bot.id,
-            chat_id,
-            &rows,
-            |id| {
-                let row = sessions.iter().find(|s| s.chat_id == id);
-                let live = live_sessions.as_ref().and_then(|s| s.session_status(id));
-                if row.is_some_and(super::rollover::row_asks)
-                    || live
-                        .as_ref()
-                        .is_some_and(|s| s.status == p::SessionStatus::AwaitingInput)
-                {
-                    "Asking"
-                } else if live
+        let sibling_topics = sibling_topics_line(&bot.id, chat_id, &rows, |id| {
+            let row = sessions.iter().find(|s| s.chat_id == id);
+            let live = live_sessions.as_ref().and_then(|s| s.session_status(id));
+            if row.is_some_and(super::rollover::row_asks)
+                || live
                     .as_ref()
-                    .is_some_and(|s| s.status == p::SessionStatus::Working)
-                    || row.is_some_and(|s| s.status == p::SessionStatus::Working)
-                {
-                    "Working"
-                } else {
-                    "Idle"
-                }
-            },
-        );
+                    .is_some_and(|s| s.status == p::SessionStatus::AwaitingInput)
+            {
+                "Asking"
+            } else if live
+                .as_ref()
+                .is_some_and(|s| s.status == p::SessionStatus::Working)
+                || row.is_some_and(|s| s.status == p::SessionStatus::Working)
+            {
+                "Working"
+            } else {
+                "Idle"
+            }
+        });
         let first = file.turns == 0;
         let body = turn_body(&TurnInputs {
             bot: &bot,

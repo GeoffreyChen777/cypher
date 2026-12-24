@@ -11,7 +11,7 @@ use cypher_proto::{
     SegmentState, SessionChoice, SessionStatus, SummaryState,
 };
 
-use super::rollover::{new_topic_chat, TAIL_MAX};
+use super::rollover::{TAIL_MAX, new_topic_chat};
 use super::{TOPIC_POST_TEXT, is_open_workspace_topic_chat, segments};
 use crate::EngineError;
 use crate::bots::Bots;
@@ -53,7 +53,8 @@ impl Bots {
         let primary_chat = ws.chat(&prev_primary)?;
         // Legacy workspace without segment rows yet: backfill its primary topic
         // in the same batch so it stays an equal first-class Open topic.
-        let legacy_first = (rows.is_empty() && primary_chat.is_some()).then(|| Bots::first_row(&bot));
+        let legacy_first =
+            (rows.is_empty() && primary_chat.is_some()).then(|| Bots::first_row(&bot));
 
         let next_seq = rows
             .iter()
@@ -84,7 +85,8 @@ impl Bots {
             .map(str::trim)
             .filter(|t| !t.is_empty())
             .map(|t| p::clip(t, p::TOPIC_TITLE_MAX));
-        let title = explicit_title.or_else(|| routine_seed.as_ref().map(|s| s.default_title.clone()));
+        let title =
+            explicit_title.or_else(|| routine_seed.as_ref().map(|s| s.default_title.clone()));
 
         let folder = self.folder(&bot.id);
         super::super::create_private_dir(&folder)?;
@@ -335,8 +337,7 @@ impl Bots {
                 "Topics can only be focused on the workspace's host device.".into(),
             ));
         }
-        if !is_open_workspace_topic_chat(ws, &bot, &req.chat_id)
-            || ws.chat(&req.chat_id)?.is_none()
+        if !is_open_workspace_topic_chat(ws, &bot, &req.chat_id) || ws.chat(&req.chat_id)?.is_none()
         {
             return Err(EngineError::Other(
                 "Only an open topic of this workspace can be focused.".into(),
@@ -365,14 +366,13 @@ impl Bots {
         let doc_host = &self.inner.doc_host;
         let from = target.chat_id.clone();
 
-        let next_primary = if bot.chat_id != from
-            && remaining.iter().any(|s| s.chat_id == bot.chat_id)
-        {
-            bot.chat_id.clone()
-        } else {
-            self.pick_next_primary(remaining)
-                .ok_or_else(|| EngineError::Other("no remaining open topic".into()))?
-        };
+        let next_primary =
+            if bot.chat_id != from && remaining.iter().any(|s| s.chat_id == bot.chat_id) {
+                bot.chat_id.clone()
+            } else {
+                self.pick_next_primary(remaining)
+                    .ok_or_else(|| EngineError::Other("no remaining open topic".into()))?
+            };
 
         doc_host.hold_commands(&from);
         let result: Result<Vec<String>, EngineError> = async {
@@ -642,7 +642,10 @@ impl Bots {
             return;
         };
         let active = sessions.session_status(chat_id).is_some_and(|s| {
-            matches!(s.status, SessionStatus::Working | SessionStatus::AwaitingInput)
+            matches!(
+                s.status,
+                SessionStatus::Working | SessionStatus::AwaitingInput
+            )
         });
         if active && let Err(err) = sessions.interrupt(chat_id).await {
             tracing::debug!(chat = %chat_id, error = %err, "archiving topic: interrupt skipped");
@@ -724,7 +727,11 @@ impl Bots {
                     now,
                 );
                 let when = super::day_time(run.ended_at.unwrap_or(run.at));
-                (entry, text, format!("Latest run ({outcome_word}, {when} UTC):"))
+                (
+                    entry,
+                    text,
+                    format!("Latest run ({outcome_word}, {when} UTC):"),
+                )
             }
             None => {
                 let text = format!(

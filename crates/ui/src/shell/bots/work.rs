@@ -22,9 +22,9 @@ use super::items::{
 use super::panel::{PanelHead, PanelItem};
 use super::*;
 use crate::transcript::bot_plan::{PlanPhase, format_span, phase_line, plan_phase, step_span};
-use cypher_proto::{BotWork, PlanText, StepState, WorkBodies};
 #[cfg(test)]
 use cypher_proto::WorkState;
+use cypher_proto::{BotWork, PlanText, StepState, WorkBodies};
 
 #[cfg(test)]
 use super::board::CARD_SHORT;

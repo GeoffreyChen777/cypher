@@ -740,7 +740,7 @@ pub struct OpenWorkspaceTopicReply {
     /// Number of open topics in the workspace after creating this topic.
     #[serde(default)]
     pub open_topic_count: usize,
-    /// Non-blocking soft-cap notice when `open_topic_count >= OPEN_TOPICS_SOFT_CAP`.
+    /// Non-blocking soft-cap notice when `open_topic_count > OPEN_TOPICS_SOFT_CAP`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub soft_cap_warning: Option<String>,
 }

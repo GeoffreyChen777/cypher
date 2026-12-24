@@ -30,9 +30,9 @@ use cypher_doc::{
 };
 use cypher_engine::EngineCore;
 use cypher_proto::{
-    self as p, ActivityKind, AgentEvent, Bot, BotPost, BotRoutine, BotScope, BotSegment,
-    BotThread, BotWork, ChatFileRoot, HarnessId, ProjectGrant, ReasoningLevel, RunOutcome,
-    RunRequest, SegmentState, SessionStatus, WorkState,
+    self as p, ActivityKind, AgentEvent, Bot, BotPost, BotRoutine, BotScope, BotSegment, BotThread,
+    BotWork, ChatFileRoot, HarnessId, ProjectGrant, ReasoningLevel, RunOutcome, RunRequest,
+    SegmentState, SessionStatus, WorkState,
 };
 use cypher_rpc::{RpcClient, methods};
 
@@ -68,11 +68,7 @@ fn harness(seen: Arc<Mutex<Vec<SeenRun>>>, held: HeldTurns) -> support::TestHarn
             return support::reply(HarnessId::Pi, &request, "title", "Title");
         }
         let chat_id = controls.host.chat_id.clone().unwrap_or_default();
-        let system_prompt = controls
-            .host
-            .profile
-            .bot()
-            .map(|b| b.system_prompt.clone());
+        let system_prompt = controls.host.profile.bot().map(|b| b.system_prompt.clone());
         seen.lock().unwrap().push(SeenRun {
             chat_id: chat_id.clone(),
             prompt: request.prompt.clone(),
@@ -91,12 +87,7 @@ fn harness(seen: Arc<Mutex<Vec<SeenRun>>>, held: HeldTurns) -> support::TestHarn
             return Ok(support::channel_stream(rx));
         }
         if request.prompt.starts_with("Carry out this approved plan") {
-            return support::reply(
-                HarnessId::Pi,
-                &request,
-                &session,
-                "Plan completed cleanly.",
-            );
+            return support::reply(HarnessId::Pi, &request, &session, "Plan completed cleanly.");
         }
         if request.prompt.starts_with("Routine ") {
             let last_line = request.prompt.lines().last().unwrap_or("ok");
@@ -190,11 +181,7 @@ impl Rig {
         serde_json::from_value(value).expect("OpenWorkspaceTopicReply")
     }
 
-    async fn archive_topic(
-        &self,
-        bot_id: &str,
-        chat_id: &str,
-    ) -> p::ArchiveWorkspaceTopicReply {
+    async fn archive_topic(&self, bot_id: &str, chat_id: &str) -> p::ArchiveWorkspaceTopicReply {
         let value = self
             .client
             .call(
@@ -437,7 +424,11 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
     let topic_2 = opened.chat_id.clone();
     assert_eq!(opened.open_topic_count, 2);
     assert!(opened.soft_cap_warning.is_none());
-    assert_eq!(rig.bot(&bot.id).chat_id, topic_2, "Bot.chatId follows newly opened topic");
+    assert_eq!(
+        rig.bot(&bot.id).chat_id,
+        topic_2,
+        "Bot.chatId follows newly opened topic"
+    );
 
     // Topic 1's model/config is untouched by Topic 2's override.
     let c1 = rig.core.workspace.chat(&topic_1).unwrap().unwrap();
@@ -446,12 +437,18 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
         c1.config.as_ref().and_then(|c| c.model.as_deref()),
         Some("pi/default-model")
     );
-    assert_eq!(c1.config.as_ref().and_then(|c| c.reasoning), Some(ReasoningLevel::Medium));
+    assert_eq!(
+        c1.config.as_ref().and_then(|c| c.reasoning),
+        Some(ReasoningLevel::Medium)
+    );
     assert_eq!(
         c2.config.as_ref().and_then(|c| c.model.as_deref()),
         Some("pi/topic-two-model")
     );
-    assert_eq!(c2.config.as_ref().and_then(|c| c.reasoning), Some(ReasoningLevel::High));
+    assert_eq!(
+        c2.config.as_ref().and_then(|c| c.reasoning),
+        Some(ReasoningLevel::High)
+    );
     assert_eq!(
         c2.config
             .as_ref()
@@ -470,7 +467,10 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
             serde_json::json!({ "botId": bot.id, "chatId": "no-such-topic" }),
         )
         .await;
-    assert!(bad_focus.is_err(), "FocusWorkspaceTopic must reject non-open topics");
+    assert!(
+        bad_focus.is_err(),
+        "FocusWorkspaceTopic must reject non-open topics"
+    );
 
     // Stream Topic 1 and Topic 2 concurrently (Topic 1 held mid-turn while Topic 2 finishes).
     rig.send(&topic_1, "working in one [hold]");
@@ -528,10 +528,19 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
         ("t1", topic_1.as_str(), "always keep tests deterministic"),
         ("t2", topic_2.as_str(), "ship small focused PRs"),
     ] {
-        push_owner_message(&rig.core, chat_id, &format!("u-{label}"), quote, p::now_ms());
+        push_owner_message(
+            &rig.core,
+            chat_id,
+            &format!("u-{label}"),
+            quote,
+            p::now_ms(),
+        );
 
         let projects = bot_tool(&rig.core, chat_id, "list_projects", serde_json::json!({})).await;
-        assert!(projects.contains("Repo"), "{label} list_projects: {projects}");
+        assert!(
+            projects.contains("Repo"),
+            "{label} list_projects: {projects}"
+        );
 
         let proposed = bot_tool(
             &rig.core,
@@ -543,7 +552,10 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
             }),
         )
         .await;
-        assert!(proposed.contains("waiting for your owner"), "{label} propose_plan: {proposed}");
+        assert!(
+            proposed.contains("waiting for your owner"),
+            "{label} propose_plan: {proposed}"
+        );
 
         let recorded = bot_tool(
             &rig.core,
@@ -555,7 +567,10 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
             }),
         )
         .await;
-        assert!(recorded.contains("Recorded"), "{label} record_decision: {recorded}");
+        assert!(
+            recorded.contains("Recorded"),
+            "{label} record_decision: {recorded}"
+        );
 
         let shortcut = bot_tool(
             &rig.core,
@@ -573,7 +588,10 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
         );
 
         let activity = bot_tool(&rig.core, chat_id, "list_activity", serde_json::json!({})).await;
-        assert!(!activity.contains("deleted"), "{label} list_activity: {activity}");
+        assert!(
+            !activity.contains("deleted"),
+            "{label} list_activity: {activity}"
+        );
 
         // One-off `once` routine defaults to the calling open topic.
         let once_saved = bot_tool(
@@ -587,7 +605,10 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
             }),
         )
         .await;
-        assert!(once_saved.contains("Saved routine"), "{label} once: {once_saved}");
+        assert!(
+            once_saved.contains("Saved routine"),
+            "{label} once: {once_saved}"
+        );
 
         // Recurring routine without scope defaults to standing (topic_chat_id == None).
         let daily_saved = bot_tool(
@@ -601,7 +622,10 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
             }),
         )
         .await;
-        assert!(daily_saved.contains("standing workspace routine"), "{label} daily: {daily_saved}");
+        assert!(
+            daily_saved.contains("standing workspace routine"),
+            "{label} daily: {daily_saved}"
+        );
 
         // Memory write + read in `/workspace` works from both topics.
         let (mem_res, is_err) = rig
@@ -619,12 +643,16 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
         // Workspace project file roots + session read-root grant work in both topics.
         let roots = rig.list_file_roots(chat_id).await;
         assert!(
-            roots.iter().any(|r| r.space_id.as_deref() == Some("sp-repo")),
+            roots
+                .iter()
+                .any(|r| r.space_id.as_deref() == Some("sp-repo")),
             "{label} missing granted project root: {roots:?}"
         );
         let with_grant = rig.grant_read_root(chat_id, &rig.extra_dir).await;
         assert!(
-            with_grant.iter().any(|r| r.read_only && r.grant_id.is_some()),
+            with_grant
+                .iter()
+                .any(|r| r.read_only && r.grant_id.is_some()),
             "{label} missing read-only grant: {with_grant:?}"
         );
     }
@@ -638,13 +666,22 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
         .await;
     assert!(!is_err && mem_view.contains("Note from t2"), "{mem_view}");
     let decs = bot_tool(&rig.core, &topic_1, "list_decisions", serde_json::json!({})).await;
-    assert!(decs.contains("Rule from t1") && decs.contains("Rule from t2"), "{decs}");
+    assert!(
+        decs.contains("Rule from t1") && decs.contains("Rule from t2"),
+        "{decs}"
+    );
 
     // Verify `save_routine` scope defaults persisted accurately.
     let routines = rig.core.workspace.read_bot_records().routines;
     let find_r = |name: &str| routines.iter().find(|r| r.name == name).unwrap();
-    assert_eq!(find_r("Reminder t1").topic_chat_id.as_deref(), Some(topic_1.as_str()));
-    assert_eq!(find_r("Reminder t2").topic_chat_id.as_deref(), Some(topic_2.as_str()));
+    assert_eq!(
+        find_r("Reminder t1").topic_chat_id.as_deref(),
+        Some(topic_1.as_str())
+    );
+    assert_eq!(
+        find_r("Reminder t2").topic_chat_id.as_deref(),
+        Some(topic_2.as_str())
+    );
     assert_eq!(find_r("Standing t1").topic_chat_id, None);
     assert_eq!(find_r("Standing t2").topic_chat_id, None);
 
@@ -690,11 +727,19 @@ async fn two_open_topics_are_equal_first_class_owners_with_independent_models() 
     // Verify work rows recorded their originating topic chat_id.
     let works = rig.core.workspace.read_bot_records().work;
     assert_eq!(
-        works.iter().find(|w| w.title == "Plan from t1").unwrap().chat_id,
+        works
+            .iter()
+            .find(|w| w.title == "Plan from t1")
+            .unwrap()
+            .chat_id,
         topic_1
     );
     assert_eq!(
-        works.iter().find(|w| w.title == "Plan from t2").unwrap().chat_id,
+        works
+            .iter()
+            .find(|w| w.title == "Plan from t2")
+            .unwrap()
+            .chat_id,
         topic_2
     );
 
@@ -963,7 +1008,10 @@ async fn standing_routine_updates_unread_without_posting_to_any_topic() {
     rig.core.bots.schedule_now().await;
 
     let updated = rig.routine(&rout.id);
-    assert!(updated.has_unread_run(), "standing routine should be unread");
+    assert!(
+        updated.has_unread_run(),
+        "standing routine should be unread"
+    );
     assert!(p::standing_routine_is_unread(&updated));
     assert!(
         updated
@@ -1086,16 +1134,19 @@ async fn archive_topic_promotes_routines_advances_primary_and_tends_independentl
     );
     let activity = rig.core.workspace.read_bot_records().activity;
     assert!(
-        activity
-            .iter()
-            .any(|a| a.bot_id == bot.id && a.text.contains("Release Watcher") && a.text.contains("standing")),
+        activity.iter().any(|a| a.bot_id == bot.id
+            && a.text.contains("Release Watcher")
+            && a.text.contains("standing")),
         "expected routine promotion activity entry: {activity:?}"
     );
 
     // Archive Topic 1 (the LAST open topic): promotes `r-t1-active` AND opens a fresh replacement Topic 3.
     let last_res = rig.archive_topic(&bot.id, &topic_1).await;
     assert_eq!(last_res.closed_chat_id, topic_1);
-    assert_eq!(last_res.promoted_routine_ids, vec!["r-t1-active".to_string()]);
+    assert_eq!(
+        last_res.promoted_routine_ids,
+        vec!["r-t1-active".to_string()]
+    );
     let topic_3 = last_res
         .primary_chat_id
         .clone()
@@ -1534,7 +1585,10 @@ async fn direct_work_checkout_write_conflict_guard_provisions_isolated_worktree(
         serde_json::json!({ "tool": "write", "path": format!("{repo_str}/b.txt") }),
     )
     .await;
-    assert_ne!(t2_conflict, "allow", "conflicting write to main checkout must redirect");
+    assert_ne!(
+        t2_conflict, "allow",
+        "conflicting write to main checkout must redirect"
+    );
     assert!(
         t2_conflict.contains("isolated git worktree"),
         "redirect message should explain isolated worktree: {t2_conflict}"
@@ -1547,12 +1601,18 @@ async fn direct_work_checkout_write_conflict_guard_provisions_isolated_worktree(
         .as_deref()
         .expect("BotSegment.worktree_path should be recorded on conflict");
     assert_ne!(Path::new(wt_path), repo_canon.as_path());
-    assert!(Path::new(wt_path).is_dir(), "worktree dir must exist on disk");
+    assert!(
+        Path::new(wt_path).is_dir(),
+        "worktree dir must exist on disk"
+    );
     assert!(
         Path::new(wt_path).join(".git").is_file(),
         "linked worktree must have a .git pointer file"
     );
-    assert!(t2_conflict.contains(wt_path), "redirect names worktree path");
+    assert!(
+        t2_conflict.contains(wt_path),
+        "redirect names worktree path"
+    );
 
     // Topic 2 received a clear notice in its transcript explaining the isolated worktree.
     let entries_2 = support::entries(&rig.core, &topic_2);
@@ -1625,7 +1685,10 @@ async fn direct_work_checkout_write_conflict_guard_provisions_isolated_worktree(
         serde_json::json!({ "tool": "write", "path": format!("{repo_str}/c.txt") }),
     )
     .await;
-    assert_eq!(t3_write, "allow", "archived topic 1 should have released its lease");
+    assert_eq!(
+        t3_write, "allow",
+        "archived topic 1 should have released its lease"
+    );
     assert_eq!(rig.segment(&topic_3).unwrap().worktree_path, None);
 
     // Also verify `release_write_leases` (triggered on TurnEvent::End) frees the lease for Topic 4.
@@ -1645,7 +1708,10 @@ async fn direct_work_checkout_write_conflict_guard_provisions_isolated_worktree(
         serde_json::json!({ "tool": "write", "path": format!("{repo_str}/d.txt") }),
     )
     .await;
-    assert_eq!(t4_write, "allow", "turn-end lease release lets Topic 4 write without conflict");
+    assert_eq!(
+        t4_write, "allow",
+        "turn-end lease release lets Topic 4 write without conflict"
+    );
 
     rig.core.shutdown().await;
 }

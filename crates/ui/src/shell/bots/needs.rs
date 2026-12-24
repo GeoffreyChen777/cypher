@@ -206,12 +206,10 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
     let name = transcript::single_line(&bot.name);
     let now = Utc::now();
     let tree = state.chat_tree();
-    let aggregated = cypher_proto::aggregated_needs_you(
-        records,
-        &bot.id,
-        Some(&bot.chat_id),
-        |chat_id| super::chat_asking(state, &tree, chat_id, now),
-    );
+    let aggregated =
+        cypher_proto::aggregated_needs_you(records, &bot.id, Some(&bot.chat_id), |chat_id| {
+            super::chat_asking(state, &tree, chat_id, now)
+        });
     let topic_for = |kind: &Need| -> cypher_proto::NeedsYouTopicContext {
         let target = match kind {
             Need::Chat => Some(cypher_proto::AggregatedNeedsYouKind::TopicAsking {
@@ -277,10 +275,7 @@ fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Ve
                         glyph: icons::CHAT_ROUND_LINE,
                         neutral: false,
                         title,
-                        source: topic
-                            .topic_title
-                            .clone()
-                            .unwrap_or_else(|| name.clone()),
+                        source: topic.topic_title.clone().unwrap_or_else(|| name.clone()),
                         topic,
                         at: chat.last_message_at,
                         waiting: false,
@@ -992,7 +987,9 @@ impl Shell {
                     NeedKind::Plan { work_id, .. } => {
                         open.as_ref().and_then(PanelItem::work_page) == Some(work_id.as_str())
                     }
-                    NeedKind::Review { id } => open.as_ref() == Some(&PanelItem::Review(id.clone())),
+                    NeedKind::Review { id } => {
+                        open.as_ref() == Some(&PanelItem::Review(id.clone()))
+                    }
                     _ => open.as_ref() == Some(&PanelItem::Need(item.key.clone())),
                 };
                 // Subtle 8 px palette color dot when tied to an open Topic,
@@ -1351,11 +1348,7 @@ impl Shell {
         match &item.kind {
             NeedKind::Chat { chat_id, preview } => {
                 let target_chat = chat_id.clone();
-                let bot_id = self
-                    .settings
-                    .botboard_bot
-                    .clone()
-                    .unwrap_or_default();
+                let bot_id = self.settings.botboard_bot.clone().unwrap_or_default();
                 NeedContent::of(
                     div()
                         .flex()

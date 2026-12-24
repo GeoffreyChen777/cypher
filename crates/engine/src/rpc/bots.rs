@@ -564,7 +564,14 @@ impl EngineRpc {
                 crate::bots::topics::retry_summary(ws, &segment).map_err(failed)?;
             }
             MutateParams::MarkBotWorkSeen { work_id, at } => {
-                let seen_at = at.unwrap_or(now);
+                let work = ws
+                    .record::<p::BotWork>(p::KIND_BOT_WORK, &work_id)
+                    .ok_or_else(|| missing("task"))?;
+                let prev = work.last_seen_at.unwrap_or(i64::MIN);
+                let seen_at = match at {
+                    Some(at) => at.max(prev),
+                    None => now.max(work.finished_at()).max(prev),
+                };
                 if !ws
                     .update_record(
                         p::KIND_BOT_WORK,
@@ -577,7 +584,19 @@ impl EngineRpc {
                 }
             }
             MutateParams::MarkBotRoutineSeen { routine_id, at } => {
-                let seen_at = at.unwrap_or(now);
+                let routine = ws
+                    .record::<p::BotRoutine>(p::KIND_BOT_ROUTINES, &routine_id)
+                    .ok_or_else(|| missing("routine"))?;
+                let prev = routine.last_seen_run_at.unwrap_or(i64::MIN);
+                let run_end = routine
+                    .last_run
+                    .as_ref()
+                    .map(|run| run.ended_at.unwrap_or(run.at))
+                    .unwrap_or(0);
+                let seen_at = match at {
+                    Some(at) => at.max(prev),
+                    None => now.max(run_end).max(prev),
+                };
                 if !ws
                     .update_record(
                         p::KIND_BOT_ROUTINES,

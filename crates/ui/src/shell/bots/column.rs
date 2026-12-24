@@ -115,15 +115,11 @@ impl Shell {
         );
         let promote_bot = bot_id.clone();
         let promote_chat = chat_id.clone();
-        let close_btn = super::items::icon_button(
-            "botboard-beside-close",
-            icons::CLOSE,
-            "Close split",
-            &theme,
-        )
-        .debug_selector(|| "botboard-beside-close".into())
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.close_topic_beside(cx)));
+        let close_btn =
+            super::items::icon_button("botboard-beside-close", icons::CLOSE, "Close split", &theme)
+                .debug_selector(|| "botboard-beside-close".into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.close_topic_beside(cx)));
         let swap_btn = super::items::icon_button(
             "botboard-beside-swap",
             icons::ARROW_LEFT,

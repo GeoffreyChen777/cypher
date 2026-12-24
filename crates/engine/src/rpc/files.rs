@@ -133,7 +133,10 @@ impl EngineRpc {
         chat: &cypher_proto::Chat,
     ) -> Result<Option<cypher_proto::Bot>, RpcError> {
         let _ = self.doc_host.device_id();
-        Ok(crate::bots::topics::bot_for_owner_chat(&self.workspace, chat))
+        Ok(crate::bots::topics::bot_for_owner_chat(
+            &self.workspace,
+            chat,
+        ))
     }
 
     async fn default_file_root(
@@ -191,10 +194,7 @@ impl EngineRpc {
         let seg = self
             .workspace
             .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, chat_id)?;
-        if seg.bot_id != bot.id
-            || seg.is_range()
-            || seg.state != cypher_proto::SegmentState::Open
-        {
+        if seg.bot_id != bot.id || seg.is_range() || seg.state != cypher_proto::SegmentState::Open {
             return None;
         }
         let wt = seg.worktree_path.as_deref()?;

@@ -277,7 +277,8 @@ extension WorkspaceStore {
         if let at { params["at"] = at }
         let reached = try await mutateIfReachable(bot(id: work.botId), params)
         guard !reached else { return }
-        let seenAt = max(at ?? nowMs(), work.finishedAt)
+        let prev = work.lastSeenAt ?? Int64.min
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), work.finishedAt, prev)
         try updateRecord("botWork", workId, what: "plan", ["lastSeenAt": .int(seenAt)])
     }
 
@@ -289,8 +290,9 @@ extension WorkspaceStore {
         if let at { params["at"] = at }
         let reached = try await mutateIfReachable(bot(id: routine.botId), params)
         guard !reached else { return }
+        let prev = routine.lastSeenRunAt ?? Int64.min
         let runEnd = routine.lastRun.map { $0.endedAt ?? $0.at } ?? 0
-        let seenAt = max(at ?? nowMs(), runEnd)
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), runEnd, prev)
         try updateRecord("botRoutines", routineId, what: "routine", ["lastSeenRunAt": .int(seenAt)])
     }
 

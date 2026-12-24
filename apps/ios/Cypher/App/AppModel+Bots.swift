@@ -68,7 +68,7 @@ extension AppModel {
         focusedTopicChatByBot[botId] = reply.chatId
         if let warning = reply.softCapWarning, !warning.isEmpty {
             topicSoftCapNoticeByBot[botId] = warning
-        } else if reply.openTopicCount < openTopicsSoftCap {
+        } else if reply.openTopicCount <= openTopicsSoftCap {
             topicSoftCapNoticeByBot[botId] = nil
         }
         return reply
@@ -86,7 +86,7 @@ extension AppModel {
                 focusedTopicChatByBot[botId] = nil
             }
         }
-        if let cap = data?.openTopicsCap(of: botId), !cap.reached {
+        if let cap = data?.openTopicsCap(of: botId), !cap.exceeded {
             topicSoftCapNoticeByBot[botId] = nil
         }
         return reply

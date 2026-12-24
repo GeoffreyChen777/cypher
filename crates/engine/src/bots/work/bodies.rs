@@ -191,9 +191,11 @@ impl Bots {
             for chat_id in topic_chats {
                 // Looked at without opening (an open joins the chat's room);
                 // opened only when there is something to remove.
-                let found = match self.inner.doc_host.peek(&chat_id, |doc| {
-                    orphans(&doc.plan_bodies(), has_row, now_ms)
-                }) {
+                let found = match self
+                    .inner
+                    .doc_host
+                    .peek(&chat_id, |doc| orphans(&doc.plan_bodies(), has_row, now_ms))
+                {
                     Ok(found) => found.unwrap_or_default(),
                     Err(err) => {
                         tracing::warn!(bot = %bot.id, chat = %chat_id, error = %err, "plan body cleanup: chat unreadable");

@@ -1651,13 +1651,13 @@ impl Bots {
             None => ws.chat(&view.bot.chat_id)?,
         }
         .and_then(|c| c.config)
-            .unwrap_or(ChatConfig {
-                harness: HarnessId::Pi,
-                model: None,
-                reasoning: None,
-                model_options: Default::default(),
-                sandbox: SandboxLevel::WorkspaceWrite,
-            });
+        .unwrap_or(ChatConfig {
+            harness: HarnessId::Pi,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        });
         // This call's choice, else the step's, else the workspace's for
         // sessions, else the workspace chat's own config.
         let choice = choice.or(&step.session_choice).or(&view.bot.session_choice);

@@ -5047,7 +5047,14 @@ fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
         topic_chat("t2", false),
     ]);
 
-    let w_live = parallel_work("w-live", "t1", "Live refactor", WorkState::Running, None, None);
+    let w_live = parallel_work(
+        "w-live",
+        "t1",
+        "Live refactor",
+        WorkState::Running,
+        None,
+        None,
+    );
     let w_unread = parallel_work(
         "w-unread",
         "t1",
@@ -5109,7 +5116,11 @@ fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
     // Upper Zone: open topics only (no archived t0), distinct palette colours,
     // worktree chip extracted, 2-level spine shows live/unread work + scoped routine
     // and excludes completed & seen work.
-    let topic_ids: Vec<&str> = proj.open_topics.iter().map(|t| t.chat_id.as_str()).collect();
+    let topic_ids: Vec<&str> = proj
+        .open_topics
+        .iter()
+        .map(|t| t.chat_id.as_str())
+        .collect();
     assert_eq!(topic_ids.len(), 2);
     assert!(topic_ids.contains(&"t1") && topic_ids.contains(&"t2"));
     let t1 = proj.open_topics.iter().find(|t| t.chat_id == "t1").unwrap();
@@ -5134,7 +5145,10 @@ fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
     assert_eq!(proj.needs.len(), 1);
     assert_eq!(proj.needs[0].topic.topic_chat_id.as_deref(), Some("t2"));
     assert_eq!(proj.needs[0].topic.topic_title.as_deref(), Some("Billing"));
-    assert_eq!(proj.needs[0].topic.topic_colour_index, Some(t2.colour_index));
+    assert_eq!(
+        proj.needs[0].topic.topic_colour_index,
+        Some(t2.colour_index)
+    );
 
     // Lower Zone: ONLY standing routines (never duplicating r-scoped), Projects, Connections.
     let standing_ids: Vec<&str> = proj
@@ -5172,7 +5186,9 @@ fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
 /// detail in the Right Detail Panel WITHOUT switching the focused center Topic,
 /// and dispatches `markBotWorkSeen` for finished unread Work.
 #[gpui::test]
-fn clicking_spine_child_opens_detail_without_switching_focused_topic(cx: &mut gpui::TestAppContext) {
+fn clicking_spine_child_opens_detail_without_switching_focused_topic(
+    cx: &mut gpui::TestAppContext,
+) {
     use bots::PanelItem;
     use cypher_proto::WorkState;
     let (shell, vcx, _) = workspace_board(cx);
@@ -5361,7 +5377,12 @@ fn archive_topic_promotes_scoped_routine_from_spine_to_lower_zone(cx: &mut gpui:
                 parallel_segment("t1", 1, "open", "Primary", None),
                 parallel_segment("t2", 2, "open", "Release watch", None),
             ],
-            routines: vec![parallel_routine("r-promo", "Check deploy", Some("t2"), None)],
+            routines: vec![parallel_routine(
+                "r-promo",
+                "Check deploy",
+                Some("t2"),
+                None,
+            )],
             ..Default::default()
         });
         cx.notify();
@@ -5614,9 +5635,30 @@ fn history_lists_archived_topics_and_filters_work_across_topics() {
     assert_eq!(archived, vec!["t3", "t1"]);
 
     let works = vec![
-        parallel_work("w1", "t1", "Cut release tag", WorkState::Done, Some(100), Some(100)),
-        parallel_work("w2", "t2", "Fix Stripe webhook", WorkState::Running, None, None),
-        parallel_work("w3", "t3", "Refresh README", WorkState::Done, Some(200), Some(200)),
+        parallel_work(
+            "w1",
+            "t1",
+            "Cut release tag",
+            WorkState::Done,
+            Some(100),
+            Some(100),
+        ),
+        parallel_work(
+            "w2",
+            "t2",
+            "Fix Stripe webhook",
+            WorkState::Running,
+            None,
+            None,
+        ),
+        parallel_work(
+            "w3",
+            "t3",
+            "Refresh README",
+            WorkState::Done,
+            Some(200),
+            Some(200),
+        ),
     ];
     let all: Vec<&str> = bots::history::filter_history_work(&works, &segments, "bob", "")
         .into_iter()

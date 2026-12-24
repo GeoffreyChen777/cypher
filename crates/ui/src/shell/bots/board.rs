@@ -341,20 +341,22 @@ impl Shell {
             // First, so it paints under every card after they all
             // prepainted.
             .child(plate)
-            .children(entries.into_iter().map(|entry| match entry {
-                SidebarEntry::Card(key, card) => div()
-                    .relative()
-                    .child(self.board.plate.probe(key.to_string()))
-                    .child(card)
-                    .into_any_element(),
-                SidebarEntry::ZoneDiv => div()
-                    .id("bot-zone-div")
-                    .debug_selector(|| "bot-zone-div".into())
-                    .mx(px(10.0))
-                    .my(px(2.0))
-                    .h(px(1.0))
-                    .bg(crate::kit::theme::hairline(0.09))
-                    .into_any_element(),
+            .children(entries.into_iter().map(|entry| {
+                match entry {
+                    SidebarEntry::Card(key, card) => div()
+                        .relative()
+                        .child(self.board.plate.probe(key.to_string()))
+                        .child(card)
+                        .into_any_element(),
+                    SidebarEntry::ZoneDiv => div()
+                        .id("bot-zone-div")
+                        .debug_selector(|| "bot-zone-div".into())
+                        .mx(px(10.0))
+                        .my(px(2.0))
+                        .h(px(1.0))
+                        .bg(crate::kit::theme::hairline(0.09))
+                        .into_any_element(),
+                }
             }));
         column.child(list).into_any_element()
     }
@@ -374,17 +376,14 @@ impl Shell {
                 .bot_records
                 .segments
                 .iter()
-                .filter(|s| {
-                    s.bot_id == bot.id && s.state != cypher_proto::SegmentState::Open
-                })
+                .filter(|s| s.bot_id == bot.id && s.state != cypher_proto::SegmentState::Open)
                 .count();
             let decisions =
                 cypher_proto::active_decisions(&state.bot_records.decisions, &bot.id).len();
             (archived, decisions)
         };
         let open = self.board.panel.clone();
-        let history_selected =
-            matches!(open, Some(PanelItem::History | PanelItem::Topic(_)));
+        let history_selected = matches!(open, Some(PanelItem::History | PanelItem::Topic(_)));
         let decisions_selected = matches!(open, Some(PanelItem::Decisions(_)));
         let memory_bot = bot.id.clone();
 
@@ -392,8 +391,7 @@ impl Shell {
             "bot-base-history",
             Some(card_glyph(icons::MAGNIFER, theme.text_muted.opacity(0.82))),
             "History",
-            (archived_topics > 0)
-                .then(|| card_corner(archived_topics.to_string(), None, theme)),
+            (archived_topics > 0).then(|| card_corner(archived_topics.to_string(), None, theme)),
             history_selected,
             theme,
         )
@@ -405,8 +403,7 @@ impl Shell {
             "bot-base-decisions",
             Some(card_glyph(icons::FLAG, theme.text_muted.opacity(0.82))),
             "Decisions",
-            (active_decisions > 0)
-                .then(|| card_corner(active_decisions.to_string(), None, theme)),
+            (active_decisions > 0).then(|| card_corner(active_decisions.to_string(), None, theme)),
             decisions_selected,
             theme,
         )
@@ -886,14 +883,15 @@ impl Shell {
     pub(super) fn card_focused(&self, card: &str, cx: &App) -> bool {
         let wanted = self.board.panel.as_ref().map(|item| {
             let state = self.state.read(cx);
-            let open_ids: Vec<String> = current_bot(&state.bots, self.settings.botboard_bot.as_deref())
-                .map(|b| {
-                    cypher_proto::all_open_topics(&state.bot_records.segments, &b.id)
-                        .into_iter()
-                        .map(|s| s.chat_id.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let open_ids: Vec<String> =
+                current_bot(&state.bots, self.settings.botboard_bot.as_deref())
+                    .map(|b| {
+                        cypher_proto::all_open_topics(&state.bot_records.segments, &b.id)
+                            .into_iter()
+                            .map(|s| s.chat_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
             card_of(
                 item,
                 |chat_id| {

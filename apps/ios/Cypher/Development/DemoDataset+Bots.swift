@@ -439,7 +439,7 @@ extension DemoDataset {
 
         let openCount = allOpenTopics(of: botId).count
         let warning: String? =
-            openCount >= openTopicsSoftCap
+            openCount > openTopicsSoftCap
             ? "You have \(openCount) open topics. Archive finished topics to keep the workspace focused."
             : nil
         return OpenWorkspaceTopicReply(
@@ -505,14 +505,16 @@ extension DemoDataset {
 
     func markBotWorkSeen(workId: String, at: Int64?) async throws {
         guard let ix = botRecords.work.firstIndex(where: { $0.id == workId }) else { return }
-        let seenAt = max(at ?? nowMs(), botRecords.work[ix].finishedAt)
+        let prev = botRecords.work[ix].lastSeenAt ?? Int64.min
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), botRecords.work[ix].finishedAt, prev)
         botRecords.work[ix].lastSeenAt = seenAt
     }
 
     func markBotRoutineSeen(routineId: String, at: Int64?) async throws {
         guard let ix = botRecords.routines.firstIndex(where: { $0.id == routineId }) else { return }
+        let prev = botRecords.routines[ix].lastSeenRunAt ?? Int64.min
         let runEnd = botRecords.routines[ix].lastRun.map { $0.endedAt ?? $0.at } ?? 0
-        let seenAt = max(at ?? nowMs(), runEnd)
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), runEnd, prev)
         botRecords.routines[ix].lastSeenRunAt = seenAt
     }
 

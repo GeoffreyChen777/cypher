@@ -501,10 +501,17 @@ impl Shell {
         } else {
             card_corner(note, None, theme)
         };
-        super::board::card_item(&key, Some(mark), job.name.clone(), Some(corner), selected, theme)
-            .debug_selector(move || selector.clone())
-            .when(dim, |el| el.opacity(0.55))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_bot_routine(&routine_id, true, cx)))
+        super::board::card_item(
+            &key,
+            Some(mark),
+            job.name.clone(),
+            Some(corner),
+            selected,
+            theme,
+        )
+        .debug_selector(move || selector.clone())
+        .when(dim, |el| el.opacity(0.55))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_bot_routine(&routine_id, true, cx)))
     }
 
     /// Lower Zone `Routines` card: ONLY standing global routines (from
@@ -882,21 +889,21 @@ impl Shell {
             .flex_col()
             .children(discuss_btn)
             .child(
-            div()
-                .mx(px(8.0))
-                .mt(px(6.0))
-                .pl(px(10.0))
-                .border_l_2()
-                .border_color(crate::kit::theme::hairline(0.2))
-                .child(super::items::panel_markdown(
-                    &routine.prompt,
-                    format!("bot-routine-prompt-{id}"),
-                    12.5,
-                    theme.text_muted,
-                    theme,
-                    window,
-                )),
-        );
+                div()
+                    .mx(px(8.0))
+                    .mt(px(6.0))
+                    .pl(px(10.0))
+                    .border_l_2()
+                    .border_color(crate::kit::theme::hairline(0.2))
+                    .child(super::items::panel_markdown(
+                        &routine.prompt,
+                        format!("bot-routine-prompt-{id}"),
+                        12.5,
+                        theme.text_muted,
+                        theme,
+                        window,
+                    )),
+            );
         // ── what its last run said; a run under way is the status's to say ──
         if let Some(run) = routine
             .last_run

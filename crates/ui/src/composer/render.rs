@@ -632,7 +632,8 @@ impl Composer {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let bot_id = busy_new_topic_bot_id(self.state.read(cx), &self.transport, self.run_live(cx))?;
+        let bot_id =
+            busy_new_topic_bot_id(self.state.read(cx), &self.transport, self.run_live(cx))?;
         let has_draft = !self.input.read(cx).text().trim().is_empty();
         let tip: SharedString = if has_draft {
             "Start a new topic with this message".into()
@@ -659,9 +660,7 @@ impl Composer {
                     crate::kit::theme::ink(0.11),
                 ))
                 .on_hover(motion::hover_listener(key.clone()))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| BusyTopicTooltip(tip.clone())).into()
-                })
+                .tooltip(move |_, cx| cx.new(|_| BusyTopicTooltip(tip.clone())).into())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.trigger_new_topic(bot_id.clone(), cx);
                 }))

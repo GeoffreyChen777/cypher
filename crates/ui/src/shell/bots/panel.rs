@@ -142,7 +142,10 @@ impl Shell {
         {
             self.board.plan_body = None;
         }
-        if !matches!(self.board.panel, Some(PanelItem::NeedsYou | PanelItem::Need(_))) {
+        if !matches!(
+            self.board.panel,
+            Some(PanelItem::NeedsYou | PanelItem::Need(_))
+        ) {
             self.board.needs_focus = None;
             self.board.needs_decided = false;
             self.board.needs_follow_up = None;

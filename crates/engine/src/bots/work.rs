@@ -212,7 +212,9 @@ pub(super) fn work_prompt(
 /// Returns `Some(canonical_worktree)` when `worktree` is an existing linked git
 /// worktree belonging to `repo_root`.
 pub(crate) fn linked_worktree_for_repo(worktree: &Path, repo_root: &Path) -> Option<PathBuf> {
-    let canon_wt = std::fs::canonicalize(worktree).ok().filter(|p| p.is_dir())?;
+    let canon_wt = std::fs::canonicalize(worktree)
+        .ok()
+        .filter(|p| p.is_dir())?;
     let canon_repo = std::fs::canonicalize(repo_root)
         .ok()
         .filter(|p| p.is_dir())?;
@@ -645,19 +647,24 @@ impl Bots {
         let ws = &self.inner.workspace;
         let segment_wt = ws
             .record::<BotSegment>(p::KIND_BOT_SEGMENTS, &chat.id)
-            .filter(|seg| seg.bot_id == bot.id && !seg.is_range() && seg.state == p::SegmentState::Open)
+            .filter(|seg| {
+                seg.bot_id == bot.id && !seg.is_range() && seg.state == p::SegmentState::Open
+            })
             .and_then(|seg| seg.worktree_path)
             .and_then(|wt| std::fs::canonicalize(wt).ok())
             .filter(|p| p.is_dir());
 
-        let spaces: Vec<(String, PathBuf, String)> =
-            super::granted_local_spaces(bot, ws.read_spaces().unwrap_or_default(), self.device_id())
-                .into_iter()
-                .filter_map(|space| {
-                    let canon = std::fs::canonicalize(&space.path).ok()?;
-                    canon.is_dir().then_some((space.id, canon, space.path))
-                })
-                .collect();
+        let spaces: Vec<(String, PathBuf, String)> = super::granted_local_spaces(
+            bot,
+            ws.read_spaces().unwrap_or_default(),
+            self.device_id(),
+        )
+        .into_iter()
+        .filter_map(|space| {
+            let canon = std::fs::canonicalize(&space.path).ok()?;
+            canon.is_dir().then_some((space.id, canon, space.path))
+        })
+        .collect();
 
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(raw_path) = call
@@ -844,7 +851,8 @@ impl Bots {
                     ));
                 }
             };
-            let wt_path = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| PathBuf::from(&wt.path));
+            let wt_path =
+                std::fs::canonicalize(&wt.path).unwrap_or_else(|_| PathBuf::from(&wt.path));
             let wt_str = wt_path.to_string_lossy().into_owned();
 
             // Persist `worktreePath` on this topic's `BotSegment`.
