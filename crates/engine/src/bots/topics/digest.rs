@@ -128,7 +128,7 @@ impl Bots {
             .unwrap_or_else(|| rows.iter().map(|s| s.seq).max().unwrap_or(0) + 1);
         let earlier: Vec<&BotSegment> = rows
             .iter()
-            .filter(|s| s.id != chat_id && s.seq < seq)
+            .filter(|s| s.id != chat_id && s.seq < seq && s.state != p::SegmentState::Open)
             .rev()
             .collect();
         let decisions = p::active_decisions(&records.decisions, &bot.id);
@@ -165,16 +165,12 @@ impl Bots {
         Ok(file)
     }
 
-    /// `chat_id`'s digest when it is a workspace's current topic, built now
-    /// when it has none yet.
+    /// `chat_id`'s digest when it is an open topic of a workspace hosted here,
+    /// built now when it has none yet.
     fn current_digest(&self, chat_id: &str) -> Option<(Bot, DigestFile)> {
         let ws = &self.inner.workspace;
         let chat = ws.chat(chat_id).ok().flatten()?;
-        let marker = chat.bot.as_ref().filter(|m| m.is_owner_chat())?;
-        let bot = ws.bot(&marker.bot_id).ok().flatten()?;
-        if bot.chat_id != chat_id || bot.host_device_id != ws.device_id() {
-            return None;
-        }
+        let bot = super::bot_for_owner_chat(ws, &chat)?;
         if let Some(file) = self.read_digest(chat_id) {
             return Some((bot, file));
         }
@@ -237,6 +233,31 @@ impl Bots {
             .filter(|_| !file.prev_summary_sent)
             .filter(|s| matches!(s.summary_state, SummaryState::Done | SummaryState::Fallback))
             .and_then(|s| s.summary.clone());
+        let live_sessions = self.inner.doc_host.sessions();
+        let sibling_topics = sibling_topics_line(
+            &bot.id,
+            chat_id,
+            &rows,
+            |id| {
+                let row = sessions.iter().find(|s| s.chat_id == id);
+                let live = live_sessions.as_ref().and_then(|s| s.session_status(id));
+                if row.is_some_and(super::rollover::row_asks)
+                    || live
+                        .as_ref()
+                        .is_some_and(|s| s.status == p::SessionStatus::AwaitingInput)
+                {
+                    "Asking"
+                } else if live
+                    .as_ref()
+                    .is_some_and(|s| s.status == p::SessionStatus::Working)
+                    || row.is_some_and(|s| s.status == p::SessionStatus::Working)
+                {
+                    "Working"
+                } else {
+                    "Idle"
+                }
+            },
+        );
         let first = file.turns == 0;
         let body = turn_body(&TurnInputs {
             bot: &bot,
@@ -247,6 +268,7 @@ impl Bots {
             opened_with: &file.decisions,
             announced: &file.announced,
             summary_ready: summary_ready.as_deref(),
+            sibling_topics: sibling_topics.as_deref(),
         });
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.state.hash(&mut hasher);
@@ -427,6 +449,43 @@ pub(super) struct TurnInputs<'a> {
     /// The previous topic's summary, when it arrived after this topic
     /// opened and no block carried it yet.
     pub summary_ready: Option<&'a str>,
+    /// Concise 1-line awareness of open sibling topics in the same workspace
+    /// (titles + status only, never transcripts).
+    pub sibling_topics: Option<&'a str>,
+}
+
+/// Concise 1-line summary of open sibling topics in the same workspace
+/// (sibling titles + `Working` / `Asking` / `Idle` status, never transcripts).
+pub(super) fn sibling_topics_line<'a>(
+    bot_id: &str,
+    current_chat_id: &str,
+    rows: &[BotSegment],
+    status_of: impl Fn(&str) -> &'a str,
+) -> Option<String> {
+    let siblings: Vec<&BotSegment> = p::all_open_topics(rows, bot_id)
+        .into_iter()
+        .filter(|seg| seg.chat_id != current_chat_id)
+        .collect();
+    if siblings.is_empty() {
+        return None;
+    }
+    let total = siblings.len();
+    let mut parts: Vec<String> = siblings
+        .into_iter()
+        .take(LIST_MAX)
+        .map(|seg| {
+            let title = p::card_title(seg)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let title = p::clip(&title, 60);
+            format!("\"{title}\" ({})", status_of(&seg.chat_id))
+        })
+        .collect();
+    if total > LIST_MAX {
+        parts.push(format!("+{} more", total - LIST_MAX));
+    }
+    Some(format!("Open sibling topics: {}", parts.join(", ")))
 }
 
 /// The per-turn block's body (no first line), each list capped, and the part
@@ -534,6 +593,13 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
             needs.len(),
             capped(needs, "the Needs you card")
         ));
+    }
+    if let Some(siblings) = inputs
+        .sibling_topics
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(siblings.to_string());
     }
     let state_lines = lines.len();
     let mut ended: Vec<(i64, String)> = work
@@ -857,6 +923,7 @@ mod tests {
             opened_with: &opened,
             announced: &Default::default(),
             summary_ready: Some("We shipped."),
+            sibling_topics: None,
         });
         assert!(turn.news);
         assert!(!turn.state.contains("Ended since") && !turn.state.contains("Summary"));
@@ -884,6 +951,7 @@ mod tests {
             opened_with: &HashMap::new(),
             announced: &Default::default(),
             summary_ready: None,
+            sibling_topics: None,
         });
         assert_eq!(quiet.text, "");
         assert!(!quiet.news);
@@ -912,6 +980,7 @@ mod tests {
             opened_with: &HashMap::new(),
             announced: &Default::default(),
             summary_ready: None,
+            sibling_topics: None,
         });
         let body = asks.text;
         assert!(body.contains("Needs you (3): "), "{body}");

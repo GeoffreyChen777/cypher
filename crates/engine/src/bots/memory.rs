@@ -91,36 +91,6 @@ impl Access {
 }
 
 #[derive(Debug, Deserialize)]
-struct SaveRoutine {
-    #[serde(default)]
-    id: Option<String>,
-    name: String,
-    prompt: String,
-    schedule: Schedule,
-    /// May write the workspace's memory (named for the notebook it
-    /// replaced; `write_memory` reads the same).
-    #[serde(default, alias = "write_memory")]
-    write_notes: Option<bool>,
-    #[serde(default)]
-    work_directly: Option<bool>,
-    #[serde(default)]
-    enabled: Option<bool>,
-    /// Where it runs: a project's name or id; empty for this workspace;
-    /// left out, as before (a new routine runs in the workspace).
-    #[serde(default)]
-    project: Option<String>,
-    #[serde(default)]
-    worktree: Option<bool>,
-    #[serde(default)]
-    model: Option<String>,
-    /// A thinking level; "" goes back to following the default.
-    #[serde(default)]
-    thinking: Option<String>,
-    #[serde(default)]
-    fast: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
 struct RoutineId {
     id: String,
 }
@@ -181,18 +151,18 @@ impl Bots {
         raw: &serde_json::Value,
     ) -> Result<String, EngineError> {
         let workspace = &self.inner.workspace;
-        // The bot chat itself, or one of its hidden threads (only the host
-        // writes a thread's marker), like every bot tool.
-        let bot = workspace
-            .bot(&marker.bot_id)?
-            .filter(|bot| bot.chat_id == chat.id || !marker.is_main())
+        // Any open topic chat of this workspace, or one of its hidden threads
+        // (only the host writes a thread's marker), like every bot tool.
+        let bot = super::topics::bot_for_thread(workspace, chat, marker)?
             .ok_or_else(|| EngineError::Other("This workspace has been deleted.".into()))?;
         if !access(marker).allows(tool) {
             return Err(refuse(tool));
         }
         match tool {
             "list_routines" => self.list_routines(&chat.id),
-            "save_routine" => self.save_routine(&bot, &chat.id, args::<SaveRoutine>(raw)?),
+            "save_routine" => {
+                self.save_routine(&bot, &chat.id, args::<p::SaveRoutineParams>(raw)?)
+            }
             "run_routine" => {
                 let args = args::<RunRoutine>(raw)?;
                 let note = args
@@ -295,8 +265,13 @@ impl Bots {
         }) {
             return Ok(format!("\"{}\" didn't run. {reason}", routine.name));
         }
+        let where_posted = if routine.topic_chat_id.is_some() {
+            "its result will be posted in its topic when it ends."
+        } else {
+            "its result will appear in Routines when it ends."
+        };
         let mut out = vec![format!(
-            "Started \"{}\": a fresh run{}; its result will be posted in this chat when it ends.",
+            "Started \"{}\": a fresh run{}; {where_posted}",
             routine.name,
             if note.is_some() {
                 ", with your note for this run only"
@@ -362,7 +337,7 @@ impl Bots {
         &self,
         bot: &Bot,
         chat_id: &str,
-        args: SaveRoutine,
+        args: p::SaveRoutineParams,
     ) -> Result<String, EngineError> {
         let workspace = &self.inner.workspace;
         let view = self.view(chat_id)?;
@@ -452,6 +427,34 @@ impl Bots {
                 return Err(EngineError::Other("No such project.".into()));
             }
         }
+        let topic_chat_id = if args.scope == Some(p::RoutineScope::Workspace)
+            || args
+                .topic_chat_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+        {
+            None
+        } else if args.scope == Some(p::RoutineScope::Topic) || args.topic_chat_id.is_some() {
+            let target = args
+                .topic_chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(chat_id);
+            if !super::topics::is_open_workspace_topic_chat(workspace, bot, target) {
+                return Err(EngineError::Other(format!(
+                    "Topic \"{target}\" isn't an open topic of this workspace."
+                )));
+            }
+            Some(target.to_string())
+        } else if matches!(args.schedule, Schedule::Once { .. }) {
+            existing
+                .as_ref()
+                .and_then(|r| r.topic_chat_id.clone())
+                .or_else(|| Some(chat_id.to_string()))
+        } else {
+            existing.as_ref().and_then(|r| r.topic_chat_id.clone())
+        };
         let mut routine = BotRoutine {
             id: existing
                 .as_ref()
@@ -476,7 +479,7 @@ impl Bots {
                 .work_directly
                 .or(existing.as_ref().map(|r| r.work_directly))
                 .unwrap_or(false),
-            topic_chat_id: existing.as_ref().and_then(|r| r.topic_chat_id.clone()),
+            topic_chat_id,
             created_at: existing.as_ref().map_or(now, |r| r.created_at),
             updated_at: now,
             run_requested_at: None,
@@ -517,18 +520,23 @@ impl Bots {
             routine.schedule.describe(),
             next_words(&routine.schedule, routine.enabled, Local::now()),
         )];
+        let delivery = if routine.topic_chat_id.is_some() {
+            "Its result is posted in its topic when a run ends."
+        } else {
+            "It is a standing workspace routine: its latest result appears quietly in Routines \
+             without interrupting open topics."
+        };
         out.push(match &routine.target {
-            RoutineTarget::Workspace => "It runs in the background as you, in its own thread, and you \
-                 are told in this chat when a run ends."
-                .to_string(),
+            RoutineTarget::Workspace => format!(
+                "It runs in the background as you, in its own thread. {delivery}"
+            ),
             RoutineTarget::Project {
                 space_id, worktree, ..
             } => {
                 let space = view.space(Some(space_id));
                 format!(
                     "It runs in the background as an ordinary session in {} on {}, {}; scheduled runs \
-                     continue one session and Run now starts a fresh one. You are told in this \
-                     chat when a run ends.",
+                     continue one session and Run now starts a fresh one. {delivery}",
                     space.map(super::prompt::space_name).unwrap_or_default(),
                     space
                         .map(|s| view.device(&s.device_id).to_string())
@@ -727,6 +735,9 @@ pub(super) fn render_routines(
             }
             if r.write_notes {
                 line.push_str(" · writes memory");
+            }
+            if let Some(topic_chat_id) = &r.topic_chat_id {
+                line.push_str(&format!(" · topic {topic_chat_id}"));
             }
             out.push(line);
         }

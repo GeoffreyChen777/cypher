@@ -29,7 +29,7 @@ pub(super) const FAULT: &str = "topics: stopped by a test fault";
 /// The last turns of the closing topic a size or owner rollover hands the
 /// new topic's first turn, and their budget (§5.3).
 const TAIL_TURNS: usize = 3;
-const TAIL_MAX: usize = 8_000;
+pub(super) const TAIL_MAX: usize = 8_000;
 
 /// What the triggers read about the current topic.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -310,49 +310,86 @@ impl Bots {
         })
     }
 
-    /// Roll the current topic over when a trigger is due.
+    /// Evaluate idle timeout, size rollover, and explicit `/topic` requests
+    /// independently per open topic.
+    ///
+    /// Only opens a replacement fresh topic when closing the LAST open topic
+    /// (or on an explicit `/topic` command); when other open topics remain,
+    /// an idle/oversized topic closes cleanly (promoting its active scoped
+    /// routines & advancing `Bot.chatId` if needed) without forcing a new
+    /// empty topic.
     pub(super) async fn roll_if_due(
         &self,
         bot: &Bot,
         rows: &[BotSegment],
         now: i64,
     ) -> Result<(), EngineError> {
-        let Some(current) = rows.iter().find(|s| s.id == bot.chat_id) else {
-            return Ok(());
-        };
-        if current.state != SegmentState::Open {
-            return Ok(());
+        let open_ids: Vec<String> = p::all_open_topics(rows, &bot.id)
+            .into_iter()
+            .map(|s| s.chat_id.clone())
+            .collect();
+        for chat_id in open_ids {
+            let live_bot = self
+                .inner
+                .workspace
+                .bot(&bot.id)?
+                .unwrap_or_else(|| bot.clone());
+            let live_rows = super::segments(&self.inner.workspace, &live_bot.id);
+            let Some(current) = live_rows
+                .iter()
+                .find(|s| s.id == chat_id && !s.is_range() && s.state == SegmentState::Open)
+                .cloned()
+            else {
+                continue;
+            };
+            let Some(chat) = self.inner.workspace.chat(&chat_id)? else {
+                continue;
+            };
+            if chat.device_id != self.device_id() {
+                continue;
+            }
+            let request = lock(&self.inner.topics.requests).get(&chat_id).cloned();
+            if request.is_none() && self.topics_reverted(&live_bot.id) {
+                continue;
+            }
+            // A turn in flight: nothing can roll; skip reading the doc.
+            let working = self
+                .inner
+                .doc_host
+                .sessions()
+                .and_then(|s| s.session_status(&chat_id))
+                .is_some_and(|s| s.status == SessionStatus::Working);
+            if working {
+                continue;
+            }
+            let ignore = request.as_ref().and_then(|r| r.message_id.as_deref());
+            let facts = self.facts(&chat_id, ignore)?;
+            let Some(reason) = due(
+                &facts,
+                &live_bot.topics,
+                request.is_some(),
+                current.opened_at,
+                now,
+            ) else {
+                continue;
+            };
+            let remaining: Vec<&BotSegment> = p::all_open_topics(&live_rows, &live_bot.id)
+                .into_iter()
+                .filter(|s| s.chat_id != chat_id)
+                .collect();
+            if request.is_none() && !remaining.is_empty() {
+                // Other open topics remain: close this idle/oversized topic
+                // cleanly without creating a new empty replacement topic.
+                self.close_open_topic_without_replacement(&live_bot, &current, &remaining, now)
+                    .await?;
+            } else {
+                let first = request.as_ref().and_then(|r| self.first_message(r));
+                let next_seq = live_rows.iter().map(|s| s.seq).max().unwrap_or(0) + 1;
+                self.roll(&live_bot, &current, next_seq, reason, first, ignore, now)
+                    .await?;
+            }
         }
-        let request = lock(&self.inner.topics.requests)
-            .get(&bot.id)
-            .filter(|r| r.chat_id == bot.chat_id)
-            .cloned();
-        if request.is_none() && self.topics_reverted(&bot.id) {
-            return Ok(());
-        }
-        // A turn in flight: nothing can roll; skip reading the doc.
-        let working = self
-            .inner
-            .doc_host
-            .sessions()
-            .and_then(|s| s.session_status(&bot.chat_id))
-            .is_some_and(|s| s.status == SessionStatus::Working);
-        if working {
-            return Ok(());
-        }
-        let ignore = request.as_ref().and_then(|r| r.message_id.as_deref());
-        let facts = self.facts(&bot.chat_id, ignore)?;
-        let Some(reason) = due(
-            &facts,
-            &bot.topics,
-            request.is_some(),
-            current.opened_at,
-            now,
-        ) else {
-            return Ok(());
-        };
-        let first = request.as_ref().and_then(|r| self.first_message(r));
-        self.roll(bot, current, reason, first, ignore, now).await
+        Ok(())
     }
 
     /// `/topic`'s text with the command it came in.
@@ -376,10 +413,12 @@ impl Bots {
     }
 
     /// Close `current` and open a new topic after it (§3.4).
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn roll(
         &self,
         bot: &Bot,
         current: &BotSegment,
+        next_seq: u32,
         reason: SegmentReason,
         first: Option<FirstMessage>,
         ignore: Option<&str>,
@@ -408,7 +447,7 @@ impl Bots {
             from: from.clone(),
             from_segment: Some(current.id.clone()),
             prev: current.id.clone(),
-            seq: current.seq + 1,
+            seq: next_seq,
             to: new_id(),
             reason,
             step: 2,
@@ -417,7 +456,7 @@ impl Bots {
             cut: None,
         };
         self.save_progress(&progress)?;
-        lock(&self.inner.topics.requests).remove(&bot.id);
+        lock(&self.inner.topics.requests).remove(&from);
         let mut closing = current.clone();
         closing.state = SegmentState::Closing;
         closing.next = Some(progress.to.clone());
@@ -608,6 +647,11 @@ impl Bots {
             None => None,
         };
         let plans = self.live_plans_of(bot, &progress.from);
+        let to_promote = self.active_topic_routines(&bot.id, &progress.from);
+        let closed_segment_for_log = progress
+            .from_segment
+            .as_deref()
+            .and_then(|id| segment(workspace, id));
         let new_row_fields = record_fields(&new_row, Fields::All)?;
         let closed_marker = BotChat::thread(&bot.id, BotOrigin::Owner, BotThread::Segment);
         workspace.batch(|doc| -> Result<(), cypher_doc::DocError> {
@@ -625,8 +669,17 @@ impl Bots {
                 fields.insert("chatId".into(), serde_json::json!(progress.to));
                 doc.update_record(p::KIND_BOT_WORK, &work.id, fields)?;
             }
+            for routine in &to_promote {
+                let mut fields = serde_json::Map::new();
+                fields.insert("topicChatId".into(), serde_json::Value::Null);
+                doc.update_record(p::KIND_BOT_ROUTINES, &routine.id, fields)?;
+            }
             Ok(())
         })?;
+        if let Some(ref closed_seg) = closed_segment_for_log {
+            self.log_promoted_routines(bot, closed_seg, &to_promote);
+        }
+        self.release_write_leases(&progress.from);
         Ok(())
     }
 
@@ -661,7 +714,7 @@ impl Bots {
         {
             tracing::debug!(chat = %progress.from, error = %err, "closed topic: process not stopped");
         }
-        self.carry_grants(&progress.from, &progress.to);
+        self.seed_topic_grants(&progress.from, &progress.to);
         if let Some(first) = &progress.first {
             let request = doc_host
                 .request_from_chat_row(&progress.to, &first.text)

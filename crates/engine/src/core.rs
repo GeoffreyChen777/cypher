@@ -296,11 +296,15 @@ impl EngineCore {
         // changed on its last answer.
         let turn_diff = diff_sync.clone();
         let turn_docs = doc_host.clone();
+        let turn_bots = bots.clone();
         sessions.set_turn_listener(Arc::new(move |chat_id, event| match event {
             session::engine::TurnEvent::Start { cwd, opens_round } => {
                 turn_diff.note_turn_start(chat_id, cwd, opens_round);
             }
             session::engine::TurnEvent::End => {
+                // Release any direct-work checkout write leases held by this
+                // topic now that its turn has finished.
+                turn_bots.release_write_leases(chat_id);
                 // Read the round's last answer NOW: the next round's prompt
                 // may land before its diff does.
                 let target = turn_docs.open(chat_id).ok().and_then(|handle| {

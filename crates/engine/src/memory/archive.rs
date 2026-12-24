@@ -265,6 +265,11 @@ impl Memory {
         pass_id: &str,
         now: i64,
     ) -> Result<ReclaimReport, EngineError> {
+        let ws_lock = self.workspace_write_lock(scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;

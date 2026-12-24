@@ -19,6 +19,7 @@ mod bots {
     mod memory;
     mod migration;
     mod network;
+    mod parallel_topics;
     mod plan_body_watch;
     mod routines;
     mod thread_tools;

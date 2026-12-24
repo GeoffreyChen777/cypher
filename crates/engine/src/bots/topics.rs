@@ -32,6 +32,7 @@ mod decisions;
 mod digest;
 mod forward;
 mod migrate;
+mod parallel;
 mod rollover;
 mod search;
 mod summary;
@@ -104,7 +105,7 @@ pub(super) struct TopicsState {
     /// One tick (rollover, migration, pass) at a time.
     pub run: tokio::sync::Mutex<()>,
     pub wake: Notify,
-    /// `/topic` requests by workspace.
+    /// `/topic` requests by topic chat id.
     pub requests: Mutex<HashMap<String, OwnerRequest>>,
     pub fault: Mutex<Option<TopicFault>>,
     /// A doc's size by its version (chat id → (version, bytes)).
@@ -271,7 +272,7 @@ impl Bots {
         let Some(bot) = ws.bot(&marker.bot_id).ok().flatten() else {
             return info("This workspace has been deleted.");
         };
-        if bot.chat_id != chat_id {
+        if !is_open_workspace_topic_chat(ws, &bot, chat_id) {
             return info(crate::host::doc_host::TOPIC_CLOSED);
         }
         if rollover::has_open_question(&self.inner.doc_host, chat_id) {
@@ -311,9 +312,10 @@ impl Bots {
         else {
             return;
         };
+        let _ = bot_id;
         let first = Some(args.trim().to_string()).filter(|t| !t.is_empty());
         lock(&self.inner.topics.requests).insert(
-            bot_id,
+            chat_id.to_string(),
             OwnerRequest {
                 chat_id: chat_id.to_string(),
                 first,
@@ -547,13 +549,55 @@ impl Bots {
         std::sync::Arc::new(TopicsLink(std::sync::Arc::downgrade(&self.inner)))
     }
 
-    /// `chat` is a workspace's current topic hosted here.
+    /// `chat` is an open topic of a workspace hosted here.
     pub(super) fn is_current_topic(&self, chat: &Chat) -> bool {
-        let ws = &self.inner.workspace;
-        chat.bot
-            .as_ref()
-            .filter(|m| m.is_owner_chat())
-            .and_then(|m| ws.bot(&m.bot_id).ok().flatten())
-            .is_some_and(|bot| bot.chat_id == chat.id && bot.host_device_id == ws.device_id())
+        bot_for_owner_chat(&self.inner.workspace, chat).is_some()
     }
+}
+
+/// Whether `chat_id` is a first-class open owner topic chat of `bot`:
+/// any chat backed by a whole-doc `Open` [`BotSegment`] of `bot.id`, or
+/// `bot.chat_id` itself as fallback before segment rows exist.
+pub(crate) fn is_open_workspace_topic_chat(
+    workspace: &WorkspaceHost,
+    bot: &Bot,
+    chat_id: &str,
+) -> bool {
+    if let Some(seg) = workspace.record::<BotSegment>(p::KIND_BOT_SEGMENTS, chat_id) {
+        return seg.bot_id == bot.id
+            && seg.chat_id == chat_id
+            && !seg.is_range()
+            && seg.state == p::SegmentState::Open;
+    }
+    bot.chat_id == chat_id
+}
+
+/// The workspace `chat` is an open owner topic of, when hosted on this device.
+pub(crate) fn bot_for_owner_chat(workspace: &WorkspaceHost, chat: &Chat) -> Option<Bot> {
+    let marker = chat.bot.as_ref().filter(|m| m.is_owner_chat())?;
+    let bot = workspace.bot(&marker.bot_id).ok().flatten()?;
+    (bot.host_device_id == workspace.device_id()
+        && is_open_workspace_topic_chat(workspace, &bot, &chat.id))
+    .then_some(bot)
+}
+
+/// Resolve `chat`'s workspace when it is a valid active bot thread:
+/// - `Main` (`BotThread::Main`): must be an open owner topic of `bot`.
+/// - `Segment` (`BotThread::Segment`): archived topic, rejected.
+/// - hidden threads (`Work`, `Routine`, `Peer`): `bot` must exist.
+pub(crate) fn bot_for_thread(
+    workspace: &WorkspaceHost,
+    chat: &Chat,
+    marker: &p::BotChat,
+) -> Result<Option<Bot>, EngineError> {
+    if matches!(marker.thread, p::BotThread::Segment) {
+        return Ok(None);
+    }
+    Ok(workspace.bot(&marker.bot_id)?.filter(|bot| {
+        if marker.is_main() {
+            is_open_workspace_topic_chat(workspace, bot, &chat.id)
+        } else {
+            true
+        }
+    }))
 }

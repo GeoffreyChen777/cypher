@@ -51,6 +51,8 @@ mod tools;
 pub mod topics;
 mod work;
 
+pub(crate) use work::linked_worktree_for_repo;
+
 /// The argument the `BotTool` RPC sets to the calling Pi tool call's id
 /// (the plan card is drawn at it); never taken from the model's arguments.
 pub const TOOL_CALL_ID_ARG: &str = "_toolCallId";

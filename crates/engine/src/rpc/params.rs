@@ -581,6 +581,20 @@ pub(super) enum MutateParams {
     /// Summarize a topic again: a `fallback` (or done) row back to `pending`.
     #[serde(rename_all = "camelCase")]
     RetryBotTopicSummary { segment_id: String },
+    /// Owner acknowledged a finished work item (`BotWork.lastSeenAt`).
+    #[serde(rename_all = "camelCase")]
+    MarkBotWorkSeen {
+        work_id: String,
+        #[serde(default)]
+        at: Option<i64>,
+    },
+    /// Owner opened/acknowledged a standing routine's latest run (`BotRoutine.lastSeenRunAt`).
+    #[serde(rename_all = "camelCase")]
+    MarkBotRoutineSeen {
+        routine_id: String,
+        #[serde(default)]
+        at: Option<i64>,
+    },
     /// Undo the migration of a workspace chat into topics (§9.4).
     #[serde(rename_all = "camelCase")]
     RevertTopicMigration { bot_id: String },

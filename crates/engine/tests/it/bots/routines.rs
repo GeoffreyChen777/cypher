@@ -446,6 +446,7 @@ async fn a_due_routine_runs_in_its_thread_and_posts_to_the_bot_chat() {
         Schedule::Interval { minutes: 60 },
     );
     def.model = Some("pi/routine-model".into());
+    def.topic_chat_id = Some(bot.chat_id.clone());
     save_routine(&core, &def).await;
 
     // The host plans the next run as soon as the routine exists.
@@ -610,7 +611,8 @@ async fn run_now_waits_for_approval_and_the_pause_switch() {
     } = rig().await;
     let bot = create_bot(&core, false).await;
     // A manual run waits for a real answer and is discoverable in Needs you.
-    let asking = routine_def("r-ask", &bot, "ASK before cleaning up", Schedule::Manual);
+    let mut asking = routine_def("r-ask", &bot, "ASK before cleaning up", Schedule::Manual);
+    asking.topic_chat_id = Some(bot.chat_id.clone());
     save_routine(&core, &asking).await;
     mutate(
         &core,
@@ -716,6 +718,7 @@ async fn a_project_routine_runs_as_a_plain_session_in_its_own_worktree() {
             "name": "Nightly tests",
             "prompt": "Run the tests and fix anything flaky",
             "schedule": { "kind": "interval", "minutes": 60 },
+            "scope": "topic",
             "worktree": true,
         }),
     )
@@ -1063,11 +1066,9 @@ async fn a_post_waits_for_the_bot_chats_turn() {
     )
     .await;
 
-    save_routine(
-        &core,
-        &routine_def("r-busy", &bot, "Anything new?", Schedule::Manual),
-    )
-    .await;
+    let mut busy = routine_def("r-busy", &bot, "Anything new?", Schedule::Manual);
+    busy.topic_chat_id = Some(bot.chat_id.clone());
+    save_routine(&core, &busy).await;
     mutate(
         &core,
         serde_json::json!({ "op": "runBotRoutine", "routineId": "r-busy" }),
@@ -1358,11 +1359,9 @@ async fn the_workspace_chat_runs_deletes_and_stops_what_the_owner_could() {
         core, dir: _dir, ..
     } = rig().await;
     let bot = create_bot(&core, true).await;
-    save_routine(
-        &core,
-        &routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual),
-    )
-    .await;
+    let mut r1 = routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual);
+    r1.topic_chat_id = Some(bot.chat_id.clone());
+    save_routine(&core, &r1).await;
 
     // Run now: a fresh run whose post lands in the bot chat.
     let ran = bot_tool(
@@ -1502,11 +1501,9 @@ async fn delete_routine_removes_it_and_its_sessions() {
         core, dir: _dir, ..
     } = rig().await;
     let bot = create_bot(&core, false).await;
-    save_routine(
-        &core,
-        &routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual),
-    )
-    .await;
+    let mut r1 = routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual);
+    r1.topic_chat_id = Some(bot.chat_id.clone());
+    save_routine(&core, &r1).await;
     bot_tool(
         &core,
         &bot.chat_id,
@@ -1601,11 +1598,9 @@ async fn a_run_for_a_deleted_routine_session_never_starts() {
         ..
     } = rig().await;
     let bot = create_bot(&core, false).await;
-    save_routine(
-        &core,
-        &routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual),
-    )
-    .await;
+    let mut r1 = routine_def("r1", &bot, "Tell me what's stuck.", Schedule::Manual);
+    r1.topic_chat_id = Some(bot.chat_id.clone());
+    save_routine(&core, &r1).await;
     bot_tool(
         &core,
         &bot.chat_id,

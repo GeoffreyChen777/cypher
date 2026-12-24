@@ -1646,9 +1646,11 @@ impl Bots {
         .await?;
 
         let ws = &self.inner.workspace;
-        let bot_config = ws
-            .chat(&view.bot.chat_id)?
-            .and_then(|c| c.config)
+        let bot_config = match ws.chat(&work.chat_id)? {
+            Some(chat) => Some(chat),
+            None => ws.chat(&view.bot.chat_id)?,
+        }
+        .and_then(|c| c.config)
             .unwrap_or(ChatConfig {
                 harness: HarnessId::Pi,
                 model: None,

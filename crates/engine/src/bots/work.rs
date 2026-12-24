@@ -14,13 +14,14 @@
 //! orchestration brief in [`text`], and a long plan's full text in the
 //! workspace chat doc in [`bodies`].
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
 use cypher_proto::{
     self as p, ActivityKind, ApprovalState, Bot, BotActivity, BotApproval, BotChat, BotOrigin,
-    BotThread, BotWork, Chat, SandboxLevel, WorkState,
+    BotSegment, BotThread, BotWork, Chat, SandboxLevel, WorkState,
 };
 
 use super::Bots;
@@ -71,6 +72,28 @@ pub(super) fn role(marker: &BotChat) -> Role {
     }
 }
 
+/// Active direct-work write lease on a local git checkout, held by one open
+/// topic until its turn settles or the topic is archived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WriteLease {
+    bot_id: String,
+    topic_chat_id: String,
+    acquired_at: i64,
+}
+
+/// Which local checkout a direct tool call targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DirectTarget {
+    None,
+    /// Already targeting this topic's own isolated worktree.
+    OwnWorktree(PathBuf),
+    /// Targeting a granted local project checkout (may be contended by a sibling topic).
+    SharedRepo {
+        space_id: Option<String>,
+        repo_root: PathBuf,
+    },
+}
+
 /// This track's state shared by the tools and the host loop.
 pub(super) struct WorkShared {
     /// The Pi runtime, for permission control's settings and status.
@@ -89,6 +112,10 @@ pub(super) struct WorkShared {
     asked: Mutex<std::collections::HashMap<(String, String), String>>,
     /// Sessions known to carry their workspace's mark (`Chat::started_by`).
     marked: Mutex<std::collections::HashSet<String>>,
+    /// Active direct-work write leases keyed by canonical local checkout path.
+    write_leases: Mutex<std::collections::HashMap<PathBuf, WriteLease>>,
+    /// Serializes isolated worktree provisioning on sibling checkout conflicts.
+    lease_provision: tokio::sync::Mutex<()>,
     /// Test seam: awaited by `wait_for_session` after its first read of a
     /// pass, so a test can settle the session between its reads.
     pub(super) wait_read_hook: Mutex<Option<WaitReadHook>>,
@@ -111,6 +138,8 @@ impl Default for WorkShared {
             approval_wait: Mutex::new(APPROVAL_WAIT),
             asked: Default::default(),
             marked: Default::default(),
+            write_leases: Default::default(),
+            lease_provision: Default::default(),
             wait_read_hook: Default::default(),
             passes: Default::default(),
         }
@@ -180,6 +209,40 @@ pub(super) fn work_prompt(
     text::prompt(bot, &role, &roots)
 }
 
+/// Returns `Some(canonical_worktree)` when `worktree` is an existing linked git
+/// worktree belonging to `repo_root`.
+pub(crate) fn linked_worktree_for_repo(worktree: &Path, repo_root: &Path) -> Option<PathBuf> {
+    let canon_wt = std::fs::canonicalize(worktree).ok().filter(|p| p.is_dir())?;
+    let canon_repo = std::fs::canonicalize(repo_root)
+        .ok()
+        .filter(|p| p.is_dir())?;
+    if canon_wt == canon_repo {
+        return None;
+    }
+    let dot_git = canon_wt.join(".git");
+    if !std::fs::metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir_raw = content
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+        .trim();
+    let gitdir_path = Path::new(gitdir_raw);
+    let resolved = if gitdir_path.is_absolute() {
+        gitdir_path.to_path_buf()
+    } else {
+        canon_wt.join(gitdir_path)
+    };
+    let canon_gitdir = std::fs::canonicalize(resolved).ok()?;
+    let repo_worktrees = std::fs::canonicalize(canon_repo.join(".git"))
+        .ok()?
+        .join("worktrees");
+    canon_gitdir
+        .starts_with(&repo_worktrees)
+        .then_some(canon_wt)
+}
+
 /// The workspace roots an owner thread with *Work directly* gets: the
 /// bot's scoped checkouts on this device (§4.4), canonical, as permission
 /// control compares them. Projects on other devices are reached through
@@ -189,15 +252,35 @@ pub(super) fn workspace_roots(
     bot: &Bot,
     marker: &BotChat,
 ) -> Vec<String> {
+    workspace_roots_for_chat(workspace, bot, marker, None)
+}
+
+/// Like [`workspace_roots`], routing any granted local repository to the open
+/// topic's assigned isolated worktree (`BotSegment.worktree_path`) when one was
+/// provisioned for `chat_id`.
+pub(super) fn workspace_roots_for_chat(
+    workspace: &WorkspaceHost,
+    bot: &Bot,
+    marker: &BotChat,
+    chat_id: Option<&str>,
+) -> Vec<String> {
     if !works_directly(workspace, bot, marker) {
         return Vec::new();
     }
+    let topic_wt = chat_id
+        .filter(|_| role(marker) == Role::Main)
+        .and_then(|id| workspace.record::<BotSegment>(p::KIND_BOT_SEGMENTS, id))
+        .filter(|seg| seg.bot_id == bot.id && !seg.is_range() && seg.state == p::SegmentState::Open)
+        .and_then(|seg| seg.worktree_path);
     let mut roots: Vec<String> = Vec::new();
     let spaces = workspace.read_spaces().unwrap_or_default();
     for space in super::granted_local_spaces(bot, spaces, workspace.device_id()) {
-        let path = std::fs::canonicalize(&space.path)
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or(space.path);
+        let space_path = PathBuf::from(&space.path);
+        let effective = topic_wt
+            .as_deref()
+            .and_then(|wt| linked_worktree_for_repo(Path::new(wt), &space_path))
+            .unwrap_or_else(|| std::fs::canonicalize(&space_path).unwrap_or(space_path));
+        let path = effective.to_string_lossy().into_owned();
         if !roots.contains(&path) {
             roots.push(path);
         }
@@ -241,7 +324,9 @@ pub(super) fn run_sandbox(workspace: &WorkspaceHost, chat: &Chat) -> Option<Sand
         .bot(&marker.bot_id)
         .ok()
         .flatten()
-        .is_some_and(|bot| !workspace_roots(workspace, &bot, marker).is_empty());
+        .is_some_and(|bot| {
+            !workspace_roots_for_chat(workspace, &bot, marker, Some(&chat.id)).is_empty()
+        });
     if !writes {
         return Some(SandboxLevel::ReadOnly);
     }
@@ -284,6 +369,127 @@ impl DirectCall {
             "bash" | "write" | "edit" | "request_permission"
         )
     }
+
+    /// Whether this call may modify files or git state in a local checkout.
+    /// Read-only calls never conflict across sibling topics.
+    fn is_mutating(&self) -> bool {
+        match self.tool.as_str() {
+            "write" | "edit" => true,
+            "read" | "grep" | "find" | "ls" | "request_permission" => false,
+            "bash" => match self.command.as_deref() {
+                Some(cmd) => !is_read_only_bash(cmd),
+                None => true,
+            },
+            _ => self.acts(),
+        }
+    }
+}
+
+/// Conservative check for single read-only shell commands that cannot mutate a
+/// local git checkout. Anything with redirection, chaining, subshells, or an
+/// unknown command is treated as mutating.
+fn is_read_only_bash(command: &str) -> bool {
+    let cmd = command.trim();
+    if cmd.is_empty() {
+        return true;
+    }
+    if cmd.contains('\n')
+        || cmd.contains('\r')
+        || cmd.contains('>')
+        || cmd.contains('<')
+        || cmd.contains(';')
+        || cmd.contains('|')
+        || cmd.contains('&')
+        || cmd.contains('`')
+        || cmd.contains("$(")
+    {
+        return false;
+    }
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let Some(&first) = tokens.first() else {
+        return true;
+    };
+    match first {
+        "ls" | "cat" | "head" | "tail" | "wc" | "pwd" | "stat" | "tree" | "rg" | "grep"
+        | "which" | "file" | "diff" => true,
+        "find" => !tokens.iter().any(|t| {
+            matches!(
+                *t,
+                "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf"
+            )
+        }),
+        "git" => {
+            let mut i = 1;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "-C" | "--git-dir" | "--work-tree" | "-c" => i += 2,
+                    "--no-pager" | "--paginate" | "--bare" => i += 1,
+                    s if s.starts_with("--git-dir=") || s.starts_with("--work-tree=") => i += 1,
+                    _ => break,
+                }
+            }
+            let Some(&sub) = tokens.get(i) else {
+                return true;
+            };
+            match sub {
+                "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree"
+                | "blame" | "describe" | "shortlog" | "rev-list" | "show-ref" => true,
+                "branch" => tokens[i + 1..].iter().all(|arg| {
+                    matches!(
+                        *arg,
+                        "-a" | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "-l"
+                            | "--list"
+                            | "-v"
+                            | "-vv"
+                            | "--show-current"
+                            | "--contains"
+                            | "--merged"
+                            | "--no-merged"
+                    )
+                }),
+                "worktree" => matches!(tokens.get(i + 1).copied(), Some("list")),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return cypher_env::home_dir();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return cypher_env::home_dir().join(rest);
+    }
+    PathBuf::from(raw)
+}
+
+/// Canonicalize `path`, or canonicalize its nearest existing ancestor and
+/// re-append the remaining components (so `write` to a not-yet-created file
+/// still resolves symlinks like `/var` → `/private/var`).
+fn canonicalize_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut tail = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        cur = parent;
+    }
+    None
 }
 
 impl Bots {
@@ -331,6 +537,38 @@ impl Bots {
         self.inner.taint.mark(chat_id, reason);
     }
 
+    /// Release every direct-work checkout write lease currently held by
+    /// `chat_id` (called when a turn finishes or a topic is archived/closed).
+    pub fn release_write_leases(&self, chat_id: &str) {
+        lock(&self.inner.work.write_leases).retain(|_, lease| lease.topic_chat_id != chat_id);
+    }
+
+    /// Drop write leases whose holding topic is no longer open or whose session
+    /// settled at or after the lease was acquired.
+    pub(super) fn clear_settled_write_leases(
+        &self,
+        settled_at: impl Fn(&str) -> Option<i64>,
+        is_open: impl Fn(&str, &str) -> bool,
+    ) {
+        lock(&self.inner.work.write_leases).retain(|_, lease| {
+            if !is_open(&lease.bot_id, &lease.topic_chat_id) {
+                return false;
+            }
+            !settled_at(&lease.topic_chat_id).is_some_and(|at| at >= lease.acquired_at)
+        });
+    }
+
+    fn is_topic_still_open(&self, bot_id: &str, chat_id: &str) -> bool {
+        self.inner
+            .workspace
+            .bot(bot_id)
+            .ok()
+            .flatten()
+            .is_some_and(|bot| {
+                super::topics::is_open_workspace_topic_chat(&self.inner.workspace, &bot, chat_id)
+            })
+    }
+
     /// Answer `tool` when it is one of this track's; `None` otherwise.
     pub(super) async fn work_tool(
         &self,
@@ -364,6 +602,11 @@ impl Bots {
         if role(marker) == Role::Other && !routine_works_directly(&self.inner.workspace, marker) {
             return format!("{tool} isn't available in this session.");
         }
+        if role(marker) == Role::Main
+            && !super::topics::is_open_workspace_topic_chat(&self.inner.workspace, &bot, &chat.id)
+        {
+            return format!("{tool} isn't available in an archived topic.");
+        }
         if !bot.capabilities.work_directly {
             return format!(
                 "Your owner turned off Work directly, so you can't use {tool} any more. Say \
@@ -387,7 +630,342 @@ impl Bots {
                 return err.to_string();
             }
         }
+        if role(marker) == Role::Main
+            && call.is_mutating()
+            && let Some(redirect) = self.guard_checkout_write(&bot, chat, &call).await
+        {
+            return redirect;
+        }
         ALLOW.into()
+    }
+
+    /// Resolve which local granted checkout (or this topic's own isolated
+    /// worktree) a direct tool call targets.
+    fn resolve_direct_target(&self, bot: &Bot, chat: &Chat, call: &DirectCall) -> DirectTarget {
+        let ws = &self.inner.workspace;
+        let segment_wt = ws
+            .record::<BotSegment>(p::KIND_BOT_SEGMENTS, &chat.id)
+            .filter(|seg| seg.bot_id == bot.id && !seg.is_range() && seg.state == p::SegmentState::Open)
+            .and_then(|seg| seg.worktree_path)
+            .and_then(|wt| std::fs::canonicalize(wt).ok())
+            .filter(|p| p.is_dir());
+
+        let spaces: Vec<(String, PathBuf, String)> =
+            super::granted_local_spaces(bot, ws.read_spaces().unwrap_or_default(), self.device_id())
+                .into_iter()
+                .filter_map(|space| {
+                    let canon = std::fs::canonicalize(&space.path).ok()?;
+                    canon.is_dir().then_some((space.id, canon, space.path))
+                })
+                .collect();
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(raw_path) = call
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(raw_path);
+            if let Some(canon) = canonicalize_or_ancestor(&expanded) {
+                candidates.push(canon);
+            }
+        }
+        if let Some(cmd) = call.command.as_deref() {
+            if let Some(ref wt) = segment_wt {
+                let wt_str = wt.to_string_lossy();
+                if cmd.contains(wt_str.as_ref()) {
+                    return DirectTarget::OwnWorktree(wt.clone());
+                }
+            }
+            for token in cmd.split(|c: char| {
+                c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '"' | '\'' | '=')
+            }) {
+                let token = token.trim();
+                if token.starts_with('/') || token.starts_with("~/") || token == "~" {
+                    let expanded = expand_tilde(token);
+                    if let Some(canon) = canonicalize_or_ancestor(&expanded) {
+                        candidates.push(canon);
+                    }
+                }
+            }
+            for (space_id, canon, raw) in &spaces {
+                let canon_str = canon.to_string_lossy();
+                if cmd.contains(canon_str.as_ref()) || cmd.contains(raw.as_str()) {
+                    candidates.push(canon.clone());
+                    let _ = space_id;
+                }
+            }
+        }
+        if candidates.is_empty()
+            && let Some(cwd) = chat.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(canon) = canonicalize_or_ancestor(&expand_tilde(cwd))
+        {
+            candidates.push(canon);
+        }
+
+        if let Some(ref wt) = segment_wt
+            && candidates.iter().any(|c| c.starts_with(wt))
+        {
+            return DirectTarget::OwnWorktree(wt.clone());
+        }
+
+        let mut best: Option<(usize, String, PathBuf)> = None;
+        for cand in &candidates {
+            for (space_id, canon, _) in &spaces {
+                if cand.starts_with(canon) {
+                    let depth = canon.components().count();
+                    if best.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                        best = Some((depth, space_id.clone(), canon.clone()));
+                    }
+                }
+            }
+        }
+        match best {
+            Some((_, space_id, repo_root)) => DirectTarget::SharedRepo {
+                space_id: Some(space_id),
+                repo_root,
+            },
+            None => DirectTarget::None,
+        }
+    }
+
+    /// Guard a mutating direct-work tool call against checkout conflicts with
+    /// sibling open topics. Returns `None` when the call may proceed (`allow`),
+    /// or `Some(message)` after provisioning an isolated linked worktree for
+    /// this topic and redirecting the call there.
+    async fn guard_checkout_write(
+        &self,
+        bot: &Bot,
+        chat: &Chat,
+        call: &DirectCall,
+    ) -> Option<String> {
+        let (space_id, repo_root) = match self.resolve_direct_target(bot, chat, call) {
+            DirectTarget::None => return None,
+            DirectTarget::OwnWorktree(wt) => {
+                lock(&self.inner.work.write_leases).insert(
+                    wt,
+                    WriteLease {
+                        bot_id: bot.id.clone(),
+                        topic_chat_id: chat.id.clone(),
+                        acquired_at: p::now_ms(),
+                    },
+                );
+                return None;
+            }
+            DirectTarget::SharedRepo {
+                space_id,
+                repo_root,
+            } => (space_id, repo_root),
+        };
+
+        let acquire_or_holder = || -> Option<WriteLease> {
+            let now = p::now_ms();
+            let mut leases = lock(&self.inner.work.write_leases);
+            let stale = leases.get(&repo_root).is_some_and(|lease| {
+                lease.topic_chat_id != chat.id
+                    && !self.is_topic_still_open(&lease.bot_id, &lease.topic_chat_id)
+            });
+            if stale {
+                leases.remove(&repo_root);
+            }
+            match leases.get(&repo_root) {
+                Some(holder) if holder.topic_chat_id != chat.id => Some(holder.clone()),
+                _ => {
+                    leases.insert(
+                        repo_root.clone(),
+                        WriteLease {
+                            bot_id: bot.id.clone(),
+                            topic_chat_id: chat.id.clone(),
+                            acquired_at: now,
+                        },
+                    );
+                    None
+                }
+            }
+        };
+
+        acquire_or_holder()?;
+
+        // Serialize conflict provisioning so parallel calls in the second topic
+        // create at most one linked worktree.
+        let _prov = self.inner.work.lease_provision.lock().await;
+        let holder = acquire_or_holder()?;
+
+        let holder_label = self
+            .inner
+            .workspace
+            .record::<BotSegment>(p::KIND_BOT_SEGMENTS, &holder.topic_chat_id)
+            .map(|seg| p::card_title(&seg))
+            .unwrap_or_else(|| holder.topic_chat_id.clone());
+
+        // Reuse an already-assigned valid linked worktree for this topic & repo.
+        let existing_seg = self
+            .inner
+            .workspace
+            .record::<BotSegment>(p::KIND_BOT_SEGMENTS, &chat.id);
+        let existing_wt = existing_seg
+            .as_ref()
+            .and_then(|seg| seg.worktree_path.as_deref())
+            .and_then(|wt| linked_worktree_for_repo(Path::new(wt), &repo_root));
+
+        let wt_path = if let Some(wt) = existing_wt {
+            wt
+        } else {
+            if !self.inner.repos.is_repo(&repo_root).await {
+                return Some(format!(
+                    "Another open topic (\"{holder_label}\") is currently writing to {}. \
+                     Wait for its turn to finish before modifying files in this folder.",
+                    repo_root.display()
+                ));
+            }
+            let base = self
+                .inner
+                .repos
+                .current_branch(&repo_root)
+                .await
+                .ok()
+                .filter(|b| !b.is_empty() && b != "HEAD")
+                .unwrap_or_else(|| "HEAD".into());
+            let wt = match self.inner.repos.create_worktree(&repo_root, &base).await {
+                Ok(wt) => wt,
+                Err(err) => {
+                    tracing::warn!(
+                        bot = %bot.id,
+                        chat = %chat.id,
+                        repo = %repo_root.display(),
+                        error = %err,
+                        "isolated worktree provisioning failed on topic write conflict"
+                    );
+                    return Some(format!(
+                        "Another open topic (\"{holder_label}\") is currently writing to {}, \
+                         and creating an isolated git worktree failed: {err}.",
+                        repo_root.display()
+                    ));
+                }
+            };
+            let wt_path = std::fs::canonicalize(&wt.path).unwrap_or_else(|_| PathBuf::from(&wt.path));
+            let wt_str = wt_path.to_string_lossy().into_owned();
+
+            // Persist `worktreePath` on this topic's `BotSegment`.
+            let write_seg = match existing_seg {
+                Some(mut seg) => {
+                    seg.worktree_path = Some(wt_str.clone());
+                    self.inner.workspace.put_record(
+                        p::KIND_BOT_SEGMENTS,
+                        &seg.id,
+                        &seg,
+                        Fields::Only(&["worktreePath"]),
+                    )
+                }
+                None => {
+                    let mut seg = Bots::first_row(bot);
+                    seg.id = chat.id.clone();
+                    seg.chat_id = chat.id.clone();
+                    seg.worktree_path = Some(wt_str.clone());
+                    self.inner.workspace.put_record(
+                        p::KIND_BOT_SEGMENTS,
+                        &seg.id,
+                        &seg,
+                        Fields::All,
+                    )
+                }
+            };
+            if let Err(err) = write_seg {
+                tracing::warn!(
+                    bot = %bot.id,
+                    chat = %chat.id,
+                    error = %err,
+                    "could not record worktreePath on topic segment"
+                );
+            }
+
+            self.log(
+                &bot.id,
+                ActivityKind::WorktreeCreated,
+                format!(
+                    "Assigned isolated worktree {} ({}) to avoid write conflict with \"{}\"",
+                    wt_str, wt.branch, holder_label
+                ),
+                Some(&chat.id),
+                None,
+                space_id.as_deref(),
+            );
+
+            let notice_text = format!(
+                "Another open topic (\"{holder_label}\") is currently writing to {}. \
+                 To avoid checkout conflicts, Cypher created an isolated git worktree for this \
+                 topic at {} (branch {}). Direct file edits and commands for this repository \
+                 are routed to this worktree.",
+                repo_root.display(),
+                wt_str,
+                wt.branch
+            );
+            self.emit_worktree_notice(&chat.id, &notice_text);
+            wt_path
+        };
+
+        let wt_str = wt_path.to_string_lossy().into_owned();
+        lock(&self.inner.work.write_leases).insert(
+            wt_path,
+            WriteLease {
+                bot_id: bot.id.clone(),
+                topic_chat_id: chat.id.clone(),
+                acquired_at: p::now_ms(),
+            },
+        );
+        Some(format!(
+            "Another open topic (\"{holder_label}\") is currently writing to {}. \
+             An isolated git worktree has been provisioned for this topic at {wt_str} — \
+             retry this operation using {wt_str} instead.",
+            repo_root.display()
+        ))
+    }
+
+    /// Record a clear worktree-assignment notice in `chat_id`'s doc (once) and
+    /// surface it on the session status strip if active.
+    fn emit_worktree_notice(&self, chat_id: &str, text: &str) {
+        let now = p::now_ms();
+        let entry_id = format!("worktree-conflict-{chat_id}");
+        match self.inner.doc_host.open(chat_id) {
+            Ok(handle) => {
+                let already = handle
+                    .doc()
+                    .read_entries()
+                    .is_ok_and(|entries| entries.iter().any(|e| e.id == entry_id));
+                if !already {
+                    let entry = SessionMessageEntry {
+                        id: entry_id,
+                        role: MessageRole::Assistant,
+                        parts: vec![MessagePart::Text {
+                            id: "t0".into(),
+                            text: text.to_string(),
+                            agent_text: None,
+                        }],
+                        created_at: now,
+                        device_id: self.device_id().to_string(),
+                        status: Some(MessageStatus::Complete),
+                        continuation_of: None,
+                        completed_at: Some(now),
+                        comments: Vec::new(),
+                        models: Vec::new(),
+                        turn_changes: None,
+                        recovery: None,
+                    };
+                    if let Err(err) = handle.doc().push_message(&entry) {
+                        tracing::warn!(chat = %chat_id, error = %err, "worktree notice write failed");
+                    } else {
+                        self.inner.doc_host.flush_chat_sync(chat_id);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(chat = %chat_id, error = %err, "worktree notice doc open failed");
+            }
+        }
+        if let Some(sessions) = self.inner.doc_host.sessions() {
+            sessions.set_notice(chat_id, p::NoticeLevel::Info, text);
+        }
     }
 
     /// Permission control guards a bot's shell and file tools; while it is
@@ -705,6 +1283,16 @@ mod tests {
         assert!(call("edit", None, None).acts());
         assert!(!call("read", None, Some("/w/a.rs")).acts());
         assert!(!call("grep", None, None).acts());
+        assert!(!call("read", None, Some("/w/a.rs")).is_mutating());
+        assert!(!call("grep", None, None).is_mutating());
+        assert!(!call("bash", Some("git -C /w/repo status"), None).is_mutating());
+        assert!(!call("bash", Some("git log -n 5"), None).is_mutating());
+        assert!(!call("bash", Some("ls -la /w/repo"), None).is_mutating());
+        assert!(call("bash", Some("git -C /w/repo commit -m hi"), None).is_mutating());
+        assert!(call("bash", Some("echo x > /w/repo/a.txt"), None).is_mutating());
+        assert!(call("bash", Some("cargo test"), None).is_mutating());
+        assert!(call("write", None, Some("/w/repo/a.rs")).is_mutating());
+        assert!(call("edit", None, Some("/w/repo/a.rs")).is_mutating());
     }
 
     #[test]

@@ -168,8 +168,11 @@ impl EngineRpc {
                         .unwrap_or_default()
                         .iter()
                         .any(|bot| {
-                            bot.chat_id == chat_id
-                                && self.workspace.row_e2e("bots", &bot.id).is_none()
+                            crate::bots::topics::is_open_workspace_topic_chat(
+                                &self.workspace,
+                                bot,
+                                &chat_id,
+                            ) && self.workspace.row_e2e("bots", &bot.id).is_none()
                         })
                 };
                 if self.workspace.chat_encrypted(&chat_id) && !plaintext_workspace() {
@@ -417,7 +420,9 @@ impl EngineRpc {
             | MutateParams::ReviewBotExchange { .. }
             | MutateParams::EditBotDecision { .. }
             | MutateParams::UndoBotDecision { .. }
-            | MutateParams::RetryBotTopicSummary { .. }) => self.mutate_bot_record(record),
+            | MutateParams::RetryBotTopicSummary { .. }
+            | MutateParams::MarkBotWorkSeen { .. }
+            | MutateParams::MarkBotRoutineSeen { .. }) => self.mutate_bot_record(record),
             MutateParams::RevertTopicMigration { bot_id } => self.revert_topic_migration(&bot_id),
             MutateParams::DeleteBot { bot_id } => {
                 let bot = self.workspace.bot(&bot_id).map_err(failed)?;

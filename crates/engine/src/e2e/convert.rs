@@ -374,10 +374,28 @@ impl Converter {
                 .workspace
                 .row_e2e(KIND_BOTS, &bot.id)
                 .map(|e| e.state);
-            let asked = self.inner.workspace.encrypt_requested(&bot.chat_id);
-            if state == Some(cypher_e2e::RowState::Converting) || (asked && state.is_none()) {
+            let asked_chat = self
+                .inner
+                .workspace
+                .read_bot_records()
+                .segments
+                .into_iter()
+                .filter(|s| {
+                    s.bot_id == bot.id
+                        && !s.is_range()
+                        && s.state == cypher_proto::SegmentState::Open
+                })
+                .map(|s| s.chat_id)
+                .chain(std::iter::once(bot.chat_id.clone()))
+                .find(|id| self.inner.workspace.encrypt_requested(id));
+            if state == Some(cypher_e2e::RowState::Converting)
+                || (asked_chat.is_some() && state.is_none())
+            {
                 let mut row = ConversionRow::new(KIND_BOTS, &bot.id, false);
-                row.parent = Some(format!("chats/{}", bot.chat_id));
+                row.parent = Some(format!(
+                    "chats/{}",
+                    asked_chat.unwrap_or_else(|| bot.chat_id.clone())
+                ));
                 self.create(row);
             }
         }

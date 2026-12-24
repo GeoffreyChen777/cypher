@@ -370,11 +370,15 @@ impl Bots {
         self.inner.notices.contains(entry_id)
     }
 
-    /// Put `notice` into `bot`'s chat, once: the post, and the agent's turn
-    /// about it when `pass` ends. A paused workspace gets the post alone.
+    /// Put `notice` into `target_chat_id` (an open topic of `bot`), once: the
+    /// post, and the agent's turn about it when `pass` ends. A paused workspace
+    /// gets the post alone. If `target_chat_id` is already archived or not an
+    /// open topic of `bot`, marks the notice handled without reopening the
+    /// archived topic or posting into another topic.
     pub(super) fn post_notice(
         &self,
         bot: &Bot,
+        target_chat_id: &str,
         notice: Notice,
         now_ms: i64,
         pass: &NoticePass,
@@ -382,11 +386,22 @@ impl Bots {
         if self.notice_posted(&notice.entry_id) {
             return Posted::Done;
         }
+        if !super::topics::is_open_workspace_topic_chat(&self.inner.workspace, bot, target_chat_id)
+        {
+            tracing::info!(
+                bot = %bot.id,
+                chat = %target_chat_id,
+                entry = %notice.entry_id,
+                "notice skipped: target topic is archived or not open"
+            );
+            self.inner.notices.note(&notice.entry_id, now_ms);
+            return Posted::Done;
+        }
         let busy = self
             .inner
             .doc_host
             .sessions()
-            .and_then(|sessions| sessions.session_status(&bot.chat_id))
+            .and_then(|sessions| sessions.session_status(target_chat_id))
             .is_some_and(|s| {
                 matches!(
                     s.status,
@@ -396,10 +411,10 @@ impl Bots {
         if busy {
             return Posted::Waiting;
         }
-        let handle = match self.inner.doc_host.open(&bot.chat_id) {
+        let handle = match self.inner.doc_host.open(target_chat_id) {
             Ok(handle) => handle,
             Err(err) => {
-                tracing::warn!(bot = %bot.id, error = %err, "bot chat open failed");
+                tracing::warn!(bot = %bot.id, chat = %target_chat_id, error = %err, "bot chat open failed");
                 return Posted::Failed;
             }
         };
@@ -416,21 +431,21 @@ impl Bots {
                 now_ms,
             );
             if let Err(err) = handle.doc().push_message(&entry) {
-                tracing::warn!(bot = %bot.id, error = %err, "notice post failed");
+                tracing::warn!(bot = %bot.id, chat = %target_chat_id, error = %err, "notice post failed");
                 return Posted::Failed;
             }
-            self.inner.doc_host.flush_chat_sync(&bot.chat_id);
+            self.inner.doc_host.flush_chat_sync(target_chat_id);
             self.inner
                 .workspace
-                .note_message(&bot.chat_id, &notice.preview);
-            tracing::info!(bot = %bot.id, entry = %notice.entry_id, "notice posted");
+                .note_message(target_chat_id, &notice.preview);
+            tracing::info!(bot = %bot.id, chat = %target_chat_id, entry = %notice.entry_id, "notice posted");
         }
         // The turn goes with the post this call wrote: a post that was
         // already there (written by an engine that posted without a turn,
         // or before a restart) is not announced again.
         if let Some(wake) = notice.wake.filter(|_| !already && !bot.paused) {
             pass.owe(Owed {
-                chat_id: bot.chat_id.clone(),
+                chat_id: target_chat_id.to_string(),
                 entry_id: notice.entry_id.clone(),
                 wake,
                 text: notice.text,
@@ -456,6 +471,26 @@ impl Bots {
                 return;
             }
         };
+        let is_open = chat.bot.as_ref().is_some_and(|marker| {
+            marker.is_owner_chat()
+                && self
+                    .inner
+                    .workspace
+                    .bot(&marker.bot_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|bot| {
+                        super::topics::is_open_workspace_topic_chat(
+                            &self.inner.workspace,
+                            &bot,
+                            chat_id,
+                        )
+                    })
+        });
+        if !is_open {
+            tracing::info!(chat = %chat_id, "notice turn skipped: topic is no longer open");
+            return;
+        }
         let (headline, prompt, author) = match owed {
             [one] => (
                 one.wake.headline.clone(),

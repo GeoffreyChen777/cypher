@@ -983,7 +983,7 @@ async fn notice_watermark_suppresses_pre_migration_jobs_and_announces_post_migra
         enabled: false,
         write_notes: false,
         work_directly: false,
-        topic_chat_id: None,
+        topic_chat_id: Some(reply.new_chat_id.clone()),
         created_at: ended_at - 10_000,
         updated_at: ended_at,
         run_requested_at: None,

@@ -322,10 +322,15 @@ impl Memory {
         }
 
         if let Some(marker) = chat.bot.clone().filter(|m| m.is_bot_thread()) {
-            if marker.origin == BotOrigin::Peer {
+            if marker.origin == BotOrigin::Peer || marker.thread == BotThread::Segment {
                 return None;
             }
             let bot = workspace.bot(&marker.bot_id).ok().flatten()?;
+            if marker.is_main()
+                && !crate::bots::topics::is_open_workspace_topic_chat(workspace, &bot, &chat.id)
+            {
+                return None;
+            }
             let owner = marker.origin == BotOrigin::Owner;
             let writes = owner || self.routine_writes(&marker);
             let mut roots = vec![

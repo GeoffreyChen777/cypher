@@ -492,6 +492,12 @@ impl SessionsEngine {
         self.inner.registry.installed(HarnessId::Pi)
     }
 
+    /// Show a status-strip notice on `chat_id`'s live session row, when one
+    /// exists.
+    pub fn set_notice(&self, chat_id: &str, level: cypher_proto::NoticeLevel, text: &str) {
+        self.inner.set_notice(chat_id, level, text);
+    }
+
     pub fn new(
         device_id: String,
         journal: Arc<RunJournal>,

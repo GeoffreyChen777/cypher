@@ -156,6 +156,21 @@ impl Bots {
                 .filter(|s| matches!(s.status, SessionStatus::Idle | SessionStatus::Errored))
                 .map(|s| s.updated_at.timestamp_millis())
         });
+        // Direct-work checkout write leases end when the holding topic's turn
+        // settles or the topic is no longer open.
+        self.clear_settled_write_leases(
+            |chat_id| {
+                sessions
+                    .get(chat_id)
+                    .filter(|s| matches!(s.status, SessionStatus::Idle | SessionStatus::Errored))
+                    .map(|s| s.updated_at.timestamp_millis())
+            },
+            |bot_id, chat_id| {
+                ws.bot(bot_id).ok().flatten().is_some_and(|bot| {
+                    crate::bots::topics::is_open_workspace_topic_chat(ws, &bot, chat_id)
+                })
+            },
+        );
         let bots: Vec<Bot> = ws
             .read_bots()?
             .into_iter()
@@ -365,7 +380,7 @@ impl Bots {
             }),
             entry_id,
         };
-        self.post_notice(bot, notice, now_ms, pass);
+        self.post_notice(bot, &work.chat_id, notice, now_ms, pass);
     }
 
     /// Expire this device's bots' pending approvals: all of them at start
@@ -528,7 +543,10 @@ impl Bots {
         thread_id: &str,
     ) -> Result<Chat, EngineError> {
         let ws = &self.inner.workspace;
-        let bot_chat = ws.chat(&bot.chat_id)?;
+        let bot_chat = match ws.chat(&work.chat_id)? {
+            Some(chat) => Some(chat),
+            None => ws.chat(&bot.chat_id)?,
+        };
         let folder = bot_chat
             .as_ref()
             .and_then(|c| c.cwd.clone())

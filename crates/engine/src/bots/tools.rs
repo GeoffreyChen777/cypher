@@ -343,11 +343,7 @@ impl Bots {
         if chat.device_id != workspace.device_id() {
             return Err(not_a_bot());
         }
-        let mut bot = workspace
-            .bot(&marker.bot_id)?
-            // The bot chat itself, or one of its hidden threads (only the
-            // host writes a thread's marker).
-            .filter(|bot| bot.chat_id == chat.id || !marker.is_main())
+        let mut bot = super::topics::bot_for_thread(workspace, &chat, marker)?
             .ok_or_else(|| EngineError::Other("This workspace has been deleted.".into()))?;
         let chats = workspace.read_chats()?;
         // A peer thread reads through the bot scope ∩ the connection scope.

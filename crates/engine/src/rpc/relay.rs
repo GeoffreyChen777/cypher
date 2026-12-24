@@ -214,6 +214,18 @@ mod tests {
                 serde_json::json!({"botId": "w-enc"}),
             ),
             (methods::MIGRATE_BOT, serde_json::json!({"botId": "w-enc"})),
+            (
+                methods::OPEN_WORKSPACE_TOPIC,
+                serde_json::json!({"botId": "w-enc"}),
+            ),
+            (
+                methods::ARCHIVE_WORKSPACE_TOPIC,
+                serde_json::json!({"botId": "w-enc", "chatId": "c-enc"}),
+            ),
+            (
+                methods::FOCUS_WORKSPACE_TOPIC,
+                serde_json::json!({"botId": "w-enc", "chatId": "c-enc"}),
+            ),
             (methods::GET_ENCRYPTION_STATE, serde_json::json!({})),
         ] {
             assert!(

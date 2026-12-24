@@ -66,7 +66,7 @@ impl Bots {
         let workspace = &self.inner.workspace;
         let bot = workspace
             .bot(&marker.bot_id)?
-            .filter(|bot| bot.chat_id == chat.id)
+            .filter(|bot| super::topics::is_open_workspace_topic_chat(workspace, bot, &chat.id))
             .ok_or_else(|| {
                 EngineError::Other("Shortcuts are made in the workspace chat.".into())
             })?;

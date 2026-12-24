@@ -134,9 +134,7 @@ impl Bots {
             ));
         }
         let workspace = &self.inner.workspace;
-        let bot = workspace
-            .bot(&marker.bot_id)?
-            .filter(|bot| bot.chat_id == chat.id || !marker.is_main())
+        let bot = super::topics::bot_for_thread(workspace, chat, marker)?
             .ok_or_else(|| EngineError::Other("This workspace has been deleted.".into()))?;
         let args: ListActivity = serde_json::from_value(raw.clone())
             .map_err(|err| EngineError::Other(format!("Invalid arguments: {err}")))?;

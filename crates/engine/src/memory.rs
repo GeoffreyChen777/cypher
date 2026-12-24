@@ -78,6 +78,10 @@ struct Inner {
     root: PathBuf,
     /// One writer per store at a time on this engine.
     store_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-workspace (`bot_id`) write mutex serializing `/workspace` memory
+    /// writes across concurrent open Topics. Always acquired before
+    /// `store_locks`.
+    workspace_write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pi_runtime: Mutex<Option<PiRuntimePaths>>,
     passes: passes::PassState,
     /// Runs that read untrusted content, and passes' token use.
@@ -126,6 +130,7 @@ impl Memory {
                 user_key,
                 root,
                 store_locks: Default::default(),
+                workspace_write_locks: Default::default(),
                 pi_runtime: Default::default(),
                 passes: Default::default(),
                 taint: Default::default(),
@@ -286,6 +291,24 @@ impl Memory {
             .clone()
     }
 
+    /// Per-workspace (`bot_id`) write mutex for `/workspace` memory writes,
+    /// serializing concurrent mutations across parallel open Topics. Always
+    /// acquired strictly before [`Self::store_lock`].
+    pub(super) fn workspace_write_lock(
+        &self,
+        scope: &MemoryScope,
+    ) -> Option<Arc<tokio::sync::Mutex<()>>> {
+        match scope {
+            MemoryScope::Workspace { bot_id } => Some(
+                lock(&self.inner.workspace_write_locks)
+                    .entry(bot_id.clone())
+                    .or_default()
+                    .clone(),
+            ),
+            _ => None,
+        }
+    }
+
     /// Rewrite the row's counts from the doc, creating the row if needed.
     fn sync_row(&self, scope: &MemoryScope, store_id: &str, store: &StoreDoc) {
         let files = store.files_list();
@@ -368,8 +391,28 @@ impl Memory {
 
     // ── writing ─────────────────────────────────────────────────────────
 
-    /// Apply (or hold) one planned write to `root`'s store as `reader`.
+    /// Apply (or hold) one planned write to `root`'s store as `reader`,
+    /// serializing `/workspace` writes per workspace across concurrent topics.
     async fn write(
+        &self,
+        reader: &Reader,
+        root: &Root,
+        command: &str,
+        args: &serde_json::Value,
+        plan: impl FnOnce(&StoreDoc) -> Result<Planned, EngineError>,
+    ) -> Result<Written, EngineError> {
+        let ws_lock = self.workspace_write_lock(&root.scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
+        self.write_with_workspace_held(reader, root, command, args, plan)
+            .await
+    }
+
+    /// [`Self::write`] when the caller already holds [`Self::workspace_write_lock`]
+    /// (for multi-file operations like `delete_folder`).
+    async fn write_with_workspace_held(
         &self,
         reader: &Reader,
         root: &Root,
@@ -593,6 +636,11 @@ impl Memory {
         at: i64,
     ) -> Result<(), EngineError> {
         let path = tool::normalize_file(path)?;
+        let ws_lock = self.workspace_write_lock(scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
@@ -779,6 +827,11 @@ impl Memory {
             }
             MemoryEdit::Accept { id } => self.accept(&scope, &id).await,
             MemoryEdit::Discard { id } => {
+                let ws_lock = self.workspace_write_lock(&scope);
+                let _ws_held = match ws_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
                 let store_id = self.store_id(&scope);
                 let guard = self.store_lock(&store_id);
                 let _held = guard.lock().await;
@@ -831,6 +884,11 @@ impl Memory {
     /// Apply a held write as its author, then drop it: one critical
     /// section, so two accepts of one write apply it once.
     async fn accept(&self, scope: &MemoryScope, id: &str) -> Result<String, EngineError> {
+        let ws_lock = self.workspace_write_lock(scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
@@ -903,6 +961,11 @@ impl Memory {
         scope: &MemoryScope,
         change_id: &str,
     ) -> Result<String, EngineError> {
+        let ws_lock = self.workspace_write_lock(scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
@@ -988,6 +1051,11 @@ impl Memory {
             .undo
             .clone()
             .ok_or_else(|| EngineError::Other("That pass can't be undone.".into()))?;
+        let ws_lock = self.workspace_write_lock(scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
@@ -1139,6 +1207,11 @@ impl Memory {
         scope: &MemoryScope,
         notes: &[&p::BotNote],
     ) -> Result<(), EngineError> {
+        let ws_lock = self.workspace_write_lock(scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let store_id = self.store_id(scope);
         let guard = self.store_lock(&store_id);
         let _held = guard.lock().await;
