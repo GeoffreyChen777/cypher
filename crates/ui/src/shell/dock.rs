@@ -421,24 +421,27 @@ pub fn dock_width(area_width: f32, preferred: f32, expanded: bool) -> f32 {
 impl Shell {
     // ---- dock geometry ----
 
-    fn dock_target(&self, slot: &SessionSlot) -> f32 {
+    fn dock_target(&self, sid: SlotId, slot: &SessionSlot) -> f32 {
         if !slot.dock.open {
             return 0.0;
         }
-        self.dock_open_width(slot)
+        self.dock_open_width(sid, slot)
     }
 
     /// The dock's width when open: the session's fraction of its area (the
     /// legacy global width if never dragged), clamped to what the area holds.
-    fn dock_open_width(&self, slot: &SessionSlot) -> f32 {
+    /// In 2-Topic split mode on the Botboard, each Topic's Dock expands via
+    /// in-card takeover so it stays clearly scoped to that Topic card.
+    fn dock_open_width(&self, sid: SlotId, slot: &SessionSlot) -> f32 {
         let area_w = f32::from(slot.area.get().size.width);
         let preferred = preferred_size(slot.right_fraction, self.settings.right_pane_width, area_w);
-        dock_width(area_w, preferred, slot.dock.expanded)
+        let expanded = slot.dock.expanded || self.is_split_board_slot(sid);
+        dock_width(area_w, preferred, expanded)
     }
 
     /// The dock's width this frame (mid-tween while opening/closing).
-    pub(super) fn dock_width_now(&self, slot: &SessionSlot) -> f32 {
-        self.eval_tween(slot.dock.tween, self.dock_target(slot))
+    pub(super) fn dock_width_now(&self, sid: SlotId, slot: &SessionSlot) -> f32 {
+        self.eval_tween(slot.dock.tween, self.dock_target(sid, slot))
     }
 
     /// Does the slot's space folder have git? Owner-stamped and synced —
@@ -486,20 +489,29 @@ impl Shell {
         {
             return;
         }
-        let from = self.dock_width_now(slot);
+        let from = self.dock_width_now(sid, slot);
         let open = !slot.dock.open;
         let active = self.resolved_dock_active(slot, cx);
         let diff = match active {
             DockSurface::Diff(id) => slot.diffs.get(&id).cloned(),
             _ => None,
         };
-        // The Botboard's right side is one auxiliary slot: the chat's dock
-        // opening shuts the detail panel and parks any open beside topic.
-        let mut swapped_beside = false;
-        if open && self.board.slot == Some(sid) {
+        // In single-Topic Botboard mode, the chat's dock and right-column
+        // Detail Panel share the right slot. In 2-Topic split mode, each Topic
+        // card owns its own in-card Dock independently (leaving Beside Topic
+        // and any centered global sheet untouched).
+        if open && self.board.slot == Some(sid) && !self.is_split_board_slot(sid) {
             self.board.side = super::bots::BoardSide::Dock;
-            swapped_beside = self.park_beside_topic(cx);
-            self.close_panel_for_right_handoff(false, cx);
+            if self
+                .board
+                .panel
+                .as_ref()
+                .is_some_and(|p| !p.is_global_sheet())
+            {
+                self.close_panel_for_right_handoff(false, cx);
+            } else if self.board.panel_under_sheet.is_some() {
+                self.board.panel_under_sheet = None;
+            }
         }
         if let Some(slot) = self.tiles.slots.get_mut(&sid) {
             slot.dock.open = open;
@@ -509,9 +521,7 @@ impl Shell {
                 slot.dock.expanded = false;
             }
         }
-        if !open && restore_beside && self.board.slot == Some(sid) {
-            swapped_beside = self.restore_parked_beside(cx);
-        }
+        let _ = restore_beside;
         if let Some(changes) = diff {
             if open {
                 // Reopening onto a diff tab revalidates its watch.
@@ -523,13 +533,9 @@ impl Shell {
             }
         }
         if let Some(slot) = self.tiles.slots.get(&sid) {
-            let to = self.dock_target(slot);
+            let to = self.dock_target(sid, slot);
             if let Some(slot) = self.tiles.slots.get_mut(&sid) {
-                slot.dock.tween = if swapped_beside {
-                    None
-                } else {
-                    Some(WidthTween::new(from, to))
-                };
+                slot.dock.tween = Some(WidthTween::new(from, to));
             }
         }
         self.remember_slot_docks(sid, cx);
@@ -538,23 +544,26 @@ impl Shell {
 
     /// Toggle the dock takeover (its expand button, t3code parity): the dock
     /// fills the session area, hiding the conversation column; toggling back
-    /// restores the saved width. When the area is too narrow for both the
-    /// dock is ALREADY a takeover — the toggle returns to the chat (closes
-    /// the dock).
+    /// restores the saved width. When the area is too narrow for both (or
+    /// during a 2-Topic split where the dock is already an in-card takeover)
+    /// the toggle returns to the chat (closes the dock).
     fn toggle_dock_expand(&mut self, sid: SlotId, cx: &mut Context<Self>) {
         let Some(slot) = self.tiles.slots.get(&sid) else {
             return;
         };
-        if !slot.dock.expanded && dock_takes_over(f32::from(slot.area.get().size.width)) {
+        if !slot.dock.expanded
+            && (dock_takes_over(f32::from(slot.area.get().size.width))
+                || self.is_split_board_slot(sid))
+        {
             self.toggle_dock(sid, cx);
             return;
         }
-        let from = self.dock_width_now(slot);
+        let from = self.dock_width_now(sid, slot);
         if let Some(slot) = self.tiles.slots.get_mut(&sid) {
             slot.dock.expanded = !slot.dock.expanded;
         }
         if let Some(slot) = self.tiles.slots.get(&sid) {
-            let to = self.dock_target(slot);
+            let to = self.dock_target(sid, slot);
             if let Some(slot) = self.tiles.slots.get_mut(&sid) {
                 slot.dock.tween = Some(WidthTween::new(from, to));
             }
@@ -1402,27 +1411,31 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let slot = self.tiles.slots.get(&sid)?;
-        let target = self.dock_target(slot);
+        let target = self.dock_target(sid, slot);
         let tween = slot.dock.tween;
         let width = self.eval_tween(tween, target);
         if width <= 0.0 && target <= 0.0 {
             return None;
         }
         let area_w = f32::from(slot.area.get().size.width);
-        let takeover = slot.dock.expanded || dock_takes_over(area_w);
+        let takeover =
+            slot.dock.expanded || dock_takes_over(area_w) || self.is_split_board_slot(sid);
         // The open width, even mid-close: the clipped inner keeps it so the
         // content never reflows while the container tweens.
-        let open_w = self.dock_open_width(slot);
+        let open_w = self.dock_open_width(sid, slot);
         let active = self.resolved_dock_active(slot, cx);
         let theme = Theme::of(cx).clone();
-        // The focused tile's rail floats over the dock's top-right corner;
-        // the surfaces' header buttons step left of it.
-        let header_right =
-            if self.workspace.focused_tab() == Some(&slot.tab) || self.board.slot == Some(sid) {
-                RAIL_WIDTH
-            } else {
-                8.0
-            };
+        // The focused tile's rail (and both Botboard Topic cards' rails) float
+        // over the dock's top-right corner; the surfaces' header buttons step
+        // left of it.
+        let header_right = if self.workspace.focused_tab() == Some(&slot.tab)
+            || self.board.slot == Some(sid)
+            || self.board.beside_slot == Some(sid)
+        {
+            RAIL_WIDTH
+        } else {
+            8.0
+        };
         let content: AnyElement = if slot.dock.open {
             match active {
                 DockSurface::Diff(id) if slot.diffs.contains_key(&id) => {
@@ -1874,11 +1887,12 @@ impl Shell {
         let bot_chat = self.slot_is_hidden_bot_thread(sid, cx);
         // No dock on the new-session canvas (nothing to host yet).
         let has_dock = slot.tab.chat_id().is_some() && !bot_chat;
-        // The Botboard's chat: its side panel button stands for the single
-        // right auxiliary slot (dock, detail panel, or beside topic).
-        let board = self.board.slot == Some(sid);
-        let side_open = dock_open
-            || (board && (self.board.panel.is_some() || self.board.beside_topic.is_some()));
+        // Single-Topic Botboard chat: its side panel button toggles the right
+        // auxiliary slot (right-column Detail Panel or Dock). In 2-Topic split
+        // mode, each Topic card's side button independently toggles its own
+        // in-card Dock.
+        let board = self.board.slot == Some(sid) && self.board.beside_topic.is_none();
+        let side_open = dock_open || (board && self.right_column_panel().is_some());
         let terminal_open = slot.terminal_open;
         let group = self.workspace.find(&slot.tab).map(|(group, _)| group);
         let zoomed = group.is_some() && self.workspace.zoomed() == group;

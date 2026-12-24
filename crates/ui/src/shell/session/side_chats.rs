@@ -254,12 +254,21 @@ impl Shell {
         self.set_dock_active(sid, DockSurface::SideChat(id), cx);
         // Opening a side chat implies the dock is showing it — at its NORMAL
         // width (never a takeover/expanded dock: the conversation stays
-        // visible beside the side chat). On the Botboard it takes the single
-        // right auxiliary slot.
-        if self.board.slot == Some(sid) {
+        // visible beside the side chat). In single-Topic Botboard mode it takes
+        // the right auxiliary slot; in 2-Topic split mode it stays inside its
+        // own Topic card.
+        if self.board.slot == Some(sid) && !self.is_split_board_slot(sid) {
             self.board.side = super::super::bots::BoardSide::Dock;
-            self.park_beside_topic(cx);
-            self.close_panel_for_right_handoff(false, cx);
+            if self
+                .board
+                .panel
+                .as_ref()
+                .is_some_and(|p| !p.is_global_sheet())
+            {
+                self.close_panel_for_right_handoff(false, cx);
+            } else if self.board.panel_under_sheet.is_some() {
+                self.board.panel_under_sheet = None;
+            }
         }
         if let Some(slot) = self.tiles.slots.get_mut(&sid) {
             slot.dock.expanded = false;

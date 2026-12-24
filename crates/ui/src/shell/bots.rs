@@ -82,8 +82,13 @@ pub(super) struct BoardUi {
     /// The slots of the workspaces shown before, hidden but alive, so
     /// switching back finds each as it was left ([`kept`]).
     pub(super) kept: kept::KeptSlots,
-    /// What the detail panel shows; `None` while it is shut.
+    /// What the detail panel shows; `None` while it is shut. Global workspace
+    /// views (`PanelItem::is_global_sheet`) render in the centered Workspace
+    /// sheet overlay rather than the right column.
     pub(super) panel: Option<PanelItem>,
+    /// Right-column Detail Panel temporarily parked underneath a centered
+    /// global Workspace sheet (restored cleanly when the sheet closes).
+    pub(super) panel_under_sheet: Option<PanelItem>,
     /// What it showed as it slides shut (rendered until the tween ends).
     panel_last: Option<PanelItem>,
     /// What it showed when it was last shut: what the header's button
@@ -693,19 +698,29 @@ impl Shell {
         cx.notify();
     }
 
-    /// Whether the Botboard primary topic's dock (Files / Git / side chats) is
-    /// currently occupying the right auxiliary slot.
-    pub(super) fn board_dock_open(&self) -> bool {
-        self.board
-            .slot
-            .and_then(|sid| self.tiles.slots.get(&sid))
-            .is_some_and(|slot| slot.dock.open)
+    /// Whether a right-column Detail Panel (i.e. NOT a centered global
+    /// Workspace sheet) is currently open.
+    pub(super) fn right_column_panel(&self) -> Option<&PanelItem> {
+        match self.board.panel.as_ref() {
+            Some(item) if !item.is_global_sheet() => Some(item),
+            Some(_) => self.board.panel_under_sheet.as_ref(),
+            None => None,
+        }
     }
 
-    /// Park any active beside topic when a Detail Panel or Chat Dock takes the
+    /// Whether `sid` is one of the two side-by-side Topic cards in 2-Topic
+    /// split mode (in which case its own Chat Dock expands inside its card via
+    /// takeover without disturbing the sibling Topic).
+    pub(super) fn is_split_board_slot(&self, sid: SlotId) -> bool {
+        self.board.beside_topic.is_some()
+            && self.right_column_panel().is_none()
+            && (self.board.slot == Some(sid) || self.board.beside_slot == Some(sid))
+    }
+
+    /// Park any active beside topic when a right-column Detail Panel takes the
     /// single right auxiliary slot, stashing its live slot into `kept` so its
-    /// draft and scroll offset stay intact. Returns whether a beside topic was
-    /// visibly open and just parked.
+    /// draft, scroll offset, and dock state stay intact. Returns whether a
+    /// beside topic was visibly open and just parked.
     pub(super) fn park_beside_topic(&mut self, cx: &mut Context<Self>) -> bool {
         let had_beside = self.board.beside_topic.is_some() || self.board.beside_slot.is_some();
         if let Some(chat_id) = self.board.beside_topic.take() {
@@ -718,11 +733,11 @@ impl Shell {
         had_beside
     }
 
-    /// Restore a previously parked beside topic when the Detail Panel or Chat
-    /// Dock releases the right auxiliary slot. Returns whether a beside topic
+    /// Restore a previously parked beside topic when a right-column Detail
+    /// Panel releases the right auxiliary slot. Returns whether a beside topic
     /// is now visibly open in the right slot.
     pub(super) fn restore_parked_beside(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.board.panel.is_some() || self.board_dock_open() {
+        if self.right_column_panel().is_some() {
             return false;
         }
         let Some(parked) = self.board.beside_parked.take() else {
@@ -751,7 +766,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         // Keep a parked beside topic healthy across rollovers or remote
-        // archives while a Detail Panel or Chat Dock owns the right slot.
+        // archives while a right-column Detail Panel owns the right slot.
         if let (Some(bot_id), Some(parked)) = (bot_id, self.board.beside_parked.clone()) {
             let state = self.state.read(cx);
             if is_open_workspace_topic(state, bot_id, &parked) {
@@ -763,8 +778,9 @@ impl Shell {
             }
         }
         // Single right auxiliary slot: never keep a beside slot live alongside
-        // an open Detail Panel or Chat Dock.
-        if self.board.panel.is_some() || self.board_dock_open() {
+        // an open right-column Detail Panel (global centered sheets and
+        // per-Topic in-card Docks do NOT disturb the 2-Topic split).
+        if self.right_column_panel().is_some() {
             self.park_beside_topic(cx);
             return;
         }
@@ -815,11 +831,14 @@ impl Shell {
                 .filter(|(sid, _)| self.tiles.slots.contains_key(sid));
             let sid = match kept {
                 Some((sid, _)) => sid,
-                None => self.create_slot(TabKey::Session(chat_id), cx),
+                None => {
+                    let sid = self.create_slot(TabKey::Session(chat_id), cx);
+                    if let Some(slot) = self.tiles.slots.get_mut(&sid) {
+                        slot.dock.open = false;
+                    }
+                    sid
+                }
             };
-            if let Some(slot) = self.tiles.slots.get_mut(&sid) {
-                slot.dock.open = false;
-            }
             self.board.beside_slot = Some(sid);
         }
     }
@@ -874,9 +893,15 @@ impl Shell {
             .is_some_and(|slot| slot.dock.open)
         {
             self.board.side = BoardSide::Dock;
-            self.park_beside_topic(cx);
-            if self.board.panel.is_some() {
+            if self
+                .board
+                .panel
+                .as_ref()
+                .is_some_and(|p| !p.is_global_sheet())
+            {
                 self.close_panel_now(cx);
+            } else if self.board.panel_under_sheet.is_some() {
+                self.board.panel_under_sheet = None;
             }
         }
         self.tiles.focus_pending = true;
@@ -965,6 +990,7 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         [
             self.render_bot_menu(&theme, cx),
+            self.render_workspace_sheet(viewport, &theme, window, cx),
             self.render_bot_dialog(viewport, &theme, window, cx),
             self.render_delete_bot_dialog(viewport, &theme, cx),
             self.render_board_confirm(viewport, &theme, cx),

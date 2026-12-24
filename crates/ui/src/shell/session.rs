@@ -187,7 +187,7 @@ impl Shell {
         // transcript's bottom clearance (the chrome stack floating over its
         // bottom — the terminal dock sits below the chat column, not over
         // it) and the chat column's size (a tile resize re-anchors the list).
-        let chat_width = (f32::from(size.width) - self.dock_width_now(slot)).max(0.0);
+        let chat_width = (f32::from(size.width) - self.dock_width_now(sid, slot)).max(0.0);
         let term_h = self.eval_tween(slot.terminal_tween, self.terminal_target(slot));
         let chat_height = (f32::from(size.height) - term_h).max(0.0);
         let stack_h = slot.bottom_stack.get();

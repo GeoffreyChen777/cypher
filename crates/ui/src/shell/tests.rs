@@ -3075,13 +3075,30 @@ fn the_workspace_chat_has_a_dock_and_a_terminal(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn the_dock_and_the_detail_panel_take_turns_on_the_right(cx: &mut gpui::TestAppContext) {
     let (shell, vcx, sid) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    state.update(vcx, |s, cx| {
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![parallel_work(
+                "w1",
+                "bob-chat",
+                "Plan one",
+                cypher_proto::WorkState::Done,
+                Some(1_000),
+                Some(1_000),
+            )],
+            ..Default::default()
+        });
+        cx.notify();
+    });
     shell.update(vcx, |shell, cx| shell.open_panel(PanelItem::NeedsYou, cx));
     assert_eq!(board_side(&shell, sid, vcx), (false, true));
     // The dock opening shuts the panel…
     shell.update(vcx, |shell, cx| shell.toggle_dock(sid, cx));
     assert_eq!(board_side(&shell, sid, vcx), (true, false));
-    // …and the panel opening shuts the dock.
-    shell.update(vcx, |shell, cx| shell.open_panel(PanelItem::Activity, cx));
+    // …and a right-column companion panel opening shuts the dock.
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w1".into()), cx)
+    });
     assert_eq!(board_side(&shell, sid, vcx), (false, true));
     // The rail's side panel button: shut what is open, then reopen it.
     shell.update(vcx, |shell, cx| shell.toggle_board_side(sid, cx));
@@ -3089,7 +3106,7 @@ fn the_dock_and_the_detail_panel_take_turns_on_the_right(cx: &mut gpui::TestAppC
     shell.update(vcx, |shell, cx| shell.toggle_board_side(sid, cx));
     assert_eq!(board_side(&shell, sid, vcx), (false, true));
     shell.read_with(vcx, |shell, _| {
-        assert_eq!(shell.board.panel, Some(PanelItem::Activity));
+        assert_eq!(shell.board.panel, Some(PanelItem::WorkItem("w1".into())));
     });
     // A file reference opens Files in the dock, and the panel shuts.
     open_link(&shell, sid, "/src/web/app/page.tsx:12", vcx);
@@ -5890,21 +5907,65 @@ fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::Te
         assert_eq!(c.read(cx).current_draft(cx), "unsent beside draft");
     });
 
-    // 5. Opening the Chat Dock parks Topic Two, and closing the Dock restores it.
-    let sid_t3 = shell.read_with(vcx, |s, _| s.board.slot.unwrap());
+    // 5. Layer 1: opening a Workspace global sheet (History / Decisions / Activity)
+    //    floats centered over [Topic Three | Topic Two] WITHOUT disturbing the split,
+    //    and Esc dismisses the sheet leaving the 2-Topic split intact.
     shell.update(vcx, |shell, cx| {
-        shell.toggle_dock(sid_t3, cx);
+        shell.open_history(cx);
     });
     vcx.run_until_parked();
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
 
-    assert!(vcx.debug_bounds("botboard-beside").is_none());
+    assert!(
+        vcx.debug_bounds("bot-workspace-sheet").is_some(),
+        "History renders in the centered Workspace global sheet"
+    );
+    assert!(
+        vcx.debug_bounds("botboard-beside").is_some(),
+        "Centered global sheet must NOT close or park the underlying 2-Topic split"
+    );
     shell.read_with(vcx, |s, _| {
-        assert!(s.board_dock_open());
-        assert_eq!(s.board.beside_parked.as_deref(), Some("t2"));
+        assert_eq!(s.board.panel, Some(PanelItem::History));
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+        assert_eq!(s.board.beside_parked, None);
     });
 
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.close_panel_on_escape(cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-workspace-sheet").is_none());
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+
+    // 6. Layer 3: in 2-Topic split mode, each Topic card owns an independent
+    //    in-card Dock (opening Primary's Dock or Beside's Dock keeps both Topics
+    //    side by side without parking the sibling Topic).
+    let sid_t3 = shell.read_with(vcx, |s, _| s.board.slot.unwrap());
+    let sid_t2 = shell.read_with(vcx, |s, _| s.board.beside_slot.unwrap());
+    shell.update(vcx, |shell, cx| {
+        shell.toggle_dock(sid_t3, cx);
+        shell.toggle_dock(sid_t2, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert!(s.is_split_board_slot(sid_t3));
+        assert!(s.is_split_board_slot(sid_t2));
+        assert!(s.tiles.slots[&sid_t3].dock.open);
+        assert!(s.tiles.slots[&sid_t2].dock.open);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+        assert_eq!(s.board.beside_parked, None);
+    });
+
+    // Closing the primary Dock via toggle_board_side in split mode toggles ONLY
+    // the primary Topic's own Dock, leaving Beside Topic and its Dock untouched.
     shell.update(vcx, |shell, cx| {
         shell.toggle_board_side(sid_t3, cx);
     });
@@ -5914,13 +5975,14 @@ fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::Te
 
     assert!(vcx.debug_bounds("botboard-beside").is_some());
     shell.read_with(vcx, |s, _| {
-        assert!(!s.board_dock_open());
+        assert!(!s.tiles.slots[&sid_t3].dock.open);
+        assert!(s.tiles.slots[&sid_t2].dock.open);
         assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
     });
 
-    // 6. Pressing the rail side-panel button while Beside is open closes Beside.
+    // Explicit close_topic_beside shuts the split cleanly.
     shell.update(vcx, |shell, cx| {
-        shell.toggle_board_side(sid_t3, cx);
+        shell.close_topic_beside(cx);
     });
     vcx.run_until_parked();
     vcx.update(|window, _| window.refresh());
@@ -5933,10 +5995,37 @@ fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::Te
         assert_eq!(s.board.panel, None);
     });
 
-    // 7. Opening a Beside Topic while a Detail Panel is open shuts the Detail Panel.
+    // 7. Opening a Global Sheet over an open right-column Detail Panel preserves
+    //    the right-column panel underneath and restores it on Esc; opening a
+    //    Beside Topic shuts an open Detail Panel cleanly.
     let _ = sid;
     shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w-t3".into()), cx);
         shell.open_panel(PanelItem::Activity, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-workspace-sheet").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::Activity));
+        assert_eq!(
+            s.board.panel_under_sheet,
+            Some(PanelItem::WorkItem("w-t3".into()))
+        );
+    });
+
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.close_panel_on_escape(cx));
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-t3".into())));
+        assert_eq!(s.board.panel_under_sheet, None);
+    });
+
+    shell.update(vcx, |shell, cx| {
         shell.open_topic_beside("bob", "t1", cx);
     });
     vcx.run_until_parked();

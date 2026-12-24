@@ -252,6 +252,27 @@ pub(in crate::shell) fn project_two_zone_sidebar(
     }
 }
 
+/// Display title and optional linked worktree label for a topic of `bot_id`,
+/// for rendering symmetric Topic card headers.
+pub(super) fn topic_header_info(
+    state: &crate::state::AppState,
+    bot_id: &str,
+    chat_id: &str,
+) -> Option<(String, Option<String>)> {
+    let records = &state.bot_records;
+    if let Some(seg) = records
+        .segments
+        .iter()
+        .find(|s| s.bot_id == bot_id && s.chat_id == chat_id && !s.is_range())
+    {
+        return Some((
+            transcript::single_line(&card_title(seg)),
+            seg.worktree_path.as_deref().map(worktree_chip_label),
+        ));
+    }
+    topic_badge_for_chat(state, bot_id, chat_id).map(|title| (title, None))
+}
+
 /// Display title for an open or archived topic of `bot_id`, for showing quiet
 /// source-topic context in detail headers.
 pub(super) fn topic_badge_for_chat(
@@ -1627,9 +1648,10 @@ impl Shell {
             .retain(|chat, _| peeks.contains_key(chat));
     }
 
-    /// The header's buttons of a workspace in topics: Roll over (`/topic`),
-    /// History, Decisions and Memory.
-    pub(super) fn render_topic_actions(
+    /// Workspace-global actions in the shared top bar: History, Decisions, and
+    /// Memory (all open Workspace-wide sheets/views without disturbing Topic
+    /// splits).
+    pub(super) fn render_workspace_global_actions(
         &self,
         bot_id: &str,
         theme: &Theme,
@@ -1638,9 +1660,12 @@ impl Shell {
         let history = super::items::icon_button(
             "bot-header-history",
             icons::MAGNIFER,
-            "Search this chat's history (⇧⌘F)",
+            "Search this workspace's history (⇧⌘F)",
             theme,
         )
+        .when(matches!(self.board.panel, Some(PanelItem::History)), |el| {
+            el.bg(crate::kit::theme::ink(0.08))
+        })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
         let decisions = super::items::icon_button(
@@ -1648,6 +1673,10 @@ impl Shell {
             icons::FLAG,
             "Decisions: what you settled",
             theme,
+        )
+        .when(
+            matches!(self.board.panel, Some(PanelItem::Decisions(_))),
+            |el| el.bg(crate::kit::theme::ink(0.08)),
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| this.open_panel(PanelItem::Decisions(None), cx)));
@@ -1663,7 +1692,20 @@ impl Shell {
                         cx,
                     )
                 }));
-        let new_topic = super::items::icon_button(
+        vec![
+            history.into_any_element(),
+            decisions.into_any_element(),
+            memory.into_any_element(),
+        ]
+    }
+
+    /// Per-topic rollover action (`/topic`) in the primary Topic card header.
+    pub(super) fn render_topic_rollover_action(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        super::items::icon_button(
             "bot-header-new-topic",
             icons::RESTART,
             "New topic: roll over this topic (/topic)",
@@ -1671,13 +1713,8 @@ impl Shell {
         )
         .debug_selector(|| "bot-header-new-topic".into())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.send_new_topic(cx)));
-        vec![
-            new_topic.into_any_element(),
-            history.into_any_element(),
-            decisions.into_any_element(),
-            memory.into_any_element(),
-        ]
+        .on_click(cx.listener(|this, _, _, cx| this.send_new_topic(cx)))
+        .into_any_element()
     }
 
     /// Tests: the session context and read-only transcript an earlier

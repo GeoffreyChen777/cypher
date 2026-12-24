@@ -60,20 +60,21 @@ pub(in crate::shell) fn side_toggle(
 }
 
 impl Shell {
-    /// The workspace column on the Botboard (see the module docs): primary
-    /// topic card plus ONE right auxiliary slot — either an open Beside Topic,
-    /// the Detail Panel, or the primary topic's Chat Dock (never both a Beside
-    /// Topic and a Detail Panel simultaneously).
+    /// The workspace column on the Botboard (3-layer architecture):
+    /// - Shared Workspace top bar (Workspace identity + global views/controls)
+    /// - 1–2 symmetric main canvas cards: Primary Topic + ONE right slot
+    ///   (either a symmetric Beside Topic with its own independent Dock, or an
+    ///   active companion Detail Panel). Global Workspace views float above in
+    ///   a centered sheet via [`Shell::render_workspace_sheet`].
     pub(in crate::shell) fn render_botboard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let top_bar = self.render_workspace_top_bar(&theme, cx);
         let chat = self.render_board_chat(window, cx);
-        let beside = if self.board.panel.is_some()
-            || self.board.panel_last.is_some()
-            || self.board_dock_open()
-        {
+        let beside = if self.right_column_panel().is_some() || self.board.panel_last.is_some() {
             None
         } else {
             self.render_beside_topic_column(window, cx)
@@ -84,23 +85,31 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            // The workspace's insets: 8px on the window edges, the seam
-            // gutter beside the sidebar.
+            // Top sits flush in the 38px titlebar band (Workspace top bar);
+            // bottom, right, and sidebar seam keep the 8px inset.
             .ml(px(self.workspace_left_inset()))
-            .mt(px(PANEL_EDGE_INSET))
             .mb(px(PANEL_EDGE_INSET))
             .mr(px(PANEL_EDGE_INSET))
             .flex()
-            .flex_row()
-            .child(chat)
-            .children(beside)
-            .children(panel)
+            .flex_col()
+            .child(top_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .child(chat)
+                    .children(beside)
+                    .children(panel),
+            )
             .into_any_element()
     }
 
     /// Optional clean 2-column split card for a second open topic ("Open
-    /// beside"), reusing the exact native card surface with zero glowing
-    /// borders or coloured frames.
+    /// beside"), symmetric with the primary Topic card and carrying its own
+    /// floating session rail (Files, Git, Artifact, SideChat, Terminal).
     fn render_beside_topic_column(
         &mut self,
         window: &mut Window,
@@ -109,12 +118,12 @@ impl Shell {
         let sid = self.board.beside_slot?;
         let chat_id = self.board_beside_chat()?.to_string();
         let theme = Theme::of(cx).clone();
-        let (bot_id, title) = {
+        let (bot_id, title, worktree) = {
             let state = self.state.read(cx);
             let bot = current_bot(&state.bots, self.settings.botboard_bot.as_deref())?;
-            let title = super::topics::topic_badge_for_chat(state, &bot.id, &chat_id)
-                .unwrap_or_else(|| "Topic".to_string());
-            (bot.id.clone(), title)
+            let (title, worktree) = super::topics::topic_header_info(state, &bot.id, &chat_id)
+                .unwrap_or_else(|| ("Topic".to_string(), None));
+            (bot.id.clone(), title, worktree)
         };
         let card_bg = crate::appearance::chat_style::panel_background(
             crate::appearance::chat_style::settings(cx),
@@ -142,14 +151,22 @@ impl Shell {
             .flex_none()
             .h(px(TILE_HEADER_HEIGHT))
             .w_full()
-            .px(px(14.0))
+            .pl(px(14.0))
+            .pr(px(board_header_right_inset(true, false)))
+            .border_b_1()
+            .border_color(crate::kit::theme::hairline(0.06))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(7.0))
+            .child(
+                icon(icons::CHAT_ROUND_LINE)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.75)),
+            )
             .child(
                 div()
-                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.5))
@@ -157,9 +174,18 @@ impl Shell {
                     .text_color(theme.text.opacity(0.9))
                     .child(SharedString::from(title)),
             )
+            .children(worktree.map(|wt| topic_worktree_pill(wt, &theme)))
+            .child(div().flex_1())
             .child(swap_btn)
             .child(close_btn);
         let body = self.render_session(sid, window, cx);
+        let rail = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(super::super::dock::RAIL_WIDTH))
+            .child(self.render_session_rail(sid, super::super::dock::RAIL_MARGIN, window, cx));
         Some(
             div()
                 .id("botboard-beside")
@@ -186,37 +212,34 @@ impl Shell {
                             }
                         }))
                         .child(header)
-                        .child(div().flex_1().min_h_0().relative().flex().child(body)),
+                        .child(div().flex_1().min_h_0().relative().flex().child(body))
+                        .child(rail),
                 )
                 .into_any_element(),
         )
     }
 
-    /// The conversation card: the bot's header over its session area, or the
-    /// empty state with no bots.
+    /// The primary conversation card: its own symmetric topic header over its
+    /// session area and floating session rail, or the empty state with no bots.
     fn render_board_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let header = self.render_board_header(&theme, cx);
+        let header = self.render_primary_topic_header(&theme, cx);
         let migration_warnings = self.render_migration_warnings(&theme, cx);
         let body = match self.board.slot {
             Some(sid) => self.render_session(sid, window, cx),
             None => self.render_board_placeholder(&theme, cx),
         };
-        // A tile's rail, floating over the card's right edge like a
-        // focused tile's (Windows: under the caption buttons).
+        // Floating rail aligned to this card's own top-right header band
+        // (below the shared Workspace top bar, so Windows caption buttons are
+        // already cleared above).
         let rail = self.board.slot.map(|sid| {
-            let top = if cfg!(target_os = "windows") {
-                Theme::TITLEBAR_HEIGHT
-            } else {
-                super::super::dock::RAIL_MARGIN
-            };
             div()
                 .absolute()
                 .top_0()
                 .right_0()
                 .bottom_0()
                 .w(px(super::super::dock::RAIL_WIDTH))
-                .child(self.render_session_rail(sid, top, window, cx))
+                .child(self.render_session_rail(sid, super::super::dock::RAIL_MARGIN, window, cx))
         });
         let card_bg = crate::appearance::chat_style::panel_background(
             crate::appearance::chat_style::settings(cx),
@@ -242,7 +265,7 @@ impl Shell {
                     cx.notify();
                 }
             }))
-            .child(header)
+            .children(header)
             .children(migration_warnings)
             .child(div().flex_1().min_h_0().relative().flex().child(body))
             .children(rail)
@@ -328,47 +351,33 @@ impl Shell {
         )
     }
 
-    /// The card's header: the bot's avatar and name where a tile has its
-    /// tabs, and the window's drag region like any top-row tile header. It
-    /// clears the window controls while the sidebar is collapsed.
-    fn render_board_header(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let (bot, topic_badge) = {
+    /// Shared Workspace top strip sitting above the main card row in the
+    /// window's titlebar drag band: owns Workspace identity (`Atlas`) and all
+    /// Workspace-global actions (`History`, `Decisions`, `Memory`, `Activity`,
+    /// `Pause`, `Settings`) so neither Topic card carries asymmetric chrome.
+    fn render_workspace_top_bar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let bot = {
             let state = self.state.read(cx);
-            let bot = self
-                .settings
+            self.settings
                 .botboard_bot
                 .as_deref()
                 .and_then(|id| state.bots.iter().find(|b| b.id == id))
-                .cloned();
-            let badge = bot.as_ref().and_then(|bot| {
-                let open_count =
-                    cypher_proto::all_open_topics(&state.bot_records.segments, &bot.id).len();
-                let chat_id = self
-                    .board_chat()
-                    .map(str::to_string)
-                    .unwrap_or_else(|| bot.chat_id.clone());
-                (open_count > 0)
-                    .then(|| super::topics::topic_badge_for_chat(state, &bot.id, &chat_id))
-                    .flatten()
-            });
-            (bot, badge)
+                .cloned()
         };
         let sidebar_now = self.eval_tween(self.motion.sidebar_tween, self.sidebar_target());
-        let card_left = sidebar_now + self.workspace_left_inset();
-        let left = (self.title_bar_content_start() - card_left).max(14.0);
-        let header = div()
+        let bar_left = sidebar_now + self.workspace_left_inset();
+        let left = (self.title_bar_content_start() - bar_left).max(4.0);
+        let right = titlebar_right_padding(cfg!(target_os = "windows"), 4.0);
+        let bar = div()
             .flex_none()
-            .h(px(TILE_HEADER_HEIGHT))
+            .h(px(Theme::TITLEBAR_HEIGHT))
             .w_full()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
             .pl(px(left))
-            .pr(px(board_header_right_inset(
-                self.board.slot.is_some(),
-                cfg!(target_os = "windows"),
-            )))
+            .pr(px(right))
             .when_some(bot, |el, bot| {
                 el.child(crate::appearance::bot_style::bot_avatar(
                     &bot.name,
@@ -380,41 +389,84 @@ impl Shell {
                 .child(
                     div()
                         .flex_none()
-                        .max_w(px(180.0))
+                        .max_w(px(200.0))
                         .truncate()
                         .text_size(px(12.5))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(theme.text.opacity(0.9))
                         .child(SharedString::from(transcript::single_line(&bot.name))),
                 )
-                .when_some(topic_badge, |el, title| {
-                    el.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_faint)
-                            .child("·"),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(title)),
-                    )
-                })
                 .child(div().flex_1())
                 .child(self.render_board_actions(&bot, theme, cx))
             });
-        self.titlebar_drag_region("botboard-header", header, cx)
+        self.titlebar_drag_region("botboard-header", bar, cx)
             .into_any_element()
     }
 
-    /// The bot's own actions where a tile keeps its own: the activity log,
-    /// pause (or resume) and settings. The detail panel opens and closes
-    /// from the rail's side panel button beside them. A press here never
-    /// starts the window drag the header is.
+    /// Primary Topic card header: symmetric with `render_beside_topic_column`,
+    /// carrying only this Topic's title, optional worktree chip, and per-topic
+    /// rollover action (cleared left of this card's floating session rail).
+    fn render_primary_topic_header(
+        &self,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let (title, worktree) = {
+            let state = self.state.read(cx);
+            let bot = self
+                .settings
+                .botboard_bot
+                .as_deref()
+                .and_then(|id| state.bots.iter().find(|b| b.id == id))?;
+            let chat_id = self
+                .board_chat()
+                .map(str::to_string)
+                .unwrap_or_else(|| bot.chat_id.clone());
+            super::topics::topic_header_info(state, &bot.id, &chat_id)
+                .unwrap_or_else(|| (transcript::single_line(&bot.name), None))
+        };
+        let rollover_btn = self.render_topic_rollover_action(theme, cx);
+        Some(
+            div()
+                .flex_none()
+                .h(px(TILE_HEADER_HEIGHT))
+                .w_full()
+                .pl(px(14.0))
+                .pr(px(board_header_right_inset(
+                    self.board.slot.is_some(),
+                    false,
+                )))
+                .border_b_1()
+                .border_color(crate::kit::theme::hairline(0.06))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(7.0))
+                .child(
+                    icon(icons::CHAT_ROUND_LINE)
+                        .size(px(12.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.8)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text.opacity(0.92))
+                        .child(SharedString::from(title)),
+                )
+                .children(worktree.map(|wt| topic_worktree_pill(wt, theme)))
+                .child(div().flex_1())
+                .child(rollover_btn)
+                .into_any_element(),
+        )
+    }
+
+    /// Workspace-global actions in the shared top strip: History, Decisions,
+    /// Memory, Activity, Pause/Resume and Settings. A press here never starts
+    /// the window drag the top strip is.
     fn render_board_actions(&self, bot: &Bot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let edit_id = bot.id.clone();
         let settings = super::items::icon_button(
@@ -432,6 +484,10 @@ impl Shell {
             icons::PULSE,
             "Activity: everything it did",
             theme,
+        )
+        .when(
+            matches!(self.board.panel, Some(PanelItem::Activity)),
+            |el| el.bg(crate::kit::theme::ink(0.08)),
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| this.open_panel(PanelItem::Activity, cx)));
@@ -457,8 +513,16 @@ impl Shell {
             .flex_row()
             .items_center()
             .gap(px(2.0))
-            .children(self.render_topic_actions(&bot.id, theme, cx))
+            .children(self.render_workspace_global_actions(&bot.id, theme, cx))
             .child(activity)
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(3.0))
+                    .w(px(1.0))
+                    .h(px(13.0))
+                    .bg(crate::kit::theme::hairline(0.10)),
+            )
             .child(pause)
             .child(settings)
             .into_any_element()
@@ -530,24 +594,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let column_item = self.right_column_panel().cloned();
         let span = self.panel_span_in(window);
-        let target = if self.board.panel.is_some() {
-            span
-        } else {
-            0.0
-        };
+        let target = if column_item.is_some() { span } else { 0.0 };
         let width = self.eval_tween(self.board.panel_tween, target).min(span);
-        if width < 0.5 && self.board.panel.is_none() {
+        if width < 0.5 && column_item.is_none() {
             if self.board.panel_last.take().is_some() || self.board.session_slot.is_some() {
                 self.sync_panel_session(cx);
             }
             self.board.panel_tween = None;
-            self.drop_panel_extras();
+            if self.board.panel.is_none() {
+                self.drop_panel_extras();
+            }
             return None;
         }
-        let item = self
-            .board
-            .panel
+        let item = column_item
             .clone()
             .or_else(|| self.board.panel_last.clone())?;
         // An item that no longer resolves (its record went away) slides the
@@ -557,6 +618,8 @@ impl Shell {
             None => {
                 if self.board.panel.as_ref() == Some(&item) {
                     self.close_panel(cx);
+                } else if self.board.panel_under_sheet.as_ref() == Some(&item) {
+                    self.board.panel_under_sheet = None;
                 }
                 // Gone: the header's button opens the page instead.
                 if self.board.panel_recent.as_ref() == Some(&item) {
@@ -604,6 +667,7 @@ impl Shell {
         // around them like the chat card's, into the gap and the window's
         // inset.
         let sliding = width < span - 0.5;
+        let show_handle = column_item.is_some();
         Some(
             div()
                 .h_full()
@@ -617,7 +681,7 @@ impl Shell {
                         .h_full()
                         .pl(px(PANEL_GAP))
                         .child(card)
-                        .when(self.board.panel.is_some(), |el| el.child(handle)),
+                        .when(show_handle, |el| el.child(handle)),
                 )
                 .into_any_element(),
         )
@@ -628,8 +692,17 @@ impl Shell {
         self.settings.bot_panel_width + PANEL_GAP
     }
 
-    /// The panel's own width as drawn.
+    /// The panel's own width as drawn (centered Workspace sheet width for
+    /// global views, right-column width otherwise).
     pub(super) fn panel_width_in(&self, window: &Window) -> f32 {
+        if self
+            .board
+            .panel
+            .as_ref()
+            .is_some_and(PanelItem::is_global_sheet)
+        {
+            return super::panel::workspace_sheet_width(f32::from(window.viewport_size().width));
+        }
         self.panel_span_in(window) - PANEL_GAP
     }
 
@@ -650,28 +723,38 @@ impl Shell {
             .min(room.max(crate::prefs::BOT_PANEL_MIN + PANEL_GAP))
     }
 
-    /// The chat's side panel button on the Botboard ([`side_toggle`]): shuts
-    /// whichever occupant currently holds the right auxiliary slot (Detail
-    /// Panel, Chat Dock, or Beside Topic — popping back to a parked Beside
-    /// Topic when closing Panel/Dock), else reopens the last right view.
+    /// The chat's side panel button on the Botboard ([`side_toggle`]):
+    /// - In single-Topic mode, toggles the right auxiliary slot (Detail Panel
+    ///   or Chat Dock, restoring any parked Beside Topic when closing a panel).
+    /// - In 2-Topic split mode, toggles this Topic card's own independent Dock.
     pub(in crate::shell) fn toggle_board_side(&mut self, sid: SlotId, cx: &mut Context<Self>) {
         let Some(slot) = self.tiles.slots.get(&sid) else {
             return;
         };
         let dock_open = slot.dock.open;
         let tabs = !self.dock_surface_rows(slot, cx).is_empty();
-        let panel_open = self.board.panel.is_some();
-        let beside_open = self.board.beside_topic.is_some();
-        if panel_open {
-            self.close_panel(cx);
+        let right_panel_open = self.right_column_panel().is_some();
+        if self.board.beside_topic.is_some() && !right_panel_open {
+            self.toggle_dock(sid, cx);
+            return;
+        }
+        if right_panel_open {
+            if self
+                .board
+                .panel
+                .as_ref()
+                .is_some_and(PanelItem::is_global_sheet)
+            {
+                self.board.panel_under_sheet = None;
+                self.restore_parked_beside(cx);
+                cx.notify();
+            } else {
+                self.close_panel(cx);
+            }
             return;
         }
         if dock_open {
             self.toggle_dock(sid, cx);
-            return;
-        }
-        if beside_open {
-            self.close_topic_beside(cx);
             return;
         }
         match side_toggle(false, false, self.board.side, tabs) {
@@ -713,6 +796,36 @@ impl Shell {
         self.schedule_save(cx);
         cx.notify();
     }
+}
+
+/// Quiet neutral worktree chip in a Topic card header.
+fn topic_worktree_pill(label: String, theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(999.0))
+        .bg(crate::kit::theme::ink(0.055))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.5))
+        .child(
+            icon(icons::GIT_WORKTREE)
+                .size(px(10.0))
+                .flex_none()
+                .text_color(theme.text_muted.opacity(0.75)),
+        )
+        .child(
+            div()
+                .max_w(px(140.0))
+                .truncate()
+                .text_size(px(10.5))
+                .line_height(px(13.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(label)),
+        )
+        .into_any_element()
 }
 
 /// The board header's right inset: room for the rail where its card shares
