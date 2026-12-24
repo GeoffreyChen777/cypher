@@ -2588,8 +2588,10 @@ fn rail_button(
     tone: RailTone,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
+    let debug_id = id.clone();
     div()
         .id(id.clone())
+        .debug_selector(move || debug_id.to_string())
         .group(id.clone())
         .size(px(28.0))
         .flex_none()

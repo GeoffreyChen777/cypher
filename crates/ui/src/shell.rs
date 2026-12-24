@@ -1152,6 +1152,8 @@ struct ShellMenus {
     bot: popover::Popup<(String, Point<Pixels>)>,
     /// The Botboard's bot switcher list (its filter lives in the board).
     bot_switcher: popover::Popup<()>,
+    /// The Botboard sidebar header's overflow Workspace toolbar menu (`…`).
+    bot_toolbar: popover::Popup<()>,
     user: popover::Popup<()>,
 }
 

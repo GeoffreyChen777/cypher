@@ -434,6 +434,19 @@ impl Shell {
         }
     }
 
+    pub(super) fn open_bot_toolbar_menu(&mut self, cx: &mut Context<Self>) {
+        self.close_switcher(cx);
+        self.menus.bot_toolbar.open(());
+        cx.notify();
+    }
+
+    pub(super) fn close_bot_toolbar_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menus.bot_toolbar.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.menus.bot_toolbar);
+            cx.notify();
+        }
+    }
+
     /// Whether this window shows the Botboard: the main window in Botboard
     /// mode (a project window has none).
     pub(super) fn botboard(&self) -> bool {
@@ -450,6 +463,7 @@ impl Shell {
         self.settings.window_mode = mode;
         self.route = Route::Chat;
         self.close_bot_menu(cx);
+        self.close_bot_toolbar_menu(cx);
         self.close_sidebar_view_menu(cx);
         self.sync_board(cx);
         self.tiles.focus_pending = true;
@@ -463,6 +477,7 @@ impl Shell {
     /// hands it to the main window.
     pub(super) fn open_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         self.close_bot_menu(cx);
+        self.close_bot_toolbar_menu(cx);
         if self.is_project_window() {
             let bot_id = bot_id.to_string();
             self.forward_to_main(cx, move |main, cx| main.open_bot(&bot_id, cx));

@@ -3940,6 +3940,93 @@ fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {
     );
 }
 
+/// The Workspace toolbar lives in the sidebar header beside New workspace (`+`),
+/// folds into `…` when narrow and unfolds as the sidebar widens, and the Topic
+/// card header's New topic button stays vertically aligned with the floating
+/// rail's Side panel button.
+#[gpui::test]
+fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (shell, vcx, sid) = workspace_board(cx);
+    // 1. Vertical alignment: New topic in the Topic card header matches the
+    //    floating rail's Side panel button centerline (0.0px offset).
+    let new_topic = vcx
+        .debug_bounds("bot-header-new-topic")
+        .expect("the primary topic header's New topic button");
+    let rail_dock_id: &'static str = Box::leak(format!("rail-dock-{sid}").into_boxed_str());
+    let rail_dock = vcx
+        .debug_bounds(rail_dock_id)
+        .expect("the primary topic rail's Side panel button");
+    let delta_y = (f32::from(new_topic.center().y) - f32::from(rail_dock.center().y)).abs();
+    assert!(
+        delta_y <= 0.5,
+        "new topic ({:?}) and rail side panel ({:?}) centerlines should align (delta={delta_y})",
+        new_topic.center().y,
+        rail_dock.center().y,
+    );
+
+    // 2. At default sidebar width (256px), all 6 toolbar actions fold into `…`.
+    let more = vcx
+        .debug_bounds("bot-toolbar-more")
+        .expect("overflow menu trigger at default sidebar width");
+    assert!(vcx.debug_bounds("bot-header-history").is_none());
+    vcx.simulate_click(more.center(), Default::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-toolbar-menu").is_some());
+    let history_item = vcx
+        .debug_bounds("bot-toolbar-menu-history")
+        .expect("History item inside overflow menu");
+    assert!(vcx.debug_bounds("bot-toolbar-menu-settings").is_some());
+    vcx.simulate_click(history_item.center(), Default::default());
+    vcx.run_until_parked();
+    assert!(
+        shell.read_with(vcx, |shell, _| matches!(
+            shell.board.panel,
+            Some(super::bots::PanelItem::History)
+        )),
+        "clicking History in the overflow menu should open the History sheet"
+    );
+
+    // 3. Intermediate width (330px): first two unfold inline without squeezing
+    //    the workspace tag, while the remaining four stay in `…`.
+    shell.update(vcx, |shell, cx| {
+        shell.close_panel(cx);
+        shell.settings.sidebar_width = 330.0;
+        shell.motion.sidebar_tween = None;
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-header-history").is_some());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_some());
+    assert!(vcx.debug_bounds("bot-header-settings").is_none());
+    assert!(vcx.debug_bounds("bot-toolbar-more").is_some());
+
+    // 4. Max sidebar width (400px): four views unfold inline while Pause and
+    //    Settings stay cleanly in `…` so the workspace tag never truncates.
+    shell.update(vcx, |shell, cx| {
+        shell.settings.sidebar_width = crate::prefs::SIDEBAR_MAX;
+        shell.motion.sidebar_tween = None;
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    for id in [
+        "bot-header-history",
+        "bot-header-decisions",
+        "bot-header-memory",
+        "bot-header-activity",
+        "bot-toolbar-more",
+    ] {
+        assert!(
+            vcx.debug_bounds(id).is_some(),
+            "expected {id} at SIDEBAR_MAX"
+        );
+    }
+    assert!(vcx.debug_bounds("bot-header-settings").is_none());
+}
+
 /// A workspace routine's question answered in its Needs you card, whatever
 /// it takes (docs/design/commands.md §13): one pick, the comment after it, a
 /// typed answer, several picks, a batch stepped through page by page; a

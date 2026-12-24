@@ -1648,57 +1648,6 @@ impl Shell {
             .retain(|chat, _| peeks.contains_key(chat));
     }
 
-    /// Workspace-global actions in the shared top bar: History, Decisions, and
-    /// Memory (all open Workspace-wide sheets/views without disturbing Topic
-    /// splits).
-    pub(super) fn render_workspace_global_actions(
-        &self,
-        bot_id: &str,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
-        let history = super::items::icon_button(
-            "bot-header-history",
-            icons::MAGNIFER,
-            "Search this workspace's history (⇧⌘F)",
-            theme,
-        )
-        .when(matches!(self.board.panel, Some(PanelItem::History)), |el| {
-            el.bg(crate::kit::theme::ink(0.08))
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
-        let decisions = super::items::icon_button(
-            "bot-header-decisions",
-            icons::FLAG,
-            "Decisions: what you settled",
-            theme,
-        )
-        .when(
-            matches!(self.board.panel, Some(PanelItem::Decisions(_))),
-            |el| el.bg(crate::kit::theme::ink(0.08)),
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.open_panel(PanelItem::Decisions(None), cx)));
-        let memory_bot = bot_id.to_string();
-        let memory =
-            super::items::icon_button("bot-header-memory", icons::BOOK, "Workspace memory", theme)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.open_memory_settings(
-                        cypher_proto::MemoryScope::Workspace {
-                            bot_id: memory_bot.clone(),
-                        },
-                        cx,
-                    )
-                }));
-        vec![
-            history.into_any_element(),
-            decisions.into_any_element(),
-            memory.into_any_element(),
-        ]
-    }
-
     /// Per-topic rollover action (`/topic`) in the primary Topic card header.
     pub(super) fn render_topic_rollover_action(
         &self,

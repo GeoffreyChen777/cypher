@@ -405,6 +405,7 @@ impl Shell {
             highlight,
             _edited: edited,
         });
+        self.close_bot_toolbar_menu(cx);
         self.menus.bot_switcher.open(());
         cx.notify();
     }

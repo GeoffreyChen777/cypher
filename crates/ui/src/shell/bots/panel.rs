@@ -291,6 +291,10 @@ impl Shell {
     /// over it takes the key (or a shortcut's menu, which it closes
     /// instead). Returns whether it did.
     pub(in crate::shell) fn close_panel_on_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.menus.bot_toolbar.is_open() {
+            self.close_bot_toolbar_menu(cx);
+            return true;
+        }
         if self.close_shortcut_menu_on_escape(cx) {
             return true;
         }
