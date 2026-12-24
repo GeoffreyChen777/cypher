@@ -77,7 +77,7 @@ extension BotPage {
         switch self {
         case .overview, .needsYou, .work, .routines, .projects, .activity, .connections, .memory, .decisions: false
         case .workItem, .approval, .asking, .routine, .routineForm, .project, .connection, .exchange, .connect,
-            .memoryFile, .post, .topic:
+            .memoryFile, .post, .topic, .history:
             true
         }
     }

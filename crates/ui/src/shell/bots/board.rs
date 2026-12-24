@@ -46,11 +46,10 @@ fn project_key(space_id: &str) -> String {
     format!("project-{space_id}")
 }
 
-/// What a card's header offers at its end, on hover.
+/// What a card's header offers at its end, on hover (or always for Topics' `+`).
 pub(super) enum HeaderAction {
-    /// The card's own page in the panel (Needs you, where its items are
-    /// answered); it stays shown while that page is open.
-    Page(PanelItem),
+    /// Open a new parallel topic in this workspace (icon-only `+`).
+    NewTopic(String),
     /// Add a routine: the form, in the panel.
     NewRoutine,
     /// Connect a workspace: the connect page, in the panel.
@@ -135,31 +134,51 @@ pub(super) fn card(_theme: &Theme) -> gpui::Div {
 }
 
 /// The card a panel item belongs to (its row or header opened it). Hidden
-/// threads go to what owns them; `thread_kind` reads a thread chat's kind.
+/// threads go to what owns them; `thread_kind` reads a thread chat's kind,
+/// `scoped_routine` reports whether a routine id is currently nested on an
+/// open topic's child spine rather than in Lower Zone standing Routines.
 pub(super) fn card_of(
     item: &PanelItem,
     thread_kind: impl Fn(&str) -> Option<cypher_proto::BotThread>,
+    scoped_routine: impl Fn(&str) -> bool,
 ) -> &'static str {
     match item {
         PanelItem::Project(_) | PanelItem::Session(_) => "projects",
-        PanelItem::NeedsYou | PanelItem::Plan(_) | PanelItem::Review(_) => "needs",
-        PanelItem::WorkItem(_) => "work",
+        PanelItem::NeedsYou | PanelItem::Need(_) | PanelItem::Plan(_) | PanelItem::Review(_) => {
+            "needs"
+        }
+        PanelItem::WorkItem(_) => "topics",
         // A result notice names a routine's run or an ended plan.
         PanelItem::Post(id) if id.starts_with("routine-") => "schedule",
-        PanelItem::Post(_) => "work",
-        PanelItem::Routine(_) | PanelItem::NewRoutine => "schedule",
-        // The log opens from the Work panel and the chat header.
-        PanelItem::Activity => "work",
+        PanelItem::Post(_) => "topics",
+        PanelItem::Routine(id) => {
+            if scoped_routine(id) {
+                "topics"
+            } else {
+                "schedule"
+            }
+        }
+        PanelItem::NewRoutine => "schedule",
+        // Global Workspace views open from the sidebar header toolbar into the
+        // centered sheet, so no sidebar card floats under them.
+        PanelItem::Activity
+        | PanelItem::Topic(_)
+        | PanelItem::History
+        | PanelItem::Decisions(_) => "chat",
         PanelItem::Connection(_) | PanelItem::Invite => "network",
-        // The chat's own pages: no sidebar card owns them.
-        PanelItem::Topic(_) | PanelItem::History | PanelItem::Decisions(_) => "chat",
         PanelItem::Thread(chat_id) => match thread_kind(chat_id) {
             Some(
-                cypher_proto::BotThread::Routine { .. }
-                | cypher_proto::BotThread::RoutineSession { .. },
-            ) => "schedule",
+                cypher_proto::BotThread::Routine { routine_id }
+                | cypher_proto::BotThread::RoutineSession { routine_id },
+            ) => {
+                if scoped_routine(&routine_id) {
+                    "topics"
+                } else {
+                    "schedule"
+                }
+            }
             Some(cypher_proto::BotThread::Peer { .. }) => "network",
-            _ => "work",
+            _ => "topics",
         },
     }
 }
@@ -177,7 +196,16 @@ pub(super) fn focused_card(
 }
 
 impl Shell {
-    /// Everything under the sidebar header on the Botboard.
+    /// Everything under the sidebar header on the Botboard:
+    /// - **Upper Zone (Dynamic Topic Tree)**: aggregated `Needs you` (when
+    ///   non-empty) and `Topics` (open parallel topics + strictly shallow
+    ///   2-level child spines for live/unread `Work` and topic-scoped
+    ///   `Routine` items). Live `Work` is NEVER duplicated as a separate
+    ///   top-level card.
+    /// - Subtle `zone-div` hairline.
+    /// - **Lower Zone (Shared Workspace Base)**: directly visible standing
+    ///   `Routines`, `Projects`, and `Connections` (`History`, `Decisions`,
+    ///   and `Memory` live in the sidebar header Workspace toolbar).
     pub(in crate::shell) fn render_board_sidebar(
         &mut self,
         theme: &Theme,
@@ -202,34 +230,100 @@ impl Shell {
             column = column.child(notice);
         }
         self.board.plate.begin_render();
-        // §13.1's order: Needs you first, so attention is never below the
-        // fold. A card with nothing to show is `None` and not drawn.
-        let cards: Vec<(&'static str, AnyElement)> = match bot {
-            Some(bot) => [
-                ("needs", self.render_needs_card(&bot, theme, cx)),
-                ("work", self.render_work_card(&bot, theme, cx)),
-                ("schedule", self.render_schedule_card(&bot, theme, cx)),
-                ("projects", self.render_projects_card(&bot, theme, cx)),
-                ("network", self.render_network_card(&bot, theme, cx)),
-            ]
-            .into_iter()
-            .filter_map(|(key, card)| card.map(|card| (key, card)))
-            .collect(),
-            None if synced => vec![("empty", render_board_empty(theme, cx))],
+
+        enum SidebarEntry {
+            Card(&'static str, AnyElement),
+            ZoneDiv,
+        }
+
+        let entries: Vec<SidebarEntry> = match bot {
+            Some(ref bot) => {
+                let focused_chat = self
+                    .focused_topic_chat(&bot.id, cx)
+                    .unwrap_or_else(|| bot.chat_id.clone());
+                let beside_chat = self.board.beside_topic.clone();
+                let projection = {
+                    let state = self.state.read(cx);
+                    super::topics::project_two_zone_sidebar(
+                        state,
+                        bot,
+                        &focused_chat,
+                        beside_chat.as_deref(),
+                        Utc::now(),
+                    )
+                };
+                let mut out: Vec<SidebarEntry> = Vec::new();
+                // Upper Zone: aggregated Needs you (when non-empty) + Topics with 2-level spines.
+                if let Some(needs) = self.render_needs_card(bot, theme, cx) {
+                    out.push(SidebarEntry::Card("needs", needs));
+                }
+                out.push(SidebarEntry::Card(
+                    "topics",
+                    self.render_topics_card(bot, &projection, theme, cx),
+                ));
+                // Lower Zone: directly visible Shared Workspace Base.
+                let mut lower: Vec<SidebarEntry> = Vec::new();
+                if let Some(schedule) =
+                    self.render_schedule_card(bot, &projection.standing_routines, theme, cx)
+                {
+                    lower.push(SidebarEntry::Card("schedule", schedule));
+                }
+                if let Some(projects) = self.render_projects_card(bot, theme, cx) {
+                    lower.push(SidebarEntry::Card("projects", projects));
+                }
+                if let Some(network) = self.render_network_card(bot, theme, cx) {
+                    lower.push(SidebarEntry::Card("network", network));
+                }
+                if !lower.is_empty() {
+                    // Subtle zone-div hairline separating Upper Zone from Shared Workspace Base.
+                    out.push(SidebarEntry::ZoneDiv);
+                    out.extend(lower);
+                }
+                out
+            }
+            None if synced => vec![SidebarEntry::Card("empty", render_board_empty(theme, cx))],
             None => Vec::new(),
         };
+
         let wanted = self.board.panel.as_ref().map(|item| {
             let state = self.state.read(cx);
-            card_of(item, |chat_id| {
-                state
-                    .chats
-                    .iter()
-                    .find(|c| c.id == chat_id)
-                    .and_then(|c| c.bot.as_ref())
-                    .map(|marker| marker.thread.clone())
-            })
+            let open_ids: Vec<String> = bot
+                .as_ref()
+                .map(|b| {
+                    cypher_proto::all_open_topics(&state.bot_records.segments, &b.id)
+                        .into_iter()
+                        .map(|s| s.chat_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            card_of(
+                item,
+                |chat_id| {
+                    state
+                        .chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .and_then(|c| c.bot.as_ref())
+                        .map(|marker| marker.thread.clone())
+                },
+                |routine_id| {
+                    state
+                        .bot_records
+                        .routines
+                        .iter()
+                        .find(|r| r.id == routine_id)
+                        .and_then(|r| r.topic_chat_id.as_deref())
+                        .is_some_and(|tid| open_ids.iter().any(|open| open == tid))
+                },
+            )
         });
-        let drawn: Vec<&'static str> = cards.iter().map(|(key, _)| *key).collect();
+        let drawn: Vec<&'static str> = entries
+            .iter()
+            .filter_map(|e| match e {
+                SidebarEntry::Card(key, _) => Some(*key),
+                SidebarEntry::ZoneDiv => None,
+            })
+            .collect();
         let focused = focused_card(wanted, &drawn);
         if focused != self.board.focused_card {
             let previous = std::mem::replace(&mut self.board.focused_card, focused);
@@ -252,12 +346,22 @@ impl Shell {
             // First, so it paints under every card after they all
             // prepainted.
             .child(plate)
-            .children(cards.into_iter().map(|(key, card)| {
-                div()
-                    .relative()
-                    .child(self.board.plate.probe(key.to_string()))
-                    .child(card)
-                    .into_any_element()
+            .children(entries.into_iter().map(|entry| {
+                match entry {
+                    SidebarEntry::Card(key, card) => div()
+                        .relative()
+                        .child(self.board.plate.probe(key.to_string()))
+                        .child(card)
+                        .into_any_element(),
+                    SidebarEntry::ZoneDiv => div()
+                        .id("bot-zone-div")
+                        .debug_selector(|| "bot-zone-div".into())
+                        .mx(px(10.0))
+                        .my(px(2.0))
+                        .h(px(1.0))
+                        .bg(crate::kit::theme::hairline(0.09))
+                        .into_any_element(),
+                }
             }));
         column.child(list).into_any_element()
     }
@@ -270,13 +374,16 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let active_chat = self
+            .focused_topic_chat(&bot.id, cx)
+            .unwrap_or_else(|| bot.chat_id.clone());
         let notice = {
             let state = self.state.read(cx);
             let now = Utc::now();
             let chat = state
                 .chats
                 .iter()
-                .find(|c| c.id == bot.chat_id)
+                .find(|c| c.id == active_chat)
                 .map(|chat| state.display_status_for(chat, now))
                 .unwrap_or(ChatIndicator::Idle);
             board_notice(
@@ -441,12 +548,50 @@ impl Shell {
                 .unwrap_or(theme.text_muted);
             let glyph = crate::appearance::space_style::space_icon(space.icon.as_deref());
             let project_item = item.clone();
+            let project_summary = {
+                let state = self.state.read(cx);
+                let live_ws = project
+                    .sessions
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s.status,
+                            ChatIndicator::Working | ChatIndicator::AwaitingInput
+                        )
+                    })
+                    .count();
+                let active_scoped = scoped_sessions(&bot.scope, &state.chats, &space.id)
+                    .into_iter()
+                    .filter(|c| {
+                        matches!(
+                            state.display_status_for(c, now),
+                            ChatIndicator::Working | ChatIndicator::AwaitingInput
+                        )
+                    })
+                    .count();
+                let active_total = live_ws + active_scoped;
+                let worktrees: std::collections::HashSet<&str> = state
+                    .chats
+                    .iter()
+                    .filter(|c| !c.archived && c.space_id.as_deref() == Some(space.id.as_str()))
+                    .filter_map(|c| c.cwd.as_deref())
+                    .filter(|cwd| *cwd != space.path.as_str())
+                    .collect();
+                let mut parts: Vec<String> = Vec::new();
+                if active_total > 0 {
+                    parts.push(format!("{active_total} active"));
+                }
+                if !worktrees.is_empty() {
+                    parts.push(format!("{} wt", worktrees.len()));
+                }
+                (!parts.is_empty()).then(|| card_corner(parts.join(" · "), None, theme))
+            };
             rows.push(
                 card_item(
                     &format!("bot-project-{}", space.id),
                     Some(card_glyph(glyph, tint.opacity(0.82))),
                     space.display_name().to_string(),
-                    None,
+                    project_summary,
                     selected,
                     theme,
                 )
@@ -528,19 +673,18 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let button = action.map(|action| {
-            let (glyph, tip, open) = match &action {
-                HeaderAction::Page(page) => (
-                    icons::ALT_ARROW_RIGHT,
-                    "Open",
-                    self.board.panel.as_ref() == Some(page),
-                ),
-                HeaderAction::NewRoutine => (icons::PLUS, "New routine", false),
-                HeaderAction::Connect => (icons::PLUS, "Connect a workspace", false),
+            let (glyph, tip, open, selector) = match &action {
+                HeaderAction::NewTopic(_) => {
+                    (icons::PLUS, "New topic", true, Some("bot-topics-new"))
+                }
+                HeaderAction::NewRoutine => (icons::PLUS, "New routine", false, None),
+                HeaderAction::Connect => (icons::PLUS, "Connect a workspace", false, None),
             };
             let shown = if open { 1.0 } else { motion::hover_t(key) };
             let button_key = SharedString::from(format!("{key}-action"));
             div()
                 .id(button_key.clone())
+                .when_some(selector, |el, sel| el.debug_selector(move || sel.into()))
                 .flex_none()
                 .size(px(22.0))
                 .mr(px(-5.0))
@@ -562,7 +706,9 @@ impl Shell {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     match &action {
-                        HeaderAction::Page(page) => this.open_panel(page.clone(), cx),
+                        HeaderAction::NewTopic(bot_id) => {
+                            this.open_workspace_topic_request(bot_id, None, None, None, None, cx)
+                        }
                         HeaderAction::NewRoutine => this.open_job_form(
                             super::schedule::FormTarget::NewRoutine,
                             Some(window),
@@ -669,14 +815,35 @@ impl Shell {
     pub(super) fn card_focused(&self, card: &str, cx: &App) -> bool {
         let wanted = self.board.panel.as_ref().map(|item| {
             let state = self.state.read(cx);
-            card_of(item, |chat_id| {
-                state
-                    .chats
-                    .iter()
-                    .find(|c| c.id == chat_id)
-                    .and_then(|c| c.bot.as_ref())
-                    .map(|marker| marker.thread.clone())
-            })
+            let open_ids: Vec<String> =
+                current_bot(&state.bots, self.settings.botboard_bot.as_deref())
+                    .map(|b| {
+                        cypher_proto::all_open_topics(&state.bot_records.segments, &b.id)
+                            .into_iter()
+                            .map(|s| s.chat_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            card_of(
+                item,
+                |chat_id| {
+                    state
+                        .chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .and_then(|c| c.bot.as_ref())
+                        .map(|marker| marker.thread.clone())
+                },
+                |routine_id| {
+                    state
+                        .bot_records
+                        .routines
+                        .iter()
+                        .find(|r| r.id == routine_id)
+                        .and_then(|r| r.topic_chat_id.as_deref())
+                        .is_some_and(|tid| open_ids.iter().any(|open| open == tid))
+                },
+            )
         });
         wanted == Some(card)
     }
@@ -1010,25 +1177,57 @@ mod tests {
     #[test]
     fn one_card_floats_the_open_items_else_status() {
         let none = |_: &str| None;
-        assert_eq!(card_of(&PanelItem::Project("a".into()), none), "projects");
-        assert_eq!(card_of(&PanelItem::Plan("w".into()), none), "needs");
-        assert_eq!(card_of(&PanelItem::Routine("r".into()), none), "schedule");
+        let not_scoped = |_: &str| false;
+        let scoped = |id: &str| id == "r-scoped";
+        assert_eq!(
+            card_of(&PanelItem::Project("a".into()), none, not_scoped),
+            "projects"
+        );
+        assert_eq!(
+            card_of(&PanelItem::Plan("w".into()), none, not_scoped),
+            "needs"
+        );
+        assert_eq!(
+            card_of(&PanelItem::Need("approval-1".into()), none, not_scoped),
+            "needs"
+        );
+        assert_eq!(
+            card_of(&PanelItem::WorkItem("w".into()), none, not_scoped),
+            "topics"
+        );
+        assert_eq!(
+            card_of(&PanelItem::Routine("r".into()), none, scoped),
+            "schedule"
+        );
+        assert_eq!(
+            card_of(&PanelItem::Routine("r-scoped".into()), none, scoped),
+            "topics"
+        );
         let routine = |_: &str| {
             Some(cypher_proto::BotThread::Routine {
                 routine_id: "r".into(),
             })
         };
-        assert_eq!(card_of(&PanelItem::Thread("t".into()), routine), "schedule");
+        assert_eq!(
+            card_of(&PanelItem::Thread("t".into()), routine, not_scoped),
+            "schedule"
+        );
         let session = |_: &str| {
             Some(cypher_proto::BotThread::RoutineSession {
                 routine_id: "r".into(),
             })
         };
-        assert_eq!(card_of(&PanelItem::Thread("t".into()), session), "schedule");
-        assert_eq!(card_of(&PanelItem::Thread("t".into()), none), "work");
-        let drawn = ["needs", "work", "projects"];
+        assert_eq!(
+            card_of(&PanelItem::Thread("t".into()), session, not_scoped),
+            "schedule"
+        );
+        assert_eq!(
+            card_of(&PanelItem::Thread("t".into()), none, not_scoped),
+            "topics"
+        );
+        let drawn = ["needs", "topics", "projects"];
         assert_eq!(focused_card(None, &drawn), None, "nothing floats");
-        assert_eq!(focused_card(Some("work"), &drawn), Some("work"));
+        assert_eq!(focused_card(Some("topics"), &drawn), Some("topics"));
         assert_eq!(focused_card(Some("schedule"), &drawn), None);
         assert_eq!(focused_card(None, &["empty"]), Some("empty"));
     }

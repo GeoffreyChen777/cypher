@@ -152,6 +152,7 @@ pub fn bot_work(id: &str, bot_id: &str) -> BotWork {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     }
 }
 
@@ -168,9 +169,11 @@ pub fn bot_routine(id: &str, bot_id: &str) -> BotRoutine {
         enabled: true,
         write_notes: false,
         work_directly: false,
+        topic_chat_id: None,
         created_at: 0,
         updated_at: 0,
         run_requested_at: None,
+        last_seen_run_at: None,
         thread_chat_id: None,
         manual_chat_id: None,
         worktree_path: None,

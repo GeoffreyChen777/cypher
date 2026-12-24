@@ -142,6 +142,44 @@ pub(super) fn preview_topic_cut(
     RpcReply::value(&reply)
 }
 
+/// `OpenWorkspaceTopic` on the workspace's host.
+pub(super) async fn open_workspace_topic(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let req: cypher_proto::OpenWorkspaceTopicRequest = parse_params(strip_target(params))?;
+    let reply = rpc
+        .bots()?
+        .open_workspace_topic(req)
+        .await
+        .map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
+/// `ArchiveWorkspaceTopic` on the workspace's host.
+pub(super) async fn archive_workspace_topic(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let req: cypher_proto::ArchiveWorkspaceTopicRequest = parse_params(strip_target(params))?;
+    let reply = rpc
+        .bots()?
+        .archive_workspace_topic(req)
+        .await
+        .map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
+/// `FocusWorkspaceTopic` on the workspace's host.
+pub(super) fn focus_workspace_topic(
+    rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let req: cypher_proto::FocusWorkspaceTopicRequest = parse_params(strip_target(params))?;
+    let reply = rpc.bots()?.focus_workspace_topic(req).map_err(failed)?;
+    RpcReply::value(&reply)
+}
+
 impl EngineRpc {
     /// `Mutate revertTopicMigration`: on the workspace's host, which owns
     /// every field it writes back.
@@ -318,8 +356,11 @@ impl EngineRpc {
                     &routine.id.clone(),
                     &routine,
                     Fields::ExceptClearing {
-                        drop: &[p::BotRoutine::HOST_FIELDS, &["runRequestedAt", "runNote"]]
-                            .concat(),
+                        drop: &[
+                            p::BotRoutine::HOST_FIELDS,
+                            p::BotRoutine::OWNER_CONTROL_FIELDS,
+                        ]
+                        .concat(),
                         clear: p::BotRoutine::OWNER_OPTIONAL_FIELDS,
                     },
                 )
@@ -521,6 +562,51 @@ impl EngineRpc {
                     .record(p::KIND_BOT_SEGMENTS, &segment_id)
                     .ok_or_else(|| missing("topic"))?;
                 crate::bots::topics::retry_summary(ws, &segment).map_err(failed)?;
+            }
+            MutateParams::MarkBotWorkSeen { work_id, at } => {
+                let work = ws
+                    .record::<p::BotWork>(p::KIND_BOT_WORK, &work_id)
+                    .ok_or_else(|| missing("task"))?;
+                let prev = work.last_seen_at.unwrap_or(i64::MIN);
+                let seen_at = match at {
+                    Some(at) => at.max(prev),
+                    None => now.max(work.finished_at()).max(prev),
+                };
+                if !ws
+                    .update_record(
+                        p::KIND_BOT_WORK,
+                        &work_id,
+                        fields(&[("lastSeenAt", seen_at.into())]),
+                    )
+                    .map_err(failed)?
+                {
+                    return Err(missing("task"));
+                }
+            }
+            MutateParams::MarkBotRoutineSeen { routine_id, at } => {
+                let routine = ws
+                    .record::<p::BotRoutine>(p::KIND_BOT_ROUTINES, &routine_id)
+                    .ok_or_else(|| missing("routine"))?;
+                let prev = routine.last_seen_run_at.unwrap_or(i64::MIN);
+                let run_end = routine
+                    .last_run
+                    .as_ref()
+                    .map(|run| run.ended_at.unwrap_or(run.at))
+                    .unwrap_or(0);
+                let seen_at = match at {
+                    Some(at) => at.max(prev),
+                    None => now.max(run_end).max(prev),
+                };
+                if !ws
+                    .update_record(
+                        p::KIND_BOT_ROUTINES,
+                        &routine_id,
+                        fields(&[("lastSeenRunAt", seen_at.into())]),
+                    )
+                    .map_err(failed)?
+                {
+                    return Err(missing("routine"));
+                }
             }
             _ => unreachable!("only bot record edits are routed here"),
         }

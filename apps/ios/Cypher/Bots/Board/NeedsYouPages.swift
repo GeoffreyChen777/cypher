@@ -8,115 +8,28 @@
 
 import SwiftUI
 
-/// One Needs you row in a list: it opens its page (the workspace's own
-/// question opens its chat), and approvals and plans decide in place —
-/// Decline and Approve as round glass icon buttons at the row's end (under
-/// it at an accessibility text size), and again on a swipe or a long press.
+/// One Needs you row in a list: opens its detail page (or focuses the asking
+/// topic chat) with NO inline approve/decline buttons (`[d-5c0bdddb11]`).
 struct NeedsYouRowLink: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openBotChat) private var openChat
-    @Environment(\.dynamicTypeSize) private var typeSize
     let row: BoardNeedRow
     let actions: BotActionRunner
 
     var body: some View {
         Group {
             if let page = BotPage.settling(row.item) {
-                NavigationLink(value: page) { label }
+                NavigationLink(value: page) { NeedRowView(row: row, titleLines: 2) }
             } else {
                 Button {
                     if case .chat(let chatId) = row.item { openChat?(chatId) }
                 } label: {
-                    label
+                    NeedRowView(row: row, titleLines: 2)
                 }
                 .tint(Theme.text)
             }
         }
         .accessibilityIdentifier("need-\(row.id)")
-        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            ForEach(decisions, id: \.title) { decision in
-                Button(decision.title, systemImage: decision.symbol, role: decision.role) {
-                    actions.run(decision.perform)
-                }
-                .tint(decision.role == .destructive ? Theme.danger : Theme.success)
-            }
-        }
-        .contextMenu {
-            ForEach(decisions.reversed(), id: \.title) { decision in
-                Button(decision.title, systemImage: decision.symbol, role: decision.role) {
-                    actions.run(decision.perform)
-                }
-            }
-        }
-    }
-
-    /// The row, and its decisions after it. The buttons carry their own
-    /// style, so the list takes a tap on one for the button's alone, not
-    /// the row's.
-    @ViewBuilder
-    private var label: some View {
-        let decisions = decisions
-        if decisions.isEmpty {
-            NeedRowView(row: row)
-        } else {
-            let layout =
-                typeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.iconButtonGap))
-                : AnyLayout(HStackLayout(alignment: .center, spacing: Theme.iconButtonGap))
-            layout {
-                NeedRowView(row: row, titleLines: 2, timeInSub: !typeSize.isAccessibilitySize)
-                HStack(spacing: Theme.iconButtonGap) {
-                    // Decline first, Approve at the end: the order of the
-                    // card's buttons.
-                    ForEach(decisions.reversed(), id: \.title) { decision in
-                        GlassIconButton(
-                            symbol: decision.symbol, label: decision.title,
-                            tone: decision.role == .destructive ? .destructive : .prominent
-                        ) {
-                            actions.run(decision.perform)
-                        }
-                        .accessibilityIdentifier(
-                            "row-\(decision.role == .destructive ? "decline" : "approve")-\(row.id)")
-                    }
-                }
-                .disabled(actions.busy)
-                // Under the row's text, in line with its title.
-                .padding(.leading, typeSize.isAccessibilitySize ? BoardRowMetrics.textInset : 0)
-            }
-        }
-    }
-
-    private struct Decision {
-        let title: String
-        let symbol: String
-        var role: ButtonRole?
-        let perform: @MainActor () async throws -> Void
-    }
-
-    /// The decisions one tap settles: an approval's and a plan's.
-    private var decisions: [Decision] {
-        switch row.item {
-        case .approval(let id):
-            return [
-                Decision(title: "Approve", symbol: "checkmark") {
-                    try await model.workspaceData().resolveApproval(approvalId: id, approve: true)
-                },
-                Decision(title: "Decline", symbol: "xmark", role: .destructive) {
-                    try await model.workspaceData().resolveApproval(approvalId: id, approve: false)
-                },
-            ]
-        case .plan(let id):
-            return [
-                Decision(title: "Approve", symbol: "checkmark") {
-                    try await model.workspaceData().resolvePlan(workId: id, approve: true)
-                },
-                Decision(title: "Reject", symbol: "xmark", role: .destructive) {
-                    try await model.workspaceData().resolvePlan(workId: id, approve: false)
-                },
-            ]
-        default:
-            return []
-        }
     }
 }
 
@@ -271,8 +184,8 @@ struct NeedsYouItemCard: View {
             // child chat under it that asks.
             if let chat = model.chat(id: row.askingChatId ?? chatId), let store = model.sessionStore(for: chat) {
                 AskingCard(
-                    chat: chat, store: store, source: row.source, at: row.at, link: link, linkId: linkId,
-                    waiting: row.waiting)
+                    chat: chat, store: store, source: row.source, at: row.at, topicContext: row.topicContext,
+                    link: link, linkId: linkId, waiting: row.waiting)
             } else {
                 card { NeedsCardNote(text: "The session syncs from the device it runs on.") }
             }
@@ -304,8 +217,8 @@ struct NeedsYouItemCard: View {
     ) -> some View {
         NeedsYouCard(
             symbol: row.symbol, tint: row.tone == nil ? Theme.warning : Theme.textMuted, lineIcon: row.tone?.icon,
-            source: row.source, at: row.at, title: row.title, link: link, linkId: linkId,
-            content: content, actions: actions)
+            source: row.source, at: row.at, title: row.title, topicContext: row.topicContext,
+            link: link, linkId: linkId, content: content, actions: actions)
     }
 
     private func card<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -328,6 +241,7 @@ struct AskingCard: View {
     let store: SessionStore
     let source: String
     var at: Int64?
+    var topicContext: NeedsYouTopicContext? = nil
     var link: NeedsCardLink?
     var linkId: String?
     /// On the session's own page: the title in full, and no way into the
@@ -433,7 +347,7 @@ struct AskingCard: View {
     ) -> some View {
         NeedsYouCard(
             symbol: "questionmark.circle", tint: tone == nil ? Theme.warning : Theme.textMuted, lineIcon: tone?.icon,
-            source: source, at: at, title: title, titleLines: titleLines, link: link,
+            source: source, at: at, title: title, titleLines: titleLines, topicContext: topicContext, link: link,
             linkId: linkId, content: content)
     }
 
@@ -476,6 +390,9 @@ struct ApprovalPage: View {
     private func page(_ approval: BotApproval) -> some View {
         let work = approval.workId.flatMap { model.data?.work(id: $0) }
         let thread = model.chat(id: approval.threadChatId)
+        let topicContext = model.bot(id: botId).flatMap { bot in
+            model.data?.boardNeedRow(.approval(approval.id), bot: bot)?.topicContext
+        }
         return BotCardPage(
             title: "Approval",
             symbol: "checkmark.shield",
@@ -485,7 +402,9 @@ struct ApprovalPage: View {
             NeedsYouCard(
                 symbol: "checkmark.shield", tint: approval.awaiting ? Theme.warning : Theme.textMuted,
                 // Where it comes from is the From card's: the head says what it is.
-                source: "Action to approve", at: approval.createdAt, title: singleLine(approval.action), titleLines: nil
+                source: "Action to approve", at: approval.createdAt, title: singleLine(approval.action),
+                titleLines: nil,
+                topicContext: topicContext
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     if !approval.reason.isEmpty { NeedsCardCopy(text: approval.reason, lines: nil) }
@@ -599,6 +518,9 @@ struct AskingPage: View {
     private func page(_ chat: Chat, asker: Chat, waiting: Bool, store: SessionStore?) -> some View {
         let space = chat.spaceId.flatMap { id in model.spaces.first { $0.id == id } }
         let work = workId.flatMap { model.data?.work(id: $0) }
+        let topicContext = model.bot(id: botId).flatMap { bot in
+            model.data?.boardNeedRow(.asking(chatId: chatId, workId: workId), bot: bot)?.topicContext
+        }
         // The work and the project are the facts card's: the head names the
         // session.
         let source = singleLine(chat.displayTitle)
@@ -610,12 +532,12 @@ struct AskingPage: View {
         ) {
             if let store {
                 AskingCard(
-                    chat: asker, store: store, source: source, at: chat.lastMessageAt, onPage: true,
-                    waiting: waiting)
+                    chat: asker, store: store, source: source, at: chat.lastMessageAt, topicContext: topicContext,
+                    onPage: true, waiting: waiting)
             } else {
                 NeedsYouCard(
                     symbol: "questionmark.circle", source: source, title: singleLine(chat.displayTitle),
-                    titleLines: nil
+                    titleLines: nil, topicContext: topicContext
                 ) {
                     NeedsCardNote(text: "Loading the session…")
                 }

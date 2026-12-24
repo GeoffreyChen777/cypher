@@ -19,14 +19,32 @@ pub type RootId = Option<String>;
 /// Whether `chat` is a workspace's own chat: the owner's Main thread that
 /// its workspace names as its chat. Hidden threads (plans, routines, peer
 /// answers), memory passes and a marker whose workspace is gone are not.
+#[cfg(test)]
 pub fn is_workspace_chat(chat: &Chat, bots: &[Bot]) -> bool {
+    is_open_workspace_chat(chat, bots, &[])
+}
+
+/// Whether `chat` is any open owner topic of a live workspace: either the
+/// workspace's primary `Bot.chat_id` or a whole-doc `Open` `BotSegment`.
+pub fn is_open_workspace_chat(
+    chat: &Chat,
+    bots: &[Bot],
+    segments: &[cypher_proto::BotSegment],
+) -> bool {
     let Some(marker) = chat.bot.as_ref().filter(|marker| marker.is_owner_chat()) else {
         return false;
     };
     !chat.is_memory_pass()
-        && bots
-            .iter()
-            .any(|bot| bot.id == marker.bot_id && bot.chat_id == chat.id)
+        && bots.iter().any(|bot| {
+            bot.id == marker.bot_id
+                && (bot.chat_id == chat.id
+                    || segments.iter().any(|seg| {
+                        seg.bot_id == bot.id
+                            && seg.chat_id == chat.id
+                            && seg.state == cypher_proto::SegmentState::Open
+                            && !seg.is_range()
+                    }))
+        })
 }
 
 /// The list an older engine (no `ListChatFileRoots`) stands for: the
@@ -218,9 +236,23 @@ pub fn display(root: &ChatFileRoot, relative: &str) -> String {
 /// decides its base roots (for a workspace's own chat: its scope and host
 /// projects; for an ordinary coding session: its cwd and project). `None`
 /// for memory passes or chats without a folder.
+#[cfg(test)]
 pub fn list_key(chat: &Chat, bots: &[Bot], spaces: &[cypher_proto::Space]) -> Option<String> {
-    if is_workspace_chat(chat, bots) {
-        let bot = bots.iter().find(|bot| bot.chat_id == chat.id)?;
+    list_key_with_segments(chat, bots, &[], spaces)
+}
+
+/// [`list_key`] recognizing parallel open workspace topics in `segments`.
+pub fn list_key_with_segments(
+    chat: &Chat,
+    bots: &[Bot],
+    segments: &[cypher_proto::BotSegment],
+    spaces: &[cypher_proto::Space],
+) -> Option<String> {
+    if is_open_workspace_chat(chat, bots, segments) {
+        let bot_id = chat.bot.as_ref().map(|m| m.bot_id.as_str());
+        let bot = bots
+            .iter()
+            .find(|bot| Some(bot.id.as_str()) == bot_id || bot.chat_id == chat.id)?;
         let mut granted: Vec<String> = spaces
             .iter()
             .filter(|space| {

@@ -168,21 +168,23 @@ struct WorkspaceSidebarBoard: View {
     private func boardContent(bot: Bot, data: any WorkspaceData) -> some View {
         let notice = data.boardNotice(bot)
         let needRows = data.boardNeedRows(bot)
-        let workSnapshot = WorkspaceWorkCardSnapshot.build(
-            data.work(of: bot.id),
-            expanded: expanded.contains("work"))
+        let focusedChatId = model.focusedTopicChatId(for: bot)
+        let openTopicsList = data.openTopics(of: bot, primaryChat: focusedChatId)
         let projects = data.boardProjects(bot)
+        let archivedTopicsList = data.archivedTopics(of: bot.id)
         let shortcuts = data.shortcuts(of: bot.id)
 
-        var drawn = Set<WorkspaceBoardCard>([.routines, .connections])
+        var drawn = Set<WorkspaceBoardCard>([.topics, .routines, .connections, .history])
         if !needRows.isEmpty { drawn.insert(.needs) }
-        if !workSnapshot.isEmpty { drawn.insert(.work) }
         if !projects.isEmpty { drawn.insert(.projects) }
 
         let activeTarget = shell.isRightPanelOpen ? shell.rightDetailTarget : nil
         let wanted =
             activeTarget?.botId == bot.id
-            ? WorkspaceBoardCard.cardOf(activeTarget) { chatId in model.chat(id: chatId)?.botThread }
+            ? WorkspaceBoardCard.cardOf(
+                activeTarget,
+                threadKind: { chatId in model.chat(id: chatId)?.botThread },
+                isScopedRoutine: { id in data.routine(id: id)?.scope == .topic })
             : nil
         let focusedCard = WorkspaceBoardCard.focusedCard(wanted: wanted, drawn: drawn)
 
@@ -192,6 +194,8 @@ struct WorkspaceSidebarBoard: View {
                     if let notice {
                         noticeBanner(notice, bot: bot)
                     }
+
+                    // MARK: Upper Zone — Aggregated Needs you + Open Topics & 2-level child spine
                     if !needRows.isEmpty {
                         needsYouCard(
                             rows: needRows,
@@ -199,13 +203,22 @@ struct WorkspaceSidebarBoard: View {
                             activeTarget: activeTarget,
                             isFocused: focusedCard == .needs)
                     }
-                    if !workSnapshot.isEmpty {
-                        workCard(
-                            snapshot: workSnapshot,
-                            bot: bot,
-                            activeTarget: activeTarget,
-                            isFocused: focusedCard == .work)
-                    }
+                    topicsCard(
+                        bot: bot,
+                        data: data,
+                        topics: openTopicsList,
+                        focusedChatId: focusedChatId,
+                        activeTarget: activeTarget,
+                        isFocused: focusedCard == .topics)
+
+                    // Subtle zone boundary separating Active Topics from Workspace Base.
+                    Rectangle()
+                        .fill(Theme.border.opacity(0.45))
+                        .frame(height: 0.5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 2)
+
+                    // MARK: Lower Zone — Standing Routines, Projects, Connections, History
                     routinesCard(
                         bot: bot,
                         data: data,
@@ -223,6 +236,12 @@ struct WorkspaceSidebarBoard: View {
                         data: data,
                         activeTarget: activeTarget,
                         isFocused: focusedCard == .connections)
+                    historyCard(
+                        bot: bot,
+                        data: data,
+                        archived: archivedTopicsList,
+                        activeTarget: activeTarget,
+                        isFocused: focusedCard == .history)
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
@@ -366,41 +385,53 @@ struct WorkspaceSidebarBoard: View {
         .sidebarCardPlate(isFocused: isFocused)
     }
 
-    /// Single-line Needs you row matching desktop `needs.rs` `render_needs_card`:
-    /// glyph + single-line title + quiet trailing time/status. Clicking opens the
-    /// item in the Right Detail Panel where decisions happen in place.
+    /// Aggregated Needs you row with semantic glyph, muted source-Topic title
+    /// subtitle, and quiet summary. NO inline approve/decline buttons (`[d-5c0bdddb11]`);
+    /// tapping opens detail in Right Panel (or focuses the asking topic chat).
     private func needRow(
         _ row: BoardNeedRow,
         bot: Bot,
         activeTarget: RightDetailTarget?
     ) -> some View {
-        let settlingPage = BotPage.settling(row.item) ?? .needsYou
-        let target = RightDetailTarget.botPage(botId: bot.id, page: settlingPage)
-        let isSelected = activeTarget == target
+        let settlingPage = BotPage.settling(row.item)
+        let target = settlingPage.map { RightDetailTarget.botPage(botId: bot.id, page: $0) }
+        let isSelected = target != nil && activeTarget == target
         let cornerText: String? =
             if row.waiting {
                 BoardNeedRow.waitingForDevice
             } else {
                 row.at.map { relativeTime($0) }
             }
+        let hasTopicContext = row.topicContext.topicTitle?.isEmpty == false
 
         return Button {
-            toggle(target)
+            if case .chat(let chatId) = row.item {
+                model.selectWorkspaceTopic(botId: bot.id, chatId: chatId)
+                shell.closeLeftDrawer()
+            } else if let target {
+                toggle(target)
+            }
         } label: {
-            HStack(alignment: .center, spacing: Self.rowMarkGap) {
-                NeedGlyph(row: row)
-                    .frame(width: Self.rowMarkWidth)
-                Text(row.title)
-                    .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                    .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.84))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if let cornerText {
-                    Text(cornerText)
-                        .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
-                        .foregroundStyle(Theme.textFaint)
-                        .monospacedDigit()
-                        .fixedSize()
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: Self.rowMarkGap) {
+                    NeedGlyph(row: row)
+                        .frame(width: Self.rowMarkWidth)
+                    Text(row.title)
+                        .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
+                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.86))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let cornerText {
+                        Text(cornerText)
+                            .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+                            .foregroundStyle(Theme.textFaint)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                }
+                if hasTopicContext {
+                    TopicSourceTag(context: row.topicContext, fontSize: 11)
+                        .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
                 }
             }
             .padding(.horizontal, Self.rowHorizontalPad)
@@ -418,42 +449,85 @@ struct WorkspaceSidebarBoard: View {
         .accessibilityIdentifier("need-\(row.id)")
     }
 
-    // MARK: - Work card
+    // MARK: - Active Topics card (with shallow 2-level child spine)
 
-    private func workCard(
-        snapshot: WorkspaceWorkCardSnapshot,
+    private func topicsCard(
         bot: Bot,
+        data: any WorkspaceData,
+        topics: [BotSegment],
+        focusedChatId: String,
         activeTarget: RightDetailTarget?,
         isFocused: Bool
     ) -> some View {
-        let isCollapsed = collapsed.contains(.work)
+        let isCollapsed = collapsed.contains(.topics)
+        let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
+
+        // Legacy workspaces without `botSegments` rows still surface their primary chat.
+        let displayedTopics: [BotSegment] =
+            topics.isEmpty
+            ? [
+                BotSegment(
+                    id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
+                    openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
+            ]
+            : topics
 
         return VStack(alignment: .leading, spacing: 2) {
             cardHeader(
-                title: "Work",
-                card: .work,
+                title: "Topics",
+                card: .topics,
                 isFocused: isFocused,
                 isCollapsed: isCollapsed,
-                identifier: "board-work-header"
+                identifier: "board-topics-header"
             ) {
-                EmptyView()
+                Button {
+                    actions.run {
+                        _ = try await model.openWorkspaceTopic(botId: bot.id)
+                        shell.closeLeftDrawer()
+                    }
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .disabled(actions.busy)
+                .accessibilityLabel("New topic")
+                .accessibilityIdentifier("board-new-topic")
             }
 
             if !isCollapsed {
                 TimelineView(.everyMinute) { context in
                     let now = Int64(context.date.timeIntervalSince1970 * 1000)
+                    let tree = data.chatTree
                     VStack(alignment: .leading, spacing: 2) {
-                        ForEach(snapshot.live + snapshot.ended) { work in
-                            workRow(work, bot: bot, now: now, activeTarget: activeTarget)
+                        if let softCapHint {
+                            Text(softCapHint)
+                                .font(Theme.sans(11, relativeTo: .caption2))
+                                .foregroundStyle(Theme.textFaint)
+                                .lineLimit(2)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 4)
+                                .accessibilityIdentifier("board-topics-cap-hint")
                         }
-                        if let label = snapshot.toggleLabel {
-                            SidebarMoreRow(
-                                label: label,
-                                leadingInset: Self.textColumnInset + 4,
-                                identifier: snapshot.isExpanded ? "board-work-less" : "board-work-more"
-                            ) {
-                                toggleExpanded("work")
-                            }
+                        ForEach(displayedTopics) { segment in
+                            let activity = data.topicActivity(for: segment.chatId, tree: tree, now: now)
+                            let indicator = data.chat(id: segment.chatId).map { model.indicator(for: $0) } ?? .idle
+                            let children = data.topicSpineChildren(of: segment.chatId, tree: tree, now: now)
+                            topicRowWithSpine(
+                                segment: segment,
+                                bot: bot,
+                                data: data,
+                                activity: activity,
+                                indicator: indicator,
+                                children: children,
+                                isFocusedTopic: segment.chatId == focusedChatId,
+                                canArchive: !topics.isEmpty,
+                                now: now,
+                                activeTarget: activeTarget)
                         }
                     }
                     .padding(.bottom, 6)
@@ -463,68 +537,220 @@ struct WorkspaceSidebarBoard: View {
         .sidebarCardPlate(isFocused: isFocused)
     }
 
-    /// Desktop-parity Work row (`work.rs` `running_row` / `settled_row`):
-    /// step progress is integrated directly into `WorkMark`'s `ProgressRing`
-    /// spinner with a single quiet step line underneath when running.
-    private func workRow(
-        _ work: BotWork,
+    @ViewBuilder
+    private func topicRowWithSpine(
+        segment: BotSegment,
         bot: Bot,
+        data: any WorkspaceData,
+        activity: TopicActivity,
+        indicator: ChatIndicator,
+        children: [TopicSpineChild],
+        isFocusedTopic: Bool,
+        canArchive: Bool,
         now: Int64,
         activeTarget: RightDetailTarget?
     ) -> some View {
-        let target = RightDetailTarget.botPage(botId: bot.id, page: .workItem(work.id))
+        let wtLabel = worktreeChipLabel(segment.worktreePath)
+        let cornerTime: String? =
+            activity.status == .idle
+            ? relativeTime(activity.lastActivityAt > 0 ? activity.lastActivityAt : (segment.lastAt ?? segment.openedAt))
+            : nil
+
+        VStack(alignment: .leading, spacing: 1) {
+            Button {
+                model.selectWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
+                shell.closeLeftDrawer()
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .center, spacing: Self.rowMarkGap) {
+                        TopicLeadingMark(status: activity.status, indicator: indicator, isFocused: isFocusedTopic)
+                            .frame(width: Self.rowMarkWidth)
+                        Text(singleLine(segment.cardTitle))
+                            .font(
+                                Theme.sans(
+                                    12.5, weight: isFocusedTopic ? .semibold : .regular, relativeTo: .footnote)
+                            )
+                            .foregroundStyle(
+                                isFocusedTopic || activity.status == .unread ? Theme.text : Theme.text.opacity(0.86)
+                            )
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if let cornerTime {
+                            Text(cornerTime)
+                                .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+                                .foregroundStyle(Theme.textFaint)
+                                .monospacedDigit()
+                                .fixedSize()
+                        }
+                    }
+                    if let wtLabel {
+                        TopicWorktreeChip(label: wtLabel)
+                            .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
+                    }
+                }
+                .padding(.horizontal, Self.rowHorizontalPad)
+                .padding(.vertical, 6)
+                .background(
+                    isFocusedTopic ? Theme.text.opacity(0.08) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .padding(.horizontal, 4)
+            .contextMenu {
+                Button("Focus topic", systemImage: "bubble.left") {
+                    model.selectWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
+                    shell.closeLeftDrawer()
+                }
+                if canArchive {
+                    Divider()
+                    Button("Archive topic", systemImage: "archivebox") {
+                        actions.run {
+                            _ = try await model.archiveWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
+                        }
+                    }
+                }
+            }
+            .accessibilityAddTraits(isFocusedTopic ? .isSelected : [])
+            .accessibilityIdentifier("board-topic-\(segment.chatId)")
+
+            // Strictly shallow 2-level vertical hairline spine for live/unread
+            // `Work` and live topic-scoped `Routine` children only.
+            if !children.isEmpty {
+                HStack(alignment: .top, spacing: 0) {
+                    Rectangle()
+                        .fill(Theme.border.opacity(0.65))
+                        .frame(width: 1)
+                        .padding(.vertical, 4)
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(children, id: \.listId) { child in
+                            spineChildRow(
+                                child: child,
+                                bot: bot,
+                                data: data,
+                                now: now,
+                                activeTarget: activeTarget)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+                .padding(.leading, 19)
+                .padding(.trailing, 4)
+                .padding(.bottom, 2)
+            }
+        }
+    }
+
+    /// Tapping a 2-level spine child opens Right Detail Panel WITHOUT switching
+    /// the focused center Topic, and dispatches seen state for unread items.
+    private func spineChildRow(
+        child: TopicSpineChild,
+        bot: Bot,
+        data: any WorkspaceData,
+        now: Int64,
+        activeTarget: RightDetailTarget?
+    ) -> some View {
+        let target: RightDetailTarget =
+            switch child.kind {
+            case .work: .botPage(botId: bot.id, page: .workItem(child.id))
+            case .routine: .botPage(botId: bot.id, page: .routine(child.id))
+            }
         let isSelected = activeTarget == target
-        let cornerText: String =
-            if work.state == .running {
-                BotTime.span(now - (work.startedAt ?? work.createdAt))
-            } else if work.state == .proposed {
-                "waiting"
-            } else {
-                relativeTime(work.endedAt ?? work.createdAt)
+        let work = child.kind == .work ? data.work(id: child.id) : nil
+        let routine = child.kind == .routine ? data.routine(id: child.id) : nil
+        // Main-parity icon-only status: no status words or bright blue dots;
+        // finished unread Work shows green check / red X on the left and quiet
+        // relative time on the right; unread Routines use medium title + subtle
+        // 4.5 pt neutral dot beside the next schedule time.
+        let showRoutineUnread = child.kind == .routine && child.status == .unread
+        let note: String? =
+            switch child.kind {
+            case .work:
+                if let work {
+                    switch child.status {
+                    case .running:
+                        BotTime.span(now - (work.startedAt ?? work.createdAt))
+                    case .awaitingInput:
+                        relativeTime(work.createdAt)
+                    case .unread:
+                        relativeTime(work.endedAt ?? work.createdAt)
+                    case .waiting, .idle:
+                        nil
+                    }
+                } else {
+                    nil
+                }
+            case .routine:
+                if let routine {
+                    switch child.status {
+                    case .running:
+                        routine.lastRun.map { BotTime.span(now - $0.at) }
+                    case .awaitingInput:
+                        nil
+                    case .unread, .idle, .waiting:
+                        if case .next(let at) = BoardRoutineState(routine, now: now) {
+                            BotTime.next(at, now: now)
+                        } else {
+                            nil
+                        }
+                    }
+                } else {
+                    nil
+                }
             }
 
         return Button {
             toggle(target)
+            switch child.kind {
+            case .work:
+                if work?.isUnread == true {
+                    Task { try? await model.markBotWorkSeen(workId: child.id) }
+                }
+            case .routine:
+                if routine?.hasUnreadRun == true {
+                    Task { try? await model.markBotRoutineSeen(routineId: child.id) }
+                }
+            }
         } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .center, spacing: Self.rowMarkGap) {
-                    WorkMark(work: work)
-                        .frame(width: Self.rowMarkWidth)
-                    Text(singleLine(work.title))
-                        .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.84))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(cornerText)
-                        .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+            HStack(alignment: .center, spacing: 6) {
+                SpineChildMark(child: child, work: work, routine: routine)
+                    .frame(width: 14)
+                Text(singleLine(child.title))
+                    .font(
+                        Theme.sans(
+                            12, weight: isSelected || showRoutineUnread ? .medium : .regular, relativeTo: .caption)
+                    )
+                    .foregroundStyle(isSelected || showRoutineUnread ? Theme.text : Theme.textMuted)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if showRoutineUnread {
+                    UnreadDot()
+                }
+                if let note {
+                    Text(note)
+                        .font(Theme.sans(10, weight: .medium, relativeTo: .caption2))
                         .foregroundStyle(Theme.textFaint)
                         .monospacedDigit()
                         .fixedSize()
                 }
-                if work.state == .running {
-                    Text(work.phase == .stopping ? "Stopping…" : work.currentStepLine)
-                        .font(Theme.sans(11, relativeTo: .caption2))
-                        .foregroundStyle(Theme.textMuted.opacity(0.85))
-                        .lineLimit(1)
-                        .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
-                }
             }
-            .padding(.horizontal, Self.rowHorizontalPad)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
             .background(
                 isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
-        .padding(.horizontal, 4)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("board-work-\(work.id)")
+        .accessibilityIdentifier("board-spine-\(child.kind.rawValue)-\(child.id)")
     }
 
-    // MARK: - Routines card
+    // MARK: - Routines card (standing workspace routines only)
 
     private func routinesCard(
         bot: Bot,
@@ -537,14 +763,14 @@ struct WorkspaceSidebarBoard: View {
 
         return TimelineView(.everyMinute) { context in
             let now = Int64(context.date.timeIntervalSince1970 * 1000)
-            let routines = data.routinesInOrder(of: bot.id, now: now)
+            let routines = data.standingRoutines(of: bot.id)
             let slice = BoardShortList.slice(
                 routines,
                 shortLimit: BoardShortList.defaultShortLimit,
                 expanded: isExpanded
             ) { routine in
                 let state = BoardRoutineState(routine, now: now)
-                return state == .running || state == .starting
+                return state == .running || state == .starting || standingRoutineIsUnread(routine)
             }
 
             Group {
@@ -612,6 +838,7 @@ struct WorkspaceSidebarBoard: View {
         activeTarget: RightDetailTarget?
     ) -> some View {
         let state = BoardRoutineState(routine, now: now)
+        let unread = standingRoutineIsUnread(routine)
         let target = RightDetailTarget.botPage(botId: bot.id, page: .routine(routine.id))
         let isSelected = activeTarget == target
         let note =
@@ -623,15 +850,21 @@ struct WorkspaceSidebarBoard: View {
 
         return Button {
             toggle(target)
+            if unread {
+                Task { try? await model.markBotRoutineSeen(routineId: routine.id) }
+            }
         } label: {
             HStack(alignment: .center, spacing: Self.rowMarkGap) {
                 RoutineMark(routine: routine, state: state)
                     .frame(width: Self.rowMarkWidth)
                 Text(singleLine(routine.name))
-                    .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                    .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.86))
+                    .font(Theme.sans(12.5, weight: isSelected || unread ? .medium : .regular, relativeTo: .footnote))
+                    .foregroundStyle(isSelected || unread ? Theme.text : Theme.text.opacity(0.86))
                     .lineLimit(1)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                if unread {
+                    UnreadDot()
+                }
                 Text(note)
                     .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
                     .foregroundStyle(Theme.textFaint)
@@ -655,6 +888,12 @@ struct WorkspaceSidebarBoard: View {
                 actions.run { try await model.workspaceData().runRoutine(routineId: routine.id) }
             }
             .disabled(state.runBusy)
+            Button("Discuss in new topic", systemImage: "plus.bubble") {
+                actions.run {
+                    _ = try await model.openWorkspaceTopic(botId: bot.id, fromRoutineId: routine.id)
+                    shell.closeLeftDrawer()
+                }
+            }
             Button("Edit", systemImage: "pencil") {
                 shell.openRightDetail(.botPage(botId: bot.id, page: .routineForm(routineId: routine.id)))
             }
@@ -1016,6 +1255,144 @@ struct WorkspaceSidebarBoard: View {
         .padding(.horizontal, 4)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-connection-\(connection.id)")
+    }
+
+    // MARK: - History card (archived Topics + executed Work filter access)
+
+    private func historyCard(
+        bot: Bot,
+        data: any WorkspaceData,
+        archived: [BotSegment],
+        activeTarget: RightDetailTarget?,
+        isFocused: Bool
+    ) -> some View {
+        let isCollapsed = collapsed.contains(.history)
+        let isExpanded = expanded.contains("history")
+        let slice = BoardShortList.slice(
+            archived,
+            shortLimit: BoardShortList.defaultShortLimit,
+            expanded: isExpanded,
+            isLive: { _ in false })
+
+        return VStack(alignment: .leading, spacing: 2) {
+            cardHeader(
+                title: "History",
+                card: .history,
+                isFocused: isFocused,
+                isCollapsed: isCollapsed,
+                identifier: "board-history-header"
+            ) {
+                Button {
+                    toggle(.history(botId: bot.id))
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .accessibilityLabel("Search history and work")
+                .accessibilityIdentifier("board-history-search")
+            }
+
+            if !isCollapsed {
+                VStack(alignment: .leading, spacing: 2) {
+                    if archived.isEmpty {
+                        Button {
+                            toggle(.history(botId: bot.id))
+                        } label: {
+                            HStack(spacing: Self.rowMarkGap) {
+                                Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Theme.textFaint)
+                                    .frame(width: Self.rowMarkWidth)
+                                Text("Topics & work archive")
+                                    .font(Theme.sans(12, relativeTo: .caption))
+                                    .foregroundStyle(Theme.textMuted)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding(.horizontal, Self.rowHorizontalPad)
+                            .padding(.vertical, 5)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 4)
+                    } else {
+                        ForEach(slice.visible) { segment in
+                            archivedTopicRow(segment, bot: bot, data: data, activeTarget: activeTarget)
+                        }
+                        if let label = slice.toggleLabel {
+                            SidebarMoreRow(
+                                label: label,
+                                leadingInset: Self.textColumnInset + 4,
+                                identifier: isExpanded ? "board-history-less" : "board-history-more"
+                            ) {
+                                toggleExpanded("history")
+                            }
+                        }
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+        }
+        .sidebarCardPlate(isFocused: isFocused)
+    }
+
+    private func archivedTopicRow(
+        _ segment: BotSegment,
+        bot: Bot,
+        data: any WorkspaceData,
+        activeTarget: RightDetailTarget?
+    ) -> some View {
+        let target = RightDetailTarget.botPage(botId: bot.id, page: .topic(segment.id, entryId: nil))
+        let isSelected = activeTarget == target
+        let works = data.executedWorks(in: segment.chatId)
+        let dateLabel = TopicDates.card(at: segment.closedAt ?? segment.lastAt ?? segment.openedAt, now: nowMs())
+
+        return Button {
+            toggle(target)
+        } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .center, spacing: Self.rowMarkGap) {
+                    Image(systemName: "archivebox")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Theme.textFaint)
+                        .frame(width: Self.rowMarkWidth)
+                    Text(singleLine(segment.cardTitle))
+                        .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
+                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.82))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !dateLabel.isEmpty {
+                        Text(dateLabel)
+                            .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+                            .foregroundStyle(Theme.textFaint)
+                            .monospacedDigit()
+                            .fixedSize()
+                    }
+                }
+                if !works.isEmpty {
+                    Text(works.count == 1 ? "1 executed work" : "\(works.count) executed works")
+                        .font(Theme.sans(10.5, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textFaint)
+                        .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
+                }
+            }
+            .padding(.horizontal, Self.rowHorizontalPad)
+            .padding(.vertical, 5.5)
+            .background(
+                isSelected ? Theme.text.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .padding(.horizontal, 4)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("board-history-topic-\(segment.id)")
     }
 
     // MARK: - Card header & empty state

@@ -33,7 +33,7 @@ pub fn bot_env(workspace: &WorkspaceHost, chat: &Chat) -> Option<BotRunEnv> {
     let devices = workspace.read_devices().unwrap_or_default();
     let workspace_roots = bot
         .as_ref()
-        .map(|bot| work::workspace_roots(workspace, bot, marker))
+        .map(|bot| work::workspace_roots_for_chat(workspace, bot, marker, Some(&chat.id)))
         .unwrap_or_default();
     // The workspace's own chat opens with how it works (prompt.rs).
     let main = (marker.origin == BotOrigin::Owner && marker.is_main())

@@ -164,9 +164,12 @@ struct RoutineDraft: Equatable {
     var writeNotes = false
     var workDirectly = false
     var enabled = true
+    /// Preserved topic chat id for topic-scoped routines; nil = standing workspace routine.
+    var topicChatId: String?
 
     /// A new routine's form.
-    init(now: Date = Date(), calendar: Calendar = .current) {
+    init(topicChatId: String? = nil, now: Date = Date(), calendar: Calendar = .current) {
+        self.topicChatId = topicChatId
         schedule = ScheduleDraft(now: now, calendar: calendar)
     }
 
@@ -183,6 +186,7 @@ struct RoutineDraft: Equatable {
         writeNotes = routine.writeNotes
         workDirectly = routine.workDirectly
         enabled = routine.enabled
+        topicChatId = routine.topicChatId
     }
 
     var target: RoutineTarget {
@@ -217,7 +221,8 @@ struct RoutineDraft: Equatable {
             target: target, model: choice.model, thinking: choice.thinking, fast: choice.fast,
             schedule: schedule, enabled: enabled,
             writeNotes: writeNotes, workDirectly: workDirectly,
-            createdAt: existing?.createdAt ?? nowMs, updatedAt: nowMs)
+            createdAt: existing?.createdAt ?? nowMs, updatedAt: nowMs,
+            topicChatId: topicChatId, lastSeenRunAt: existing?.lastSeenRunAt)
         if let error = routine.validationError { return .failure(BotActionError(error)) }
         if routine.target.spaceId != nil && !bot.capabilities.coordinate {
             return .failure(BotActionError(Self.coordinateNote))

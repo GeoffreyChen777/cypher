@@ -628,7 +628,8 @@ impl Memory {
         Ok((answer, read))
     }
 
-    /// `delete` on a folder: every file in it, one write each.
+    /// `delete` on a folder: every file in it, one write each, serialized under
+    /// the per-workspace write mutex for `/workspace` stores.
     async fn delete_folder(
         &self,
         reader: &Reader,
@@ -642,6 +643,11 @@ impl Memory {
                 root.path
             )));
         }
+        let ws_lock = self.workspace_write_lock(&root.scope);
+        let _ws_held = match ws_lock {
+            Some(ref lock) => Some(lock.lock().await),
+            None => None,
+        };
         let prefix = format!("{folder}/");
         let paths: Vec<String> = self
             .read_files(root)?
@@ -655,7 +661,7 @@ impl Memory {
         let mut last = String::new();
         for path in &paths {
             let written = self
-                .write(reader, root, "delete", raw, |store| {
+                .write_with_workspace_held(reader, root, "delete", raw, |store| {
                     plan_command(store, "delete", path, raw)
                 })
                 .await?;

@@ -314,12 +314,17 @@ final class BotModelTests: XCTestCase {
             .topic(segmentId: "c2", prevSegmentId: nil, reason: .unknown))
         let bot = try decodeFixture(
             Bot.self,
-            #"{"id":"b","name":"A","hostDeviceId":"mac","chatId":"c","createdAt":1,"topics":{"idleMinutes":0}}"#)
-        XCTAssertEqual(bot.topics.idleMinutes, 0)
+            #"{"id":"b","name":"A","hostDeviceId":"mac","chatId":"c","createdAt":1,"topics":{"idleMinutes":4320}}"#)
+        XCTAssertEqual(bot.topics.idleMinutes, 4320)
+        XCTAssertFalse(bot.topics.isDefault)
         let plain = try decodeFixture(
             Bot.self, #"{"id":"b","name":"A","hostDeviceId":"mac","chatId":"c","createdAt":1}"#)
         XCTAssertEqual(plain.topics, TopicSettings())
+        XCTAssertEqual(plain.topics.idleMinutes, 0)
         XCTAssertTrue(plain.topics.isDefault)
+        XCTAssertEqual(TopicLimits.formatIdleChoice(0), "Off")
+        XCTAssertEqual(TopicLimits.formatIdleChoice(360), "6 h")
+        XCTAssertEqual(TopicLimits.formatIdleChoice(4320), "3 d")
         let records = try decodeFixture(
             BotRecords.self,
             #"{"segments":[{"id":"c1","botId":"b","chatId":"c1","seq":1,"openedAt":1}],"decisions":[]}"#)

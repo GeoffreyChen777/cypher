@@ -929,11 +929,19 @@ impl Shell {
                 )
                 .into_any_element(),
             ));
-        // ── Conversation: when the chat starts a new topic ────────────────
-        // (docs/design/workspace-segments.md §8.4; an existing workspace's
-        // own, since a new one starts on the default).
+        // ── Conversation: optional auto-archive of idle topics ────────────
+        // Parallel topics stay open by default (0 = Off); an existing
+        // workspace can opt into a longer idle period (or retain a legacy
+        // saved custom value until changed).
         let topics_box = dialog.bot_id.is_some().then(|| {
             let idle = dialog.topics.idle_minutes;
+            let mut choices: Vec<(u32, String)> = super::topics::IDLE_CHOICES
+                .iter()
+                .map(|&(minutes, label)| (minutes, label.to_string()))
+                .collect();
+            if !choices.iter().any(|(minutes, _)| *minutes == idle) {
+                choices.push((idle, super::topics::format_idle_choice(idle)));
+            }
             let pick = div()
                 .flex_none()
                 .p(px(2.0))
@@ -942,7 +950,7 @@ impl Shell {
                 .flex()
                 .flex_row()
                 .gap(px(2.0))
-                .children(super::topics::IDLE_CHOICES.iter().map(|&(minutes, label)| {
+                .children(choices.into_iter().map(|(minutes, label)| {
                     let on = minutes == idle;
                     div()
                         .id(SharedString::from(format!("bot-topic-idle-{minutes}")))
@@ -975,9 +983,10 @@ impl Shell {
                 .flex_col()
                 .child(plan_row(
                     true,
-                    "New topic after",
-                    "A quiet stretch after which the chat starts a new topic. Earlier topics \
-                     stay above it as summaries; long ones and /topic start one too.",
+                    "Auto-archive idle topics",
+                    "Idle topics stay open by default so you can pick up later. Choose a quiet \
+                     period to auto-archive inactive topics without live work or routines. Very \
+                     long topics still roll over with recent context.",
                     pick.into_any_element(),
                 ))
         });

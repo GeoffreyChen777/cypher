@@ -2450,6 +2450,7 @@ fn a_cut_plans_page_shows_the_preview_until_its_body_arrives(cx: &mut gpui::Test
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     state.update(vcx, |s, cx| {
         s.connection = ConnectionStatus::Ready;
@@ -2667,6 +2668,7 @@ fn needs_you_counts_records_and_worker_questions_across_bots() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     let records = cypher_proto::BotRecords {
         work: vec![
@@ -3073,13 +3075,30 @@ fn the_workspace_chat_has_a_dock_and_a_terminal(cx: &mut gpui::TestAppContext) {
 #[gpui::test]
 fn the_dock_and_the_detail_panel_take_turns_on_the_right(cx: &mut gpui::TestAppContext) {
     let (shell, vcx, sid) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    state.update(vcx, |s, cx| {
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![parallel_work(
+                "w1",
+                "bob-chat",
+                "Plan one",
+                cypher_proto::WorkState::Done,
+                Some(1_000),
+                Some(1_000),
+            )],
+            ..Default::default()
+        });
+        cx.notify();
+    });
     shell.update(vcx, |shell, cx| shell.open_panel(PanelItem::NeedsYou, cx));
     assert_eq!(board_side(&shell, sid, vcx), (false, true));
     // The dock opening shuts the panel…
     shell.update(vcx, |shell, cx| shell.toggle_dock(sid, cx));
     assert_eq!(board_side(&shell, sid, vcx), (true, false));
-    // …and the panel opening shuts the dock.
-    shell.update(vcx, |shell, cx| shell.open_panel(PanelItem::Activity, cx));
+    // …and a right-column companion panel opening shuts the dock.
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w1".into()), cx)
+    });
     assert_eq!(board_side(&shell, sid, vcx), (false, true));
     // The rail's side panel button: shut what is open, then reopen it.
     shell.update(vcx, |shell, cx| shell.toggle_board_side(sid, cx));
@@ -3087,7 +3106,7 @@ fn the_dock_and_the_detail_panel_take_turns_on_the_right(cx: &mut gpui::TestAppC
     shell.update(vcx, |shell, cx| shell.toggle_board_side(sid, cx));
     assert_eq!(board_side(&shell, sid, vcx), (false, true));
     shell.read_with(vcx, |shell, _| {
-        assert_eq!(shell.board.panel, Some(PanelItem::Activity));
+        assert_eq!(shell.board.panel, Some(PanelItem::WorkItem("w1".into())));
     });
     // A file reference opens Files in the dock, and the panel shuts.
     open_link(&shell, sid, "/src/web/app/page.tsx:12", vcx);
@@ -3919,6 +3938,97 @@ fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {
         calls.contains(&("send".to_string(), serde_json::json!("/topic"))),
         "{calls:?}"
     );
+}
+
+/// The Workspace toolbar lives in the sidebar header beside New workspace (`+`),
+/// folds into `…` when narrow and unfolds as the sidebar widens, and the Topic
+/// card header's New topic button stays vertically aligned with the floating
+/// rail's Side panel button.
+#[gpui::test]
+fn sidebar_workspace_toolbar_folds_by_width_and_aligns_new_topic_with_rail(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (shell, vcx, sid) = workspace_board(cx);
+    // 1. Vertical alignment: New topic in the Topic card header matches the
+    //    floating rail's Side panel button centerline (0.0px offset).
+    let new_topic = vcx
+        .debug_bounds("bot-header-new-topic")
+        .expect("the primary topic header's New topic button");
+    let rail_dock_id: &'static str = Box::leak(format!("rail-dock-{sid}").into_boxed_str());
+    let rail_dock = vcx
+        .debug_bounds(rail_dock_id)
+        .expect("the primary topic rail's Side panel button");
+    let delta_y = (f32::from(new_topic.center().y) - f32::from(rail_dock.center().y)).abs();
+    assert!(
+        delta_y <= 0.5,
+        "new topic ({:?}) and rail side panel ({:?}) centerlines should align (delta={delta_y})",
+        new_topic.center().y,
+        rail_dock.center().y,
+    );
+
+    // 2. At default sidebar width (256px), all 6 toolbar actions fold into `…`,
+    //    and redundant bottom sidebar History / Decisions / Memory rows are gone.
+    assert!(vcx.debug_bounds("bot-base-history").is_none());
+    assert!(vcx.debug_bounds("bot-base-decisions").is_none());
+    assert!(vcx.debug_bounds("bot-base-memory").is_none());
+    let more = vcx
+        .debug_bounds("bot-toolbar-more")
+        .expect("overflow menu trigger at default sidebar width");
+    assert!(vcx.debug_bounds("bot-header-history").is_none());
+    vcx.simulate_click(more.center(), Default::default());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-toolbar-menu").is_some());
+    let history_item = vcx
+        .debug_bounds("bot-toolbar-menu-history")
+        .expect("History item inside overflow menu");
+    assert!(vcx.debug_bounds("bot-toolbar-menu-settings").is_some());
+    vcx.simulate_click(history_item.center(), Default::default());
+    vcx.run_until_parked();
+    assert!(
+        shell.read_with(vcx, |shell, _| matches!(
+            shell.board.panel,
+            Some(super::bots::PanelItem::History)
+        )),
+        "clicking History in the overflow menu should open the History sheet"
+    );
+
+    // 3. Intermediate width (330px): first two unfold inline without squeezing
+    //    the workspace tag, while the remaining four stay in `…`.
+    shell.update(vcx, |shell, cx| {
+        shell.close_panel(cx);
+        shell.settings.sidebar_width = 330.0;
+        shell.motion.sidebar_tween = None;
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-header-history").is_some());
+    assert!(vcx.debug_bounds("bot-header-decisions").is_some());
+    assert!(vcx.debug_bounds("bot-header-settings").is_none());
+    assert!(vcx.debug_bounds("bot-toolbar-more").is_some());
+
+    // 4. Max sidebar width (400px): four views unfold inline while Pause and
+    //    Settings stay cleanly in `…` so the workspace tag never truncates.
+    shell.update(vcx, |shell, cx| {
+        shell.settings.sidebar_width = crate::prefs::SIDEBAR_MAX;
+        shell.motion.sidebar_tween = None;
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    for id in [
+        "bot-header-history",
+        "bot-header-decisions",
+        "bot-header-memory",
+        "bot-header-activity",
+        "bot-toolbar-more",
+    ] {
+        assert!(
+            vcx.debug_bounds(id).is_some(),
+            "expected {id} at SIDEBAR_MAX"
+        );
+    }
+    assert!(vcx.debug_bounds("bot-header-settings").is_none());
 }
 
 /// A workspace routine's question answered in its Needs you card, whatever
@@ -4948,4 +5058,1119 @@ fn bot_migration_rpc_handles_offline_refusal_and_completes_takeover(cx: &mut gpu
             })
         )
     );
+}
+
+// ---- Parallel Topics Step 3: two-zone sidebar, 2-level spine, detail routing, busy composer ----
+
+fn parallel_segment(
+    id: &str,
+    seq: u32,
+    state: &str,
+    title: &str,
+    worktree_path: Option<&str>,
+) -> cypher_proto::BotSegment {
+    let mut val = serde_json::json!({
+        "id": id,
+        "botId": "bob",
+        "chatId": id,
+        "seq": seq,
+        "state": state,
+        "reason": "owner",
+        "openedAt": 1_764_230_400_000_i64 + i64::from(seq) * 1_000,
+        "title": title,
+    });
+    if let Some(wt) = worktree_path {
+        val["worktreePath"] = serde_json::json!(wt);
+    }
+    serde_json::from_value(val).unwrap()
+}
+
+fn parallel_work(
+    id: &str,
+    chat_id: &str,
+    title: &str,
+    state: cypher_proto::WorkState,
+    ended_at: Option<i64>,
+    last_seen_at: Option<i64>,
+) -> cypher_proto::BotWork {
+    cypher_proto::BotWork {
+        id: id.into(),
+        bot_id: "bob".into(),
+        chat_id: chat_id.into(),
+        title: title.into(),
+        state,
+        ended_at,
+        last_seen_at,
+        ..crate::test_fixtures::bot_work(id, "bob")
+    }
+}
+
+fn parallel_routine(
+    id: &str,
+    name: &str,
+    topic_chat_id: Option<&str>,
+    unread_done_at: Option<i64>,
+) -> cypher_proto::BotRoutine {
+    let mut routine = crate::test_fixtures::bot_routine(id, "bob");
+    routine.name = name.into();
+    routine.topic_chat_id = topic_chat_id.map(str::to_string);
+    if let Some(at) = unread_done_at {
+        routine.last_run = Some(cypher_proto::RunRecord {
+            at,
+            ended_at: Some(at + 1_000),
+            outcome: cypher_proto::RunOutcome::Done,
+            chat_id: None,
+            summary: Some("All checks green.".into()),
+            manual: false,
+        });
+        routine.last_seen_run_at = None;
+    }
+    routine
+}
+
+/// Pure two-zone sidebar projection: Upper Zone (aggregated `Needs you` +
+/// `Topics` + shallow 2-level child spine with live/unread `Work` and scoped
+/// `Routine`, collapsing completed & seen `Work`) vs Lower Zone (standing
+/// `Routines` never duplicating scoped ones, `Projects`, `Connections`).
+#[test]
+fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
+    use cypher_proto::{BotConnection, PeerBot, SpineChildKind, WorkState};
+    let now = Utc::now();
+    let mut state = AppState::new();
+    let mut bob = test_bot("bob");
+    bob.chat_id = "t1".into();
+    bob.scope = cypher_proto::BotScope {
+        projects: cypher_proto::ProjectGrant::All,
+        ..Default::default()
+    };
+    state.apply_bots(vec![bob.clone()]);
+    state.apply_spaces(vec![cypher_proto::Space {
+        id: "sp-1".into(),
+        name: Some("Core".into()),
+        ..crate::test_fixtures::space()
+    }]);
+    state.apply_chats(vec![
+        topic_chat("t0", true),
+        topic_chat("t1", false),
+        topic_chat("t2", false),
+    ]);
+
+    let w_live = parallel_work(
+        "w-live",
+        "t1",
+        "Live refactor",
+        WorkState::Running,
+        None,
+        None,
+    );
+    let w_unread = parallel_work(
+        "w-unread",
+        "t1",
+        "Just finished audit",
+        WorkState::Done,
+        Some(5_000),
+        None,
+    );
+    let w_seen = parallel_work(
+        "w-seen",
+        "t1",
+        "Old seen plan",
+        WorkState::Done,
+        Some(4_000),
+        Some(4_000),
+    );
+    let w_plan = parallel_work(
+        "w-plan",
+        "t2",
+        "Proposed migration",
+        WorkState::Proposed,
+        None,
+        None,
+    );
+    let r_scoped = parallel_routine("r-scoped", "Watch CI", Some("t1"), None);
+    let r_standing = parallel_routine("r-standing", "Morning brief", None, Some(6_000));
+    let conn = BotConnection {
+        id: "conn-1".into(),
+        bot_id: "bob".into(),
+        peer: PeerBot {
+            room_id: "peer-room".into(),
+            name: "Ops".into(),
+            owner_name: "Dana".into(),
+            owner_avatar_url: None,
+        },
+        reply_mode: cypher_proto::ReplyMode::Auto,
+        scope: None,
+        created_at: 1_000,
+        last_exchange_at: None,
+        revoke_requested_at: None,
+        revoked_at: None,
+        thread_chat_id: None,
+    };
+
+    state.apply_bot_records(cypher_proto::BotRecords {
+        segments: vec![
+            parallel_segment("t0", 1, "closed", "Archived topic", None),
+            parallel_segment("t1", 2, "open", "Auth work", Some("/tmp/wt/auth-fix")),
+            parallel_segment("t2", 3, "open", "Billing", None),
+        ],
+        work: vec![w_live, w_unread.clone(), w_seen, w_plan],
+        routines: vec![r_scoped, r_standing],
+        connections: vec![conn],
+        ..Default::default()
+    });
+
+    let proj = bots::project_two_zone_sidebar(&state, &bob, "t1", None, now);
+
+    // Upper Zone: open topics only (no archived t0), distinct palette colours,
+    // worktree chip extracted, 2-level spine shows live/unread work + scoped routine
+    // and excludes completed & seen work.
+    let topic_ids: Vec<&str> = proj
+        .open_topics
+        .iter()
+        .map(|t| t.chat_id.as_str())
+        .collect();
+    assert_eq!(topic_ids.len(), 2);
+    assert!(topic_ids.contains(&"t1") && topic_ids.contains(&"t2"));
+    let t1 = proj.open_topics.iter().find(|t| t.chat_id == "t1").unwrap();
+    let t2 = proj.open_topics.iter().find(|t| t.chat_id == "t2").unwrap();
+    assert_ne!(t1.colour_index, t2.colour_index);
+    assert_eq!(t1.worktree_label.as_deref(), Some("auth-fix"));
+    let t1_children: Vec<(SpineChildKind, &str)> = t1
+        .children
+        .iter()
+        .map(|c| (c.kind, c.id.as_str()))
+        .collect();
+    assert_eq!(
+        t1_children,
+        vec![
+            (SpineChildKind::Work, "w-live"),
+            (SpineChildKind::Work, "w-unread"),
+            (SpineChildKind::Routine, "r-scoped"),
+        ]
+    );
+
+    // Aggregated Needs you carries t2's source topic context & colour index.
+    assert_eq!(proj.needs.len(), 1);
+    assert_eq!(proj.needs[0].topic.topic_chat_id.as_deref(), Some("t2"));
+    assert_eq!(proj.needs[0].topic.topic_title.as_deref(), Some("Billing"));
+    assert_eq!(
+        proj.needs[0].topic.topic_colour_index,
+        Some(t2.colour_index)
+    );
+
+    // Lower Zone: ONLY standing routines (never duplicating r-scoped), Projects, Connections.
+    let standing_ids: Vec<&str> = proj
+        .standing_routines
+        .iter()
+        .map(|r| r.id.as_str())
+        .collect();
+    assert_eq!(standing_ids, vec!["r-standing"]);
+    assert!(cypher_proto::standing_routine_is_unread(
+        &proj.standing_routines[0]
+    ));
+    assert_eq!(proj.project_ids, vec!["sp-1".to_string()]);
+    assert_eq!(proj.connection_ids, vec!["conn-1".to_string()]);
+
+    // Marking w-unread as seen collapses it off t1's spine while w-live and r-scoped stay.
+    let mut records = state.bot_records.clone();
+    records
+        .work
+        .iter_mut()
+        .find(|w| w.id == "w-unread")
+        .unwrap()
+        .last_seen_at = Some(5_000);
+    state.apply_bot_records(records);
+    let proj_after = bots::project_two_zone_sidebar(&state, &bob, "t1", None, now);
+    let t1_after = proj_after
+        .open_topics
+        .iter()
+        .find(|t| t.chat_id == "t1")
+        .unwrap();
+    let t1_after_ids: Vec<&str> = t1_after.children.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(t1_after_ids, vec!["w-live", "r-scoped"]);
+}
+
+/// Clicking a child Work or scoped Routine on ANOTHER Topic's spine opens its
+/// detail in the Right Detail Panel WITHOUT switching the focused center Topic,
+/// and dispatches `markBotWorkSeen` for finished unread Work.
+#[gpui::test]
+fn clicking_spine_child_opens_detail_without_switching_focused_topic(
+    cx: &mut gpui::TestAppContext,
+) {
+    use bots::PanelItem;
+    use cypher_proto::WorkState;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic One", None),
+                parallel_segment("t2", 2, "open", "Topic Two", None),
+            ],
+            work: vec![parallel_work(
+                "w-t2",
+                "t2",
+                "Finished T2 plan",
+                WorkState::Done,
+                Some(9_000),
+                None,
+            )],
+            routines: vec![parallel_routine("r-t2", "T2 watcher", Some("t2"), None)],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t1"));
+    assert!(vcx.debug_bounds("bot-zone-div").is_some());
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    assert!(vcx.debug_bounds("bot-topic-t2").is_some());
+
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+
+    // Click child Work under non-focused Topic t2.
+    let work_bounds = vcx
+        .debug_bounds("bot-spine-work-w-t2")
+        .expect("t2's unread work on its spine");
+    vcx.simulate_click(work_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::WorkItem("w-t2".into()))
+    );
+    assert_eq!(
+        board_chat(&shell, vcx).as_deref(),
+        Some("t1"),
+        "clicking a child Work must NOT switch the focused center Topic"
+    );
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls.contains(&(
+            methods::MUTATE.to_string(),
+            serde_json::json!({ "op": "markBotWorkSeen", "workId": "w-t2" })
+        )),
+        "finished unread Work must dispatch markBotWorkSeen: {calls:?}"
+    );
+
+    // Click child scoped Routine under non-focused Topic t2.
+    let routine_bounds = vcx
+        .debug_bounds("bot-spine-routine-r-t2")
+        .expect("t2's scoped routine on its spine");
+    vcx.simulate_click(routine_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::Routine("r-t2".into()))
+    );
+    assert_eq!(
+        board_chat(&shell, vcx).as_deref(),
+        Some("t1"),
+        "clicking a child scoped Routine must NOT switch the focused center Topic"
+    );
+}
+
+/// Standing routine in Lower Zone shows an unread dot, dispatches
+/// `markBotRoutineSeen` on open, and offers "Discuss in new topic" sending
+/// `OpenWorkspaceTopic` with `fromRoutineId`.
+#[gpui::test]
+fn standing_routine_clears_unread_and_discuss_in_new_topic_sends_from_routine_id(
+    cx: &mut gpui::TestAppContext,
+) {
+    use bots::PanelItem;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![parallel_segment("bob-chat", 1, "open", "Main", None)],
+            routines: vec![parallel_routine(
+                "r-stand",
+                "Daily digest",
+                None,
+                Some(12_000),
+            )],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-job-unread-r-stand").is_some(),
+        "unread indicator dot renders on standing routine"
+    );
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+
+    let row_bounds = vcx
+        .debug_bounds("bot-job-r-stand")
+        .expect("standing routine row in Lower Zone");
+    vcx.simulate_click(row_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    shell.update(vcx, |shell, _| shell.settle_panel_for_test());
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        shell.read_with(vcx, |shell, _| shell.board.panel.clone()),
+        Some(PanelItem::Routine("r-stand".into()))
+    );
+    let open_calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        open_calls.contains(&(
+            methods::MUTATE.to_string(),
+            serde_json::json!({ "op": "markBotRoutineSeen", "routineId": "r-stand" })
+        )),
+        "opening an unread standing routine must dispatch markBotRoutineSeen: {open_calls:?}"
+    );
+
+    // Click "Discuss in new topic" in the standing routine detail panel.
+    let discuss_bounds = vcx
+        .debug_bounds("bot-routine-discuss")
+        .expect("Discuss in new topic button on standing routine detail");
+    vcx.simulate_click(discuss_bounds.center(), Default::default());
+    vcx.run_until_parked();
+
+    let discuss_calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let open_topic = discuss_calls
+        .iter()
+        .find(|(m, _)| m == methods::OPEN_WORKSPACE_TOPIC)
+        .expect("OpenWorkspaceTopic call");
+    assert_eq!(open_topic.1["botId"], "bob");
+    assert_eq!(open_topic.1["fromRoutineId"], "r-stand");
+}
+
+/// Archiving a Topic dispatches `ArchiveWorkspaceTopic`, and when the topic
+/// closes and promotes its scoped routine, the routine moves cleanly from the
+/// Topic's 2-level spine into Lower Zone `Routines`.
+#[gpui::test]
+fn archive_topic_promotes_scoped_routine_from_spine_to_lower_zone(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Primary", None),
+                parallel_segment("t2", 2, "open", "Release watch", None),
+            ],
+            routines: vec![parallel_routine(
+                "r-promo",
+                "Check deploy",
+                Some("t2"),
+                None,
+            )],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Before archiving: r-promo lives ONLY on t2's spine, NOT in Lower Zone Routines.
+    assert!(vcx.debug_bounds("bot-spine-routine-r-promo").is_some());
+    assert!(vcx.debug_bounds("bot-job-r-promo").is_none());
+
+    shell.update(vcx, |shell, cx| {
+        shell.board_calls_for_test();
+        shell.archive_workspace_topic_ui("bob", "t2", cx);
+    });
+    vcx.run_until_parked();
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let archive = calls
+        .iter()
+        .find(|(m, _)| m == methods::ARCHIVE_WORKSPACE_TOPIC)
+        .expect("ArchiveWorkspaceTopic call");
+    assert_eq!(archive.1["botId"], "bob");
+    assert_eq!(archive.1["chatId"], "t2");
+
+    // Host closes t2 and promotes r-promo (`topic_chat_id` cleared).
+    state.update(vcx, |s, cx| {
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", true),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Primary", None),
+                parallel_segment("t2", 2, "closed", "Release watch", None),
+            ],
+            routines: vec![parallel_routine("r-promo", "Check deploy", None, None)],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-spine-routine-r-promo").is_none(),
+        "archived topic spine is gone"
+    );
+    assert!(
+        vcx.debug_bounds("bot-job-r-promo").is_some(),
+        "promoted routine now lives in Lower Zone Routines"
+    );
+}
+
+/// Instant Topic switching preserves per-Topic draft text via `kept.rs` and
+/// dispatches `FocusWorkspaceTopic` so `Bot.chatId` stays synced.
+#[gpui::test]
+fn switching_open_topics_preserves_per_topic_drafts_and_syncs_focus(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic One", None),
+                parallel_segment("t2", 2, "open", "Topic Two", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let c1 = shell.read_with(vcx, |s, _| {
+        s.tiles.slots[&s.board.slot.unwrap()].composer.clone()
+    });
+    c1.update(vcx, |c, cx| c.seed_draft("t1", "draft in t1".into(), cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+
+    // Click Topic Two in sidebar.
+    let t2_bounds = vcx.debug_bounds("bot-topic-t2").expect("topic t2 row");
+    vcx.simulate_click(t2_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t2"));
+    let focus_calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let focus = focus_calls
+        .iter()
+        .find(|(m, _)| m == methods::FOCUS_WORKSPACE_TOPIC)
+        .expect("FocusWorkspaceTopic call");
+    assert_eq!(focus.1["botId"], "bob");
+    assert_eq!(focus.1["chatId"], "t2");
+
+    let c2 = shell.read_with(vcx, |s, _| {
+        s.tiles.slots[&s.board.slot.unwrap()].composer.clone()
+    });
+    assert_eq!(
+        c2.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "",
+        "switching between open topics must not overwrite t2's draft with t1's"
+    );
+    c2.update(vcx, |c, cx| c.seed_draft("t2", "draft in t2".into(), cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Switch back to Topic One: its slot came straight from kept.rs with draft intact.
+    let t1_bounds = vcx.debug_bounds("bot-topic-t1").expect("topic t1 row");
+    vcx.simulate_click(t1_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t1"));
+    let c1_back = shell.read_with(vcx, |s, _| {
+        s.tiles.slots[&s.board.slot.unwrap()].composer.clone()
+    });
+    assert_eq!(
+        c1_back.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "draft in t1"
+    );
+}
+
+/// While the focused Topic is `Working`, the composer renders a quiet 1-click
+/// "New topic" button: clicking with a non-empty draft sends it as
+/// `OpenWorkspaceTopicRequest.prompt` and clears the old draft; clicking while
+/// empty opens a fresh empty Topic.
+#[gpui::test]
+fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, sid) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    // Idle topic: busy "New topic" button is NOT shown.
+    assert!(vcx.debug_bounds("composer-new-topic").is_none());
+
+    // Mark focused topic `bob-chat` as actively Running (`Working`).
+    state.update(vcx, |s, cx| {
+        s.apply_sessions(vec![cypher_proto::Session {
+            chat_id: "bob-chat".into(),
+            status: cypher_proto::SessionStatus::Working,
+            started_at: Some(Utc::now()),
+            updated_at: Utc::now(),
+            ..crate::test_fixtures::session()
+        }]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let composer = shell.read_with(vcx, |s, _| s.tiles.slots[&sid].composer.clone());
+    composer.update(vcx, |c, cx| {
+        c.seed_draft("bob-chat", "investigate flaky CI".into(), cx)
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+        shell.board.call_replies.push_back(Ok(serde_json::json!({
+            "segmentId": "seg-new-1",
+            "chatId": "t-new-1",
+            "seq": 2,
+            "colourIndex": 1,
+            "openCount": 2
+        })));
+    });
+
+    let btn = vcx
+        .debug_bounds("composer-new-topic")
+        .expect("quiet New topic button in busy composer");
+    assert!(
+        (f32::from(btn.size.height) - 28.0).abs() <= 0.5,
+        "New topic hugging button height ({:?}) should match the 28px send circle",
+        btn.size.height
+    );
+    vcx.simulate_click(btn.center(), Default::default());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "",
+        "old draft is cleared when handed off to a new parallel topic"
+    );
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let call_with_prompt = calls
+        .iter()
+        .find(|(m, _)| m == methods::OPEN_WORKSPACE_TOPIC)
+        .expect("OpenWorkspaceTopic call with draft prompt");
+    assert_eq!(call_with_prompt.1["botId"], "bob");
+    assert_eq!(call_with_prompt.1["prompt"], "investigate flaky CI");
+
+    // Pressing Cmd+Enter (Ctrl+Enter on non-macOS) inside the focused composer
+    // triggers the same New topic handoff with the current draft.
+    shell.update(vcx, |shell, cx| {
+        shell.focus_workspace_topic_ui("bob", "bob-chat", cx);
+        shell.board_calls_for_test();
+        shell.board.call_replies.push_back(Ok(serde_json::json!({
+            "segmentId": "seg-new-kbd",
+            "chatId": "t-new-kbd",
+            "seq": 3,
+            "colourIndex": 2,
+            "openCount": 3
+        })));
+    });
+    composer.update(vcx, |c, cx| {
+        c.seed_draft("bob-chat", "via cmd enter".into(), cx)
+    });
+    vcx.update(|window, cx| {
+        composer.focus_handle(cx).focus(window, cx);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "",
+        "Cmd+Enter clears the draft after handing off to a new topic"
+    );
+    let calls_kbd = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let call_kbd = calls_kbd
+        .iter()
+        .find(|(m, _)| m == methods::OPEN_WORKSPACE_TOPIC)
+        .expect("OpenWorkspaceTopic call from Cmd+Enter");
+    assert_eq!(call_kbd.1["botId"], "bob");
+    assert_eq!(call_kbd.1["prompt"], "via cmd enter");
+
+    // Clicking again while focused on a working topic with an empty draft opens
+    // a fresh empty Topic (no prompt field).
+    shell.update(vcx, |shell, cx| {
+        shell.focus_workspace_topic_ui("bob", "bob-chat", cx);
+        shell.board_calls_for_test();
+        shell.board.call_replies.push_back(Ok(serde_json::json!({
+            "segmentId": "seg-new-2",
+            "chatId": "t-new-2",
+            "seq": 4,
+            "colourIndex": 3,
+            "openCount": 4
+        })));
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let btn_empty = vcx
+        .debug_bounds("composer-new-topic")
+        .expect("New topic button still shown while working");
+    vcx.simulate_click(btn_empty.center(), Default::default());
+    vcx.run_until_parked();
+
+    let calls2 = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    let call_empty = calls2
+        .iter()
+        .find(|(m, _)| m == methods::OPEN_WORKSPACE_TOPIC)
+        .expect("OpenWorkspaceTopic call without prompt");
+    assert_eq!(call_empty.1["botId"], "bob");
+    assert!(call_empty.1.get("prompt").is_none());
+}
+
+/// History panel's archived topics and cross-topic `Work` filter keep past
+/// plans browsable after completed & seen Work collapses off Topic spines.
+#[test]
+fn history_lists_archived_topics_and_filters_work_across_topics() {
+    use cypher_proto::WorkState;
+    let segments = vec![
+        parallel_segment("t1", 1, "closed", "Release prep", None),
+        parallel_segment("t2", 2, "open", "Billing", None),
+        parallel_segment("t3", 3, "closed", "Docs audit", None),
+    ];
+    let archived: Vec<&str> = bots::history::archived_topics(&segments, "bob")
+        .into_iter()
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(archived, vec!["t3", "t1"]);
+
+    let works = vec![
+        parallel_work(
+            "w1",
+            "t1",
+            "Cut release tag",
+            WorkState::Done,
+            Some(100),
+            Some(100),
+        ),
+        parallel_work(
+            "w2",
+            "t2",
+            "Fix Stripe webhook",
+            WorkState::Running,
+            None,
+            None,
+        ),
+        parallel_work(
+            "w3",
+            "t3",
+            "Refresh README",
+            WorkState::Done,
+            Some(200),
+            Some(200),
+        ),
+    ];
+    let all: Vec<&str> = bots::history::filter_history_work(&works, &segments, "bob", "")
+        .into_iter()
+        .map(|w| w.id.as_str())
+        .collect();
+    assert_eq!(all.len(), 3);
+    let filtered: Vec<&str> =
+        bots::history::filter_history_work(&works, &segments, "bob", "billing")
+            .into_iter()
+            .map(|w| w.id.as_str())
+            .collect();
+    assert_eq!(filtered, vec!["w2"]);
+}
+
+/// Clicking the Topics sidebar header collapses and expands the section, the
+/// header never draws a count badge even at 5+ topics, and the new-topic action
+/// is an icon-only `+` button that opens a parallel topic without toggling fold.
+#[gpui::test]
+fn topics_header_collapses_has_no_count_and_icon_only_new_button(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+            topic_chat("t4", false),
+            topic_chat("t5", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic 1", None),
+                parallel_segment("t2", 2, "open", "Topic 2", None),
+                parallel_segment("t3", 3, "open", "Topic 3", None),
+                parallel_segment("t4", 4, "open", "Topic 4", None),
+                parallel_segment("t5", 5, "open", "Topic 5", None),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-topics-cap-hint").is_none(),
+        "Topics header must not show a count badge"
+    );
+    let new_bounds = vcx
+        .debug_bounds("bot-topics-new")
+        .expect("icon-only '+' button on Topics header");
+    assert!(
+        new_bounds.size.width <= gpui::px(26.0),
+        "new-topic button should be icon-only, got width {:?}",
+        new_bounds.size.width
+    );
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+
+    // Clicking the '+' button dispatches OpenWorkspaceTopic without collapsing.
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+    vcx.simulate_click(new_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls
+            .iter()
+            .any(|(method, _)| method == cypher_rpc::methods::OPEN_WORKSPACE_TOPIC),
+        "clicking '+' should invoke OpenWorkspaceTopic: {calls:?}"
+    );
+
+    // Clicking the Topics header folds the topic rows away; clicking again restores them.
+    let header_bounds = vcx
+        .debug_bounds("bot-topics-header")
+        .expect("collapsible Topics header");
+    let title_point = gpui::point(
+        header_bounds.origin.x + gpui::px(24.0),
+        header_bounds.center().y,
+    );
+    vcx.simulate_click(title_point, Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("bot-topic-t1").is_none(),
+        "Topics rows should collapse when clicking the Topics header"
+    );
+
+    vcx.simulate_click(title_point, Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("bot-topic-t1").is_some(),
+        "Topics rows should expand again when clicking the Topics header"
+    );
+}
+
+/// Beside Topic, Detail Panel, and Chat Dock share one single right auxiliary
+/// slot: opening a Detail Panel or Chat Dock parks the Beside Topic (keeping
+/// its live slot and composer draft intact) and restores it when closed;
+/// opening a Beside Topic shuts an open Detail Panel; and clicking a non-focused
+/// source-topic link in a Detail Panel header switches the left column cleanly.
+#[gpui::test]
+fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use cypher_proto::WorkState;
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", "Topic One", None),
+                parallel_segment("t2", 2, "open", "Topic Two", None),
+                parallel_segment("t3", 3, "open", "Topic Three", None),
+            ],
+            work: vec![parallel_work(
+                "w-t3",
+                "t3",
+                "Audit cache",
+                WorkState::Done,
+                Some(9_000),
+                None,
+            )],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let sid = shell.read_with(vcx, |s, _| s.board.slot.unwrap());
+
+    // 1. Open Topic Two beside Topic One, and type an unsent draft in Topic Two.
+    shell.update(vcx, |shell, cx| {
+        shell.open_topic_beside("bob", "t2", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    let beside_composer = shell.read_with(vcx, |s, _| {
+        s.tiles.slots[&s.board.beside_slot.unwrap()]
+            .composer
+            .clone()
+    });
+    beside_composer.update(vcx, |c, cx| {
+        c.seed_draft("t2", "unsent beside draft".into(), cx)
+    });
+
+    // 2. Opening a Detail Panel parks Topic Two instead of showing 3 canvas panes.
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w-t3".into()), cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("botboard-beside").is_none(),
+        "Beside Topic must not stay visible alongside the Detail Panel"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-t3".into())));
+        assert_eq!(s.board.beside_topic, None);
+        assert_eq!(s.board.beside_parked.as_deref(), Some("t2"));
+    });
+
+    // 3. The Detail Panel's source-topic link for non-focused Topic Three
+    //    switches the left primary column to Topic Three while keeping the panel open.
+    let src_bounds = vcx
+        .debug_bounds("bot-work-source-topic-w-t3")
+        .expect("clickable source-topic link for non-focused Topic Three");
+    vcx.simulate_click(src_bounds.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t3"));
+    assert!(
+        vcx.debug_bounds("bot-work-source-topic-w-t3").is_none(),
+        "once Topic Three is focused on the left, its source label is plain text"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-t3".into())));
+        assert_eq!(s.board.beside_parked.as_deref(), Some("t2"));
+    });
+
+    // 4. Closing the Detail Panel (via Esc / close_panel) restores Topic Two
+    //    into the right slot with its unsent draft preserved.
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.close_panel_on_escape(cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("botboard-beside").is_some(),
+        "closing the Detail Panel restores the parked Beside Topic"
+    );
+    shell.read_with(vcx, |s, cx| {
+        assert_eq!(s.board.panel, None);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+        assert_eq!(s.board.beside_parked, None);
+        let c = &s.tiles.slots[&s.board.beside_slot.unwrap()].composer;
+        assert_eq!(c.read(cx).current_draft(cx), "unsent beside draft");
+    });
+
+    // 5. Layer 1: opening a Workspace global sheet (History / Decisions / Activity)
+    //    floats centered over [Topic Three | Topic Two] WITHOUT disturbing the split,
+    //    and Esc dismisses the sheet leaving the 2-Topic split intact.
+    shell.update(vcx, |shell, cx| {
+        shell.open_history(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-workspace-sheet").is_some(),
+        "History renders in the centered Workspace global sheet"
+    );
+    assert!(
+        vcx.debug_bounds("botboard-beside").is_some(),
+        "Centered global sheet must NOT close or park the underlying 2-Topic split"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::History));
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+        assert_eq!(s.board.beside_parked, None);
+    });
+
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.close_panel_on_escape(cx));
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-workspace-sheet").is_none());
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+
+    // 6. Layer 3: in 2-Topic split mode, each Topic card owns an independent
+    //    in-card Dock (opening Primary's Dock or Beside's Dock keeps both Topics
+    //    side by side without parking the sibling Topic).
+    let sid_t3 = shell.read_with(vcx, |s, _| s.board.slot.unwrap());
+    let sid_t2 = shell.read_with(vcx, |s, _| s.board.beside_slot.unwrap());
+    shell.update(vcx, |shell, cx| {
+        shell.toggle_dock(sid_t3, cx);
+        shell.toggle_dock(sid_t2, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert!(s.is_split_board_slot(sid_t3));
+        assert!(s.is_split_board_slot(sid_t2));
+        assert!(s.tiles.slots[&sid_t3].dock.open);
+        assert!(s.tiles.slots[&sid_t2].dock.open);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+        assert_eq!(s.board.beside_parked, None);
+    });
+
+    // Closing the primary Dock via toggle_board_side in split mode toggles ONLY
+    // the primary Topic's own Dock, leaving Beside Topic and its Dock untouched.
+    shell.update(vcx, |shell, cx| {
+        shell.toggle_board_side(sid_t3, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.tiles.slots[&sid_t3].dock.open);
+        assert!(s.tiles.slots[&sid_t2].dock.open);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t2"));
+    });
+
+    // Explicit close_topic_beside shuts the split cleanly.
+    shell.update(vcx, |shell, cx| {
+        shell.close_topic_beside(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_none());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.beside_topic, None);
+        assert_eq!(s.board.beside_parked, None);
+        assert_eq!(s.board.panel, None);
+    });
+
+    // 7. Opening a Global Sheet over an open right-column Detail Panel preserves
+    //    the right-column panel underneath and restores it on Esc; opening a
+    //    Beside Topic shuts an open Detail Panel cleanly.
+    let _ = sid;
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w-t3".into()), cx);
+        shell.open_panel(PanelItem::Activity, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-workspace-sheet").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::Activity));
+        assert_eq!(
+            s.board.panel_under_sheet,
+            Some(PanelItem::WorkItem("w-t3".into()))
+        );
+    });
+
+    shell.update(vcx, |shell, cx| {
+        assert!(shell.close_panel_on_escape(cx));
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-t3".into())));
+        assert_eq!(s.board.panel_under_sheet, None);
+    });
+
+    shell.update(vcx, |shell, cx| {
+        shell.open_topic_beside("bob", "t1", cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("botboard-beside").is_some());
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, None);
+        assert_eq!(s.board.beside_topic.as_deref(), Some("t1"));
+    });
 }

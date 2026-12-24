@@ -1,6 +1,6 @@
 {
  "version": 1,
- "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id — the list the expanded card shows; a resting card lists none). `summaryAbstract`'s `summary` is markdown: the abstract is cut from topic_plain_paragraph of it. `plainText` = markdown as card text: `text` = topic_plain_text (one line per line that says something: what an expanded card shows of a summary), `paragraph` = topic_plain_paragraph (those lines as one paragraph, no space after CJK punctuation or between two CJK characters, a heading without its own punctuation taking ':' or '：'; what an abstract is cut from and how a decision and the owner's words show). Markers dropped: fences (their lines kept verbatim), blank lines, thematic breaks, setext underlines, table alignment rows, leading > # - * + 1. 1) [ ] [x]; table cells joined with ' · '; escapes, code spans (text kept), links/images/autolinks (text kept), and emphasis * ** *** _ __ ___ ~~ only where an opening run meets a closing run of the same length and is not between two word-or-path characters (ASCII letters/digits / . _ -), an `_` run never with a letter or digit on its outer side. Where a span's marks went (a code span, a link's or image's text, an autolink, a pair of emphasis or strikethrough runs) the unescaped whitespace run right before or after it goes too when the two characters it stands between meet tight: both set with no space in Chinese/Japanese (ideographs, kana, bopomofo, CJK punctuation, full- and half-width forms U+FF01–FF9F; not hangul, Korean spaces words), or either one CJK/full-width punctuation (U+3000–303F, FE30–FE4F, FF01–FF0F, FF1A–FF20, FF3B–FF40, FF5B–FF65). '讨论了 `磁盘空间` 和 `target/`' reads '讨论了磁盘空间和 target/': a Latin word beside CJK keeps its space, as it does unmarked; spaces where no mark was removed, escapes and a code span's own spaces stay. `cardLanguage` = topic_text_is_chinese (a Han character and no fewer Han characters than Latin words). `countLine` = topic_card_count_line(decisions, chinese): a resting card's last, faintest line, none for 0. `restingCard` = the whole resting shape from a row's `title`, `summary` and `decisions` ({text, words}) at `cols`: `abstract` (2 lines), `chinese` = topic_text_is_chinese of title, summary and every decision's text, joined by newlines, `countLine`, and `decisions` = each decision's text and words as topic_plain_paragraph (what the expanded card lists). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests. `summaryNote`: what a topic's card and panel show in place of a summary it doesn't have yet (bot_topics.rs `topic_summary_note`, iOS `BotSegment.summaryNote`): \"Summarizing…\" while a close pass is queued or running, the retry line between a failed pass and the next attempt, nothing otherwise.",
+ "about": "Workspace chat topics (docs/design/workspace-segments.md): rows, timeline, decisions, search hits, the migration cut, quote matching. `rows`: registry rows as written (kind + fields) and what a reader derives (`cardTitle` = cypher_proto::card_title, `state`/`reason`/`summaryState` as decoded, unknown values read `unknown`; `shownText` = BotDecision::shown_text, `active` = is_active). `threads`: a chat row's `bot` marker (`shippedReadsAs`: what desktop 0.4.10 / iOS 52 decode it as). `posts`: a `post` part whose `from` is a topic post: new clients draw a divider for `divider` and not the text. `timeline`: cypher_proto::timeline over `bot` and `segments` (`[kind, id]` items: card, divider, current). `decisionsOrder`: active_decisions ids. `searchHits`: one SearchWorkspaceHistory hit and where a client opens it (`open`: the chat to load; `range`: the legacy range's entry bounds when the topic is one, from its row in `rows`; `scrollTo`: the entry). `cut`: cut_ranges over `entries` (epoch-ms `at`, `owner`, `bytes`) with `idleMinutes`, as inclusive `[from, to]` entry indexes. `quotes`: find_quote over `messages` (oldest first): the index of the newest message holding `quote` after normalize_quote_text (whitespace collapsed, full-width ASCII and the ideographic space as ASCII, no space beside a CJK character), or null. `labels`: the words a card and a divider say, in the owner's time zone (`utcOffsetMinutes`): `quiet` = topic_quiet_words, `spans` = topic_span (first, last), `dividers` = topic_divider_label, `reasons` = topic_divider_reason (the topic's row and the one before it, or null), `counts` = topic_messages_label (`messages`; null = no size shown) and topic_decisions_label (`decisions`). The quiet card (option A) reads five more rules, in the owner's time zone (`utcOffsetMinutes`): `cardDate` = topic_card_date (`at` on the card, `now` the client's clock: the year shows only when it differs from `now`'s; empty for `at` ≤ 0), `abstractCols` = topic_abstract_cols (`widthPx` of text drawn at `fontPx`: how many columns one line of a card holds, floor(2 × width ÷ font), 0 for a width or size that is not positive — a column is half an em, so a Latin character costs 1 and a CJK or full-width one 2), `summaryAbstract` = topic_summary_abstract over `summary` (null = the row has none) for `lines` lines of `cols` columns each — the columns the card drawing it really has, from `abstractCols`; 92 is a wide desktop card and about 51 an iPhone's, and the budget is `lines` × `cols` columns with a CJK or full-width character costing 2 and every other 1. `expect` is the abstract and `cut` whether anything was left out: it is cut at the last whole sentence that fits, else at the budget (never inside a Latin word or between a character and the punctuation trailing it), and a cut abstract ends in '…' unless it already ends on a sentence's own mark (.!? ．。！？；… under any closing quote or bracket), which no '…' follows. A client passing a wide card's columns on a phone is what made the abstract cut twice, the second time mid-word. `cardDetail` = topic_card_detail over `segment` and a count of `decisions` (the expanded card's line; `expectTitle` = card_title where the vector names it), `cardDecisions` = topic_card_decisions over `decisions` for `bot` and `segmentId` (`expect`: every active one oldest first, ties by id — the list the expanded card shows; a resting card lists none). `summaryAbstract`'s `summary` is markdown: the abstract is cut from topic_plain_paragraph of it. `plainText` = markdown as card text: `text` = topic_plain_text (one line per line that says something: what an expanded card shows of a summary), `paragraph` = topic_plain_paragraph (those lines as one paragraph, no space after CJK punctuation or between two CJK characters, a heading without its own punctuation taking ':' or '：'; what an abstract is cut from and how a decision and the owner's words show). Markers dropped: fences (their lines kept verbatim), blank lines, thematic breaks, setext underlines, table alignment rows, leading > # - * + 1. 1) [ ] [x]; table cells joined with ' · '; escapes, code spans (text kept), links/images/autolinks (text kept), and emphasis * ** *** _ __ ___ ~~ only where an opening run meets a closing run of the same length and is not between two word-or-path characters (ASCII letters/digits / . _ -), an `_` run never with a letter or digit on its outer side. Where a span's marks went (a code span, a link's or image's text, an autolink, a pair of emphasis or strikethrough runs) the unescaped whitespace run right before or after it goes too when the two characters it stands between meet tight: both set with no space in Chinese/Japanese (ideographs, kana, bopomofo, CJK punctuation, full- and half-width forms U+FF01–FF9F; not hangul, Korean spaces words), or either one CJK/full-width punctuation (U+3000–303F, FE30–FE4F, FF01–FF0F, FF1A–FF20, FF3B–FF40, FF5B–FF65). '讨论了 `磁盘空间` 和 `target/`' reads '讨论了磁盘空间和 target/': a Latin word beside CJK keeps its space, as it does unmarked; spaces where no mark was removed, escapes and a code span's own spaces stay. `cardLanguage` = topic_text_is_chinese (a Han character and no fewer Han characters than Latin words). `countLine` = topic_card_count_line(decisions, chinese): a resting card's last, faintest line, none for 0. `restingCard` = the whole resting shape from a row's `title`, `summary` and `decisions` ({text, words}) at `cols`: `abstract` (2 lines), `chinese` = topic_text_is_chinese of title, summary and every decision's text, joined by newlines, `countLine`, and `decisions` = each decision's text and words as topic_plain_paragraph (what the expanded card lists). Readers: crates/proto/tests/topics_vectors.rs (every section, plus the shipped decoders), the desktop's topics_vectors test, iOS TopicsVectorTests. `summaryNote`: what a topic's card and panel show in place of a summary it doesn't have yet (bot_topics.rs `topic_summary_note`, iOS `BotSegment.summaryNote`): \"Summarizing…\" while a close pass is queued or running, the retry line between a failed pass and the next attempt, nothing otherwise. Parallel Topics two-zone hierarchy (crates/proto/src/parallel_topics.rs): `topicColours` = topic_colour_index (`expectOwn`) and collision-avoiding topic_colours (`expect`) over the 6-hue dot palette; `openTopics` = open_topics (soft cap 5 preserving primaryChat, sorted awaitingInput > working > unread/idle, then lastActivityAt desc, seq desc, id asc) plus open_topics_cap counts/flags; `topicSpineChildren` = shallow 2-level topic_spine_children (live/waiting/unread works and enabled/running/asking topic-scoped routines; completed & read works and cancelled works collapse off the spine); `standingRoutines` = Workspace Base standing_routines (topicChatId null plus safety fallback for closed/unknown topics) and standing_routine_is_unread; `needsYouTopicContext` = aggregated_needs_you mapping direct open-topic asks, approvals, asking worker/routine sessions, plans and peer reviews to source topic context without duplicates.",
  "rows": [
   {
    "name": "closed topic with summary",
@@ -2722,6 +2722,2114 @@
     "summaryState": "none"
    },
    "expect": null
+  }
+ ],
+ "topicColours": [
+  {
+   "name": "sequential 1..6 take palette in order",
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6
+   ],
+   "expect": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+   ],
+   "expectOwn": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5
+   ]
+  },
+  {
+   "name": "wrap past palette size",
+   "seqs": [
+    7
+   ],
+   "expect": [
+    0
+   ],
+   "expectOwn": [
+    0
+   ]
+  },
+  {
+   "name": "degenerate seq 0 maps to 0",
+   "seqs": [
+    0
+   ],
+   "expect": [
+    0
+   ],
+   "expectOwn": [
+    0
+   ]
+  },
+  {
+   "name": "collision shifts to next free slot",
+   "seqs": [
+    2,
+    8
+   ],
+   "expect": [
+    1,
+    2
+   ],
+   "expectOwn": [
+    1,
+    1
+   ]
+  },
+  {
+   "name": "collision skips already-taken slots",
+   "seqs": [
+    2,
+    3,
+    8
+   ],
+   "expect": [
+    1,
+    2,
+    3
+   ],
+   "expectOwn": [
+    1,
+    2,
+    1
+   ]
+  },
+  {
+   "name": "wrap-around collision across end of palette",
+   "seqs": [
+    6,
+    12,
+    18
+   ],
+   "expect": [
+    5,
+    0,
+    1
+   ],
+   "expectOwn": [
+    5,
+    5,
+    5
+   ]
+  },
+  {
+   "name": "past six open topics colours repeat own slot",
+   "seqs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    8
+   ],
+   "expect": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    1
+   ],
+   "expectOwn": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    1
+   ]
+  },
+  {
+   "name": "empty open topics",
+   "seqs": [],
+   "expect": [],
+   "expectOwn": []
+  }
+ ],
+ "openTopics": [
+  {
+   "name": "filters botId, open state, and non-range segments",
+   "botId": "b",
+   "primaryChat": "c1",
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "closed",
+     "openedAt": 200
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "closing",
+     "openedAt": 300
+    },
+    {
+     "id": "c4",
+     "botId": "other",
+     "chatId": "c4",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 400
+    },
+    {
+     "id": "c1:5",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 5,
+     "state": "open",
+     "openedAt": 500,
+     "range": {
+      "from": "m1",
+      "to": "m2"
+     }
+    },
+    {
+     "id": "c6",
+     "botId": "b",
+     "chatId": "c6",
+     "seq": 6,
+     "state": "open",
+     "openedAt": 600
+    },
+    {
+     "id": "c7",
+     "botId": "b",
+     "chatId": "c7",
+     "seq": 7,
+     "state": "frozen",
+     "openedAt": 700
+    }
+   ],
+   "activity": {},
+   "expect": [
+    "c6",
+    "c1"
+   ],
+   "expectOpenCount": 2,
+   "expectSoftCapReached": false,
+   "expectSoftCapExceeded": false
+  },
+  {
+   "name": "deduplicates two open rows naming one chat by lowest seq",
+   "botId": "b",
+   "primaryChat": null,
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 400
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 200
+    },
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100
+    }
+   ],
+   "activity": {},
+   "expect": [
+    "c2",
+    "c1"
+   ],
+   "expectOpenCount": 2,
+   "expectSoftCapReached": false,
+   "expectSoftCapExceeded": false
+  },
+  {
+   "name": "sorts awaitingInput then working above unread and idle",
+   "botId": "b",
+   "primaryChat": "c1",
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 200
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "openedAt": 300
+    },
+    {
+     "id": "c4",
+     "botId": "b",
+     "chatId": "c4",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 400
+    }
+   ],
+   "activity": {
+    "c1": {
+     "status": "idle",
+     "lastActivityAt": 5000
+    },
+    "c2": {
+     "status": "unread",
+     "lastActivityAt": 4000
+    },
+    "c3": {
+     "status": "working",
+     "lastActivityAt": 2000
+    },
+    "c4": {
+     "status": "awaitingInput",
+     "lastActivityAt": 1000
+    }
+   },
+   "expect": [
+    "c4",
+    "c3",
+    "c1",
+    "c2"
+   ],
+   "expectOpenCount": 4,
+   "expectSoftCapReached": false,
+   "expectSoftCapExceeded": false
+  },
+  {
+   "name": "most recent activity within tier and fallback to lastAt then openedAt",
+   "botId": "b",
+   "primaryChat": null,
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100,
+     "lastAt": 900
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 800
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c4",
+     "botId": "b",
+     "chatId": "c4",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 100
+    }
+   ],
+   "activity": {
+    "c3": {
+     "status": "working",
+     "lastActivityAt": 300
+    },
+    "c4": {
+     "status": "working",
+     "lastActivityAt": 500
+    }
+   },
+   "expect": [
+    "c4",
+    "c3",
+    "c1",
+    "c2"
+   ],
+   "expectOpenCount": 4,
+   "expectSoftCapReached": false,
+   "expectSoftCapExceeded": false
+  },
+  {
+   "name": "deterministic tie-break by seq desc then id asc",
+   "botId": "b",
+   "primaryChat": null,
+   "segments": [
+    {
+     "id": "c-b",
+     "botId": "b",
+     "chatId": "c-b",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c-a",
+     "botId": "b",
+     "chatId": "c-a",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c-high",
+     "botId": "b",
+     "chatId": "c-high",
+     "seq": 5,
+     "state": "open",
+     "openedAt": 100
+    }
+   ],
+   "activity": {},
+   "expect": [
+    "c-high",
+    "c-a",
+    "c-b"
+   ],
+   "expectOpenCount": 3,
+   "expectSoftCapReached": false,
+   "expectSoftCapExceeded": false
+  },
+  {
+   "name": "soft cap 5 reached without dropping",
+   "botId": "b",
+   "primaryChat": "c1",
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 200
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "openedAt": 300
+    },
+    {
+     "id": "c4",
+     "botId": "b",
+     "chatId": "c4",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 400
+    },
+    {
+     "id": "c5",
+     "botId": "b",
+     "chatId": "c5",
+     "seq": 5,
+     "state": "open",
+     "openedAt": 500
+    }
+   ],
+   "activity": {},
+   "expect": [
+    "c5",
+    "c4",
+    "c3",
+    "c2",
+    "c1"
+   ],
+   "expectOpenCount": 5,
+   "expectSoftCapReached": true,
+   "expectSoftCapExceeded": false
+  },
+  {
+   "name": "past soft cap 5 drops stalest non-primary while preserving primary",
+   "botId": "b",
+   "primaryChat": "c1",
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 200
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "openedAt": 300
+    },
+    {
+     "id": "c4",
+     "botId": "b",
+     "chatId": "c4",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 400
+    },
+    {
+     "id": "c5",
+     "botId": "b",
+     "chatId": "c5",
+     "seq": 5,
+     "state": "open",
+     "openedAt": 500
+    },
+    {
+     "id": "c6",
+     "botId": "b",
+     "chatId": "c6",
+     "seq": 6,
+     "state": "open",
+     "openedAt": 250
+    }
+   ],
+   "activity": {
+    "c6": {
+     "status": "working",
+     "lastActivityAt": 250
+    }
+   },
+   "expect": [
+    "c6",
+    "c5",
+    "c4",
+    "c3",
+    "c1"
+   ],
+   "expectOpenCount": 6,
+   "expectSoftCapReached": true,
+   "expectSoftCapExceeded": true
+  },
+  {
+   "name": "past soft cap 5 with no primary keeps top 5",
+   "botId": "b",
+   "primaryChat": null,
+   "segments": [
+    {
+     "id": "c1",
+     "botId": "b",
+     "chatId": "c1",
+     "seq": 1,
+     "state": "open",
+     "openedAt": 100
+    },
+    {
+     "id": "c2",
+     "botId": "b",
+     "chatId": "c2",
+     "seq": 2,
+     "state": "open",
+     "openedAt": 200
+    },
+    {
+     "id": "c3",
+     "botId": "b",
+     "chatId": "c3",
+     "seq": 3,
+     "state": "open",
+     "openedAt": 300
+    },
+    {
+     "id": "c4",
+     "botId": "b",
+     "chatId": "c4",
+     "seq": 4,
+     "state": "open",
+     "openedAt": 400
+    },
+    {
+     "id": "c5",
+     "botId": "b",
+     "chatId": "c5",
+     "seq": 5,
+     "state": "open",
+     "openedAt": 500
+    },
+    {
+     "id": "c6",
+     "botId": "b",
+     "chatId": "c6",
+     "seq": 6,
+     "state": "open",
+     "openedAt": 600
+    },
+    {
+     "id": "c7",
+     "botId": "b",
+     "chatId": "c7",
+     "seq": 7,
+     "state": "open",
+     "openedAt": 700
+    }
+   ],
+   "activity": {},
+   "expect": [
+    "c7",
+    "c6",
+    "c5",
+    "c4",
+    "c3"
+   ],
+   "expectOpenCount": 7,
+   "expectSoftCapReached": true,
+   "expectSoftCapExceeded": true
+  }
+ ],
+ "topicSpineChildren": [
+  {
+   "name": "filters strictly to matching topicChatId",
+   "topicChatId": "c1",
+   "works": [
+    {
+     "id": "w1",
+     "botId": "b",
+     "title": "Fix auth",
+     "chatId": "c1",
+     "state": "running",
+     "createdAt": 100,
+     "startedAt": 200
+    },
+    {
+     "id": "w2",
+     "botId": "b",
+     "title": "Other topic",
+     "chatId": "c2",
+     "state": "running",
+     "createdAt": 100,
+     "startedAt": 300
+    }
+   ],
+   "routines": [
+    {
+     "id": "r1",
+     "botId": "b",
+     "name": "Topic watch",
+     "prompt": "Run Topic watch",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 150,
+     "topicChatId": "c1"
+    },
+    {
+     "id": "r2",
+     "botId": "b",
+     "name": "Other topic watch",
+     "prompt": "Run Other topic watch",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 160,
+     "topicChatId": "c2"
+    },
+    {
+     "id": "r3",
+     "botId": "b",
+     "name": "Standing brief",
+     "prompt": "Run Standing brief",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 170
+    }
+   ],
+   "asking": [],
+   "expect": [
+    {
+     "kind": "work",
+     "id": "w1",
+     "title": "Fix auth",
+     "status": "running"
+    },
+    {
+     "kind": "routine",
+     "id": "r1",
+     "title": "Topic watch",
+     "status": "idle"
+    }
+   ]
+  },
+  {
+   "name": "work live states: awaiting approval, approved waiting, running, asking, declined excluded",
+   "topicChatId": "c1",
+   "works": [
+    {
+     "id": "w-prop",
+     "botId": "b",
+     "title": "Proposed plan",
+     "chatId": "c1",
+     "state": "proposed",
+     "createdAt": 100
+    },
+    {
+     "id": "w-wait",
+     "botId": "b",
+     "title": "Approved waiting",
+     "chatId": "c1",
+     "state": "proposed",
+     "createdAt": 120,
+     "decision": {
+      "approve": true,
+      "at": 125
+     }
+    },
+    {
+     "id": "w-declined",
+     "botId": "b",
+     "title": "Declined plan",
+     "chatId": "c1",
+     "state": "proposed",
+     "createdAt": 130,
+     "decision": {
+      "approve": false,
+      "at": 135
+     }
+    },
+    {
+     "id": "w-run",
+     "botId": "b",
+     "title": "Running work",
+     "chatId": "c1",
+     "state": "running",
+     "createdAt": 100,
+     "startedAt": 200
+    },
+    {
+     "id": "w-ask",
+     "botId": "b",
+     "title": "Asking work",
+     "chatId": "c1",
+     "state": "running",
+     "createdAt": 100,
+     "startedAt": 180,
+     "steps": [
+      {
+       "id": "1",
+       "title": "Step 1",
+       "state": "running",
+       "sessions": [
+        "s-ask"
+       ]
+      }
+     ]
+    }
+   ],
+   "routines": [],
+   "asking": [
+    "s-ask"
+   ],
+   "expect": [
+    {
+     "kind": "work",
+     "id": "w-ask",
+     "title": "Asking work",
+     "status": "awaitingInput"
+    },
+    {
+     "kind": "work",
+     "id": "w-prop",
+     "title": "Proposed plan",
+     "status": "awaitingInput"
+    },
+    {
+     "kind": "work",
+     "id": "w-run",
+     "title": "Running work",
+     "status": "running"
+    },
+    {
+     "kind": "work",
+     "id": "w-wait",
+     "title": "Approved waiting",
+     "status": "waiting"
+    }
+   ]
+  },
+  {
+   "name": "completed and read work collapses off spine; unread finished stays; cancelled excluded",
+   "topicChatId": "c1",
+   "works": [
+    {
+     "id": "w-done-unread",
+     "botId": "b",
+     "title": "Done unread",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 500
+    },
+    {
+     "id": "w-done-stale-seen",
+     "botId": "b",
+     "title": "Done stale seen",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 505,
+     "lastSeenAt": 400
+    },
+    {
+     "id": "w-done-read",
+     "botId": "b",
+     "title": "Done read",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 500,
+     "lastSeenAt": 500
+    },
+    {
+     "id": "w-done-read-after",
+     "botId": "b",
+     "title": "Done read later",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 500,
+     "lastSeenAt": 600
+    },
+    {
+     "id": "w-fail-unread",
+     "botId": "b",
+     "title": "Failed unread",
+     "chatId": "c1",
+     "state": "failed",
+     "createdAt": 100,
+     "endedAt": 510
+    },
+    {
+     "id": "w-fail-read",
+     "botId": "b",
+     "title": "Failed read",
+     "chatId": "c1",
+     "state": "failed",
+     "createdAt": 100,
+     "endedAt": 510,
+     "lastSeenAt": 510
+    },
+    {
+     "id": "w-stop-unread",
+     "botId": "b",
+     "title": "Stopped unread",
+     "chatId": "c1",
+     "state": "stopped",
+     "createdAt": 100,
+     "endedAt": 520
+    },
+    {
+     "id": "w-stop-read",
+     "botId": "b",
+     "title": "Stopped read",
+     "chatId": "c1",
+     "state": "stopped",
+     "createdAt": 100,
+     "endedAt": 520,
+     "lastSeenAt": 520
+    },
+    {
+     "id": "w-cancel-unseen",
+     "botId": "b",
+     "title": "Cancelled",
+     "chatId": "c1",
+     "state": "cancelled",
+     "createdAt": 100,
+     "endedAt": 530
+    },
+    {
+     "id": "w-cancel-read",
+     "botId": "b",
+     "title": "Cancelled read",
+     "chatId": "c1",
+     "state": "cancelled",
+     "createdAt": 100,
+     "endedAt": 530,
+     "lastSeenAt": 530
+    }
+   ],
+   "routines": [],
+   "asking": [],
+   "expect": [
+    {
+     "kind": "work",
+     "id": "w-stop-unread",
+     "title": "Stopped unread",
+     "status": "unread"
+    },
+    {
+     "kind": "work",
+     "id": "w-fail-unread",
+     "title": "Failed unread",
+     "status": "unread"
+    },
+    {
+     "kind": "work",
+     "id": "w-done-stale-seen",
+     "title": "Done stale seen",
+     "status": "unread"
+    },
+    {
+     "kind": "work",
+     "id": "w-done-unread",
+     "title": "Done unread",
+     "status": "unread"
+    }
+   ]
+  },
+  {
+   "name": "ended read work whose session still asks stays on spine as awaitingInput",
+   "topicChatId": "c1",
+   "works": [
+    {
+     "id": "w-done-asking",
+     "botId": "b",
+     "title": "Blocked worker",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 500,
+     "lastSeenAt": 600,
+     "steps": [
+      {
+       "id": "1",
+       "title": "Step 1",
+       "state": "running",
+       "sessions": [
+        "s1"
+       ]
+      }
+     ]
+    }
+   ],
+   "routines": [],
+   "asking": [
+    "s1"
+   ],
+   "expect": [
+    {
+     "kind": "work",
+     "id": "w-done-asking",
+     "title": "Blocked worker",
+     "status": "awaitingInput"
+    }
+   ]
+  },
+  {
+   "name": "topic-scoped routines: enabled, running, or asking included; disabled idle excluded",
+   "topicChatId": "c1",
+   "works": [],
+   "routines": [
+    {
+     "id": "r-idle",
+     "botId": "b",
+     "name": "Enabled idle",
+     "prompt": "Run Enabled idle",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c1"
+    },
+    {
+     "id": "r-unread",
+     "botId": "b",
+     "name": "Enabled unread",
+     "prompt": "Run Enabled unread",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 110,
+     "topicChatId": "c1",
+     "lastRun": {
+      "at": 200,
+      "endedAt": 220,
+      "outcome": "done"
+     }
+    },
+    {
+     "id": "r-read",
+     "botId": "b",
+     "name": "Enabled read",
+     "prompt": "Run Enabled read",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 120,
+     "topicChatId": "c1",
+     "lastRun": {
+      "at": 200,
+      "endedAt": 210,
+      "outcome": "done"
+     },
+     "lastSeenRunAt": 210
+    },
+    {
+     "id": "r-off-idle",
+     "botId": "b",
+     "name": "Disabled idle",
+     "prompt": "Run Disabled idle",
+     "enabled": false,
+     "createdAt": 10,
+     "updatedAt": 130,
+     "topicChatId": "c1"
+    },
+    {
+     "id": "r-off-run",
+     "botId": "b",
+     "name": "Disabled running",
+     "prompt": "Run Disabled running",
+     "enabled": false,
+     "createdAt": 10,
+     "updatedAt": 140,
+     "topicChatId": "c1",
+     "lastRun": {
+      "at": 250,
+      "outcome": "running"
+     }
+    },
+    {
+     "id": "r-off-ask",
+     "botId": "b",
+     "name": "Disabled asking",
+     "prompt": "Run Disabled asking",
+     "enabled": false,
+     "createdAt": 10,
+     "updatedAt": 150,
+     "topicChatId": "c1",
+     "threadChatId": "rt-ask"
+    }
+   ],
+   "asking": [
+    "rt-ask"
+   ],
+   "expect": [
+    {
+     "kind": "routine",
+     "id": "r-off-ask",
+     "title": "Disabled asking",
+     "status": "awaitingInput"
+    },
+    {
+     "kind": "routine",
+     "id": "r-off-run",
+     "title": "Disabled running",
+     "status": "running"
+    },
+    {
+     "kind": "routine",
+     "id": "r-unread",
+     "title": "Enabled unread",
+     "status": "unread"
+    },
+    {
+     "kind": "routine",
+     "id": "r-read",
+     "title": "Enabled read",
+     "status": "idle"
+    },
+    {
+     "kind": "routine",
+     "id": "r-idle",
+     "title": "Enabled idle",
+     "status": "idle"
+    }
+   ]
+  },
+  {
+   "name": "deterministic ordering across works and routines with timestamp and id tie-breaks",
+   "topicChatId": "c1",
+   "works": [
+    {
+     "id": "w-b",
+     "botId": "b",
+     "title": "Unread B",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 300
+    },
+    {
+     "id": "w-a",
+     "botId": "b",
+     "title": "Unread A",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 100,
+     "endedAt": 300
+    },
+    {
+     "id": "w-run",
+     "botId": "b",
+     "title": "Run",
+     "chatId": "c1",
+     "state": "running",
+     "createdAt": 100,
+     "startedAt": 100
+    },
+    {
+     "id": "w-wait",
+     "botId": "b",
+     "title": "Wait",
+     "chatId": "c1",
+     "state": "proposed",
+     "createdAt": 100,
+     "decision": {
+      "approve": true,
+      "at": 105
+     }
+    },
+    {
+     "id": "w-ask",
+     "botId": "b",
+     "title": "Ask",
+     "chatId": "c1",
+     "state": "proposed",
+     "createdAt": 50
+    }
+   ],
+   "routines": [
+    {
+     "id": "r-idle",
+     "botId": "b",
+     "name": "Idle routine",
+     "prompt": "Run Idle routine",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 900,
+     "topicChatId": "c1"
+    },
+    {
+     "id": "r-run",
+     "botId": "b",
+     "name": "Running routine",
+     "prompt": "Run Running routine",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c1",
+     "lastRun": {
+      "at": 800,
+      "outcome": "running"
+     }
+    },
+    {
+     "id": "r-ask",
+     "botId": "b",
+     "name": "Asking routine",
+     "prompt": "Run Asking routine",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c1",
+     "threadChatId": "rt1"
+    },
+    {
+     "id": "r-unread",
+     "botId": "b",
+     "name": "Unread routine",
+     "prompt": "Run Unread routine",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c1",
+     "lastRun": {
+      "at": 700,
+      "endedAt": 750,
+      "outcome": "failed"
+     }
+    }
+   ],
+   "asking": [
+    "rt1"
+   ],
+   "expect": [
+    {
+     "kind": "work",
+     "id": "w-ask",
+     "title": "Ask",
+     "status": "awaitingInput"
+    },
+    {
+     "kind": "work",
+     "id": "w-run",
+     "title": "Run",
+     "status": "running"
+    },
+    {
+     "kind": "work",
+     "id": "w-wait",
+     "title": "Wait",
+     "status": "waiting"
+    },
+    {
+     "kind": "work",
+     "id": "w-a",
+     "title": "Unread A",
+     "status": "unread"
+    },
+    {
+     "kind": "work",
+     "id": "w-b",
+     "title": "Unread B",
+     "status": "unread"
+    },
+    {
+     "kind": "routine",
+     "id": "r-ask",
+     "title": "Asking routine",
+     "status": "awaitingInput"
+    },
+    {
+     "kind": "routine",
+     "id": "r-run",
+     "title": "Running routine",
+     "status": "running"
+    },
+    {
+     "kind": "routine",
+     "id": "r-unread",
+     "title": "Unread routine",
+     "status": "unread"
+    },
+    {
+     "kind": "routine",
+     "id": "r-idle",
+     "title": "Idle routine",
+     "status": "idle"
+    }
+   ]
+  },
+  {
+   "name": "legacy rows without topicChatId or lastSeenAt",
+   "topicChatId": "c1",
+   "works": [
+    {
+     "id": "w-legacy-run",
+     "botId": "b",
+     "title": "Legacy running",
+     "chatId": "c1",
+     "state": "running",
+     "createdAt": 50
+    },
+    {
+     "id": "w-legacy-done",
+     "botId": "b",
+     "title": "Legacy done",
+     "chatId": "c1",
+     "state": "done",
+     "createdAt": 40
+    }
+   ],
+   "routines": [
+    {
+     "id": "r-legacy",
+     "botId": "b",
+     "name": "Legacy standing",
+     "prompt": "Run Legacy standing",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    }
+   ],
+   "asking": [],
+   "expect": [
+    {
+     "kind": "work",
+     "id": "w-legacy-run",
+     "title": "Legacy running",
+     "status": "running"
+    },
+    {
+     "kind": "work",
+     "id": "w-legacy-done",
+     "title": "Legacy done",
+     "status": "unread"
+    }
+   ]
+  }
+ ],
+ "standingRoutines": [
+  {
+   "name": "includes standing workspace routines and excludes open topic routines",
+   "botId": "b",
+   "openTopicIds": [
+    "c1",
+    "c2"
+   ],
+   "routines": [
+    {
+     "id": "r-stand",
+     "botId": "b",
+     "name": "Morning brief",
+     "prompt": "Run Morning brief",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    },
+    {
+     "id": "r-blank",
+     "botId": "b",
+     "name": "Blank topic",
+     "prompt": "Run Blank topic",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "   "
+    },
+    {
+     "id": "r-topic",
+     "botId": "b",
+     "name": "Topic monitor",
+     "prompt": "Run Topic monitor",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c1"
+    },
+    {
+     "id": "r-other",
+     "botId": "other",
+     "name": "Other workspace",
+     "prompt": "Run Other workspace",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    }
+   ],
+   "expect": [
+    {
+     "id": "r-blank",
+     "unread": false
+    },
+    {
+     "id": "r-stand",
+     "unread": false
+    }
+   ]
+  },
+  {
+   "name": "safety fallback includes routines whose topicChatId is not open",
+   "botId": "b",
+   "openTopicIds": [
+    "c1"
+   ],
+   "routines": [
+    {
+     "id": "r-open",
+     "botId": "b",
+     "name": "Open topic",
+     "prompt": "Run Open topic",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c1"
+    },
+    {
+     "id": "r-closed",
+     "botId": "b",
+     "name": "Closed topic fallback",
+     "prompt": "Run Closed topic fallback",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "topicChatId": "c-archived",
+     "lastRun": {
+      "at": 400,
+      "endedAt": 450,
+      "outcome": "done"
+     }
+    },
+    {
+     "id": "r-global",
+     "botId": "b",
+     "name": "Standing global",
+     "prompt": "Run Standing global",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    }
+   ],
+   "expect": [
+    {
+     "id": "r-closed",
+     "unread": true
+    },
+    {
+     "id": "r-global",
+     "unread": false
+    }
+   ]
+  },
+  {
+   "name": "unread detection across outcomes and lastSeenRunAt",
+   "botId": "b",
+   "openTopicIds": [],
+   "routines": [
+    {
+     "id": "r-never",
+     "botId": "b",
+     "name": "A Never",
+     "prompt": "Run A Never",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    },
+    {
+     "id": "r-running",
+     "botId": "b",
+     "name": "B Running",
+     "prompt": "Run B Running",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 100,
+      "outcome": "running"
+     }
+    },
+    {
+     "id": "r-skipped",
+     "botId": "b",
+     "name": "C Skipped",
+     "prompt": "Run C Skipped",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 200,
+      "endedAt": 210,
+      "outcome": "skipped"
+     }
+    },
+    {
+     "id": "r-done-unread",
+     "botId": "b",
+     "name": "D Done unread",
+     "prompt": "Run D Done unread",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 300,
+      "endedAt": 320,
+      "outcome": "done"
+     }
+    },
+    {
+     "id": "r-done-old-seen",
+     "botId": "b",
+     "name": "E Done stale seen",
+     "prompt": "Run E Done stale seen",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 300,
+      "endedAt": 310,
+      "outcome": "done"
+     },
+     "lastSeenRunAt": 309
+    },
+    {
+     "id": "r-done-seen",
+     "botId": "b",
+     "name": "F Done seen",
+     "prompt": "Run F Done seen",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 300,
+      "endedAt": 320,
+      "outcome": "done"
+     },
+     "lastSeenRunAt": 320
+    },
+    {
+     "id": "r-fail-unread",
+     "botId": "b",
+     "name": "G Fail unread no endedAt",
+     "prompt": "Run G Fail unread no endedAt",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 250,
+      "outcome": "failed"
+     }
+    },
+    {
+     "id": "r-fail-seen",
+     "botId": "b",
+     "name": "H Fail seen no endedAt",
+     "prompt": "Run H Fail seen no endedAt",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 250,
+      "outcome": "failed"
+     },
+     "lastSeenRunAt": 250
+    }
+   ],
+   "expect": [
+    {
+     "id": "r-running",
+     "unread": false
+    },
+    {
+     "id": "r-done-unread",
+     "unread": true
+    },
+    {
+     "id": "r-done-old-seen",
+     "unread": true
+    },
+    {
+     "id": "r-fail-unread",
+     "unread": true
+    },
+    {
+     "id": "r-never",
+     "unread": false
+    },
+    {
+     "id": "r-skipped",
+     "unread": false
+    },
+    {
+     "id": "r-done-seen",
+     "unread": false
+    },
+    {
+     "id": "r-fail-seen",
+     "unread": false
+    }
+   ]
+  },
+  {
+   "name": "deterministic ordering: running, unread, enabled, disabled, then name and id",
+   "botId": "b",
+   "openTopicIds": [],
+   "routines": [
+    {
+     "id": "r-off-b",
+     "botId": "b",
+     "name": "Beta",
+     "prompt": "Run Beta",
+     "enabled": false,
+     "createdAt": 10,
+     "updatedAt": 100
+    },
+    {
+     "id": "r-off-a",
+     "botId": "b",
+     "name": "alpha",
+     "prompt": "Run alpha",
+     "enabled": false,
+     "createdAt": 10,
+     "updatedAt": 100
+    },
+    {
+     "id": "r-on-2",
+     "botId": "b",
+     "name": "Same",
+     "prompt": "Run Same",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    },
+    {
+     "id": "r-on-1",
+     "botId": "b",
+     "name": "same",
+     "prompt": "Run same",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100
+    },
+    {
+     "id": "r-off-unread",
+     "botId": "b",
+     "name": "Disabled unread",
+     "prompt": "Run Disabled unread",
+     "enabled": false,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 400,
+      "endedAt": 450,
+      "outcome": "done"
+     }
+    },
+    {
+     "id": "r-run-old",
+     "botId": "b",
+     "name": "Run old",
+     "prompt": "Run Run old",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 200,
+      "outcome": "running"
+     }
+    },
+    {
+     "id": "r-run-new",
+     "botId": "b",
+     "name": "Run new",
+     "prompt": "Run Run new",
+     "enabled": true,
+     "createdAt": 10,
+     "updatedAt": 100,
+     "lastRun": {
+      "at": 500,
+      "outcome": "running"
+     }
+    }
+   ],
+   "expect": [
+    {
+     "id": "r-run-new",
+     "unread": false
+    },
+    {
+     "id": "r-run-old",
+     "unread": false
+    },
+    {
+     "id": "r-off-unread",
+     "unread": true
+    },
+    {
+     "id": "r-on-1",
+     "unread": false
+    },
+    {
+     "id": "r-on-2",
+     "unread": false
+    },
+    {
+     "id": "r-off-a",
+     "unread": false
+    },
+    {
+     "id": "r-off-b",
+     "unread": false
+    }
+   ]
+  },
+  {
+   "name": "empty workspace returns empty list",
+   "botId": "b",
+   "openTopicIds": [
+    "c1"
+   ],
+   "routines": [],
+   "expect": []
+  }
+ ],
+ "needsYouTopicContext": [
+  {
+   "name": "direct open topic asking resolves title and collision-shifted palette index",
+   "botId": "b",
+   "primaryChat": "c8",
+   "records": {
+    "segments": [
+     {
+      "id": "c8",
+      "botId": "b",
+      "chatId": "c8",
+      "seq": 8,
+      "state": "open",
+      "openedAt": 200
+     },
+     {
+      "id": "c2",
+      "botId": "b",
+      "chatId": "c2",
+      "seq": 2,
+      "state": "open",
+      "openedAt": 100,
+      "title": "Auth refactor"
+     }
+    ]
+   },
+   "asking": [
+    "c8",
+    "c2"
+   ],
+   "expect": [
+    {
+     "kind": "topicAsking",
+     "chatId": "c2",
+     "topicChatId": "c2",
+     "topicTitle": "Auth refactor",
+     "topicColourIndex": 1
+    },
+    {
+     "kind": "topicAsking",
+     "chatId": "c8",
+     "topicChatId": "c8",
+     "topicTitle": "Topic 8",
+     "topicColourIndex": 2
+    }
+   ]
+  },
+  {
+   "name": "plan proposal, approval, and worker session resolve through work.chatId and direct thread",
+   "botId": "b",
+   "primaryChat": "c1",
+   "records": {
+    "segments": [
+     {
+      "id": "c1",
+      "botId": "b",
+      "chatId": "c1",
+      "seq": 1,
+      "state": "open",
+      "openedAt": 100,
+      "title": "Release prep"
+     },
+     {
+      "id": "c2",
+      "botId": "b",
+      "chatId": "c2",
+      "seq": 2,
+      "state": "open",
+      "openedAt": 200,
+      "title": "Auth refactor"
+     }
+    ],
+    "work": [
+     {
+      "id": "w1",
+      "botId": "b",
+      "title": "Cut release",
+      "chatId": "c1",
+      "state": "running",
+      "createdAt": 100,
+      "steps": [
+       {
+        "id": "1",
+        "title": "Step 1",
+        "state": "running",
+        "sessions": [
+         "s1"
+        ]
+       }
+      ]
+     },
+     {
+      "id": "w2",
+      "botId": "b",
+      "title": "Audit tokens",
+      "chatId": "c2",
+      "state": "proposed",
+      "createdAt": 200
+     }
+    ],
+    "approvals": [
+     {
+      "id": "a1",
+      "botId": "b",
+      "threadChatId": "wt-thread",
+      "workId": "w1",
+      "action": "Steer session",
+      "reason": "Needs confirmation",
+      "createdAt": 110,
+      "state": "pending"
+     },
+     {
+      "id": "a2",
+      "botId": "b",
+      "threadChatId": "c2",
+      "action": "Run script",
+      "reason": "Direct topic approval",
+      "createdAt": 120,
+      "state": "pending"
+     }
+    ]
+   },
+   "asking": [
+    "s1"
+   ],
+   "expect": [
+    {
+     "kind": "approval",
+     "approvalId": "a1",
+     "topicChatId": "c1",
+     "topicTitle": "Release prep",
+     "topicColourIndex": 0
+    },
+    {
+     "kind": "approval",
+     "approvalId": "a2",
+     "topicChatId": "c2",
+     "topicTitle": "Auth refactor",
+     "topicColourIndex": 1
+    },
+    {
+     "kind": "asking",
+     "chatId": "s1",
+     "workId": "w1",
+     "topicChatId": "c1",
+     "topicTitle": "Release prep",
+     "topicColourIndex": 0
+    },
+    {
+     "kind": "plan",
+     "workId": "w2",
+     "topicChatId": "c2",
+     "topicTitle": "Auth refactor",
+     "topicColourIndex": 1
+    }
+   ]
+  },
+  {
+   "name": "topic-scoped routine vs standing routine vs peer exchange",
+   "botId": "b",
+   "primaryChat": "c1",
+   "records": {
+    "segments": [
+     {
+      "id": "c1",
+      "botId": "b",
+      "chatId": "c1",
+      "seq": 1,
+      "state": "open",
+      "openedAt": 100,
+      "title": "Release prep"
+     }
+    ],
+    "routines": [
+     {
+      "id": "r-topic",
+      "botId": "b",
+      "name": "CI watch",
+      "prompt": "Run CI watch",
+      "enabled": true,
+      "createdAt": 10,
+      "updatedAt": 100,
+      "topicChatId": "c1",
+      "lastRun": {
+       "at": 100,
+       "outcome": "running",
+       "chatId": "rt-topic"
+      },
+      "threadChatId": "rt-topic"
+     },
+     {
+      "id": "r-stand",
+      "botId": "b",
+      "name": "Morning brief",
+      "prompt": "Run Morning brief",
+      "enabled": true,
+      "createdAt": 10,
+      "updatedAt": 100,
+      "lastRun": {
+       "at": 200,
+       "outcome": "running",
+       "chatId": "rt-stand"
+      },
+      "threadChatId": "rt-stand"
+     }
+    ],
+    "approvals": [
+     {
+      "id": "a-rt",
+      "botId": "b",
+      "threadChatId": "rt-topic",
+      "action": "Touch repo",
+      "reason": "Routine approval",
+      "createdAt": 90,
+      "state": "pending"
+     }
+    ],
+    "exchanges": [
+     {
+      "id": "e1",
+      "botId": "b",
+      "connectionId": "conn1",
+      "direction": "incoming",
+      "question": "Ready?",
+      "answer": "Yes",
+      "state": "awaitingReview",
+      "askedAt": 300
+     }
+    ]
+   },
+   "asking": [
+    "rt-topic",
+    "rt-stand"
+   ],
+   "expect": [
+    {
+     "kind": "approval",
+     "approvalId": "a-rt",
+     "topicChatId": "c1",
+     "topicTitle": "Release prep",
+     "topicColourIndex": 0
+    },
+    {
+     "kind": "asking",
+     "chatId": "rt-topic",
+     "topicChatId": "c1",
+     "topicTitle": "Release prep",
+     "topicColourIndex": 0
+    },
+    {
+     "kind": "asking",
+     "chatId": "rt-stand"
+    },
+    {
+     "kind": "review",
+     "exchangeId": "e1"
+    }
+   ]
+  },
+  {
+   "name": "closed topic source keeps topicChatId and title with null colour",
+   "botId": "b",
+   "primaryChat": "c2",
+   "records": {
+    "segments": [
+     {
+      "id": "c1",
+      "botId": "b",
+      "chatId": "c1",
+      "seq": 1,
+      "state": "closed",
+      "openedAt": 100,
+      "title": "Old sprint"
+     },
+     {
+      "id": "c2",
+      "botId": "b",
+      "chatId": "c2",
+      "seq": 2,
+      "state": "open",
+      "openedAt": 200,
+      "title": "Current sprint"
+     }
+    ],
+    "work": [
+     {
+      "id": "w-old",
+      "botId": "b",
+      "title": "Late worker",
+      "chatId": "c1",
+      "state": "running",
+      "createdAt": 150,
+      "steps": [
+       {
+        "id": "1",
+        "title": "Step 1",
+        "state": "running",
+        "sessions": [
+         "s-old"
+        ]
+       }
+      ]
+     }
+    ]
+   },
+   "asking": [
+    "s-old"
+   ],
+   "expect": [
+    {
+     "kind": "asking",
+     "chatId": "s-old",
+     "workId": "w-old",
+     "topicChatId": "c1",
+     "topicTitle": "Old sprint"
+    }
+   ]
+  },
+  {
+   "name": "legacy workspace without segments falls back to primaryChat without duplication",
+   "botId": "b",
+   "primaryChat": "c0",
+   "records": {
+    "segments": [],
+    "work": [
+     {
+      "id": "w0",
+      "botId": "b",
+      "title": "Legacy plan",
+      "chatId": "c0",
+      "state": "proposed",
+      "createdAt": 100
+     }
+    ]
+   },
+   "asking": [
+    "c0"
+   ],
+   "expect": [
+    {
+     "kind": "topicAsking",
+     "chatId": "c0",
+     "topicChatId": "c0"
+    },
+    {
+     "kind": "plan",
+     "workId": "w0",
+     "topicChatId": "c0"
+    }
+   ]
+  },
+  {
+   "name": "ignores other workspaces and avoids duplicating primaryChat or routine sessions",
+   "botId": "b",
+   "primaryChat": "c1",
+   "records": {
+    "segments": [
+     {
+      "id": "c1",
+      "botId": "b",
+      "chatId": "c1",
+      "seq": 1,
+      "state": "open",
+      "openedAt": 100,
+      "title": "Mine"
+     },
+     {
+      "id": "x1",
+      "botId": "other",
+      "chatId": "x1",
+      "seq": 1,
+      "state": "open",
+      "openedAt": 100,
+      "title": "Theirs"
+     }
+    ],
+    "routines": [
+     {
+      "id": "r1",
+      "botId": "b",
+      "name": "Watch",
+      "prompt": "Run Watch",
+      "enabled": true,
+      "createdAt": 10,
+      "updatedAt": 100,
+      "topicChatId": "c1",
+      "lastRun": {
+       "at": 100,
+       "outcome": "done",
+       "chatId": "rt1"
+      },
+      "threadChatId": "rt1"
+     },
+     {
+      "id": "rx",
+      "botId": "other",
+      "name": "Other watch",
+      "prompt": "Run Other watch",
+      "enabled": true,
+      "createdAt": 10,
+      "updatedAt": 100,
+      "topicChatId": "x1",
+      "lastRun": {
+       "at": 100,
+       "outcome": "running",
+       "chatId": "rtx"
+      },
+      "threadChatId": "rtx"
+     }
+    ]
+   },
+   "asking": [
+    "c1",
+    "x1",
+    "rt1",
+    "rtx"
+   ],
+   "expect": [
+    {
+     "kind": "topicAsking",
+     "chatId": "c1",
+     "topicChatId": "c1",
+     "topicTitle": "Mine",
+     "topicColourIndex": 0
+    },
+    {
+     "kind": "asking",
+     "chatId": "rt1",
+     "topicChatId": "c1",
+     "topicTitle": "Mine",
+     "topicColourIndex": 0
+    }
+   ]
   }
  ]
 }

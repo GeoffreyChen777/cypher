@@ -382,4 +382,161 @@ final class TopicsVectorTests: XCTestCase {
         }
         XCTAssertEqual(Set(resting.map { ($0["decisions"] as? [Any])?.count ?? -1 }).count, 3)
     }
+
+    // MARK: - Parallel Topics Workspace vectors
+
+    func testTopicColoursVectors() throws {
+        let all = try cases("topicColours")
+        XCTAssertGreaterThanOrEqual(all.count, 8)
+        XCTAssertEqual(topicPalette.count, 6)
+        for vector in all {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let seqs = try XCTUnwrap(vector["seqs"] as? [Int], name)
+            let expect = try XCTUnwrap(vector["expect"] as? [Int], name)
+            let expectOwn = try XCTUnwrap(vector["expectOwn"] as? [Int], name)
+            let got = topicColours(seqs: seqs)
+            XCTAssertEqual(got, expect, "\(name): topicColours")
+            let own = seqs.map { topicColourIndex(seq: $0) }
+            XCTAssertEqual(own, expectOwn, "\(name): topicColourIndex")
+            if seqs.count <= topicPalette.count {
+                XCTAssertEqual(Set(got).count, got.count, "\(name): collision-free up to 6")
+            }
+        }
+    }
+
+    func testOpenTopicsVectors() throws {
+        let all = try cases("openTopics")
+        XCTAssertGreaterThanOrEqual(all.count, 8)
+        XCTAssertEqual(openTopicsSoftCap, 5)
+        for vector in all {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let botId = try XCTUnwrap(vector["botId"] as? String, name)
+            let primary = vector["primaryChat"] as? String
+            let segments = try decode([BotSegment].self, try XCTUnwrap(vector["segments"], name))
+            let activity = try decode([String: TopicActivity].self, try XCTUnwrap(vector["activity"], name))
+
+            let got = openTopics(segments: segments, botId: botId, primaryChat: primary) { activity[$0] }
+            XCTAssertEqual(got.map(\.chatId), vector["expect"] as? [String], "\(name): openTopics")
+
+            let cap = openTopicsCap(segments: segments, botId: botId)
+            XCTAssertEqual(cap.openCount, vector["expectOpenCount"] as? Int, "\(name): openCount")
+            XCTAssertEqual(cap.reached, vector["expectSoftCapReached"] as? Bool, "\(name): softCapReached")
+            XCTAssertEqual(cap.exceeded, vector["expectSoftCapExceeded"] as? Bool, "\(name): softCapExceeded")
+        }
+    }
+
+    func testTopicSpineChildrenVectors() throws {
+        let all = try cases("topicSpineChildren")
+        XCTAssertGreaterThanOrEqual(all.count, 7)
+        for vector in all {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let topicChatId = try XCTUnwrap(vector["topicChatId"] as? String, name)
+            let works = try decode([BotWork].self, try XCTUnwrap(vector["works"], name))
+            let routines = try decode([BotRoutine].self, try XCTUnwrap(vector["routines"], name))
+            let asking = Set(try XCTUnwrap(vector["asking"] as? [String], name))
+
+            let got = topicSpineChildren(topicChatId: topicChatId, works: works, routines: routines) {
+                asking.contains($0)
+            }
+            let expect = try decode([TopicSpineChild].self, try XCTUnwrap(vector["expect"], name))
+            XCTAssertEqual(got, expect, name)
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(got)) as? NSArray
+            let expectedWire = try XCTUnwrap(vector["expect"] as? NSArray, name)
+            XCTAssertEqual(encoded, expectedWire, "\(name): wire")
+        }
+    }
+
+    func testStandingRoutinesVectors() throws {
+        let all = try cases("standingRoutines")
+        XCTAssertGreaterThanOrEqual(all.count, 5)
+        for vector in all {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let botId = try XCTUnwrap(vector["botId"] as? String, name)
+            let openTopicIds = try XCTUnwrap(vector["openTopicIds"] as? [String], name)
+            let routines = try decode([BotRoutine].self, try XCTUnwrap(vector["routines"], name))
+
+            let got = standingRoutines(routines, botId: botId, openTopicIds: openTopicIds)
+            let expect = try XCTUnwrap(vector["expect"] as? [[String: Any]], name)
+            XCTAssertEqual(got.count, expect.count, name)
+            for (routine, exp) in zip(got, expect) {
+                XCTAssertEqual(routine.id, exp["id"] as? String, name)
+                XCTAssertEqual(standingRoutineIsUnread(routine), exp["unread"] as? Bool, "\(name): \(routine.id)")
+            }
+        }
+    }
+
+    func testNeedsYouTopicContextVectors() throws {
+        let all = try cases("needsYouTopicContext")
+        XCTAssertGreaterThanOrEqual(all.count, 6)
+        for vector in all {
+            let name = try XCTUnwrap(vector["name"] as? String)
+            let botId = try XCTUnwrap(vector["botId"] as? String, name)
+            let primary = vector["primaryChat"] as? String
+            let records = try decode(BotRecords.self, try XCTUnwrap(vector["records"], name))
+            let asking = Set(try XCTUnwrap(vector["asking"] as? [String], name))
+
+            let got = aggregatedNeedsYou(records: records, botId: botId, primaryChat: primary) {
+                asking.contains($0)
+            }
+            let expect = try decode([AggregatedNeedsYouItem].self, try XCTUnwrap(vector["expect"], name))
+            XCTAssertEqual(got, expect, name)
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(got)) as? NSArray
+            let expectedWire = try XCTUnwrap(vector["expect"] as? NSArray, name)
+            XCTAssertEqual(encoded, expectedWire, "\(name): wire")
+        }
+    }
+
+    func testParallelTopicsBackwardCompatibility() throws {
+        let legacyRoutine = try decode(
+            BotRoutine.self,
+            [
+                "id": "r-old",
+                "botId": "b",
+                "name": "Nightly",
+                "prompt": "Check logs",
+                "createdAt": 1_000,
+                "updatedAt": 1_000,
+                "lastRun": ["at": 2_000, "endedAt": 2_100, "outcome": "done"],
+            ] as [String: Any])
+        XCTAssertNil(legacyRoutine.topicChatId)
+        XCTAssertNil(legacyRoutine.lastSeenRunAt)
+        XCTAssertEqual(legacyRoutine.scope, .workspace)
+        XCTAssertTrue(standingRoutineIsUnread(legacyRoutine))
+        let wireR = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyRoutine)) as? [String: Any])
+        XCTAssertNil(wireR["topicChatId"])
+        XCTAssertNil(wireR["lastSeenRunAt"])
+
+        let legacyWork = try decode(
+            BotWork.self,
+            [
+                "id": "w-old",
+                "botId": "b",
+                "title": "Old plan",
+                "chatId": "c1",
+                "state": "done",
+                "createdAt": 1_000,
+                "endedAt": 1_500,
+            ] as [String: Any])
+        XCTAssertNil(legacyWork.lastSeenAt)
+        XCTAssertTrue(legacyWork.isUnread)
+        let wireW = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(legacyWork)) as? [String: Any])
+        XCTAssertNil(wireW["lastSeenAt"])
+
+        let legacySeg = try decode(
+            BotSegment.self,
+            [
+                "id": "c1",
+                "botId": "b",
+                "chatId": "c1",
+                "seq": 1,
+                "state": "open",
+                "openedAt": 1_000,
+            ] as [String: Any])
+        XCTAssertNil(legacySeg.worktreePath)
+        let wireS = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(legacySeg)) as? [String: Any])
+        XCTAssertNil(wireS["worktreePath"])
+    }
 }

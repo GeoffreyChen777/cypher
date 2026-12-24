@@ -400,14 +400,10 @@ impl Bots {
                 .request_from_chat_row(&session, &prompt)
                 .ok_or_else(|| EngineError::Other("the routine thread has no row".into()))
                 .map(|mut request| {
-                    // The routine's choice, else the workspace chat's as it
-                    // is now (the thread copied it once, when it was made).
+                    // The routine's choice, else its topic chat's (or workspace
+                    // primary chat's) as it is now.
                     let chat = self
-                        .inner
-                        .workspace
-                        .chat(&bot.chat_id)
-                        .ok()
-                        .flatten()
+                        .routine_source_chat(bot, routine)
                         .and_then(|chat| chat.config)
                         .map(|config| p::SessionChoice::of_config(&config))
                         .unwrap_or_default();
@@ -470,7 +466,7 @@ impl Bots {
             let bot = workspace.bot(&routine.bot_id).ok().flatten();
             let chat = bot
                 .as_ref()
-                .and_then(|bot| workspace.chat(&bot.chat_id).ok().flatten())
+                .and_then(|bot| self.routine_source_chat(bot, routine))
                 .and_then(|chat| chat.config)
                 .map(|config| p::SessionChoice::of_config(&config))
                 .unwrap_or_default();
@@ -562,7 +558,9 @@ impl Bots {
         }
         let folder = self.inner.root.join(&bot.id);
         super::super::create_private_dir(&folder)?;
-        let config = workspace.chat(&bot.chat_id)?.and_then(|chat| chat.config);
+        let config = self
+            .routine_source_chat(bot, routine)
+            .and_then(|chat| chat.config);
         let chat = hidden_chat(
             self.device_id(),
             &routine.name,
@@ -575,6 +573,22 @@ impl Bots {
         workspace.import_chat_row(&chat)?;
         tracing::info!(routine = %routine.id, thread = %chat.id, "routine thread created");
         Ok(chat.id)
+    }
+
+    /// Source chat whose config a routine inherits when unset: its scoped topic
+    /// chat if present, else the workspace's primary chat.
+    fn routine_source_chat(&self, bot: &Bot, routine: &BotRoutine) -> Option<Chat> {
+        let ws = &self.inner.workspace;
+        if let Some(topic_id) = routine
+            .topic_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Ok(Some(chat)) = ws.chat(topic_id)
+        {
+            return Some(chat);
+        }
+        ws.chat(&bot.chat_id).ok().flatten()
     }
 
     /// A project routine's session: `standing` while it is still this
@@ -737,10 +751,11 @@ impl Bots {
         run_result(entries, run_at)
     }
 
-    /// Tell the bot chat a settled run ended, once: its output as a `post`
-    /// attributed to the routine, and the workspace agent's turn about it
-    /// ([`crate::bots::notice`]). A bot chat in the middle of a turn gets
-    /// them after the turn (`true`: watch for that).
+    /// Tell a topic-scoped routine's topic chat a settled run ended, once: its
+    /// output as a `post` attributed to the routine, and the workspace agent's
+    /// turn about it ([`crate::bots::notice`]). Standing routines
+    /// (`topic_chat_id: None`) never post into open topic chats; they surface
+    /// quietly in Routines via `routine.last_run` / `has_unread_run()`.
     fn post_routine_output(
         &self,
         bot: &Bot,
@@ -749,6 +764,14 @@ impl Bots {
         now_ms: i64,
         pass: &NoticePass,
     ) -> bool {
+        let Some(target_chat_id) = routine
+            .topic_chat_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            return false;
+        };
         let outcome = run.outcome;
         if !matches!(outcome, RunOutcome::Done | RunOutcome::Failed) {
             return false;
@@ -799,7 +822,7 @@ impl Bots {
             }),
             entry_id,
         };
-        self.post_notice(bot, notice, now_ms, pass) == Posted::Waiting
+        self.post_notice(bot, target_chat_id, notice, now_ms, pass) == Posted::Waiting
     }
 }
 

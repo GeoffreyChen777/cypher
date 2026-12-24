@@ -63,7 +63,11 @@ impl Shell {
         state.chats.iter().any(|c| {
             c.id == chat_id
                 && c.bot.as_ref().is_some_and(|marker| marker.is_bot_thread())
-                && !crate::files::roots::is_workspace_chat(c, &state.bots)
+                && !crate::files::roots::is_open_workspace_chat(
+                    c,
+                    &state.bots,
+                    &state.bot_records.segments,
+                )
         })
     }
 

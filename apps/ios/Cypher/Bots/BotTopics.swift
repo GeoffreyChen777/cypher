@@ -16,7 +16,9 @@ enum TopicLimits {
     static let summaryMax = 1_500
     static let decisionTextMax = 300
     static let decisionWordsMax = 200
-    static let defaultIdleMinutes = 360
+    /// Parallel topics stay open by default (`0` = Off) so stepping away never
+    /// silently archives an in-progress topic.
+    static let defaultIdleMinutes = 0
     /// Columns per line of a card's abstract on a wide card: 46 CJK
     /// characters, 92 Latin ones (bot_topics.rs `TOPIC_ABSTRACT_COLS`). Not
     /// a limit of the rule: a card passes the columns its own width holds
@@ -35,10 +37,20 @@ enum TopicLimits {
         let cols = (2 * width / fontPx).rounded(.down)
         return cols <= 0 ? 0 : Int(min(cols, Double(UInt32.max)))
     }
-    /// The workspace settings' "New topic after" choices, minutes (0 = never).
+    /// The workspace settings' "Auto-archive idle topics" choices, minutes
+    /// (0 = Off, default).
     static let idleChoices: [(minutes: Int, label: String)] = [
-        (120, "2 h"), (360, "6 h"), (720, "12 h"), (1440, "24 h"), (0, "Never"),
+        (0, "Off"), (4_320, "3 d"), (10_080, "7 d"), (20_160, "14 d"),
     ]
+
+    /// Human label for a saved `idleMinutes` value, including legacy custom
+    /// values (e.g. `360 -> "6 h"`) not present in `idleChoices`.
+    static func formatIdleChoice(_ minutes: Int) -> String {
+        if minutes <= 0 { return "Off" }
+        if minutes >= 2_880, minutes.isMultiple(of: 1_440) { return "\(minutes / 1_440) d" }
+        if minutes.isMultiple(of: 60) { return "\(minutes / 60) h" }
+        return "\(minutes) m"
+    }
 }
 
 /// A string enum that reads values it doesn't know as `.unknown`.
@@ -105,6 +117,10 @@ struct BotSegment: Codable, Hashable, Identifiable, Sendable {
     var pass: TopicPass?
     var prev: String?
     var next: String?
+    /// Linked worktree path created by the host when this topic's direct
+    /// project work needed isolation from another open topic writing to the
+    /// same checkout. Host-written only.
+    var worktreePath: String?
 
     /// A range of a legacy doc rather than a whole doc.
     var isRange: Bool { range != nil || id != chatId }
@@ -150,7 +166,7 @@ struct TopicPass: Codable, Hashable, Sendable {
 extension BotSegment {
     private enum CodingKeys: String, CodingKey {
         case id, botId, chatId, seq, state, reason, openedAt, closedAt, range, firstAt, lastAt
-        case entries, ownerMessages, bytes, title, summary, summaryState, pass, prev, next
+        case entries, ownerMessages, bytes, title, summary, summaryState, pass, prev, next, worktreePath
     }
 
     init(from decoder: Decoder) throws {
@@ -177,6 +193,7 @@ extension BotSegment {
         pass = try? c.decodeIfPresent(TopicPass.self, forKey: .pass)
         prev = try c.decodeIfPresent(String.self, forKey: .prev)
         next = try c.decodeIfPresent(String.self, forKey: .next)
+        worktreePath = try c.decodeIfPresent(String.self, forKey: .worktreePath)
     }
 }
 

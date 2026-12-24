@@ -328,12 +328,15 @@ impl Shell {
                 )
         });
         let logo = self.render_logo(theme, cx);
+        let account = account.filter(|_| buttons.account);
+        let bot_toolbar = self.render_sidebar_workspace_toolbar(account.is_some(), theme, cx);
         div()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
+            .gap(px(4.0))
             // Align the brand with the project icons inside their inset cards.
             .pl(px(18.0))
             .pr(px(Theme::SPACE_SM))
@@ -349,8 +352,9 @@ impl Shell {
                     .gap(px(2.0))
                     .children(view_button)
                     .children(quick_chat)
+                    .children(bot_toolbar)
                     .children(add)
-                    .children(account.filter(|_| buttons.account)),
+                    .children(account),
             )
             .into_any_element()
     }

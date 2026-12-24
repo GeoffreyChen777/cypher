@@ -917,6 +917,7 @@ impl Bots {
             proposed_level: Some(proposed_level),
             level_quote,
             applied_level: None,
+            last_seen_at: None,
         };
         // The row keeps previews; what they cut goes to the chat doc first
         // (docs/design/plan-body.md §4), so no device sees a row whose body
@@ -1645,16 +1646,18 @@ impl Bots {
         .await?;
 
         let ws = &self.inner.workspace;
-        let bot_config = ws
-            .chat(&view.bot.chat_id)?
-            .and_then(|c| c.config)
-            .unwrap_or(ChatConfig {
-                harness: HarnessId::Pi,
-                model: None,
-                reasoning: None,
-                model_options: Default::default(),
-                sandbox: SandboxLevel::WorkspaceWrite,
-            });
+        let bot_config = match ws.chat(&work.chat_id)? {
+            Some(chat) => Some(chat),
+            None => ws.chat(&view.bot.chat_id)?,
+        }
+        .and_then(|c| c.config)
+        .unwrap_or(ChatConfig {
+            harness: HarnessId::Pi,
+            model: None,
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+        });
         // This call's choice, else the step's, else the workspace's for
         // sessions, else the workspace chat's own config.
         let choice = choice.or(&step.session_choice).or(&view.bot.session_choice);

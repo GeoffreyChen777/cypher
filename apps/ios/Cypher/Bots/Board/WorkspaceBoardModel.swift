@@ -117,47 +117,60 @@ struct WorkspaceWorkCardSnapshot: Equatable {
     }
 }
 
-/// The five cards rendered in the tablet Workspace Mode left sidebar, in exact
-/// top-to-bottom desktop parity order (`crates/ui/src/shell/bots/board.rs`).
+/// The two-zone sections rendered in the tablet/Duo Workspace Mode left
+/// sidebar (`crates/ui/src/shell/bots/board.rs`):
+/// - Upper Zone: `needs` (aggregated Needs you), `topics` (open Topics +
+///   shallow 2-level `Work` / topic-scoped `Routine` spine)
+/// - Lower Zone (Workspace Base): `routines` (standing routines), `projects`,
+///   `connections`, `history` (archived topics & executed work).
 enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
     case needs
-    case work
+    case topics
     case routines
     case projects
     case connections
+    case history
 
-    /// Maps the currently open right-panel target to the sidebar card that owns
-    /// it (`board.rs` `card_of`). Returns nil when the panel is closed or the
-    /// open page is owned by the chat rather than a sidebar card.
+    /// Maps the currently open right-panel target to the sidebar section that
+    /// owns it (`board.rs` `card_of`). Returns nil when the panel is closed or
+    /// the open page is owned by the chat rather than a sidebar section.
     static func cardOf(
         _ target: RightDetailTarget?,
-        threadKind: (String) -> BotThread? = { _ in nil }
+        threadKind: (String) -> BotThread? = { _ in nil },
+        isScopedRoutine: (String) -> Bool = { _ in false }
     ) -> WorkspaceBoardCard? {
         guard let target else { return nil }
         switch target {
         case .history:
-            return nil
+            return .history
         case .session:
             return .projects
         case .thread(let chatId, _):
-            return cardOfThread(threadKind(chatId))
+            return cardOfThread(threadKind(chatId), isScopedRoutine: isScopedRoutine)
         case .botPage(_, let page):
-            return cardOf(page: page)
+            return cardOf(page: page, isScopedRoutine: isScopedRoutine)
         }
     }
 
-    /// Maps a `BotPage` to the sidebar card that owns it (`board.rs` `card_of`).
-    static func cardOf(page: BotPage) -> WorkspaceBoardCard? {
+    /// Maps a `BotPage` to the sidebar section that owns it (`board.rs` `card_of`).
+    static func cardOf(
+        page: BotPage,
+        isScopedRoutine: (String) -> Bool = { _ in false }
+    ) -> WorkspaceBoardCard? {
         switch page {
-        case .overview, .topic, .decisions, .memory, .memoryFile:
+        case .overview, .decisions, .memory, .memoryFile:
             return nil
+        case .topic, .history:
+            return .history
         case .needsYou, .approval, .asking:
             return .needs
         case .work, .workItem, .activity:
-            return .work
+            return .topics
         case .post(let entryId):
-            return entryId.hasPrefix("routine-") ? .routines : .work
-        case .routines, .routine, .routineForm:
+            return entryId.hasPrefix("routine-") ? .routines : .topics
+        case .routine(let id):
+            return isScopedRoutine(id) ? .topics : .routines
+        case .routines, .routineForm:
             return .routines
         case .projects, .project:
             return .projects
@@ -166,20 +179,25 @@ enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
         }
     }
 
-    /// Maps a hidden thread's `BotThread` kind to its owning card (`board.rs`).
-    static func cardOfThread(_ thread: BotThread?) -> WorkspaceBoardCard {
+    /// Maps a hidden thread's `BotThread` kind to its owning section (`board.rs`).
+    static func cardOfThread(
+        _ thread: BotThread?,
+        isScopedRoutine: (String) -> Bool = { _ in false }
+    ) -> WorkspaceBoardCard {
         switch thread {
-        case .routine?, .routineSession?:
-            return .routines
+        case .routine(let id)?, .routineSession(let id)?:
+            return isScopedRoutine(id) ? .topics : .routines
         case .peer?:
             return .connections
+        case .segment?:
+            return .history
         default:
-            return .work
+            return .topics
         }
     }
 
-    /// Resolves which drawn card receives the subtle neutral elevated plate.
-    /// Returns nil when nothing is open or the owning card is not drawn.
+    /// Resolves which drawn section receives the subtle neutral elevated plate.
+    /// Returns nil when nothing is open or the owning section is not drawn.
     static func focusedCard(
         wanted: WorkspaceBoardCard?,
         drawn: Set<WorkspaceBoardCard>

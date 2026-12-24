@@ -714,6 +714,7 @@ fn an_ended_plan_from_an_older_host_reads_with_its_steps_closed() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     let mut s = AppState::new();
     s.apply_bot_records(BotRecords {

@@ -90,6 +90,9 @@ struct BoardNeedRow: Identifiable, Equatable {
     /// A permission prompt's tone (the card header's rule): the row and its
     /// card draw the header's icon in neutral ink instead of `symbol`.
     var tone: PermissionCardModel.Tone? = nil
+    /// Originating topic context (chatId, title, open-topic palette dot index)
+    /// resolved via `aggregatedNeedsYou`.
+    var topicContext = NeedsYouTopicContext()
 
     var id: String { item.id }
 
@@ -518,33 +521,39 @@ extension WorkspaceData {
             chat: botChat(bot).map(indicator(for:)) ?? .idle)
     }
 
-    /// The Needs you rows, most pressing first; an item whose record is gone
-    /// is left out.
+    /// The Needs you rows, most pressing first, paired with source-topic
+    /// context from `aggregatedNeedsYou`; an item whose record is gone is left out.
     func boardNeedRows(_ bot: Bot) -> [BoardNeedRow] {
-        needsYou(botId: bot.id).compactMap { boardNeedRow($0, bot: bot) }
+        aggregatedNeedsYou(of: bot).compactMap { agg in
+            boardNeedRow(agg.item.needsYouItem, bot: bot, topicContext: agg.topic)
+        }
     }
 
-    func boardNeedRow(_ item: NeedsYouItem, bot: Bot) -> BoardNeedRow? {
+    func boardNeedRow(
+        _ item: NeedsYouItem, bot: Bot, topicContext: NeedsYouTopicContext? = nil
+    ) -> BoardNeedRow? {
+        let context = topicContext ?? resolvedTopicContext(for: item, bot: bot)
         switch item {
         case .chat(let chatId):
             let chat = chat(id: chatId)
             return BoardNeedRow(
                 item: item, symbol: "bubble.left", title: "\(singleLine(bot.name)) asked you something",
                 sub: chat?.lastMessagePreview.map(singleLine) ?? "In your conversation", at: chat?.lastMessageAt,
-                source: singleLine(bot.name))
+                source: singleLine(bot.name), topicContext: context)
         case .plan(let id):
             guard let work = work(id: id) else { return nil }
             let steps = work.steps.count
             return BoardNeedRow(
                 item: item, symbol: "checklist", title: singleLine(work.title),
                 sub: "Plan to approve · \(steps) step\(steps == 1 ? "" : "s")", at: work.createdAt,
-                source: "Plan to approve · \(steps) step\(steps == 1 ? "" : "s")")
+                source: "Plan to approve · \(steps) step\(steps == 1 ? "" : "s")", topicContext: context)
         case .approval(let id):
             guard let approval = approval(id: id) else { return nil }
             return BoardNeedRow(
                 item: item, symbol: "checkmark.shield", title: singleLine(approval.action),
                 sub: singleLine(approval.reason), at: approval.createdAt,
-                source: approval.workId.flatMap { work(id: $0) }.map { singleLine($0.title) } ?? singleLine(bot.name))
+                source: approval.workId.flatMap { work(id: $0) }.map { singleLine($0.title) } ?? singleLine(bot.name),
+                topicContext: context)
         case .asking(let chatId, _):
             guard let chat = chat(id: chatId) else { return nil }
             let project = chat.spaceId.flatMap { id in spaces.first { $0.id == id } }?.displayName
@@ -563,13 +572,45 @@ extension WorkspaceData {
                 source: askingSource(chat, title: title, project: project),
                 askingChatId: question?.chatId ?? chatId, waiting: waiting,
                 // A permission prompt: its card header's icon, neutral ink.
-                tone: ask.flatMap { PermissionCardModel.Tone($0) })
+                tone: ask.flatMap { PermissionCardModel.Tone($0) }, topicContext: context)
         case .review(let id):
             guard let exchange = exchange(id: id) else { return nil }
             let peer = connection(id: exchange.connectionId)?.peer.name ?? "a connected workspace"
             return BoardNeedRow(
                 item: item, symbol: reviewSymbol, title: singleLine(exchange.question),
-                sub: "Review the answer to \(peer)", at: exchange.askedAt, source: "Answer to \(peer), to review")
+                sub: "Review the answer to \(peer)", at: exchange.askedAt, source: "Answer to \(peer), to review",
+                topicContext: context)
+        }
+    }
+
+    private func resolvedTopicContext(for item: NeedsYouItem, bot: Bot) -> NeedsYouTopicContext {
+        switch item {
+        case .chat(let chatId):
+            return topicContext(chatId: chatId, botId: bot.id)
+        case .plan(let workId):
+            return topicContext(chatId: work(id: workId)?.chatId, botId: bot.id)
+        case .approval(let approvalId):
+            guard let approval = approval(id: approvalId) else { return NeedsYouTopicContext() }
+            if let workId = approval.workId, let chatId = work(id: workId)?.chatId {
+                return topicContext(chatId: chatId, botId: bot.id)
+            }
+            if topicSegment(chatId: approval.threadChatId, botId: bot.id) != nil {
+                return topicContext(chatId: approval.threadChatId, botId: bot.id)
+            }
+            let routineTopic = botRecords.routines
+                .first { $0.botId == bot.id && $0.sessionIds.contains(approval.threadChatId) }?
+                .topicChatId
+            return topicContext(chatId: routineTopic, botId: bot.id)
+        case .asking(let chatId, let workId):
+            if let workId, let workChat = work(id: workId)?.chatId {
+                return topicContext(chatId: workChat, botId: bot.id)
+            }
+            let routineTopic = botRecords.routines
+                .first { $0.botId == bot.id && $0.sessionIds.contains(chatId) }?
+                .topicChatId
+            return topicContext(chatId: routineTopic, botId: bot.id)
+        case .review:
+            return NeedsYouTopicContext()
         }
     }
 

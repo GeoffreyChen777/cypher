@@ -540,6 +540,10 @@ impl TextInput {
         });
     }
 
+    pub(super) fn mod_submit(&mut self, _: &ModSubmit, _: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(TextInputEvent::ModSubmitted);
+    }
+
     pub(super) fn mention_tab(&mut self, _: &MentionTab, _: &mut Window, cx: &mut Context<Self>) {
         if self.mention_has_selection {
             cx.emit(TextInputEvent::MentionAccept);

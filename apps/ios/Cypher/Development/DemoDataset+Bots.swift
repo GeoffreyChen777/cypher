@@ -358,6 +358,193 @@ extension DemoDataset {
         if let thread = work.threadChatId { chats.removeAll { $0.id == thread } }
     }
 
+    // MARK: Parallel topics & seen state (offline demo handlers)
+
+    func openWorkspaceTopic(
+        botId: String, title: String?, prompt: String?, fromRoutineId: String?,
+        model: String?, thinking: String?, fast: Bool?
+    ) async throws -> OpenWorkspaceTopicReply {
+        guard let botIx = bots.firstIndex(where: { $0.id == botId }) else {
+            throw BotActionError.missing("workspace")
+        }
+        let bot = bots[botIx]
+        guard botHostOnline(bot) else { throw BotActionError.hostOffline(bot) }
+        let now = nowMs()
+        let nextSeq = (botRecords.segments.filter { $0.botId == botId }.map(\.seq).max() ?? 0) + 1
+        let chatId = "chat-\(botId)-topic-\(nextSeq)-\(UUID().uuidString.lowercased().prefix(4))"
+        let routine = fromRoutineId.flatMap { id in botRecords.routines.first { $0.id == id && $0.botId == botId } }
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPrompt = prompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle: String? =
+            if let trimmedTitle, !trimmedTitle.isEmpty {
+                clip(trimmedTitle, max: TopicLimits.titleMax)
+            } else if let routine {
+                clip("Discuss: \(routine.name)", max: TopicLimits.titleMax)
+            } else if let trimmedPrompt, !trimmedPrompt.isEmpty {
+                clip(trimmedPrompt, max: 48)
+            } else {
+                nil
+            }
+
+        var config = botChat(bot)?.config ?? ChatConfig(harness: "pi", model: "demo/pi", reasoning: "high")
+        if let model, !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { config.model = model }
+        if let thinking, !thinking.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            config.reasoning = thinking
+        }
+        let seedText: String? =
+            if let trimmedPrompt, !trimmedPrompt.isEmpty {
+                trimmedPrompt
+            } else if let routine {
+                "Let's discuss the standing routine “\(routine.name)”."
+            } else {
+                nil
+            }
+        let preview = seedText.map { clip($0, max: 120) }
+        chats.append(
+            Chat(
+                id: chatId, deviceId: bot.hostDeviceId, title: resolvedTitle ?? "Topic \(nextSeq)",
+                archived: false, cwd: "/Users/dev/.cypher/bots/\(botId)", branch: nil, checkoutId: nil,
+                config: config, lastMessagePreview: preview, lastMessageAt: seedText == nil ? nil : now,
+                createdAt: now, spaceId: nil, lastSeenAt: now,
+                bot: BotChatMarker(botId: botId, origin: .owner, thread: .main)))
+        sessions[chatId] = SessionRow(
+            chatId: chatId, deviceId: bot.hostDeviceId, status: .idle, startedAt: nil, updatedAt: now)
+
+        let segment = BotSegment(
+            id: chatId, botId: botId, chatId: chatId, seq: nextSeq, state: .open, reason: .owner,
+            openedAt: now, firstAt: seedText == nil ? nil : now, lastAt: now,
+            entries: seedText == nil ? 0 : 2, ownerMessages: seedText == nil ? 0 : 1,
+            title: resolvedTitle)
+        botRecords.segments.append(segment)
+        bots[botIx].chatId = chatId
+
+        if let seedText {
+            let replyText: String =
+                if let routine {
+                    "Loaded **\(routine.name)** (\(routine.schedule.describe))."
+                        + (routine.lastRun?.summary.map { "\n\nLatest run: \($0)" } ?? "")
+                        + "\n\nWhat would you like to adjust or investigate?"
+                } else {
+                    "Started a fresh topic for this thread. Tell me what you'd like to tackle first."
+                }
+            sessionStore(for: chatId).setEntries([
+                MessageEntry(
+                    id: "\(chatId)-u1", role: .user, parts: [.text(id: "\(chatId)-u1-t", text: seedText)],
+                    createdAt: now, deviceId: "ios-demo", status: .complete),
+                MessageEntry(
+                    id: "\(chatId)-a1", role: .assistant, parts: [.text(id: "\(chatId)-a1-t", text: replyText)],
+                    createdAt: now + 1_000, deviceId: bot.hostDeviceId, status: .complete),
+            ])
+        }
+
+        let openCount = allOpenTopics(of: botId).count
+        let warning: String? =
+            openCount > openTopicsSoftCap
+            ? "You have \(openCount) open topics. Archive finished topics to keep the workspace focused."
+            : nil
+        return OpenWorkspaceTopicReply(
+            segment: segment, chatId: chatId, openTopicCount: openCount, softCapWarning: warning)
+    }
+
+    func archiveWorkspaceTopic(botId: String, chatId: String) async throws -> ArchiveWorkspaceTopicReply {
+        guard let botIx = bots.firstIndex(where: { $0.id == botId }) else {
+            throw BotActionError.missing("workspace")
+        }
+        let now = nowMs()
+        if let segIx = botRecords.segments.firstIndex(where: {
+            $0.botId == botId && $0.chatId == chatId && !$0.isRange
+        }) {
+            botRecords.segments[segIx].state = .closed
+            botRecords.segments[segIx].closedAt = now
+            if botRecords.segments[segIx].summary == nil {
+                botRecords.segments[segIx].summary =
+                    "Archived from the workspace board. All transcript turns and executed work remain searchable in History."
+                botRecords.segments[segIx].summaryState = .done
+            }
+        }
+        if let chatIx = chats.firstIndex(where: { $0.id == chatId }) {
+            chats[chatIx].bot = BotChatMarker(botId: botId, origin: .owner, thread: .segment)
+        }
+        sessions[chatId] = nil
+
+        // Promote any topic-scoped routines attached to this topic to standing workspace routines.
+        var promoted: [String] = []
+        for ix in botRecords.routines.indices
+        where botRecords.routines[ix].botId == botId
+            && botRecords.routines[ix].topicChatId?.trimmingCharacters(in: .whitespacesAndNewlines) == chatId
+        {
+            botRecords.routines[ix].topicChatId = nil
+            botRecords.routines[ix].updatedAt = now
+            promoted.append(botRecords.routines[ix].id)
+        }
+
+        let nextPrimary: String? =
+            if bots[botIx].chatId == chatId {
+                openTopics(of: bots[botIx], primaryChat: nil).first?.chatId
+            } else {
+                bots[botIx].chatId
+            }
+        if let nextPrimary {
+            bots[botIx].chatId = nextPrimary
+        }
+        return ArchiveWorkspaceTopicReply(
+            closedChatId: chatId, promotedRoutineIds: promoted, primaryChatId: nextPrimary)
+    }
+
+    func focusWorkspaceTopic(botId: String, chatId: String) async throws -> FocusWorkspaceTopicReply {
+        guard let botIx = bots.firstIndex(where: { $0.id == botId }) else {
+            throw BotActionError.missing("workspace")
+        }
+        let openIds = Set(allOpenTopics(of: botId).map(\.chatId))
+        guard openIds.contains(chatId) || bots[botIx].chatId == chatId else {
+            throw BotActionError("That topic is no longer open.")
+        }
+        bots[botIx].chatId = chatId
+        return FocusWorkspaceTopicReply(primaryChatId: chatId)
+    }
+
+    func markBotWorkSeen(workId: String, at: Int64?) async throws {
+        guard let ix = botRecords.work.firstIndex(where: { $0.id == workId }) else { return }
+        let prev = botRecords.work[ix].lastSeenAt ?? Int64.min
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), botRecords.work[ix].finishedAt, prev)
+        botRecords.work[ix].lastSeenAt = seenAt
+    }
+
+    func markBotRoutineSeen(routineId: String, at: Int64?) async throws {
+        guard let ix = botRecords.routines.firstIndex(where: { $0.id == routineId }) else { return }
+        let prev = botRecords.routines[ix].lastSeenRunAt ?? Int64.min
+        let runEnd = botRecords.routines[ix].lastRun.map { $0.endedAt ?? $0.at } ?? 0
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), runEnd, prev)
+        botRecords.routines[ix].lastSeenRunAt = seenAt
+    }
+
+    func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return TopicSearchReply() }
+        let needle = trimmed.lowercased()
+        var hits: [TopicHit] = []
+        for segment in Topics.segments(botRecords.segments, of: bot.id).reversed() {
+            let summary = segment.summary ?? ""
+            let title = segment.cardTitle
+            if title.lowercased().contains(needle) || summary.lowercased().contains(needle) {
+                let excerpt = summary.isEmpty ? title : summary
+                var matches: [[Int]] = []
+                if let range = excerpt.lowercased().range(of: needle) {
+                    let start = excerpt.utf16.distance(from: excerpt.startIndex, to: range.lowerBound)
+                    let length = excerpt.utf16.distance(from: range.lowerBound, to: range.upperBound)
+                    matches = [[start, length]]
+                }
+                hits.append(
+                    TopicHit(
+                        segmentId: segment.id, chatId: segment.chatId, seq: segment.seq,
+                        entryId: "\(segment.chatId)-u1", at: segment.lastAt ?? segment.openedAt,
+                        role: "assistant", excerpt: excerpt, matches: matches, score: 1))
+                if hits.count >= limit { break }
+            }
+        }
+        return TopicSearchReply(hits: hits)
+    }
+
     func createInvite(botId: String) async throws -> InviteCreated {
         guard let bot = bot(id: botId) else { throw BotActionError.missing("workspace") }
         guard botHostOnline(bot) else { throw BotActionError.hostOffline(bot) }

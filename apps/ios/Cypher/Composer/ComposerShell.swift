@@ -66,6 +66,10 @@ struct ComposerShell<Chips: View>: View {
     var keepExpanded = false
     var onSend: () -> Void
     var onStop: () -> Void = {}
+    /// 1-click "New topic" action shown while a workspace topic is actively
+    /// working (carries non-empty draft as prompt or opens an empty new topic).
+    var onNewTopic: (() -> Void)? = nil
+    var openingNewTopic = false
     /// Staged image attachments (attachment-ui.tsx AttachmentStrip inside the
     /// pill). Non-empty forces the expanded layout, like focus.
     var attachments: [StagedAttachment] = []
@@ -185,11 +189,19 @@ struct ComposerShell<Chips: View>: View {
                     // under the attach / send circles.
                     .mask(chipEdgeMask)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    if onNewTopic != nil {
+                        newTopicButton
+                    }
                     gaugedActionButton
                 }
                 .padding(.top, 8)
             } else {
-                gaugedActionButton
+                HStack(spacing: 8) {
+                    if onNewTopic != nil {
+                        newTopicButton
+                    }
+                    gaugedActionButton
+                }
             }
         }
         // 12pt right of the send button in both forms, room for the context
@@ -257,6 +269,41 @@ struct ComposerShell<Chips: View>: View {
         // A live Steer does not transition the session's running state.
         // Explicitly retire the native editor's cached text on success.
         .id(editorRevision)
+    }
+
+    /// 1-click "New topic" pill shown beside Steer/Stop while a workspace topic
+    /// is actively working, keeping existing Steer/Stop semantics untouched.
+    private var newTopicButton: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onNewTopic?()
+        } label: {
+            HStack(spacing: 5) {
+                if openingNewTopic {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Theme.text)
+                } else {
+                    Image(systemName: "plus.bubble")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                Text("New topic")
+                    .font(Theme.sans(12.5, weight: .medium, relativeTo: .caption))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(Theme.text)
+            .padding(.horizontal, 11)
+            .frame(height: 36)
+            .background(whiteAlpha(0.08), in: Capsule())
+            .overlay(Capsule().strokeBorder(whiteAlpha(0.10), lineWidth: 0.75))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy || openingNewTopic)
+        .fixedSize()
+        .accessibilityLabel("New topic")
+        .accessibilityHint("Start a new parallel topic")
+        .accessibilityIdentifier("composer-new-topic")
     }
 
     private var attachButton: some View {

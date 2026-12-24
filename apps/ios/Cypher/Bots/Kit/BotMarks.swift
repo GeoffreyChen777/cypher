@@ -307,3 +307,144 @@ struct BotQuote: View {
         .padding(.vertical, 4)
     }
 }
+
+// MARK: - Parallel Topics quiet marks
+
+/// Ultra-subtle 4.5 pt neutral dot indicating an unread `Routine` run (never
+/// bright accent blue).
+struct UnreadDot: View {
+    var size: CGFloat = 4.5
+
+    var body: some View {
+        Circle()
+            .fill(Theme.textMuted.opacity(0.45))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Quiet muted source-topic title. Renders nothing for workspace-wide items
+/// with no topic title.
+struct TopicSourceTag: View {
+    let context: NeedsYouTopicContext
+    var fontSize: CGFloat = 11.5
+
+    var body: some View {
+        if let title = context.topicTitle, !title.isEmpty {
+            Text(singleLine(title))
+                .font(Theme.sans(fontSize, weight: .medium, relativeTo: .caption2))
+                .foregroundStyle(Theme.textMuted)
+                .lineLimit(1)
+        }
+    }
+}
+
+/// Subtle neutral chip displaying a linked worktree name when an open Topic
+/// runs in an isolated git worktree (`BotSegment.worktreePath != nil`).
+struct TopicWorktreeChip: View {
+    let label: String
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "arrow.triangle.branch")
+                .font(.system(size: 8.5, weight: .semibold))
+            Text(label)
+                .font(Theme.sans(10, weight: .medium, relativeTo: .caption2))
+                .lineLimit(1)
+        }
+        .foregroundStyle(Theme.textMuted)
+        .padding(.horizontal, 5)
+        .padding(.vertical, 1.5)
+        .background(Theme.text.opacity(0.06), in: Capsule())
+    }
+}
+
+/// Restrained in-place leading mark for an open Topic row: a thin monochrome
+/// chat glyph at rest that switches directly into Cypher's semantic status mark
+/// while working, awaiting input, or holding an unseen finish/failure.
+struct TopicLeadingMark: View {
+    let status: TopicStatus
+    var indicator: ChatIndicator = .idle
+    var isFocused = false
+
+    var body: some View {
+        switch status {
+        case .working:
+            ProgressRing(state: .running, size: 12)
+        case .awaitingInput:
+            BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
+                .accessibilityLabel("Waiting on you")
+        case .unread:
+            if indicator == .errored {
+                BoardGlyph(symbol: "xmark.circle", color: Theme.danger)
+                    .accessibilityLabel("Failed")
+            } else {
+                BoardGlyph(symbol: "checkmark", color: Theme.success)
+                    .accessibilityLabel("Done")
+            }
+        case .idle:
+            Image(systemName: "bubble.left")
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(isFocused ? Theme.text.opacity(0.85) : Theme.textMuted.opacity(0.75))
+                .accessibilityHidden(true)
+        }
+    }
+}
+
+/// Quiet status mark for a shallow 2-level Topic spine child (`Work` or
+/// topic-scoped `Routine`).
+/// Quiet state mark for a 2-level topic spine child (matching main's `WorkMark`
+/// and routine mark logic — icons only, no status text).
+struct SpineChildMark: View {
+    let child: TopicSpineChild
+    var work: BotWork? = nil
+    var routine: BotRoutine? = nil
+
+    var body: some View {
+        switch child.kind {
+        case .work:
+            if let work {
+                if child.status == .awaitingInput, !work.awaitingApproval {
+                    if work.state == .running {
+                        let (done, total) = work.progress
+                        ProgressRing(state: .asking, done: done, total: total, size: 12)
+                    } else {
+                        BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
+                    }
+                } else {
+                    WorkMark(work: work)
+                }
+            } else {
+                switch child.status {
+                case .awaitingInput:
+                    BoardGlyph(symbol: "checklist", color: Theme.warning)
+                case .running:
+                    ProgressRing(state: .running, size: 12)
+                case .waiting:
+                    ProgressRing(state: .waiting, size: 12)
+                case .unread, .idle:
+                    BoardGlyph(symbol: "checkmark", color: Theme.success)
+                }
+            }
+        case .routine:
+            switch child.status {
+            case .awaitingInput:
+                if routine?.lastRun?.outcome == .running {
+                    ProgressRing(state: .asking, size: 12)
+                } else {
+                    BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
+                }
+            case .running:
+                ProgressRing(state: .running, size: 12)
+            case .waiting:
+                ProgressRing(state: .waiting, size: 12)
+            case .unread, .idle:
+                if routine?.lastRun?.outcome == .failed {
+                    BoardGlyph(symbol: "xmark.circle", color: Theme.danger)
+                } else {
+                    BoardGlyph(symbol: "arrow.trianglehead.2.clockwise", color: Theme.textMuted)
+                }
+            }
+        }
+    }
+}

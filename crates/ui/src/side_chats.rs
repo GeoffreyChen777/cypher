@@ -137,7 +137,8 @@ impl SideChatPanel {
                 | ComposerEvent::OpenAgentSettings { .. }
                 | ComposerEvent::OpenPermissionSettings { .. }
                 | ComposerEvent::OpenGithubSettings { .. }
-                | ComposerEvent::OpenMemory { .. } => {}
+                | ComposerEvent::OpenMemory { .. }
+                | ComposerEvent::OpenNewTopic { .. } => {}
                 ComposerEvent::Sent {
                     chat_id,
                     message_id,

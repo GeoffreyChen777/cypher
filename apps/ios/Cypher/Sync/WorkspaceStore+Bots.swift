@@ -243,6 +243,59 @@ extension WorkspaceStore {
         try await mutate(bot, ["op": "retryBotTopicSummary", "segmentId": segmentId], hostOnly: true)
     }
 
+    /// Open a new parallel topic in workspace `botId` (`OpenWorkspaceTopic`).
+    func openWorkspaceTopic(
+        botId: String, title: String?, prompt: String?, fromRoutineId: String?,
+        model: String?, thinking: String?, fast: Bool?
+    ) async throws -> OpenWorkspaceTopicReply {
+        guard let bot = bot(id: botId) else { throw BotActionError.missing("workspace") }
+        let request = OpenWorkspaceTopicRequest(
+            botId: botId, title: title, prompt: prompt, fromRoutineId: fromRoutineId,
+            model: model, thinking: thinking, fast: fast)
+        return try await call(bot, method: "OpenWorkspaceTopic", params: try jsonParams(request), hostOnly: true)
+    }
+
+    /// Archive an open parallel topic (`ArchiveWorkspaceTopic`).
+    func archiveWorkspaceTopic(botId: String, chatId: String) async throws -> ArchiveWorkspaceTopicReply {
+        guard let bot = bot(id: botId) else { throw BotActionError.missing("workspace") }
+        let request = ArchiveWorkspaceTopicRequest(botId: botId, chatId: chatId)
+        return try await call(bot, method: "ArchiveWorkspaceTopic", params: try jsonParams(request), hostOnly: true)
+    }
+
+    /// Focus an open parallel topic (`FocusWorkspaceTopic`).
+    func focusWorkspaceTopic(botId: String, chatId: String) async throws -> FocusWorkspaceTopicReply {
+        guard let bot = bot(id: botId) else { throw BotActionError.missing("workspace") }
+        let request = FocusWorkspaceTopicRequest(botId: botId, chatId: chatId)
+        return try await call(bot, method: "FocusWorkspaceTopic", params: try jsonParams(request), hostOnly: true)
+    }
+
+    /// Mark a finished work item seen (`Mutate markBotWorkSeen`), falling back
+    /// to an owner-field registry update when offline.
+    func markBotWorkSeen(workId: String, at: Int64?) async throws {
+        guard let work = botRecords.work.first(where: { $0.id == workId }) else { return }
+        var params: [String: Any] = ["op": "markBotWorkSeen", "workId": workId]
+        if let at { params["at"] = at }
+        let reached = try await mutateIfReachable(bot(id: work.botId), params)
+        guard !reached else { return }
+        let prev = work.lastSeenAt ?? Int64.min
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), work.finishedAt, prev)
+        try updateRecord("botWork", workId, what: "plan", ["lastSeenAt": .int(seenAt)])
+    }
+
+    /// Mark a routine's latest finished run seen (`Mutate markBotRoutineSeen`),
+    /// falling back to an owner-field registry update when offline.
+    func markBotRoutineSeen(routineId: String, at: Int64?) async throws {
+        guard let routine = botRecords.routines.first(where: { $0.id == routineId }) else { return }
+        var params: [String: Any] = ["op": "markBotRoutineSeen", "routineId": routineId]
+        if let at { params["at"] = at }
+        let reached = try await mutateIfReachable(bot(id: routine.botId), params)
+        guard !reached else { return }
+        let prev = routine.lastSeenRunAt ?? Int64.min
+        let runEnd = routine.lastRun.map { $0.endedAt ?? $0.at } ?? 0
+        let seenAt = at.map { max($0, prev) } ?? max(nowMs(), runEnd, prev)
+        try updateRecord("botRoutines", routineId, what: "routine", ["lastSeenRunAt": .int(seenAt)])
+    }
+
     func deleteBot(botId: String) async throws {
         guard let bot = bot(id: botId) else { return }
         // The host stops the workspace's runs and removes its folder; any

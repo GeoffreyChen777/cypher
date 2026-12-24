@@ -52,16 +52,142 @@ extension WorkspaceData {
         planQuestion(chatId) != nil
     }
 
-    /// What waits on the owner for a workspace, most pressing first: its
-    /// own chat asking, then approvals, sessions its plans started or
-    /// steered that ask (or a child chat under one), plans and review
-    /// drafts (bots.rs `bot_needs`).
+    /// What waits on the owner for a workspace, most pressing first: any open
+    /// topic chat asking, then approvals, sessions its plans or routines
+    /// started/steered that ask, plans and review drafts (bots.rs `bot_needs`).
     func needsYou(botId: String) -> [NeedsYouItem] {
         let tree = chatTree
         let now = nowMs()
-        return botRecords.needsYou(botId: botId, chatId: bot(id: botId)?.chatId) {
+        let primary = bot(id: botId)?.chatId
+        return Cypher.aggregatedNeedsYou(
+            records: botRecords, botId: botId, primaryChat: primary
+        ) {
+            planQuestion($0, tree: tree, now: now) != nil
+        }.map(\.item.needsYouItem)
+    }
+
+    /// Aggregated Needs you entries paired with their originating topic context
+    /// (`parallel_topics.rs aggregated_needs_you`).
+    func aggregatedNeedsYou(of bot: Bot) -> [AggregatedNeedsYouItem] {
+        let tree = chatTree
+        let now = nowMs()
+        return Cypher.aggregatedNeedsYou(
+            records: botRecords, botId: bot.id, primaryChat: bot.chatId
+        ) {
             planQuestion($0, tree: tree, now: now) != nil
         }
+    }
+
+    // MARK: Parallel topics projections
+
+    /// Live activity snapshot for one open topic chat.
+    func topicActivity(for chatId: String, tree: ChatTree? = nil, now: Int64 = nowMs()) -> TopicActivity {
+        let asking = planQuestion(chatId, tree: tree, now: now) != nil
+        let chat = chat(id: chatId)
+        let status: TopicStatus =
+            if asking {
+                .awaitingInput
+            } else if let chat {
+                TopicStatus.of(chatIndicator(chat: chat, live: effectiveStatus(sessions[chatId], now: now)))
+            } else if let live = effectiveStatus(sessions[chatId], now: now) {
+                switch live {
+                case .working: .working
+                case .awaitingInput: .awaitingInput
+                case .errored, .idle: .idle
+                }
+            } else {
+                .idle
+            }
+        return TopicActivity(status: status, lastActivityAt: chat?.lastMessageAt ?? 0)
+    }
+
+    /// Every deduplicated open whole-doc topic of `botId` in `(seq, id)` order.
+    func allOpenTopics(of botId: String) -> [BotSegment] {
+        Cypher.allOpenTopics(segments: botRecords.segments, botId: botId)
+    }
+
+    /// Soft-cap status for `botId`'s open topics.
+    func openTopicsCap(of botId: String) -> OpenTopicsCap {
+        Cypher.openTopicsCap(segments: botRecords.segments, botId: botId)
+    }
+
+    /// Open topics for `bot` sorted by activity and capped at `openTopicsSoftCap`,
+    /// preserving `primaryChat ?? bot.chatId`.
+    func openTopics(of bot: Bot, primaryChat: String? = nil) -> [BotSegment] {
+        let tree = chatTree
+        let now = nowMs()
+        return Cypher.openTopics(
+            segments: botRecords.segments,
+            botId: bot.id,
+            primaryChat: primaryChat ?? bot.chatId
+        ) { chatId in
+            topicActivity(for: chatId, tree: tree, now: now)
+        }
+    }
+
+    /// Stable collision-avoiding palette index map (`chatId -> 0..<6`) for all
+    /// open topics of `botId`.
+    func openTopicColours(of botId: String) -> [String: Int] {
+        Cypher.openTopicColours(allOpenTopics(of: botId))
+    }
+
+    /// Shallow 2-level child spine under one open topic (`Work` + topic-scoped
+    /// `Routine` only).
+    func topicSpineChildren(of topicChatId: String, tree: ChatTree? = nil, now: Int64 = nowMs()) -> [TopicSpineChild] {
+        let resolvedTree = tree ?? chatTree
+        return Cypher.topicSpineChildren(
+            topicChatId: topicChatId,
+            works: botRecords.work,
+            routines: botRecords.routines
+        ) { chatId in
+            planQuestion(chatId, tree: resolvedTree, now: now) != nil
+        }
+    }
+
+    /// Standing workspace routines for `botId` shown in the lower Workspace Base.
+    func standingRoutines(of botId: String) -> [BotRoutine] {
+        let openIds = allOpenTopics(of: botId).map(\.chatId)
+        return Cypher.standingRoutines(botRecords.routines, botId: botId, openTopicIds: openIds)
+    }
+
+    /// Whole-doc topic segment for `chatId` in `botId`, if any.
+    func topicSegment(chatId: String, botId: String) -> BotSegment? {
+        botRecords.segments
+            .filter { $0.botId == botId && $0.chatId == chatId && !$0.isRange }
+            .min { ($0.seq, $0.id) < ($1.seq, $1.id) }
+    }
+
+    /// Originating topic context (`chatId`, title, open-topic palette index)
+    /// for any topic chat id in `botId`.
+    func topicContext(chatId: String?, botId: String) -> NeedsYouTopicContext {
+        let trimmed = chatId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        guard !trimmed.isEmpty else { return NeedsYouTopicContext() }
+        let colours = openTopicColours(of: botId)
+        if let seg = topicSegment(chatId: trimmed, botId: botId) {
+            return NeedsYouTopicContext(
+                topicChatId: seg.chatId,
+                topicTitle: seg.cardTitle,
+                topicColourIndex: colours[seg.chatId])
+        }
+        return NeedsYouTopicContext(topicChatId: trimmed, topicTitle: nil, topicColourIndex: nil)
+    }
+
+    /// Archived (non-open) topics for `botId`, newest first.
+    func archivedTopics(of botId: String) -> [BotSegment] {
+        botRecords.segments
+            .filter { $0.botId == botId && $0.state != .open }
+            .sorted { lhs, rhs in
+                let lAt = lhs.closedAt ?? lhs.lastAt ?? lhs.openedAt
+                let rAt = rhs.closedAt ?? rhs.lastAt ?? rhs.openedAt
+                if lAt != rAt { return lAt > rAt }
+                if lhs.seq != rhs.seq { return lhs.seq > rhs.seq }
+                return lhs.id < rhs.id
+            }
+    }
+
+    /// Works executed under `topicChatId`, newest first.
+    func executedWorks(in topicChatId: String) -> [BotWork] {
+        Cypher.topicExecutedWorks(topicChatId: topicChatId, works: botRecords.work)
     }
 
     func needsYouCount(botId: String) -> Int {
@@ -176,11 +302,16 @@ extension WorkspaceData {
     }
 
     /// What a workspace is doing, most pressing first (picker.rs): what needs
-    /// the owner, its chat working, a pause, an offline host.
+    /// the owner, any open topic working, a pause, an offline host.
     func botStatus(_ bot: Bot) -> BotListStatus {
         let needs = needsYouCount(botId: bot.id)
         if needs > 0 { return .needsYou(needs) }
         if let chat = botChat(bot), indicator(for: chat) == .working { return .working }
+        if allOpenTopics(of: bot.id).contains(where: { seg in
+            chat(id: seg.chatId).map { indicator(for: $0) == .working } ?? false
+        }) {
+            return .working
+        }
         if bot.paused { return .paused }
         if !botHostOnline(bot) { return .hostOffline }
         return .idle

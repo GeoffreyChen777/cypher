@@ -240,9 +240,76 @@ pub(in crate::shell) enum Searched {
     Failed(String),
 }
 
+/// Which view the History panel shows: archived Topics (with search and their
+/// attached executed Work) or the cross-topic Work filter tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(in crate::shell) enum HistoryTab {
+    #[default]
+    Topics,
+    Work,
+}
+
+/// Filter past and live workspace work items across all topics by `query`
+/// (case-insensitive whitespace-separated words matching title, instruction,
+/// result, or originating topic title), newest activity first.
+pub(in crate::shell) fn filter_history_work<'a>(
+    works: &'a [cypher_proto::BotWork],
+    segments: &[BotSegment],
+    bot_id: &str,
+    query: &str,
+) -> Vec<&'a cypher_proto::BotWork> {
+    let words: Vec<String> = query.split_whitespace().map(|w| w.to_lowercase()).collect();
+    let mut rows: Vec<&cypher_proto::BotWork> = works
+        .iter()
+        .filter(|w| w.bot_id == bot_id)
+        .filter(|w| {
+            if words.is_empty() {
+                return true;
+            }
+            let topic_title = segments
+                .iter()
+                .find(|s| s.bot_id == bot_id && s.chat_id == w.chat_id && !s.is_range())
+                .map(card_title)
+                .unwrap_or_default();
+            let hay = format!(
+                "{} {} {} {}",
+                w.title,
+                w.instruction,
+                w.result.as_deref().unwrap_or_default(),
+                topic_title
+            )
+            .to_lowercase();
+            words.iter().all(|word| hay.contains(word))
+        })
+        .collect();
+    rows.sort_by_key(|w| std::cmp::Reverse(w.ended_at.or(w.started_at).unwrap_or(w.created_at)));
+    rows
+}
+
+/// Archived topics of `bot_id`, newest first, for browsing in History.
+pub(in crate::shell) fn archived_topics<'a>(
+    segments: &'a [BotSegment],
+    bot_id: &str,
+) -> Vec<&'a BotSegment> {
+    let mut rows: Vec<&BotSegment> = segments
+        .iter()
+        .filter(|s| s.bot_id == bot_id && s.state != cypher_proto::SegmentState::Open)
+        .collect();
+    rows.sort_by(|a, b| {
+        b.closed_at
+            .or(b.last_at)
+            .unwrap_or(b.opened_at)
+            .cmp(&a.closed_at.or(a.last_at).unwrap_or(a.opened_at))
+            .then_with(|| b.seq.cmp(&a.seq))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
 /// The History panel's field and its last search.
 pub(in crate::shell) struct HistoryUi {
     pub input: Entity<TextInput>,
+    pub tab: HistoryTab,
     pub query: String,
     pub searched: Searched,
     /// The debounce before searching what was typed, and the call.
@@ -270,6 +337,7 @@ impl Shell {
             });
             self.board.topics.history = Some(HistoryUi {
                 input,
+                tab: HistoryTab::Topics,
                 query: String::new(),
                 searched: Searched::Idle,
                 task: None,
@@ -373,6 +441,13 @@ impl Shell {
         cx.notify();
     }
 
+    fn set_history_tab(&mut self, tab: HistoryTab, cx: &mut Context<Self>) {
+        if let Some(history) = self.board.topics.history.as_mut() {
+            history.tab = tab;
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_history_panel(
         &mut self,
         bot: &Bot,
@@ -385,25 +460,39 @@ impl Shell {
             let handle = history.input.focus_handle(cx);
             window.focus(&handle, cx);
         }
+        let tab = history.tab;
+        let query = history.query.clone();
+        let searched = history.searched.clone();
         let field = popover::dialog_field(history.input.clone().into_any_element());
-        let (segments, host) = {
+        let focused_chat = self
+            .focused_topic_chat(&bot.id, cx)
+            .unwrap_or_else(|| bot.chat_id.clone());
+        let (segments, works, host) = {
             let state = self.state.read(cx);
             (
                 state.bot_records.segments.clone(),
+                state.bot_records.work.clone(),
                 state
                     .device_name(&bot.host_device_id)
                     .unwrap_or("its device")
                     .to_string(),
             )
         };
-        let query = history.query.clone();
-        let searched = history.searched.clone();
+        let tabs = super::parts::segmented(
+            "history-tab",
+            &[(HistoryTab::Topics, "Topics"), (HistoryTab::Work, "Work")],
+            tab,
+            Self::set_history_tab,
+            theme,
+            cx,
+        );
         let mut body = div()
             .px(px(16.0))
             .py(px(12.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(tabs)
             .child(field);
         let quiet = |text: String| {
             div()
@@ -411,65 +500,235 @@ impl Shell {
                 .text_color(theme.text_muted)
                 .child(SharedString::from(text))
         };
-        match &searched {
-            Searched::Idle => {
-                body = body.child(quiet(
-                    "Searches every topic of this chat, the earlier ones too.".into(),
-                ));
-            }
-            Searched::Searching => body = body.child(quiet("Searching…".into())),
-            Searched::Failed(why) => {
-                let local = local_matches(&segments, &bot.id, &query);
-                body = body.child(quiet(
-                    if why.to_lowercase().contains("offline")
-                        || why.to_lowercase().contains("not connected")
-                        || why.to_lowercase().contains("unreachable")
-                    {
-                        format!("Search needs {host} online. Topic titles and summaries here:")
+        let ticker = self.pulse_ticker.entity_id();
+        let now = Utc::now();
+        match tab {
+            HistoryTab::Work => {
+                let matching = filter_history_work(&works, &segments, &bot.id, &query);
+                if matching.is_empty() {
+                    body = body.child(quiet(if query.is_empty() {
+                        "No past or active plans in this workspace yet.".into()
                     } else {
-                        format!("Search didn't work: {why}. Topic titles and summaries here:")
-                    },
-                ));
-                for segment in local {
-                    let id = segment.id.clone();
-                    let key = format!("history-local-{}", segment.id);
-                    body = body.child(
-                        super::items::item_row(&key, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_panel(PanelItem::Topic(id.clone()), cx)
-                            }))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(13.0))
-                                    .text_color(theme.text)
-                                    .child(SharedString::from(card_title(segment))),
-                            ),
-                    );
+                        format!("No plans match \u{201C}{query}\u{201D}.")
+                    }));
+                } else {
+                    let state = self.state.read(cx);
+                    let mut list = div().flex().flex_col().gap(px(2.0));
+                    for w in matching {
+                        let work_id = w.id.clone();
+                        let key = format!("history-work-{work_id}");
+                        let selector = key.clone();
+                        let topic_ctx =
+                            super::topics::topic_badge_for_chat(state, &bot.id, &w.chat_id);
+                        let when = super::items::ago(
+                            w.ended_at.or(w.started_at).unwrap_or(w.created_at),
+                            now,
+                        );
+                        list = list.child(
+                            super::items::item_row(&key, false)
+                                .debug_selector(move || selector.clone())
+                                .items_start()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_bot_work(&work_id, cx);
+                                }))
+                                .child(div().pt(px(2.0)).child(super::items::mark_cell(
+                                    super::items::work_mark(w, ticker, theme),
+                                )))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(13.0))
+                                                .text_color(theme.text)
+                                                .child(SharedString::from(
+                                                    transcript::single_line(&w.title),
+                                                )),
+                                        )
+                                        .when_some(topic_ctx, |el, topic_title| {
+                                            el.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(topic_title)),
+                                            )
+                                        }),
+                                )
+                                .child(super::items::trailing(when, theme.text_faint))
+                                .child(
+                                    div().pt(px(4.0)).child(super::items::arrow_in(&key, theme)),
+                                ),
+                        );
+                    }
+                    body = body.child(list);
                 }
             }
-            Searched::Hits(reply) => {
-                let groups = group_hits(&reply.hits, &segments, &bot.chat_id);
-                if groups.is_empty() {
-                    body = body.child(quiet(format!("Nothing matches \u{201C}{query}\u{201D}.")));
+            HistoryTab::Topics => match &searched {
+                Searched::Idle => {
+                    let archived = archived_topics(&segments, &bot.id);
+                    if archived.is_empty() {
+                        body = body.child(quiet(
+                            "Searches every topic of this chat, the earlier ones too.".into(),
+                        ));
+                    } else {
+                        let mut list = div().flex().flex_col().gap(px(6.0));
+                        for segment in archived {
+                            let seg_id = segment.id.clone();
+                            let key = format!("history-archived-{}", segment.id);
+                            let selector = key.clone();
+                            let when = cypher_proto::topic_span(
+                                segment.first_at.unwrap_or(segment.opened_at),
+                                segment.last_at.or(segment.closed_at),
+                                &chrono::Local,
+                            );
+                            let attached_works = super::topics::topic_executed_works(
+                                &works,
+                                &bot.id,
+                                &segment.chat_id,
+                            );
+                            let mut group = div().flex().flex_col().gap(px(2.0)).child(
+                                super::items::item_row(&key, false)
+                                    .debug_selector(move || selector.clone())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.show_panel(PanelItem::Topic(seg_id.clone()), cx)
+                                    }))
+                                    .child(super::items::mark_cell(
+                                        icon(icons::CHAT_ROUND_LINE)
+                                            .size(px(13.0))
+                                            .text_color(theme.text_muted),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(13.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(SharedString::from(card_title(segment))),
+                                    )
+                                    .when(!when.is_empty(), |el| {
+                                        el.child(super::items::trailing(when, theme.text_faint))
+                                    })
+                                    .child(super::items::arrow_in(&key, theme)),
+                            );
+                            if !attached_works.is_empty() {
+                                let mut work_rows = div()
+                                    .ml(px(15.0))
+                                    .pl(px(10.0))
+                                    .border_l_1()
+                                    .border_color(crate::kit::theme::hairline(0.10))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0));
+                                for w in attached_works {
+                                    let work_id = w.id.clone();
+                                    let wkey = format!("history-topic-work-{work_id}");
+                                    let wsel = wkey.clone();
+                                    let wwhen = super::items::ago(
+                                        w.ended_at.or(w.started_at).unwrap_or(w.created_at),
+                                        now,
+                                    );
+                                    work_rows = work_rows.child(
+                                        super::items::item_row(&wkey, false)
+                                            .debug_selector(move || wsel.clone())
+                                            .py(px(4.0))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.open_bot_work(&work_id, cx);
+                                            }))
+                                            .child(super::items::mark_cell(
+                                                super::items::work_mark(w, ticker, theme),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(
+                                                        transcript::single_line(&w.title),
+                                                    )),
+                                            )
+                                            .child(super::items::trailing(wwhen, theme.text_faint)),
+                                    );
+                                }
+                                group = group.child(work_rows);
+                            }
+                            list = list.child(group);
+                        }
+                        body = body.child(list);
+                    }
                 }
-                for group in groups {
-                    body = body.child(self.render_hit_group(&group, &segments, bot, theme, cx));
+                Searched::Searching => body = body.child(quiet("Searching…".into())),
+                Searched::Failed(why) => {
+                    let local = local_matches(&segments, &bot.id, &query);
+                    body = body.child(quiet(
+                        if why.to_lowercase().contains("offline")
+                            || why.to_lowercase().contains("not connected")
+                            || why.to_lowercase().contains("unreachable")
+                        {
+                            format!("Search needs {host} online. Topic titles and summaries here:")
+                        } else {
+                            format!("Search didn't work: {why}. Topic titles and summaries here:")
+                        },
+                    ));
+                    for segment in local {
+                        let id = segment.id.clone();
+                        let key = format!("history-local-{}", segment.id);
+                        body = body.child(
+                            super::items::item_row(&key, false)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_panel(PanelItem::Topic(id.clone()), cx)
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(13.0))
+                                        .text_color(theme.text)
+                                        .child(SharedString::from(card_title(segment))),
+                                ),
+                        );
+                    }
                 }
-                let missing = reply.unstored + reply.not_indexed;
-                if missing > 0 {
-                    body = body.child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.text_faint)
-                            .child(SharedString::from(match missing {
-                                1 => "1 topic isn't searchable yet.".to_string(),
-                                n => format!("{n} topics aren't searchable yet."),
-                            })),
-                    );
+                Searched::Hits(reply) => {
+                    let groups = group_hits(&reply.hits, &segments, &focused_chat);
+                    if groups.is_empty() {
+                        body =
+                            body.child(quiet(format!("Nothing matches \u{201C}{query}\u{201D}.")));
+                    }
+                    for group in groups {
+                        body = body.child(self.render_hit_group(
+                            &group,
+                            &segments,
+                            &focused_chat,
+                            theme,
+                            cx,
+                        ));
+                    }
+                    let missing = reply.unstored + reply.not_indexed;
+                    if missing > 0 {
+                        body = body.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_faint)
+                                .child(SharedString::from(match missing {
+                                    1 => "1 topic isn't searchable yet.".to_string(),
+                                    n => format!("{n} topics aren't searchable yet."),
+                                })),
+                        );
+                    }
                 }
-            }
+            },
         }
         Some((
             PanelHead {
@@ -485,7 +744,7 @@ impl Shell {
         &self,
         group: &HitGroup,
         segments: &[BotSegment],
-        bot: &Bot,
+        focused_chat: &str,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -522,7 +781,7 @@ impl Shell {
             };
             let text = gpui::StyledText::new(SharedString::from(hit.excerpt.clone()))
                 .with_highlights(spans.into_iter().map(|span| (span, strong)));
-            let target = jump_target(hit, segments, &bot.chat_id);
+            let target = jump_target(hit, segments, focused_chat);
             let key = format!("history-hit-{}-{ix}", group.segment_id);
             column = column.child(
                 super::items::item_row(&key, false)

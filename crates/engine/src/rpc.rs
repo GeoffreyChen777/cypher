@@ -1027,6 +1027,13 @@ impl RpcService for EngineRpc {
             }
             methods::GET_TOPIC_DIGEST => bots::get_topic_digest(self, params),
             methods::PREVIEW_TOPIC_CUT => bots::preview_topic_cut(self, params),
+            methods::OPEN_WORKSPACE_TOPIC => {
+                Box::pin(bots::open_workspace_topic(self, params)).await
+            }
+            methods::ARCHIVE_WORKSPACE_TOPIC => {
+                Box::pin(bots::archive_workspace_topic(self, params)).await
+            }
+            methods::FOCUS_WORKSPACE_TOPIC => bots::focus_workspace_topic(self, params),
             methods::MEMORY_TOOL => Box::pin(memory::memory_tool(self, params)).await,
             methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),

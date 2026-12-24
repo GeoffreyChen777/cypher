@@ -431,13 +431,18 @@ final class ProjectSidebarGroupingTests: XCTestCase {
         XCTAssertEqual(
             WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .asking(chatId: "c1", workId: "w1"))), .needs)
 
-        // Work (includes Activity per desktop `board.rs` `card_of`)
-        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .work)), .work)
-        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .workItem("w1"))), .work)
-        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .post(entryId: "work-e1"))), .work)
-        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .activity)), .work)
+        // Active Topics spine owns Work, Activity, and topic-scoped Routines
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .work)), .topics)
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .workItem("w1"))), .topics)
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .post(entryId: "work-e1"))), .topics)
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .activity)), .topics)
+        XCTAssertEqual(
+            WorkspaceBoardCard.cardOf(
+                .botPage(botId: botId, page: .routine("r-scoped")),
+                isScopedRoutine: { $0 == "r-scoped" }),
+            .topics)
 
-        // Routines
+        // Standing Routines
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .routines)), .routines)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .routine("r1"))), .routines)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .routineForm(routineId: nil))), .routines)
@@ -454,6 +459,11 @@ final class ProjectSidebarGroupingTests: XCTestCase {
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .exchange("ex1"))), .connections)
         XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .connect)), .connections)
 
+        // History & archived topics
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.history(botId: botId)), .history)
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .history)), .history)
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .topic("seg1"))), .history)
+
         // Chat-owned pages (Memory, Decisions) float no sidebar card per desktop `board.rs`
         XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .memory(.workspace(botId: botId)))))
         XCTAssertNil(
@@ -461,31 +471,43 @@ final class ProjectSidebarGroupingTests: XCTestCase {
                 .botPage(botId: botId, page: .memoryFile(.workspace(botId: botId), path: "MEMORY.md"))))
         XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .decisions(segmentId: nil))))
 
-        // Hidden threads resolve via threadKind
+        // Hidden threads resolve via threadKind (including topic-scoped routines)
         XCTAssertEqual(
-            WorkspaceBoardCard.cardOf(.thread(chatId: "t1", botId: botId)) { _ in .routine(routineId: "r1") },
+            WorkspaceBoardCard.cardOf(
+                .thread(chatId: "t1", botId: botId), threadKind: { _ in .routine(routineId: "r1") }),
             .routines)
         XCTAssertEqual(
-            WorkspaceBoardCard.cardOf(.thread(chatId: "t2", botId: botId)) { _ in .routineSession(routineId: "r1") },
+            WorkspaceBoardCard.cardOf(
+                .thread(chatId: "t1s", botId: botId),
+                threadKind: { _ in .routine(routineId: "r-scoped") },
+                isScopedRoutine: { $0 == "r-scoped" }),
+            .topics)
+        XCTAssertEqual(
+            WorkspaceBoardCard.cardOf(
+                .thread(chatId: "t2", botId: botId), threadKind: { _ in .routineSession(routineId: "r1") }),
             .routines)
         XCTAssertEqual(
-            WorkspaceBoardCard.cardOf(.thread(chatId: "t3", botId: botId)) { _ in .peer(connectionId: "p1") },
+            WorkspaceBoardCard.cardOf(
+                .thread(chatId: "t3", botId: botId), threadKind: { _ in .peer(connectionId: "p1") }),
             .connections)
         XCTAssertEqual(
-            WorkspaceBoardCard.cardOf(.thread(chatId: "t4", botId: botId)) { _ in .work(workId: "w1") },
-            .work)
+            WorkspaceBoardCard.cardOf(.thread(chatId: "t4", botId: botId), threadKind: { _ in .work(workId: "w1") }),
+            .topics)
         XCTAssertEqual(
-            WorkspaceBoardCard.cardOf(.thread(chatId: "t5", botId: botId)) { _ in nil },
-            .work)
+            WorkspaceBoardCard.cardOf(.thread(chatId: "t5", botId: botId), threadKind: { _ in nil }),
+            .topics)
+        XCTAssertEqual(
+            WorkspaceBoardCard.cardOf(.thread(chatId: "t6", botId: botId), threadKind: { _ in .segment }),
+            .history)
 
         // Non-card / closed targets
         XCTAssertNil(WorkspaceBoardCard.cardOf(nil))
         XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .overview)))
-        XCTAssertNil(WorkspaceBoardCard.cardOf(.botPage(botId: botId, page: .topic("seg1"))))
 
         // focusedCard filters against drawn cards
-        let drawn: Set<WorkspaceBoardCard> = [.work, .routines, .connections]
-        XCTAssertEqual(WorkspaceBoardCard.focusedCard(wanted: .work, drawn: drawn), .work)
+        let drawn: Set<WorkspaceBoardCard> = [.topics, .routines, .connections, .history]
+        XCTAssertEqual(WorkspaceBoardCard.focusedCard(wanted: .topics, drawn: drawn), .topics)
+        XCTAssertEqual(WorkspaceBoardCard.focusedCard(wanted: .history, drawn: drawn), .history)
         XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: .needs, drawn: drawn))
         XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: nil, drawn: drawn))
     }

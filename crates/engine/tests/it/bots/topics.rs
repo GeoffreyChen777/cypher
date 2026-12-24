@@ -260,6 +260,21 @@ impl Rig {
         self.core.workspace.bot(id).unwrap().unwrap()
     }
 
+    fn set_idle_minutes(&self, bot_id: &str, minutes: u32) {
+        self.core
+            .workspace
+            .update_bot(
+                bot_id,
+                &cypher_doc::BotUpdate {
+                    topics: Some(p::TopicSettings {
+                        idle_minutes: minutes,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
     fn rows(&self, bot: &str) -> Vec<BotSegment> {
         let mut rows: Vec<BotSegment> = self
             .core
@@ -453,6 +468,16 @@ async fn idle_gap_starts_a_new_topic() {
             session.to_str().unwrap(),
             rig.data.to_str().unwrap(),
         );
+        // Parallel topics stay open by default (idle_minutes == 0): stepping
+        // away for a week must not silently close or roll over the topic.
+        rig.tick(now() + 7 * 24 * H).await;
+        assert_eq!(
+            rig.bot(&bot.id).chat_id,
+            bot.chat_id,
+            "default idle off: stays open after 7 days"
+        );
+        // Opting into an idle window (6 h) enables idle rollover.
+        rig.set_idle_minutes(&bot.id, 360);
         rig.tick(now() + 5 * H).await;
         assert_eq!(rig.bot(&bot.id).chat_id, bot.chat_id, "5 h: not yet");
         rig.tick(now() + 7 * H).await;
@@ -535,6 +560,7 @@ async fn idle_gap_starts_a_new_topic() {
 async fn a_short_day_is_not_its_own_topic() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     for n in 0..3 {
         rig.say(&bot.chat_id, &format!("status {n}")).await;
     }
@@ -547,6 +573,7 @@ async fn a_short_day_is_not_its_own_topic() {
 async fn idle_waits_for_runs_commands_and_questions() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     rig.a_day(&bot.chat_id).await;
     // A running turn.
     rig.send(&bot.chat_id, "this one [hold]", "m-hold");
@@ -856,6 +883,7 @@ async fn owner_topic_command() {
 async fn a_command_queued_before_topic_promotion_finishes_still_drains() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     rig.a_day(&bot.chat_id).await;
     // Stop rollover right after step 4: the new topic is published, still
     // ephemeral.
@@ -904,6 +932,7 @@ async fn a_command_queued_before_topic_promotion_finishes_still_drains() {
 async fn sends_to_a_closed_topic_are_forwarded() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     rig.a_day(&bot.chat_id).await;
     rig.tick(now() + 7 * H).await;
     let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
@@ -1042,6 +1071,7 @@ async fn sends_to_a_closed_topic_are_forwarded() {
 async fn a_closed_topic_is_sealed() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     rig.a_day(&bot.chat_id).await;
     rig.tick(now() + 7 * H).await;
     let (old, _) = assert_rolled(&rig, &bot, SegmentReason::Idle);
@@ -1086,8 +1116,23 @@ async fn live_plans_move_with_the_current_topic() {
         "{proposed}"
     );
     let work = rig.core.workspace.read_bot_records().work[0].clone();
+    // Even with opt-in idle auto-archive enabled, a topic with a live plan is
+    // exempt from idle closure.
+    rig.set_idle_minutes(&bot.id, 360);
     rig.tick(now() + 7 * H).await;
-    let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Idle);
+    assert_eq!(
+        rig.bot(&bot.id).chat_id,
+        bot.chat_id,
+        "a topic with a live plan is exempt from idle auto-archive"
+    );
+    // An explicit `/topic` rollover still moves the live plan and its body.
+    rig.send(&bot.chat_id, "/topic", "m-topic-live-plan");
+    wait_for(
+        || rig.bot(&bot.id).chat_id != bot.chat_id,
+        "explicit /topic rollover moves the live plan",
+    )
+    .await;
+    let (old, new) = assert_rolled(&rig, &bot, SegmentReason::Owner);
     let moved: p::BotWork = rig
         .core
         .workspace
@@ -1118,6 +1163,7 @@ async fn rollover_resumes_after_a_kill() {
     for step in 2..=7u8 {
         let rig = Rig::new().await;
         let bot = rig.create_bot(false).await;
+        rig.set_idle_minutes(&bot.id, 360);
         rig.a_day(&bot.chat_id).await;
         rig.core
             .bots
@@ -1147,6 +1193,7 @@ async fn rollover_resumes_after_a_kill() {
 
 /// Close `bot`'s current topic after a day, the close pass summarizing it.
 async fn close_a_topic(rig: &Rig, bot: &Bot, title: &str, quote: Option<&str>) -> String {
+    rig.set_idle_minutes(&bot.id, 360);
     let chat = rig.bot(&bot.id).chat_id;
     rig.a_day(&chat).await;
     if let Some(quote) = quote {
@@ -1285,6 +1332,7 @@ async fn a_blocked_goal_in_a_plan_session_needs_the_owner() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     rig.core
         .workspace
@@ -1373,6 +1421,7 @@ async fn the_turn_block_is_sent_only_when_it_changed() {
 async fn decisions_carry_across_topics() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     let chat = bot.chat_id.clone();
     rig.say(&chat, "Option B, and pr 给 main 没问题合并").await;
     // The owner's words, spacing aside.
@@ -1581,6 +1630,7 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
 async fn a_failed_pass_leaves_a_summary_that_landed_meanwhile() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     let closed = rig.bot(&bot.id).chat_id;
     rig.a_day(&closed).await;
     *rig.pass.lock().unwrap() = PassMode::Silent;
@@ -1633,6 +1683,7 @@ async fn a_failed_pass_leaves_a_summary_that_landed_meanwhile() {
 async fn search_reaches_every_topic() {
     let rig = Rig::new().await;
     let bot = rig.create_bot(false).await;
+    rig.set_idle_minutes(&bot.id, 360);
     let first = bot.chat_id.clone();
     rig.say(&first, "the invoice rounding bug again").await;
     rig.a_day(&first).await;

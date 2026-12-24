@@ -251,4 +251,51 @@ final class BotDemoTests: XCTestCase {
         XCTAssertNil(BotStyle.color("mauve"))
         XCTAssertEqual(BotStyle.initial("  atlas"), "A")
     }
+
+    func testDemoParallelTopicsSpineStandingRoutinesAndOfflineRPCs() async throws {
+        let demo = DemoDataset.standard()
+        let atlas = try XCTUnwrap(demo.bot(id: DemoDataset.atlasId))
+
+        // Three open topics on Atlas, including one worktree-isolated working topic.
+        let open = demo.openTopics(of: atlas)
+        XCTAssertEqual(open.map(\.chatId), ["chat-atlas-topic-auth", "chat-atlas", "chat-atlas-topic-billing"])
+        XCTAssertEqual(
+            worktreeChipLabel(open.first { $0.chatId == "chat-atlas-topic-auth" }?.worktreePath),
+            "cypher-auth-refresh")
+
+        // Shallow 2-level spine on chat-atlas holds live work-flaky, finished unread work-notes,
+        // and topic-scoped routine-flaky-watch — while completed & read work-loro collapses off.
+        let spine = demo.topicSpineChildren(of: "chat-atlas")
+        XCTAssertEqual(spine.map(\.id), ["work-flaky", "work-notes", "routine-flaky-watch"])
+
+        // Standing routines exclude topic-scoped routine-flaky-watch; routine-brief & routine-tests are unread.
+        let standing = demo.standingRoutines(of: atlas.id)
+        XCTAssertFalse(standing.contains { $0.id == "routine-flaky-watch" })
+        XCTAssertTrue(standing.contains { $0.id == "routine-brief" && standingRoutineIsUnread($0) })
+
+        // Mark finished unread work seen -> collapses off the spine.
+        try await demo.markBotWorkSeen(workId: "work-notes", at: nil)
+        XCTAssertFalse(demo.topicSpineChildren(of: "chat-atlas").contains { $0.id == "work-notes" })
+
+        // Mark standing routine seen -> clears unread dot.
+        try await demo.markBotRoutineSeen(routineId: "routine-brief", at: nil)
+        let brief = try XCTUnwrap(demo.routine(id: "routine-brief"))
+        XCTAssertFalse(standingRoutineIsUnread(brief))
+
+        // Open a new topic from a standing routine ("Discuss in new topic") and focus it.
+        let opened = try await demo.openWorkspaceTopic(
+            botId: atlas.id, title: nil, prompt: nil, fromRoutineId: "routine-brief",
+            model: nil, thinking: nil, fast: nil)
+        XCTAssertEqual(opened.openTopicCount, 4)
+        XCTAssertEqual(demo.bot(id: atlas.id)?.chatId, opened.chatId)
+
+        // Focus back to chat-atlas, then archive it -> promotes topic-scoped routine-flaky-watch.
+        let focused = try await demo.focusWorkspaceTopic(botId: atlas.id, chatId: "chat-atlas")
+        XCTAssertEqual(focused.primaryChatId, "chat-atlas")
+        let archived = try await demo.archiveWorkspaceTopic(botId: atlas.id, chatId: "chat-atlas")
+        XCTAssertEqual(archived.closedChatId, "chat-atlas")
+        XCTAssertEqual(archived.promotedRoutineIds, ["routine-flaky-watch"])
+        XCTAssertNil(demo.routine(id: "routine-flaky-watch")?.topicChatId)
+        XCTAssertTrue(demo.standingRoutines(of: atlas.id).contains { $0.id == "routine-flaky-watch" })
+    }
 }

@@ -132,12 +132,21 @@ test("propose_plan's schema carries the engine's caps", () => {
 });
 
 test("a routine's prompt and a shortcut's request carry their cap", () => {
-  const prompt = tools.get("save_routine").parameters.properties.prompt;
+  const saveRoutine = tools.get("save_routine").parameters;
+  const prompt = saveRoutine.properties.prompt;
   const request = tools.get("save_shortcut").parameters.properties.request;
   for (const field of [prompt, request]) {
     assert.equal(field.maxLength, PLAN_LIMITS.PROMPT_MAX);
     assert.match(field.description, /at most 4,000 characters$/);
   }
+  // Routine scope fields match SaveRoutineParams (parallel topics).
+  assert.deepEqual(
+    saveRoutine.properties.scope.anyOf.map((option) => option.const),
+    ["topic", "workspace"],
+  );
+  assert.equal(saveRoutine.properties.topic_chat_id.type, "string");
+  assert.ok(!saveRoutine.required.includes("scope"));
+  assert.ok(!saveRoutine.required.includes("topic_chat_id"));
 });
 
 test("the tools are descriptors in the shared module's shape, registered through the Pi adapter", async () => {

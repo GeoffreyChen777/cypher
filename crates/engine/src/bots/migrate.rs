@@ -329,6 +329,7 @@ impl Bots {
                 seal: None,
                 prev: existing_segments.last().map(|s| s.id.clone()),
                 next: None,
+                worktree_path: None,
             });
         closed_seg.state = SegmentState::Closed;
         closed_seg.closed_at = Some(now_ms);
@@ -391,6 +392,7 @@ impl Bots {
             seal: None,
             prev: Some(closed_seg.id.clone()),
             next: None,
+            worktree_path: None,
         };
 
         let devices = ws.read_devices().unwrap_or_default();

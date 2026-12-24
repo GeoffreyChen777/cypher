@@ -423,29 +423,13 @@ pub(super) struct ScheduleUi {
     labels_asked: std::collections::HashSet<String>,
 }
 
-impl Shell {
-    fn schedule_jobs(&self, bot: &Bot, cx: &App) -> Vec<(Job, Option<Space>)> {
-        let now = Local::now();
-        let state = self.state.read(cx);
-        let mut jobs: Vec<Job> = state
-            .bot_records
-            .routines
-            .iter()
-            .filter(|r| r.bot_id == bot.id)
-            .map(|r| Job::routine(r, &now))
-            .collect();
-        order_jobs(&mut jobs);
-        jobs.into_iter()
-            .map(|job| {
-                let space = match &job.kind {
-                    JobKind::Project { space_id } => state.space_row(space_id).cloned(),
-                    JobKind::Workspace => None,
-                };
-                (job, space)
-            })
-            .collect()
-    }
+struct StandingJobRow {
+    job: Job,
+    unread: bool,
+    space: Option<Space>,
+}
 
+impl Shell {
     /// The bot's projects a routine may run in, in sidebar order, each with
     /// its device's name when that is another machine (empty on this one).
     fn routine_projects(&self, bot: &Bot, cx: &App) -> Vec<(Space, String)> {
@@ -469,21 +453,20 @@ impl Shell {
             .collect()
     }
 
-    /// A job on the card, one line: its mark ([`Self::job_status_mark`]),
-    /// its name, and at the right how long its run has gone or when the
-    /// next one comes. The mark alone says that it runs, waits on the owner
-    /// or failed last time.
+    /// A standing routine row in Lower Zone `Routines`: its mark, its name, a
+    /// quiet unread dot when its latest finished run is unseen, and at the
+    /// right how long its run has gone or when the next one comes.
     fn job_item(
         &self,
-        job: &Job,
-        space: Option<&Space>,
+        row: &StandingJobRow,
         bot_tint: gpui::Hsla,
         selected: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let job = &row.job;
         let asking = self.job_asking(job, cx);
-        let mark = self.job_status_mark(job, space, bot_tint, asking, true, theme);
+        let mark = self.job_status_mark(job, row.space.as_ref(), bot_tint, asking, true, theme);
         let state = job.state();
         let note = match (state, job.last.as_ref()) {
             (JobState::Running, Some(run)) => {
@@ -492,29 +475,73 @@ impl Shell {
             _ => state_note(state, &Local::now()),
         };
         let dim = job.dim();
-        let item = job.item();
+        let routine_id = job.id.clone();
+        let key = format!("bot-job-{}", job.id);
+        let selector = key.clone();
+        let corner: AnyElement = if row.unread {
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .child(super::topics::quiet_unread_dot(theme).debug_selector({
+                    let id = job.id.clone();
+                    move || format!("bot-job-unread-{id}")
+                }))
+                .child(card_corner(note, None, theme))
+                .into_any_element()
+        } else {
+            card_corner(note, None, theme)
+        };
         super::board::card_item(
-            &format!("bot-job-{}", job.id),
+            &key,
             Some(mark),
             job.name.clone(),
-            Some(card_corner(note, None, theme)),
+            Some(corner),
             selected,
             theme,
         )
+        .when(row.unread && !selected, |el| {
+            el.font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(theme.text)
+        })
+        .debug_selector(move || selector.clone())
         .when(dim, |el| el.opacity(0.55))
-        .on_click(cx.listener(move |this, _, _, cx| this.open_panel(item.clone(), cx)))
+        .on_click(cx.listener(move |this, _, _, cx| this.open_bot_routine(&routine_id, true, cx)))
     }
 
-    /// The sidebar card: the routines by next run (those running and the
-    /// next few, the rest in place on "N more"), or the one-line way to
-    /// make the first. The header's + adds one.
+    /// Lower Zone `Routines` card: ONLY standing global routines (from
+    /// [`cypher_proto::standing_routines`], never duplicating
+    /// topic-scoped routines of open topics). Clicking opens the routine detail
+    /// in the Right Detail Panel and dispatches `markBotRoutineSeen` if unread.
     pub(super) fn render_schedule_card(
         &self,
         bot: &Bot,
+        standing: &[BotRoutine],
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let jobs = self.schedule_jobs(bot, cx);
+        let now = Local::now();
+        let mut ordered_jobs: Vec<Job> = standing.iter().map(|r| Job::routine(r, &now)).collect();
+        order_jobs(&mut ordered_jobs);
+        let jobs: Vec<StandingJobRow> = {
+            let state = self.state.read(cx);
+            ordered_jobs
+                .into_iter()
+                .map(|job| {
+                    let unread = standing
+                        .iter()
+                        .find(|r| r.id == job.id)
+                        .is_some_and(cypher_proto::standing_routine_is_unread);
+                    let space = match &job.kind {
+                        JobKind::Project { space_id } => state.space_row(space_id).cloned(),
+                        JobKind::Workspace => None,
+                    };
+                    StandingJobRow { job, unread, space }
+                })
+                .collect()
+        };
         if jobs.is_empty() {
             // Its header alone, with a quiet hint; a click starts the first.
             let key = "bot-schedule-empty";
@@ -552,9 +579,9 @@ impl Shell {
             theme,
             cx,
         );
-        // A run under way (or asked for) always shows, then the next few.
-        let live = |(job, _): &(Job, Option<Space>)| {
-            matches!(job.state(), JobState::Running | JobState::Starting)
+        // A run under way, starting, or unread always shows, then the next few.
+        let live = |row: &StandingJobRow| {
+            row.unread || matches!(row.job.state(), JobState::Running | JobState::Starting)
         };
         let (jobs, hidden) = if self.list_expanded("schedule") {
             let hidden =
@@ -568,9 +595,9 @@ impl Shell {
         };
         let mut rows: Vec<AnyElement> = jobs
             .iter()
-            .map(|(job, space)| {
-                let selected = open.as_ref() == Some(&job.item());
-                self.job_item(job, space.as_ref(), tint, selected, theme, cx)
+            .map(|row| {
+                let selected = open.as_ref() == Some(&row.job.item());
+                self.job_item(row, tint, selected, theme, cx)
                     .into_any_element()
             })
             .collect();
@@ -729,6 +756,26 @@ impl Shell {
                     .into()
             })
         });
+        // Check whether this routine is scoped to an open topic vs standing.
+        let scoped_topic = {
+            let state = self.state.read(cx);
+            routine
+                .topic_chat_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|tid| !tid.is_empty())
+                .filter(|tid| {
+                    cypher_proto::all_open_topics(&state.bot_records.segments, &bot.id)
+                        .into_iter()
+                        .any(|s| s.chat_id == *tid)
+                })
+                .and_then(|tid| {
+                    super::topics::topic_badge_for_chat(state, &bot.id, tid)
+                        .map(|title| (tid.to_string(), title))
+                })
+        };
+        let is_standing = scoped_topic.is_none();
+
         let controls = self.job_actions(&routine, &job, theme, cx);
         let line = setup_line(
             &routine.schedule,
@@ -736,37 +783,136 @@ impl Shell {
             worktree,
             model.as_deref(),
         );
+        let subtitle: Option<AnyElement> = match (&scoped_topic, !line.is_empty()) {
+            (Some((tid, topic_title)), false) => Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.source_topic_label(
+                        format!("bot-routine-source-topic-{id}"),
+                        &bot.id,
+                        tid,
+                        topic_title.clone(),
+                        theme,
+                        cx,
+                    ))
+                    .into_any_element(),
+            ),
+            (Some((tid, topic_title)), true) => Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(self.source_topic_label(
+                        format!("bot-routine-source-topic-{id}"),
+                        &bot.id,
+                        tid,
+                        topic_title.clone(),
+                        theme,
+                        cx,
+                    ))
+                    .child(div().flex_none().text_color(theme.text_faint).child("·"))
+                    .child(div().min_w_0().truncate().child(SharedString::from(line)))
+                    .into_any_element(),
+            ),
+            (None, true) => Some(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(line))
+                    .into_any_element(),
+            ),
+            (None, false) => None,
+        };
         self.board.panel_header = Some(super::items::item_header(
             status,
             controls,
             super::items::header_title(format!("bot-routine-title-{id}"), &routine.name, theme),
-            (!line.is_empty()).then(|| {
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(line))
-                    .into_any_element()
-            }),
+            subtitle,
             theme,
         ));
 
-        // ── what it is told to do: a quote, as a plan's request is ──
-        let mut body = div().p(px(8.0)).pb(px(14.0)).flex().flex_col().child(
+        // ── standing routine: prominent quiet "Discuss in new topic" action ──
+        let discuss_btn = is_standing.then(|| {
+            let bot_id = bot.id.clone();
+            let routine_id = routine.id.clone();
+            let key = format!("bot-routine-discuss-{id}");
             div()
                 .mx(px(8.0))
                 .mt(px(6.0))
-                .pl(px(10.0))
-                .border_l_2()
-                .border_color(crate::kit::theme::hairline(0.2))
-                .child(super::items::panel_markdown(
-                    &routine.prompt,
-                    format!("bot-routine-prompt-{id}"),
-                    12.5,
-                    theme.text_muted,
-                    theme,
-                    window,
-                )),
-        );
+                .mb(px(4.0))
+                .flex()
+                .flex_row()
+                .child(
+                    div()
+                        .id(SharedString::from(key.clone()))
+                        .debug_selector(|| "bot-routine-discuss".into())
+                        .flex_none()
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(motion::hover_blend(
+                            &key,
+                            crate::kit::theme::ink(0.025),
+                            crate::kit::theme::ink(0.075),
+                        ))
+                        .on_hover(motion::hover_listener(key))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(7.0))
+                        .text_size(px(12.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_workspace_topic_request(
+                                &bot_id,
+                                None,
+                                None,
+                                Some(routine_id.clone()),
+                                None,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            icon(icons::CHAT_ROUND_LINE)
+                                .size(px(13.0))
+                                .text_color(theme.text_muted),
+                        )
+                        .child(SharedString::from("Discuss in new topic")),
+                )
+        });
+
+        // ── what it is told to do: a quote, as a plan's request is ──
+        let mut body = div()
+            .p(px(8.0))
+            .pb(px(14.0))
+            .flex()
+            .flex_col()
+            .children(discuss_btn)
+            .child(
+                div()
+                    .mx(px(8.0))
+                    .mt(px(6.0))
+                    .pl(px(10.0))
+                    .border_l_2()
+                    .border_color(crate::kit::theme::hairline(0.2))
+                    .child(super::items::panel_markdown(
+                        &routine.prompt,
+                        format!("bot-routine-prompt-{id}"),
+                        12.5,
+                        theme.text_muted,
+                        theme,
+                        window,
+                    )),
+            );
         // ── what its last run said; a run under way is the status's to say ──
         if let Some(run) = routine
             .last_run
@@ -1168,9 +1314,11 @@ impl Shell {
                 enabled: existing.is_none_or(|r| r.enabled),
                 write_notes: form.write_notes,
                 work_directly: form.work_directly,
+                topic_chat_id: existing.and_then(|r| r.topic_chat_id.clone()),
                 created_at: existing.map_or(now, |r| r.created_at),
                 updated_at: now,
                 run_requested_at: None,
+                last_seen_run_at: None,
                 thread_chat_id: None,
                 manual_chat_id: None,
                 worktree_path: None,
@@ -2257,9 +2405,11 @@ mod tests {
             enabled: true,
             write_notes: false,
             work_directly: false,
+            topic_chat_id: None,
             created_at: 0,
             updated_at: 0,
             run_requested_at: None,
+            last_seen_run_at: None,
             thread_chat_id: None,
             manual_chat_id: None,
             worktree_path: None,

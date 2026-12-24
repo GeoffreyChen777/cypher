@@ -449,12 +449,17 @@ struct BotSettingsSheet: View {
         .groupedRowStyle()
     }
 
-    /// "New topic after" (docs/design/workspace-segments.md §8.4).
+    /// Optional "Auto-archive idle topics" setting (default Off = 0).
     private func topicsSection(_ draft: Binding<BotSettingsDraft>) -> some View {
-        Section {
-            Picker("New topic after", selection: draft.topics.idleMinutes) {
+        let currentIdle = draft.wrappedValue.topics.idleMinutes
+        let hasPreset = TopicLimits.idleChoices.contains { $0.minutes == currentIdle }
+        return Section {
+            Picker("Auto-archive idle topics", selection: draft.topics.idleMinutes) {
                 ForEach(TopicLimits.idleChoices, id: \.minutes) { choice in
                     Text(choice.label).tag(choice.minutes)
+                }
+                if !hasPreset {
+                    Text(TopicLimits.formatIdleChoice(currentIdle)).tag(currentIdle)
                 }
             }
             .pickerStyle(.menu)
@@ -463,7 +468,7 @@ struct BotSettingsSheet: View {
             Text("Conversation")
         } footer: {
             Text(
-                "After a quiet stretch the chat starts a new topic; earlier ones stay above it as summaries. A long topic and /topic start one too."
+                "Idle topics stay open by default so you can pick up later. Choose a quiet period to auto-archive inactive topics without live work or routines. Very long topics still roll over with recent context."
             )
         }
         .groupedRowStyle()

@@ -180,33 +180,45 @@ impl Bots {
             .iter()
             .filter(|bot| bot.host_device_id == self.device_id())
         {
-            // Looked at without opening (an open joins the chat's room);
-            // opened only when there is something to remove.
-            let found = match self.inner.doc_host.peek(&bot.chat_id, |doc| {
-                orphans(&doc.plan_bodies(), has_row, now_ms)
-            }) {
-                Ok(found) => found.unwrap_or_default(),
-                Err(err) => {
-                    tracing::warn!(bot = %bot.id, error = %err, "plan body cleanup: chat unreadable");
-                    continue;
-                }
-            };
-            if found.is_empty() {
-                continue;
+            let mut topic_chats: Vec<String> = crate::bots::topics::segments(ws, &bot.id)
+                .into_iter()
+                .filter(|seg| seg.state == p::SegmentState::Open && !seg.is_range())
+                .map(|seg| seg.chat_id)
+                .collect();
+            if !topic_chats.contains(&bot.chat_id) {
+                topic_chats.push(bot.chat_id.clone());
             }
-            let handle = match self.inner.doc_host.open(&bot.chat_id) {
-                Ok(handle) => handle,
-                Err(err) => {
-                    tracing::warn!(bot = %bot.id, error = %err, "plan body cleanup: chat won't open");
+            for chat_id in topic_chats {
+                // Looked at without opening (an open joins the chat's room);
+                // opened only when there is something to remove.
+                let found = match self
+                    .inner
+                    .doc_host
+                    .peek(&chat_id, |doc| orphans(&doc.plan_bodies(), has_row, now_ms))
+                {
+                    Ok(found) => found.unwrap_or_default(),
+                    Err(err) => {
+                        tracing::warn!(bot = %bot.id, chat = %chat_id, error = %err, "plan body cleanup: chat unreadable");
+                        continue;
+                    }
+                };
+                if found.is_empty() {
                     continue;
                 }
-            };
-            for id in found {
-                match handle.doc().delete_plan_body(&id) {
-                    Ok(true) => removed += 1,
-                    Ok(false) => {}
+                let handle = match self.inner.doc_host.open(&chat_id) {
+                    Ok(handle) => handle,
                     Err(err) => {
-                        tracing::warn!(work = %id, error = %err, "could not remove an orphaned plan body");
+                        tracing::warn!(bot = %bot.id, chat = %chat_id, error = %err, "plan body cleanup: chat won't open");
+                        continue;
+                    }
+                };
+                for id in found {
+                    match handle.doc().delete_plan_body(&id) {
+                        Ok(true) => removed += 1,
+                        Ok(false) => {}
+                        Err(err) => {
+                            tracing::warn!(work = %id, error = %err, "could not remove an orphaned plan body");
+                        }
                     }
                 }
             }

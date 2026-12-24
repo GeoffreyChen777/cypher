@@ -18,6 +18,9 @@ pub(in crate::shell) enum PanelItem {
     Project(String),
     /// Everything that needs the owner, each item answered in place.
     NeedsYou,
+    /// One single Needs you item (approval, permission/question, blocked goal,
+    /// or device key), keyed by its stable NeedItem key.
+    Need(String),
     /// A plan awaiting approval (work id).
     Plan(String),
     /// A peer answer drafted in Review mode (exchange id).
@@ -61,6 +64,21 @@ impl PanelItem {
             _ => None,
         }
     }
+
+    /// Whether this item belongs to the Workspace Global Layer — rendered in a
+    /// centered wide Workspace sheet floating above the Botboard so global
+    /// views never squeeze into a narrow side column or disturb active Topic
+    /// splits / per-Topic docks.
+    pub(in crate::shell) fn is_global_sheet(&self) -> bool {
+        matches!(
+            self,
+            Self::History
+                | Self::Decisions(_)
+                | Self::Activity
+                | Self::Connection(_)
+                | Self::Invite
+        )
+    }
 }
 
 /// The panel header's glyph and title. Item actions join it through
@@ -74,16 +92,44 @@ pub(super) struct PanelHead {
 
 impl Shell {
     /// Open `item`; a second click on the open row closes it.
+    ///
+    /// Global Workspace views (`PanelItem::is_global_sheet`) float in a
+    /// centered wide sheet without disturbing active Topic splits, per-Topic
+    /// docks, or an underlying right-column Detail Panel. Active companions
+    /// (`WorkItem`, `Routine`, `NeedsYou`, `Session`, `Topic`, etc.) open in
+    /// the single right auxiliary slot, parking any Beside Topic cleanly.
     pub(in crate::shell) fn open_panel(&mut self, item: PanelItem, cx: &mut Context<Self>) {
         if self.board.panel.as_ref() == Some(&item) {
             return self.close_panel(cx);
         }
-        // The right side shows one thing: the chat's dock shuts.
+        if item.is_global_sheet() {
+            if let Some(prev) = self.board.panel.take()
+                && !prev.is_global_sheet()
+            {
+                self.board.panel_under_sheet = Some(prev);
+            }
+            self.board.panel = Some(item);
+            self.drop_panel_extras();
+            self.sync_panel_session(cx);
+            cx.notify();
+            return;
+        }
+        // Opening a right-column companion supersedes any parked under-sheet
+        // panel and takes over the single right auxiliary slot.
+        let had_right_column = self.right_column_panel().is_some();
+        self.board.panel_under_sheet = None;
         self.board.side = BoardSide::Panel;
         self.close_board_dock(cx);
-        if self.board.panel.is_none() {
-            let from = self.eval_tween(self.board.panel_tween, 0.0);
-            self.board.panel_tween = Some(WidthTween::new(from, self.panel_span()));
+        let replaced_beside = self.park_beside_topic(cx);
+        if !had_right_column {
+            if replaced_beside {
+                // Right slot was already occupied by the beside topic: swap in
+                // place so the primary topic doesn't bounce in width.
+                self.board.panel_tween = None;
+            } else {
+                let from = self.eval_tween(self.board.panel_tween, 0.0);
+                self.board.panel_tween = Some(WidthTween::new(from, self.panel_span()));
+            }
         }
         self.board.panel = Some(item);
         self.board.panel_last = None;
@@ -92,17 +138,18 @@ impl Shell {
         cx.notify();
     }
 
-    /// Shut the panel, or open it on what it last showed (the Needs you
-    /// page when that is nothing); the chat's side panel button
+    /// Shut the right-column panel, or open it on what it last showed (the
+    /// Needs you page when that is nothing); the chat's side panel button
     /// ([`Shell::toggle_board_side`]).
     pub(in crate::shell) fn toggle_panel(&mut self, cx: &mut Context<Self>) {
-        if self.board.panel.is_some() {
+        if self.right_column_panel().is_some() {
             return self.close_panel(cx);
         }
         let item = self
             .board
             .panel_recent
             .clone()
+            .filter(|i| !i.is_global_sheet())
             .unwrap_or(PanelItem::NeedsYou);
         self.open_panel(item, cx);
     }
@@ -111,8 +158,8 @@ impl Shell {
     /// draft being edited) goes with it.
     pub(super) fn drop_panel_extras(&mut self) {
         match self.board.panel.as_ref() {
-            // The page prunes its own, to the sessions that still ask.
-            Some(PanelItem::NeedsYou) => {}
+            // The Needs you page (or single need card) prunes its own peeks.
+            Some(PanelItem::NeedsYou | PanelItem::Need(_)) => {}
             Some(PanelItem::Thread(chat_id)) => {
                 let keep = chat_id.clone();
                 self.board.peeks.retain(|id, _| *id == keep);
@@ -139,7 +186,10 @@ impl Shell {
         {
             self.board.plan_body = None;
         }
-        if self.board.panel != Some(PanelItem::NeedsYou) {
+        if !matches!(
+            self.board.panel,
+            Some(PanelItem::NeedsYou | PanelItem::Need(_))
+        ) {
             self.board.needs_focus = None;
             self.board.needs_decided = false;
             self.board.needs_follow_up = None;
@@ -151,7 +201,7 @@ impl Shell {
     /// panel shows something else or is shut. Its docks start closed: the
     /// panel has room for the conversation only.
     pub(super) fn sync_panel_session(&mut self, cx: &mut Context<Self>) {
-        let wanted = match self.board.panel.as_ref().or(self.board.panel_last.as_ref()) {
+        let wanted = match self.right_column_panel().or(self.board.panel_last.as_ref()) {
             Some(PanelItem::Session(chat_id)) => Some(chat_id.clone()),
             _ => None,
         };
@@ -177,22 +227,60 @@ impl Shell {
         self.dismiss_hidden_comment_ui(cx);
     }
 
-    /// Slide the panel shut, its content kept until the tween ends.
+    /// Slide the panel shut, restoring any parked beside topic cleanly when
+    /// one was temporarily covered by the panel.
     pub(in crate::shell) fn close_panel(&mut self, cx: &mut Context<Self>) {
+        self.close_panel_inner(true, false, cx);
+    }
+
+    /// Close the panel while another occupant (Chat Dock or Beside Topic) is
+    /// taking over the right auxiliary slot, without popping `beside_parked`.
+    pub(in crate::shell) fn close_panel_for_right_handoff(
+        &mut self,
+        immediate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_panel_inner(false, immediate, cx);
+    }
+
+    fn close_panel_inner(&mut self, restore_beside: bool, immediate: bool, cx: &mut Context<Self>) {
         let Some(item) = self.board.panel.take() else {
             return;
         };
-        let from = self.eval_tween(self.board.panel_tween, self.panel_span());
-        self.board.panel_tween = Some(WidthTween::new(from, 0.0));
+        if item.is_global_sheet() {
+            if restore_beside {
+                if let Some(under) = self.board.panel_under_sheet.take() {
+                    self.board.panel = Some(under);
+                }
+            } else {
+                self.board.panel_under_sheet = None;
+            }
+            self.drop_panel_extras();
+            self.sync_panel_session(cx);
+            cx.notify();
+            return;
+        }
+        self.board.panel_under_sheet = None;
         self.board.needs_decided = false;
         self.board.needs_follow_up = None;
         // A form shut is a form dropped: the button does not bring it back.
         self.board.panel_recent =
             (!matches!(item, PanelItem::NewRoutine | PanelItem::Invite)).then(|| item.clone());
-        self.board.panel_last = Some(item);
         // The page keeps the text it has for the slide; nothing follows it.
         if let Some(watch) = self.board.plan_body.as_mut() {
             watch.stop();
+        }
+        let restored_beside = restore_beside && self.restore_parked_beside(cx);
+        if immediate || restored_beside {
+            // Direct swap in the single right slot: avoid a 3-column flash
+            // while the panel would otherwise slide out.
+            self.board.panel_tween = None;
+            self.board.panel_last = None;
+            self.drop_panel_extras();
+        } else {
+            let from = self.eval_tween(self.board.panel_tween, self.panel_span());
+            self.board.panel_tween = Some(WidthTween::new(from, 0.0));
+            self.board.panel_last = Some(item);
         }
         // A live session's slot stays for the slide; the rest goes now.
         self.sync_panel_session(cx);
@@ -203,6 +291,10 @@ impl Shell {
     /// over it takes the key (or a shortcut's menu, which it closes
     /// instead). Returns whether it did.
     pub(in crate::shell) fn close_panel_on_escape(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.menus.bot_toolbar.is_open() {
+            self.close_bot_toolbar_menu(cx);
+            return true;
+        }
         if self.close_shortcut_menu_on_escape(cx) {
             return true;
         }
@@ -226,6 +318,7 @@ impl Shell {
     /// Shut at once (the bot changed under it).
     pub(super) fn close_panel_now(&mut self, cx: &mut Context<Self>) {
         self.board.panel = None;
+        self.board.panel_under_sheet = None;
         self.board.panel_last = None;
         self.board.panel_recent = None;
         self.board.panel_tween = None;
@@ -233,11 +326,243 @@ impl Shell {
         self.sync_panel_session(cx);
     }
 
+    /// Centered wide Workspace sheet for global views (`History`, `Decisions`,
+    /// `Activity`, `Connections` / `Invite`), floating cleanly above the
+    /// Botboard without disturbing open Topic splits or per-Topic docks.
+    pub(super) fn render_workspace_sheet(
+        &mut self,
+        viewport: gpui::Size<Pixels>,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.botboard() || !matches!(self.route, Route::Chat) {
+            return None;
+        }
+        let item = self
+            .board
+            .panel
+            .clone()
+            .filter(PanelItem::is_global_sheet)?;
+        let (bot_id, bot_name, first_connection) = {
+            let state = self.state.read(cx);
+            let bot = current_bot(&state.bots, self.settings.botboard_bot.as_deref())?;
+            let conn_id = super::network::live_connections(&state.bot_records.connections, &bot.id)
+                .into_iter()
+                .next()
+                .map(|c| c.id.clone());
+            (bot.id.clone(), transcript::single_line(&bot.name), conn_id)
+        };
+        let content = match self.render_panel_card_inner(&item, false, window, cx) {
+            Some(card) => card,
+            None => {
+                self.close_panel(cx);
+                return None;
+            }
+        };
+        let card_bg = crate::appearance::chat_style::panel_background(
+            crate::appearance::chat_style::settings(cx),
+            theme,
+            true,
+        );
+        let sheet_w = workspace_sheet_width(f32::from(viewport.width));
+        let sheet_h = (f32::from(viewport.height) - 96.0).clamp(400.0, 680.0);
+
+        let tab_btn = |key: &'static str,
+                       glyph: &'static str,
+                       label: &'static str,
+                       active: bool,
+                       theme: &Theme| {
+            let rest_bg = if active {
+                crate::kit::theme::ink(0.08)
+            } else {
+                crate::kit::theme::wash(0.0)
+            };
+            let hover_bg = if active {
+                crate::kit::theme::ink(0.08)
+            } else {
+                crate::kit::theme::ink(0.05)
+            };
+            let rest_text = if active { theme.text } else { theme.text_muted };
+            div()
+                .id(SharedString::from(key))
+                .debug_selector(move || key.into())
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(7.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(5.0))
+                .cursor_pointer()
+                .text_size(px(12.0))
+                .when(active, |el| el.font_weight(gpui::FontWeight::MEDIUM))
+                .text_color(motion::hover_blend(key, rest_text, theme.text))
+                .bg(motion::hover_blend(key, rest_bg, hover_bg))
+                .on_hover(motion::hover_listener(key.to_string()))
+                .child(
+                    icon(glyph)
+                        .size(px(12.5))
+                        .flex_none()
+                        .text_color(if active { theme.text } else { theme.text_muted }),
+                )
+                .child(SharedString::from(label))
+        };
+
+        let history_tab = tab_btn(
+            "bot-sheet-tab-history",
+            icons::MAGNIFER,
+            "History",
+            matches!(item, PanelItem::History),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.open_history(cx)));
+
+        let decisions_tab = tab_btn(
+            "bot-sheet-tab-decisions",
+            icons::FLAG,
+            "Decisions",
+            matches!(item, PanelItem::Decisions(_)),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.show_panel(PanelItem::Decisions(None), cx)));
+
+        let activity_tab = tab_btn(
+            "bot-sheet-tab-activity",
+            icons::PULSE,
+            "Activity",
+            matches!(item, PanelItem::Activity),
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.show_panel(PanelItem::Activity, cx)));
+
+        let conn_target = first_connection
+            .map(PanelItem::Connection)
+            .unwrap_or(PanelItem::Invite);
+        let connections_tab = tab_btn(
+            "bot-sheet-tab-connections",
+            icons::USERS_GROUP_ROUNDED,
+            "Connections",
+            matches!(item, PanelItem::Connection(_) | PanelItem::Invite),
+            theme,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| this.show_panel(conn_target.clone(), cx)));
+
+        let memory_bot = bot_id.clone();
+        let memory_tab = tab_btn("bot-sheet-tab-memory", icons::BOOK, "Memory", false, theme)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.close_panel(cx);
+                this.open_memory_settings(
+                    cypher_proto::MemoryScope::Workspace {
+                        bot_id: memory_bot.clone(),
+                    },
+                    cx,
+                );
+            }));
+
+        let close_btn =
+            super::items::icon_button("bot-sheet-close", icons::CLOSE, "Close (Esc)", theme)
+                .debug_selector(|| "bot-sheet-close".into())
+                .on_click(cx.listener(|this, _, _, cx| this.close_panel(cx)));
+
+        let top_bar = div()
+            .flex_none()
+            .h(px(46.0))
+            .w_full()
+            .px(px(14.0))
+            .border_b_1()
+            .border_color(crate::kit::theme::hairline(0.08))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.0))
+            .child(history_tab)
+            .child(decisions_tab)
+            .child(activity_tab)
+            .child(connections_tab)
+            .child(
+                div()
+                    .flex_none()
+                    .mx(px(4.0))
+                    .w(px(1.0))
+                    .h(px(14.0))
+                    .bg(crate::kit::theme::hairline(0.10)),
+            )
+            .child(memory_tab)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .mr(px(4.0))
+                    .text_size(px(11.5))
+                    .text_color(theme.text_faint)
+                    .child(SharedString::from(bot_name)),
+            )
+            .child(close_btn);
+
+        let modal = div()
+            .id("bot-workspace-sheet-card")
+            .debug_selector(|| "bot-workspace-sheet".into())
+            .w(px(sheet_w))
+            .h(px(sheet_h))
+            .rounded(px(16.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(theme.border_strong.opacity(0.55))
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(top_bar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(content),
+            );
+
+        let backdrop = div()
+            .id("bot-workspace-sheet-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(gpui::black().opacity(if theme.appearance.is_dark() {
+                0.50
+            } else {
+                0.24
+            }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_panel(cx);
+                }),
+            )
+            .child(modal);
+
+        Some(motion::fade_quick("bot-workspace-sheet-fade", backdrop).into_any_element())
+    }
+
     /// The panel card for `item`, `None` when it no longer resolves (the
     /// project went away, or the bot).
     pub(super) fn render_panel_card(
         &mut self,
         item: &PanelItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.render_panel_card_inner(item, true, window, cx)
+    }
+
+    fn render_panel_card_inner(
+        &mut self,
+        item: &PanelItem,
+        framed: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -260,6 +585,14 @@ impl Shell {
             PanelItem::NeedsYou => {
                 let page = self.render_needs_page(&bot, &theme, window, cx);
                 return Some(motion::fade_quick("bot-panel-needs", page).into_any_element());
+            }
+            // A single Needs you item card in the Right Detail Panel.
+            PanelItem::Need(key) => {
+                let page = self.render_single_need_panel(&bot, key, &theme, window, cx)?;
+                return Some(
+                    motion::fade_quick(SharedString::from(format!("bot-panel-need-{key}")), page)
+                        .into_any_element(),
+                );
             }
             // A plan is a work item waiting on its approval: one page.
             PanelItem::Plan(id) => self.render_work_item(id, &theme, window, cx)?,
@@ -410,19 +743,28 @@ impl Shell {
                 .py(px(10.0))
                 .child(footer)
         });
+        let base = div()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .children(footer);
         Some(
-            div()
-                .size_full()
-                .rounded(px(PANEL_CORNER_RADIUS))
-                .bg(card_bg)
-                .shadow_sm()
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .child(header)
-                .child(body)
-                .children(footer)
-                .into_any_element(),
+            if framed {
+                base.rounded(px(PANEL_CORNER_RADIUS))
+                    .bg(card_bg)
+                    .shadow_sm()
+            } else {
+                base
+            }
+            .into_any_element(),
         )
     }
+}
+
+/// Centered Workspace global sheet width for `viewport_width`.
+pub(super) fn workspace_sheet_width(viewport_width: f32) -> f32 {
+    (viewport_width - 96.0).clamp(520.0, 860.0)
 }

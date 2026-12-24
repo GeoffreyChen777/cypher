@@ -32,6 +32,7 @@ struct ComposerView: View {
     @State private var pickerItems: [PhotosPickerItem] = []
     @State private var showPicker = false
     @State private var uploading = false
+    @State private var openingNewTopic = false
     @State private var uploadError: String?
     @State private var showModelPicker = false
     /// The host's Settings → Permissions, from the Antigravity line.
@@ -356,6 +357,10 @@ struct ComposerView: View {
                     guard canControl else { return }
                     if !store.sendInterrupt() { uploadError = "Couldn't queue Stop. Please retry." }
                 },
+                onNewTopic: (!sideChat && chat.isWorkspaceChat && runLive && canControl)
+                    ? { openNewTopicFromBusyComposer() }
+                    : nil,
+                openingNewTopic: openingNewTopic,
                 attachments: attachments,
                 onAttach: { showPicker = true },
                 onRemoveAttachment: { id in attachments.removeAll { $0.id == id } },
@@ -392,8 +397,9 @@ struct ComposerView: View {
         )
         .onChange(of: text) { _, draft in
             noteComposing(draft)
-            // A workspace's draft rides over a rollover to its next topic.
+            // Preserve per-topic draft across open topic switches and rollover.
             if !sideChat, chat.isWorkspaceChat, let botId = chat.bot?.botId {
+                model.topicDrafts[chat.id] = draft.isEmpty ? nil : draft
                 TopicDraftCarry.shared.note(botId: botId, chatId: chat.id, text: draft)
             }
         }
@@ -461,6 +467,10 @@ struct ComposerView: View {
             // A fork before a prompt hands that prompt back for editing.
             if draftState.text.isEmpty, let seeded = model.takePendingDraft(chatId: chat.id) {
                 draftState.replace(with: seeded)
+            } else if draftState.text.isEmpty, !sideChat, chat.isWorkspaceChat,
+                let saved = model.topicDrafts[chat.id], !saved.isEmpty
+            {
+                draftState.replace(with: saved)
             }
             restoreReturnedDraft()
             if model.launchSheet == "config" {
@@ -682,7 +692,38 @@ struct ComposerView: View {
         return sending
     }
 
+    /// Busy-composer 1-click "New topic": carries any non-empty draft as the
+    /// new topic's initial `prompt`, or opens an empty new topic when blank.
+    /// Restores the draft and surfaces an error if the RPC fails.
+    private func openNewTopicFromBusyComposer() {
+        guard !openingNewTopic, !uploading, canControl, let botId = chat.bot?.botId else { return }
+        let rawDraft = text
+        let trimmed = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt: String? = trimmed.isEmpty ? nil : trimmed
+        let chatId = chat.id
+        openingNewTopic = true
+        uploadError = nil
+        if prompt != nil {
+            clearDraft()
+        }
+        Task { @MainActor in
+            defer { openingNewTopic = false }
+            do {
+                _ = try await model.openWorkspaceTopic(botId: botId, prompt: prompt)
+            } catch {
+                if !rawDraft.isEmpty {
+                    draftState.replace(with: rawDraft)
+                    model.topicDrafts[chatId] = rawDraft
+                }
+                uploadError = (error as? BotActionError)?.message ?? error.localizedDescription
+            }
+        }
+    }
+
     private func clearDraft() {
         draftState.clearAfterSend()
+        if !sideChat, chat.isWorkspaceChat {
+            model.topicDrafts[chat.id] = nil
+        }
     }
 }

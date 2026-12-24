@@ -419,10 +419,11 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(target.botId, "bot-atlas")
         XCTAssertEqual(target.id, "history:bot-atlas")
 
-        // History search is owned by the canvas header, so no sidebar card takes the focused plate.
-        XCTAssertNil(WorkspaceBoardCard.cardOf(target))
-        let drawn: Set<WorkspaceBoardCard> = [.needs, .work, .routines, .projects, .connections]
-        XCTAssertNil(WorkspaceBoardCard.focusedCard(wanted: WorkspaceBoardCard.cardOf(target), drawn: drawn))
+        // History target maps to the Lower Zone `.history` sidebar section.
+        XCTAssertEqual(WorkspaceBoardCard.cardOf(target), .history)
+        let drawn: Set<WorkspaceBoardCard> = [.needs, .topics, .routines, .projects, .connections, .history]
+        XCTAssertEqual(
+            WorkspaceBoardCard.focusedCard(wanted: WorkspaceBoardCard.cardOf(target), drawn: drawn), .history)
 
         // Reveal bridge issues monotonically increasing tokens so repeating the same hit still fires.
         let controller = TabletShellController(usableWidth: 883)

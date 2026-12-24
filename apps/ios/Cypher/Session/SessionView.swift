@@ -223,9 +223,27 @@ struct SessionView: View {
                 model.sessionOnScreen(chatId)
                 publishInspector()
                 publishVerticalRail()
-                applyPendingReveal(tabletShell?.pendingReveal)
+                if let pending = tabletShell?.pendingReveal, pending.chatId == chatId {
+                    applyPendingReveal(pending)
+                } else if workspaceBot != nil, let savedEntryId = model.topicScrollAnchors[chatId] {
+                    reveal = TranscriptReveal(entryId: savedEntryId, token: (reveal?.token ?? 0) + 1)
+                }
             }
             .onDisappear {
+                if workspaceBot != nil {
+                    if scroll.pinned {
+                        model.topicScrollAnchors[chatId] = nil
+                    } else if let topRowId = scroll.visibleRowIds.first,
+                        let chat,
+                        let entries = model.sessionStore(for: chat)?.entries,
+                        let entryId = entries.last(where: {
+                            topRowId == $0.id || topRowId.hasPrefix("\($0.id)/")
+                                || topRowId.hasPrefix("\($0.id)-") || topRowId.hasPrefix("\($0.id):")
+                        })?.id
+                    {
+                        model.topicScrollAnchors[chatId] = entryId
+                    }
+                }
                 if path.last != ownRoute { commentDrafts.reset() }
                 // The side chat belongs to this session's screen: it ends
                 // when the session leaves the path, not under a cover.
@@ -694,9 +712,12 @@ struct SessionView: View {
     @ToolbarContentBuilder
     private func workspaceToolbar(_ chat: Chat, bot: Bot) -> some ToolbarContent {
         ToolbarItem(placement: .principal) {
+            let topicContext = model.data?.topicContext(chatId: chat.id, botId: bot.id)
+            let openCount = model.data?.allOpenTopics(of: bot.id).count ?? 0
             WorkspaceTitle(
                 bot: bot, device: model.deviceName(bot.hostDeviceId),
-                encryption: model.headerEncryptionBadge(for: chat)
+                encryption: model.headerEncryptionBadge(for: chat),
+                topicTitle: openCount > 1 ? topicContext?.topicTitle : nil
             )
             // The avatar's tile reads as part of Back without a gap as
             // wide as a session title's.
@@ -782,12 +803,19 @@ struct SessionView: View {
     /// hidden threads to `RightDetailHost` and regular sessions / other
     /// workspaces to the center canvas. On phones, pushes onto this path.
     private func openChat(_ id: String) {
+        if let bot = workspaceBot,
+            model.data?.allOpenTopics(of: bot.id).contains(where: { $0.chatId == id }) == true
+        {
+            model.selectWorkspaceTopic(botId: bot.id, chatId: id)
+            boardSheet = nil
+            return
+        }
         if usesTabletCanvasHeader, let tabletShell {
             let action = TabletChatOpenAction.resolve(
                 chat: model.chat(id: id),
                 chatId: id,
                 activeBotId: workspaceBot?.id,
-                activeBotChatId: workspaceBot?.chatId,
+                activeBotChatId: workspaceBot.map { model.focusedTopicChatId(for: $0) },
                 startedByWorkBotId: model.data?.startedBy(chatId: id)?.work.botId)
             switch action {
             case .focusCurrentWorkspaceChat:
@@ -892,12 +920,18 @@ struct SessionView: View {
         }
     }
 
-    /// New Topic: `/topic` into the workspace chat; the host starts the
-    /// topic at once when it is quiet, after the running turn otherwise.
-    /// The composer's draft stays.
+    /// New Topic: opens a parallel topic via `OpenWorkspaceTopic` (focusing it
+    /// immediately), keeping existing open topics intact.
     private func newTopic(_ chat: Chat) {
-        guard let store = model.sessionStore(for: chat) else { return }
-        _ = sendRequest("/topic", chat: chat, store: store)
+        guard let botId = chat.bot?.botId else { return }
+        Task { @MainActor in
+            do {
+                _ = try await model.openWorkspaceTopic(botId: botId)
+                controlError = nil
+            } catch {
+                controlError = (error as? BotActionError)?.message ?? error.localizedDescription
+            }
+        }
     }
 
     /// The earlier topics above this workspace chat's current one, and what
@@ -924,10 +958,15 @@ struct SessionView: View {
             digest: { chatId in try await model.workspaceData().topicDigest(bot: bot, chatId: chatId) })
     }
 
-    /// A history hit: the current topic scrolls to it, an earlier one opens.
+    /// A history hit: the current (or another open) topic scrolls to it, an earlier one opens.
     private func land(_ jump: TopicJump, bot: Bot) {
         if jump.current {
-            reveal = TranscriptReveal(entryId: jump.entryId, token: (reveal?.token ?? 0) + 1)
+            if jump.chatId != chatId {
+                model.selectWorkspaceTopic(botId: bot.id, chatId: jump.chatId)
+            }
+            if !jump.entryId.isEmpty {
+                reveal = TranscriptReveal(entryId: jump.entryId, token: (reveal?.token ?? 0) + 1)
+            }
         } else {
             openBoard(.topic(jump.segmentId, entryId: jump.entryId.isEmpty ? nil : jump.entryId), botId: bot.id)
         }
@@ -1068,7 +1107,16 @@ struct SessionView: View {
             .environment(\.commentDrafts, chat?.isControllable == true ? commentDrafts : nil)
             .sheet(isPresented: $historyShown) {
                 if let bot = workspaceBot {
-                    HistorySearchView(bot: bot) { jump in
+                    HistorySearchView(
+                        bot: bot,
+                        onOpenWork: { workId in
+                            historyShown = false
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .milliseconds(350))
+                                openBoard(.workItem(workId), botId: bot.id)
+                            }
+                        }
+                    ) { jump in
                         // Once the search is gone: a board sheet can't rise
                         // while it is still dismissing.
                         Task { @MainActor in

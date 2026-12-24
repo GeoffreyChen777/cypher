@@ -566,7 +566,7 @@ impl Bots {
         if !self.has_edge() {
             return Some(Ok(SIGNED_OUT.to_string()));
         }
-        let bot = match self.inner.workspace.bot(&marker.bot_id) {
+        let bot = match super::topics::bot_for_thread(&self.inner.workspace, chat, marker) {
             Ok(Some(bot)) => bot,
             Ok(None) => {
                 return Some(Err(EngineError::Other(

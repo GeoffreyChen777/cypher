@@ -344,9 +344,7 @@ impl Bots {
                 _ => self.finish_topic(&pass, args),
             });
         }
-        let owner = chat.bot.as_ref().filter(|m| m.is_owner_chat());
-        let bot = owner.and_then(|m| ws.bot(&m.bot_id).ok().flatten());
-        let Some(bot) = bot.filter(|b| b.chat_id == chat.id) else {
+        let Some(bot) = super::bot_for_owner_chat(ws, &chat) else {
             return Some(Err(EngineError::Other(
                 "Decisions are recorded in the workspace's own chat.".into(),
             )));

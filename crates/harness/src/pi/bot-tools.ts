@@ -395,7 +395,7 @@ const TOOLS: ToolDef[] = [
     name: "save_routine",
     label: "Save routine",
     description:
-      "Create or change a routine: a job run by hand or on a schedule, in the background; its result is posted in this chat. Questions and approvals pause the run until your owner answers in Needs you. It runs either as you, in its own session, reading everything you read (\"every morning, tell me what's stuck\"), or, with `project`, as an ordinary session in that project that can change its code (\"every night, run the tests and fix anything flaky\"; needs the Coordinate permission). Scheduled runs continue one session; each run by hand starts a fresh one. Pass `id` to change an existing routine (list_routines shows ids). The schedule is one of {\"kind\":\"daily\",\"time\":\"09:00\",\"days\":[1,2,3,4,5]} (days 1 = Monday … 7 = Sunday; leave out for every day), {\"kind\":\"interval\",\"minutes\":60} (at least 15), {\"kind\":\"once\",\"at\":\"2026-11-10T09:00\"} (one run: a reminder) or {\"kind\":\"manual\"} (only when run by hand), in the host device's local time. A reminder (\"remind me tomorrow morning to review invoice-demo\") is a once routine as you at that local time (morning is 09:00 unless they say; list_routines shows the time now), whose prompt reminds them and adds what helps, like what changed since; memory can't hold a reminder, since nothing reads it until a run starts. Returns what was saved and the next run, which is worth telling your owner (\"I'll remind you Tue Nov 10 at 9:00\").",
+      "Create or change a routine: a job run by hand or on a schedule, in the background. Topic-scoped routines (such as one-off `once` reminders by default, or when `scope` is \"topic\") post their results back into their topic; standing workspace routines (`scope: \"workspace\"`, the default for recurring/manual routines) update quietly in Routines without interrupting open topics. Questions and approvals pause the run until your owner answers in Needs you. It runs either as you, in its own session, reading everything you read (\"every morning, tell me what's stuck\"), or, with `project`, as an ordinary session in that project that can change its code (\"every night, run the tests and fix anything flaky\"; needs the Coordinate permission). Scheduled runs continue one session; each run by hand starts a fresh one. Pass `id` to change an existing routine (list_routines shows ids). The schedule is one of {\"kind\":\"daily\",\"time\":\"09:00\",\"days\":[1,2,3,4,5]} (days 1 = Monday … 7 = Sunday; leave out for every day), {\"kind\":\"interval\",\"minutes\":60} (at least 15), {\"kind\":\"once\",\"at\":\"2026-11-10T09:00\"} (one run: a reminder) or {\"kind\":\"manual\"} (only when run by hand), in the host device's local time. A reminder (\"remind me tomorrow morning to review invoice-demo\") is a once routine as you at that local time (morning is 09:00 unless they say; list_routines shows the time now), whose prompt reminds them and adds what helps, like what changed since; memory can't hold a reminder, since nothing reads it until a run starts. Returns what was saved and the next run, which is worth telling your owner (\"I'll remind you Tue Nov 10 at 9:00\").",
     parameters: Type.Object({
       id: Type.Optional(Type.String({ description: "The routine to change; leave out to create one" })),
       name: Type.String({ description: "A short name, e.g. Morning brief" }),
@@ -409,6 +409,18 @@ const TOOLS: ToolDef[] = [
           at: Type.Optional(Type.String({ description: "once: local date and time, YYYY-MM-DDTHH:MM" })),
         },
         { description: "When it runs" },
+      ),
+      scope: Type.Optional(
+        Type.Union([Type.Literal("topic"), Type.Literal("workspace")], {
+          description:
+            "Where finished runs surface: \"topic\" attaches this routine to an open topic (its results post there; default for `once` reminders), \"workspace\" makes it a standing workspace routine (results appear quietly in Routines; default for recurring/manual routines)",
+        }),
+      ),
+      topic_chat_id: Type.Optional(
+        Type.String({
+          description:
+            "Open topic chat id to scope this routine to (defaults to the current topic when `scope` is \"topic\"; pass \"\" or `scope: \"workspace\"` to make it a standing workspace routine)",
+        }),
       ),
       write_notes: Type.Optional(Type.Boolean({ description: "Runs as you only: whether its runs may write to your memory (/workspace; default off)" })),
       work_directly: Type.Optional(Type.Boolean({ description: "Runs as you only: whether its runs may run commands and edit files in your local projects (default off; needs your own Work directly). Anything that asks for approval pauses the run until your owner answers in Needs you." })),

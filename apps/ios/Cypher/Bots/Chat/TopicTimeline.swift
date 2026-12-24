@@ -441,6 +441,8 @@ struct TopicConversationPage: View {
     var body: some View {
         let segment = model.botRecords.segments.first { $0.id == segmentId && $0.botId == botId }
         let pageTitle = segment?.cardTitle ?? "Topic"
+        let topicChatId = segment?.chatId ?? Topics.doc(of: segmentId)
+        let executedWorks = model.data?.executedWorks(in: topicChatId) ?? []
         VStack(spacing: 0) {
             if hostedInGlassPanel {
                 RightPanelHeader(
@@ -462,6 +464,10 @@ struct TopicConversationPage: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 16)
                                 .padding(.vertical, 10)
+                            Divider()
+                        }
+                        if !executedWorks.isEmpty {
+                            executedWorksStrip(executedWorks)
                             Divider()
                         }
                         TranscriptView(store: store, chatId: store.chatId, scroll: scroll)
@@ -516,9 +522,52 @@ struct TopicConversationPage: View {
         .task(id: segmentId) { await load(segment) }
     }
 
+    private func executedWorksStrip(_ works: [BotWork]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Executed work")
+                .font(Theme.sans(11.5, weight: .semibold, relativeTo: .caption))
+                .foregroundStyle(Theme.textFaint)
+            ForEach(works) { work in
+                NavigationLink(value: BotPage.workItem(work.id)) {
+                    HStack(spacing: 8) {
+                        WorkMark(work: work)
+                            .frame(width: 16)
+                        Text(singleLine(work.title))
+                            .font(Theme.sans(13, weight: .medium, relativeTo: .footnote))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(work.statusWord.text)
+                            .font(Theme.sans(11.5, relativeTo: .caption))
+                            .foregroundStyle(work.statusWord.tone.color)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("topic-executed-work-\(work.id)")
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private func load(_ segment: BotSegment?) async {
         guard store == nil else { return }
         let chatId = segment?.chatId ?? Topics.doc(of: segmentId)
+        if let demo = model.demo {
+            let demoStore = demo.sessionStore(for: chatId)
+            let entries = demoStore.fedEntries
+            let shown = segment?.range.map { Topics.rangeEntries(entries, from: $0.from, to: $0.to) } ?? entries
+            let fed = SessionStore(chatId: chatId, config: DemoDataset.dummyConfig, offline: true)
+            fed.setEntries(shown)
+            store = fed
+            return
+        }
         guard let config = model.config else {
             failure = "Sign in to read earlier topics."
             return

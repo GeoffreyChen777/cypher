@@ -43,6 +43,8 @@ pub(super) use dialog::BotDialog;
 #[cfg(test)]
 pub(super) use kept::KEPT_BOARD_SLOTS;
 pub(super) use panel::PanelItem;
+#[cfg(test)]
+pub(super) use topics::project_two_zone_sidebar;
 
 /// Hosts older than this answer `CreateBot` with an unknown-method error, so
 /// the dialog does not offer them.
@@ -57,11 +59,36 @@ pub(super) struct BoardUi {
     /// so the tile tree neither renders nor disposes it. Created on the
     /// first visit and kept through Projects mode.
     pub(super) slot: Option<SlotId>,
+    /// Optional 2-column split: a second open topic shown in the right
+    /// auxiliary slot beside [`Self::slot`] (mutually exclusive with the
+    /// detail panel and chat dock).
+    pub(super) beside_topic: Option<String>,
+    /// Beside topic parked while a Detail Panel or Chat Dock temporarily takes
+    /// the single right auxiliary slot; restored cleanly when that panel/dock
+    /// closes (its live slot & draft stay alive in [`Self::kept`]).
+    pub(super) beside_parked: Option<String>,
+    pub(super) beside_slot: Option<SlotId>,
+    /// Whether keyboard actions target [`Self::beside_slot`] while split is open.
+    pub(super) beside_focused: bool,
+    /// Per-workspace focused open topic chat id (local to this window; synced to
+    /// `Bot.chatId` via `FocusWorkspaceTopic` when switched).
+    pub(super) focused_topics: std::collections::HashMap<String, String>,
+    /// Last `Bot.chatId` observed per workspace, to tell external rollovers
+    /// apart from local parallel topic switches.
+    last_bot_primary: std::collections::HashMap<String, String>,
+    /// Non-blocking soft-cap warning returned by `OpenWorkspaceTopic` for
+    /// `(bot_id, message)`.
+    pub(super) soft_cap_notice: Option<(String, String)>,
     /// The slots of the workspaces shown before, hidden but alive, so
     /// switching back finds each as it was left ([`kept`]).
     pub(super) kept: kept::KeptSlots,
-    /// What the detail panel shows; `None` while it is shut.
+    /// What the detail panel shows; `None` while it is shut. Global workspace
+    /// views (`PanelItem::is_global_sheet`) render in the centered Workspace
+    /// sheet overlay rather than the right column.
     pub(super) panel: Option<PanelItem>,
+    /// Right-column Detail Panel temporarily parked underneath a centered
+    /// global Workspace sheet (restored cleanly when the sheet closes).
+    pub(super) panel_under_sheet: Option<PanelItem>,
     /// What it showed as it slides shut (rendered until the tween ends).
     panel_last: Option<PanelItem>,
     /// What it showed when it was last shut: what the header's button
@@ -191,21 +218,31 @@ pub(super) struct BoardUi {
     /// Tests: the engine calls the board made (method, params), in order.
     #[cfg(test)]
     pub(super) calls: Vec<(String, serde_json::Value)>,
+    /// Tests: optional queued mock replies for [`Shell::board_call`] when no
+    /// live engine is attached.
+    #[cfg(test)]
+    pub(super) call_replies: std::collections::VecDeque<Result<serde_json::Value, String>>,
 }
 
 impl BoardUi {
     /// Whether `sid` is one of the Botboard's slots (shown or kept), which
     /// the tabs' bookkeeping leaves alone.
     pub(super) fn holds(&self, sid: SlotId) -> bool {
-        self.slot == Some(sid) || self.session_slot == Some(sid) || self.kept.holds(sid)
+        self.slot == Some(sid)
+            || self.beside_slot == Some(sid)
+            || self.session_slot == Some(sid)
+            || self.kept.holds(sid)
     }
 }
 
-/// One item on a bot's **Needs you** card: its conversation waiting on an
+/// One item on a bot's **Needs you** card: an open topic waiting on an
 /// answer, or a record that waits on the owner.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Need {
+    /// The workspace's primary topic (`Bot.chatId`) asking directly.
     Chat,
+    /// Another open parallel topic (`chat_id != Bot.chatId`) asking directly.
+    TopicChat(String),
     Record(cypher_proto::NeedsYou),
     /// A receive-only device waits for the owner to allow it the key
     /// (docs/design/e2e-chats.md §3.5, the design's `DeviceKey`): account
@@ -213,10 +250,50 @@ pub(super) enum Need {
     DeviceKey(String),
 }
 
+/// Whether `chat_id` is an open topic of `bot_id` (either `bot.chat_id` or a
+/// whole-doc `Open` `BotSegment` belonging to `bot_id`).
+pub(super) fn is_open_workspace_topic(
+    state: &crate::state::AppState,
+    bot_id: &str,
+    chat_id: &str,
+) -> bool {
+    let Some(bot) = state.bots.iter().find(|b| b.id == bot_id) else {
+        return false;
+    };
+    bot.chat_id == chat_id
+        || cypher_proto::all_open_topics(&state.bot_records.segments, bot_id)
+            .into_iter()
+            .any(|seg| seg.chat_id == chat_id)
+}
+
+/// When a focused or split parallel topic rolled over in-place (e.g. `Size`
+/// continuation), follow its closed segment's `next` chain to the live open
+/// successor so the user stays on the continuing topic.
+fn rolled_over_open_successor(
+    state: &crate::state::AppState,
+    bot_id: &str,
+    chat_id: &str,
+) -> Option<String> {
+    let mut cur = chat_id;
+    for _ in 0..8 {
+        let next = state
+            .bot_records
+            .segments
+            .iter()
+            .find(|s| s.bot_id == bot_id && !s.is_range() && s.chat_id == cur)
+            .and_then(|s| s.next.as_deref())?;
+        if is_open_workspace_topic(state, bot_id, next) {
+            return Some(next.to_string());
+        }
+        cur = next;
+    }
+    None
+}
+
 /// Whether `chat_id` waits on an answer: its own question or one in a
 /// subagent's child chat under it, however old its row
 /// ([`crate::state::AppState::plan_question_in`], docs/design/plan-asks.md).
-fn chat_asking(
+pub(super) fn chat_asking(
     state: &crate::state::AppState,
     tree: &cypher_proto::view::ChatTree<'_>,
     chat_id: &str,
@@ -225,25 +302,46 @@ fn chat_asking(
     state.plan_question_in(tree, chat_id, now).is_some()
 }
 
-/// What needs the owner for `bot`, most pressing first: its own question,
-/// then the records' items ([`cypher_proto::BotRecords::needs_you`]). The
-/// Needs you card, the Status line, the picker and the logo badge all count
-/// this one list, so resolving an item anywhere updates them together.
+/// What needs the owner for `bot`, most pressing first: aggregated across all
+/// open topics and workspace records via [`cypher_proto::aggregated_needs_you`],
+/// plus account-level device key requests. The Needs you card, the picker and
+/// the logo badge all read this list so resolving an item anywhere updates them
+/// together.
 pub(super) fn bot_needs(
     state: &crate::state::AppState,
     bot: &Bot,
     now: chrono::DateTime<Utc>,
 ) -> Vec<Need> {
     let tree = state.chat_tree();
-    let chat = chat_asking(state, &tree, &bot.chat_id, now).then_some(Need::Chat);
-    chat.into_iter()
-        .chain(
-            state
-                .bot_records
-                .needs_you(&bot.id, |chat_id| chat_asking(state, &tree, chat_id, now))
-                .into_iter()
-                .map(Need::Record),
-        )
+    let aggregated = cypher_proto::aggregated_needs_you(
+        &state.bot_records,
+        &bot.id,
+        Some(&bot.chat_id),
+        |chat_id| chat_asking(state, &tree, chat_id, now),
+    );
+    aggregated
+        .into_iter()
+        .map(|entry| match entry.item {
+            cypher_proto::AggregatedNeedsYouKind::TopicAsking { chat_id } => {
+                if chat_id == bot.chat_id {
+                    Need::Chat
+                } else {
+                    Need::TopicChat(chat_id)
+                }
+            }
+            cypher_proto::AggregatedNeedsYouKind::Approval { approval_id } => {
+                Need::Record(cypher_proto::NeedsYou::Approval(approval_id))
+            }
+            cypher_proto::AggregatedNeedsYouKind::Asking { chat_id, work_id } => {
+                Need::Record(cypher_proto::NeedsYou::Asking { chat_id, work_id })
+            }
+            cypher_proto::AggregatedNeedsYouKind::Plan { work_id } => {
+                Need::Record(cypher_proto::NeedsYou::Plan(work_id))
+            }
+            cypher_proto::AggregatedNeedsYouKind::Review { exchange_id } => {
+                Need::Record(cypher_proto::NeedsYou::Review(exchange_id))
+            }
+        })
         .chain(
             crate::encryption::device_key_needs(
                 state.encryption.as_ref(),
@@ -336,6 +434,19 @@ impl Shell {
         }
     }
 
+    pub(super) fn open_bot_toolbar_menu(&mut self, cx: &mut Context<Self>) {
+        self.close_switcher(cx);
+        self.menus.bot_toolbar.open(());
+        cx.notify();
+    }
+
+    pub(super) fn close_bot_toolbar_menu(&mut self, cx: &mut Context<Self>) {
+        if self.menus.bot_toolbar.begin_close() {
+            popover::reap_popup(cx, |shell: &mut Self| &mut shell.menus.bot_toolbar);
+            cx.notify();
+        }
+    }
+
     /// Whether this window shows the Botboard: the main window in Botboard
     /// mode (a project window has none).
     pub(super) fn botboard(&self) -> bool {
@@ -352,6 +463,7 @@ impl Shell {
         self.settings.window_mode = mode;
         self.route = Route::Chat;
         self.close_bot_menu(cx);
+        self.close_bot_toolbar_menu(cx);
         self.close_sidebar_view_menu(cx);
         self.sync_board(cx);
         self.tiles.focus_pending = true;
@@ -365,6 +477,7 @@ impl Shell {
     /// hands it to the main window.
     pub(super) fn open_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         self.close_bot_menu(cx);
+        self.close_bot_toolbar_menu(cx);
         if self.is_project_window() {
             let bot_id = bot_id.to_string();
             self.forward_to_main(cx, move |main, cx| main.open_bot(&bot_id, cx));
@@ -372,6 +485,8 @@ impl Shell {
         }
         if self.settings.botboard_bot.as_deref() != Some(bot_id) {
             self.settings.botboard_bot = Some(bot_id.to_string());
+            self.board.beside_topic = None;
+            self.board.beside_focused = false;
             self.close_panel_now(cx);
             self.schedule_save(cx);
         }
@@ -396,7 +511,7 @@ impl Shell {
             .map(|marker| marker.bot_id.clone())
     }
 
-    /// The Botboard's conversation: the board slot's chat.
+    /// The Botboard's primary conversation: the board slot's chat.
     pub(super) fn board_chat(&self) -> Option<&str> {
         self.board
             .slot
@@ -404,24 +519,46 @@ impl Shell {
             .and_then(|slot| slot.tab.chat_id())
     }
 
+    /// The Botboard's optional split-column conversation, when open.
+    pub(super) fn board_beside_chat(&self) -> Option<&str> {
+        self.board
+            .beside_slot
+            .and_then(|sid| self.tiles.slots.get(&sid))
+            .and_then(|slot| slot.tab.chat_id())
+    }
+
+    /// The focused open topic chat id for `bot_id`: this window's focused
+    /// open topic if still open (or awaited), else `bot.chat_id`.
+    pub(super) fn focused_topic_chat(&self, bot_id: &str, cx: &App) -> Option<String> {
+        let state = self.state.read(cx);
+        let bot = state.bots.iter().find(|b| b.id == bot_id)?;
+        if let Some(focused) = self.board.focused_topics.get(bot_id)
+            && (is_open_workspace_topic(state, bot_id, focused) || self.chat_expected(focused))
+        {
+            return Some(focused.clone());
+        }
+        Some(bot.chat_id.clone())
+    }
+
     /// Keep the Botboard on a bot that exists and its slot on that bot's
-    /// conversation. A deleted current bot hands over to the oldest one (or
-    /// the empty state); nothing moves before the first bots frame, nor
-    /// while a just-created bot's row is still on its way. The slot is
-    /// created on the Botboard only; when the conversation changes the
-    /// outgoing one is kept hidden ([`kept`]) and a kept one comes back.
+    /// focused open topic (plus optional 2-column split topic). A deleted
+    /// current bot hands over to the oldest one (or the empty state); nothing
+    /// moves before the first bots frame, nor while a just-created bot's row
+    /// is still on its way. When switching between open topics, the outgoing
+    /// slot stays alive in [`kept`] preserving its draft and scroll; only a
+    /// topic rollover (old topic closed) hands the draft over to the new one.
     /// Runs on every main-state change.
     pub(super) fn sync_board(&mut self, cx: &mut Context<Self>) {
         if self.is_project_window() {
             return;
         }
         self.prune_kept_board_slots(cx);
-        // The slot of a bot created moments ago, whose rows may trail.
+        // The slot of a bot or topic created moments ago, whose rows may trail.
         let pending = self
             .board_chat()
             .filter(|chat_id| self.chat_expected(chat_id))
             .map(str::to_string);
-        let (current, wanted, listed) = {
+        let (current, bot_primary, wanted, listed) = {
             let state = self.state.read(cx);
             let saved = self.settings.botboard_bot.as_deref();
             let saved_live = saved.is_some_and(|id| state.bots.iter().any(|b| b.id == id));
@@ -429,19 +566,59 @@ impl Shell {
                 return;
             }
             let bot = current_bot(&state.bots, saved);
-            let wanted = bot.map(|b| b.chat_id.clone());
-            // A bot row can land before its chat row; the slot waits for it.
-            let listed = wanted
-                .as_ref()
-                .is_some_and(|id| state.chats.iter().any(|c| c.id == *id));
-            (bot.map(|b| b.id.clone()), wanted, listed)
+            let current = bot.map(|b| b.id.clone());
+            let bot_primary = bot.map(|b| b.chat_id.clone());
+            let wanted = bot.map(|b| {
+                let last_primary = self.board.last_bot_primary.get(&b.id).map(String::as_str);
+                let primary_moved = last_primary.is_some_and(|prev| prev != b.chat_id);
+                let focused = self.board.focused_topics.get(&b.id);
+                if primary_moved
+                    && focused.is_none_or(|f| {
+                        Some(f.as_str()) == last_primary
+                            || !is_open_workspace_topic(state, &b.id, f)
+                    })
+                {
+                    b.chat_id.clone()
+                } else if let Some(focused) = focused
+                    && (is_open_workspace_topic(state, &b.id, focused)
+                        || self.chat_expected(focused))
+                {
+                    focused.clone()
+                } else if let Some(next) =
+                    focused.and_then(|f| rolled_over_open_successor(state, &b.id, f))
+                {
+                    next
+                } else {
+                    b.chat_id.clone()
+                }
+            });
+            // A bot or topic row can land before its chat row; the slot waits for it
+            // unless we explicitly expected the just-created chat.
+            let listed = wanted.as_ref().is_some_and(|id| {
+                state.chats.iter().any(|c| c.id == *id) || self.chat_expected(id)
+            });
+            (current, bot_primary, wanted, listed)
         };
+        if let (Some(bot_id), Some(primary)) = (&current, &bot_primary) {
+            self.board
+                .last_bot_primary
+                .insert(bot_id.clone(), primary.clone());
+        }
+        if let (Some(bot_id), Some(chat_id)) = (&current, &wanted) {
+            self.board
+                .focused_topics
+                .insert(bot_id.clone(), chat_id.clone());
+        }
         if current != self.settings.botboard_bot {
-            self.settings.botboard_bot = current;
+            self.settings.botboard_bot = current.clone();
+            self.board.beside_topic = None;
+            self.board.beside_parked = None;
+            self.board.beside_focused = false;
             self.close_panel_now(cx);
             self.schedule_save(cx);
         }
         if pending.is_some() && pending == wanted {
+            self.sync_beside_slot(current.as_deref(), wanted.as_deref(), cx);
             return;
         }
         let chat = wanted.filter(|_| listed);
@@ -454,71 +631,244 @@ impl Shell {
             Some((tab, selected)) => *tab == chat && *selected == chat,
             None => chat.is_none() || !self.botboard(),
         };
-        if settled {
-            return;
-        }
-        // The workspace's chat moved on to a new topic: its draft, staged
-        // files and terminal go with it (docs/design/workspace-segments.md
-        // §8.2), and an owner reading back keeps the old topic open.
-        let handover = {
-            let state = self.state.read(cx);
-            let bound_chat = bound.as_ref().and_then(|(tab, _)| tab.clone());
-            let bound_bot = bound_chat.as_deref().and_then(|chat_id| {
-                state
+        if !settled {
+            // A rollover (the old topic CLOSED and Bot.chatId moved to a fresh
+            // topic) hands over unsent draft, staged files and terminal
+            // (docs/design/workspace-segments.md §8.2). Switching between TWO
+            // OPEN topics keeps each topic's own draft and scroll alive in
+            // `kept` instead.
+            let handover = {
+                let state = self.state.read(cx);
+                let bound_chat = bound.as_ref().and_then(|(tab, _)| tab.clone());
+                let bound_bot = bound_chat.as_deref().and_then(|chat_id| {
+                    state
+                        .chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .and_then(|c| c.bot.as_ref())
+                        .map(|marker| marker.bot_id.clone())
+                });
+                let old_still_open = bound_chat
+                    .as_deref()
+                    .zip(bound_bot.as_deref())
+                    .is_some_and(|(cid, bid)| is_open_workspace_topic(state, bid, cid));
+                let target_kept = chat
+                    .as_deref()
+                    .is_some_and(|cid| self.board.kept.has_chat(cid));
+                if old_still_open || target_kept {
+                    None
+                } else {
+                    topics::rollover(
+                        bound_chat.as_deref().map(|c| (c, bound_bot.as_deref())),
+                        chat.as_deref().zip(self.settings.botboard_bot.as_deref()),
+                    )
+                }
+            };
+            let reading = handover.is_some()
+                && self
+                    .board
+                    .slot
+                    .and_then(|sid| self.tiles.slots.get(&sid))
+                    .is_some_and(|slot| !slot.transcript.read(cx).is_pinned());
+            // Carry the terminal across a same-host topic rollover, but close it
+            // when the workspace moved to another host device.
+            let keep_terminal = handover.as_ref().is_some_and(|(from, to)| {
+                let state = self.state.read(cx);
+                let from_dev = state
                     .chats
                     .iter()
-                    .find(|c| c.id == chat_id)
-                    .and_then(|c| c.bot.as_ref())
-                    .map(|marker| marker.bot_id.clone())
+                    .find(|c| c.id == *from)
+                    .map(|c| c.device_id.as_str());
+                let to_dev = state
+                    .chats
+                    .iter()
+                    .find(|c| c.id == *to)
+                    .map(|c| c.device_id.as_str());
+                from_dev.zip(to_dev).is_none_or(|(a, b)| a == b)
             });
-            topics::rollover(
-                bound_chat.as_deref().map(|c| (c, bound_bot.as_deref())),
-                chat.as_deref().zip(self.settings.botboard_bot.as_deref()),
-            )
-        };
-        let reading = handover.is_some()
-            && self
-                .board
-                .slot
-                .and_then(|sid| self.tiles.slots.get(&sid))
-                .is_some_and(|slot| !slot.transcript.read(cx).is_pinned());
-        // Carry the terminal across a same-host topic rollover, but close it
-        // when the workspace moved to another host device.
-        let keep_terminal = handover.as_ref().is_some_and(|(from, to)| {
-            let state = self.state.read(cx);
-            let from_dev = state
-                .chats
-                .iter()
-                .find(|c| c.id == *from)
-                .map(|c| c.device_id.as_str());
-            let to_dev = state
-                .chats
-                .iter()
-                .find(|c| c.id == *to)
-                .map(|c| c.device_id.as_str());
-            from_dev.zip(to_dev).is_none_or(|(a, b)| a == b)
-        });
-        if let Some(sid) = self.board.slot.take() {
-            self.stash_board_slot(sid, cx);
+            // If the wanted chat currently lives in the beside split slot, pull
+            // it out first so we never duplicate a slot for the same chat.
+            let recycled_beside = if let Some(target) = chat.as_deref()
+                && self.board_beside_chat() == Some(target)
+            {
+                self.board.beside_slot.take()
+            } else {
+                None
+            };
+            if let Some(sid) = self.board.slot.take() {
+                self.stash_board_slot(sid, cx);
+            }
+            if let Some((from, to)) = &handover {
+                self.hand_over_topic(from, to, reading, keep_terminal, cx);
+            }
+            if let Some(sid) = recycled_beside.filter(|_| self.botboard()) {
+                self.board.slot = Some(sid);
+                self.tiles.focus_pending = true;
+            } else if let Some(chat_id) = chat.as_ref().filter(|_| self.botboard()) {
+                self.show_board_slot(chat_id.clone(), cx);
+            }
         }
-        if let Some((from, to)) = &handover {
-            self.hand_over_topic(from, to, reading, keep_terminal, cx);
-        }
-        if let Some(chat_id) = chat.filter(|_| self.botboard()) {
-            self.show_board_slot(chat_id, cx);
-        }
+        self.sync_beside_slot(current.as_deref(), chat.as_deref(), cx);
         self.sync_follow(cx);
         cx.notify();
     }
 
+    /// Whether a right-column Detail Panel (i.e. NOT a centered global
+    /// Workspace sheet) is currently open.
+    pub(super) fn right_column_panel(&self) -> Option<&PanelItem> {
+        match self.board.panel.as_ref() {
+            Some(item) if !item.is_global_sheet() => Some(item),
+            Some(_) => self.board.panel_under_sheet.as_ref(),
+            None => None,
+        }
+    }
+
+    /// Whether `sid` is one of the two side-by-side Topic cards in 2-Topic
+    /// split mode (in which case its own Chat Dock expands inside its card via
+    /// takeover without disturbing the sibling Topic).
+    pub(super) fn is_split_board_slot(&self, sid: SlotId) -> bool {
+        self.board.beside_topic.is_some()
+            && self.right_column_panel().is_none()
+            && (self.board.slot == Some(sid) || self.board.beside_slot == Some(sid))
+    }
+
+    /// Park any active beside topic when a right-column Detail Panel takes the
+    /// single right auxiliary slot, stashing its live slot into `kept` so its
+    /// draft, scroll offset, and dock state stay intact. Returns whether a
+    /// beside topic was visibly open and just parked.
+    pub(super) fn park_beside_topic(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_beside = self.board.beside_topic.is_some() || self.board.beside_slot.is_some();
+        if let Some(chat_id) = self.board.beside_topic.take() {
+            self.board.beside_parked = Some(chat_id);
+        }
+        self.board.beside_focused = false;
+        if let Some(sid) = self.board.beside_slot.take() {
+            self.stash_board_slot(sid, cx);
+        }
+        had_beside
+    }
+
+    /// Restore a previously parked beside topic when a right-column Detail
+    /// Panel releases the right auxiliary slot. Returns whether a beside topic
+    /// is now visibly open in the right slot.
+    pub(super) fn restore_parked_beside(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.right_column_panel().is_some() {
+            return false;
+        }
+        let Some(parked) = self.board.beside_parked.take() else {
+            return false;
+        };
+        self.board.beside_topic = Some(parked);
+        self.board.beside_focused = false;
+        let bot_id = self.settings.botboard_bot.clone();
+        let primary = self.board_chat().map(str::to_string);
+        self.sync_beside_slot(bot_id.as_deref(), primary.as_deref(), cx);
+        self.sync_follow(cx);
+        if self.board.beside_topic.is_some() {
+            self.board.panel_last = None;
+            self.board.panel_tween = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Keep the optional 2-column split slot in step with `board.beside_topic`.
+    fn sync_beside_slot(
+        &mut self,
+        bot_id: Option<&str>,
+        primary_chat: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        // Keep a parked beside topic healthy across rollovers or remote
+        // archives while a right-column Detail Panel owns the right slot.
+        if let (Some(bot_id), Some(parked)) = (bot_id, self.board.beside_parked.clone()) {
+            let state = self.state.read(cx);
+            if is_open_workspace_topic(state, bot_id, &parked) {
+                // Still open.
+            } else if let Some(next) = rolled_over_open_successor(state, bot_id, &parked) {
+                self.board.beside_parked = Some(next);
+            } else if !self.chat_expected(&parked) {
+                self.board.beside_parked = None;
+            }
+        }
+        // Single right auxiliary slot: never keep a beside slot live alongside
+        // an open right-column Detail Panel (global centered sheets and
+        // per-Topic in-card Docks do NOT disturb the 2-Topic split).
+        if self.right_column_panel().is_some() {
+            self.park_beside_topic(cx);
+            return;
+        }
+        let valid_beside = if self.botboard() {
+            bot_id.and_then(|bot_id| {
+                let beside = self.board.beside_topic.as_deref()?;
+                let state = self.state.read(cx);
+                let resolved = if is_open_workspace_topic(state, bot_id, beside) {
+                    beside.to_string()
+                } else {
+                    rolled_over_open_successor(state, bot_id, beside)?
+                };
+                if Some(resolved.as_str()) == primary_chat {
+                    return None;
+                }
+                let live =
+                    state.chats.iter().any(|c| c.id == resolved) || self.chat_expected(&resolved);
+                live.then_some(resolved)
+            })
+        } else {
+            None
+        };
+        if let Some(ref resolved) = valid_beside
+            && self.board.beside_topic.as_deref() != Some(resolved.as_str())
+        {
+            self.board.beside_topic = Some(resolved.clone());
+        }
+        if valid_beside.is_none() {
+            if self.board.beside_topic.is_some() && !self.botboard() {
+                // Keep preference across Projects mode toggle; only hide slot.
+            } else {
+                self.board.beside_topic = None;
+                self.board.beside_focused = false;
+            }
+        }
+        let bound = self.board_beside_chat().map(str::to_string);
+        if bound == valid_beside {
+            return;
+        }
+        if let Some(sid) = self.board.beside_slot.take() {
+            self.stash_board_slot(sid, cx);
+        }
+        if let Some(chat_id) = valid_beside {
+            let kept = self
+                .board
+                .kept
+                .take(&chat_id)
+                .filter(|(sid, _)| self.tiles.slots.contains_key(sid));
+            let sid = match kept {
+                Some((sid, _)) => sid,
+                None => {
+                    let sid = self.create_slot(TabKey::Session(chat_id), cx);
+                    if let Some(slot) = self.tiles.slots.get_mut(&sid) {
+                        slot.dock.open = false;
+                    }
+                    sid
+                }
+            };
+            self.board.beside_slot = Some(sid);
+        }
+    }
+
     /// The board's slot leaves the screen: kept hidden while its workspace
-    /// and chat live and its context still shows that chat (the oldest kept
-    /// one past the cap goes), else disposed.
+    /// and open topic chat live and its context still shows that chat (the
+    /// oldest kept one past the cap goes), else disposed.
     fn stash_board_slot(&mut self, sid: SlotId, cx: &mut Context<Self>) {
         let keep = self.tiles.slots.get(&sid).and_then(|slot| {
             let chat = slot.tab.chat_id()?;
             let state = self.state.read(cx);
-            let live = state.bots.iter().any(|b| b.chat_id == chat)
+            let live = state
+                .bots
+                .iter()
+                .any(|b| is_open_workspace_topic(state, &b.id, chat))
                 && state.chats.iter().any(|c| c.id == chat);
             let shows = slot.state.read(cx).selected_chat.as_deref() == Some(chat);
             (live && shows).then(|| chat.to_string())
@@ -558,15 +908,23 @@ impl Shell {
             .is_some_and(|slot| slot.dock.open)
         {
             self.board.side = BoardSide::Dock;
-            if self.board.panel.is_some() {
+            if self
+                .board
+                .panel
+                .as_ref()
+                .is_some_and(|p| !p.is_global_sheet())
+            {
                 self.close_panel_now(cx);
+            } else if self.board.panel_under_sheet.is_some() {
+                self.board.panel_under_sheet = None;
             }
         }
         self.tiles.focus_pending = true;
     }
 
-    /// Let go of kept slots whose workspace or chat is gone (deleted while
-    /// hidden). Nothing goes before the first bots frame.
+    /// Let go of kept slots whose workspace or open topic chat is gone
+    /// (deleted or archived while hidden). Nothing goes before the first bots
+    /// frame.
     fn prune_kept_board_slots(&mut self, cx: &mut Context<Self>) {
         let gone = {
             let state = self.state.read(cx);
@@ -574,7 +932,10 @@ impl Shell {
                 return;
             }
             self.board.kept.retain(|chat| {
-                state.bots.iter().any(|b| b.chat_id == chat)
+                state
+                    .bots
+                    .iter()
+                    .any(|b| is_open_workspace_topic(state, &b.id, chat))
                     && state.chats.iter().any(|c| c.id == chat)
             })
         };
@@ -644,6 +1005,7 @@ impl Shell {
         let theme = Theme::of(cx).clone();
         [
             self.render_bot_menu(&theme, cx),
+            self.render_workspace_sheet(viewport, &theme, window, cx),
             self.render_bot_dialog(viewport, &theme, window, cx),
             self.render_delete_bot_dialog(viewport, &theme, cx),
             self.render_board_confirm(viewport, &theme, cx),

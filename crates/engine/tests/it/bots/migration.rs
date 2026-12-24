@@ -176,6 +176,7 @@ fn seed_segment(core: &EngineCore, bot_id: &str, chat_id: &str, seq: u32, opened
         seal: None,
         prev: None,
         next: None,
+        worktree_path: None,
     };
     core.workspace
         .put_record(p::KIND_BOT_SEGMENTS, &seg.id, &seg, Fields::All)
@@ -375,6 +376,7 @@ async fn online_idle_migration_preserves_assets_updates_memory_store_and_rolls_t
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     let plan_body = p::PlanBody::new(
         "# Full release plan".into(),
@@ -701,6 +703,7 @@ async fn busy_gate_rejects_active_turn_running_plan_and_running_workspace_routin
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     dest.core
         .workspace
@@ -747,10 +750,12 @@ async fn busy_gate_rejects_active_turn_running_plan_and_running_workspace_routin
         enabled: true,
         write_notes: false,
         work_directly: false,
+        topic_chat_id: None,
         created_at: p::now_ms(),
         updated_at: p::now_ms(),
         run_requested_at: None,
         run_note: None,
+        last_seen_run_at: None,
         thread_chat_id: None,
         manual_chat_id: None,
         worktree_path: None,
@@ -950,6 +955,7 @@ async fn notice_watermark_suppresses_pre_migration_jobs_and_announces_post_migra
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
 
     // Pre-migration work (ended <= watermark) and post-migration work (ended > watermark).
@@ -977,10 +983,12 @@ async fn notice_watermark_suppresses_pre_migration_jobs_and_announces_post_migra
         enabled: false,
         write_notes: false,
         work_directly: false,
+        topic_chat_id: Some(reply.new_chat_id.clone()),
         created_at: ended_at - 10_000,
         updated_at: ended_at,
         run_requested_at: None,
         run_note: None,
+        last_seen_run_at: None,
         thread_chat_id: None,
         manual_chat_id: None,
         worktree_path: None,
@@ -1119,10 +1127,12 @@ async fn routine_thread_device_id_guard_starts_fresh_thread_on_new_host() {
         enabled: true,
         write_notes: false,
         work_directly: false,
+        topic_chat_id: None,
         created_at: p::now_ms() - 120_000,
         updated_at: p::now_ms() - 120_000,
         run_requested_at: None,
         run_note: None,
+        last_seen_run_at: None,
         thread_chat_id: Some(old_thread_id.clone()),
         manual_chat_id: None,
         worktree_path: None,

@@ -80,13 +80,19 @@ struct RightDetailHost: View {
                 \.seedComposer,
                 { text in
                     if let bot = model.bot(id: botId) {
-                        model.offerDraft(text, chatId: bot.chatId)
+                        model.offerDraft(text, chatId: model.focusedTopicChatId(for: bot))
                     }
                 })
 
         case .history(let botId):
             if let bot = model.bot(id: botId) {
-                HistorySearchView(bot: bot, onClose: closeRightDetail) { jump in
+                HistorySearchView(
+                    bot: bot,
+                    onClose: closeRightDetail,
+                    onOpenWork: { workId in
+                        shell.openRightDetail(.botPage(botId: bot.id, page: .workItem(workId)))
+                    }
+                ) { jump in
                     handleHistoryJump(jump, bot: bot)
                 }
                 .id(target.id)
@@ -149,7 +155,12 @@ struct RightDetailHost: View {
 
     private func handleHistoryJump(_ jump: TopicJump, bot: Bot) {
         if jump.current {
-            shell.revealTranscriptEntry(jump.entryId, in: bot.chatId)
+            if model.focusedTopicChatId(for: bot) != jump.chatId {
+                model.selectWorkspaceTopic(botId: bot.id, chatId: jump.chatId)
+            }
+            if !jump.entryId.isEmpty {
+                shell.revealTranscriptEntry(jump.entryId, in: jump.chatId)
+            }
             if shell.isRightPanelDrawer {
                 closeRightDetail()
             }
@@ -161,14 +172,21 @@ struct RightDetailHost: View {
 
     private func openChat(_ chatId: String, activeBotId: String) {
         let chat = model.chat(id: chatId)
+        let activeBot = model.bot(id: activeBotId)
+        let activeFocusedChatId = activeBot.map { model.focusedTopicChatId(for: $0) }
+        let isOpenTopicOfActiveBot =
+            model.data?.allOpenTopics(of: activeBotId).contains(where: { $0.chatId == chatId }) == true
         let action = TabletChatOpenAction.resolve(
             chat: chat,
             chatId: chatId,
             activeBotId: activeBotId,
-            activeBotChatId: model.bot(id: activeBotId)?.chatId,
+            activeBotChatId: isOpenTopicOfActiveBot ? chatId : activeFocusedChatId,
             startedByWorkBotId: model.data?.startedBy(chatId: chatId)?.work.botId)
         switch action {
         case .focusCurrentWorkspaceChat:
+            if isOpenTopicOfActiveBot || chat?.bot?.botId == activeBotId {
+                model.selectWorkspaceTopic(botId: activeBotId, chatId: chatId)
+            }
             closeRightDetail()
         case .openWorkspaceInCanvas(let botId):
             closeRightDetail()

@@ -106,7 +106,7 @@ impl EngineRpc {
                 let bot = self.owner_workspace(&chat)?.ok_or_else(|| {
                     RpcError::Failed("rootSpaceId applies only to a workspace's own chat".into())
                 })?;
-                Ok(self.granted_project_root(&bot, space_id).await?.0)
+                Ok(self.granted_project_root(&bot, &chat.id, space_id).await?.0)
             }
         }
     }
@@ -124,23 +124,19 @@ impl EngineRpc {
         Ok(chat)
     }
 
-    /// The workspace `chat` is the own chat of, when that workspace is hosted
-    /// here. Hidden threads (memory passes, routines, plans, peer answers),
-    /// a marker naming another chat, and other devices' workspaces are not.
+    /// The workspace `chat` is an open owner topic of, when that workspace is
+    /// hosted here. Hidden threads (memory passes, routines, plans, peer
+    /// answers), archived topics, forged rows without an open segment, and
+    /// other devices' workspaces are not.
     fn owner_workspace(
         &self,
         chat: &cypher_proto::Chat,
     ) -> Result<Option<cypher_proto::Bot>, RpcError> {
-        let Some(marker) = chat.bot.as_ref().filter(|marker| marker.is_owner_chat()) else {
-            return Ok(None);
-        };
-        let Some(bot) = self.workspace.bot(&marker.bot_id).map_err(failed)? else {
-            return Ok(None);
-        };
-        Ok(
-            (bot.chat_id == chat.id && bot.host_device_id == self.doc_host.device_id())
-                .then_some(bot),
-        )
+        let _ = self.doc_host.device_id();
+        Ok(crate::bots::topics::bot_for_owner_chat(
+            &self.workspace,
+            chat,
+        ))
     }
 
     async fn default_file_root(
@@ -187,11 +183,31 @@ impl EngineRpc {
             .ok_or_else(|| RpcError::Failed("chat folder is not a workspace checkout".into()))
     }
 
-    /// A project `bot` grants on this device, with its canonical folder.
+    /// If open topic `chat_id` has an isolated linked worktree recorded on its
+    /// `BotSegment` for `repo_root`, return that worktree path.
+    fn topic_worktree_override(
+        &self,
+        bot: &cypher_proto::Bot,
+        chat_id: &str,
+        repo_root: &Path,
+    ) -> Option<PathBuf> {
+        let seg = self
+            .workspace
+            .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, chat_id)?;
+        if seg.bot_id != bot.id || seg.is_range() || seg.state != cypher_proto::SegmentState::Open {
+            return None;
+        }
+        let wt = seg.worktree_path.as_deref()?;
+        crate::bots::linked_worktree_for_repo(Path::new(wt), repo_root)
+    }
+
+    /// A project `bot` grants on this device, with its canonical folder
+    /// (routed to the topic's isolated linked worktree when assigned).
     /// Unknown and ungranted projects answer alike.
     async fn granted_project_root(
         &self,
         bot: &cypher_proto::Bot,
+        chat_id: &str,
         space_id: &str,
     ) -> Result<(std::path::PathBuf, cypher_proto::Space), RpcError> {
         let space = self
@@ -212,7 +228,10 @@ impl EngineRpc {
             .canonical_dir(std::path::Path::new(&space.path))
             .await
             .ok_or_else(|| RpcError::Failed("project folder is missing".into()))?;
-        Ok((root, space))
+        let effective = self
+            .topic_worktree_override(bot, chat_id, &root)
+            .unwrap_or(root);
+        Ok((effective, space))
     }
 
     /// `ListChatFileRoots`: every folder the chat's file RPCs accept:
@@ -267,12 +286,15 @@ impl EngineRpc {
             )
             .await;
             let Ok(Some(path)) = resolved else { continue };
+            let effective = self
+                .topic_worktree_override(&bot, &chat.id, &path)
+                .unwrap_or(path);
             projects.push(cypher_proto::ChatFileRoot {
                 space_id: Some(space.id.clone()),
                 grant_id: None,
                 read_only: false,
                 name: space.display_name().to_string(),
-                path: path.to_string_lossy().into_owned(),
+                path: effective.to_string_lossy().into_owned(),
                 checkout_id: space.checkout_id.clone(),
             });
         }

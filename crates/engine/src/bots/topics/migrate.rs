@@ -55,6 +55,17 @@ pub(super) struct SavedRange {
     pub first_owner_message: Option<String>,
 }
 
+/// Idle-gap threshold for splitting a pre-topics legacy monolithic doc into
+/// historical ranges: honors an explicit non-zero setting, and falls back to
+/// [`p::LEGACY_MIGRATION_IDLE_MINUTES`] when idle auto-archive is off (`0`).
+fn migration_idle_minutes(bot: &Bot) -> u32 {
+    if bot.topics.idle_minutes == 0 {
+        p::LEGACY_MIGRATION_IDLE_MINUTES
+    } else {
+        bot.topics.idle_minutes
+    }
+}
+
 /// The cut of `entries` (a doc's joined transcript) with `idle_minutes`.
 pub(super) fn cut_of(
     entries: &[SessionMessageEntry],
@@ -171,7 +182,7 @@ impl Bots {
                 return Err(err);
             }
         };
-        let ranges = cut_of(&entries, &agents, bot.topics.idle_minutes);
+        let ranges = cut_of(&entries, &agents, migration_idle_minutes(bot));
         if ranges.is_empty() {
             doc_host.release_commands(&chat.id);
             return Ok(());
@@ -281,6 +292,7 @@ impl Bots {
                 } else {
                     progress.to.clone()
                 }),
+                worktree_path: None,
             })
             .collect();
         for batch in rows.chunks(ROWS_PER_BATCH) {
@@ -310,7 +322,7 @@ impl Bots {
             .ok_or_else(|| EngineError::Other("No such workspace.".into()))?;
         let (entries, agents) = self.joined_with_agents(&bot.chat_id)?;
         Ok(PreviewReply {
-            ranges: cut_of(&entries, &agents, bot.topics.idle_minutes)
+            ranges: cut_of(&entries, &agents, migration_idle_minutes(&bot))
                 .into_iter()
                 .map(|r| PreviewRange {
                     n: r.n,

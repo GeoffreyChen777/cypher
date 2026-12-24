@@ -59,14 +59,165 @@ pub(in crate::shell) fn side_toggle(
     }
 }
 
+/// Workspace-global toolbar actions hosted in the left sidebar header beside
+/// New workspace (`+`), unfolding inline as the sidebar widens and folding
+/// overflowing entries into the `…` menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::shell) enum WorkspaceToolbarAction {
+    History,
+    Decisions,
+    Memory,
+    Activity,
+    Pause,
+    Settings,
+}
+
+const WORKSPACE_TOOLBAR_ACTIONS: [WorkspaceToolbarAction; 6] = [
+    WorkspaceToolbarAction::History,
+    WorkspaceToolbarAction::Decisions,
+    WorkspaceToolbarAction::Memory,
+    WorkspaceToolbarAction::Activity,
+    WorkspaceToolbarAction::Pause,
+    WorkspaceToolbarAction::Settings,
+];
+
+impl WorkspaceToolbarAction {
+    fn button_id(self) -> &'static str {
+        match self {
+            Self::History => "bot-header-history",
+            Self::Decisions => "bot-header-decisions",
+            Self::Memory => "bot-header-memory",
+            Self::Activity => "bot-header-activity",
+            Self::Pause => "bot-header-pause",
+            Self::Settings => "bot-header-settings",
+        }
+    }
+
+    fn menu_id(self) -> &'static str {
+        match self {
+            Self::History => "bot-toolbar-menu-history",
+            Self::Decisions => "bot-toolbar-menu-decisions",
+            Self::Memory => "bot-toolbar-menu-memory",
+            Self::Activity => "bot-toolbar-menu-activity",
+            Self::Pause => "bot-toolbar-menu-pause",
+            Self::Settings => "bot-toolbar-menu-settings",
+        }
+    }
+
+    fn glyph(self, paused: bool) -> &'static str {
+        match self {
+            Self::History => icons::MAGNIFER,
+            Self::Decisions => icons::FLAG,
+            Self::Memory => icons::BOOK,
+            Self::Activity => icons::PULSE,
+            Self::Pause => {
+                if paused {
+                    icons::PLAY
+                } else {
+                    icons::PAUSE
+                }
+            }
+            Self::Settings => icons::TUNING,
+        }
+    }
+
+    fn tooltip(self, paused: bool) -> &'static str {
+        match self {
+            Self::History => "Search this workspace's history (⇧⌘F)",
+            Self::Decisions => "Decisions: what you settled",
+            Self::Memory => "Workspace memory",
+            Self::Activity => "Activity: everything it did",
+            Self::Pause => {
+                if paused {
+                    "Resume: let it run routines and start work"
+                } else {
+                    "Pause: no routines run and no work starts"
+                }
+            }
+            Self::Settings => "Workspace settings",
+        }
+    }
+
+    fn menu_label(self, paused: bool) -> &'static str {
+        match self {
+            Self::History => "History",
+            Self::Decisions => "Decisions",
+            Self::Memory => "Memory",
+            Self::Activity => "Activity",
+            Self::Pause => {
+                if paused {
+                    "Resume workspace"
+                } else {
+                    "Pause workspace"
+                }
+            }
+            Self::Settings => "Workspace settings",
+        }
+    }
+
+    fn is_active(self, panel: Option<&PanelItem>, paused: bool) -> bool {
+        match self {
+            Self::History => matches!(panel, Some(PanelItem::History)),
+            Self::Decisions => matches!(panel, Some(PanelItem::Decisions(_))),
+            Self::Memory => false,
+            Self::Activity => matches!(panel, Some(PanelItem::Activity)),
+            Self::Pause => paused,
+            Self::Settings => false,
+        }
+    }
+}
+
+/// How many Workspace toolbar actions fit inline in the sidebar header beside
+/// `+` and the optional account button at `sidebar_width` without squeezing
+/// the `Cypher [Workspace] ↕` switcher. When fewer than `total` fit, one slot
+/// is reserved for the `…` overflow button so all actions remain reachable
+/// even at `SIDEBAR_MIN`. Pure.
+pub(in crate::shell) fn workspace_toolbar_inline_count(
+    sidebar_width: f32,
+    workspace_name_chars: usize,
+    has_account: bool,
+    total: usize,
+) -> usize {
+    if total == 0 {
+        return 0;
+    }
+    // Sidebar header padding + `Cypher` wordmark + tag chrome + chevron +
+    // breathing gap, plus an estimate for the workspace name (capped so a very
+    // long name truncates cleanly while normal names stay legible), plus fixed
+    // right-side buttons (`+` = 28px, optional gap + account = 30px).
+    const FIXED_LEFT_CHROME: f32 = 143.0;
+    const CHAR_WIDTH_PX: f32 = 7.0;
+    const SLOT_PX: f32 = 30.0;
+    let name_px = workspace_name_chars.clamp(4, 10) as f32 * CHAR_WIDTH_PX;
+    let fixed_right = if has_account { 58.0 } else { 28.0 };
+    let available = (sidebar_width - FIXED_LEFT_CHROME - name_px - fixed_right).max(0.0);
+    let slots = (available / SLOT_PX).floor() as usize;
+    if slots >= total {
+        total
+    } else {
+        slots.saturating_sub(1)
+    }
+}
+
 impl Shell {
-    /// The workspace column on the Botboard (see the module docs).
+    /// The workspace column on the Botboard (3-layer architecture):
+    /// - Full-height symmetric main canvas cards flush to the top edge:
+    ///   Primary Topic + ONE right slot (either a symmetric Beside Topic with
+    ///   its own independent Dock, or an active companion Detail Panel).
+    /// - Global Workspace toolbar lives in the left sidebar header beside `+`,
+    ///   and global views float in a centered sheet via
+    ///   [`Shell::render_workspace_sheet`].
     pub(in crate::shell) fn render_botboard(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chat = self.render_board_chat(window, cx);
+        let beside = if self.right_column_panel().is_some() || self.board.panel_last.is_some() {
+            None
+        } else {
+            self.render_beside_topic_column(window, cx)
+        };
         let panel = self.render_panel_column(window, cx);
         div()
             .id("botboard")
@@ -82,35 +233,162 @@ impl Shell {
             .flex()
             .flex_row()
             .child(chat)
+            .children(beside)
             .children(panel)
             .into_any_element()
     }
 
-    /// The conversation card: the bot's header over its session area, or the
-    /// empty state with no bots.
+    /// Optional clean 2-column split card for a second open topic ("Open
+    /// beside"), symmetric with the primary Topic card and carrying its own
+    /// floating session rail (Files, Git, Artifact, SideChat, Terminal).
+    fn render_beside_topic_column(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let sid = self.board.beside_slot?;
+        let chat_id = self.board_beside_chat()?.to_string();
+        let theme = Theme::of(cx).clone();
+        let (bot_id, title, worktree) = {
+            let state = self.state.read(cx);
+            let bot = current_bot(&state.bots, self.settings.botboard_bot.as_deref())?;
+            let (title, worktree) = super::topics::topic_header_info(state, &bot.id, &chat_id)
+                .unwrap_or_else(|| ("Topic".to_string(), None));
+            (bot.id.clone(), title, worktree)
+        };
+        let card_bg = crate::appearance::chat_style::panel_background(
+            crate::appearance::chat_style::settings(cx),
+            &theme,
+            true,
+        );
+        let promote_bot = bot_id.clone();
+        let promote_chat = chat_id.clone();
+        let close_btn =
+            super::items::icon_button("botboard-beside-close", icons::CLOSE, "Close split", &theme)
+                .debug_selector(|| "botboard-beside-close".into())
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.close_topic_beside(cx)));
+        let swap_btn = super::items::icon_button(
+            "botboard-beside-swap",
+            icons::ARROW_LEFT,
+            "Focus as primary topic",
+            &theme,
+        )
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.focus_workspace_topic_ui(&promote_bot, &promote_chat, cx);
+        }));
+        let is_windows = cfg!(target_os = "windows");
+        // Match the floating rail button's vertical centerline: the collapsed
+        // rail sits at `RAIL_MARGIN` (6px) with 3px card padding around a 28px
+        // button (center 23px). Giving the 40px header `pt(6px)` places its
+        // inner 34px band at y = 6..40 (center 23px, 0px offset).
+        let header = div()
+            .flex_none()
+            .h(px(TILE_HEADER_HEIGHT))
+            .w_full()
+            .when(!is_windows, |el| el.pt(px(super::super::dock::RAIL_MARGIN)))
+            .pl(px(14.0))
+            .pr(px(board_header_right_inset(true, is_windows)))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .child(
+                icon(icons::CHAT_ROUND_LINE)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(theme.text_muted.opacity(0.75)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.5))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text.opacity(0.9))
+                    .child(SharedString::from(title)),
+            )
+            .children(worktree.map(|wt| topic_worktree_pill(wt, &theme)))
+            .child(div().flex_1())
+            .child(swap_btn)
+            .child(close_btn);
+        let header = self.titlebar_drag_region("botboard-beside-header", header, cx);
+        let body = self.render_session(sid, window, cx);
+        let rail_top = if is_windows {
+            Theme::TITLEBAR_HEIGHT
+        } else {
+            super::super::dock::RAIL_MARGIN
+        };
+        let rail = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .w(px(super::super::dock::RAIL_WIDTH))
+            .child(self.render_session_rail(sid, rail_top, window, cx));
+        Some(
+            div()
+                .id("botboard-beside")
+                .debug_selector(|| "botboard-beside".into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .pl(px(PANEL_GAP))
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .rounded(px(PANEL_CORNER_RADIUS))
+                        .bg(card_bg)
+                        .shadow_sm()
+                        .overflow_hidden()
+                        .relative()
+                        .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                            if !this.board.beside_focused {
+                                this.board.beside_focused = true;
+                                this.sync_follow(cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(header)
+                        .child(div().flex_1().min_h_0().relative().flex().child(body))
+                        .child(rail),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The primary conversation card: its own symmetric topic header over its
+    /// session area and floating session rail, or the empty state with no bots.
     fn render_board_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = Theme::of(cx).clone();
-        let header = self.render_board_header(&theme, cx);
+        let primary_at_right_edge = cfg!(target_os = "windows")
+            && self.board.beside_slot.is_none()
+            && self.right_column_panel().is_none()
+            && self.board.panel_last.is_none();
+        let header = self.render_primary_topic_header(primary_at_right_edge, &theme, cx);
         let migration_warnings = self.render_migration_warnings(&theme, cx);
         let body = match self.board.slot {
             Some(sid) => self.render_session(sid, window, cx),
             None => self.render_board_placeholder(&theme, cx),
         };
-        // A tile's rail, floating over the card's right edge like a
-        // focused tile's (Windows: under the caption buttons).
+        // A tile's rail, floating over the card's right edge (Windows: under
+        // the caption buttons when this card reaches the window's right edge).
+        let rail_top = if primary_at_right_edge {
+            Theme::TITLEBAR_HEIGHT
+        } else {
+            super::super::dock::RAIL_MARGIN
+        };
         let rail = self.board.slot.map(|sid| {
-            let top = if cfg!(target_os = "windows") {
-                Theme::TITLEBAR_HEIGHT
-            } else {
-                super::super::dock::RAIL_MARGIN
-            };
             div()
                 .absolute()
                 .top_0()
                 .right_0()
                 .bottom_0()
                 .w(px(super::super::dock::RAIL_WIDTH))
-                .child(self.render_session_rail(sid, top, window, cx))
+                .child(self.render_session_rail(sid, rail_top, window, cx))
         });
         let card_bg = crate::appearance::chat_style::panel_background(
             crate::appearance::chat_style::settings(cx),
@@ -129,6 +407,13 @@ impl Shell {
             .shadow_sm()
             .overflow_hidden()
             .relative()
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                if this.board.beside_focused {
+                    this.board.beside_focused = false;
+                    this.sync_follow(cx);
+                    cx.notify();
+                }
+            }))
             .child(header)
             .children(migration_warnings)
             .child(div().flex_1().min_h_0().relative().flex().child(body))
@@ -215,109 +500,357 @@ impl Shell {
         )
     }
 
-    /// The card's header: the bot's avatar and name where a tile has its
-    /// tabs, and the window's drag region like any top-row tile header. It
-    /// clears the window controls while the sidebar is collapsed.
-    fn render_board_header(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let bot = {
+    /// Primary Topic card header: flush to the top of the card (also the
+    /// window's drag region, clearing traffic lights when the sidebar is
+    /// collapsed), carrying this Topic's title, optional worktree chip, and
+    /// per-topic rollover action vertically centered with the floating rail.
+    fn render_primary_topic_header(
+        &mut self,
+        at_windows_right_edge: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let topic = {
             let state = self.state.read(cx);
             self.settings
                 .botboard_bot
                 .as_deref()
                 .and_then(|id| state.bots.iter().find(|b| b.id == id))
-                .cloned()
+                .map(|bot| {
+                    let chat_id = self
+                        .board_chat()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| bot.chat_id.clone());
+                    super::topics::topic_header_info(state, &bot.id, &chat_id)
+                        .unwrap_or_else(|| (transcript::single_line(&bot.name), None))
+                })
         };
         let sidebar_now = self.eval_tween(self.motion.sidebar_tween, self.sidebar_target());
         let card_left = sidebar_now + self.workspace_left_inset();
         let left = (self.title_bar_content_start() - card_left).max(14.0);
+        let rollover_btn = topic
+            .is_some()
+            .then(|| self.render_topic_rollover_action(theme, cx));
         let header = div()
             .flex_none()
             .h(px(TILE_HEADER_HEIGHT))
             .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
+            .when(!at_windows_right_edge, |el| {
+                el.pt(px(super::super::dock::RAIL_MARGIN))
+            })
             .pl(px(left))
             .pr(px(board_header_right_inset(
                 self.board.slot.is_some(),
-                cfg!(target_os = "windows"),
+                at_windows_right_edge,
             )))
-            .when_some(bot, |el, bot| {
-                el.child(crate::appearance::bot_style::bot_avatar(
-                    &bot.name,
-                    bot.icon.as_deref(),
-                    bot.color.as_deref(),
-                    18.0,
-                    theme,
-                ))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .when_some(topic, |el, (title, worktree)| {
+                el.child(
+                    icon(icons::CHAT_ROUND_LINE)
+                        .size(px(12.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.8)),
+                )
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_size(px(12.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text.opacity(0.9))
-                        .child(SharedString::from(transcript::single_line(&bot.name))),
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text.opacity(0.92))
+                        .child(SharedString::from(title)),
                 )
-                .child(div().flex_1())
-                .child(self.render_board_actions(&bot, theme, cx))
-            });
+                .children(worktree.map(|wt| topic_worktree_pill(wt, theme)))
+            })
+            .child(div().flex_1())
+            .children(rollover_btn);
         self.titlebar_drag_region("botboard-header", header, cx)
             .into_any_element()
     }
 
-    /// The bot's own actions where a tile keeps its own: the activity log,
-    /// pause (or resume) and settings. The detail panel opens and closes
-    /// from the rail's side panel button beside them. A press here never
-    /// starts the window drag the header is.
-    fn render_board_actions(&self, bot: &Bot, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let edit_id = bot.id.clone();
-        let settings = super::items::icon_button(
-            "bot-header-settings",
-            icons::TUNING,
-            "Workspace settings",
-            theme,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(
-            cx.listener(move |this, _, _, cx| this.open_bot_dialog(Some(edit_id.clone()), cx)),
-        );
-        let activity = super::items::icon_button(
-            "bot-header-activity",
-            icons::PULSE,
-            "Activity: everything it did",
-            theme,
-        )
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.open_panel(PanelItem::Activity, cx)));
-        let (glyph, tip) = if bot.paused {
-            (icons::PLAY, "Resume: let it run routines and start work")
-        } else {
-            (icons::PAUSE, "Pause: no routines run and no work starts")
+    /// Workspace-global toolbar placed in the left sidebar header beside New
+    /// workspace (`+`): unfolds inline icons as the sidebar widens, and folds
+    /// overflowing actions into an anchored `…` menu.
+    pub(in crate::shell) fn render_sidebar_workspace_toolbar(
+        &self,
+        has_account: bool,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.botboard() {
+            return None;
+        }
+        let bot = {
+            let state = self.state.read(cx);
+            current_bot(&state.bots, self.settings.botboard_bot.as_deref())?.clone()
         };
-        let (pause_id, paused) = (bot.id.clone(), bot.paused);
-        let pause = super::items::icon_button("bot-header-pause", glyph, tip, theme)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.mutate(
-                    serde_json::json!({
-                        "op": "setBotPaused", "botId": pause_id, "paused": !paused,
-                    }),
-                    cx,
+        let inline = workspace_toolbar_inline_count(
+            self.settings.sidebar_width,
+            transcript::single_line(&bot.name).chars().count(),
+            has_account,
+            WORKSPACE_TOOLBAR_ACTIONS.len(),
+        );
+        let inline_buttons: Vec<AnyElement> = WORKSPACE_TOOLBAR_ACTIONS[..inline]
+            .iter()
+            .map(|&action| self.render_workspace_toolbar_button(action, &bot, theme, cx))
+            .collect();
+        let overflow = &WORKSPACE_TOOLBAR_ACTIONS[inline..];
+        let more = (!overflow.is_empty()).then(|| {
+            let menu_open = self.menus.bot_toolbar.get().is_some();
+            let panel = self.board.panel.as_ref();
+            let any_active = overflow
+                .iter()
+                .any(|action| action.is_active(panel, bot.paused));
+            let paused_hidden = bot.paused && overflow.contains(&WorkspaceToolbarAction::Pause);
+            let key = "bot-toolbar-more";
+            let dot_color = if paused_hidden {
+                theme.warning
+            } else if menu_open || any_active {
+                theme.text
+            } else {
+                crate::kit::motion::hover_blend(key, theme.text_muted.opacity(0.8), theme.text)
+            };
+            let bg = if menu_open {
+                crate::kit::theme::wash(0.14)
+            } else if any_active {
+                crate::kit::theme::ink(0.08)
+            } else {
+                crate::kit::motion::hover_blend(
+                    key,
+                    crate::kit::theme::wash(0.0),
+                    crate::kit::theme::wash(0.14),
                 )
-            }));
-        div()
-            .flex_none()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .children(self.render_topic_actions(theme, cx))
-            .child(activity)
-            .child(pause)
-            .child(settings)
+            };
+            let btn = div()
+                .id(key)
+                .debug_selector(|| "bot-toolbar-more".into())
+                .size(px(28.0))
+                .flex_none()
+                .rounded(px(8.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(bg)
+                .on_hover(crate::kit::motion::hover_listener(key))
+                .when(!menu_open, |el| {
+                    el.tooltip(|_, cx| {
+                        cx.new(|_| super::super::session::FindTooltip("Workspace tools".into()))
+                            .into()
+                    })
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, _| this.menus.bot_toolbar.note_trigger_press()),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.menus.bot_toolbar.take_press_was_open() {
+                        this.close_bot_toolbar_menu(cx);
+                    } else {
+                        this.open_bot_toolbar_menu(cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(2.5))
+                        .child(div().size(px(2.5)).rounded_full().bg(dot_color))
+                        .child(div().size(px(2.5)).rounded_full().bg(dot_color))
+                        .child(div().size(px(2.5)).rounded_full().bg(dot_color)),
+                );
+            let menu = menu_open
+                .then(|| self.render_bot_toolbar_menu(overflow, &bot, theme, cx))
+                .map(|menu| {
+                    popover::anchored_menu_below_end(
+                        "bot-toolbar-menu",
+                        menu,
+                        self.menus.bot_toolbar.closing_since(),
+                    )
+                });
+            div()
+                .relative()
+                .flex_none()
+                .child(btn)
+                .children(menu)
+                .into_any_element()
+        });
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .children(inline_buttons)
+                .children(more)
+                .into_any_element(),
+        )
+    }
+
+    fn render_workspace_toolbar_button(
+        &self,
+        action: WorkspaceToolbarAction,
+        bot: &Bot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = action.button_id();
+        let active = action.is_active(self.board.panel.as_ref(), bot.paused);
+        let bot_id = bot.id.clone();
+        let paused = bot.paused;
+        let btn = if action == WorkspaceToolbarAction::Pause && paused {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_none()
+                .size(px(28.0))
+                .rounded(px(8.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(crate::kit::theme::ink(0.08))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| super::super::session::FindTooltip(action.tooltip(paused).into()))
+                        .into()
+                })
+                .child(
+                    icon(action.glyph(paused))
+                        .size(px(14.0))
+                        .text_color(theme.warning),
+                )
+        } else {
+            super::items::icon_button(id, action.glyph(paused), action.tooltip(paused), theme)
+                .debug_selector(move || id.into())
+                .when(active, |el| el.bg(crate::kit::theme::ink(0.08)))
+        };
+        btn.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.run_workspace_toolbar_action(action, &bot_id, paused, cx);
+            }))
             .into_any_element()
+    }
+
+    fn render_bot_toolbar_menu(
+        &self,
+        actions: &[WorkspaceToolbarAction],
+        bot: &Bot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = self.board.panel.as_ref();
+        let paused = bot.paused;
+        let has_views = actions.iter().any(|a| {
+            matches!(
+                a,
+                WorkspaceToolbarAction::History
+                    | WorkspaceToolbarAction::Decisions
+                    | WorkspaceToolbarAction::Memory
+                    | WorkspaceToolbarAction::Activity
+            )
+        });
+        let mut card = popover::popover_card(theme)
+            .w(px(196.0))
+            .debug_selector(|| "bot-toolbar-menu".into())
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_bot_toolbar_menu(cx)))
+            .flex()
+            .flex_col();
+        for &action in actions {
+            if action == WorkspaceToolbarAction::Pause && has_views {
+                card = card.child(popover::menu_separator());
+            }
+            let active = action.is_active(panel, paused);
+            let menu_id = action.menu_id();
+            let bot_id = bot.id.clone();
+            let glyph_color = if action == WorkspaceToolbarAction::Pause && paused {
+                theme.warning
+            } else if active {
+                theme.text
+            } else {
+                theme.text_muted
+            };
+            let trailing = match action {
+                WorkspaceToolbarAction::History => Some(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from("⇧⌘F"))
+                        .into_any_element(),
+                ),
+                WorkspaceToolbarAction::Pause if paused => Some(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(theme.warning)
+                        .child(SharedString::from("Paused"))
+                        .into_any_element(),
+                ),
+                _ => None,
+            };
+            card = card.child(
+                popover::menu_row(theme, active, menu_id)
+                    .id(menu_id)
+                    .debug_selector(move || menu_id.into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_bot_toolbar_menu(cx);
+                        this.run_workspace_toolbar_action(action, &bot_id, paused, cx);
+                    }))
+                    .child(
+                        icon(action.glyph(paused))
+                            .size(px(14.0))
+                            .flex_none()
+                            .text_color(glyph_color),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(SharedString::from(action.menu_label(paused))),
+                    )
+                    .children(trailing),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn run_workspace_toolbar_action(
+        &mut self,
+        action: WorkspaceToolbarAction,
+        bot_id: &str,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            WorkspaceToolbarAction::History => self.open_history(cx),
+            WorkspaceToolbarAction::Decisions => {
+                self.open_panel(PanelItem::Decisions(None), cx);
+            }
+            WorkspaceToolbarAction::Memory => self.open_memory_settings(
+                cypher_proto::MemoryScope::Workspace {
+                    bot_id: bot_id.to_string(),
+                },
+                cx,
+            ),
+            WorkspaceToolbarAction::Activity => self.open_panel(PanelItem::Activity, cx),
+            WorkspaceToolbarAction::Pause => self.mutate(
+                serde_json::json!({
+                    "op": "setBotPaused",
+                    "botId": bot_id,
+                    "paused": !paused,
+                }),
+                cx,
+            ),
+            WorkspaceToolbarAction::Settings => {
+                self.open_bot_dialog(Some(bot_id.to_string()), cx);
+            }
+        }
     }
 
     /// No conversation to show: the empty state once the bots frame says
@@ -386,24 +919,21 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let column_item = self.right_column_panel().cloned();
         let span = self.panel_span_in(window);
-        let target = if self.board.panel.is_some() {
-            span
-        } else {
-            0.0
-        };
+        let target = if column_item.is_some() { span } else { 0.0 };
         let width = self.eval_tween(self.board.panel_tween, target).min(span);
-        if width < 0.5 && self.board.panel.is_none() {
+        if width < 0.5 && column_item.is_none() {
             if self.board.panel_last.take().is_some() || self.board.session_slot.is_some() {
                 self.sync_panel_session(cx);
             }
             self.board.panel_tween = None;
-            self.drop_panel_extras();
+            if self.board.panel.is_none() {
+                self.drop_panel_extras();
+            }
             return None;
         }
-        let item = self
-            .board
-            .panel
+        let item = column_item
             .clone()
             .or_else(|| self.board.panel_last.clone())?;
         // An item that no longer resolves (its record went away) slides the
@@ -413,6 +943,8 @@ impl Shell {
             None => {
                 if self.board.panel.as_ref() == Some(&item) {
                     self.close_panel(cx);
+                } else if self.board.panel_under_sheet.as_ref() == Some(&item) {
+                    self.board.panel_under_sheet = None;
                 }
                 // Gone: the header's button opens the page instead.
                 if self.board.panel_recent.as_ref() == Some(&item) {
@@ -460,6 +992,7 @@ impl Shell {
         // around them like the chat card's, into the gap and the window's
         // inset.
         let sliding = width < span - 0.5;
+        let show_handle = column_item.is_some();
         Some(
             div()
                 .h_full()
@@ -473,7 +1006,7 @@ impl Shell {
                         .h_full()
                         .pl(px(PANEL_GAP))
                         .child(card)
-                        .when(self.board.panel.is_some(), |el| el.child(handle)),
+                        .when(show_handle, |el| el.child(handle)),
                 )
                 .into_any_element(),
         )
@@ -484,8 +1017,17 @@ impl Shell {
         self.settings.bot_panel_width + PANEL_GAP
     }
 
-    /// The panel's own width as drawn.
+    /// The panel's own width as drawn (centered Workspace sheet width for
+    /// global views, right-column width otherwise).
     pub(super) fn panel_width_in(&self, window: &Window) -> f32 {
+        if self
+            .board
+            .panel
+            .as_ref()
+            .is_some_and(PanelItem::is_global_sheet)
+        {
+            return super::panel::workspace_sheet_width(f32::from(window.viewport_size().width));
+        }
         self.panel_span_in(window) - PANEL_GAP
     }
 
@@ -506,27 +1048,50 @@ impl Shell {
             .min(room.max(crate::prefs::BOT_PANEL_MIN + PANEL_GAP))
     }
 
-    /// The chat's side panel button on the Botboard ([`side_toggle`]).
+    /// The chat's side panel button on the Botboard ([`side_toggle`]):
+    /// - In single-Topic mode, toggles the right auxiliary slot (Detail Panel
+    ///   or Chat Dock, restoring any parked Beside Topic when closing a panel).
+    /// - In 2-Topic split mode, toggles this Topic card's own independent Dock.
     pub(in crate::shell) fn toggle_board_side(&mut self, sid: SlotId, cx: &mut Context<Self>) {
         let Some(slot) = self.tiles.slots.get(&sid) else {
             return;
         };
         let dock_open = slot.dock.open;
         let tabs = !self.dock_surface_rows(slot, cx).is_empty();
-        let panel_open = self.board.panel.is_some();
-        match side_toggle(dock_open, panel_open, self.board.side, tabs) {
-            SideToggle::Close => {
-                if dock_open {
-                    self.toggle_dock(sid, cx);
-                }
+        let right_panel_open = self.right_column_panel().is_some();
+        if self.board.beside_topic.is_some() && !right_panel_open {
+            self.toggle_dock(sid, cx);
+            return;
+        }
+        if right_panel_open {
+            if self
+                .board
+                .panel
+                .as_ref()
+                .is_some_and(PanelItem::is_global_sheet)
+            {
+                self.board.panel_under_sheet = None;
+                self.restore_parked_beside(cx);
+                cx.notify();
+            } else {
                 self.close_panel(cx);
             }
+            return;
+        }
+        if dock_open {
+            self.toggle_dock(sid, cx);
+            return;
+        }
+        match side_toggle(false, false, self.board.side, tabs) {
+            SideToggle::Close => {}
             SideToggle::OpenDock => self.toggle_dock(sid, cx),
             SideToggle::OpenPanel => self.toggle_panel(cx),
         }
     }
 
-    /// Shut the Botboard chat's dock (the detail panel is opening).
+    /// Shut the Botboard chat's dock while another right-slot occupant (Detail
+    /// Panel or Beside Topic) is taking over, without restoring a parked beside
+    /// topic.
     pub(super) fn close_board_dock(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.board.slot else {
             return;
@@ -537,7 +1102,7 @@ impl Shell {
             .get(&sid)
             .is_some_and(|slot| slot.dock.open)
         {
-            self.toggle_dock(sid, cx);
+            self.toggle_dock_inner(sid, false, cx);
         }
     }
 
@@ -556,6 +1121,36 @@ impl Shell {
         self.schedule_save(cx);
         cx.notify();
     }
+}
+
+/// Quiet neutral worktree chip in a Topic card header.
+fn topic_worktree_pill(label: String, theme: &Theme) -> AnyElement {
+    div()
+        .flex_none()
+        .px(px(6.0))
+        .py(px(1.5))
+        .rounded(px(999.0))
+        .bg(crate::kit::theme::ink(0.055))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(3.5))
+        .child(
+            icon(icons::GIT_WORKTREE)
+                .size(px(10.0))
+                .flex_none()
+                .text_color(theme.text_muted.opacity(0.75)),
+        )
+        .child(
+            div()
+                .max_w(px(140.0))
+                .truncate()
+                .text_size(px(10.5))
+                .line_height(px(13.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(label)),
+        )
+        .into_any_element()
 }
 
 /// The board header's right inset: room for the rail where its card shares
@@ -607,5 +1202,27 @@ mod tests {
             board_header_right_inset(true, true),
             titlebar_right_padding(true, 12.0)
         );
+    }
+
+    #[test]
+    fn workspace_toolbar_folds_progressively_with_sidebar_width() {
+        // Default / narrow sidebar folds all 6 into `…` so `Cypher [Atlas] ↕`
+        // and `+`/account keep clean breathing room without truncating `Atlas`.
+        assert_eq!(workspace_toolbar_inline_count(208.0, 5, true, 6), 0);
+        assert_eq!(workspace_toolbar_inline_count(256.0, 5, true, 6), 0);
+        // Widening the sidebar unfolds inline buttons one by one while keeping
+        // 1 slot for `…` until all 6 fit natively.
+        assert_eq!(workspace_toolbar_inline_count(303.0, 5, true, 6), 1);
+        assert_eq!(workspace_toolbar_inline_count(330.0, 5, true, 6), 2);
+        assert_eq!(workspace_toolbar_inline_count(360.0, 5, true, 6), 3);
+        assert_eq!(workspace_toolbar_inline_count(390.0, 5, true, 6), 4);
+        // Longer workspace names fold earlier so the switcher tag stays legible.
+        assert_eq!(workspace_toolbar_inline_count(303.0, 10, true, 6), 0);
+        assert_eq!(workspace_toolbar_inline_count(340.0, 10, true, 6), 1);
+        // Without the account button (or with a short name at wider width), all
+        // 6 fit inline and `…` disappears.
+        assert_eq!(workspace_toolbar_inline_count(400.0, 4, false, 6), 6);
+        assert_eq!(workspace_toolbar_inline_count(420.0, 5, true, 6), 6);
+        assert_eq!(workspace_toolbar_inline_count(400.0, 5, true, 0), 0);
     }
 }

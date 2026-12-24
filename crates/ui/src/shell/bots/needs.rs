@@ -17,7 +17,7 @@
 //! queued on the asking session, so every count follows wherever it was
 //! made, and a decided card leaves the page.
 
-use super::board::{card_corner, card_glyph, card_item};
+use super::board::{card_corner, card_glyph};
 use super::items::ago;
 use super::panel::{PanelHead, PanelItem};
 use super::*;
@@ -82,8 +82,9 @@ pub(super) fn follow_up_holds(
 
 /// What a Needs you item is, with what its card draws.
 enum NeedKind {
-    /// The workspace's own question, waiting in its chat.
+    /// An open topic's own question, waiting in its chat.
     Chat {
+        chat_id: String,
         preview: String,
     },
     Plan {
@@ -130,6 +131,8 @@ struct NeedItem {
     title: String,
     /// Where it comes from: "Fix invoice rounding › Migrate tables".
     source: String,
+    /// Originating topic context (subtle 8 px palette dot + topic title).
+    topic: cypher_proto::NeedsYouTopicContext,
     at: Option<chrono::DateTime<Utc>>,
     /// Its host device is offline: the question waits for it.
     waiting: bool,
@@ -201,165 +204,229 @@ fn session_owner(state: &crate::state::AppState, chat: &cypher_proto::Chat) -> O
 fn need_items(state: &crate::state::AppState, bot: &Bot, needs: Vec<Need>) -> Vec<NeedItem> {
     let records = &state.bot_records;
     let name = transcript::single_line(&bot.name);
+    let now = Utc::now();
+    let tree = state.chat_tree();
+    let aggregated =
+        cypher_proto::aggregated_needs_you(records, &bot.id, Some(&bot.chat_id), |chat_id| {
+            super::chat_asking(state, &tree, chat_id, now)
+        });
+    let topic_for = |kind: &Need| -> cypher_proto::NeedsYouTopicContext {
+        let target = match kind {
+            Need::Chat => Some(cypher_proto::AggregatedNeedsYouKind::TopicAsking {
+                chat_id: bot.chat_id.clone(),
+            }),
+            Need::TopicChat(chat_id) => Some(cypher_proto::AggregatedNeedsYouKind::TopicAsking {
+                chat_id: chat_id.clone(),
+            }),
+            Need::Record(NeedsYou::Approval(id)) => {
+                Some(cypher_proto::AggregatedNeedsYouKind::Approval {
+                    approval_id: id.clone(),
+                })
+            }
+            Need::Record(NeedsYou::Asking { chat_id, work_id }) => {
+                Some(cypher_proto::AggregatedNeedsYouKind::Asking {
+                    chat_id: chat_id.clone(),
+                    work_id: work_id.clone(),
+                })
+            }
+            Need::Record(NeedsYou::Plan(id)) => Some(cypher_proto::AggregatedNeedsYouKind::Plan {
+                work_id: id.clone(),
+            }),
+            Need::Record(NeedsYou::Review(id)) => {
+                Some(cypher_proto::AggregatedNeedsYouKind::Review {
+                    exchange_id: id.clone(),
+                })
+            }
+            Need::DeviceKey(_) => None,
+        };
+        target
+            .and_then(|want| aggregated.iter().find(|entry| entry.item == want))
+            .map(|entry| entry.topic.clone())
+            .unwrap_or_default()
+    };
     needs
         .into_iter()
-        .filter_map(|need| match need {
-            Need::Chat => {
-                let chat = state.chats.iter().find(|c| c.id == bot.chat_id)?;
-                Some(NeedItem {
-                    key: CHAT_KEY.into(),
-                    glyph: icons::CHAT_ROUND_LINE,
-                    neutral: false,
-                    title: format!("{name} asked you something"),
-                    source: name.clone(),
-                    at: chat.last_message_at,
-                    waiting: false,
-                    kind: NeedKind::Chat {
-                        preview: chat
-                            .last_message_preview
-                            .as_deref()
-                            .map(transcript::single_line)
-                            .unwrap_or_default(),
-                    },
-                })
-            }
-            Need::Record(NeedsYou::Plan(id)) => {
-                let work = records.work.iter().find(|w| w.id == id)?;
-                Some(NeedItem {
-                    key: format!("plan-{id}"),
-                    glyph: icons::CHECKLIST,
-                    neutral: false,
-                    title: transcript::single_line(&work.title),
-                    source: "Plan to approve".into(),
-                    at: Some(super::items::at(work.created_at)),
-                    waiting: false,
-                    kind: NeedKind::Plan {
-                        sub: plan_line(state, work),
-                        summary: work
-                            .summary
-                            .as_deref()
-                            .map(transcript::single_line)
-                            .filter(|s| !s.is_empty()),
-                        work_id: id,
-                    },
-                })
-            }
-            Need::Record(NeedsYou::Approval(id)) => {
-                let approval = records.approvals.iter().find(|a| a.id == id)?;
-                let from = approval
-                    .work_id
-                    .as_deref()
-                    .and_then(|id| records.work.iter().find(|w| w.id == id))
-                    .map(|w| transcript::single_line(&w.title))
-                    .unwrap_or_else(|| name.clone());
-                Some(NeedItem {
-                    key: format!("approval-{id}"),
-                    glyph: icons::SHIELD_CHECK,
-                    neutral: false,
-                    title: transcript::single_line(&approval.action),
-                    source: from,
-                    at: Some(super::items::at(approval.created_at)),
-                    waiting: false,
-                    kind: NeedKind::Approval {
-                        reason: approval.reason.clone(),
-                        id,
-                    },
-                })
-            }
-            Need::Record(NeedsYou::Asking { chat_id, .. }) => {
-                let chat = state.chats.iter().find(|c| c.id == chat_id)?;
-                // Where the question is open: the session or a child chat
-                // under it; offline when its device is.
-                let question = state.plan_question(&chat_id, Utc::now());
-                let waiting = question.as_ref().is_some_and(|q| q.offline);
-                let asker = question.map_or_else(|| chat_id.clone(), |q| q.chat_id);
-                let title = transcript::single_line(chat.title.as_deref().unwrap_or("New session"));
-                let project = chat
-                    .space_id
-                    .as_deref()
-                    .and_then(|id| state.space_row(id))
-                    .map(|s| s.display_name().to_string());
-                // The owner, then the session (a routine's own thread is
-                // named like its routine: once is enough), else its project.
-                let source = match (session_owner(state, chat), project) {
-                    (Some(owner), _) if chat.is_bot() => owner,
-                    (Some(owner), _) => format!("{owner} › {title}"),
-                    (None, Some(project)) => format!("{title} · {project}"),
-                    (None, None) => title.clone(),
-                };
-                // What the asker waits on: a question, or its blocked goal.
-                let ask = state
-                    .session_for(&asker)
-                    .and_then(|session| session.asking.as_ref());
-                let goal = ask.and_then(|ask| Some((ask.request_id.clone(), ask.goal.clone()?)));
-                // A permission prompt: its card header's icon, in neutral ink,
-                // by the shared tone rule (the session row's `tone`).
-                let permission = ask
-                    .filter(|ask| ask.permission.is_some() && ask.goal.is_none())
-                    .map(|ask| ask.tone.unwrap_or_default());
-                let (glyph, kind) = match goal {
-                    Some((request_id, ask)) => (
-                        icons::FLAG,
-                        NeedKind::Goal {
-                            chat_id: asker,
-                            request_id,
-                            ask,
+        .filter_map(|need| {
+            let topic = topic_for(&need);
+            match need {
+                Need::Chat | Need::TopicChat(_) => {
+                    let chat_id = match need {
+                        Need::TopicChat(id) => id,
+                        _ => bot.chat_id.clone(),
+                    };
+                    let chat = state.chats.iter().find(|c| c.id == chat_id)?;
+                    let key = if chat_id == bot.chat_id {
+                        CHAT_KEY.to_string()
+                    } else {
+                        format!("topic-chat-{chat_id}")
+                    };
+                    let preview = chat
+                        .last_message_preview
+                        .as_deref()
+                        .map(transcript::single_line)
+                        .unwrap_or_default();
+                    let title = if !preview.is_empty() {
+                        preview.clone()
+                    } else {
+                        format!("{name} asked you something")
+                    };
+                    Some(NeedItem {
+                        key,
+                        glyph: icons::CHAT_ROUND_LINE,
+                        neutral: false,
+                        title,
+                        source: topic.topic_title.clone().unwrap_or_else(|| name.clone()),
+                        topic,
+                        at: chat.last_message_at,
+                        waiting: false,
+                        kind: NeedKind::Chat { chat_id, preview },
+                    })
+                }
+                Need::Record(NeedsYou::Plan(id)) => {
+                    let work = records.work.iter().find(|w| w.id == id)?;
+                    Some(NeedItem {
+                        key: format!("plan-{id}"),
+                        glyph: icons::CHECKLIST,
+                        neutral: false,
+                        title: transcript::single_line(&work.title),
+                        source: "Plan to approve".into(),
+                        topic,
+                        at: Some(super::items::at(work.created_at)),
+                        waiting: false,
+                        kind: NeedKind::Plan {
+                            sub: plan_line(state, work),
+                            summary: work
+                                .summary
+                                .as_deref()
+                                .map(transcript::single_line)
+                                .filter(|s| !s.is_empty()),
+                            work_id: id,
                         },
-                    ),
-                    None => (
-                        permission.map_or(icons::QUESTION_CIRCLE, permission_draw::tone_icon),
-                        NeedKind::Asking { chat_id: asker },
-                    ),
-                };
-                Some(NeedItem {
-                    key: format!("ask-{chat_id}"),
-                    glyph,
-                    neutral: permission.is_some(),
-                    title,
-                    source,
-                    at: chat.last_message_at,
-                    waiting,
-                    kind,
-                })
-            }
-            Need::Record(NeedsYou::Review(id)) => {
-                let exchange = records.exchanges.iter().find(|e| e.id == id)?;
-                let peer = records
-                    .connections
-                    .iter()
-                    .find(|c| c.id == exchange.connection_id)
-                    .map(|c| c.peer.name.clone())
-                    .unwrap_or_else(|| "a connected workspace".into());
-                Some(NeedItem {
-                    key: format!("review-{id}"),
-                    glyph: super::items::REVIEW_GLYPH,
-                    neutral: false,
-                    title: transcript::single_line(&exchange.question),
-                    source: format!("Answer to {peer}, to review"),
-                    at: Some(super::items::at(exchange.asked_at)),
-                    waiting: false,
-                    kind: NeedKind::Review { id },
-                })
-            }
-            Need::DeviceKey(device_id) => {
-                let device = state
-                    .encryption
-                    .as_ref()?
-                    .devices
-                    .iter()
-                    .find(|d| d.device_id == device_id)?;
-                Some(NeedItem {
-                    key: format!("device-key-{device_id}"),
-                    glyph: icons::LOCK,
-                    neutral: false,
-                    title: crate::encryption::device_key_title(device),
-                    source: "Encryption".into(),
-                    at: device
-                        .seen_at
-                        .and_then(|at| chrono::DateTime::from_timestamp_millis(at as i64)),
-                    waiting: false,
-                    kind: NeedKind::DeviceKey { device_id },
-                })
+                    })
+                }
+                Need::Record(NeedsYou::Approval(id)) => {
+                    let approval = records.approvals.iter().find(|a| a.id == id)?;
+                    let from = approval
+                        .work_id
+                        .as_deref()
+                        .and_then(|id| records.work.iter().find(|w| w.id == id))
+                        .map(|w| transcript::single_line(&w.title))
+                        .unwrap_or_else(|| name.clone());
+                    Some(NeedItem {
+                        key: format!("approval-{id}"),
+                        glyph: icons::SHIELD_CHECK,
+                        neutral: false,
+                        title: transcript::single_line(&approval.action),
+                        source: from,
+                        topic,
+                        at: Some(super::items::at(approval.created_at)),
+                        waiting: false,
+                        kind: NeedKind::Approval {
+                            reason: approval.reason.clone(),
+                            id,
+                        },
+                    })
+                }
+                Need::Record(NeedsYou::Asking { chat_id, .. }) => {
+                    let chat = state.chats.iter().find(|c| c.id == chat_id)?;
+                    // Where the question is open: the session or a child chat
+                    // under it; offline when its device is.
+                    let question = state.plan_question(&chat_id, now);
+                    let waiting = question.as_ref().is_some_and(|q| q.offline);
+                    let asker = question.map_or_else(|| chat_id.clone(), |q| q.chat_id);
+                    let title =
+                        transcript::single_line(chat.title.as_deref().unwrap_or("New session"));
+                    let project = chat
+                        .space_id
+                        .as_deref()
+                        .and_then(|id| state.space_row(id))
+                        .map(|s| s.display_name().to_string());
+                    // The owner, then the session (a routine's own thread is
+                    // named like its routine: once is enough), else its project.
+                    let source = match (session_owner(state, chat), project) {
+                        (Some(owner), _) if chat.is_bot() => owner,
+                        (Some(owner), _) => format!("{owner} › {title}"),
+                        (None, Some(project)) => format!("{title} · {project}"),
+                        (None, None) => title.clone(),
+                    };
+                    // What the asker waits on: a question, or its blocked goal.
+                    let ask = state
+                        .session_for(&asker)
+                        .and_then(|session| session.asking.as_ref());
+                    let goal =
+                        ask.and_then(|ask| Some((ask.request_id.clone(), ask.goal.clone()?)));
+                    // A permission prompt: its card header's icon, in neutral ink,
+                    // by the shared tone rule (the session row's `tone`).
+                    let permission = ask
+                        .filter(|ask| ask.permission.is_some() && ask.goal.is_none())
+                        .map(|ask| ask.tone.unwrap_or_default());
+                    let (glyph, kind) = match goal {
+                        Some((request_id, ask)) => (
+                            icons::FLAG,
+                            NeedKind::Goal {
+                                chat_id: asker,
+                                request_id,
+                                ask,
+                            },
+                        ),
+                        None => (
+                            permission.map_or(icons::QUESTION_CIRCLE, permission_draw::tone_icon),
+                            NeedKind::Asking { chat_id: asker },
+                        ),
+                    };
+                    Some(NeedItem {
+                        key: format!("ask-{chat_id}"),
+                        glyph,
+                        neutral: permission.is_some(),
+                        title,
+                        source,
+                        topic,
+                        at: chat.last_message_at,
+                        waiting,
+                        kind,
+                    })
+                }
+                Need::Record(NeedsYou::Review(id)) => {
+                    let exchange = records.exchanges.iter().find(|e| e.id == id)?;
+                    let peer = records
+                        .connections
+                        .iter()
+                        .find(|c| c.id == exchange.connection_id)
+                        .map(|c| c.peer.name.clone())
+                        .unwrap_or_else(|| "a connected workspace".into());
+                    Some(NeedItem {
+                        key: format!("review-{id}"),
+                        glyph: super::items::REVIEW_GLYPH,
+                        neutral: false,
+                        title: transcript::single_line(&exchange.question),
+                        source: format!("Answer to {peer}, to review"),
+                        topic,
+                        at: Some(super::items::at(exchange.asked_at)),
+                        waiting: false,
+                        kind: NeedKind::Review { id },
+                    })
+                }
+                Need::DeviceKey(device_id) => {
+                    let device = state
+                        .encryption
+                        .as_ref()?
+                        .devices
+                        .iter()
+                        .find(|d| d.device_id == device_id)?;
+                    Some(NeedItem {
+                        key: format!("device-key-{device_id}"),
+                        glyph: icons::LOCK,
+                        neutral: false,
+                        title: crate::encryption::device_key_title(device),
+                        source: "Encryption".into(),
+                        topic,
+                        at: device
+                            .seen_at
+                            .and_then(|at| chrono::DateTime::from_timestamp_millis(at as i64)),
+                        waiting: false,
+                        kind: NeedKind::DeviceKey { device_id },
+                    })
+                }
             }
         })
         .collect()
@@ -668,15 +735,21 @@ impl Shell {
             .collect()
     }
 
-    /// How many items wait on the owner beside the chat of the workspace
-    /// on the board: everything but the workspace's own question, which
-    /// already stands over its composer.
+    /// How many items wait on the owner beside the focused topic chat of the
+    /// workspace on the board: everything except the focused topic's own
+    /// direct question, which already stands over its composer.
     pub(in crate::shell) fn board_needs_count(&self, cx: &App) -> usize {
+        let focused = self.board_chat().map(str::to_string);
         let state = self.state.read(cx);
         current_bot(&state.bots, self.settings.botboard_bot.as_deref()).map_or(0, |bot| {
+            let focused_chat = focused.as_deref().unwrap_or(bot.chat_id.as_str());
             bot_needs(state, bot, Utc::now())
                 .iter()
-                .filter(|need| **need != Need::Chat)
+                .filter(|need| match need {
+                    Need::Chat => focused_chat != bot.chat_id,
+                    Need::TopicChat(cid) => focused_chat != cid.as_str(),
+                    _ => true,
+                })
                 .count()
         })
     }
@@ -745,10 +818,25 @@ impl Shell {
     /// ([`follow_up_holds`]; the iPhone's Needs you page keeps the same
     /// grace, `NeedsFollowUp`).
     pub(in crate::shell) fn close_needs_when_done(&mut self, cx: &mut Context<Self>) {
-        if !self.board.needs_decided || self.board.panel != Some(PanelItem::NeedsYou) {
+        let watching = match self.board.panel.as_ref() {
+            Some(PanelItem::NeedsYou) => Some(None),
+            Some(PanelItem::Need(key)) => Some(Some(key.clone())),
+            _ => None,
+        };
+        let Some(single_key) = watching.filter(|_| self.board.needs_decided) else {
             return;
-        }
-        let done = self.needs_page_empty(cx);
+        };
+        let done = match single_key.as_deref() {
+            Some(key) => {
+                let state = self.state.read(cx);
+                current_bot(&state.bots, self.settings.botboard_bot.as_deref()).is_none_or(|bot| {
+                    !need_items(state, bot, bot_needs(state, bot, Utc::now()))
+                        .iter()
+                        .any(|item| item.key == key)
+                })
+            }
+            None => self.needs_page_empty(cx),
+        };
         // The executor's clock (a test's is fake).
         let now = cx.background_executor().now();
         if let Some(follow_up) = self.board.needs_follow_up.as_mut() {
@@ -807,22 +895,61 @@ impl Shell {
             .is_some_and(|f| follow_up_holds(f.empty_since, now))
     }
 
-    /// Open the Needs you page on the card `key` (a row, the pill). The
-    /// workspace's own question is answered in its chat: its row goes there.
+    /// Open the Needs you page (when `key` is `None`, e.g. from the floating
+    /// pill) or open one single Needs you item in the Right Detail Panel /
+    /// focus its originating open Topic (when `key` is `Some`).
     pub(in crate::shell) fn open_need(&mut self, key: Option<String>, cx: &mut Context<Self>) {
-        if key.as_deref() == Some(CHAT_KEY) {
-            self.close_panel(cx);
-            self.tiles.focus_pending = true;
+        let Some(key) = key else {
+            self.show_panel(PanelItem::NeedsYou, cx);
+            self.board.needs_focus = None;
             cx.notify();
             return;
+        };
+        let target = {
+            let state = self.state.read(cx);
+            current_bot(&state.bots, self.settings.botboard_bot.as_deref()).and_then(|bot| {
+                let bot_id = bot.id.clone();
+                need_items(state, bot, bot_needs(state, bot, Utc::now()))
+                    .into_iter()
+                    .find(|item| item.key == key)
+                    .map(|item| (bot_id, item.kind))
+            })
+        };
+        match target {
+            Some((bot_id, NeedKind::Chat { chat_id, .. })) => {
+                self.close_panel(cx);
+                self.focus_workspace_topic_ui(&bot_id, &chat_id, cx);
+                return;
+            }
+            Some((_, NeedKind::Plan { work_id, .. })) => {
+                self.open_panel(PanelItem::Plan(work_id), cx);
+                return;
+            }
+            Some((_, NeedKind::Review { id })) => {
+                self.open_panel(PanelItem::Review(id), cx);
+                return;
+            }
+            Some(_) => {
+                self.open_panel(PanelItem::Need(key), cx);
+                return;
+            }
+            None if key == CHAT_KEY => {
+                self.close_panel(cx);
+                self.tiles.focus_pending = true;
+                cx.notify();
+                return;
+            }
+            None => {}
         }
         self.show_panel(PanelItem::NeedsYou, cx);
-        self.board.needs_focus = key;
+        self.board.needs_focus = Some(key);
         cx.notify();
     }
 
-    /// The sidebar card; `None` when there is nothing to show. Its rows
-    /// name what waits; the page answers.
+    /// The Upper Zone **Needs you** card (aggregated across all open topics);
+    /// `None` when empty. Each row shows its originating Topic's subtle 8 px
+    /// palette color dot + Topic title context + quiet question/approval
+    /// summary, with ZERO inline approve/decline buttons in the sidebar.
     pub(super) fn render_needs_card(
         &self,
         bot: &Bot,
@@ -835,12 +962,13 @@ impl Shell {
         }
         let now = Utc::now();
         let total = items.len();
+        let open = self.board.panel.clone();
         let header = self.card_header(
             "needs",
             "bot-needs-header",
             "Needs you",
             total,
-            Some(super::board::HeaderAction::Page(PanelItem::NeedsYou)),
+            None,
             Some(theme.warning),
             theme,
             cx,
@@ -855,9 +983,43 @@ impl Shell {
             .take(shown)
             .map(|item| {
                 let key = item.key.clone();
-                card_item(
-                    &format!("bot-need-{}", item.key),
-                    Some(card_glyph(item.glyph, item.ink(theme))),
+                let selected = match &item.kind {
+                    NeedKind::Plan { work_id, .. } => {
+                        open.as_ref().and_then(PanelItem::work_page) == Some(work_id.as_str())
+                    }
+                    NeedKind::Review { id } => {
+                        open.as_ref() == Some(&PanelItem::Review(id.clone()))
+                    }
+                    _ => open.as_ref() == Some(&PanelItem::Need(item.key.clone())),
+                };
+                // Restore main's semantic glyph (checklist / shield / question
+                // / flag); the quiet subtitle underneath carries the source topic.
+                let mark = card_glyph(item.glyph, item.ink(theme));
+                let context_line = item
+                    .topic
+                    .topic_title
+                    .clone()
+                    .filter(|t| !t.is_empty() && *t != item.title)
+                    .or_else(|| {
+                        (!item.source.is_empty() && item.source != item.title)
+                            .then(|| item.source.clone())
+                    })
+                    .map(|ctx| {
+                        div()
+                            .pt(px(1.0))
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                            .text_color(theme.text_muted.opacity(0.72))
+                            .child(SharedString::from(ctx))
+                            .into_any_element()
+                    });
+                let row_id = format!("bot-need-{}", item.key);
+                let selector = row_id.clone();
+                super::board::card_item_detail(
+                    &row_id,
+                    Some(mark),
                     item.title,
                     if item.waiting {
                         Some(card_corner(WAITING_FOR_DEVICE, None, theme))
@@ -865,9 +1027,11 @@ impl Shell {
                         item.at
                             .map(|at| card_corner(format_time_ago(at, now), None, theme))
                     },
-                    false,
+                    context_line,
+                    selected,
                     theme,
                 )
+                .debug_selector(move || selector.clone())
                 .on_click(cx.listener(move |this, _, _, cx| this.open_need(Some(key.clone()), cx)))
                 .into_any_element()
             })
@@ -875,6 +1039,87 @@ impl Shell {
         // The rest come in in place, like any card's.
         rows.extend(self.more_row("needs".into(), total.saturating_sub(CARD_ROWS), theme, cx));
         Some(self.fold_card("needs", header, rows, theme))
+    }
+
+    /// Single selected Needs you item in the Right Detail Panel (Details ONLY —
+    /// never a list of sibling needs).
+    pub(super) fn render_single_need_panel(
+        &mut self,
+        bot: &Bot,
+        need_key: &str,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Div> {
+        let items = self.current_need_items(bot, cx);
+        let item = items.into_iter().find(|it| it.key == need_key)?;
+        let card_bg = crate::appearance::chat_style::panel_background(
+            crate::appearance::chat_style::settings(cx),
+            theme,
+            true,
+        );
+        match &item.kind {
+            NeedKind::Asking { chat_id } => {
+                self.board.peeks.retain(|cid, _| cid == chat_id);
+                self.board.questions.retain(|cid, _| cid == chat_id);
+                self.board.goals.clear();
+            }
+            NeedKind::Goal { chat_id, .. } => {
+                self.board.peeks.clear();
+                self.board.questions.clear();
+                self.board.goals.retain(|cid, _| cid == chat_id);
+            }
+            _ => {
+                self.board.peeks.clear();
+                self.board.questions.clear();
+                self.board.goals.clear();
+            }
+        }
+        let room = self.panel_width_in(window) - 2.0 * CARD_PAD;
+        let now = Utc::now();
+        let content = self.need_content(&item, room, theme, window, cx);
+        let head = self.need_head(&bot.id, &item, now, theme, cx);
+        let single_card = div()
+            .flex_none()
+            .rounded(px(PANEL_CORNER_RADIUS))
+            .bg(card_bg)
+            .shadow_sm()
+            .flex()
+            .flex_col()
+            .p(px(CARD_PAD))
+            .pt(px(12.0))
+            .child(head)
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .text_size(px(13.5))
+                    .line_height(px(19.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(SharedString::from(match &item.kind {
+                        NeedKind::Asking { .. } | NeedKind::Goal { .. } => content.title.clone(),
+                        _ => item.title.clone(),
+                    })),
+            )
+            .child(content.body);
+        Some(
+            div().size_full().relative().child(
+                div()
+                    .id(SharedString::from(format!("bot-need-detail-{need_key}")))
+                    .debug_selector(|| "bot-need-detail".into())
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(px(-SHADOW_ROOM))
+                    .right(px(-SHADOW_ROOM))
+                    .overflow_y_scroll()
+                    .px(px(SHADOW_ROOM))
+                    .pb(px(SHADOW_ROOM))
+                    .flex()
+                    .flex_col()
+                    .child(single_card),
+            ),
+        )
     }
 
     /// The page: a card per item, answered in place. The cards stand in
@@ -960,7 +1205,7 @@ impl Shell {
             .into_iter()
             .map(|item| {
                 let content = self.need_content(&item, room, theme, window, cx);
-                let head = self.need_head(&item, now, theme, cx);
+                let head = self.need_head(&bot.id, &item, now, theme, cx);
                 card()
                     .p(px(CARD_PAD))
                     .pt(px(12.0))
@@ -1011,6 +1256,7 @@ impl Shell {
     /// session the way into it.
     fn need_head(
         &self,
+        bot_id: &str,
         item: &NeedItem,
         now: chrono::DateTime<Utc>,
         theme: &Theme,
@@ -1033,6 +1279,72 @@ impl Shell {
             }
             _ => None,
         };
+        let source_el: AnyElement = match (
+            item.topic.topic_chat_id.as_deref(),
+            item.topic.topic_title.as_deref().filter(|t| !t.is_empty()),
+        ) {
+            (Some(topic_chat_id), Some(topic_title)) => {
+                let topic_el = self.source_topic_label(
+                    format!("bot-need-source-topic-{}", item.key),
+                    bot_id,
+                    topic_chat_id,
+                    topic_title.to_string(),
+                    theme,
+                    cx,
+                );
+                if !item.source.is_empty() && item.source != topic_title {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(topic_el)
+                        .child(div().flex_none().text_color(theme.text_faint).child("·"))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .child(SharedString::from(item.source.clone())),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_muted)
+                        .child(topic_el)
+                        .into_any_element()
+                }
+            }
+            (None, Some(topic_title)) => {
+                let label = if !item.source.is_empty() && item.source != topic_title {
+                    format!("{topic_title} · {}", item.source)
+                } else {
+                    topic_title.to_string()
+                };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(label))
+                    .into_any_element()
+            }
+            _ => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.5))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(item.source.clone()))
+                .into_any_element(),
+        };
         div()
             .h(px(22.0))
             .flex()
@@ -1045,15 +1357,7 @@ impl Shell {
                     .flex_none()
                     .text_color(item.ink(theme)),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(11.5))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(item.source.clone())),
-            )
+            .child(source_el)
             .children(
                 if item.waiting {
                     Some(WAITING_FOR_DEVICE.to_string())
@@ -1082,24 +1386,42 @@ impl Shell {
     ) -> NeedContent {
         let key = &item.key;
         match &item.kind {
-            NeedKind::Chat { preview } => NeedContent::of(
-                div()
-                    .flex()
-                    .flex_col()
-                    .when(!preview.is_empty(), |el| {
-                        el.child(card_copy(preview.clone(), theme).line_clamp(3))
-                    })
-                    .child(
-                        card_actions().child(
-                            primary_button(&format!("{key}-answer"), "Answer in the chat", theme)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.close_panel(cx);
-                                    this.tiles.focus_pending = true;
-                                    cx.notify();
-                                })),
+            NeedKind::Chat { chat_id, preview } => {
+                let target_chat = chat_id.clone();
+                let bot_id = self.settings.botboard_bot.clone().unwrap_or_default();
+                NeedContent::of(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .when(!preview.is_empty(), |el| {
+                            el.child(card_copy(preview.clone(), theme).line_clamp(3))
+                        })
+                        .child(
+                            card_actions().child(
+                                primary_button(
+                                    &format!("{key}-answer"),
+                                    "Answer in the topic",
+                                    theme,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.close_panel(cx);
+                                        if !bot_id.is_empty() {
+                                            this.focus_workspace_topic_ui(
+                                                &bot_id,
+                                                &target_chat,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.tiles.focus_pending = true;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            ),
                         ),
-                    ),
-            ),
+                )
+            }
             NeedKind::Plan {
                 work_id,
                 sub,

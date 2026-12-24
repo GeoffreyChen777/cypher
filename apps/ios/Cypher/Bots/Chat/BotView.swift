@@ -33,12 +33,20 @@ struct BotView: View {
                     openBotSettings: { botSettings = BoardTarget(botId: $0, page: .overview) }
                 )
                 .id(chatId)
-                // A new topic (docs/design/workspace-segments.md §8.2) or a
-                // host migration: the screen is the new chat's, and the
-                // draft goes with it.
+                // A new topic rollover (docs/design/workspace-segments.md §8.2)
+                // or a host migration: when the previous topic closed, follow
+                // the new primary topic and carry its draft over. Switching
+                // between two open parallel topics keeps each topic's own draft.
                 .onChange(of: bot.chatId) { old, new in
                     if migratedChat?.from == old { migratedChat = nil }
-                    guard let draft = TopicDraftCarry.shared.take(botId: botId, from: old) else { return }
+                    let openIds = Set(model.data?.allOpenTopics(of: botId).map(\.chatId) ?? [])
+                    let oldStillOpen = openIds.contains(old)
+                    if model.focusedTopicChatByBot[botId] == old, !oldStillOpen {
+                        model.focusedTopicChatByBot[botId] = new
+                    }
+                    guard !oldStillOpen, let draft = TopicDraftCarry.shared.take(botId: botId, from: old) else {
+                        return
+                    }
                     model.offerDraft(draft, chatId: new)
                 }
             } else {
@@ -87,6 +95,6 @@ struct BotView: View {
         if let migratedChat, bot.chatId == migratedChat.from {
             return migratedChat.to
         }
-        return bot.chatId
+        return model.focusedTopicChatId(for: bot)
     }
 }

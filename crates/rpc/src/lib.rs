@@ -438,6 +438,15 @@ pub mod methods {
     /// firstAt, lastAt, entries, ownerMessages, bytes, firstOwnerMessage}]}`.
     /// Writes nothing.
     pub const PREVIEW_TOPIC_CUT: &str = "PreviewTopicCut";
+    /// Open a new parallel topic in a workspace on its host (forwardable):
+    /// `OpenWorkspaceTopicRequest` → `OpenWorkspaceTopicReply`.
+    pub const OPEN_WORKSPACE_TOPIC: &str = "OpenWorkspaceTopic";
+    /// Archive (close) one open topic of a workspace on its host (forwardable):
+    /// `ArchiveWorkspaceTopicRequest` → `ArchiveWorkspaceTopicReply`.
+    pub const ARCHIVE_WORKSPACE_TOPIC: &str = "ArchiveWorkspaceTopic";
+    /// Focus one open topic of a workspace on its host, updating `Bot.chatId`
+    /// (forwardable): `FocusWorkspaceTopicRequest` → `FocusWorkspaceTopicReply`.
+    pub const FOCUS_WORKSPACE_TOPIC: &str = "FocusWorkspaceTopic";
     // Memory (docs/design/memory.md). Every engine holds every store (they
     // sync like chats), so none of these is forwarded.
     /// One memory tool call from a run's memory extension (unary,
@@ -844,6 +853,15 @@ pub mod methods {
         MethodSpec::unary(PREVIEW_TOPIC_CUT)
             .forwardable()
             .chat_content(),
+        MethodSpec::unary(OPEN_WORKSPACE_TOPIC)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(ARCHIVE_WORKSPACE_TOPIC)
+            .forwardable()
+            .chat_content(),
+        MethodSpec::unary(FOCUS_WORKSPACE_TOPIC)
+            .forwardable()
+            .chat_content(),
         MethodSpec::unary(OWNER_WORDS).chat_content(),
         MethodSpec::unary(PERMISSION_LEVEL),
         MethodSpec::unary(MEMORY_TOOL).chat_content(),
@@ -1119,6 +1137,9 @@ pub mod methods {
                 "FetchToolBlob",
                 "GetTopicDigest",
                 "SearchWorkspaceHistory",
+                "OpenWorkspaceTopic",
+                "ArchiveWorkspaceTopic",
+                "FocusWorkspaceTopic",
                 "UploadChunk",
                 "UploadCommit",
                 "StartSideChat",
@@ -1464,5 +1485,116 @@ mod tests {
         // The next unary call still works — the dead stream didn't wedge the connection.
         let echoed = client.call("Echo", serde_json::json!(2)).await.unwrap();
         assert_eq!(echoed, serde_json::json!(2));
+    }
+
+    #[tokio::test]
+    async fn parallel_topic_rpc_helpers_round_trip() {
+        struct TopicStub;
+
+        #[async_trait]
+        impl RpcService for TopicStub {
+            async fn handle(
+                &self,
+                method: &str,
+                mut params: serde_json::Value,
+            ) -> Result<RpcReply, RpcError> {
+                let target = params
+                    .as_object_mut()
+                    .and_then(|o| o.remove("targetDeviceId"))
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                match method {
+                    methods::OPEN_WORKSPACE_TOPIC => {
+                        let req: cypher_proto::OpenWorkspaceTopicRequest = parse_params(params)?;
+                        assert_eq!(target.as_deref(), Some("host-1"));
+                        let seg: cypher_proto::BotSegment =
+                            serde_json::from_value(serde_json::json!({
+                                "id": "c2",
+                                "botId": req.bot_id,
+                                "chatId": "c2",
+                                "seq": 2,
+                                "state": "open",
+                                "openedAt": 123,
+                                "title": req.title,
+                            }))
+                            .unwrap();
+                        RpcReply::value(&cypher_proto::OpenWorkspaceTopicReply {
+                            segment: seg,
+                            chat_id: "c2".into(),
+                            open_topic_count: 2,
+                            soft_cap_warning: None,
+                        })
+                    }
+                    methods::ARCHIVE_WORKSPACE_TOPIC => {
+                        let req: cypher_proto::ArchiveWorkspaceTopicRequest = parse_params(params)?;
+                        assert_eq!(target, None);
+                        RpcReply::value(&cypher_proto::ArchiveWorkspaceTopicReply {
+                            closed_chat_id: req.chat_id,
+                            promoted_routine_ids: vec!["r1".into()],
+                            primary_chat_id: Some("c1".into()),
+                        })
+                    }
+                    methods::FOCUS_WORKSPACE_TOPIC => {
+                        let req: cypher_proto::FocusWorkspaceTopicRequest = parse_params(params)?;
+                        assert_eq!(target.as_deref(), Some("host-1"));
+                        RpcReply::value(&cypher_proto::FocusWorkspaceTopicReply {
+                            primary_chat_id: req.chat_id,
+                        })
+                    }
+                    other => Err(RpcError::UnknownMethod(other.into())),
+                }
+            }
+        }
+
+        let client = memory_client(Arc::new(TopicStub));
+        let opened = client
+            .open_workspace_topic(
+                &cypher_proto::OpenWorkspaceTopicRequest {
+                    bot_id: "b1".into(),
+                    title: Some("Auth".into()),
+                    prompt: Some("Audit login".into()),
+                    ..Default::default()
+                },
+                Some("host-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened.chat_id, "c2");
+        assert_eq!(opened.open_topic_count, 2);
+        assert_eq!(opened.segment.title.as_deref(), Some("Auth"));
+
+        let archived = client
+            .archive_workspace_topic(
+                &cypher_proto::ArchiveWorkspaceTopicRequest {
+                    bot_id: "b1".into(),
+                    chat_id: "c2".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(archived.closed_chat_id, "c2");
+        assert_eq!(archived.promoted_routine_ids, vec!["r1"]);
+        assert_eq!(archived.primary_chat_id.as_deref(), Some("c1"));
+
+        let focused = client
+            .focus_workspace_topic(
+                &cypher_proto::FocusWorkspaceTopicRequest {
+                    bot_id: "b1".into(),
+                    chat_id: "c1".into(),
+                },
+                Some("host-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(focused.primary_chat_id, "c1");
+
+        for method in [
+            methods::OPEN_WORKSPACE_TOPIC,
+            methods::ARCHIVE_WORKSPACE_TOPIC,
+            methods::FOCUS_WORKSPACE_TOPIC,
+        ] {
+            let spec = methods::spec(method).unwrap();
+            assert!(spec.forwardable && !spec.stream && spec.chat_content && !spec.local);
+        }
     }
 }

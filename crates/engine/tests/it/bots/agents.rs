@@ -985,6 +985,7 @@ async fn owner_turns_learn_where_their_plans_stand() {
         proposed_level: None,
         level_quote: None,
         applied_level: None,
+        last_seen_at: None,
     };
     core.workspace
         .put_record(

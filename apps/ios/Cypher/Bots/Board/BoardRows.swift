@@ -148,7 +148,8 @@ struct StepMark: View {
 
 // MARK: - Item rows
 
-/// A Needs you row: what it is, what it needs, and when.
+/// A Needs you row: semantic glyph, what it is, what it needs, quiet source-
+/// topic title (when topic-scoped), and when.
 struct NeedRowView: View {
     let row: BoardNeedRow
     /// Two where the row's decisions take the end of its line.
@@ -162,6 +163,11 @@ struct NeedRowView: View {
         let sub = timeInSub ? [ago ?? "", row.sub].filter { !$0.isEmpty }.joined(separator: " · ") : row.sub
         BoardRow(title: row.title, sub: sub, trailing: timeInSub ? nil : ago, titleLines: titleLines) {
             NeedGlyph(row: row)
+        } extra: {
+            if row.topicContext.topicTitle?.isEmpty == false {
+                TopicSourceTag(context: row.topicContext, fontSize: 12)
+                    .padding(.top, 1)
+            }
         }
     }
 }

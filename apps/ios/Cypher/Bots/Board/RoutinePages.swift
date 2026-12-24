@@ -98,12 +98,17 @@ struct RoutineRow: View {
         let state = BoardRoutineState(routine, now: now)
         let note =
             if state == .running, let run = routine.lastRun { BotTime.span(now - run.at) } else { state.note(now: now) }
-        BoardRow(
-            title: singleLine(routine.name),
-            sub: routine.setupLine(place: RoutineLook.place(routine.target, bot: bot, model: model)),
-            trailing: note, titleLines: 2
-        ) {
-            RoutineMark(routine: routine, state: state)
+        HStack(spacing: 8) {
+            BoardRow(
+                title: singleLine(routine.name),
+                sub: routine.setupLine(place: RoutineLook.place(routine.target, bot: bot, model: model)),
+                trailing: note, titleLines: 2
+            ) {
+                RoutineMark(routine: routine, state: state)
+            }
+            if routine.hasUnreadRun {
+                UnreadDot()
+            }
         }
         .opacity(state.dim ? 0.55 : 1)
         .accessibilityElement(children: .combine)
@@ -229,6 +234,7 @@ struct RoutinePage: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelClose) private var rightPanelClose
     @Environment(\.botOpenChat) private var openChat
     let botId: String
     let routineId: String
@@ -245,6 +251,10 @@ struct RoutinePage: View {
             }
             .task(id: RoutineLook.deviceId(routine.target, bot: bot, model: model)) {
                 await loadModelLabels(RoutineLook.deviceId(routine.target, bot: bot, model: model))
+            }
+            .task(id: routine.hasUnreadRun) {
+                guard routine.hasUnreadRun else { return }
+                try? await model.markBotRoutineSeen(routineId: routine.id)
             }
         } else {
             BotEmptyState(
@@ -277,6 +287,10 @@ struct RoutinePage: View {
             }
         } content: {
             Section {
+                let topicContext =
+                    routine.scope == .topic
+                    ? model.data?.topicContext(chatId: routine.topicChatId, botId: bot.id)
+                    : nil
                 BotItemHeader(
                     status: RoutineWords.status(
                         state, schedule: routine.schedule, asking: asking, paused: bot.paused, now: now),
@@ -286,10 +300,42 @@ struct RoutinePage: View {
                     // No failure mark here: Last run says it just below.
                     RoutineMark(routine: routine, state: state, flagFailed: false)
                 } line: {
-                    if !line.isEmpty { Text(line) }
+                    VStack(alignment: .leading, spacing: 5) {
+                        if let topicContext, topicContext.topicTitle?.isEmpty == false {
+                            TopicSourceTag(context: topicContext, fontSize: 12.5)
+                                .accessibilityIdentifier("routine-source-topic")
+                        }
+                        if !line.isEmpty { Text(line) }
+                    }
                 }
             }
             .groupedRowStyle()
+
+            if routine.scope == .workspace {
+                Section {
+                    Button {
+                        runner.run {
+                            _ = try await model.openWorkspaceTopic(botId: bot.id, fromRoutineId: routine.id)
+                            if hostedInGlassPanel {
+                                rightPanelClose?()
+                            } else {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        BoardRow(
+                            title: "Discuss in new topic",
+                            sub: "Start a focused conversation seeded with this routine"
+                        ) {
+                            BoardGlyph(symbol: "plus.bubble", color: Theme.text)
+                        }
+                    }
+                    .tint(Theme.text)
+                    .disabled(runner.busy)
+                    .accessibilityIdentifier("routine-discuss-new-topic")
+                }
+                .groupedRowStyle()
+            }
 
             if state.switchable(routine) {
                 Section {

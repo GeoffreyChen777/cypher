@@ -73,31 +73,60 @@ impl Shell {
         }
     }
 
-    /// A plan card's Details: the plan's page (with its decision while it
-    /// waits on one).
+    /// A plan card's Details (or History / Archived Topic Work link): open the
+    /// work item in the Right Detail Panel WITHOUT changing the focused center
+    /// Topic, and mark finished unread work as seen.
     pub(in crate::shell) fn open_bot_work(&mut self, work_id: &str, cx: &mut Context<Self>) {
-        let awaiting = self
+        self.open_bot_work_inner(work_id, false, cx);
+    }
+
+    /// Clicking a child Work row on a Topic spine in the sidebar: toggles the
+    /// Right Detail Panel on this work item WITHOUT changing the focused center
+    /// Topic, and dispatches `markBotWorkSeen` for finished unread work.
+    pub(in crate::shell) fn open_bot_work_from_sidebar(
+        &mut self,
+        work_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_bot_work_inner(work_id, true, cx);
+    }
+
+    fn open_bot_work_inner(&mut self, work_id: &str, toggle: bool, cx: &mut Context<Self>) {
+        let (awaiting, unread) = self
             .state
             .read(cx)
             .bot_records
             .work
             .iter()
             .find(|w| w.id == work_id)
-            .is_some_and(|w| w.awaiting_approval());
-        self.show_panel(
-            if awaiting {
-                PanelItem::Plan(work_id.to_string())
-            } else {
-                PanelItem::WorkItem(work_id.to_string())
-            },
-            cx,
-        );
+            .map(|w| (w.awaiting_approval(), w.is_unread()))
+            .unwrap_or((false, false));
+        let item = if awaiting {
+            PanelItem::Plan(work_id.to_string())
+        } else {
+            PanelItem::WorkItem(work_id.to_string())
+        };
+        let closing = toggle && self.board.panel.as_ref() == Some(&item);
+        if toggle {
+            self.open_panel(item, cx);
+        } else {
+            self.show_panel(item, cx);
+        }
+        if unread && !closing {
+            self.mark_bot_work_seen(work_id, cx);
+        }
     }
 
-    /// The post `entry_id` in the board's conversation.
+    /// The post `entry_id` in the board's primary or beside conversation.
     fn board_post(&self, entry_id: &str, cx: &App) -> Option<(BotPost, String)> {
-        let slot = self.tiles.slots.get(&self.board.slot?)?;
-        find_post(&slot.state.read(cx).transcript, entry_id)
+        self.board
+            .slot
+            .into_iter()
+            .chain(self.board.beside_slot)
+            .find_map(|sid| {
+                let slot = self.tiles.slots.get(&sid)?;
+                find_post(&slot.state.read(cx).transcript, entry_id)
+            })
     }
 
     /// One of the workspace's sessions, live: the session view a tile

@@ -325,6 +325,7 @@ where
                             seal: None,
                             prev: None,
                             next: None,
+                            worktree_path: None,
                         };
                         (at, topic_divider_reason(&stand_in, prev))
                     }

@@ -27,6 +27,40 @@ extension DemoDataset {
         botRecords.decisions += decisions.map { $0.row(botId: Self.emberId, shift: shift) }
     }
 
+    /// Parallel-topic rows seeded onto Atlas in `installWorkspaces(now:)`:
+    /// three open topics (including a worktree-isolated working topic) plus one
+    /// archived topic carrying executed work (`work-docs`) so both zones of the
+    /// workspace board work out of the box in `-demo`.
+    func installAtlasTopics(now: Int64) {
+        let minute: Int64 = 60_000
+        let hour: Int64 = 3_600_000
+        let day: Int64 = 86_400_000
+        botRecords.segments += [
+            BotSegment(
+                id: "chat-atlas-topic-onboarding", botId: Self.atlasId, chatId: "chat-atlas-topic-onboarding",
+                seq: 1, state: .closed, reason: .owner, openedAt: now - 2 * day - 2 * hour,
+                closedAt: now - 2 * day + 10 * minute, firstAt: now - 2 * day - 2 * hour, lastAt: now - 2 * day,
+                entries: 12, ownerMessages: 4, bytes: 32_000, title: "Onboarding pairing rewrite",
+                summary:
+                    "Outlined the new device pairing flow in ONBOARDING.md before pausing the rewrite so sync reliability could land first.",
+                summaryState: .done, next: "chat-atlas"),
+            BotSegment(
+                id: "chat-atlas", botId: Self.atlasId, chatId: "chat-atlas", seq: 2, state: .open, reason: .owner,
+                openedAt: now - 5 * hour, firstAt: now - 5 * hour, lastAt: now - 2 * minute, entries: 18,
+                ownerMessages: 6, bytes: 54_000, title: "Sync test reliability", prev: "chat-atlas-topic-onboarding"),
+            BotSegment(
+                id: "chat-atlas-topic-auth", botId: Self.atlasId, chatId: "chat-atlas-topic-auth", seq: 3,
+                state: .open, reason: .owner, openedAt: now - 45 * minute, firstAt: now - 44 * minute,
+                lastAt: now - minute, entries: 4, ownerMessages: 2, bytes: 14_000, title: "Auth token refresh",
+                worktreePath: "/Users/dev/.cypher/worktrees/cypher-auth-refresh"),
+            BotSegment(
+                id: "chat-atlas-topic-billing", botId: Self.atlasId, chatId: "chat-atlas-topic-billing", seq: 4,
+                state: .open, reason: .owner, openedAt: now - 30 * minute, firstAt: now - 28 * minute,
+                lastAt: now - 22 * minute, entries: 4, ownerMessages: 2, bytes: 12_000,
+                title: "Billing CSV rounding"),
+        ]
+    }
+
     private static let topicSegments = #"""
         [
         {"id": "a1f0c3d2-0000-4000-8000-000000000001:1", "chatId": "a1f0c3d2-0000-4000-8000-000000000001", "seq": 1, "state": "closed", "reason": "migration", "openedAt": 1764230400000, "closedAt": 1764282600000, "range": {"from": "e-0001", "to": "e-0188"}, "firstAt": 1764231120000, "lastAt": 1764281100000, "entries": 188, "ownerMessages": 41, "bytes": 812000, "summary": "The workspace ran on one endless chat. We agreed to cut it into topics instead, each with its own room, and to keep an index on the registry so the phone and the desktop see the same list. Nothing was copied: the old doc is sealed and read as ranges.", "summaryState": "done"},

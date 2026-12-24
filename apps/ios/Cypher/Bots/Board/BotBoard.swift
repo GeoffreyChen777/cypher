@@ -111,6 +111,46 @@ struct BotPageView: View {
         case .decisions(let segmentId): DecisionsPage(botId: botId, segmentId: segmentId)
         case .topic(let segmentId, let entryId):
             TopicConversationPage(botId: botId, segmentId: segmentId, entryId: entryId)
+        case .history:
+            BotHistoryBoardPage(botId: botId)
+        }
+    }
+}
+
+/// Hosts `HistorySearchView` inside the phone board sheet's `NavigationStack`
+/// (pushing archived topics and executed work items cleanly).
+private struct BotHistoryBoardPage: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openBotChat) private var openChat
+    @Environment(\.dismiss) private var dismiss
+    let botId: String
+    @State private var pushedPage: BotPage?
+
+    var body: some View {
+        if let bot = model.bot(id: botId) {
+            HistorySearchView(
+                bot: bot,
+                embeddedInNavigation: true,
+                onOpenWork: { workId in
+                    pushedPage = .workItem(workId)
+                }
+            ) { jump in
+                if jump.current {
+                    openChat?(jump.chatId)
+                    dismiss()
+                } else {
+                    let entry = jump.entryId.isEmpty ? nil : jump.entryId
+                    pushedPage = .topic(jump.segmentId, entryId: entry)
+                }
+            }
+            .navigationDestination(item: $pushedPage) { page in
+                BotPageView(botId: botId, page: page)
+                    .environment(\.rightPanelIsSubpage, true)
+            }
+        } else {
+            ContentUnavailableView(
+                "No Workspace", systemImage: "questionmark.square.dashed",
+                description: Text("It may have been deleted on another device."))
         }
     }
 }

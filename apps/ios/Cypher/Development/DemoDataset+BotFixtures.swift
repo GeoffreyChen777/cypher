@@ -69,8 +69,19 @@ extension DemoDataset {
         }
         chats += [
             hidden(
-                "chat-atlas", "Atlas", marker: atlas, at: now - 20 * minute,
+                "chat-atlas", "Sync test reliability", marker: atlas, at: now - 20 * minute,
                 preview: "I proposed four steps: find, fix, prove it on webapp's e2e suite, then open a PR."),
+            hidden(
+                "chat-atlas-topic-auth", "Auth token refresh", marker: atlas, at: now - minute,
+                preview: "Checking refresh-token rotation lock inside the isolated worktree…"),
+            hidden(
+                "chat-atlas-topic-billing", "Billing CSV rounding", marker: atlas, at: now - 22 * minute,
+                preview: "Proposed a 3-step plan to round invoice totals once at the end."),
+            hidden(
+                "chat-atlas-topic-onboarding", "Onboarding pairing rewrite",
+                marker: BotChatMarker(botId: Self.atlasId, origin: .owner, thread: .segment),
+                at: now - 2 * day,
+                preview: "Paused the ONBOARDING.md rewrite after finishing the outline."),
             hidden(
                 "chat-scout", "Scout", device: "dev-vps", marker: BotChatMarker(botId: Self.scoutId),
                 at: now - 2 * day, preview: "Paused. Resume me when the edge migration is done."),
@@ -158,8 +169,12 @@ extension DemoDataset {
         live("chat-atlas-w2", .working, started: now - 6 * minute)
         live("chat-atlas-w3", .awaitingInput, started: now - 9 * minute)
         live("chat-atlas-thread-flaky", .working, started: now - 18 * minute)
+        live("chat-atlas-topic-auth", .working, started: now - 2 * minute)
         sessions["chat-atlas"] = SessionRow(
             chatId: "chat-atlas", deviceId: "dev-mac", status: .idle, startedAt: nil, updatedAt: now - 20 * minute)
+        sessions["chat-atlas-topic-billing"] = SessionRow(
+            chatId: "chat-atlas-topic-billing", deviceId: "dev-mac", status: .idle, startedAt: nil,
+            updatedAt: now - 22 * minute)
 
         // MARK: Work
 
@@ -176,12 +191,12 @@ extension DemoDataset {
                         id: "2", title: "Rewrite ONBOARDING.md", project: "space-cypher", state: .failed,
                         note: "Stopped", startedAt: now - 2 * day - 30 * minute, endedAt: now - 2 * day),
                 ],
-                state: .stopped, chatId: "chat-atlas", toolCallId: "call-plan-docs",
+                state: .stopped, chatId: "chat-atlas-topic-onboarding", toolCallId: "call-plan-docs",
                 threadChatId: "chat-atlas-thread-docs", createdAt: now - 2 * day - hour,
                 startedAt: now - 2 * day - 50 * minute, endedAt: now - 2 * day,
                 result: "Stopped before the rewrite finished. The outline is in its session.",
                 decision: PlanDecision(approve: true, at: now - 2 * day - 52 * minute),
-                stopRequestedAt: now - 2 * day - minute),
+                stopRequestedAt: now - 2 * day - minute, lastSeenAt: now - day),
             BotWork(
                 id: "work-loro", botId: Self.atlasId, title: "Upgrade Loro to 1.6",
                 instruction: "Upgrade loro to 1.6 everywhere and make sure snapshots still load.",
@@ -199,7 +214,8 @@ extension DemoDataset {
                     Failed: loro 1.6 changes the snapshot header, and `DocDisk` can't read snapshots \
                     written by 1.5. Upgrading needs a migration step first.
                     """,
-                decision: PlanDecision(approve: true, at: now - 27 * hour - 2 * minute)),
+                decision: PlanDecision(approve: true, at: now - 27 * hour - 2 * minute),
+                lastSeenAt: now - 25 * hour),
             BotWork(
                 id: "work-notes", botId: Self.atlasId, title: "Draft the 0.9 release notes",
                 instruction: "Draft release notes for 0.9 from everything merged since 0.8.",
@@ -267,7 +283,7 @@ extension DemoDataset {
                     WorkStep(
                         id: "3", title: "Add a regression test for half-cent totals", project: "space-webapp"),
                 ],
-                state: .proposed, chatId: "chat-atlas", toolCallId: "call-plan-rounding",
+                state: .proposed, chatId: "chat-atlas-topic-billing", toolCallId: "call-plan-rounding",
                 createdAt: now - 22 * minute, proposedLevel: "workspace-write"),
         ]
 
@@ -333,7 +349,18 @@ extension DemoDataset {
                 createdAt: now - 12 * day, updatedAt: now - 3 * day,
                 lastRun: RunRecord(
                     at: now - 8 * day, endedAt: now - 8 * day + 6 * minute, outcome: .done,
-                    summary: "3 upgrades: `tokio` 1.41, `serde_json` 1.0.133, `loro` 1.6 (breaking).")),
+                    summary: "3 upgrades: `tokio` 1.41, `serde_json` 1.0.133, `loro` 1.6 (breaking)."),
+                lastSeenRunAt: now - 7 * day),
+            // Topic-scoped routine nested under `chat-atlas`'s 2-level child spine.
+            BotRoutine(
+                id: "routine-flaky-watch", botId: Self.atlasId, name: "CI flake monitor",
+                prompt: "Poll the sync CI workflow every 30 minutes and summarize any new failures in this topic.",
+                schedule: .interval(minutes: 30), enabled: true,
+                createdAt: now - 3 * hour, updatedAt: now - 30 * minute,
+                lastRun: RunRecord(
+                    at: now - 10 * minute, endedAt: now - 9 * minute, outcome: .done,
+                    summary: "3 consecutive green runs on atlas/reconnect-race."),
+                nextRunAt: now + 20 * minute, topicChatId: "chat-atlas", lastSeenRunAt: now - 8 * minute),
             BotRoutine(
                 id: "routine-scout-logs", botId: Self.scoutId, name: "Check edge deploy logs",
                 prompt: "Read the last two hours of edge deploy logs and flag errors.",
@@ -505,6 +532,7 @@ extension DemoDataset {
                 id: "act-scout-1", botId: Self.scoutId, at: now - 2 * day, kind: .routineRan,
                 text: "Skipped Check edge deploy logs: paused"))
 
+        installAtlasTopics(now: now)
         installMemory(now: now)
     }
 
@@ -916,6 +944,71 @@ extension DemoDataset {
                             isError: false, resolved: true),
                         .text(id: "t1", text: "Holding the cursor until the ack lands…"),
                     ], createdAt: now - 20_000, deviceId: "dev-mac", status: .streaming),
+            ]
+        case "chat-atlas-topic-auth":
+            return [
+                user(
+                    "auth-u1",
+                    "Investigate why WorkOS refresh tokens sometimes race when two tabs wake up at once.",
+                    at: now - 44 * minute),
+                reply(
+                    "auth-a1",
+                    [
+                        .text(
+                            id: "auth-a1-t",
+                            text:
+                                "Isolated this topic in worktree `cypher-auth-refresh` so direct edits don't collide with `Sync test reliability`. Tracing `AuthClient.refresh()` now."
+                        )
+                    ], at: now - 40 * minute),
+                user(
+                    "auth-u2",
+                    "Add a single-flight coordinator around refresh and write a concurrency test.",
+                    at: now - 3 * minute),
+                MessageEntry(
+                    id: "auth-a2", role: .assistant,
+                    parts: [
+                        .tool(
+                            id: "auth-read",
+                            call: RenderToolCall(
+                                tag: "readFile", fields: ["path": "apps/ios/Cypher/Auth/AuthSession.swift"]),
+                            isError: false, resolved: true),
+                        .text(
+                            id: "auth-a2-t",
+                            text: "Coalescing concurrent refresh requests into a single in-flight Task…"),
+                    ], createdAt: now - minute, deviceId: "dev-mac", status: .streaming),
+            ]
+        case "chat-atlas-topic-billing":
+            return [
+                user(
+                    "billing-u1",
+                    "The CSV export and the web app disagree on invoice totals again. Find out why and fix it in both places.",
+                    at: now - 28 * minute),
+                reply(
+                    "billing-a1",
+                    [
+                        tool("call-plan-rounding-billing", "propose_plan"),
+                        .text(
+                            id: "billing-a1-t",
+                            text:
+                                "The CSV export rounds each line while the web app rounds once at the invoice total. I proposed a 3-step plan (`Fix invoice rounding in CSV exports`) awaiting your approval."
+                        ),
+                    ], at: now - 22 * minute),
+            ]
+        case "chat-atlas-topic-onboarding":
+            return [
+                user(
+                    "onboard-u1",
+                    "Rewrite ONBOARDING.md for the new device pairing flow.",
+                    at: now - 2 * 86_400_000 - hour),
+                reply(
+                    "onboard-a1",
+                    [
+                        .text(
+                            id: "onboard-a1-t",
+                            text:
+                                "Drafted the pairing outline; paused the rewrite per your stop request so we can focus on sync reliability first."
+                        )
+                    ], at: now - 2 * 86_400_000),
             ]
         case "chat-atlas-w3":
             let question = "Which staging database should the e2e suite use?"
