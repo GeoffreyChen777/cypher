@@ -177,6 +177,11 @@ struct ComposerShell<Chips: View>: View {
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("composer-model-controls")
                     }
+                    // Inside safeAreaBar(.bottom), iOS 26/27 injects an
+                    // automatic 14pt top scroll content margin into ScrollViews;
+                    // zero vertical content margins and pin to 40pt so the chip
+                    // strip stays vertically aligned with attach and send.
+                    .contentMargins(.vertical, 0, for: .scrollContent)
                     .scrollClipDisabled(false)
                     .onScrollGeometryChange(for: ChipOverflow.self) { geo in
                         let x = geo.contentOffset.x + geo.contentInsets.leading
@@ -189,6 +194,7 @@ struct ComposerShell<Chips: View>: View {
                     // under the attach / send circles.
                     .mask(chipEdgeMask)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: HuggingPillMetrics.defaultHeight)
                     actionCluster
                 }
                 .padding(.top, 8)
