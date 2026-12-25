@@ -43,6 +43,113 @@ extension View {
     func sidebarCardPlate(isFocused: Bool) -> some View {
         modifier(SidebarCardPlate(isFocused: isFocused))
     }
+
+    /// Isolates `shell.isRightPanelOpen` / `shell.rightDetailTarget` focus
+    /// tracking to this card's background plate so toggling the right panel
+    /// never invalidates `WorkspaceSidebarBoard.body`.
+    func sidebarFocusedCardPlate(
+        card: WorkspaceBoardCard,
+        botId: String,
+        drawn: Set<WorkspaceBoardCard>,
+        shell: TabletShellController
+    ) -> some View {
+        modifier(SidebarFocusedCardPlate(card: card, botId: botId, drawn: drawn, shell: shell))
+    }
+
+    /// Isolates row-selection highlight & trait observation from
+    /// `WorkspaceSidebarBoard.body`.
+    func sidebarRowSelectionPlate(
+        target: RightDetailTarget?,
+        shell: TabletShellController,
+        cornerRadius: CGFloat = 8
+    ) -> some View {
+        modifier(SidebarRowSelectionPlate(target: target, shell: shell, cornerRadius: cornerRadius))
+    }
+}
+
+@MainActor
+private func isSidebarCardFocused(
+    _ card: WorkspaceBoardCard,
+    botId: String,
+    drawn: Set<WorkspaceBoardCard>,
+    shell: TabletShellController,
+    model: AppModel
+) -> Bool {
+    guard shell.isRightPanelOpen, let activeTarget = shell.rightDetailTarget, activeTarget.botId == botId else {
+        return false
+    }
+    let wanted = WorkspaceBoardCard.cardOf(
+        activeTarget,
+        threadKind: { chatId in model.chat(id: chatId)?.botThread },
+        isScopedRoutine: { id in model.data?.routine(id: id)?.scope == .topic })
+    return WorkspaceBoardCard.focusedCard(wanted: wanted, drawn: drawn) == card
+}
+
+private struct SidebarFocusedCardPlate: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let card: WorkspaceBoardCard
+    let botId: String
+    let drawn: Set<WorkspaceBoardCard>
+    let shell: TabletShellController
+
+    func body(content: Content) -> some View {
+        let isFocused = isSidebarCardFocused(card, botId: botId, drawn: drawn, shell: shell, model: model)
+        content.sidebarCardPlate(isFocused: isFocused)
+    }
+}
+
+private struct SidebarCardTitle: View {
+    @Environment(AppModel.self) private var model
+    let title: String
+    let card: WorkspaceBoardCard
+    let botId: String
+    let drawn: Set<WorkspaceBoardCard>
+    let shell: TabletShellController
+
+    var body: some View {
+        let isFocused = isSidebarCardFocused(card, botId: botId, drawn: drawn, shell: shell, model: model)
+        Text(title)
+            .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
+            .foregroundStyle(Theme.text)
+    }
+}
+
+private struct SidebarRowSelectionPlate: ViewModifier {
+    let target: RightDetailTarget?
+    let shell: TabletShellController
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        let isSelected = target != nil && shell.isRightPanelOpen && shell.rightDetailTarget == target
+        content
+            .background(
+                isSelected ? Theme.text.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+private struct SidebarSelectableRowTitle: View {
+    let text: String
+    let target: RightDetailTarget?
+    let shell: TabletShellController
+    var size: CGFloat = 12.5
+    var relativeTo: Font.TextStyle = .footnote
+    var emphasize = false
+    var unselectedColor: Color = Theme.text.opacity(0.86)
+    var fillWidth = true
+
+    var body: some View {
+        let isSelected = target != nil && shell.isRightPanelOpen && shell.rightDetailTarget == target
+        let active = isSelected || emphasize
+        Text(text)
+            .font(Theme.sans(size, weight: active ? .medium : .regular, relativeTo: relativeTo))
+            .foregroundStyle(active ? Theme.text : unselectedColor)
+            .lineLimit(1)
+            .frame(maxWidth: fillWidth ? .infinity : nil, alignment: .leading)
+    }
 }
 
 /// Left-aligned plain muted text toggle (`N more` / `Show less`) that expands
@@ -196,16 +303,6 @@ struct WorkspaceSidebarBoard: View {
         if !needRows.isEmpty { drawn.insert(.needs) }
         if !projects.isEmpty { drawn.insert(.projects) }
 
-        let activeTarget = shell.isRightPanelOpen ? shell.rightDetailTarget : nil
-        let wanted =
-            activeTarget?.botId == bot.id
-            ? WorkspaceBoardCard.cardOf(
-                activeTarget,
-                threadKind: { chatId in model.chat(id: chatId)?.botThread },
-                isScopedRoutine: { id in data.routine(id: id)?.scope == .topic })
-            : nil
-        let focusedCard = WorkspaceBoardCard.focusedCard(wanted: wanted, drawn: drawn)
-
         return VStack(spacing: 0) {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 10) {
@@ -215,19 +312,14 @@ struct WorkspaceSidebarBoard: View {
 
                     // MARK: Upper Zone — Aggregated Needs you + Open Topics & 2-level child spine
                     if !needRows.isEmpty {
-                        needsYouCard(
-                            rows: needRows,
-                            bot: bot,
-                            activeTarget: activeTarget,
-                            isFocused: focusedCard == .needs)
+                        needsYouCard(rows: needRows, bot: bot, drawn: drawn)
                     }
                     topicsCard(
                         bot: bot,
                         data: data,
                         topics: openTopicsList,
                         focusedChatId: focusedChatId,
-                        activeTarget: activeTarget,
-                        isFocused: focusedCard == .topics)
+                        drawn: drawn)
 
                     // Subtle zone boundary separating Active Topics from Workspace Base.
                     Rectangle()
@@ -237,29 +329,12 @@ struct WorkspaceSidebarBoard: View {
                         .padding(.vertical, 2)
 
                     // MARK: Lower Zone — Standing Routines, Projects, Connections, History
-                    routinesCard(
-                        bot: bot,
-                        data: data,
-                        activeTarget: activeTarget,
-                        isFocused: focusedCard == .routines)
+                    routinesCard(bot: bot, data: data, drawn: drawn)
                     if !projects.isEmpty {
-                        projectsCard(
-                            projects: projects,
-                            bot: bot,
-                            activeTarget: activeTarget,
-                            isFocused: focusedCard == .projects)
+                        projectsCard(projects: projects, bot: bot, drawn: drawn)
                     }
-                    connectionsCard(
-                        bot: bot,
-                        data: data,
-                        activeTarget: activeTarget,
-                        isFocused: focusedCard == .connections)
-                    historyCard(
-                        bot: bot,
-                        data: data,
-                        archived: archivedTopicsList,
-                        activeTarget: activeTarget,
-                        isFocused: focusedCard == .history)
+                    connectionsCard(bot: bot, data: data, drawn: drawn)
+                    historyCard(bot: bot, data: data, archived: archivedTopicsList, drawn: drawn)
                 }
                 .padding(.horizontal, 8)
                 .padding(.top, 8)
@@ -329,8 +404,7 @@ struct WorkspaceSidebarBoard: View {
     private func needsYouCard(
         rows: [BoardNeedRow],
         bot: Bot,
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
+        drawn: Set<WorkspaceBoardCard>
     ) -> some View {
         let isCollapsed = collapsed.contains(.needs)
         let isExpanded = expanded.contains("needs")
@@ -350,9 +424,8 @@ struct WorkspaceSidebarBoard: View {
                     }
                 } label: {
                     HStack(spacing: 6) {
-                        Text("Needs you")
-                            .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
-                            .foregroundStyle(Theme.text)
+                        SidebarCardTitle(
+                            title: "Needs you", card: .needs, botId: bot.id, drawn: drawn, shell: shell)
                         Text("\(rows.count)")
                             .font(Theme.sans(11.5, weight: .medium, relativeTo: .caption))
                             .monospacedDigit()
@@ -385,7 +458,7 @@ struct WorkspaceSidebarBoard: View {
             if !isCollapsed {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(slice.visible) { row in
-                        needRow(row, bot: bot, activeTarget: activeTarget)
+                        needRow(row, bot: bot)
                     }
                     if let label = slice.toggleLabel {
                         SidebarMoreRow(
@@ -400,7 +473,7 @@ struct WorkspaceSidebarBoard: View {
                 .padding(.bottom, 6)
             }
         }
-        .sidebarCardPlate(isFocused: isFocused)
+        .sidebarFocusedCardPlate(card: .needs, botId: bot.id, drawn: drawn, shell: shell)
     }
 
     /// Aggregated Needs you row with semantic glyph, muted source-Topic title
@@ -408,12 +481,10 @@ struct WorkspaceSidebarBoard: View {
     /// tapping opens detail in Right Panel (or focuses the asking topic chat).
     private func needRow(
         _ row: BoardNeedRow,
-        bot: Bot,
-        activeTarget: RightDetailTarget?
+        bot: Bot
     ) -> some View {
         let settlingPage = BotPage.settling(row.item)
         let target = settlingPage.map { RightDetailTarget.botPage(botId: bot.id, page: $0) }
-        let isSelected = target != nil && activeTarget == target
         let cornerText: String? =
             if row.waiting {
                 BoardNeedRow.waitingForDevice
@@ -434,11 +505,7 @@ struct WorkspaceSidebarBoard: View {
                 HStack(alignment: .center, spacing: Self.rowMarkGap) {
                     NeedGlyph(row: row)
                         .frame(width: Self.rowMarkWidth)
-                    Text(row.title)
-                        .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.86))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    SidebarSelectableRowTitle(text: row.title, target: target, shell: shell)
                     if let cornerText {
                         Text(cornerText)
                             .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
@@ -454,16 +521,11 @@ struct WorkspaceSidebarBoard: View {
             }
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 6)
-            .background(
-                isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .sidebarRowSelectionPlate(target: target, shell: shell)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
         .padding(.horizontal, 4)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("need-\(row.id)")
     }
 
@@ -474,8 +536,7 @@ struct WorkspaceSidebarBoard: View {
         data: any WorkspaceData,
         topics: [BotSegment],
         focusedChatId: String,
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
+        drawn: Set<WorkspaceBoardCard>
     ) -> some View {
         let isCollapsed = collapsed.contains(.topics)
         let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
@@ -494,7 +555,8 @@ struct WorkspaceSidebarBoard: View {
             cardHeader(
                 title: "Topics",
                 card: .topics,
-                isFocused: isFocused,
+                botId: bot.id,
+                drawn: drawn,
                 isCollapsed: isCollapsed,
                 identifier: "board-topics-header"
             ) {
@@ -541,15 +603,14 @@ struct WorkspaceSidebarBoard: View {
                                 children: children,
                                 isFocusedTopic: segment.chatId == focusedChatId,
                                 canArchive: !topics.isEmpty,
-                                now: now,
-                                activeTarget: activeTarget)
+                                now: now)
                         }
                     }
                     .padding(.bottom, 6)
                 }
             }
         }
-        .sidebarCardPlate(isFocused: isFocused)
+        .sidebarFocusedCardPlate(card: .topics, botId: bot.id, drawn: drawn, shell: shell)
     }
 
     @ViewBuilder
@@ -562,8 +623,7 @@ struct WorkspaceSidebarBoard: View {
         children: [TopicSpineChild],
         isFocusedTopic: Bool,
         canArchive: Bool,
-        now: Int64,
-        activeTarget: RightDetailTarget?
+        now: Int64
     ) -> some View {
         let wtLabel = worktreeChipLabel(segment.worktreePath)
         let cornerTime: String? =
@@ -645,8 +705,7 @@ struct WorkspaceSidebarBoard: View {
                                 child: child,
                                 bot: bot,
                                 data: data,
-                                now: now,
-                                activeTarget: activeTarget)
+                                now: now)
                         }
                     }
                     .padding(.leading, 8)
@@ -664,15 +723,13 @@ struct WorkspaceSidebarBoard: View {
         child: TopicSpineChild,
         bot: Bot,
         data: any WorkspaceData,
-        now: Int64,
-        activeTarget: RightDetailTarget?
+        now: Int64
     ) -> some View {
         let target: RightDetailTarget =
             switch child.kind {
             case .work: .botPage(botId: bot.id, page: .workItem(child.id))
             case .routine: .botPage(botId: bot.id, page: .routine(child.id))
             }
-        let isSelected = activeTarget == target
         let work = child.kind == .work ? data.work(id: child.id) : nil
         let routine = child.kind == .routine ? data.routine(id: child.id) : nil
         // Main-parity icon-only status: no status words or bright blue dots;
@@ -732,14 +789,14 @@ struct WorkspaceSidebarBoard: View {
             HStack(alignment: .center, spacing: 6) {
                 SpineChildMark(child: child, work: work, routine: routine)
                     .frame(width: 14)
-                Text(singleLine(child.title))
-                    .font(
-                        Theme.sans(
-                            12, weight: isSelected || showRoutineUnread ? .medium : .regular, relativeTo: .caption)
-                    )
-                    .foregroundStyle(isSelected || showRoutineUnread ? Theme.text : Theme.textMuted)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                SidebarSelectableRowTitle(
+                    text: singleLine(child.title),
+                    target: target,
+                    shell: shell,
+                    size: 12,
+                    relativeTo: .caption,
+                    emphasize: showRoutineUnread,
+                    unselectedColor: Theme.textMuted)
                 if showRoutineUnread {
                     UnreadDot()
                 }
@@ -753,15 +810,10 @@ struct WorkspaceSidebarBoard: View {
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 5)
-            .background(
-                isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .sidebarRowSelectionPlate(target: target, shell: shell, cornerRadius: 7)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-spine-\(child.kind.rawValue)-\(child.id)")
     }
 
@@ -770,8 +822,7 @@ struct WorkspaceSidebarBoard: View {
     private func routinesCard(
         bot: Bot,
         data: any WorkspaceData,
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
+        drawn: Set<WorkspaceBoardCard>
     ) -> some View {
         let isCollapsed = collapsed.contains(.routines)
         let isExpanded = expanded.contains("routines")
@@ -793,7 +844,9 @@ struct WorkspaceSidebarBoard: View {
                     emptyCardRow(
                         title: "Routines",
                         hint: "Add the first",
-                        isFocused: isFocused,
+                        card: .routines,
+                        botId: bot.id,
+                        drawn: drawn,
                         identifier: "board-routines-empty"
                     ) {
                         toggle(.botPage(botId: bot.id, page: .routineForm(routineId: nil)))
@@ -803,7 +856,8 @@ struct WorkspaceSidebarBoard: View {
                         cardHeader(
                             title: "Routines",
                             card: .routines,
-                            isFocused: isFocused,
+                            botId: bot.id,
+                            drawn: drawn,
                             isCollapsed: isCollapsed,
                             identifier: "board-routines-header"
                         ) {
@@ -825,7 +879,7 @@ struct WorkspaceSidebarBoard: View {
                         if !isCollapsed {
                             VStack(alignment: .leading, spacing: 2) {
                                 ForEach(slice.visible) { routine in
-                                    routineRow(routine, bot: bot, now: now, activeTarget: activeTarget)
+                                    routineRow(routine, bot: bot, now: now)
                                 }
                                 if let label = slice.toggleLabel {
                                     SidebarMoreRow(
@@ -842,20 +896,18 @@ struct WorkspaceSidebarBoard: View {
                     }
                 }
             }
-            .sidebarCardPlate(isFocused: isFocused)
+            .sidebarFocusedCardPlate(card: .routines, botId: bot.id, drawn: drawn, shell: shell)
         }
     }
 
     private func routineRow(
         _ routine: BotRoutine,
         bot: Bot,
-        now: Int64,
-        activeTarget: RightDetailTarget?
+        now: Int64
     ) -> some View {
         let state = BoardRoutineState(routine, now: now)
         let unread = standingRoutineIsUnread(routine)
         let target = RightDetailTarget.botPage(botId: bot.id, page: .routine(routine.id))
-        let isSelected = activeTarget == target
         let note =
             if state == .running, let run = routine.lastRun {
                 BotTime.span(now - run.at)
@@ -872,11 +924,11 @@ struct WorkspaceSidebarBoard: View {
             HStack(alignment: .center, spacing: Self.rowMarkGap) {
                 RoutineMark(routine: routine, state: state)
                     .frame(width: Self.rowMarkWidth)
-                Text(singleLine(routine.name))
-                    .font(Theme.sans(12.5, weight: isSelected || unread ? .medium : .regular, relativeTo: .footnote))
-                    .foregroundStyle(isSelected || unread ? Theme.text : Theme.text.opacity(0.86))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                SidebarSelectableRowTitle(
+                    text: singleLine(routine.name),
+                    target: target,
+                    shell: shell,
+                    emphasize: unread)
                 if unread {
                     UnreadDot()
                 }
@@ -889,11 +941,7 @@ struct WorkspaceSidebarBoard: View {
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 6)
             .opacity(state.dim ? 0.55 : 1)
-            .background(
-                isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .sidebarRowSelectionPlate(target: target, shell: shell)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
@@ -917,7 +965,6 @@ struct WorkspaceSidebarBoard: View {
                 deletingRoutine = routine
             }
         }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-routine-\(routine.id)")
     }
 
@@ -926,8 +973,7 @@ struct WorkspaceSidebarBoard: View {
     private func projectsCard(
         projects: [BoardProjectLoad],
         bot: Bot,
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
+        drawn: Set<WorkspaceBoardCard>
     ) -> some View {
         let isCollapsed = collapsed.contains(.projects)
 
@@ -935,7 +981,8 @@ struct WorkspaceSidebarBoard: View {
             cardHeader(
                 title: "Projects",
                 card: .projects,
-                isFocused: isFocused,
+                botId: bot.id,
+                drawn: drawn,
                 isCollapsed: isCollapsed,
                 identifier: "board-projects-header"
             ) {
@@ -945,24 +992,22 @@ struct WorkspaceSidebarBoard: View {
             if !isCollapsed {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(projects) { load in
-                        projectBlock(load, bot: bot, activeTarget: activeTarget)
+                        projectBlock(load, bot: bot)
                     }
                 }
                 .padding(.bottom, 6)
             }
         }
-        .sidebarCardPlate(isFocused: isFocused)
+        .sidebarFocusedCardPlate(card: .projects, botId: bot.id, drawn: drawn, shell: shell)
     }
 
     @ViewBuilder
     private func projectBlock(
         _ load: BoardProjectLoad,
-        bot: Bot,
-        activeTarget: RightDetailTarget?
+        bot: Bot
     ) -> some View {
         let space = load.space
         let projectTarget = RightDetailTarget.botPage(botId: bot.id, page: .project(space.id))
-        let projectSelected = activeTarget == projectTarget
         let sessions = ProjectLoads.workspaceSessions(botId: bot.id, chats: model.allChats, spaceId: space.id)
         let key = "project-\(space.id)"
         let isExpanded = expanded.contains(key)
@@ -989,20 +1034,15 @@ struct WorkspaceSidebarBoard: View {
             }
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 6)
-            .background(
-                projectSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .sidebarRowSelectionPlate(target: projectTarget, shell: shell)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
         .padding(.horizontal, 4)
-        .accessibilityAddTraits(projectSelected ? .isSelected : [])
         .accessibilityIdentifier("board-project-\(space.id)")
 
         ForEach(slice.visible) { chat in
-            workspaceSessionRow(chat, bot: bot, activeTarget: activeTarget)
+            workspaceSessionRow(chat, bot: bot)
         }
 
         if let label = slice.toggleLabel {
@@ -1018,11 +1058,9 @@ struct WorkspaceSidebarBoard: View {
 
     private func workspaceSessionRow(
         _ chat: Chat,
-        bot: Bot,
-        activeTarget: RightDetailTarget?
+        bot: Bot
     ) -> some View {
         let target = RightDetailTarget.session(chatId: chat.id, botId: bot.id)
-        let isSelected = activeTarget == target
         let indicator = model.indicator(for: chat)
         let title = singleLine(plainMarkdown(chat.displayTitle))
 
@@ -1032,11 +1070,11 @@ struct WorkspaceSidebarBoard: View {
             HStack(alignment: .center, spacing: Self.rowMarkGap) {
                 workspaceSessionMark(indicator)
                     .frame(width: Self.rowMarkWidth)
-                Text(title)
-                    .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                    .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.84))
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                SidebarSelectableRowTitle(
+                    text: title,
+                    target: target,
+                    shell: shell,
+                    unselectedColor: Theme.text.opacity(0.84))
                 Text(relativeTime(chat.lastMessageAt ?? chat.createdAt))
                     .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
                     .foregroundStyle(Theme.textFaint)
@@ -1045,11 +1083,7 @@ struct WorkspaceSidebarBoard: View {
             }
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 5.5)
-            .background(
-                isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .sidebarRowSelectionPlate(target: target, shell: shell)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
@@ -1063,7 +1097,6 @@ struct WorkspaceSidebarBoard: View {
             Divider()
             Button("Delete…", systemImage: "trash", role: .destructive) { sessionActions.delete(chat) }
         }
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-session-\(chat.id)")
     }
 
@@ -1094,8 +1127,7 @@ struct WorkspaceSidebarBoard: View {
     private func connectionsCard(
         bot: Bot,
         data: any WorkspaceData,
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
+        drawn: Set<WorkspaceBoardCard>
     ) -> some View {
         let isCollapsed = collapsed.contains(.connections)
         let isExpanded = expanded.contains("connections")
@@ -1114,7 +1146,9 @@ struct WorkspaceSidebarBoard: View {
                 emptyCardRow(
                     title: "Connections",
                     hint: "Connect a workspace",
-                    isFocused: isFocused,
+                    card: .connections,
+                    botId: bot.id,
+                    drawn: drawn,
                     identifier: "board-connections"
                 ) {
                     toggle(.botPage(botId: bot.id, page: .connect))
@@ -1124,7 +1158,8 @@ struct WorkspaceSidebarBoard: View {
                     cardHeader(
                         title: "Connections",
                         card: .connections,
-                        isFocused: isFocused,
+                        botId: bot.id,
+                        drawn: drawn,
                         isCollapsed: isCollapsed,
                         identifier: "board-connections-header"
                     ) {
@@ -1146,7 +1181,7 @@ struct WorkspaceSidebarBoard: View {
                     if !isCollapsed {
                         LazyVStack(alignment: .leading, spacing: 2) {
                             ForEach(slice.visible) { row in
-                                connectionRow(row, bot: bot, activeTarget: activeTarget)
+                                connectionRow(row, bot: bot)
                             }
                             if let label = slice.toggleLabel {
                                 SidebarMoreRow(
@@ -1159,7 +1194,6 @@ struct WorkspaceSidebarBoard: View {
                             }
                             if let soonest = invites.map(\.expiresAt).min() {
                                 let inviteTarget = RightDetailTarget.botPage(botId: bot.id, page: .connect)
-                                let inviteSelected = activeTarget == inviteTarget
                                 Button {
                                     toggle(inviteTarget)
                                 } label: {
@@ -1168,15 +1202,10 @@ struct WorkspaceSidebarBoard: View {
                                             .font(.system(size: 12, weight: .medium))
                                             .foregroundStyle(Theme.textMuted)
                                             .frame(width: Self.rowMarkWidth)
-                                        Text(invites.count == 1 ? "Invite open" : "\(invites.count) invites open")
-                                            .font(
-                                                Theme.sans(
-                                                    12.5, weight: inviteSelected ? .medium : .regular,
-                                                    relativeTo: .footnote)
-                                            )
-                                            .foregroundStyle(Theme.text.opacity(0.86))
-                                            .lineLimit(1)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                        SidebarSelectableRowTitle(
+                                            text: invites.count == 1 ? "Invite open" : "\(invites.count) invites open",
+                                            target: inviteTarget,
+                                            shell: shell)
                                         Text(inviteLeft(soonest))
                                             .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
                                             .foregroundStyle(Theme.textFaint)
@@ -1185,11 +1214,7 @@ struct WorkspaceSidebarBoard: View {
                                     }
                                     .padding(.horizontal, Self.rowHorizontalPad)
                                     .padding(.vertical, 6)
-                                    .background(
-                                        inviteSelected ? Theme.text.opacity(0.08) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                    .sidebarRowSelectionPlate(target: inviteTarget, shell: shell)
                                 }
                                 .buttonStyle(.plain)
                                 .hoverEffect(.highlight)
@@ -1202,17 +1227,15 @@ struct WorkspaceSidebarBoard: View {
                 }
             }
         }
-        .sidebarCardPlate(isFocused: isFocused)
+        .sidebarFocusedCardPlate(card: .connections, botId: bot.id, drawn: drawn, shell: shell)
     }
 
     private func connectionRow(
         _ row: BoardConnectionRow,
-        bot: Bot,
-        activeTarget: RightDetailTarget?
+        bot: Bot
     ) -> some View {
         let connection = row.connection
         let target = RightDetailTarget.botPage(botId: bot.id, page: .connection(connection.id))
-        let isSelected = activeTarget == target
         let (who, theirs) = connection.peer.names
 
         return Button {
@@ -1235,9 +1258,7 @@ struct WorkspaceSidebarBoard: View {
                 .frame(width: Self.rowMarkWidth)
 
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(who)
-                        .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.86))
+                    SidebarSelectableRowTitle(text: who, target: target, shell: shell, fillWidth: false)
                         .layoutPriority(1)
                     if let theirs {
                         Text("· \(theirs)")
@@ -1259,16 +1280,11 @@ struct WorkspaceSidebarBoard: View {
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 6)
             .opacity([.off, .leaving].contains(row.standing) ? 0.55 : 1)
-            .background(
-                isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .sidebarRowSelectionPlate(target: target, shell: shell)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
         .padding(.horizontal, 4)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-connection-\(connection.id)")
     }
 
@@ -1278,8 +1294,7 @@ struct WorkspaceSidebarBoard: View {
         bot: Bot,
         data: any WorkspaceData,
         archived: [BotSegment],
-        activeTarget: RightDetailTarget?,
-        isFocused: Bool
+        drawn: Set<WorkspaceBoardCard>
     ) -> some View {
         let isCollapsed = collapsed.contains(.history)
         let isExpanded = expanded.contains("history")
@@ -1293,7 +1308,8 @@ struct WorkspaceSidebarBoard: View {
             cardHeader(
                 title: "History",
                 card: .history,
-                isFocused: isFocused,
+                botId: bot.id,
+                drawn: drawn,
                 isCollapsed: isCollapsed,
                 identifier: "board-history-header"
             ) {
@@ -1336,7 +1352,7 @@ struct WorkspaceSidebarBoard: View {
                         .padding(.horizontal, 4)
                     } else {
                         ForEach(slice.visible) { segment in
-                            archivedTopicRow(segment, bot: bot, data: data, activeTarget: activeTarget)
+                            archivedTopicRow(segment, bot: bot, data: data)
                         }
                         if let label = slice.toggleLabel {
                             SidebarMoreRow(
@@ -1352,17 +1368,15 @@ struct WorkspaceSidebarBoard: View {
                 .padding(.bottom, 6)
             }
         }
-        .sidebarCardPlate(isFocused: isFocused)
+        .sidebarFocusedCardPlate(card: .history, botId: bot.id, drawn: drawn, shell: shell)
     }
 
     private func archivedTopicRow(
         _ segment: BotSegment,
         bot: Bot,
-        data: any WorkspaceData,
-        activeTarget: RightDetailTarget?
+        data: any WorkspaceData
     ) -> some View {
         let target = RightDetailTarget.botPage(botId: bot.id, page: .topic(segment.id, entryId: nil))
-        let isSelected = activeTarget == target
         let works = data.executedWorks(in: segment.chatId)
         let dateLabel = TopicDates.card(at: segment.closedAt ?? segment.lastAt ?? segment.openedAt, now: nowMs())
 
@@ -1375,11 +1389,11 @@ struct WorkspaceSidebarBoard: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(Theme.textFaint)
                         .frame(width: Self.rowMarkWidth)
-                    Text(singleLine(segment.cardTitle))
-                        .font(Theme.sans(12.5, weight: isSelected ? .medium : .regular, relativeTo: .footnote))
-                        .foregroundStyle(isSelected ? Theme.text : Theme.text.opacity(0.82))
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    SidebarSelectableRowTitle(
+                        text: singleLine(segment.cardTitle),
+                        target: target,
+                        shell: shell,
+                        unselectedColor: Theme.text.opacity(0.82))
                     if !dateLabel.isEmpty {
                         Text(dateLabel)
                             .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
@@ -1397,16 +1411,11 @@ struct WorkspaceSidebarBoard: View {
             }
             .padding(.horizontal, Self.rowHorizontalPad)
             .padding(.vertical, 5.5)
-            .background(
-                isSelected ? Theme.text.opacity(0.08) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .sidebarRowSelectionPlate(target: target, shell: shell)
         }
         .buttonStyle(.plain)
         .hoverEffect(.highlight)
         .padding(.horizontal, 4)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("board-history-topic-\(segment.id)")
     }
 
@@ -1417,15 +1426,15 @@ struct WorkspaceSidebarBoard: View {
     private func emptyCardRow(
         title: String,
         hint: String,
-        isFocused: Bool,
+        card: WorkspaceBoardCard,
+        botId: String,
+        drawn: Set<WorkspaceBoardCard>,
         identifier: String,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
             HStack(spacing: 7) {
-                Text(title)
-                    .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
-                    .foregroundStyle(Theme.text)
+                SidebarCardTitle(title: title, card: card, botId: botId, drawn: drawn, shell: shell)
                 Text(hint)
                     .font(Theme.sans(11.5, relativeTo: .caption))
                     .foregroundStyle(Theme.textMuted.opacity(0.6))
@@ -1444,7 +1453,8 @@ struct WorkspaceSidebarBoard: View {
     private func cardHeader<Accessory: View>(
         title: String,
         card: WorkspaceBoardCard,
-        isFocused: Bool,
+        botId: String,
+        drawn: Set<WorkspaceBoardCard>,
         isCollapsed: Bool,
         canCollapse: Bool = true,
         identifier: String,
@@ -1460,9 +1470,7 @@ struct WorkspaceSidebarBoard: View {
                 }
             } label: {
                 HStack(spacing: 5) {
-                    Text(title)
-                        .font(Theme.sans(12.5, weight: isFocused ? .semibold : .medium, relativeTo: .footnote))
-                        .foregroundStyle(Theme.text)
+                    SidebarCardTitle(title: title, card: card, botId: botId, drawn: drawn, shell: shell)
                     if canCollapse, isCollapsed {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9.5, weight: .semibold))

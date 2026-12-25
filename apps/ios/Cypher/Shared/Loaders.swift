@@ -37,6 +37,7 @@ struct WorkingSpinner: View {
     var cellSize: CGFloat = 2.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
+    @Environment(\.panelSpinnerPauseGate) private var panelSpinnerPauseGate
 
     private static let distances: [[Double]] = (0..<3).map { row in
         (0..<3).map { col in
@@ -49,7 +50,7 @@ struct WorkingSpinner: View {
     var body: some View {
         let gap = cellSize * 0.8
         let side = cellSize * 3 + gap * 2
-        let paused = reduceMotion || pauseSpinnerAnimations
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
             Canvas { context, _ in
@@ -78,6 +79,7 @@ struct MiniSpinner: View {
     var cellSize: CGFloat = 2.0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
+    @Environment(\.panelSpinnerPauseGate) private var panelSpinnerPauseGate
 
     // Perimeter phase offsets for a 2-wide × 3-tall grid, clockwise.
     private static let phases: [[Double]] = [
@@ -90,7 +92,7 @@ struct MiniSpinner: View {
         let gap = cellSize * 0.8
         let width = cellSize * 2 + gap
         let height = cellSize * 3 + gap * 2
-        let paused = reduceMotion || pauseSpinnerAnimations
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
             Canvas { context, _ in
@@ -117,11 +119,12 @@ struct CypherPulse: View {
     var cellSize: CGFloat = 6
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
+    @Environment(\.panelSpinnerPauseGate) private var panelSpinnerPauseGate
 
     var body: some View {
         let gap = cellSize / 2
         let width = cellSize * 5 + gap * 4
-        let paused = reduceMotion || pauseSpinnerAnimations
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, _ in

@@ -360,12 +360,26 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
     /// when `canvasWidth` snaps on panel toggles.
     let canvasCenterShift: CGFloat
     let leftOffsetX: CGFloat
+    /// Horizontal GPU translation for the persistent Right Detail Panel: `0`
+    /// when visible at its trailing inset, or pushed cleanly past the trailing
+    /// clip edge when hidden.
+    let rightOffsetX: CGFloat
     let isLeftDocked: Bool
     let isLeftVisible: Bool
     let isLeftDrawer: Bool
+    let isRightDocked: Bool
     let isRightVisible: Bool
     let isRightDrawer: Bool
     let showsScrim: Bool
+
+    /// 1pt trailing clearance on iPhone Duo when the right panel is not docked
+    /// beside the canvas, keeping the canvas's trailing edge strictly inside
+    /// `containerWidth` so UIKit never transiently attaches Duo's 84pt Vertical
+    /// Bar safe area. Staying constant across `.portraitOverlay` drawer toggles
+    /// avoids a needless 1pt width reflow.
+    func railClearance(hasVerticalRail: Bool) -> CGFloat {
+        (hasVerticalRail && !isRightDocked) ? 1 : 0
+    }
 
     static func resolve(
         containerSize: CGSize,
@@ -395,7 +409,11 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
         let dockedRightSlot = isRightDocked ? (rightCanvasGap + rightWidth + rightTrailingInset) : 0
         let canvasWidth = max(0, width - dockedLeftSlot - dockedRightSlot)
         let canvasCenterShift = (dockedLeftSlot - dockedRightSlot) / 2
-        let leftOffsetX = isLeftVisible ? inset : -(leftWidth + inset + max(0, leadingOcclusion) + 24)
+        // Keep offscreen panels far enough past the viewport edge to clear the
+        // 14pt elevation shadow spread (~28pt) even before opacity culling runs.
+        let offscreenMargin: CGFloat = 44
+        let leftOffsetX = isLeftVisible ? inset : -(leftWidth + inset + max(0, leadingOcclusion) + offscreenMargin)
+        let rightOffsetX = isRightVisible ? 0 : (rightWidth + rightTrailingInset + offscreenMargin)
 
         return TabletShellLayoutMetrics(
             containerWidth: width,
@@ -408,9 +426,11 @@ struct TabletShellLayoutMetrics: Equatable, Sendable {
             canvasOffsetX: dockedLeftSlot,
             canvasCenterShift: canvasCenterShift,
             leftOffsetX: leftOffsetX,
+            rightOffsetX: rightOffsetX,
             isLeftDocked: isLeftDocked,
             isLeftVisible: isLeftVisible,
             isLeftDrawer: isLeftDrawer,
+            isRightDocked: isRightDocked,
             isRightVisible: isRightVisible,
             isRightDrawer: isRightDrawer,
             showsScrim: isLeftDrawer || isRightDrawer)

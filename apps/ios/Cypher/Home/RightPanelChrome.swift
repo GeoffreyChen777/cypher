@@ -20,6 +20,10 @@ extension EnvironmentValues {
     /// True when the current screen was pushed onto a right-panel `NavigationStack`
     /// sub-drill so `RightPanelHeader` displays a quiet leading back chevron.
     @Entry var rightPanelIsSubpage = false
+    /// True while the enclosing persistent Right Detail Panel is onscreen so
+    /// keyboard shortcuts (like Escape to close) never fire while it is tucked
+    /// offscreen in its warm hidden cache.
+    @Entry var rightPanelInteractive = true
 }
 
 extension View {
@@ -62,6 +66,7 @@ struct RightPanelHeader<Leading: View, Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
 
     @Environment(\.displayScale) private var displayScale
+    @Environment(\.rightPanelInteractive) private var rightPanelInteractive
 
     static var minHeight: CGFloat { TabletCanvasHeader<EmptyView, EmptyView>.minHeight }
 
@@ -94,7 +99,7 @@ struct RightPanelHeader<Leading: View, Trailing: View>: View {
                             symbolSize: 12.5,
                             action: onClose
                         )
-                        .keyboardShortcut(.cancelAction)
+                        .modifier(RightPanelOptionalCancelShortcut(enabled: rightPanelInteractive))
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -326,6 +331,18 @@ struct RightPanelMenuButton<MenuContent: View>: View {
         .hoverEffect(.highlight)
         .accessibilityLabel(label)
         .modifier(RightPanelOptionalIdentifier(identifier: identifier))
+    }
+}
+
+private struct RightPanelOptionalCancelShortcut: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.keyboardShortcut(.cancelAction)
+        } else {
+            content
+        }
     }
 }
 

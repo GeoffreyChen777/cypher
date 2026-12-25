@@ -392,6 +392,23 @@ struct ProseRowView: View {
 
 // MARK: - Tool group (transcript.rs render_tool_group)
 
+/// Per-row memo for `ToolGroupView`'s summary header so width reflows and
+/// scroll realization passes do not re-scan `ToolCatalogue` on unchanged groups.
+private final class ToolSummaryMemo {
+    private var cachedTools: [ToolItem]?
+    private var cachedBundle: ToolGroupSummaryBundle?
+
+    func resolve(for tools: [ToolItem]) -> ToolGroupSummaryBundle {
+        if let cachedBundle, cachedTools == tools {
+            return cachedBundle
+        }
+        let bundle = toolGroupSummaryBundle(tools)
+        cachedTools = tools
+        cachedBundle = bundle
+        return bundle
+    }
+}
+
 struct ToolGroupView: View {
     let tools: [ToolItem]
     let open: Bool
@@ -410,6 +427,7 @@ struct ToolGroupView: View {
     let toggleChip: (String) -> Void
     var toggleOverflow: () -> Void = {}
     let toggle: () -> Void
+    @State private var summaryMemo = ToolSummaryMemo()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -437,10 +455,11 @@ struct ToolGroupView: View {
     }
 
     private var header: some View {
-        SummaryHeaderToggle(
+        let bundle = summaryMemo.resolve(for: tools)
+        return SummaryHeaderToggle(
             open: open,
-            summary: toolGroupSummary(tools),
-            items: toolGroupSummaryItems(tools),
+            summary: bundle.summary,
+            items: bundle.items,
             identifier: "tool-group-toggle",
             toggle: toggle)
     }
@@ -681,15 +700,21 @@ struct SummaryHeaderToggle: View {
 /// `+N` at narrow widths without wrapping or clipping mid-number.
 struct SummaryHeaderStrip: View {
     let items: [ToolSummaryItem]
-    @State private var availableWidth: CGFloat?
+    /// Cached visible capsule count. Storing the discrete `fitCount` instead of
+    /// raw container width avoids invalidating every tool-group row on docked
+    /// panel width changes unless a row actually crosses a `+N` fold threshold.
+    @State private var fittedCount: Int?
 
     /// Compact iPhone portrait strip width fallback before first layout
     /// measurement (375pt screen - 32pt row padding - 18pt chevron - 8pt gap).
     private static let fallbackWidth: CGFloat = 317
 
     var body: some View {
-        let width = availableWidth ?? Self.fallbackWidth
-        let shown = SummaryHeaderMetrics.fitCount(items, availableWidth: width)
+        let defaultShown =
+            items.count <= 1
+            ? items.count
+            : SummaryHeaderMetrics.fitCount(items, availableWidth: Self.fallbackWidth)
+        let shown = items.count <= 1 ? items.count : min(items.count, fittedCount ?? defaultShown)
         let visible = Array(items.prefix(shown))
         let hidden = items.count - shown
 
@@ -720,11 +745,13 @@ struct SummaryHeaderStrip: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .clipped()
-        .onGeometryChange(for: CGFloat.self) {
-            $0.size.width
-        } action: { newWidth in
-            if newWidth > 0, abs((availableWidth ?? 0) - newWidth) > 0.5 {
-                availableWidth = newWidth
+        .onGeometryChange(for: Int.self) { proxy in
+            guard items.count > 1, proxy.size.width > 0 else { return items.count }
+            return SummaryHeaderMetrics.fitCount(items, availableWidth: proxy.size.width)
+        } action: { nextShown in
+            guard items.count > 1 else { return }
+            if fittedCount != nextShown {
+                fittedCount = nextShown
             }
         }
     }
