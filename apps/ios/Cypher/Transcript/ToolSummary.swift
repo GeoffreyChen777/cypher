@@ -152,41 +152,20 @@ private func capitalizeJoined(_ segments: [String]) -> String {
     return first.uppercased() + joined.dropFirst()
 }
 
-/// "Ran 3 commands · edited 2 files · 1 failed" (transcript.rs
-/// tool_group_summary). A work run counts its thoughts before any failures,
-/// then permission outcomes by protocol/vectors/tool-summary-v1.json
-/// (cypher-proto `run_summary`).
-func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
-    let counts = toolGroupCounts(tools)
-    var segments = ToolCatalogue.shared.segments(counts)
-    if thoughts > 0 { segments.append(thoughts == 1 ? "1 thought" : "\(thoughts) thoughts") }
-    // A call permission control held back is not a failure; outcomes count
-    // on their own, in the table's order.
-    let failed = tools.filter { $0.isError && !$0.held }.count
-    if failed > 0 { segments.append("\(failed) failed") }
-    for row in ToolSummary.outcomes {
-        let count = tools.filter {
-            $0.permission?.outcome == row.outcome || (row.blockedFirst == true && $0.blockedFirst)
-        }.count
-        if count > 0 { segments.append("\(count) \(row.words)") }
-    }
-    if segments.isEmpty { segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools") }
-    return capitalizeJoined(segments)
+/// Combined summary sentence and structured capsule items computed in a single
+/// pass over `[ToolItem]` so callers (and memo caches) never run duplicate
+/// `ToolCatalogue` counts or outcome scans.
+struct ToolGroupSummaryBundle: Equatable, Sendable {
+    let summary: String
+    let items: [ToolSummaryItem]
 }
 
-/// Structured capsule items for a run or tool-group summary header
-/// (`protocol/vectors/tool-summary-v1.json`, cypher-proto `run_summary_items`),
-/// preserving exact counting semantics:
-///
-/// 1. Counted tool groups merge by canonical icon and collapse into one `.tools`
-///    cluster capsule carrying up to `summaryClusterMaxIcons` top icons (count
-///    desc, tie-broken by first-seen catalogue order) and the total counted calls.
-/// 2. Followed by individual `.thought`, `.failed`, and outcome capsules when
-///    non-zero.
-/// 3. Falls back to `.tools` (`icons.fallback`, `"{n} tools"`) only when empty.
-func toolGroupSummaryItems(_ tools: [ToolItem], thoughts: Int = 0) -> [ToolSummaryItem] {
+/// Computes both `toolGroupSummary` and `toolGroupSummaryItems` in a single
+/// pass over `tools` while preserving exact vector semantics.
+func toolGroupSummaryBundle(_ tools: [ToolItem], thoughts: Int = 0) -> ToolGroupSummaryBundle {
     let catalogue = ToolCatalogue.shared
     let counts = toolGroupCounts(tools)
+    let groupSegments = catalogue.segments(counts)
 
     // Aggregate counted tool groups by canonical icon id so groups sharing an
     // icon sum before top-K ranking.
@@ -202,46 +181,75 @@ func toolGroupSummaryItems(_ tools: [ToolItem], thoughts: Int = 0) -> [ToolSumma
         }
     }
 
+    var segments = groupSegments
     var items: [ToolSummaryItem] = []
+
     if totalTools > 0 {
         iconBuckets.sort { a, b in
             if a.count != b.count { return a.count > b.count }
             return a.firstIx < b.firstIx
         }
         let topIcons = iconBuckets.prefix(summaryClusterMaxIcons).map(\.icon)
-        let label = capitalizeJoined(catalogue.segments(counts))
+        let label = capitalizeJoined(groupSegments)
         items.append(
             ToolSummaryItem(kind: .tools, icons: topIcons, count: totalTools, label: label))
     }
+
     if thoughts > 0 {
+        let label = thoughts == 1 ? "1 thought" : "\(thoughts) thoughts"
+        segments.append(label)
         items.append(
             ToolSummaryItem(
                 kind: .thought,
                 icons: [ToolSummary.icons.thought],
                 count: thoughts,
-                label: thoughts == 1 ? "1 thought" : "\(thoughts) thoughts"))
+                label: label))
     }
-    let failed = tools.filter { $0.isError && !$0.held }.count
+
+    // Single pass for failure + permission outcome counts.
+    var failed = 0
+    var outcomeCounts = [Int](repeating: 0, count: ToolSummary.outcomes.count)
+    let outcomes = ToolSummary.outcomes
+    for tool in tools {
+        if tool.isError && !tool.held {
+            failed += 1
+        }
+        let outcome = tool.permission?.outcome
+        let blockedFirst = tool.blockedFirst
+        for (ix, row) in outcomes.enumerated() {
+            if outcome == row.outcome || (row.blockedFirst == true && blockedFirst) {
+                outcomeCounts[ix] += 1
+            }
+        }
+    }
+
     if failed > 0 {
+        let label = "\(failed) failed"
+        segments.append(label)
         items.append(
             ToolSummaryItem(
                 kind: .failed,
                 icons: [ToolSummary.icons.failed],
                 count: failed,
-                label: "\(failed) failed"))
+                label: label))
     }
-    for row in ToolSummary.outcomes {
-        let count = tools.filter {
-            $0.permission?.outcome == row.outcome || (row.blockedFirst == true && $0.blockedFirst)
-        }.count
+
+    for (ix, row) in outcomes.enumerated() {
+        let count = outcomeCounts[ix]
         if count > 0 {
+            let label = "\(count) \(row.words)"
+            segments.append(label)
             items.append(
                 ToolSummaryItem(
                     kind: .fromOutcome(row.outcome),
                     icons: [row.icon],
                     count: count,
-                    label: "\(count) \(row.words)"))
+                    label: label))
         }
+    }
+
+    if segments.isEmpty {
+        segments.append(tools.count == 1 ? "1 tool" : "\(tools.count) tools")
     }
     if items.isEmpty {
         items.append(
@@ -251,5 +259,28 @@ func toolGroupSummaryItems(_ tools: [ToolItem], thoughts: Int = 0) -> [ToolSumma
                 count: tools.count,
                 label: tools.count == 1 ? "1 tool" : "\(tools.count) tools"))
     }
-    return items
+
+    return ToolGroupSummaryBundle(summary: capitalizeJoined(segments), items: items)
+}
+
+/// "Ran 3 commands · edited 2 files · 1 failed" (transcript.rs
+/// tool_group_summary). A work run counts its thoughts before any failures,
+/// then permission outcomes by protocol/vectors/tool-summary-v1.json
+/// (cypher-proto `run_summary`).
+func toolGroupSummary(_ tools: [ToolItem], thoughts: Int = 0) -> String {
+    toolGroupSummaryBundle(tools, thoughts: thoughts).summary
+}
+
+/// Structured capsule items for a run or tool-group summary header
+/// (`protocol/vectors/tool-summary-v1.json`, cypher-proto `run_summary_items`),
+/// preserving exact counting semantics:
+///
+/// 1. Counted tool groups merge by canonical icon and collapse into one `.tools`
+///    cluster capsule carrying up to `summaryClusterMaxIcons` top icons (count
+///    desc, tie-broken by first-seen catalogue order) and the total counted calls.
+/// 2. Followed by individual `.thought`, `.failed`, and outcome capsules when
+///    non-zero.
+/// 3. Falls back to `.tools` (`icons.fallback`, `"{n} tools"`) only when empty.
+func toolGroupSummaryItems(_ tools: [ToolItem], thoughts: Int = 0) -> [ToolSummaryItem] {
+    toolGroupSummaryBundle(tools, thoughts: thoughts).items
 }

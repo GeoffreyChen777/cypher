@@ -719,7 +719,11 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(duoResting.leftOffsetX, 10)
         XCTAssertTrue(duoResting.isLeftDocked)
         XCTAssertTrue(duoResting.isLeftVisible)
+        XCTAssertFalse(duoResting.isRightDocked)
         XCTAssertFalse(duoResting.isRightVisible)
+        XCTAssertGreaterThanOrEqual(duoResting.rightOffsetX, duoResting.rightWidth + duoResting.rightTrailingInset + 40)
+        XCTAssertEqual(duoResting.railClearance(hasVerticalRail: true), 1)
+        XCTAssertEqual(duoResting.railClearance(hasVerticalRail: false), 0)
         XCTAssertFalse(duoResting.showsScrim)
 
         // Opening right panel auto-tucks left sidebar and aligns right edge to Duo hinge.
@@ -733,9 +737,12 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertEqual(duoRightOpen.canvasOffsetX, 0)
         XCTAssertEqual(duoRightOpen.rightWidth, 380)
         XCTAssertEqual(duoRightOpen.rightTrailingInset, 4)
+        XCTAssertEqual(duoRightOpen.rightOffsetX, 0)
         XCTAssertFalse(duoRightOpen.isLeftVisible)
         XCTAssertLessThan(duoRightOpen.leftOffsetX, -300)
+        XCTAssertTrue(duoRightOpen.isRightDocked)
         XCTAssertTrue(duoRightOpen.isRightVisible)
+        XCTAssertEqual(duoRightOpen.railClearance(hasVerticalRail: true), 0)
         XCTAssertFalse(duoRightOpen.showsScrim)
 
         // Opening left drawer over docked right panel does not shift or resize canvas.
@@ -841,31 +848,35 @@ final class AdaptiveShellTests: XCTestCase {
         XCTAssertTrue(rightInvalidated.withLock { $0 })
     }
 
-    func testHorizontalSlideEffectInterpolatesAnimatableDataAndTranslatesX() {
-        var effect = HorizontalSlideEffect(x: 10)
-        XCTAssertEqual(effect.animatableData, 10)
-        effect.animatableData = -155
-        XCTAssertEqual(effect.x, -155)
-        let transform = effect.effectValue(size: CGSize(width: 286, height: 800))
-        XCTAssertTrue(transform.isAffine)
-        XCTAssertEqual(transform.m31, -155)
-        XCTAssertEqual(transform.m32, 0)
+    func testPortraitOverlayDrawersKeepRailClearanceConstantAndSlideRightPanelOffscreen() {
+        var portrait = AdaptiveShellState(usableWidth: 669)
+        let resting = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            layout: portrait,
+            hasRightPanelContent: false,
+            hasVerticalRail: true)
+        XCTAssertEqual(resting.canvasWidth, 669)
+        XCTAssertEqual(resting.railClearance(hasVerticalRail: true), 1)
+        XCTAssertFalse(resting.isRightDocked)
+        XCTAssertGreaterThan(resting.rightOffsetX, resting.rightWidth)
+
+        // Opening the right drawer in .portraitOverlay must NOT dock or change
+        // railClearance (avoiding a needless 1pt canvas width reflow).
+        portrait.setRightPanelOpen(true)
+        let rightDrawer = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            layout: portrait,
+            hasRightPanelContent: true,
+            hasVerticalRail: true)
+        XCTAssertEqual(rightDrawer.canvasWidth, 669)
+        XCTAssertEqual(rightDrawer.railClearance(hasVerticalRail: true), 1)
+        XCTAssertFalse(rightDrawer.isRightDocked)
+        XCTAssertTrue(rightDrawer.isRightDrawer)
+        XCTAssertTrue(rightDrawer.isRightVisible)
+        XCTAssertEqual(rightDrawer.rightOffsetX, 0)
     }
 
-    func testCanvasCenterGlideEffectInterpolatesDeltaToIdentityAtRest() {
-        var glide = CanvasCenterGlideEffect(animatedCenter: 0, targetCenter: 150)
-        XCTAssertEqual(glide.visualDelta, -150)
-        let start = glide.effectValue(size: CGSize(width: 566, height: 655))
-        XCTAssertTrue(start.isAffine)
-        XCTAssertEqual(start.m31, -150)
-        XCTAssertEqual(start.m32, 0)
-
-        glide.animatableData = 75
-        XCTAssertEqual(glide.visualDelta, -75)
-        XCTAssertEqual(glide.effectValue(size: CGSize(width: 566, height: 655)).m31, -75)
-
-        glide.animatableData = 150
-        XCTAssertEqual(glide.visualDelta, 0)
-        XCTAssertEqual(glide.effectValue(size: CGSize(width: 566, height: 655)).m31, 0)
+    func testPanelSettleDelayOutlastsSpringDecelerationTail() {
+        XCTAssertGreaterThanOrEqual(TabletGlassPanelStyle.panelSettleDelay, .milliseconds(550))
     }
 }

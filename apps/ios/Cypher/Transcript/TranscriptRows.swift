@@ -518,8 +518,9 @@ enum TranscriptRowBuilder {
                 // A thought that gains its first tool call redraws as a chip.
                 rows[ix].version ^= 1 << 61
             }
-            let summary = toolGroupSummary(tools, thoughts: thoughts)
-            let items = toolGroupSummaryItems(tools, thoughts: thoughts)
+            let bundle = toolGroupSummaryBundle(tools, thoughts: thoughts)
+            let summary = bundle.summary
+            let items = bundle.items
             let count = rows.count - start
             var versionHash = fnv1a(summary) ^ UInt64(count)
             for item in items {

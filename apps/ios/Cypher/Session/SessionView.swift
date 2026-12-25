@@ -11,6 +11,72 @@
 
 import SwiftUI
 
+/// Isolated geometry carrier for `SessionView` so horizontal width changes
+/// (such as toggling a docked tablet/Duo sidebar) never invalidate
+/// `SessionView.body`, `topicLead(chat)`, `TranscriptView.body`, or
+/// `ComposerView`. Only leaf views that actually depend on width/height read
+/// their specific stored properties.
+@MainActor
+@Observable
+private final class SessionLayoutMetrics {
+    private(set) var width: CGFloat = 0
+    private(set) var height: CGFloat = 0
+    private(set) var trailingSafeArea: CGFloat = 0
+    private(set) var showTabletQuickButtons = true
+
+    func update(width nextWidth: CGFloat, height nextHeight: CGFloat, trailingSafeArea nextTrailing: CGFloat) {
+        if abs(width - nextWidth) > 0.5 {
+            width = nextWidth
+            let nextShow = nextWidth == 0 || nextWidth >= 540
+            if showTabletQuickButtons != nextShow {
+                showTabletQuickButtons = nextShow
+            }
+        }
+        if abs(height - nextHeight) > 0.5 {
+            height = nextHeight
+        }
+        if abs(trailingSafeArea - nextTrailing) > 0.5 {
+            trailingSafeArea = nextTrailing
+        }
+    }
+}
+
+/// Leaf wrapper isolating `layoutMetrics.showTabletQuickButtons` from
+/// `SessionView.body` so docked panel width toggles only re-evaluate the header
+/// quick buttons if the 540pt threshold is actually crossed.
+private struct TabletSessionQuickButtonsSlot<Content: View>: View {
+    let layoutMetrics: SessionLayoutMetrics
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        if layoutMetrics.showTabletQuickButtons {
+            content
+        }
+    }
+}
+
+/// Leaf wrapper isolating `layoutMetrics.width` from `SessionView.body` for
+/// `SubagentsAccessory`: when a session has no subagents, `layoutMetrics.width`
+/// is not even observed.
+private struct SessionSubagentsAccessorySlot: View {
+    @Environment(AppModel.self) private var model
+    let parent: Chat
+    let store: SessionStore
+    let layoutMetrics: SessionLayoutMetrics
+    let openChild: (String) -> Void
+
+    var body: some View {
+        let hasSubagents = !model.subagents(for: parent, store: store, now: nowMs()).isEmpty
+        if hasSubagents {
+            SubagentsAccessory(
+                parent: parent,
+                store: store,
+                maxWidth: max(130, layoutMetrics.width * 0.5),
+                openChild: openChild)
+        }
+    }
+}
+
 struct SessionView: View {
     @Environment(AppModel.self) private var model
     let chatId: String
@@ -32,17 +98,15 @@ struct SessionView: View {
     /// all trailing toolbar actions, leaving the horizontal nav bar empty.
     private static let verticalRailTitleInset: CGFloat = 24
 
-    /// The view's own width, the only reliable basis for capping the principal
-    /// toolbar item (its container proposes an unbounded width).
-    @State private var viewWidth: CGFloat = 0
-    @State private var viewHeight: CGFloat = 0
-    @State private var trailingSafeArea: CGFloat = 0
+    /// Isolated view geometry carrier so horizontal panel width changes on
+    /// tablet/Duo do not invalidate `SessionView.body` or `TranscriptView`.
+    @State private var layoutMetrics = SessionLayoutMetrics()
 
     /// True on iPhone Duo folded portrait where iOS 27.1+ moves Back and
     /// trailing actions into the right Vertical Bar (reserving trailing safe
     /// area while portrait), leaving the top horizontal bar free for the title.
     private var hasVerticalToolbarRail: Bool {
-        viewHeight > viewWidth && trailingSafeArea >= 40
+        layoutMetrics.height > layoutMetrics.width && layoutMetrics.trailingSafeArea >= 40
     }
 
     /// Shared with TranscriptView; owned here so the composer inset (which
@@ -279,12 +343,11 @@ struct SessionView: View {
                                 width: ($0.size.width * 2).rounded() / 2,
                                 height: ($0.size.height * 2).rounded() / 2,
                                 trailingSafeArea: ($0.safeAreaInsets.trailing * 2).rounded() / 2)
-                        } action: {
-                            if abs(viewWidth - $0.width) > 0.5 { viewWidth = $0.width }
-                            if abs(viewHeight - $0.height) > 0.5 { viewHeight = $0.height }
-                            if abs(trailingSafeArea - $0.trailingSafeArea) > 0.5 {
-                                trailingSafeArea = $0.trailingSafeArea
-                            }
+                        } action: { [layoutMetrics] in
+                            layoutMetrics.update(
+                                width: $0.width,
+                                height: $0.height,
+                                trailingSafeArea: $0.trailingSafeArea)
                         }
                 } else {
                     VStack(spacing: 12) {
@@ -506,12 +569,11 @@ struct SessionView: View {
 
     @ViewBuilder
     private func tabletSessionHeaderTrailing(_ chat: Chat) -> some View {
-        let showQuickButtons = viewWidth == 0 || viewWidth >= 540
         let filesActive = inspectorShown && inspectorPane == .workspace && isFilesDestination(workspaceDestination)
         let changesActive = inspectorShown && inspectorPane == .workspace && !isFilesDestination(workspaceDestination)
         let sideChatActive = inspectorShown && inspectorPane == .sideChat && sideChat != nil
 
-        if showQuickButtons {
+        TabletSessionQuickButtonsSlot(layoutMetrics: layoutMetrics) {
             CanvasHeaderIconButton(
                 symbol: "folder",
                 label: "Files",
@@ -651,7 +713,8 @@ struct SessionView: View {
             .frame(
                 width: max(
                     140,
-                    viewWidth - (hasVerticalToolbarRail ? Self.verticalRailTitleInset : Self.headerChromeInset)),
+                    layoutMetrics.width
+                        - (hasVerticalToolbarRail ? Self.verticalRailTitleInset : Self.headerChromeInset)),
                 alignment: .leading)
         }
         // Bare text on the bar, not a glass capsule.
@@ -730,7 +793,7 @@ struct SessionView: View {
             .frame(
                 width: max(
                     140,
-                    viewWidth
+                    layoutMetrics.width
                         - (hasVerticalToolbarRail ? Self.verticalRailTitleInset : Self.workspaceHeaderChromeInset)),
                 alignment: .leading)
         }
@@ -1262,8 +1325,8 @@ struct SessionView: View {
         guard !inspectorShown else { return }
         // Measured before it opens: the chat's whole width (unknown, 0,
         // before the first layout — leave the sidebar then).
-        if let splitColumns, splitColumns.wrappedValue != .detailOnly, viewWidth > 0,
-            viewWidth - SessionInspector.idealWidth < Self.minimumChatWidth
+        if let splitColumns, splitColumns.wrappedValue != .detailOnly, layoutMetrics.width > 0,
+            layoutMetrics.width - SessionInspector.idealWidth < Self.minimumChatWidth
         {
             splitColumns.wrappedValue = .detailOnly
             inspectorHidSidebar = true
@@ -1609,9 +1672,8 @@ struct SessionView: View {
                                     openNeeds: { openBoard(.needsYou, botId: bot.id) },
                                     resume: { setPaused(bot, false) })
                             }
-                            SubagentsAccessory(
-                                parent: chat, store: store,
-                                maxWidth: max(130, viewWidth * 0.5)
+                            SessionSubagentsAccessorySlot(
+                                parent: chat, store: store, layoutMetrics: layoutMetrics
                             ) { childId in
                                 path = SessionNavigation.opening(childId, in: path)
                             }
@@ -1677,7 +1739,7 @@ struct SessionView: View {
                         } else if let request = store.openInputRequest, chat.isControllable {
                             QuestionPanel(
                                 requestId: request.requestId, questions: request.questions,
-                                maximumHeight: min(560, max(180, viewHeight * 0.72)),
+                                maximumHeight: min(560, max(180, layoutMetrics.height * 0.72)),
                                 canRespond: canControl(chat),
                                 notice: store.inputAnswerFailure,
                                 stop: {
@@ -1700,7 +1762,7 @@ struct SessionView: View {
                                 catalog: catalog, connectionRetry: connectionRetry,
                                 slashMenuMaxHeight: min(
                                     SlashMenuView.defaultMaxHeight,
-                                    max(160, viewHeight - 175)))
+                                    max(160, layoutMetrics.height - 175)))
                         }
                     }
                     .padding(.bottom, 8)

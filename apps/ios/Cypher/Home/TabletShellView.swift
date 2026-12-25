@@ -5,31 +5,46 @@
 //
 // Performance design:
 // - The center canvas snaps directly to its resting width in one layout pass
-//   and glides horizontally via a scoped GPU-only `.offset(x:)` transform, so
-//   opening/closing left or right panels never triggers per-frame TextKit
-//   relayout storms across 20 intermediate widths.
-// - The left sidebar stays mounted in one view identity across docked, drawer,
-//   and hidden states (sliding off-edge via GPU transform and culling once
-//   settled hidden) so toggling panels never tears down or rebuilds sidebar
-//   lists or loses scroll/collapse state.
-// - `SidebarAmbientBackdrop` pre-bakes its soft atmospheric light field once
-//   into a 1x cached bitmap per `(hue, colorScheme, size)` and translates two
-//   cached image tiles on scroll (zero live MeshGradients or Gaussian blurs).
+//   and glides horizontally via an isolated, CoreAnimation-backed `.offset(x:)`
+//   transform (zero custom `GeometryEffect` display-link ticks and zero
+//   per-frame TextKit relayout storms across 20 intermediate widths).
+// - Both the left sidebar and right detail panel stay persistently mounted and
+//   slide off-edge via CoreAnimation-backed GPU transforms (culling opacity
+//   once the spring fully settles) so toggling panels never tears down or
+//   rebuilds sidebar lists or `BotBoard`'s `UINavigationController`.
+// - Full-height side panels render as lightweight elevated rounded cards
+//   (pre-baked 1x `SidebarAmbientBackdrop` + frost wash on the left, clean
+//   elevated surface on the right, hairline rim, and analytic shape shadow)
+//   with zero full-panel real-time Liquid Glass blur/refraction shaders;
+//   Liquid Glass stays reserved for compact interactive controls.
 
 import SwiftUI
 #if canImport(UIKit)
     import UIKit
 #endif
 
+/// Shared observable gate owned by `TabletShellView` so active panel slides
+/// pause decorative 30fps `TimelineView` spinners directly at the leaf spinner
+/// views without invalidating `TabletShellView.body` or propagating environment
+/// diffs through the canvas and side panels on frame 1.
+@MainActor
+@Observable
+final class PanelSpinnerPauseGate {
+    var isSliding = false
+}
+
 extension EnvironmentValues {
-    /// True while a view is hosted inside a floating Liquid Glass side panel
+    /// True while a view is hosted inside a floating side panel
     /// (`TabletShellView` left sidebar or right detail card) so child pages
     /// keep their backgrounds transparent instead of painting opaque slabs
-    /// over the glass.
+    /// over the card surface.
     @Entry var hostedInGlassPanel = false
     /// Pauses decorative micro-spinner `TimelineView` loops while a persistent
     /// panel is tucked offscreen so hidden sidebars burn 0% CPU/GPU.
     @Entry var pauseSpinnerAnimations = false
+    /// Active panel-slide spinner pause gate observed strictly by leaf spinner
+    /// views (`ProgressRing`, `WorkingSpinner`, `MiniSpinner`, `CypherPulse`).
+    @Entry var panelSpinnerPauseGate: PanelSpinnerPauseGate? = nil
 }
 
 /// Shared geometry and Liquid Glass styling for floating tablet/Duo side panels.
@@ -60,9 +75,11 @@ enum TabletGlassPanelStyle {
     /// transforms and scrim fade (zero overshoot so sliding panels never cross
     /// into horizontal safe areas or vibrate at rest).
     static let panelAnimation: Animation = .smooth(duration: 0.26, extraBounce: 0)
-    /// Settling margin before culling offscreen panel glass/backdrop after a
-    /// `panelAnimation` slide finishes.
-    static let panelSettleDelay: Duration = .milliseconds(360)
+    /// Settling margin before culling offscreen panel opacity or releasing
+    /// transient right-panel sessions after a `panelAnimation` slide finishes.
+    /// Exceeds `.smooth(duration: 0.26, extraBounce: 0)`'s ~500ms deceleration
+    /// tail so hidden culling never fires mid-slide.
+    static let panelSettleDelay: Duration = .milliseconds(600)
 
     /// Resolves the Right Detail Panel width for `tier`, aligning to the Duo
     /// physical hinge crease when the vertical bar is active in `.twoColumn`.
@@ -85,13 +102,54 @@ enum TabletGlassPanelStyle {
     }
 }
 
-/// Applies native iOS Liquid Glass rounded-card chrome to a docked or drawer
-/// side panel. Relies on `.glassEffect(.regular)`'s native hardware elevation
-/// shadow instead of a post-glass SwiftUI `.shadow(radius:)` modifier (which
-/// forces CoreAnimation to rasterize the alpha channel of the entire panel
-/// subtree on every animation frame).
-private struct FloatingGlassPanelModifier: ViewModifier {
+/// Applies lightweight elevated floating-card chrome to a full-height docked or
+/// drawer side panel without live full-panel Liquid Glass refraction shaders.
+///
+/// The drop shadow is cast strictly by the opaque rounded-rect base shape
+/// (never the scrollable content subtree), letting CoreAnimation use an
+/// analytic shadow path with zero offscreen alpha rasterization while keeping
+/// a crisp specular hairline rim and optional pre-baked ambient light wash.
+private struct FloatingPanelSurfaceModifier<Ambient: View>: ViewModifier {
     let cornerRadius: CGFloat?
+    @ViewBuilder var ambientBackdrop: Ambient
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isDark: Bool { colorScheme == .dark }
+
+    private var baseFill: Color {
+        isDark ? grey(0x18) : neutral(0.976)
+    }
+
+    private var frostVeil: Color {
+        isDark ? grey(0x18).opacity(0.56) : Color.white.opacity(0.48)
+    }
+
+    private var sheenGradient: LinearGradient {
+        LinearGradient(
+            colors: isDark
+                ? [Color.white.opacity(0.035), Color.clear]
+                : [Color.white.opacity(0.55), Color.clear],
+            startPoint: .top,
+            endPoint: UnitPoint(x: 0.5, y: 0.32))
+    }
+
+    private var rimStroke: LinearGradient {
+        LinearGradient(
+            colors: isDark
+                ? [Color.white.opacity(0.16), Color.white.opacity(0.08), Color.white.opacity(0.05)]
+                : [Color.black.opacity(0.075), Color.black.opacity(0.095)],
+            startPoint: .top,
+            endPoint: .bottom)
+    }
+
+    private var innerHighlight: LinearGradient {
+        LinearGradient(
+            colors: isDark
+                ? [Color.white.opacity(0.07), Color.clear]
+                : [Color.white.opacity(0.85), Color.clear],
+            startPoint: .top,
+            endPoint: UnitPoint(x: 0.5, y: 0.14))
+    }
 
     func body(content: Content) -> some View {
         if let cornerRadius {
@@ -106,10 +164,50 @@ private struct FloatingGlassPanelModifier: ViewModifier {
     }
 
     private func styled<S: Shape>(content: Content, shape: S) -> some View {
-        content
+        let hasAmbient = Ambient.self != EmptyView.self
+        return
+            content
+            .background {
+                ZStack {
+                    if hasAmbient {
+                        ambientBackdrop
+                        frostVeil
+                    } else {
+                        baseFill
+                        sheenGradient
+                    }
+                }
+            }
+            .overlay {
+                // `stroke` clipped to `shape` keeps the inner half of the
+                // stroke strictly inside the card for both `RoundedRectangle`
+                // and `ConcentricRectangle` (which is `Shape`, not `InsettableShape`).
+                shape
+                    .stroke(innerHighlight, lineWidth: 2)
+                    .allowsHitTesting(false)
+            }
+            .overlay {
+                shape
+                    .stroke(rimStroke, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
             .clipShape(shape)
-            .glassEffect(.regular, in: shape)
+            .background {
+                shape
+                    .fill(baseFill)
+                    .shadow(
+                        color: isDark ? Color.black.opacity(0.40) : Color.black.opacity(0.085),
+                        radius: 14,
+                        x: 0,
+                        y: 4)
+            }
             .environment(\.hostedInGlassPanel, true)
+    }
+}
+
+extension FloatingPanelSurfaceModifier where Ambient == EmptyView {
+    init(cornerRadius: CGFloat?) {
+        self.init(cornerRadius: cornerRadius, ambientBackdrop: { EmptyView() })
     }
 }
 
@@ -402,48 +500,29 @@ private struct SidebarAmbientBackdrop: View {
     }
 #endif
 
-/// Scoped GPU horizontal translation `GeometryEffect`.
+/// CoreAnimation-backed horizontal slide wrapper that isolates `animation`
+/// strictly to `.offset(x:)`.
 ///
-/// SwiftUI's built-in `.offset(x:)` does not interpolate inside the closure-based
-/// `.animation(_:body:)` modifier when state changes without `withAnimation`, causing
-/// panels to snap instantaneously. A `GeometryEffect` with `animatableData` smoothly
-/// interpolates strictly inside `.animation(_:body:)` while preserving hit-testing and
-/// global coordinate frames and leaving `.frame(width:)` un-animated (single layout pass).
-struct HorizontalSlideEffect: GeometryEffect {
-    var x: CGFloat
+/// Using `.transaction(value: offsetX)` strips the panel slide animation ONLY
+/// on the transaction where `offsetX` changes — so child width snaps, lists,
+/// and TextKit layout stay single-pass without animated reflow while unrelated
+/// inner animations (e.g. sidebar collapse, transcript scroll, composer morph)
+/// pass through completely untouched. Unlike a custom `GeometryEffect`,
+/// SwiftUI's native `.offset(x:)` does not invoke user Swift code on every
+/// display-link frame.
+private struct IsolatedHorizontalSlide<Content: View>: View {
+    let offsetX: CGFloat
+    let animation: Animation?
+    @ViewBuilder var content: Content
 
-    var animatableData: CGFloat {
-        get { x }
-        set { x = newValue }
-    }
-
-    func effectValue(size: CGSize) -> ProjectionTransform {
-        ProjectionTransform(CGAffineTransform(translationX: x, y: 0))
-    }
-}
-
-/// Scoped GPU horizontal glide `GeometryEffect` for the center canvas.
-///
-/// Keeps the underlying `NavigationStack` / UIKit view rooted at its exact
-/// resting slot `[dockedLeft .. containerWidth - dockedRight - railClearance]`
-/// (`ProjectionTransform.identity` at rest, exact hit-testing, and `maxX`
-/// strictly `< containerWidth` throughout `openLeft` so UIKit never transiently
-/// attaches/detaches Duo's 84pt trailing Vertical Bar safe area) while smoothly
-/// interpolating `animatedCenter` inside `.animation(_:body:)` from the prior
-/// visual center to `targetCenter` without any frame-0 snap or blank gap.
-struct CanvasCenterGlideEffect: GeometryEffect {
-    var animatedCenter: CGFloat
-    let targetCenter: CGFloat
-
-    var animatableData: CGFloat {
-        get { animatedCenter }
-        set { animatedCenter = newValue }
-    }
-
-    var visualDelta: CGFloat { animatedCenter - targetCenter }
-
-    func effectValue(size: CGSize) -> ProjectionTransform {
-        ProjectionTransform(CGAffineTransform(translationX: visualDelta, y: 0))
+    var body: some View {
+        content
+            .transaction(value: offsetX) { transaction in
+                transaction.animation = nil
+            }
+            .geometryGroup()
+            .offset(x: offsetX)
+            .animation(animation, value: offsetX)
     }
 }
 
@@ -502,16 +581,26 @@ struct TabletShellView<
     /// Left Sidebar and Right Detail Panel so their corners match harmoniously.
     @State private var concentricPanelRadius: CGFloat?
     /// Tracks whether the hidden left sidebar has finished sliding offscreen so
-    /// we can drop its opacity to 0 (letting CoreAnimation cull the glass
-    /// backdrop completely when resting hidden without tearing down the view).
+    /// we can drop its opacity to 0 (letting CoreAnimation cull the offscreen
+    /// panel completely when resting hidden without tearing down the view).
     @State private var leftHiddenSettled = false
     @State private var leftSettleTask: Task<Void, Never>?
+    /// Tracks whether the persistent right detail panel has finished sliding
+    /// offscreen so we can drop its opacity to 0 and release transient live
+    /// sessions while keeping lightweight `BotBoard` navigation warm.
+    @State private var rightHiddenSettled = true
+    @State private var cachedRightTarget: RightDetailTarget?
+    @State private var cachedRightInspector: AnyView?
     /// Remembers whether each side panel was last presented as a drawer so the
-    /// very first frame of a drawer dismissal stays above the fading scrim (and
-    /// keeps the docked backdrop off) before `.onChange` runs.
+    /// very first frame of a drawer dismissal stays above the fading scrim
+    /// before `.onChange` runs.
     @State private var leftWasDrawer = false
     @State private var rightWasDrawer = false
     @State private var rightSettleTask: Task<Void, Never>?
+    /// Pauses decorative 30fps spinners across the shell during active panel
+    /// slides directly at leaf spinner views (zero `TabletShellView.body` pass).
+    @State private var spinnerPauseGate = PanelSpinnerPauseGate()
+    @State private var slidePauseTask: Task<Void, Never>?
 
     private var panelAnimation: Animation? {
         animateLayout && !reduceMotion ? TabletGlassPanelStyle.panelAnimation : nil
@@ -536,37 +625,31 @@ struct TabletShellView<
             let rightAboveScrim = metrics.isRightDrawer || (!metrics.isRightVisible && rightWasDrawer)
             let effectiveRightPresentation: ShellPanelPresentation =
                 metrics.isRightDrawer ? .drawer : (metrics.isRightVisible ? .docked : .hidden)
+            let displayedRightTarget = metrics.isRightVisible ? activeTarget : cachedRightTarget
+            let displayedRightInspector = metrics.isRightVisible ? activeInspector : cachedRightInspector
+            let hasRenderedRightContent = displayedRightTarget != nil || displayedRightInspector != nil
 
             ZStack(alignment: .topLeading) {
-                // Layer 0: Center canvas. Width snaps ONCE per panel toggle (zero
-                // per-frame TextKit reflow); centered in the shell container and
-                // translated by `canvasCenterShift` so its resting frame stays at
-                // `[dockedLeft .. containerWidth - dockedRight]` while clipping
-                // Layer 0: Center canvas. Width and resting slot snap ONCE per
-                // panel toggle (zero per-frame TextKit reflow) while
-                // `CanvasCenterGlideEffect` (`GeometryEffect`) smoothly glides
-                // the canvas from its prior visual center to `delta == 0` at
-                // rest. Leaving `railClearance` (`1pt`) on Duo when the right
-                // panel is closed keeps `maxX < containerWidth` throughout
-                // `openLeft` so `UINavigationController` never triggers a
-                // 2-pass `567 -> 483 -> 567` safe-area width bounce at settle.
-                let railClearance: CGFloat = (hasVerticalRail && !metrics.isRightVisible) ? 1 : 0
-                canvas
-                    .frame(
-                        width: max(0, metrics.canvasWidth - railClearance),
-                        height: metrics.containerHeight
-                    )
-                    .clipped()
-                    .padding(.leading, metrics.canvasOffsetX)
-                    .animation(panelAnimation) {
-                        $0.modifier(
-                            CanvasCenterGlideEffect(
-                                animatedCenter: metrics.canvasCenterShift,
-                                targetCenter: metrics.canvasCenterShift))
-                    }
-                    .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .topLeading)
-                    .clipped()
-                    .zIndex(0)
+                // Layer 0: Center canvas. Width snaps ONCE per docked panel
+                // toggle (zero per-frame TextKit reflow) inside a fixed
+                // `containerWidth` `.geometryGroup()` box so ONLY the
+                // center-shift `.offset(x:)` animates (no double origin +
+                // offset shift). Horizontal container safe areas are already
+                // cleared by `TabletShellView` so sliding never triggers Duo's
+                // 84pt trailing Vertical Bar safe-area bounce.
+                let railClearance = metrics.railClearance(hasVerticalRail: hasVerticalRail)
+                let canvasFrameWidth = max(0, metrics.canvasWidth - railClearance)
+                let canvasSlideOffset = metrics.canvasCenterShift - railClearance / 2
+                IsolatedHorizontalSlide(offsetX: canvasSlideOffset, animation: panelAnimation) {
+                    canvas
+                        .frame(width: canvasFrameWidth, height: metrics.containerHeight)
+                        .clipped()
+                        .ignoresSafeArea(.container, edges: .horizontal)
+                        .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .top)
+                }
+                .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .topLeading)
+                .clipped()
+                .zIndex(0)
 
                 // Layer 2: Scrim behind open drawers (pure GPU opacity fade).
                 Theme.adaptive(light: Color.black.opacity(0.14), dark: Color.black.opacity(0.28))
@@ -580,53 +663,63 @@ struct TabletShellView<
                     .accessibilityAddTraits(.isButton)
                     .accessibilityIdentifier("shell-scrim")
                     .accessibilityHidden(!metrics.showsScrim)
-                    .animation(panelAnimation) { $0.opacity(metrics.showsScrim ? 1 : 0) }
+                    .opacity(metrics.showsScrim ? 1 : 0)
+                    .animation(panelAnimation, value: metrics.showsScrim)
                     .zIndex(2)
 
                 // Layer 1 (docked) or 3 (drawer): Single persistent Left Sidebar.
                 // Never destroyed/recreated on toggle; glides via GPU transform only.
-                let showsBackdrop =
-                    metrics.isLeftDocked
-                    || (!metrics.isLeftVisible && !leftHiddenSettled && !leftWasDrawer)
-                leftSidebar(width: metrics.leftWidth, showsBackdrop: showsBackdrop)
-                    .padding(.top, inset)
-                    .padding(.bottom, inset)
-                    .ignoresSafeArea(edges: .bottom)
-                    .allowsHitTesting(metrics.isLeftVisible)
-                    .accessibilityHidden(!metrics.isLeftVisible)
-                    .environment(\.pauseSpinnerAnimations, !metrics.isLeftVisible)
-                    .opacity(leftHiddenSettled && !metrics.isLeftVisible ? 0 : 1)
-                    .animation(panelAnimation) { $0.modifier(HorizontalSlideEffect(x: metrics.leftOffsetX)) }
-                    .zIndex(leftAboveScrim ? 3 : 1)
+                IsolatedHorizontalSlide(offsetX: metrics.leftOffsetX, animation: panelAnimation) {
+                    leftSidebar(width: metrics.leftWidth)
+                        .padding(.top, inset)
+                        .padding(.bottom, inset)
+                        .ignoresSafeArea(edges: .bottom)
+                        .ignoresSafeArea(.container, edges: .horizontal)
+                        .allowsHitTesting(metrics.isLeftVisible)
+                        .accessibilityHidden(!metrics.isLeftVisible)
+                        .environment(\.pauseSpinnerAnimations, !metrics.isLeftVisible)
+                        .opacity(leftHiddenSettled && !metrics.isLeftVisible ? 0 : 1)
+                }
+                .zIndex(leftAboveScrim ? 3 : 1)
 
-                // Layer 1 (docked) or 3 (drawer): Right Detail Panel.
-                // Scoped pure `.move(edge: .trailing)` GPU slide (no `.scale` or
-                // offscreen group `.opacity` over Liquid Glass). Extend the
-                // clipping container into the bottom safe area (matching the
-                // left sidebar) so horizontal clipping keeps closing slides out
-                // of Duo's Vertical Bar without slicing off the card's bottom
-                // rounded border.
+                // Layer 1 (docked) or 3 (drawer): Persistent Right Detail Panel.
+                // Always mounts the slide transform container (holding a zero-cost
+                // `Color.clear` before first open) so even the very first open
+                // glides cleanly from offscreen, while keeping `BotBoard`'s
+                // `UINavigationController` warm across close/reopen toggles.
                 ZStack(alignment: .trailing) {
                     Color.clear
                         .allowsHitTesting(false)
-                    if metrics.isRightVisible {
-                        rightPanelContainer(
-                            width: metrics.rightWidth,
-                            hasVerticalRail: hasVerticalRail,
-                            target: activeTarget,
-                            inspectorContent: activeInspector
-                        )
+                    IsolatedHorizontalSlide(offsetX: metrics.rightOffsetX, animation: panelAnimation) {
+                        Group {
+                            if hasRenderedRightContent {
+                                rightPanelContainer(
+                                    width: metrics.rightWidth,
+                                    hasVerticalRail: hasVerticalRail,
+                                    target: displayedRightTarget,
+                                    inspectorContent: displayedRightInspector
+                                )
+                            } else {
+                                Color.clear
+                                    .frame(width: metrics.rightWidth)
+                                    .frame(maxHeight: .infinity)
+                            }
+                        }
                         .padding(.top, inset)
                         .padding(.trailing, metrics.rightTrailingInset)
                         .padding(.bottom, inset)
-                        .transition(.move(edge: .trailing))
+                        .ignoresSafeArea(.container, edges: .horizontal)
+                        .allowsHitTesting(metrics.isRightVisible)
+                        .accessibilityHidden(!metrics.isRightVisible)
+                        .environment(\.rightPanelInteractive, metrics.isRightVisible)
+                        .environment(\.pauseSpinnerAnimations, !metrics.isRightVisible)
+                        .opacity(rightHiddenSettled && !metrics.isRightVisible ? 0 : 1)
                     }
                 }
                 .frame(width: metrics.containerWidth, alignment: .trailing)
                 .frame(maxHeight: .infinity)
                 .clipped()
                 .ignoresSafeArea(edges: .bottom)
-                .animation(panelAnimation, value: metrics.isRightVisible)
                 .zIndex(rightAboveScrim ? 3 : 1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -635,6 +728,20 @@ struct TabletShellView<
             }
             .onChange(of: effectiveRightPresentation, initial: true) { old, next in
                 handleRightPresentationChange(from: old, to: next)
+            }
+            .onChange(of: activeTarget, initial: true) { _, next in
+                if let next {
+                    cachedRightTarget = next
+                    cachedRightInspector = nil
+                }
+            }
+            .onChange(of: inspector.content != nil, initial: true) { _, hasInspector in
+                if hasInspector {
+                    cachedRightInspector = inspector.content
+                    if shell.rightDetailTarget == nil {
+                        cachedRightTarget = nil
+                    }
+                }
             }
         }
         .padding(.top, occlusionInsets.top)
@@ -645,6 +752,7 @@ struct TabletShellView<
         .background(Theme.bg.ignoresSafeArea())
         // Shell chrome already cleared outer occlusions so children do not double-pad.
         .environment(\.duoOcclusionInsets, .zero)
+        .environment(\.panelSpinnerPauseGate, spinnerPauseGate)
         .background {
             concentricRadiusProbe
         }
@@ -655,12 +763,29 @@ struct TabletShellView<
         .onDisappear {
             leftSettleTask?.cancel()
             rightSettleTask?.cancel()
+            slidePauseTask?.cancel()
+        }
+    }
+
+    private func markPanelSlideActive() {
+        guard animateLayout, !reduceMotion else { return }
+        slidePauseTask?.cancel()
+        if !spinnerPauseGate.isSliding {
+            spinnerPauseGate.isSliding = true
+        }
+        slidePauseTask = Task { @MainActor in
+            try? await Task.sleep(for: TabletGlassPanelStyle.panelSettleDelay)
+            guard !Task.isCancelled else { return }
+            spinnerPauseGate.isSliding = false
         }
     }
 
     private func handleLeftPresentationChange(
         from old: ShellPanelPresentation, to next: ShellPanelPresentation
     ) {
+        if old != next {
+            markPanelSlideActive()
+        }
         leftSettleTask?.cancel()
         if next != .hidden {
             leftHiddenSettled = false
@@ -684,20 +809,45 @@ struct TabletShellView<
     private func handleRightPresentationChange(
         from old: ShellPanelPresentation, to next: ShellPanelPresentation
     ) {
+        if old != next {
+            markPanelSlideActive()
+        }
         rightSettleTask?.cancel()
         if next != .hidden {
+            rightHiddenSettled = false
             rightWasDrawer = (next == .drawer)
+            cachedRightTarget = shell.rightDetailTarget
+            cachedRightInspector = shell.rightDetailTarget == nil ? inspector.content : nil
             return
         }
-        guard old == .drawer, animateLayout, !reduceMotion else {
+        if !animateLayout || reduceMotion {
+            rightHiddenSettled = true
             rightWasDrawer = false
+            releaseTransientRightContentIfNeeded()
             return
         }
-        rightWasDrawer = true
+        rightWasDrawer = (old == .drawer)
         rightSettleTask = Task { @MainActor in
             try? await Task.sleep(for: TabletGlassPanelStyle.panelSettleDelay)
             guard !Task.isCancelled else { return }
+            rightHiddenSettled = true
             rightWasDrawer = false
+            releaseTransientRightContentIfNeeded()
+        }
+    }
+
+    /// Releases live sessions, read-only threads, search views, and session
+    /// inspectors once the closing right panel has settled hidden (so
+    /// `sessionOffScreen` / store cleanup runs), while keeping lightweight
+    /// `.botPage` `BotBoard` instances warm for zero-lag reopen.
+    private func releaseTransientRightContentIfNeeded() {
+        cachedRightInspector = nil
+        if let target = cachedRightTarget {
+            if case .botPage = target {
+                // Keep warm NavigationStack for board pages.
+            } else {
+                cachedRightTarget = nil
+            }
         }
     }
 
@@ -733,44 +883,21 @@ struct TabletShellView<
         return max(TabletGlassPanelStyle.minimumCornerRadius, dominant)
     }
 
-    private func leftSidebar(width: CGFloat, showsBackdrop: Bool) -> some View {
-        ZStack {
-            if showsBackdrop {
-                clippedAmbientBackdrop(width: width, cornerRadius: concentricPanelRadius)
-            }
-            VStack(spacing: 0) {
-                sidebarHeader
-                sidebarContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-            .frame(width: width)
-            .frame(maxHeight: .infinity)
-            .modifier(FloatingGlassPanelModifier(cornerRadius: concentricPanelRadius))
+    private func leftSidebar(width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            sidebarHeader
+            sidebarContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(width: width)
         .frame(maxHeight: .infinity)
-    }
-
-    @ViewBuilder
-    private func clippedAmbientBackdrop(width: CGFloat, cornerRadius: CGFloat?) -> some View {
-        let backdrop = SidebarAmbientBackdrop(
-            workspaceHue: sidebarAmbientHue,
-            width: width,
-            ambientScroll: shell.ambientScroll
-        )
-        .padding(0.5)
-
-        if let cornerRadius {
-            backdrop.clipShape(
-                RoundedRectangle(cornerRadius: max(0, cornerRadius - 0.5), style: .continuous)
-            )
-        } else {
-            backdrop.clipShape(
-                ConcentricRectangle(
-                    corners: .concentric(minimum: .fixed(TabletGlassPanelStyle.minimumCornerRadius)),
-                    isUniform: true)
-            )
-        }
+        .modifier(
+            FloatingPanelSurfaceModifier(cornerRadius: concentricPanelRadius) {
+                SidebarAmbientBackdrop(
+                    workspaceHue: sidebarAmbientHue,
+                    width: width,
+                    ambientScroll: shell.ambientScroll)
+            })
     }
 
     private func rightPanelContainer(
@@ -786,7 +913,7 @@ struct TabletShellView<
         return rightPanel(target, inspectorContent)
             .frame(width: width)
             .frame(maxHeight: .infinity)
-            .modifier(FloatingGlassPanelModifier(cornerRadius: radius))
+            .modifier(FloatingPanelSurfaceModifier(cornerRadius: radius))
     }
 }
 
