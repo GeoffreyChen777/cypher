@@ -637,7 +637,7 @@ impl Bots {
         let from_chat = workspace
             .chat(&progress.from)?
             .ok_or_else(|| EngineError::Other("the closing topic's chat is gone".into()))?;
-        let new_chat = new_topic_chat(bot, &from_chat, &progress.to, progress.at);
+        let mut new_chat = new_topic_chat(bot, &from_chat, &progress.to, progress.at);
         let closing_row = progress
             .from_segment
             .as_deref()
@@ -646,6 +646,9 @@ impl Bots {
         let carry_title = carry_same_topic
             .then(|| closing_row.as_ref().and_then(|row| row.title.clone()))
             .flatten();
+        if let Some(ref title) = carry_title {
+            new_chat.title = Some(title.clone());
+        }
         let new_row = BotSegment {
             id: progress.to.clone(),
             bot_id: bot.id.clone(),

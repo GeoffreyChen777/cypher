@@ -104,6 +104,7 @@ struct SessionView: View {
     @State private var botSettings: BoardTarget?
     @State private var migratedBot: MigrateBotReply?
     @State private var deletingBot: Bot?
+    @State private var confirmNewTopicChat: Chat?
     @State private var showMemorySettings = false
     /// The workspace chat's history search (docs/design/workspace-segments.md §8.3).
     @State private var historyShown = false
@@ -599,7 +600,7 @@ struct SessionView: View {
 
     @ViewBuilder
     private func workspaceMenuItems(_ chat: Chat, bot: Bot) -> some View {
-        Button("New Topic", systemImage: "arrow.counterclockwise") { newTopic(chat) }
+        Button("New Topic", systemImage: "arrow.counterclockwise") { confirmNewTopicChat = chat }
             .disabled(!canControl(chat))
         Button("Decisions", systemImage: "flag") { openBoard(.decisions(segmentId: nil), botId: bot.id) }
         Divider()
@@ -1086,6 +1087,20 @@ struct SessionView: View {
                 }
             } message: { entry in
                 Text(rewindWarning(for: entry))
+            }
+            .confirmationDialog(
+                "Start a new topic?",
+                isPresented: Binding(
+                    get: { confirmNewTopicChat != nil },
+                    set: { if !$0 { confirmNewTopicChat = nil } }),
+                titleVisibility: .visible,
+                presenting: confirmNewTopicChat
+            ) { chat in
+                Button("New Topic") {
+                    newTopic(chat)
+                }
+            } message: { _ in
+                Text("Open a new parallel topic in this workspace.")
             }
             .sheet(
                 item: Binding(

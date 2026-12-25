@@ -3921,7 +3921,7 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
     );
 }
 
-/// New topic sends `/topic` from the workspace chat's composer.
+/// New topic asks for confirmation, then sends `/topic` from the workspace chat's composer.
 #[gpui::test]
 fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {
     let (shell, vcx, _) = workspace_board(cx);
@@ -3932,6 +3932,43 @@ fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {
         .debug_bounds("bot-header-new-topic")
         .expect("the header's New topic");
     vcx.simulate_click(button.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("board-confirm-dialog").is_some(),
+        "clicking header New topic should ask for confirmation first"
+    );
+    let calls_before = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls_before.is_empty(),
+        "must not send before confirm: {calls_before:?}"
+    );
+
+    // Cancelling dismisses the modal without sending `/topic`.
+    let cancel = vcx
+        .debug_bounds("board-confirm-cancel")
+        .expect("Cancel button in confirm dialog");
+    vcx.simulate_click(cancel.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    let calls_cancelled = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls_cancelled.is_empty(),
+        "cancelling must not send `/topic`: {calls_cancelled:?}"
+    );
+
+    // Confirming sends `/topic`.
+    vcx.simulate_click(button.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let ok = vcx
+        .debug_bounds("board-confirm-ok")
+        .expect("Confirm button in confirm dialog");
+    vcx.simulate_click(ok.center(), Default::default());
     vcx.run_until_parked();
     let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
     assert!(
@@ -5288,6 +5325,42 @@ fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
         .unwrap();
     let t1_after_ids: Vec<&str> = t1_after.children.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(t1_after_ids, vec!["w-live", "r-scoped"]);
+
+    // An untitled open topic (`BotSegment.title == None`) falls back to
+    // `Topic {seq}` via `card_title(seg)` even when its underlying `Chat.title`
+    // carries the workspace name; once `BotSegment.title` lands, it shows it.
+    let mut t3_chat = topic_chat("t3", false);
+    t3_chat.title = Some("Bob".into());
+    let mut chats_with_t3 = state.chats.clone();
+    chats_with_t3.push(t3_chat);
+    state.apply_chats(chats_with_t3);
+    let mut seg3 = parallel_segment("t3", 3, "open", "", None);
+    seg3.title = None;
+    let mut records_with_t3 = state.bot_records.clone();
+    records_with_t3.segments.push(seg3);
+    state.apply_bot_records(records_with_t3.clone());
+    let proj_t3 = bots::project_two_zone_sidebar(&state, &bob, "t3", None, now);
+    let t3_row = proj_t3
+        .open_topics
+        .iter()
+        .find(|t| t.chat_id == "t3")
+        .unwrap();
+    assert_eq!(t3_row.title, "Topic 3");
+
+    records_with_t3
+        .segments
+        .iter_mut()
+        .find(|s| s.chat_id == "t3")
+        .unwrap()
+        .title = Some("Fix Panel Animation".into());
+    state.apply_bot_records(records_with_t3);
+    let proj_t3_named = bots::project_two_zone_sidebar(&state, &bob, "t3", None, now);
+    let t3_named_row = proj_t3_named
+        .open_topics
+        .iter()
+        .find(|t| t.chat_id == "t3")
+        .unwrap();
+    assert_eq!(t3_named_row.title, "Fix Panel Animation");
 }
 
 /// Clicking a child Work or scoped Routine on ANOTHER Topic's spine opens its
@@ -5687,6 +5760,57 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
     );
     vcx.simulate_click(btn.center(), Default::default());
     vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Confirmation is required; draft stays intact and no RPC fires before confirming.
+    assert!(
+        vcx.debug_bounds("board-confirm-dialog").is_some(),
+        "busy composer New topic must ask for confirmation"
+    );
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "investigate flaky CI",
+        "draft must stay intact while confirmation dialog is open"
+    );
+    assert!(
+        shell
+            .update(vcx, |shell, _| shell.board_calls_for_test())
+            .is_empty(),
+        "must not dispatch OpenWorkspaceTopic before confirmation"
+    );
+
+    // Cancelling preserves the draft and does not call OpenWorkspaceTopic.
+    let cancel = vcx
+        .debug_bounds("board-confirm-cancel")
+        .expect("Cancel button in confirm dialog");
+    vcx.simulate_click(cancel.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "investigate flaky CI",
+        "cancelling New topic must preserve the draft"
+    );
+    assert!(
+        shell
+            .update(vcx, |shell, _| shell.board_calls_for_test())
+            .is_empty(),
+        "cancelling must not call OpenWorkspaceTopic"
+    );
+
+    // Confirming clears the old draft and dispatches OpenWorkspaceTopic with prompt.
+    vcx.simulate_click(btn.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let ok = vcx
+        .debug_bounds("board-confirm-ok")
+        .expect("Confirm button in confirm dialog");
+    vcx.simulate_click(ok.center(), Default::default());
+    vcx.run_until_parked();
 
     assert_eq!(
         composer.read_with(vcx, |c, cx| c.current_draft(cx)),
@@ -5702,7 +5826,7 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
     assert_eq!(call_with_prompt.1["prompt"], "investigate flaky CI");
 
     // Pressing Cmd+Enter (Ctrl+Enter on non-macOS) inside the focused composer
-    // triggers the same New topic handoff with the current draft.
+    // asks for confirmation before handing off the current draft.
     shell.update(vcx, |shell, cx| {
         shell.focus_workspace_topic_ui("bob", "bob-chat", cx);
         shell.board_calls_for_test();
@@ -5728,10 +5852,26 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
         "ctrl-enter"
     });
     vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("board-confirm-dialog").is_some(),
+        "Cmd+Enter must open the confirmation dialog"
+    );
+    assert_eq!(
+        composer.read_with(vcx, |c, cx| c.current_draft(cx)),
+        "via cmd enter",
+        "Cmd+Enter keeps the draft until confirmed"
+    );
+    let ok_kbd = vcx
+        .debug_bounds("board-confirm-ok")
+        .expect("Confirm button after Cmd+Enter");
+    vcx.simulate_click(ok_kbd.center(), Default::default());
+    vcx.run_until_parked();
     assert_eq!(
         composer.read_with(vcx, |c, cx| c.current_draft(cx)),
         "",
-        "Cmd+Enter clears the draft after handing off to a new topic"
+        "Cmd+Enter clears the draft after confirming handoff to a new topic"
     );
     let calls_kbd = shell.update(vcx, |shell, _| shell.board_calls_for_test());
     let call_kbd = calls_kbd
@@ -5741,8 +5881,8 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
     assert_eq!(call_kbd.1["botId"], "bob");
     assert_eq!(call_kbd.1["prompt"], "via cmd enter");
 
-    // Clicking again while focused on a working topic with an empty draft opens
-    // a fresh empty Topic (no prompt field).
+    // Clicking again while focused on a working topic with an empty draft asks
+    // for confirmation, then opens a fresh empty Topic (no prompt field).
     shell.update(vcx, |shell, cx| {
         shell.focus_workspace_topic_ui("bob", "bob-chat", cx);
         shell.board_calls_for_test();
@@ -5760,6 +5900,13 @@ fn busy_composer_new_topic_sends_draft_and_clears_or_opens_empty(cx: &mut gpui::
         .debug_bounds("composer-new-topic")
         .expect("New topic button still shown while working");
     vcx.simulate_click(btn_empty.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let ok_empty = vcx
+        .debug_bounds("board-confirm-ok")
+        .expect("Confirm button for empty New topic");
+    vcx.simulate_click(ok_empty.center(), Default::default());
     vcx.run_until_parked();
 
     let calls2 = shell.update(vcx, |shell, _| shell.board_calls_for_test());
@@ -5876,7 +6023,8 @@ fn topics_header_collapses_has_no_count_and_icon_only_new_button(cx: &mut gpui::
     );
     assert!(vcx.debug_bounds("bot-topic-t1").is_some());
 
-    // Clicking the '+' button dispatches OpenWorkspaceTopic without collapsing.
+    // Clicking the '+' button asks for confirmation without collapsing; confirming
+    // dispatches OpenWorkspaceTopic.
     shell.update(vcx, |shell, _| {
         shell.board_calls_for_test();
     });
@@ -5885,12 +6033,31 @@ fn topics_header_collapses_has_no_count_and_icon_only_new_button(cx: &mut gpui::
     vcx.update(|window, _| window.refresh());
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("bot-topic-t1").is_some());
+    assert!(
+        vcx.debug_bounds("board-confirm-dialog").is_some(),
+        "clicking '+' should ask for confirmation before creating a topic"
+    );
+    assert!(
+        shell
+            .update(vcx, |shell, _| shell.board_calls_for_test())
+            .is_empty(),
+        "clicking '+' must not call OpenWorkspaceTopic before confirmation"
+    );
+    let ok_plus = vcx
+        .debug_bounds("board-confirm-ok")
+        .expect("Confirm button after clicking '+'");
+    vcx.simulate_click(ok_plus.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    assert!(vcx.debug_bounds("bot-topic-t1").is_some());
     let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
     assert!(
         calls
             .iter()
             .any(|(method, _)| method == cypher_rpc::methods::OPEN_WORKSPACE_TOPIC),
-        "clicking '+' should invoke OpenWorkspaceTopic: {calls:?}"
+        "confirming '+' should invoke OpenWorkspaceTopic: {calls:?}"
     );
 
     // Clicking the Topics header folds the topic rows away; clicking again restores them.

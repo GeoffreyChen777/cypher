@@ -298,12 +298,12 @@ impl Shell {
         if self.close_shortcut_menu_on_escape(cx) {
             return true;
         }
-        let shown = self.botboard() && matches!(self.route, Route::Chat);
-        // A confirm over the panel takes the key first.
-        if shown && self.board.confirm.take().is_some() {
+        // A confirm modal takes Esc before panels or routes.
+        if self.board.confirm.take().is_some() {
             cx.notify();
             return true;
         }
+        let shown = self.botboard() && matches!(self.route, Route::Chat);
         if !shown
             || self.board.panel.is_none()
             || self.dialogs.bot.is_some()

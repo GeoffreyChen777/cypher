@@ -34,6 +34,7 @@ struct BotOverviewPage: View {
     @State private var actions = BotActionRunner()
     @State private var askingShortcut: BotShortcut?
     @State private var shortcutInput = ""
+    @State private var confirmNewTopic = false
 
     /// Routines it lists before "All routines".
     static let routineRows = 5
@@ -105,6 +106,20 @@ struct BotOverviewPage: View {
             .disabled(shortcut.request(with: shortcutInput).isEmpty)
         } message: { shortcut in
             Text(clip(shortcut.request, max: 160))
+        }
+        .confirmationDialog(
+            "Start a new topic?",
+            isPresented: $confirmNewTopic,
+            titleVisibility: .visible
+        ) {
+            Button("New Topic") {
+                actions.run {
+                    _ = try await model.openWorkspaceTopic(botId: bot.id)
+                    dismiss()
+                }
+            }
+        } message: {
+            Text("Open a new parallel topic in this workspace.")
         }
         .botActionAlert(actions)
     }
@@ -281,10 +296,7 @@ struct BotOverviewPage: View {
         } header: {
             ListSectionHeader(title: "Topics") {
                 Button {
-                    actions.run {
-                        _ = try await model.openWorkspaceTopic(botId: bot.id)
-                        dismiss()
-                    }
+                    confirmNewTopic = true
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 15, weight: .semibold))

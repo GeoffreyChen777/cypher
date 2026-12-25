@@ -33,6 +33,7 @@ struct ComposerView: View {
     @State private var showPicker = false
     @State private var uploading = false
     @State private var openingNewTopic = false
+    @State private var confirmNewTopic = false
     @State private var uploadError: String?
     @State private var showModelPicker = false
     /// The host's Settings → Permissions, from the Antigravity line.
@@ -351,14 +352,17 @@ struct ComposerView: View {
                 showStop: runLive && canControl,
                 busy: uploading,
                 hasComments: !(commentDrafts?.comments.isEmpty ?? true),
-                keepExpanded: showModelPicker,
+                keepExpanded: showModelPicker || confirmNewTopic,
                 onSend: send,
                 onStop: {
                     guard canControl else { return }
                     if !store.sendInterrupt() { uploadError = "Couldn't queue Stop. Please retry." }
                 },
                 onNewTopic: (!sideChat && chat.isWorkspaceChat && runLive && canControl)
-                    ? { openNewTopicFromBusyComposer() }
+                    ? {
+                        guard !openingNewTopic, !uploading, canControl else { return }
+                        confirmNewTopic = true
+                    }
                     : nil,
                 openingNewTopic: openingNewTopic,
                 attachments: attachments,
@@ -426,6 +430,23 @@ struct ComposerView: View {
         }
         .sheet(isPresented: $showPermissions, onDismiss: { catalogRevision += 1 }) {
             PermissionSettingsView(deviceId: chat.deviceId)
+        }
+        .confirmationDialog(
+            "Start a new topic?",
+            isPresented: $confirmNewTopic,
+            titleVisibility: .visible
+        ) {
+            let hasDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Button(hasDraft ? "Send in New Topic" : "New Topic") {
+                openNewTopicFromBusyComposer()
+            }
+        } message: {
+            let hasDraft = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Text(
+                hasDraft
+                    ? "Your draft will be sent in a new parallel topic while this one keeps running."
+                    : "Open a new parallel topic in this workspace."
+            )
         }
         .task(
             id:

@@ -991,19 +991,13 @@ impl Composer {
         });
     }
 
-    /// Busy workspace composer's 1-click "New topic": take any non-empty draft
-    /// text as the new topic's initial prompt (clearing the old draft) and ask
-    /// the shell to call `OpenWorkspaceTopic`.
+    /// Busy workspace composer's "New topic": hand any non-empty draft text
+    /// to the shell for confirmation before calling `OpenWorkspaceTopic`. The
+    /// draft stays intact until the user confirms.
     pub(crate) fn trigger_new_topic(&mut self, bot_id: String, cx: &mut Context<Self>) {
         let draft = self.input.read(cx).text().trim().to_string();
         let source_chat_id = self.state.read(cx).selected_chat.clone();
-        let prompt = if draft.is_empty() {
-            None
-        } else {
-            self.input.update(cx, |input, cx| input.set_text("", cx));
-            self.drafts.remove(&self.current_key);
-            Some(draft)
-        };
+        let prompt = (!draft.is_empty()).then_some(draft);
         cx.emit(ComposerEvent::OpenNewTopic {
             bot_id,
             prompt,

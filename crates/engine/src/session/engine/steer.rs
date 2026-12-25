@@ -140,6 +140,19 @@ impl SessionsEngine {
         if self.is_live(chat_id, &run_id) {
             self.set_status(chat_id, SessionStatus::Working, false);
             self.inner.note_message(chat_id, prompt);
+            if !self.inner.is_ephemeral(chat_id)
+                && let Some(titles) = self.inner.titles.get()
+                && let Some(last) = self.last_request(chat_id)
+            {
+                titles.maybe_generate_for_message(
+                    chat_id,
+                    harness,
+                    last.model.as_deref(),
+                    prompt,
+                    &last.cwd,
+                    Some(&user_id),
+                );
+            }
             return Ok(SteerOutcome::Accepted);
         }
         // The run died around the send. Exit drain claimed the entry → its

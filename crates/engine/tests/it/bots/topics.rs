@@ -78,7 +78,11 @@ fn harness(
 ) -> support::TestHarness {
     support::TestHarness::new(id, "Topics", move |request: RunRequest, controls| {
         if controls.host.one_shot || request.prompt.contains("concise 3-5 word title") {
-            return support::reply(id, &request, "title", "Title");
+            let text = match request.model.as_deref() {
+                Some("provider/small-title") => "Small Model Title",
+                _ => "Title",
+            };
+            return support::reply(id, &request, "title", text);
         }
         let chat = controls.host.chat_id.clone().unwrap_or_default();
         let (system, tools) = match &controls.host.profile {
@@ -546,10 +550,11 @@ async fn idle_gap_starts_a_new_topic() {
             system.contains("This chat is split into topics."),
             "{system}"
         );
-        // The closed topic's line spans its messages (its row's dates were
-        // published after the digest was written).
+        // The closed topic's line spans its messages and carries its title
+        // (its row's dates were published after the digest was written).
         assert!(
-            system.contains(&format!(" UTC (read_history session_id {old})")),
+            system.contains(&format!(" UTC · \"Title\" (read_history session_id {old})"))
+                || system.contains(&format!(" UTC (read_history session_id {old})")),
             "{system}"
         );
         assert!(first.tools.iter().any(|t| t == "record_decision"));
@@ -1578,10 +1583,23 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
         "{}",
         pass.prompt
     );
-    // Three silent passes: the engine's fallback.
+    // Three silent passes on an auto-titled topic: the engine's fallback
+    // keeps the existing title instead of overwriting it with raw message 0.
     let second = rig.bot(&bot.id).chat_id;
     *rig.pass.lock().unwrap() = PassMode::Silent;
     rig.a_day(&second).await;
+    wait_for(
+        || {
+            rig.rows(&bot.id)
+                .into_iter()
+                .find(|s| s.id == second)
+                .and_then(|s| s.title)
+                .as_deref()
+                == Some("Title")
+        },
+        "second topic auto-titled before close",
+    )
+    .await;
     // The second topic opened at the first tick's (injected) time.
     rig.tick(now() + 14 * H).await;
     assert_ne!(rig.bot(&bot.id).chat_id, second);
@@ -1610,7 +1628,7 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
     )
     .await;
     let row = state(&rig);
-    assert_eq!(row.title.as_deref(), Some("question 0"));
+    assert_eq!(row.title.as_deref(), Some("Title"));
     assert!(row.summary.unwrap().contains("messages,"));
     // "Summarize again".
     rig.mutate(serde_json::json!({ "op": "retryBotTopicSummary", "segmentId": second }))
@@ -1620,6 +1638,50 @@ async fn the_close_pass_summarizes_and_catches_missed_decisions() {
         state(&rig).summary_state,
         SummaryState::Pending | SummaryState::Running
     ));
+
+    // When a closed topic had NO title yet, fallback derives it from the first
+    // owner message.
+    let third = rig.bot(&bot.id).chat_id;
+    let settled_before = rig.core.sessions.titles().unwrap().settled_calls();
+    rig.a_day(&third).await;
+    wait_for(
+        || rig.core.sessions.titles().unwrap().settled_calls() >= settled_before + 8,
+        "all titling calls for third topic settled",
+    )
+    .await;
+    let mut clear = serde_json::Map::new();
+    clear.insert("title".into(), serde_json::Value::Null);
+    rig.core
+        .workspace
+        .update_record(p::KIND_BOT_SEGMENTS, &third, clear)
+        .unwrap();
+    rig.tick(now() + 28 * H).await;
+    assert_ne!(rig.bot(&bot.id).chat_id, third);
+    let state_third = |rig: &Rig| {
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == third)
+            .unwrap()
+    };
+    for attempt in 1..=3u32 {
+        wait_for(
+            || {
+                let row = state_third(&rig);
+                row.summary_state == SummaryState::Fallback
+                    || (row.summary_state == SummaryState::Pending
+                        && row.pass.as_ref().is_some_and(|p| p.attempts == attempt))
+            },
+            "a failed pass for third",
+        )
+        .await;
+        rig.tick(now() + (28 + i64::from(attempt)) * H).await;
+    }
+    wait_for(
+        || state_third(&rig).summary_state == SummaryState::Fallback,
+        "the third fallback",
+    )
+    .await;
+    assert_eq!(state_third(&rig).title.as_deref(), Some("question 0"));
 }
 
 /// A failed close pass settles its topic in one read-check-write. A
@@ -2122,6 +2184,173 @@ async fn topic_is_offered_only_in_a_workspace_chat() {
     .await;
     assert!(rig.seen_in("plain").is_empty());
     tokio::time::sleep(Duration::from_millis(10)).await;
+}
+
+/// Open workspace topics auto-title on the first owner prompt via the
+/// configured title model (same pipeline as regular sessions), updating both
+/// `BotSegment.title` and `Chat.title`, while skipping synthetic notice turns
+/// (even when the owner's first message lands via routed steer on a parked
+/// session) and preserving pre-titled topics.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn open_topic_auto_titles_with_title_model_and_skips_notices() {
+    let rig = Rig::new().await;
+    rig.core
+        .title_settings
+        .save(&p::TitleModelSettings {
+            model: Some("provider/small-title".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let bot = rig.create_bot(false).await;
+    // 1. Fresh topic: starts untitled, then auto-titles on the first owner prompt.
+    let first_id = bot.chat_id.clone();
+    assert_eq!(
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == first_id)
+            .unwrap()
+            .title,
+        None
+    );
+    rig.say(&first_id, "Investigate iOS panel animation stutter")
+        .await;
+    wait_for(
+        || {
+            rig.rows(&bot.id)
+                .into_iter()
+                .find(|s| s.id == first_id)
+                .and_then(|s| s.title)
+                .is_some()
+        },
+        "first topic auto-titled",
+    )
+    .await;
+    let titled_seg = rig
+        .rows(&bot.id)
+        .into_iter()
+        .find(|s| s.id == first_id)
+        .unwrap();
+    assert_eq!(titled_seg.title.as_deref(), Some("Small Model Title"));
+    assert_eq!(
+        rig.core
+            .workspace
+            .chat(&first_id)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Small Model Title")
+    );
+
+    // 2. Parallel topic opened via OpenWorkspaceTopic: a synthetic notice turn
+    //    must NOT steal the title; the owner's subsequent first message (routed
+    //    into the parked session) auto-titles it cleanly.
+    let opened = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: None,
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    let second_id = opened.chat_id;
+    let before = rig.answers(&second_id);
+    rig.core
+        .doc_host
+        .queue_agent_command(
+            &second_id,
+            SessionCommandPayload::Run {
+                request: rig.request(&second_id, "[Routine \"Morning brief\" finished]"),
+                message_id: format!("{}r-1", p::BOT_EVENT_PREFIX),
+                agent_prompt: None,
+            },
+            cypher_doc::command_author::ROUTINE,
+        )
+        .unwrap();
+    wait_for(
+        || {
+            rig.answers(&second_id) > before
+                && support::status(&rig.core, &second_id) != Some(p::SessionStatus::Working)
+        },
+        "notice turn settled",
+    )
+    .await;
+    assert_eq!(
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == second_id)
+            .unwrap()
+            .title,
+        None,
+        "notice turn must not auto-title the topic"
+    );
+
+    // Owner sends their first real message onto the now-parked session.
+    rig.say(&second_id, "Release Pi Runtime 1.10.0.7").await;
+    wait_for(
+        || {
+            rig.rows(&bot.id)
+                .into_iter()
+                .find(|s| s.id == second_id)
+                .and_then(|s| s.title)
+                .is_some()
+        },
+        "second topic auto-titled after owner message",
+    )
+    .await;
+    assert_eq!(
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == second_id)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Small Model Title")
+    );
+    assert_eq!(
+        rig.core
+            .workspace
+            .chat(&second_id)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Small Model Title")
+    );
+
+    // 3. Pre-titled topic (explicit title) is preserved when the owner writes.
+    let pre = rig
+        .core
+        .bots
+        .open_workspace_topic(p::OpenWorkspaceTopicRequest {
+            bot_id: bot.id.clone(),
+            title: Some("Discuss: Morning brief".into()),
+            prompt: None,
+            from_routine_id: None,
+            model: None,
+            thinking: None,
+            fast: None,
+        })
+        .await
+        .unwrap();
+    rig.say(&pre.chat_id, "Looks good, let's check the metrics")
+        .await;
+    assert_eq!(
+        rig.rows(&bot.id)
+            .into_iter()
+            .find(|s| s.id == pre.chat_id)
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Discuss: Morning brief")
+    );
 }
 
 /// The migration on a copy of a real store, by hand (`#[ignore]`d).

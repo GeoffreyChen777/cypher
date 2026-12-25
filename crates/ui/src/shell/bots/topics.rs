@@ -140,23 +140,7 @@ pub(in crate::shell) fn project_two_zone_sidebar(
             .find(|c| c.id == seg.chat_id)
             .map(|c| state.display_status_for(c, now))
             .unwrap_or(ChatIndicator::Idle);
-        let title = match seg
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            Some(t) => transcript::single_line(t),
-            None => state
-                .chats
-                .iter()
-                .find(|c| c.id == seg.chat_id)
-                .and_then(|c| c.title.as_deref())
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(transcript::single_line)
-                .unwrap_or_else(|| card_title(seg)),
-        };
+        let title = transcript::single_line(&card_title(seg));
         OpenTopicRow {
             segment_id: seg.id.clone(),
             chat_id: seg.chat_id.clone(),
@@ -440,6 +424,27 @@ impl Shell {
                     }
                 }
             },
+        );
+    }
+
+    /// Ask for confirmation before opening a new parallel topic in `bot_id`.
+    pub(in crate::shell) fn confirm_open_workspace_topic(
+        &mut self,
+        bot_id: String,
+        prompt: Option<String>,
+        source_chat_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = prompt
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        self.ask_confirm(
+            super::parts::Confirm::NewTopic {
+                bot_id,
+                prompt,
+                source_chat_id,
+            },
+            cx,
         );
     }
 
@@ -1662,7 +1667,11 @@ impl Shell {
         )
         .debug_selector(|| "bot-header-new-topic".into())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.send_new_topic(cx)))
+        .on_click(
+            cx.listener(|this, _, _, cx| {
+                this.ask_confirm(super::parts::Confirm::RolloverTopic, cx)
+            }),
+        )
         .into_any_element()
     }
 

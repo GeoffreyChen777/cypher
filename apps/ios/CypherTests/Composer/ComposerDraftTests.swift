@@ -154,6 +154,13 @@ final class ComposerDraftTests: XCTestCase {
         XCTAssertTrue(path.contains(CGPoint(x: w - fillet, y: fillet)))
         XCTAssertTrue(path.contains(CGPoint(x: w - fillet, y: h - fillet)))
     }
+
+    func testBusyNewTopicButtonIsHiddenWhileComposerCollapsedAndShownWhenExpanded() {
+        XCTAssertFalse(ComposerShell<EmptyView>.showsNewTopicButton(expanded: false, hasOnNewTopic: true))
+        XCTAssertFalse(ComposerShell<EmptyView>.showsNewTopicButton(expanded: false, hasOnNewTopic: false))
+        XCTAssertTrue(ComposerShell<EmptyView>.showsNewTopicButton(expanded: true, hasOnNewTopic: true))
+        XCTAssertFalse(ComposerShell<EmptyView>.showsNewTopicButton(expanded: true, hasOnNewTopic: false))
+    }
 }
 
 private struct FocusComposerFixture: View {
