@@ -718,11 +718,9 @@ impl Shell {
                 bot_id,
                 prompt,
                 source_chat_id,
-            } => self.open_workspace_topic_request(
-                bot_id,
-                None,
+            } => self.confirm_open_workspace_topic(
+                bot_id.clone(),
                 prompt.clone(),
-                None,
                 source_chat_id.clone(),
                 cx,
             ),

@@ -135,6 +135,17 @@ impl Composer {
         cx.notify();
     }
 
+    /// Clear any draft text for `chat_id` (both live input when selected and
+    /// any stashed draft entry), e.g. after confirming a handoff to a new
+    /// parallel topic.
+    pub fn clear_draft(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        self.drafts.remove(chat_id);
+        if self.current_key == chat_id {
+            self.input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        cx.notify();
+    }
+
     /// Seed staged attachments for `chat_id` (promotion handoff).
     pub fn seed_attachments(
         &mut self,

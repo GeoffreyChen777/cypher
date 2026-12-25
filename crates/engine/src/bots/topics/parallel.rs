@@ -232,6 +232,12 @@ impl Bots {
             chat = %chat_id,
             seq = segment.seq,
             open_topic_count = cap.open_count,
+            has_prompt = req.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()),
+            has_title = req.title.as_deref().is_some_and(|t| !t.trim().is_empty()),
+            from_routine = req
+                .from_routine_id
+                .as_deref()
+                .is_some_and(|r| !r.trim().is_empty()),
             "workspace topic opened"
         );
         Ok(p::OpenWorkspaceTopicReply {

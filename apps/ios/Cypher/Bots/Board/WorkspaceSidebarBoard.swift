@@ -140,6 +140,7 @@ struct WorkspaceSidebarBoard: View {
     @State private var actions = BotActionRunner()
     @State private var sessionActions = SessionActions()
     @State private var deletingRoutine: BotRoutine?
+    @State private var confirmNewTopicBotId: String?
 
     /// Leading text inset shared by rows and `SidebarMoreRow` inside cards:
     /// row horizontal pad (8) + mark slot (15) + mark gap (8) = 31pt.
@@ -158,6 +159,23 @@ struct WorkspaceSidebarBoard: View {
         }
         .botActionAlert(actions)
         .routineDeleteConfirmation($deletingRoutine, runner: actions)
+        .confirmationDialog(
+            "Start a new topic?",
+            isPresented: Binding(
+                get: { confirmNewTopicBotId != nil },
+                set: { if !$0 { confirmNewTopicBotId = nil } }),
+            titleVisibility: .visible,
+            presenting: confirmNewTopicBotId
+        ) { botId in
+            Button("New Topic") {
+                actions.run {
+                    _ = try await model.openWorkspaceTopic(botId: botId)
+                    shell.closeLeftDrawer()
+                }
+            }
+        } message: { _ in
+            Text("Open a new parallel topic in this workspace.")
+        }
         .sessionActionPrompts(sessionActions) { deleted in
             if case .session(let chatId, _) = shell.rightDetailTarget, chatId == deleted.id {
                 shell.closeRightDetail()
@@ -481,10 +499,7 @@ struct WorkspaceSidebarBoard: View {
                 identifier: "board-topics-header"
             ) {
                 Button {
-                    actions.run {
-                        _ = try await model.openWorkspaceTopic(botId: bot.id)
-                        shell.closeLeftDrawer()
-                    }
+                    confirmNewTopicBotId = bot.id
                 } label: {
                     Image(systemName: "plus")
                         .font(.system(size: 12, weight: .semibold))

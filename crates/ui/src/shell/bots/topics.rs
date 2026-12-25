@@ -427,6 +427,27 @@ impl Shell {
         );
     }
 
+    /// Ask for confirmation before opening a new parallel topic in `bot_id`.
+    pub(in crate::shell) fn confirm_open_workspace_topic(
+        &mut self,
+        bot_id: String,
+        prompt: Option<String>,
+        source_chat_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = prompt
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
+        self.ask_confirm(
+            super::parts::Confirm::NewTopic {
+                bot_id,
+                prompt,
+                source_chat_id,
+            },
+            cx,
+        );
+    }
+
     /// Open a new parallel topic in `bot_id` via `OpenWorkspaceTopic`,
     /// optionally seeded with an initial `prompt` or `from_routine_id`, and
     /// focus the newly created topic once the host replies.
@@ -1646,7 +1667,11 @@ impl Shell {
         )
         .debug_selector(|| "bot-header-new-topic".into())
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(cx.listener(|this, _, _, cx| this.send_new_topic(cx)))
+        .on_click(
+            cx.listener(|this, _, _, cx| {
+                this.ask_confirm(super::parts::Confirm::RolloverTopic, cx)
+            }),
+        )
         .into_any_element()
     }
 

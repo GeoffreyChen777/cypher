@@ -10,9 +10,24 @@ use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 /// What the confirm dialog asks before it does it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Confirm {
-    DeleteRoutine { id: String, name: String },
-    DeleteWork { id: String, name: String },
-    RevokeConnection { id: String, name: String },
+    DeleteRoutine {
+        id: String,
+        name: String,
+    },
+    DeleteWork {
+        id: String,
+        name: String,
+    },
+    RevokeConnection {
+        id: String,
+        name: String,
+    },
+    NewTopic {
+        bot_id: String,
+        prompt: Option<String>,
+        source_chat_id: Option<String>,
+    },
+    RolloverTopic,
 }
 
 /// A panel's small upper-case section label ("ROUTINES").
@@ -433,6 +448,23 @@ impl Shell {
                     cx,
                 );
             }
+            Confirm::NewTopic {
+                bot_id,
+                prompt,
+                source_chat_id,
+            } => {
+                if prompt.is_some()
+                    && let Some(src_chat) = source_chat_id.as_deref()
+                    && let Some(sid) = self.slot_for_chat(src_chat, cx)
+                    && let Some(composer) = self.tiles.slots.get(&sid).map(|s| s.composer.clone())
+                {
+                    composer.update(cx, |composer, cx| composer.clear_draft(src_chat, cx));
+                }
+                self.open_workspace_topic_request(&bot_id, None, prompt, None, source_chat_id, cx);
+            }
+            Confirm::RolloverTopic => {
+                self.send_new_topic(cx);
+            }
         }
         cx.notify();
     }
@@ -445,7 +477,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let confirm = self.board.confirm.clone()?;
-        let (title, body, verb) = match &confirm {
+        let (title, body, verb, destructive) = match &confirm {
             Confirm::DeleteRoutine { name, .. } => (
                 "Delete routine?",
                 format!(
@@ -453,6 +485,7 @@ impl Shell {
                      sessions. Results it already posted stay in the chat."
                 ),
                 "Delete",
+                true,
             ),
             Confirm::DeleteWork { name, .. } => (
                 "Delete work?",
@@ -461,6 +494,7 @@ impl Shell {
                      Sessions it started in your projects stay."
                 ),
                 "Delete",
+                true,
             ),
             Confirm::RevokeConnection { name, .. } => (
                 "Disconnect?",
@@ -469,9 +503,39 @@ impl Shell {
                      workspace can no longer ask it. Connecting again takes a new invite."
                 ),
                 "Disconnect",
+                true,
+            ),
+            Confirm::NewTopic { prompt, .. } => {
+                if prompt.is_some() {
+                    (
+                        "Start a new topic?",
+                        "Send your draft in a new parallel topic in this workspace.".to_string(),
+                        "Send in New Topic",
+                        false,
+                    )
+                } else {
+                    (
+                        "Start a new topic?",
+                        "Open a new empty topic in this workspace.".to_string(),
+                        "New Topic",
+                        false,
+                    )
+                }
+            }
+            Confirm::RolloverTopic => (
+                "Start a new topic?",
+                "Close this topic and start a fresh one in this workspace.".to_string(),
+                "New Topic",
+                false,
             ),
         };
+        let confirm_btn = if destructive {
+            popover::btn_danger(theme, verb)
+        } else {
+            popover::btn_primary(theme, verb)
+        };
         let card = popover::dialog_card(theme)
+            .debug_selector(|| "board-confirm-dialog".into())
             .child(popover::dialog_title(theme, title))
             .child(div().mt(px(6.0)).child(popover::dialog_body(theme, body)))
             .child(
@@ -484,14 +548,16 @@ impl Shell {
                     .child(
                         popover::btn_ghost(theme, "Cancel", "board-confirm-cancel")
                             .id("board-confirm-cancel")
+                            .debug_selector(|| "board-confirm-cancel".into())
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.board.confirm = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        popover::btn_danger(theme, verb)
+                        confirm_btn
                             .id("board-confirm-ok")
+                            .debug_selector(|| "board-confirm-ok".into())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.run_confirm(confirm.clone(), cx)
                             })),

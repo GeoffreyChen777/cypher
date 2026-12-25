@@ -97,6 +97,13 @@ struct ComposerShell<Chips: View>: View {
 
     private var editing: Bool { focus.isFocused }
 
+    /// Only show the busy "New topic" button when the composer is expanded
+    /// (keyboard open or draft in progress), never crammed into the narrow
+    /// collapsed pill where taps to focus or scroll easily misfire.
+    nonisolated static func showsNewTopicButton(expanded: Bool, hasOnNewTopic: Bool) -> Bool {
+        expanded && hasOnNewTopic
+    }
+
     private var expanded: Bool {
         alwaysExpanded || keepExpanded || editing || !attachments.isEmpty || hasComments
             || draft.contains("\n") || draft.count > 26
@@ -199,7 +206,7 @@ struct ComposerShell<Chips: View>: View {
                 }
                 .padding(.top, 8)
             } else {
-                actionCluster
+                gaugedActionButton
             }
         }
         // 12pt right of the send button in both forms, room for the context
@@ -269,12 +276,13 @@ struct ComposerShell<Chips: View>: View {
         .id(editorRevision)
     }
 
-    /// Trailing action cluster: when a workspace topic is actively working, the
-    /// "New topic" button wraps concentrically around the circular Steer/Stop
-    /// button using negative spacing equal to its horn overlap.
+    /// Trailing action cluster (expanded composer only): when a workspace
+    /// topic is actively working, the "New topic" button wraps concentrically
+    /// around the circular Steer/Stop button using negative spacing equal to
+    /// its horn overlap.
     @ViewBuilder
     private var actionCluster: some View {
-        if onNewTopic != nil {
+        if Self.showsNewTopicButton(expanded: expanded, hasOnNewTopic: onNewTopic != nil) {
             let metrics = HuggingPillMetrics.composer
             HStack(spacing: -metrics.overlap) {
                 newTopicButton(metrics: metrics)

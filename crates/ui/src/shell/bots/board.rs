@@ -707,7 +707,7 @@ impl Shell {
                     cx.stop_propagation();
                     match &action {
                         HeaderAction::NewTopic(bot_id) => {
-                            this.open_workspace_topic_request(bot_id, None, None, None, None, cx)
+                            this.confirm_open_workspace_topic(bot_id.clone(), None, None, cx)
                         }
                         HeaderAction::NewRoutine => this.open_job_form(
                             super::schedule::FormTarget::NewRoutine,
