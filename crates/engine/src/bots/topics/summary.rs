@@ -533,7 +533,9 @@ impl Bots {
         if !ended.is_empty() {
             summary.push_str(&format!(" Ended: {}.", ended.join(", ")));
         }
-        row.title = first.or_else(|| Some(p::card_title(row)));
+        if row.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            row.title = first.or_else(|| Some(p::card_title(row)));
+        }
         row.summary = Some(summary);
         row.summary_state = SummaryState::Fallback;
         row.pass = None;

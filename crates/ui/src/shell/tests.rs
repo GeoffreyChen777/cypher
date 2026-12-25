@@ -5288,6 +5288,42 @@ fn parallel_topics_two_zone_sidebar_projection_and_spine_collapse() {
         .unwrap();
     let t1_after_ids: Vec<&str> = t1_after.children.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(t1_after_ids, vec!["w-live", "r-scoped"]);
+
+    // An untitled open topic (`BotSegment.title == None`) falls back to
+    // `Topic {seq}` via `card_title(seg)` even when its underlying `Chat.title`
+    // carries the workspace name; once `BotSegment.title` lands, it shows it.
+    let mut t3_chat = topic_chat("t3", false);
+    t3_chat.title = Some("Bob".into());
+    let mut chats_with_t3 = state.chats.clone();
+    chats_with_t3.push(t3_chat);
+    state.apply_chats(chats_with_t3);
+    let mut seg3 = parallel_segment("t3", 3, "open", "", None);
+    seg3.title = None;
+    let mut records_with_t3 = state.bot_records.clone();
+    records_with_t3.segments.push(seg3);
+    state.apply_bot_records(records_with_t3.clone());
+    let proj_t3 = bots::project_two_zone_sidebar(&state, &bob, "t3", None, now);
+    let t3_row = proj_t3
+        .open_topics
+        .iter()
+        .find(|t| t.chat_id == "t3")
+        .unwrap();
+    assert_eq!(t3_row.title, "Topic 3");
+
+    records_with_t3
+        .segments
+        .iter_mut()
+        .find(|s| s.chat_id == "t3")
+        .unwrap()
+        .title = Some("Fix Panel Animation".into());
+    state.apply_bot_records(records_with_t3);
+    let proj_t3_named = bots::project_two_zone_sidebar(&state, &bob, "t3", None, now);
+    let t3_named_row = proj_t3_named
+        .open_topics
+        .iter()
+        .find(|t| t.chat_id == "t3")
+        .unwrap();
+    assert_eq!(t3_named_row.title, "Fix Panel Animation");
 }
 
 /// Clicking a child Work or scoped Routine on ANOTHER Topic's spine opens its

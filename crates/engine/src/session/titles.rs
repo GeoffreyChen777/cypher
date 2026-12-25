@@ -142,6 +142,21 @@ impl TitleGenerator {
         prompt: &str,
         cwd: &str,
     ) -> bool {
+        self.maybe_generate_for_message(chat_id, harness, model, prompt, cwd, None)
+    }
+
+    /// [`Self::maybe_generate`] carrying the triggering user message id so
+    /// workspace topics skip synthetic notice/agent turns and only auto-title
+    /// from the owner's own messages.
+    pub fn maybe_generate_for_message(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        model: Option<&str>,
+        prompt: &str,
+        cwd: &str,
+        message_id: Option<&str>,
+    ) -> bool {
         let started = self
             .inner
             .in_flight
@@ -162,10 +177,18 @@ impl TitleGenerator {
         let chat_id = chat_id.to_string();
         let prompt = prompt.to_string();
         let cwd = cwd.to_string();
+        let message_id = message_id.map(str::to_owned);
         tokio::spawn(async move {
             let _held = held;
             if let Err(err) = this
-                .generate(&chat_id, harness, model.as_deref(), &prompt, &cwd)
+                .generate(
+                    &chat_id,
+                    harness,
+                    model.as_deref(),
+                    &prompt,
+                    &cwd,
+                    message_id.as_deref(),
+                )
                 .await
             {
                 tracing::debug!(chat = %chat_id, error = %err, "chat auto-titling skipped");
@@ -183,6 +206,31 @@ impl TitleGenerator {
         self.inner.settled.load(Ordering::SeqCst)
     }
 
+    /// Whether a prompt + message id on a workspace topic is a real owner
+    /// message (not a synthetic notice turn, peer answer, brief, or slash
+    /// command).
+    fn is_owner_topic_prompt(message_id: Option<&str>, prompt: &str) -> bool {
+        if let Some(id) = message_id
+            && (id.starts_with(cypher_proto::BOT_EVENT_PREFIX)
+                || id.starts_with("bot-answer-")
+                || id.starts_with("peer-")
+                || id.ends_with("-brief"))
+        {
+            return false;
+        }
+        let trimmed = prompt.trim();
+        !trimmed.is_empty() && !trimmed.starts_with('/')
+    }
+
+    fn topic_needs_title(&self, chat_id: &str) -> bool {
+        self.inner
+            .workspace
+            .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, chat_id)
+            .is_some_and(|seg| {
+                !seg.is_range() && seg.title.as_deref().is_none_or(|t| t.trim().is_empty())
+            })
+    }
+
     async fn generate(
         &self,
         chat_id: &str,
@@ -190,13 +238,20 @@ impl TitleGenerator {
         chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
+        message_id: Option<&str>,
     ) -> Result<(), EngineError> {
         let chat = self
             .inner
             .workspace
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("chat has no workspace row".into()))?;
-        if chat.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        let is_topic = chat.bot.as_ref().is_some_and(|m| m.is_owner_chat());
+        if is_topic {
+            if !Self::is_owner_topic_prompt(message_id, prompt) || !self.topic_needs_title(chat_id)
+            {
+                return Ok(());
+            }
+        } else if chat.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             return Ok(()); // already named
         }
 
@@ -217,10 +272,15 @@ impl TitleGenerator {
             return Ok(());
         }
 
-        // Re-read after the model call: a user may have named the chat or checked
-        // out another branch while the throwaway generation was live.
+        // Re-read after the model call: a user (or close pass) may have named
+        // the chat/topic or checked out another branch while the throwaway
+        // generation was live.
         let latest = self.inner.workspace.chat(chat_id)?.unwrap_or(chat);
-        if latest
+        if is_topic {
+            if !self.topic_needs_title(chat_id) {
+                return Ok(());
+            }
+        } else if latest
             .title
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty())
@@ -233,6 +293,20 @@ impl TitleGenerator {
             if let Some(hook) = hook {
                 hook().await;
             }
+        }
+
+        if is_topic {
+            // Checked and written (`BotSegment.title` + `Chat.title`) under
+            // one registry lock: a title that landed meanwhile wins.
+            if !self
+                .inner
+                .workspace
+                .rename_topic_if_untitled(chat_id, &title)?
+            {
+                return Ok(());
+            }
+            tracing::info!(chat = %chat_id, title = %title, "workspace topic auto-titled");
+            return Ok(());
         }
 
         // The write itself re-checks under the registry lock: a name set
@@ -555,6 +629,7 @@ mod tests {
                     None,
                     "Fix the title picker",
                     dir.path().to_str().unwrap(),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -589,7 +664,7 @@ mod tests {
         );
         // Previously named chats must not be renamed by a changed preference.
         generator
-            .generate("one", HarnessId::Mock, None, "different prompt", "")
+            .generate("one", HarnessId::Mock, None, "different prompt", "", None)
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 5);
@@ -645,7 +720,14 @@ mod tests {
         let cwd = dir.path().to_string_lossy().to_string();
         let run = tokio::spawn(async move {
             titler
-                .generate("racy", HarnessId::Mock, None, "Fix the title picker", &cwd)
+                .generate(
+                    "racy",
+                    HarnessId::Mock,
+                    None,
+                    "Fix the title picker",
+                    &cwd,
+                    None,
+                )
                 .await
         });
         entered_rx.await.expect("the titler reached its write");
@@ -705,7 +787,7 @@ mod tests {
                 )
                 .unwrap();
             generator
-                .generate(id, HarnessId::Mock, None, "Fix the title picker", "")
+                .generate(id, HarnessId::Mock, None, "Fix the title picker", "", None)
                 .await
                 .unwrap();
             let title = core.workspace.chat(id).unwrap().unwrap().title.unwrap();
@@ -959,7 +1041,14 @@ mod tests {
                     .create_chat(id, None, Some(&core.device_id), None, Some(dir))
                     .unwrap();
                 generator
-                    .generate(id, harness, Some(chat_model), "Fix the title picker", "")
+                    .generate(
+                        id,
+                        harness,
+                        Some(chat_model),
+                        "Fix the title picker",
+                        "",
+                        None,
+                    )
                     .await
                     .unwrap();
                 core.workspace.chat(id).unwrap().unwrap().title.unwrap()
@@ -1036,5 +1125,250 @@ mod tests {
         assert_eq!(clean_title("\"Fix Login Flow\"\nextra"), "Fix Login Flow");
         assert_eq!(clean_title("# Add Dark Mode  "), "Add Dark Mode");
         assert_eq!(clean_title("   "), "");
+    }
+
+    #[tokio::test]
+    async fn workspace_topic_auto_titles_with_configured_model_and_skips_notices() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(RecordingTitleHarness {
+            requests: requests.clone(),
+        }));
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/small-title".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let bot = core
+            .bots
+            .create(crate::bots::CreateBot {
+                name: "Cypher".into(),
+                icon: None,
+                color: None,
+                instructions: None,
+                scope: Default::default(),
+                capabilities: None,
+                plans: Default::default(),
+                session_choice: Default::default(),
+                model: Some("openai/gpt-5".into()),
+                reasoning: None,
+            })
+            .unwrap();
+        let topic_id = bot.chat_id.clone();
+        // New workspace topics start with BotSegment.title == None and Chat.title == bot.name.
+        assert_eq!(
+            core.workspace
+                .chat(&topic_id)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Cypher")
+        );
+        assert_eq!(
+            core.workspace
+                .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, &topic_id)
+                .unwrap()
+                .title,
+            None
+        );
+
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        let cwd = dir.path().to_str().unwrap();
+
+        // Synthetic notice/agent turns and slash commands must never name the topic.
+        for (msg_id, prompt) in [
+            (Some("bot-event-r1"), "[Routine \"Morning brief\" finished]"),
+            (Some("bot-answer-1"), "[Peer answer]"),
+            (Some("peer-1"), "peer question"),
+            (Some("plan-brief"), "brief"),
+            (Some("m-slash"), "/topic"),
+            (Some("m-blank"), "   "),
+        ] {
+            generator
+                .generate(
+                    &topic_id,
+                    HarnessId::Pi,
+                    Some("openai/gpt-5"),
+                    prompt,
+                    cwd,
+                    msg_id,
+                )
+                .await
+                .unwrap();
+        }
+        assert!(
+            requests.lock().unwrap().is_empty(),
+            "non-owner or slash turns must not call the title model"
+        );
+        assert_eq!(
+            core.workspace
+                .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, &topic_id)
+                .unwrap()
+                .title,
+            None
+        );
+
+        // Renaming the workspace while its topic is still untitled updates Chat.title.
+        assert!(
+            core.workspace
+                .update_bot(
+                    &bot.id,
+                    &cypher_doc::BotUpdate {
+                        name: Some("Cypher Renamed".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            core.workspace
+                .chat(&topic_id)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Cypher Renamed")
+        );
+
+        // First real owner prompt auto-titles the topic with the configured small model,
+        // updating BOTH BotSegment.title and Chat.title.
+        generator
+            .generate(
+                &topic_id,
+                HarnessId::Pi,
+                Some("openai/gpt-5"),
+                "Fix the iOS panel animation stutter",
+                cwd,
+                Some("m-owner-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            requests.lock().unwrap()[0].model.as_deref(),
+            Some("provider/small-title")
+        );
+        assert_eq!(
+            core.workspace
+                .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, &topic_id)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Chosen Model Title")
+        );
+        assert_eq!(
+            core.workspace
+                .chat(&topic_id)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Chosen Model Title")
+        );
+
+        // Subsequent prompts on the already-titled topic never re-run the title model.
+        generator
+            .generate(
+                &topic_id,
+                HarnessId::Pi,
+                Some("openai/gpt-5"),
+                "Another follow-up prompt",
+                cwd,
+                Some("m-owner-2"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
+
+        // Renaming the workspace after the topic has a title keeps the topic's Chat.title.
+        assert!(
+            core.workspace
+                .update_bot(
+                    &bot.id,
+                    &cypher_doc::BotUpdate {
+                        name: Some("Cypher Again".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            core.workspace
+                .chat(&topic_id)
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Chosen Model Title")
+        );
+
+        // Race safety: a title written to BotSegment between the check and write wins.
+        let reply = core
+            .bots
+            .open_workspace_topic(cypher_proto::OpenWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                title: None,
+                prompt: None,
+                from_routine_id: None,
+                model: None,
+                thinking: None,
+                fast: None,
+            })
+            .await
+            .unwrap();
+        let racy_id = reply.chat_id;
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let gate = Arc::new(std::sync::Mutex::new(Some((entered_tx, release_rx))));
+        *generator.inner.before_title_write.lock().unwrap() = Some(Arc::new(move || {
+            let gate = gate.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+            })
+        }));
+        let titler = generator.clone();
+        let racy_id_task = racy_id.clone();
+        let cwd_owned = cwd.to_string();
+        let run = tokio::spawn(async move {
+            titler
+                .generate(
+                    &racy_id_task,
+                    HarnessId::Pi,
+                    Some("openai/gpt-5"),
+                    "Race condition test",
+                    &cwd_owned,
+                    Some("m-race"),
+                )
+                .await
+        });
+        entered_rx.await.expect("titler reached write seam");
+        let mut fields = serde_json::Map::new();
+        fields.insert("title".into(), serde_json::json!("Explicit Winner"));
+        core.workspace
+            .update_record(cypher_proto::KIND_BOT_SEGMENTS, &racy_id, fields)
+            .unwrap();
+        release_tx.send(()).unwrap();
+        run.await.unwrap().unwrap();
+        assert_eq!(
+            core.workspace
+                .record::<cypher_proto::BotSegment>(cypher_proto::KIND_BOT_SEGMENTS, &racy_id)
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Explicit Winner")
+        );
+
+        core.shutdown().await;
     }
 }

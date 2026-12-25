@@ -229,6 +229,39 @@ impl WorkspaceHost {
         })?)
     }
 
+    /// Name a workspace topic only while its segment row still has no title —
+    /// check and writes (`BotSegment.title` and `Chat.title`) under one
+    /// registry lock, so a name set in between (an explicit title, a close
+    /// pass, another device) is never overwritten. Returns whether it wrote.
+    pub fn rename_topic_if_untitled(
+        &self,
+        chat_id: &str,
+        title: &str,
+    ) -> Result<bool, EngineError> {
+        let clipped = cypher_proto::clip(title.trim(), cypher_proto::TOPIC_TITLE_MAX);
+        if clipped.is_empty() {
+            return Ok(false);
+        }
+        self.mutate(|doc| -> Result<bool, EngineError> {
+            let Some(seg) = doc
+                .record(cypher_proto::KIND_BOT_SEGMENTS, chat_id)
+                .and_then(|value| serde_json::from_value::<cypher_proto::BotSegment>(value).ok())
+            else {
+                return Ok(false);
+            };
+            if seg.is_range() || seg.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+                return Ok(false);
+            }
+            let mut fields = serde_json::Map::new();
+            fields.insert("title".into(), serde_json::Value::String(clipped.clone()));
+            let wrote = doc.update_record(cypher_proto::KIND_BOT_SEGMENTS, chat_id, fields)?;
+            if wrote {
+                let _ = doc.rename_chat(chat_id, &clipped)?;
+            }
+            Ok(wrote)
+        })
+    }
+
     /// Edit a chat row and write it back as one registry mutation: the row
     /// is read under the lock the write holds, so a write landing between
     /// the caller's request and this edit (a rename, a status) is kept,
@@ -612,8 +645,9 @@ impl WorkspaceHost {
         Ok(self.read(|doc| doc.read_bots())?)
     }
 
-    /// LWW edit from any device. A rename also retitles the bot's chat, so
-    /// its tab reads the bot's name. `false` when no such bot.
+    /// LWW edit from any device. A rename also retitles the bot's chat while
+    /// its topic has no title of its own, so its tab reads the bot's name.
+    /// `false` when no such bot.
     pub fn update_bot(
         &self,
         bot_id: &str,
@@ -624,7 +658,18 @@ impl WorkspaceHost {
         };
         Ok(self.mutate(|doc| {
             if let Some(name) = &update.name {
-                doc.rename_chat(&bot.chat_id, name)?;
+                let topic_titled = doc
+                    .record(cypher_proto::KIND_BOT_SEGMENTS, &bot.chat_id)
+                    .and_then(|value| {
+                        serde_json::from_value::<cypher_proto::BotSegment>(value).ok()
+                    })
+                    .is_some_and(|seg| {
+                        !seg.is_range()
+                            && seg.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                    });
+                if !topic_titled {
+                    doc.rename_chat(&bot.chat_id, name)?;
+                }
             }
             doc.update_bot(bot_id, update)
         })?)

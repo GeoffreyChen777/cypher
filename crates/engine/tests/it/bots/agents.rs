@@ -315,6 +315,9 @@ async fn a_bot_chat_runs_locked_down() {
     // Bot chats run on Pi; this stand-in answers under its id.
     let harness =
         support::TestHarness::new(HarnessId::Pi, "Recording", move |request, controls| {
+            if controls.host.one_shot {
+                return support::reply(HarnessId::Pi, &request, "title", "Title");
+            }
             seen.lock()
                 .unwrap()
                 .push((request.clone(), controls.host.profile.bot().cloned()));
@@ -503,6 +506,9 @@ fn bot_thread(core: &EngineCore, bot: &Bot, id: &str, origin: BotOrigin) -> Stri
 /// answered.
 fn asking_harness(answers: Arc<Mutex<Vec<Vec<UserInputAnswer>>>>) -> support::TestHarness {
     support::TestHarness::new(HarnessId::Pi, "Asking", move |request, controls| {
+        if controls.host.one_shot {
+            return support::reply(HarnessId::Pi, &request, "title", "Title");
+        }
         let mut answer = (controls.request_input)(vec![UserInputQuestion {
             id: "perm-1".into(),
             header: "Approval".into(),
@@ -947,6 +953,9 @@ async fn owner_turns_learn_where_their_plans_stand() {
     let seen = log.clone();
     let harness =
         support::TestHarness::new(HarnessId::Pi, "Recording", move |request, controls| {
+            if controls.host.one_shot {
+                return support::reply(HarnessId::Pi, &request, "title", "Title");
+            }
             seen.lock()
                 .unwrap()
                 .push((request.clone(), controls.host.profile.bot().cloned()));

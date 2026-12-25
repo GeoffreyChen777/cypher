@@ -140,23 +140,7 @@ pub(in crate::shell) fn project_two_zone_sidebar(
             .find(|c| c.id == seg.chat_id)
             .map(|c| state.display_status_for(c, now))
             .unwrap_or(ChatIndicator::Idle);
-        let title = match seg
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-        {
-            Some(t) => transcript::single_line(t),
-            None => state
-                .chats
-                .iter()
-                .find(|c| c.id == seg.chat_id)
-                .and_then(|c| c.title.as_deref())
-                .map(str::trim)
-                .filter(|t| !t.is_empty())
-                .map(transcript::single_line)
-                .unwrap_or_else(|| card_title(seg)),
-        };
+        let title = transcript::single_line(&card_title(seg));
         OpenTopicRow {
             segment_id: seg.id.clone(),
             chat_id: seg.chat_id.clone(),

@@ -316,6 +316,10 @@ struct RunLoop<'r> {
     narration: crate::session::progress::NarrationClock,
     /// What the turn did so far, for the chat's goal (§3.5); reset at its Done.
     goal_tally: crate::goal::TurnTally,
+    /// Active turn's visible prompt and message id for Done-time title retry
+    /// (updated when a parked/live run advances to a steered turn).
+    active_prompt: String,
+    active_message_id: String,
 }
 
 /// The visible text a turn's tally keeps for the no-progress fingerprint.
@@ -442,6 +446,8 @@ impl<'r> RunLoop<'r> {
     ) -> Self {
         let quiesce = scope.inner.quiesce_windows();
         let idle_limit = scope.inner.idle_limit(scope.chat_id, scope.harness_id);
+        let active_prompt = scope.user_prompt.to_owned();
+        let active_message_id = resume_state.user_message_id.clone();
         Self {
             idle_limit,
             idle_defer_until: None,
@@ -464,6 +470,8 @@ impl<'r> RunLoop<'r> {
             resume_state: Some(resume_state),
             narration: Default::default(),
             goal_tally: Default::default(),
+            active_prompt,
+            active_message_id,
         }
     }
 
@@ -941,8 +949,10 @@ impl<'r> RunLoop<'r> {
         if let Some(h) = lock(&inner.runs)
             .get(chat_id)
             .filter(|h| h.run_id == self.scope.run_id)
+            && let Some(steered) = lock(&h.routed_steers).pop_front()
         {
-            lock(&h.routed_steers).pop_front();
+            self.active_prompt = steered.prompt;
+            self.active_message_id = steered.message_id;
         }
     }
 
@@ -1257,12 +1267,13 @@ impl<'r> RunLoop<'r> {
             let chat_model = lock(&inner.last_requests)
                 .get(chat_id)
                 .and_then(|r| r.model.clone());
-            titles.maybe_generate(
+            titles.maybe_generate_for_message(
                 chat_id,
                 scope.harness_id,
                 chat_model.as_deref(),
-                scope.user_prompt,
+                &self.active_prompt,
                 scope.run_cwd,
+                Some(&self.active_message_id),
             );
         }
         // PERSISTENT SESSION: a cleanly completed turn on a steerable

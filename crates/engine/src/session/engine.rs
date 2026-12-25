@@ -1486,6 +1486,18 @@ impl SessionsEngine {
                     // "completed" flash on every remote send.
                     self.set_status(chat_id, SessionStatus::Working, false);
                     self.inner.note_message(chat_id, &visible_prompt);
+                    if !self.inner.is_ephemeral(chat_id)
+                        && let Some(titles) = self.inner.titles.get()
+                    {
+                        titles.maybe_generate_for_message(
+                            chat_id,
+                            harness_id,
+                            request.model.as_deref(),
+                            &visible_prompt,
+                            &request.cwd,
+                            Some(&user_id),
+                        );
+                    }
                     return Ok(run_id);
                 }
                 // The run died around the send. If its exit drain already
@@ -1683,12 +1695,13 @@ impl SessionsEngine {
         if !self.inner.is_ephemeral(chat_id)
             && let Some(titles) = self.inner.titles.get()
         {
-            titles.maybe_generate(
+            titles.maybe_generate_for_message(
                 chat_id,
                 harness_id,
                 request.model.as_deref(),
                 &visible_prompt,
                 &request.cwd,
+                Some(&user_id),
             );
         }
 

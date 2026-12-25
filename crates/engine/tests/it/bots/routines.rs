@@ -31,6 +31,9 @@ type Runs = Arc<Mutex<Vec<(RunRequest, Option<cypher_harness::BotRunEnv>)>>>;
 /// "Report: <last line of the prompt>".
 fn harness(runs: Runs, hold: Arc<Notify>) -> TestHarness {
     TestHarness::new(HarnessId::Pi, "Scheduled", move |request, controls| {
+        if controls.host.one_shot {
+            return support::reply(HarnessId::Pi, &request, "title", "Title");
+        }
         runs.lock()
             .unwrap()
             .push((request.clone(), controls.host.profile.bot().cloned()));
