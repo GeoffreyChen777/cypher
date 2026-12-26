@@ -10,6 +10,7 @@ fn round_trip() {
         sound_enabled: false,
         notifications_enabled: false,
         notifications_background_only: false,
+        standing_routine_notifications: true,
         dock_badge_enabled: false,
         right_pane_width: 700.0,
         bot_panel_width: 520.0,
@@ -66,6 +67,7 @@ fn round_trip() {
         "\"rootPick\"",
         "\"windowMode\": \"botboard\"",
         "\"botboardBot\"",
+        "\"standingRoutineNotifications\": true",
     ] {
         assert!(json.contains(key), "{key} missing: {json}");
     }
@@ -373,6 +375,10 @@ fn settings_without_appearance_default_to_system() {
     assert!(
         loaded.notifications_background_only,
         "pre-banner files default background-only on"
+    );
+    assert!(
+        !loaded.standing_routine_notifications,
+        "pre-routine-toggle files default standing routine notifications off"
     );
     assert!(
         loaded.dock_badge_enabled,

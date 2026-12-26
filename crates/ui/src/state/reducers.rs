@@ -303,6 +303,7 @@ impl AppState {
             work.close_steps(now);
         }
         self.bot_records = records;
+        self.bot_records_synced = true;
     }
 
     /// First project on the composer's picked device (falling back through

@@ -266,13 +266,15 @@ impl Shell {
 
     /// The chime / banner settings: the main window's live copy (a project
     /// window's own `settings` is a boot-time snapshot and never saved).
-    pub(super) fn chime_settings(&self, cx: &App) -> (bool, bool, bool) {
-        let flags = |s: &UiSettings| {
-            (
-                s.sound_enabled,
-                s.notifications_enabled,
-                s.notifications_background_only,
-            )
+    pub(super) fn notification_settings(
+        &self,
+        cx: &App,
+    ) -> crate::shell::notifications::DesktopNotificationSettings {
+        let flags = |s: &UiSettings| crate::shell::notifications::DesktopNotificationSettings {
+            sound_enabled: s.sound_enabled,
+            notifications_enabled: s.notifications_enabled,
+            background_only: s.notifications_background_only,
+            standing_routines: s.standing_routine_notifications,
         };
         match self.project_window.as_ref().and_then(|_| main_shell(cx)) {
             Some(main) => flags(&main.read(cx).settings),
