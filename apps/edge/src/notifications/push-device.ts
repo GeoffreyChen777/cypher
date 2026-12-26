@@ -3,16 +3,30 @@
  * requires the exact opaque lease capability. */
 import type { Env } from "../env";
 import { type PushMessage, validBadge, type BadgeSnapshot } from "./apns";
-import { notificationJSON as json, object, identifier, readNotificationJSON } from "./notifications-model";
+import {
+  notificationJSON as json, object, identifier, readNotificationJSON,
+  NOTIFICATION_EVENT_KINDS, NOTIFICATION_ITEM_KINDS, NOTIFICATION_SOURCE_KINDS,
+  PROJECT_NAME_MAX_CHARS
+} from "./notifications-model";
 import { ID_RE } from "../identifiers";
 
-/** A workspace notice's extra payload fields, when present, are plain ids
- * and a known Needs you kind. */
-function validWorkspaceFields(message: PushMessage): boolean {
+/** A notification's extra Phase 1 & workspace fields, when present, must
+ * match the closed enums and plain-id / sanitized-projectName bounds. */
+function validAlertFields(message: PushMessage): boolean {
   if (message.kind === "badge") return true;
   const id = (value: unknown) => value === undefined || (typeof value === "string" && ID_RE.test(value));
+  const validEventKind = message.eventKind === undefined ||
+    NOTIFICATION_EVENT_KINDS.includes(message.eventKind);
+  const validSourceKind = message.sourceKind === undefined ||
+    NOTIFICATION_SOURCE_KINDS.includes(message.sourceKind);
+  const validProjectName = message.projectName === undefined ||
+    (message.workspaceId === undefined &&
+      typeof message.projectName === "string" &&
+      message.projectName.length > 0 &&
+      [...message.projectName].length <= PROJECT_NAME_MAX_CHARS);
   return id(message.workspaceId) && id(message.itemId) &&
-    (message.itemKind === undefined || ["plan", "approval", "review", "asking"].includes(message.itemKind)) &&
+    validEventKind && validSourceKind && validProjectName &&
+    (message.itemKind === undefined || NOTIFICATION_ITEM_KINDS.includes(message.itemKind)) &&
     (message.itemKind === undefined) === (message.itemId === undefined);
 }
 
@@ -82,7 +96,7 @@ export class PushDevice implements DurableObject {
     if (!message || message.scope !== current.scope || !/^[a-f0-9-]{36}$/.test(message.id) ||
         !["completed", "failed", "input", "badge"].includes(message.kind) ||
         ((message.kind === "badge" || message.badgeCount !== undefined || message.badgeRevision !== undefined) &&
-          !validBadge(message)) || !validWorkspaceFields(message)) return json({ error: "invalid" }, 400);
+          !validBadge(message)) || !validAlertFields(message)) return json({ error: "invalid" }, 400);
     const key = `delivery:${message.id}`;
     const previous = await this.ctx.storage.get<{ state: string; at: number }>(key);
     if (previous?.state === "sent") return json({ sent: true });

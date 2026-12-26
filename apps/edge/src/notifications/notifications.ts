@@ -5,15 +5,24 @@ import type { BadgeSnapshot } from "./apns";
 import {
   defaultNotificationSettings, identifier, object, parseActivity, parseSettings,
   readNotificationJSON, notificationJSON as json, notificationDecision, iosViewingChat,
-  chatAttention, narrower, attends, type ChatAttention, botIdOf, askingThreadOf, needsOwner, needsStamp,
-  NEEDS_RECORD_KINDS, INPUT_EXPIRY_MS, type NeedsItem, questionOf, askingStatus, startedByOf, MAX_CHILD_DEPTH,
-  NOTICE_DELAY_MS, SHORT_RUN_MS, ACTIVITY_LEASE_MS, SEEN_SLACK_MS, type Activity, type Notice, type NoticeKind, type NotificationSettings
+  chatAttention, narrower, attends, type ChatAttention, botIdOf, askingThreadOf, askingThreadInfo,
+  needsOwner, needsStamp, NEEDS_RECORD_KINDS, INPUT_EXPIRY_MS, OUTCOME_FRESH_MS, TOPIC_REPLY_DEDUPE_MS,
+  type NeedsItem, isNeedsNotice, questionOf, askingStatus, startedByOf, startedByInfo, MAX_CHILD_DEPTH,
+  workOutcomeOf, isTerminalWorkState, routineScheduleKindOf, routineRunOf,
+  classifyNotification, sanitizeProjectName, isWorkspaceSourceKind, noticeAllowedBySettings,
+  NOTICE_DELAY_MS, SHORT_RUN_MS, ACTIVITY_LEASE_MS, SEEN_SLACK_MS,
+  type Activity, type Notice, type NoticeKind, type NotificationEventKind,
+  type NotificationSettings, type NotificationSourceKind
 } from "./notifications-model";
 
 interface Recipient { id: string; lease: string; installationId: string; epoch: number }
 interface SessionTarget { clientId: string; platform: "desktop" | "ios"; at: number }
 interface BadgeJob extends BadgeSnapshot { id: string; due: number; expires: number; attempt: number }
-type UnreadEvent = Pick<Notice, "id" | "chatId" | "projectId" | "kind" | "child" | "eventAt" | "workspace" | "item" | "from">;
+type UnreadEvent = Pick<
+  Notice,
+  "id" | "chatId" | "projectId" | "kind" | "eventKind" | "sourceKind" | "standingRoutine" |
+  "child" | "eventAt" | "workspace" | "item" | "needsActive" | "from"
+>;
 
 function asyncChildren(fields: Row["fields"] | undefined) {
   const runs = (Array.isArray(fields?.subagents) ? fields.subagents : []).slice(0, 32)
@@ -26,7 +35,7 @@ function asyncChildren(fields: Row["fields"] | undefined) {
 }
 
 /** `notify_kv` keys written per chat as `{prefix}:{chatId}` (forgetChat). */
-const CHAT_STATE_KEYS = ["enqueued", "enqueuedAt", "eventState", "eventStatus", "resumedAt", "run", "target"] as const;
+const CHAT_STATE_KEYS = ["enqueued", "enqueuedAt", "eventState", "eventStatus", "outcomeAt", "resumedAt", "run", "target"] as const;
 
 const recipientKey = (recipient: { id: string; lease: string }): string =>
   `${recipient.id}:${recipient.lease}`;
@@ -96,12 +105,16 @@ export class Notifications {
    * workspace stands. It waits in the workspace's Needs you, as the plan's
    * session: the item names that session whichever chat under it asked.
    * Without a standing workspace the session notifies as itself, as before. */
-  private planQuestion(chat: Row): { botId: string; item: NeedsItem } | undefined {
+  private planQuestion(chat: Row): { botId: string; workId?: string; item: NeedsItem } | undefined {
     let at: Row | undefined = chat;
     for (let depth = 0; at && depth <= MAX_CHILD_DEPTH; depth++) {
       if (at.fields.archived) return undefined;
-      const botId = startedByOf(at.fields);
-      if (botId) return this.workspaceOf(botId) ? { botId, item: { kind: "asking", id: at.id } } : undefined;
+      const started = startedByInfo(at.fields);
+      if (started) {
+        return this.workspaceOf(started.botId)
+          ? { botId: started.botId, ...(started.workId ? { workId: started.workId } : {}), item: { kind: "asking", id: at.id } }
+          : undefined;
+      }
       at = this.parentChat(at);
     }
     return undefined;
@@ -117,7 +130,7 @@ export class Notifications {
     }
     return false;
   }
-  /** A workspace's `bots` row and its own chat, while both stand. */
+  /** A workspace's `bots` row and its primary chat, while both stand. */
   private workspaceOf(botId: string | undefined): { bot: Row; chat: Row } | undefined {
     const bot = botId ? this.row("bots", botId) : undefined;
     const chatId = bot?.fields.chatId;
@@ -125,14 +138,73 @@ export class Notifications {
     if (!bot || bot.deleted || !chat || chat.deleted || chat.fields.archived) return undefined;
     return { bot, chat };
   }
+  /** Mirror of `crates/engine/src/bots/topics.rs::is_open_workspace_topic_chat`:
+   * any chat backed by a whole-doc `open` `botSegments` row for `botId`,
+   * falling back to `bot.fields.chatId === chatId` when no segment row exists. */
+  private isOpenTopicOf(botId: string, chatId: string): boolean {
+    const bot = this.row("bots", botId);
+    if (!bot || bot.deleted) return false;
+    const seg = this.row("botSegments", chatId);
+    if (seg && !seg.deleted) {
+      return seg.fields.botId === botId &&
+        seg.fields.chatId === chatId &&
+        (seg.fields.range === undefined || seg.fields.range === null) &&
+        seg.fields.state === "open";
+    }
+    return bot.fields.chatId === chatId;
+  }
+  /** The open topic chat to file a workspace notice under: `preferredChatId`
+   * when it is a live, non-archived open topic of `botId`, otherwise the
+   * workspace's primary chat (`workspace.chat`). */
+  private workspaceTopicChat(botId: string, preferredChatId?: unknown): Row | undefined {
+    const workspace = this.workspaceOf(botId);
+    if (!workspace) return undefined;
+    if (typeof preferredChatId === "string" && preferredChatId.length > 0 && this.isOpenTopicOf(botId, preferredChatId)) {
+      const topic = this.row("chats", preferredChatId);
+      if (topic && !topic.deleted && !topic.fields.archived) return topic;
+    }
+    return workspace.chat;
+  }
+  private topicForPlan(botId: string, workId: string | undefined): Row | undefined {
+    const work = workId ? this.row("botWork", workId) : undefined;
+    const preferred = work && !work.deleted && work.fields.botId === botId ? work.fields.chatId : undefined;
+    return this.workspaceTopicChat(botId, preferred);
+  }
+  private topicForRoutine(botId: string, routineId: string | undefined): Row | undefined {
+    const routine = routineId ? this.row("botRoutines", routineId) : undefined;
+    const preferred = routine && !routine.deleted && routine.fields.botId === botId &&
+      typeof routine.fields.topicChatId === "string" ? routine.fields.topicChatId.trim() : undefined;
+    return this.workspaceTopicChat(botId, preferred);
+  }
+  private approvalOrigin(botId: string, fields: Row["fields"]): { topicChatId?: unknown; hasWorkId: boolean; fromRoutine: boolean } {
+    const rawWorkId = typeof fields.workId === "string" && fields.workId.length > 0 ? fields.workId : undefined;
+    const threadChatId = typeof fields.threadChatId === "string" && fields.threadChatId.length > 0 ? fields.threadChatId : undefined;
+    const thread = threadChatId ? this.row("chats", threadChatId) : undefined;
+    const asking = thread && !thread.deleted ? askingThreadInfo(thread.fields) : undefined;
+    const workId = rawWorkId ?? (asking?.role === "plan" ? asking.workId : undefined);
+    if (workId) {
+      const work = this.row("botWork", workId);
+      const topicChatId = work && !work.deleted && work.fields.botId === botId ? work.fields.chatId : threadChatId;
+      return { topicChatId, hasWorkId: true, fromRoutine: false };
+    }
+    if (asking?.role === "routine") {
+      const routine = asking.routineId ? this.row("botRoutines", asking.routineId) : undefined;
+      const topicChatId = routine && !routine.deleted && routine.fields.botId === botId &&
+        typeof routine.fields.topicChatId === "string" ? routine.fields.topicChatId.trim() : undefined;
+      return { topicChatId, hasWorkId: false, fromRoutine: true };
+    }
+    return { topicChatId: threadChatId, hasWorkId: false, fromRoutine: false };
+  }
   /** Where a chat's own notices are filed, for muting and the payload: its
-   * project, or -- for a workspace's own chat, which has none -- the
-   * workspace (`projectId` = bot id, `workspace: true`). Any other chat
-   * without a live project never notifies. */
+   * project, or -- for any open owner topic of a standing workspace, which has
+   * none -- the workspace (`projectId` = bot id, `workspace: true`). Any other
+   * chat without a live project never notifies. */
   private placeOf(chat: Row): { projectId: string; workspace: boolean } | undefined {
     const botId = botIdOf(chat.fields);
     if (botId && chatAttention(chat.fields) === "all") {
-      return this.workspaceOf(botId)?.chat.id === chat.id ? { projectId: botId, workspace: true } : undefined;
+      return this.workspaceOf(botId) && this.isOpenTopicOf(botId, chat.id)
+        ? { projectId: botId, workspace: true }
+        : undefined;
     }
     const spaceId = chat.fields.spaceId;
     const space = typeof spaceId === "string" ? this.row("spaces", spaceId) : undefined;
@@ -162,13 +234,18 @@ export class Notifications {
   }
   /** The item was decided (or its thread moved on): withdraw its alert, and
    * the workspace chat's unread mark when that mark is the item's -- as a
-   * workspace's session counts only while it asks. */
+   * workspace's session counts only while it asks. Never clears finished
+   * plan/routine outcome notices (`!isNeedsNotice`). */
   private settleItem(item: NeedsItem): void {
     for (const { notice } of this.events()) {
-      if (notice.item?.kind === item.kind && notice.item.id === item.id) this.remove(notice.id);
+      if (isNeedsNotice(notice) && notice.item.kind === item.kind && notice.item.id === item.id) {
+        this.remove(notice.id);
+      }
     }
     for (const unread of this.unread()) {
-      if (unread.item?.kind === item.kind && unread.item.id === item.id) this.clearUnread(unread.chatId, unread.id);
+      if (isNeedsNotice(unread) && unread.item.kind === item.kind && unread.item.id === item.id) {
+        this.clearUnread(unread.chatId, unread.id);
+      }
     }
   }
   /** A plan's chat moved on: withdraw the alert and unread mark of its
@@ -176,15 +253,70 @@ export class Notifications {
    * asks -- one of several chats under the session settling is not the
    * session's question being answered. */
   private retireAnswered(item: NeedsItem): void {
-    const same = (other: NeedsItem | undefined) => other?.kind === item.kind && other.id === item.id;
+    const same = (n: Pick<Notice, "kind" | "item" | "needsActive">) =>
+      isNeedsNotice(n) && n.item.kind === item.kind && n.item.id === item.id;
     for (const { notice } of this.events()) {
-      if (same(notice.item) && !this.itemPending(item, notice.projectId, notice.from)) this.remove(notice.id);
+      if (same(notice) && !this.itemPending(item, notice.projectId, notice.from)) this.remove(notice.id);
     }
     for (const unread of this.unread()) {
-      if (same(unread.item) && !this.itemPending(item, unread.projectId, unread.from)) {
+      if (same(unread) && !this.itemPending(item, unread.projectId, unread.from)) {
         this.clearUnread(unread.chatId, unread.id);
       }
     }
+  }
+  /** A finished plan or routine was seen (`lastSeenAt` / `lastSeenRunAt`) or
+   * deleted: withdraw matching pending outcome alerts and clear unread marks. */
+  private settleRecordOutcome(kind: "plan" | "routine", id: string, seenAt?: number): void {
+    const match = (n: Pick<Notice, "kind" | "item" | "needsActive">) =>
+      !isNeedsNotice(n) && n.item?.kind === kind && n.item.id === id;
+    for (const { notice } of this.events()) {
+      if (!match(notice)) continue;
+      if (seenAt === undefined || seenAt >= (notice.eventAt ?? notice.at) - SEEN_SLACK_MS) {
+        this.remove(notice.id);
+      }
+    }
+    for (const unread of this.unread()) {
+      if (!match(unread)) continue;
+      if (seenAt === undefined || typeof unread.eventAt !== "number" || seenAt >= unread.eventAt - SEEN_SLACK_MS) {
+        this.clearUnread(unread.chatId, unread.id);
+      }
+    }
+  }
+  /** Did the owner already view the finished plan (`botWork.lastSeenAt`) or
+   * routine run (`botRoutines.lastSeenRunAt`) on any device? */
+  private itemOutcomeSeen(notice: Pick<Notice, "kind" | "item" | "needsActive" | "eventAt">): boolean {
+    if (isNeedsNotice(notice) || !notice.item || typeof notice.eventAt !== "number") return false;
+    if (notice.item.kind === "plan") {
+      const seen = this.row("botWork", notice.item.id)?.fields.lastSeenAt;
+      return typeof seen === "number" && seen >= notice.eventAt - SEEN_SLACK_MS;
+    }
+    if (notice.item.kind === "routine") {
+      const seen = this.row("botRoutines", notice.item.id)?.fields.lastSeenRunAt;
+      return typeof seen === "number" && seen >= notice.eventAt - SEEN_SLACK_MS;
+    }
+    return false;
+  }
+  /** Is a finished plan/routine outcome's backing record still live? */
+  private recordOutcomeAlive(notice: Pick<Notice, "projectId" | "kind" | "item" | "needsActive">): boolean {
+    if (isNeedsNotice(notice) || !notice.item) return true;
+    if (notice.item.kind === "plan") {
+      const work = this.row("botWork", notice.item.id);
+      return !!work && !work.deleted && work.fields.botId === notice.projectId &&
+        workOutcomeOf(work.fields.state) !== undefined;
+    }
+    if (notice.item.kind === "routine") {
+      const routine = this.row("botRoutines", notice.item.id);
+      return !!routine && !routine.deleted && routine.fields.botId === notice.projectId;
+    }
+    return true;
+  }
+  private recordOutcome(chatId: string, now: number): void {
+    const previous = this.get<number>(`outcomeAt:${chatId}`) ?? 0;
+    if (now > previous) this.set(`outcomeAt:${chatId}`, now);
+  }
+  private suppressedByRecentOutcome(chatId: string, now: number): boolean {
+    const last = this.get<number>(`outcomeAt:${chatId}`);
+    return typeof last === "number" && now >= last && now - last <= TOPIC_REPLY_DEDUPE_MS;
   }
   /** A record row (plan, approval, review) changed. It is announced once,
    * when it starts waiting on the owner: on its creation by the workspace's
@@ -215,32 +347,177 @@ export class Notifications {
       if (stamp === undefined || now - stamp > INPUT_EXPIRY_MS) return;
     }
     if (!this.recipients().length || this.get<number>(claim) !== undefined) return;
+    let targetChat: Row | undefined;
+    let eventKind: NotificationEventKind;
+    let sourceKind: NotificationSourceKind;
+    if (kind === "plan") {
+      const classified = classifyNotification({ trigger: "plan", workState: "proposed" });
+      eventKind = classified.eventKind;
+      sourceKind = classified.sourceKind;
+      targetChat = this.workspaceTopicChat(botId as string, after.fields.chatId);
+    } else if (kind === "approval") {
+      const origin = this.approvalOrigin(botId as string, after.fields);
+      const classified = classifyNotification({
+        trigger: "approval",
+        hasWorkId: origin.hasWorkId,
+        fromRoutine: origin.fromRoutine
+      });
+      eventKind = classified.eventKind;
+      sourceKind = classified.sourceKind;
+      targetChat = this.workspaceTopicChat(botId as string, origin.topicChatId);
+    } else {
+      const classified = classifyNotification({ trigger: "review" });
+      eventKind = classified.eventKind;
+      sourceKind = classified.sourceKind;
+      targetChat = workspace.chat;
+    }
+    if (!targetChat) return;
     this.set(claim, now);
     // Records carry no transition stamp: the Worker's clock is when it was
     // first seen waiting.
-    this.queueItem(workspace.chat, botId as string, item, now);
+    this.queueItem(targetChat, botId as string, item, now, eventKind, sourceKind);
   }
-  /** One `input` notice for a Needs you item, filed under its workspace's own
-   * chat (where the owner answers it) with the item named for the app. */
+  /** Observe `botWork` terminal transitions (`done` / `failed` / `stopped`)
+   * plus owner `lastSeenAt` updates and deletion cleanup. */
+  private observeWorkOutcome(before: Row | undefined, after: Row, sourceDevice: string): void {
+    const claim = `workOutcome:${after.id}`;
+    if (after.deleted) {
+      this.settleRecordOutcome("plan", after.id);
+      this.ctx.storage.sql.exec("DELETE FROM notify_kv WHERE key=?", claim);
+      return;
+    }
+    const seen = after.fields.lastSeenAt, prevSeen = before?.fields.lastSeenAt;
+    if (typeof seen === "number" && (typeof prevSeen !== "number" || seen > prevSeen)) {
+      this.settleRecordOutcome("plan", after.id, seen);
+    }
+    if (!before || before.deleted || isTerminalWorkState(before.fields.state)) return;
+    const outcome = workOutcomeOf(after.fields.state);
+    if (!outcome) return;
+    const botId = after.fields.botId;
+    const workspace = typeof botId === "string" ? this.workspaceOf(botId) : undefined;
+    if (!workspace || workspace.bot.fields.hostDeviceId !== sourceDevice) return;
+    const endedAt = after.fields.endedAt;
+    const now = Date.now();
+    if (typeof endedAt !== "number" || !Number.isFinite(endedAt) || Math.abs(now - endedAt) > OUTCOME_FRESH_MS) return;
+    if (!this.recipients().length || this.get<string>(claim) !== undefined) return;
+    const chat = this.workspaceTopicChat(botId as string, after.fields.chatId);
+    if (!chat) return;
+    const classified = classifyNotification({ trigger: "plan", workState: outcome });
+    this.set(claim, outcome);
+    this.queueRecordOutcome(
+      chat, botId as string, { kind: "plan", id: after.id }, endedAt,
+      classified.eventKind, classified.sourceKind, classified.legacyKind, false,
+      `plan/${after.id}/${outcome}`
+    );
+  }
+  /** Observe `botRoutines` finished runs (`done` / `failed`), owner
+   * `lastSeenRunAt` updates, and deletion cleanup. */
+  private observeRoutine(before: Row | undefined, after: Row, sourceDevice: string): void {
+    const claim = `routineOutcome:${after.id}`;
+    if (after.deleted) {
+      this.settleRecordOutcome("routine", after.id);
+      this.ctx.storage.sql.exec("DELETE FROM notify_kv WHERE key=?", claim);
+      return;
+    }
+    const seen = after.fields.lastSeenRunAt, prevSeen = before?.fields.lastSeenRunAt;
+    if (typeof seen === "number" && (typeof prevSeen !== "number" || seen > prevSeen)) {
+      this.settleRecordOutcome("routine", after.id, seen);
+    }
+    if (!before || before.deleted) return;
+    const afterRun = routineRunOf(after.fields.lastRun);
+    if (!afterRun || (afterRun.outcome !== "done" && afterRun.outcome !== "failed")) return;
+    const beforeRun = routineRunOf(before.fields.lastRun);
+    if (beforeRun && afterRun.at < beforeRun.at) return;
+    const alreadyFinishedSameRun = !!beforeRun &&
+      (beforeRun.outcome === "done" || beforeRun.outcome === "failed") &&
+      beforeRun.at === afterRun.at &&
+      beforeRun.endedAt === afterRun.endedAt;
+    if (alreadyFinishedSameRun) return;
+    const botId = after.fields.botId;
+    const workspace = typeof botId === "string" ? this.workspaceOf(botId) : undefined;
+    if (!workspace) return;
+    // Workspace routines run on the bot's hostDeviceId; project routines run
+    // on their target space's deviceId (falling back to hostDeviceId when the
+    // space row carries no deviceId).
+    const target = after.fields.target;
+    const targetSpaceId = target && typeof target === "object" && !Array.isArray(target) &&
+      (target as Record<string, unknown>).kind === "project" &&
+      typeof (target as Record<string, unknown>).spaceId === "string"
+      ? (target as Record<string, unknown>).spaceId as string
+      : undefined;
+    const targetSpace = targetSpaceId ? this.row("spaces", targetSpaceId) : undefined;
+    const expectedDevice = targetSpace && !targetSpace.deleted && typeof targetSpace.fields.deviceId === "string"
+      ? targetSpace.fields.deviceId
+      : workspace.bot.fields.hostDeviceId;
+    if (expectedDevice !== sourceDevice) return;
+    const eventAt = afterRun.endedAt ?? afterRun.at;
+    const now = Date.now();
+    if (Math.abs(now - eventAt) > OUTCOME_FRESH_MS) return;
+    const runKey = `${afterRun.at}:${afterRun.endedAt ?? ""}:${afterRun.outcome}`;
+    if (!this.recipients().length || this.get<string>(claim) === runKey) return;
+    const rawTopicId = typeof after.fields.topicChatId === "string" ? after.fields.topicChatId.trim() : "";
+    const standingRoutine = rawTopicId.length === 0;
+    const chat = this.workspaceTopicChat(botId as string, rawTopicId || undefined);
+    if (!chat) return;
+    const scheduleKind = routineScheduleKindOf(after.fields.schedule);
+    const classified = classifyNotification({
+      trigger: "routine",
+      scheduleKind,
+      outcome: afterRun.outcome
+    });
+    this.set(claim, runKey);
+    this.queueRecordOutcome(
+      chat, botId as string, { kind: "routine", id: after.id }, eventAt,
+      classified.eventKind, classified.sourceKind, classified.legacyKind, standingRoutine,
+      `routine/${after.id}/${afterRun.at}`
+    );
+  }
+  /** One `input` notice for a Needs you item, filed under its originating open
+   * topic chat (or workspace primary chat) with the item named for the app. */
   private queueItem(
-    chat: Row, botId: string, item: NeedsItem, eventAt: number, from?: string
+    chat: Row, botId: string, item: NeedsItem, eventAt: number,
+    eventKind: NotificationEventKind, sourceKind: NotificationSourceKind, from?: string
   ): ReturnType<Notifications["enqueue"]> | undefined {
     const recipients = this.recipients().map(({ id, lease }) => ({ id, lease }));
     if (!recipients.length) return undefined;
     const now = Date.now();
     return this.enqueue({
-      id: crypto.randomUUID(), chatId: chat.id, projectId: botId, kind: "input", child: false,
+      id: crypto.randomUUID(), chatId: chat.id, projectId: botId, kind: "input",
+      eventKind, sourceKind, child: false,
       run: `${item.kind}/${item.id}`, at: now, expires: now + INPUT_EXPIRY_MS, recipients, attempt: 0,
-      eventAt, workspace: true, item, ...(from && from !== item.id ? { from } : {})
+      eventAt, workspace: true, item, needsActive: true, ...(from && from !== item.id ? { from } : {})
     });
   }
+  /** One outcome notice for a finished `botWork` plan or `botRoutines` run. */
+  private queueRecordOutcome(
+    chat: Row, botId: string, item: { kind: "plan" | "routine"; id: string },
+    eventAt: number, eventKind: NotificationEventKind, sourceKind: NotificationSourceKind,
+    kind: NoticeKind, standingRoutine: boolean, run: string
+  ): ReturnType<Notifications["enqueue"]> | undefined {
+    const recipients = this.recipients().map(({ id, lease }) => ({ id, lease }));
+    if (!recipients.length) return undefined;
+    const now = Date.now();
+    const notice: Notice = {
+      id: crypto.randomUUID(), chatId: chat.id, projectId: botId, kind,
+      eventKind, sourceKind, ...(standingRoutine ? { standingRoutine: true } : {}),
+      child: false, run, at: now, expires: now + 600_000, recipients, attempt: 0,
+      source: "record", eventAt, workspace: true, item, needsActive: false
+    };
+    if (!noticeAllowedBySettings(notice, this.settings())) return undefined;
+    this.recordOutcome(chat.id, now);
+    return this.enqueue(notice);
+  }
   /** Make `notice` its chat's one pending alert and unread mark, replacing
-   * superseded state rather than accumulating alerts during flapping. A
-   * workspace's turn usually ends as it proposes a plan or asks for an
-   * approval: the item is the news, so a "completed" never displaces it. */
+   * superseded state rather than accumulating alerts during flapping. Outcome
+   * notices never displace a pending Needs-you `input` notice on the same chat
+   * (and record-based outcomes never displace any pending `input` notice). */
   private enqueue(notice: Notice): "queued" | "read" | "superseded" {
+    if (this.itemOutcomeSeen(notice)) return "read";
     const pending = this.events().filter(e => e.notice.chatId === notice.chatId);
-    if (notice.kind === "completed" && pending.some(e => e.notice.item)) return "superseded";
+    if (notice.kind !== "input" &&
+        pending.some(e => isNeedsNotice(e.notice) || (notice.source === "record" && e.notice.kind === "input"))) {
+      return "superseded";
+    }
     for (const e of pending) this.remove(e.notice.id);
     // An event arriving while the session is already visible is read too.
     // Remember the dedupe marker even if the viewer leaves before flush.
@@ -258,7 +535,12 @@ export class Notifications {
     return "queued";
   }
   private recipients(): Recipient[] { return this.get<Recipient[]>("recipients") ?? []; }
-  private settings(): NotificationSettings { return this.get<NotificationSettings>("settings") ?? defaultNotificationSettings(); }
+  private settings(): NotificationSettings {
+    const stored = this.get<NotificationSettings>("settings");
+    return stored
+      ? { ...defaultNotificationSettings(), ...stored, standingRoutines: stored.standingRoutines === true }
+      : defaultNotificationSettings();
+  }
   private target(chatId: string): SessionTarget | undefined { return this.get<SessionTarget>(`target:${chatId}`); }
   /** The session went (back) to work at host time `at`: any question asked
    * before it has been answered. */
@@ -350,10 +632,17 @@ export class Notifications {
   private markUnread(notice: Notice): void {
     if (notificationDecision(notice, this.settings(), [], Date.now()) === "drop") return;
     const before = this.unreadCount();
-    const unread: UnreadEvent = { id: notice.id, chatId: notice.chatId, projectId: notice.projectId,
+    const unread: UnreadEvent = {
+      id: notice.id, chatId: notice.chatId, projectId: notice.projectId,
       kind: notice.kind, child: notice.child, eventAt: notice.eventAt,
-      ...(notice.workspace ? { workspace: true } : {}), ...(notice.item ? { item: notice.item } : {}),
-      ...(notice.from ? { from: notice.from } : {}) };
+      ...(notice.eventKind ? { eventKind: notice.eventKind } : {}),
+      ...(notice.sourceKind ? { sourceKind: notice.sourceKind } : {}),
+      ...(notice.standingRoutine ? { standingRoutine: true } : {}),
+      ...(notice.workspace ? { workspace: true } : {}),
+      ...(notice.item ? { item: notice.item } : {}),
+      ...(notice.needsActive !== undefined ? { needsActive: notice.needsActive } : {}),
+      ...(notice.from ? { from: notice.from } : {})
+    };
     this.ctx.storage.sql.exec("INSERT INTO notify_unread(chat_id,value) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET value=excluded.value",
       notice.chatId, JSON.stringify(unread));
     if (this.unreadCount() !== before) {
@@ -418,18 +707,20 @@ export class Notifications {
         ? seen >= unread.eventAt - SEEN_SLACK_MS
         : typeof lastMessageAt !== "number" || seen >= lastMessageAt;
     });
-    if (read) this.clearUnread(unread.chatId, unread.id);
+    if (read || this.itemOutcomeSeen(unread)) this.clearUnread(unread.chatId, unread.id);
   }
   private pruneUnread(): void {
     const prefs = this.settings();
     for (const notice of this.unread()) {
       const chat = this.row("chats", notice.chatId);
+      const needs = isNeedsNotice(notice);
       if (!chat || chat.deleted || chat.fields.archived || !this.projectAlive(notice) ||
+          (notice.workspace && !this.isOpenTopicOf(notice.projectId, notice.chatId)) ||
           !attends(this.attention(chat), notice.kind) ||
           (this.attention(chat) === "input" && !this.mayBeAsking(notice.chatId)) ||
-          (notice.item && !this.itemPending(notice.item, notice.projectId, notice.from)) ||
-          !prefs[notice.kind] || prefs.mutedProjects.includes(notice.projectId) ||
-          (notice.child && notice.kind !== "input" && !prefs.subagents)) {
+          (needs && !this.itemPending(notice.item, notice.projectId, notice.from)) ||
+          (!needs && notice.item && !this.recordOutcomeAlive(notice)) ||
+          !noticeAllowedBySettings(notice, prefs)) {
         this.clearUnread(notice.chatId);
       } else {
         // Rows written before seen markers reached the Worker (and child rows
@@ -478,13 +769,13 @@ export class Notifications {
     const attention = chat ? this.attention(chat) : "none";
     // A hidden plan or routine thread is not the owner's to open, but its
     // question is theirs: it waits in its workspace's Needs you.
-    const asking = chat && attention === "none" ? askingThreadOf(chat.fields) : undefined;
+    const asking = chat && attention === "none" ? askingThreadInfo(chat.fields) : undefined;
     const place = chat && attention !== "none" ? this.placeOf(chat) : undefined;
     // A plan's session (or a subagent's chat under one) asks through its
     // workspace's Needs you too.
     const plan = chat && attention !== "none" ? this.planQuestion(chat) : undefined;
     if (!chat || chat.deleted || chat.fields.archived || chat.fields.deviceId !== deviceId ||
-        (attention !== "none" && !place) || (asking && !this.workspaceOf(asking))) {
+        (attention !== "none" && !place) || (asking && !this.workspaceOf(asking.botId))) {
       // Name the rule that fired, in the order above: it lets a host tell a
       // registry row that has not arrived yet from a chat that will never
       // notify, and makes an ignored chat diagnosable from the host's log.
@@ -545,7 +836,15 @@ export class Notifications {
       if (!this.recipients().length) return { ok: true, noRecipients: true };
       // The thread's own dedupe state: each question of a run, once.
       if (!this.claim(chatId, run, kind, body.updatedAt, question?.requestId)) return { ok: true, duplicate: true };
-      const outcome = this.queueItem(this.workspaceOf(asking)!.chat, asking, item, body.updatedAt);
+      const classified = classifyNotification({
+        trigger: "session", chatRole: asking.role, outcome: "input", ask: question
+      });
+      const targetChat = asking.role === "plan"
+        ? this.topicForPlan(asking.botId, asking.workId)
+        : this.topicForRoutine(asking.botId, asking.routineId);
+      const outcome = targetChat
+        ? this.queueItem(targetChat, asking.botId, item, body.updatedAt, classified.eventKind, classified.sourceKind)
+        : undefined;
       this.schedule();
       return { ok: true, [outcome ?? "noRecipients"]: true };
     }
@@ -558,32 +857,50 @@ export class Notifications {
       if (!this.claim(chatId, run, kind, body.updatedAt, question?.requestId)) {
         return { ok: true, duplicate: true };
       }
-      const outcome = this.queueItem(this.workspaceOf(plan.botId)!.chat, plan.botId, plan.item, body.updatedAt, chatId);
+      const classified = classifyNotification({
+        trigger: "session", chatRole: "plan", outcome: "input", ask: question
+      });
+      const targetChat = this.topicForPlan(plan.botId, plan.workId);
+      const outcome = targetChat
+        ? this.queueItem(targetChat, plan.botId, plan.item, body.updatedAt, classified.eventKind, classified.sourceKind, chatId)
+        : undefined;
       this.schedule();
       return { ok: true, [outcome ?? "noRecipients"]: true };
     }
     if (!attends(attention, kind)) { this.settle(chatId); this.schedule(); return { ok: true, hidden: true }; }
     const run = this.get<string>(`run:${chatId}`) ?? crypto.randomUUID();
     const startedAt = typeof body.startedAt === "number" ? body.startedAt : Number(run);
-    if (kind === "completed" && Number.isFinite(startedAt) && Date.now() - startedAt < SHORT_RUN_MS) {
+    const now = Date.now();
+    if (kind === "completed" && Number.isFinite(startedAt) && now - startedAt < SHORT_RUN_MS) {
       return { ok: true, short: true };
     }
     const recipients = this.recipients().map(({ id, lease }) => ({ id, lease }));
     if (!recipients.length) return { ok: true, noRecipients: true };
     if (kind === "input" && this.mirrored(chat)) return { ok: true, mirrored: true };
-    const notice: Notice = {
-      id: crypto.randomUUID(), chatId, projectId: place!.projectId, kind,
-      child: !!chat.fields.child, run, at: Date.now(),
-      expires: Date.now() + (kind === "input" ? INPUT_EXPIRY_MS : 600_000),
-      recipients, attempt: 0, sessionStatus: status, source: "event", eventAt: body.updatedAt,
-      ...(place!.workspace ? { workspace: true } : {})
-    };
+    const chatRole: NotificationSourceKind = place!.workspace ? "topic" : chat.fields.child ? "subagent" : "session";
+    const askForClass = kind === "input" && question
+      ? (question.fromChatId === chatId ? { ...question, fromChatId: undefined } : question)
+      : undefined;
+    const classified = classifyNotification({
+      trigger: "session", chatRole, outcome: kind, ask: askForClass
+    });
     if (!this.claim(chatId, run, kind, body.updatedAt, kind === "input" ? question?.requestId : undefined)) {
       return { ok: true, duplicate: true };
     }
+    if (classified.eventKind === "topic_replied" && this.suppressedByRecentOutcome(chatId, now)) {
+      return { ok: true, superseded: true };
+    }
+    const notice: Notice = {
+      id: crypto.randomUUID(), chatId, projectId: place!.projectId, kind,
+      eventKind: classified.eventKind, sourceKind: classified.sourceKind,
+      child: !!chat.fields.child, run, at: now,
+      expires: now + (kind === "input" ? INPUT_EXPIRY_MS : 600_000),
+      recipients, attempt: 0, sessionStatus: status, source: "event", eventAt: body.updatedAt,
+      ...(place!.workspace ? { workspace: true } : {})
+    };
     // A subagent's question mirrored here: this is its one alert, so the
     // child's own (if it was reported first) is withdrawn.
-    if (kind === "input" && question?.fromChatId) this.settle(question.fromChatId);
+    if (kind === "input" && question?.fromChatId && question.fromChatId !== chatId) this.settle(question.fromChatId);
     const outcome = this.enqueue(notice);
     this.schedule();
     return { ok: true, [outcome]: true };
@@ -668,6 +985,15 @@ export class Notifications {
       // including iOS-started runs. Only that host's mutations are eligible.
       // Any device may move the seen marker; it reads, never notifies.
       if (after.kind === "chats") { this.observeSeen(before, after); continue; }
+      if (after.kind === "botWork") {
+        this.observeItem(before, after, sourceDevice);
+        this.observeWorkOutcome(before, after, sourceDevice);
+        continue;
+      }
+      if (after.kind === "botRoutines") {
+        this.observeRoutine(before, after, sourceDevice);
+        continue;
+      }
       if (NEEDS_RECORD_KINDS[after.kind]) { this.observeItem(before, after, sourceDevice); continue; }
       if (after.kind !== "sessions" || after.deleted || after.fields.deviceId !== sourceDevice) continue;
       const chatId = after.fields.chatId;
@@ -718,15 +1044,20 @@ export class Notifications {
       const chat = this.row("chats", chatId);
       if (!chat || chat.deleted || chat.fields.archived || chat.fields.deviceId !== after.fields.deviceId) continue;
       const attention = this.attention(chat);
-      const asking = attention === "none" ? askingThreadOf(chat.fields) : undefined;
+      const asking = attention === "none" ? askingThreadInfo(chat.fields) : undefined;
       if (asking) {
         const item: NeedsItem = { kind: "asking", id: chatId };
-        const workspace = this.workspaceOf(asking);
         if (kind !== "input") { this.settleItem(item); continue; }
-        if (!workspace) continue;
+        const targetChat = asking.role === "plan"
+          ? this.topicForPlan(asking.botId, asking.workId)
+          : this.topicForRoutine(asking.botId, asking.routineId);
+        if (!targetChat) continue;
         if (!run) { run = crypto.randomUUID(); this.set(key, run); }
         if (!this.recipients().length || !this.claim(chatId, run, kind, eventAt, question?.requestId)) continue;
-        this.queueItem(workspace.chat, asking, item, eventAt);
+        const classified = classifyNotification({
+          trigger: "session", chatRole: asking.role, outcome: "input", ask: question
+        });
+        this.queueItem(targetChat, asking.botId, item, eventAt, classified.eventKind, classified.sourceKind);
         continue;
       }
       const plan = attention !== "none" ? this.planQuestion(chat) : undefined;
@@ -736,7 +1067,12 @@ export class Notifications {
         // Mirrored into the chat above it: that chat's row is the one.
         if (!this.recipients().length || this.mirrored(chat) ||
             !this.claim(chatId, run, kind, eventAt, question?.requestId)) continue;
-        this.queueItem(this.workspaceOf(plan.botId)!.chat, plan.botId, plan.item, eventAt, chatId);
+        const targetChat = this.topicForPlan(plan.botId, plan.workId);
+        if (!targetChat) continue;
+        const classified = classifyNotification({
+          trigger: "session", chatRole: "plan", outcome: "input", ask: question
+        });
+        this.queueItem(targetChat, plan.botId, plan.item, eventAt, classified.eventKind, classified.sourceKind, chatId);
         continue;
       }
       if (!attends(attention, kind)) { this.settle(chatId); continue; }
@@ -746,10 +1082,19 @@ export class Notifications {
       const recipients = this.recipients().map(({ id, lease }) => ({ id, lease }));
       if (!recipients.length) continue;
       if (kind === "input" && this.mirrored(chat)) continue;
+      const chatRole: NotificationSourceKind = place.workspace ? "topic" : chat.fields.child ? "subagent" : "session";
+      const askForClass = kind === "input" && question
+        ? (question.fromChatId === chatId ? { ...question, fromChatId: undefined } : question)
+        : undefined;
+      const classified = classifyNotification({
+        trigger: "session", chatRole, outcome: kind, ask: askForClass
+      });
       if (!this.claim(chatId, run, kind, eventAt, kind === "input" ? question?.requestId : undefined)) continue;
-      if (kind === "input" && question?.fromChatId) this.settle(question.fromChatId);
+      if (classified.eventKind === "topic_replied" && this.suppressedByRecentOutcome(chatId, now)) continue;
+      if (kind === "input" && question?.fromChatId && question.fromChatId !== chatId) this.settle(question.fromChatId);
       this.enqueue({
         id: crypto.randomUUID(), chatId, projectId: place.projectId, kind,
+        eventKind: classified.eventKind, sourceKind: classified.sourceKind,
         child: !!chat.fields.child, run, at: now, expires: now + (kind === "input" ? INPUT_EXPIRY_MS : 600_000),
         recipients, attempt: 0, sessionStatus: String(status), eventAt,
         ...(place.workspace ? { workspace: true } : {})
@@ -818,9 +1163,15 @@ export class Notifications {
     for (const { notice, due } of this.events().slice(0, 2)) {
       if (due > now) break;
       const chat = this.row("chats", notice.chatId);
+      const needs = isNeedsNotice(notice);
+      const stillValid = needs
+        ? this.itemPending(notice.item, notice.projectId, notice.from)
+        : notice.source === "record"
+          ? this.recordOutcomeAlive(notice) && !this.itemOutcomeSeen(notice) && !this.seenSince(notice.chatId, notice.eventAt)
+          : this.sessionStillAt(notice);
       if (!chat || chat.deleted || chat.fields.archived || !this.projectAlive(notice) ||
-          !attends(this.attention(chat), notice.kind) ||
-          (notice.item ? !this.itemPending(notice.item, notice.projectId, notice.from) : !this.sessionStillAt(notice))) {
+          (notice.workspace && !this.isOpenTopicOf(notice.projectId, notice.chatId)) ||
+          !attends(this.attention(chat), notice.kind) || !stillValid) {
         this.remove(notice.id); this.clearUnread(notice.chatId, notice.id); continue;
       }
       const decision = notificationDecision(notice, this.settings(), this.get<Activity[]>("activity") ?? [], Date.now());
@@ -869,10 +1220,22 @@ export class Notifications {
         // rebinding is additionally checked by the global token DO.
         if (!this.recipients().some(r => r.id === recipient.id && r.lease === recipient.lease)) continue;
         const badge = this.badge();
+        const workspaceAlert = !!notice.workspace ||
+          (notice.sourceKind !== undefined && isWorkspaceSourceKind(notice.sourceKind));
+        const rawProjectName = !workspaceAlert
+          ? (() => {
+            const name = this.row("spaces", notice.projectId)?.fields.name;
+            return typeof name === "string" ? name : undefined;
+          })()
+          : undefined;
+        const projectName = sanitizeProjectName(rawProjectName, workspaceAlert) ?? undefined;
         try {
           const response = await this.deviceCall(recipient, "/send", { message: {
             id: notice.id, scope: this.scope(), chatId: notice.chatId, projectId: notice.projectId,
             kind: notice.kind, expires: notice.expires, ...badge,
+            ...(notice.eventKind ? { eventKind: notice.eventKind } : {}),
+            ...(notice.sourceKind ? { sourceKind: notice.sourceKind } : {}),
+            ...(projectName ? { projectName } : {}),
             ...(notice.workspace ? { workspaceId: notice.projectId } : {}),
             ...(notice.item ? { itemKind: notice.item.kind, itemId: notice.item.id } : {})
           } });

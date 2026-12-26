@@ -55,6 +55,10 @@ function fixture(state: DurableObjectState) {
       rows.set(`chats/${chatId}`, after);
       service.observe([{ before, after }], "desktop");
     },
+    observe: (changes: { before: Row | undefined; after: Row }[], device = "host") => {
+      for (const { after } of changes) rows.set(`${after.kind}/${after.id}`, after);
+      service.observe(changes, device);
+    },
     view: (chatId: string | null, sequence: number, foreground = true) => request("activity", "POST",
       { clientId: "phone", platform: "ios", chatId, sequence, foreground, interactionAgeMs: 0 }),
     enqueue: async (chatId: string, status = "idle", duration = 60_000) => {
@@ -423,6 +427,66 @@ describe("durable unread-conversation badges", () => {
             ["lease-a", "completed", 1, 1],
             ["lease-a", "badge", 0, 2]
           ]);
+      } finally { clock.mockRestore(); }
+    });
+  });
+
+  it("tracks durable badges for finished plans, routines, reminders, and parallel open topics", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("badges-phase1-outcomes-and-topics"));
+    await runInDurableObject(stub, async (_, state) => {
+      const f = fixture(state), start = Date.now();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+      try {
+        f.rows.set("bots/ws", row("bots", "ws", { id: "ws", chatId: "wschat", hostDeviceId: "host" }));
+        f.rows.set("chats/wschat", row("chats", "wschat", { id: "wschat", deviceId: "host", bot: { botId: "ws", origin: "owner" } }));
+        f.rows.set("botSegments/wschat", row("botSegments", "wschat", { id: "wschat", botId: "ws", chatId: "wschat", state: "open" }));
+        f.rows.set("chats/topic-2", row("chats", "topic-2", { id: "topic-2", deviceId: "host", bot: { botId: "ws", origin: "owner" } }));
+        f.rows.set("botSegments/topic-2", row("botSegments", "topic-2", { id: "topic-2", botId: "ws", chatId: "topic-2", state: "open" }));
+
+        // 1. Finished plan on topic-2 + once reminder on wschat = 2 independent unread conversations.
+        const workRunning = row("botWork", "w2", { id: "w2", botId: "ws", chatId: "topic-2", state: "running" });
+        f.rows.set("botWork/w2", workRunning);
+        f.observe([{ before: workRunning, after: row("botWork", "w2", { ...workRunning.fields, state: "done", endedAt: start }) }]);
+
+        const remBefore = row("botRoutines", "r-rem", { id: "r-rem", botId: "ws", schedule: { kind: "once", at: "2026-12-27T09:00" } });
+        f.rows.set("botRoutines/r-rem", remBefore);
+        f.observe([{ before: remBefore, after: row("botRoutines", "r-rem", { ...remBefore.fields, lastRun: { at: start - 500, endedAt: start, outcome: "done" } }) }]);
+
+        expect((await f.snapshot()).badgeCount).toBe(2);
+        clock.mockReturnValue(start + 12_000);
+        await f.flush();
+        // Both survive flush (not dropped by itemPending).
+        expect((await f.snapshot()).badgeCount).toBe(2);
+
+        // Turning off completed & standingRoutines prunes plan_completed (topic-2), but keeps reminder (wschat)!
+        await f.settings({ ...defaultNotificationSettings(), completed: false, standingRoutines: false });
+        expect((await f.snapshot()).badgeCount).toBe(1);
+
+        // Advancing botRoutines.lastSeenRunAt clears the reminder badge.
+        const remDone = f.rows.get("botRoutines/r-rem")!;
+        f.observe([{ before: remDone, after: row("botRoutines", "r-rem", { ...remDone.fields, lastSeenRunAt: start + 1_000 }) }], "phone");
+        expect((await f.snapshot()).badgeCount).toBe(0);
+
+        // Standing routine with opt-in enabled marks unread, then prunes when standingRoutines toggled off.
+        await f.settings({ ...defaultNotificationSettings(), standingRoutines: true });
+        const standBefore = row("botRoutines", "r-stand", { id: "r-stand", botId: "ws", schedule: { kind: "daily", time: "09:00" } });
+        f.rows.set("botRoutines/r-stand", standBefore);
+        clock.mockReturnValue(start + 20_000);
+        f.observe([{ before: standBefore, after: row("botRoutines", "r-stand", { ...standBefore.fields, lastRun: { at: start + 19_000, endedAt: start + 20_000, outcome: "done" } }) }]);
+        expect((await f.snapshot()).badgeCount).toBe(1);
+        await f.settings({ ...defaultNotificationSettings(), standingRoutines: false });
+        expect((await f.snapshot()).badgeCount).toBe(0);
+
+        // Closing topic-2 prunes any unread badge still held on topic-2.
+        await f.settings(defaultNotificationSettings());
+        const w3Run = row("botWork", "w3", { id: "w3", botId: "ws", chatId: "topic-2", state: "running" });
+        f.rows.set("botWork/w3", w3Run);
+        clock.mockReturnValue(start + 30_000);
+        f.observe([{ before: w3Run, after: row("botWork", "w3", { ...w3Run.fields, state: "done", endedAt: start + 30_000 }) }]);
+        expect((await f.snapshot()).badgeCount).toBe(1);
+        const seg2 = f.rows.get("botSegments/topic-2")!;
+        f.observe([{ before: seg2, after: row("botSegments", "topic-2", { ...seg2.fields, state: "closed" }) }]);
+        expect((await f.snapshot()).badgeCount).toBe(0);
       } finally { clock.mockRestore(); }
     });
   });

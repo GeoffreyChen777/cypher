@@ -1,6 +1,12 @@
 import { importPKCS8, SignJWT } from "jose";
 import type { Env } from "../env";
-import { noticeText, type NeedsKind, type NoticeKind } from "./notifications-model";
+import {
+  formatApnsAlert,
+  type NoticeKind,
+  type NotificationEventKind,
+  type NotificationItemKind,
+  type NotificationSourceKind
+} from "./notifications-model";
 
 export const APNS_TOPIC = "ai.mvp-lab.cypher.ios";
 const SAFE_APNS_REASONS = new Set([
@@ -44,11 +50,17 @@ async function providerToken(env: Env): Promise<string> {
 export interface BadgeSnapshot { badgeCount: number; badgeRevision: number }
 interface AlertPushMessage extends Partial<BadgeSnapshot> {
   id: string; scope: string; chatId: string; projectId: string; kind: NoticeKind; expires: number;
-  /** Set (= `projectId`, a bot id) when the notice belongs to a workspace's
-   * own chat rather than a project's session. */
+  /** Closed Phase 1 semantic event kind (additive; omitted on legacy senders). */
+  eventKind?: NotificationEventKind;
+  /** Closed Phase 1 origin kind (additive; omitted on legacy senders). */
+  sourceKind?: NotificationSourceKind;
+  /** Sanitized plain `spaces.name` for project sessions only (never for workspaces). */
+  projectName?: string;
+  /** Set (= `projectId`, a bot id) when the notice belongs to a workspace
+   * topic chat rather than a project's session. */
   workspaceId?: string;
-  /** The Needs you item an `input` notice announces. */
-  itemKind?: NeedsKind; itemId?: string;
+  /** Workspace item link for tap navigation (`plan`, `approval`, `review`, `asking`, `routine`). */
+  itemKind?: NotificationItemKind; itemId?: string;
 }
 interface BadgePushMessage extends BadgeSnapshot {
   id: string; scope: string; kind: "badge"; expires: number;
@@ -76,6 +88,9 @@ export async function sendAPNs(
     stage = "provider_token";
     const authorization = `bearer ${await providerToken(env)}`;
     stage = "transport";
+    const alert = !badgeOnly
+      ? formatApnsAlert(message.kind, message.eventKind, message.sourceKind, !!message.workspaceId, message.projectName)
+      : undefined;
     const response = await fetch(`https://${host}/3/device/${token}`, {
       method: "POST",
       headers: {
@@ -86,10 +101,14 @@ export async function sendAPNs(
       },
       body: JSON.stringify({
         aps: {
-          ...(!badgeOnly ? { alert: noticeText(message.kind, !!message.workspaceId), sound: "default", "thread-id": collapse } : {}),
+          ...(alert ? { alert: { title: alert.title, body: alert.body }, sound: "default", "thread-id": collapse } : {}),
           ...(message.badgeCount === undefined ? {} : { badge: message.badgeCount })
         },
-        cypher: { version: 1, scope: message.scope, kind: message.kind, eventId: message.id,
+        cypher: { version: 1, scope: message.scope, kind: message.kind,
+          ...(!badgeOnly && message.eventKind ? { eventKind: message.eventKind } : {}),
+          ...(!badgeOnly && message.sourceKind ? { sourceKind: message.sourceKind } : {}),
+          ...(alert?.projectName ? { projectName: alert.projectName } : {}),
+          eventId: message.id,
           ...(!badgeOnly ? { chatId: message.chatId, projectId: message.projectId } : {}),
           ...(!badgeOnly && message.workspaceId ? { workspaceId: message.workspaceId } : {}),
           ...(!badgeOnly && message.itemKind && message.itemId ? { itemKind: message.itemKind, itemId: message.itemId } : {}),

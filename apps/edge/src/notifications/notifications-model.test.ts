@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
-  active, askingThreadOf, attends, botIdOf, chatAttention, defaultNotificationSettings, narrower, needsOwner, needsStamp,
-  notificationDecision, parseActivity, parseSettings, questionOf, askingStatus, startedByOf, type Activity, type Notice
+  active, askingThreadOf, attends, botIdOf, chatAttention, defaultNotificationSettings, isNeedsNotice,
+  narrower, needsOwner, needsStamp, notificationDecision, parseActivity, parseSettings, questionOf,
+  askingStatus, startedByOf, type Activity, type Notice
 } from "./notifications-model";
 import planAsks from "../../../../protocol/vectors/plan-asks-v1.json";
 const now = 1_000_000;
@@ -48,8 +49,65 @@ describe("single session notification target policy", () => {
   it("drops expired events and strictly validates settings", () => {
     expect(notificationDecision({ ...notice(), expires: now }, defaultNotificationSettings(), [], now)).toBe("drop");
     expect(() => parseSettings({ ...defaultNotificationSettings(), completed: "yes" })).toThrow();
+    expect(() => parseSettings({ ...defaultNotificationSettings(), standingRoutines: "yes" })).toThrow();
+    expect(() => parseSettings({ ...defaultNotificationSettings(), standingRoutines: null })).toThrow();
     expect(() => parseSettings({ ...defaultNotificationSettings(), mutedProjects: ["../x"] })).toThrow();
     expect(parseSettings(defaultNotificationSettings())).toEqual(defaultNotificationSettings());
+    // Older iOS builds omit standingRoutines -> normalized to false.
+    const legacyPayload = { completed: true, failed: false, input: true, subagents: true, mutedProjects: ["p1"] };
+    expect(parseSettings(legacyPayload)).toEqual({
+      mode: "always", completed: true, failed: false, input: true, subagents: true,
+      standingRoutines: false, mutedProjects: ["p1"]
+    });
+    expect(parseSettings({ ...legacyPayload, standingRoutines: true }).standingRoutines).toBe(true);
+  });
+  it("applies Phase 1 reminder, standing routine, topic routine, and plan_stopped gating", () => {
+    const defaults = defaultNotificationSettings();
+    const reminder: Notice = {
+      ...notice("completed"), projectId: "ws", workspace: true,
+      eventKind: "reminder", sourceKind: "routine", standingRoutine: true,
+      item: { kind: "routine", id: "r1" }, needsActive: false
+    };
+    expect(notificationDecision(reminder, { ...defaults, completed: false, standingRoutines: false }, [], now)).toBe("send");
+    expect(notificationDecision(reminder, { ...defaults, mutedProjects: ["ws"] }, [], now)).toBe("drop");
+
+    const standingRoutine: Notice = {
+      ...notice("completed"), projectId: "ws", workspace: true,
+      eventKind: "routine_completed", sourceKind: "routine", standingRoutine: true,
+      item: { kind: "routine", id: "r2" }, needsActive: false
+    };
+    expect(notificationDecision(standingRoutine, defaults, [], now)).toBe("drop");
+    expect(notificationDecision(standingRoutine, { ...defaults, completed: false, standingRoutines: true }, [], now)).toBe("send");
+
+    const topicRoutine: Notice = {
+      ...standingRoutine, standingRoutine: false
+    };
+    expect(notificationDecision(topicRoutine, defaults, [], now)).toBe("send");
+    expect(notificationDecision(topicRoutine, { ...defaults, completed: false, standingRoutines: true }, [], now)).toBe("drop");
+
+    const routineFailed: Notice = {
+      ...notice("failed"), projectId: "ws", workspace: true,
+      eventKind: "routine_failed", sourceKind: "routine", standingRoutine: true,
+      item: { kind: "routine", id: "r2" }, needsActive: false
+    };
+    expect(notificationDecision(routineFailed, defaults, [], now)).toBe("send");
+    expect(notificationDecision(routineFailed, { ...defaults, failed: false, standingRoutines: true }, [], now)).toBe("drop");
+
+    const planStopped: Notice = {
+      ...notice("completed"), projectId: "ws", workspace: true,
+      eventKind: "plan_stopped", sourceKind: "plan",
+      item: { kind: "plan", id: "w1" }, needsActive: false
+    };
+    expect(notificationDecision(planStopped, defaults, [], now)).toBe("send");
+    expect(notificationDecision(planStopped, { ...defaults, completed: false, failed: true }, [], now)).toBe("drop");
+  });
+  it("distinguishes active Needs-you items from finished plan/routine outcome links", () => {
+    expect(isNeedsNotice({ kind: "input", item: { kind: "plan", id: "w1" }, needsActive: true })).toBe(true);
+    expect(isNeedsNotice({ kind: "input", item: { kind: "plan", id: "w1" } })).toBe(true); // legacy row
+    expect(isNeedsNotice({ kind: "completed", item: { kind: "plan", id: "w1" }, needsActive: false })).toBe(false);
+    expect(isNeedsNotice({ kind: "failed", item: { kind: "plan", id: "w1" }, needsActive: false })).toBe(false);
+    expect(isNeedsNotice({ kind: "completed", item: { kind: "routine", id: "r1" }, needsActive: false })).toBe(false);
+    expect(isNeedsNotice({ kind: "input", item: { kind: "routine", id: "r1" } })).toBe(false);
   });
   it("uses server time rather than trusting a client wall clock", () => {
     const parsed = parseActivity({ clientId: "ui", platform: "desktop", foreground: true,
@@ -164,6 +222,29 @@ describe("a session row's open question (protocol/vectors/plan-asks-v1.json)", (
       expect(questionOf(value)).toBeUndefined();
     }
     expect(questionOf({ requestId: "r1", fromChatId: "../x" })).toEqual({ requestId: "r1" });
+    expect(questionOf({
+      requestId: "req-1",
+      fromChatId: "sub-1",
+      permission: "escalate",
+      tone: "warning",
+      askedBy: "SECRET-AGENT",
+      goal: { goalId: "g1", objective: "SECRET-OBJECTIVE", reason: "SECRET-REASON" }
+    })).toEqual({
+      requestId: "req-1",
+      fromChatId: "sub-1",
+      permission: "escalate",
+      tone: "warning",
+      isGoal: true
+    });
+    expect(questionOf({ requestId: "goal:g-9", permission: "bogus", tone: "loud" })).toEqual({
+      requestId: "goal:g-9",
+      isGoal: true
+    });
+    expect(questionOf({ requestId: "r2", permission: "network", tone: "neutral" })).toEqual({
+      requestId: "r2",
+      permission: "network",
+      tone: "neutral"
+    });
     expect(startedByOf({ startedBy: { botId: "ws", workId: "w" } })).toBe("ws");
     expect(startedByOf({ startedBy: { botId: "a b" } })).toBeUndefined();
     expect(startedByOf({})).toBeUndefined();
