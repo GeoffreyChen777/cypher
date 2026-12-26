@@ -514,6 +514,8 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = row_id.clone();
+        let chip_bg = theme.text.opacity(CHIP_SURFACE_BG_ALPHA);
+        let chip_hover_bg = theme.text.opacity(CHIP_SURFACE_HOVER_BG_ALPHA);
         let header = div()
             .h(px(CHIP_CARD_HEIGHT))
             .w_full()
@@ -587,9 +589,8 @@ impl Transcript {
                     .flex_1()
                     .overflow_hidden()
                     .rounded(px(9.0))
-                    .border_1()
-                    .border_color(crate::kit::theme::hairline(0.07))
-                    .bg(crate::kit::theme::ink(0.03))
+                    .bg(chip_bg)
+                    .hover(move |s| s.bg(chip_hover_bg))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_pins.insert(key.clone(), !open);
@@ -957,12 +958,8 @@ impl Transcript {
         // The guide rail stretches with the row, so an open detail
         // never breaks the rail.
         //
-        // The card's height is EXPLICIT (border-box), not intrinsic:
-        // an auto-height card adds its 2px of borders on top of the
-        // 30px header, and with N chips that overflowed the group's
-        // analytic height by 2N px — the last chips rendered clipped
-        // (user report: "tool calls cut off at the bottom"). The
-        // explicit height is also what the open/close tween animates.
+        // The card's height is EXPLICIT, matching the group's analytic height
+        // and driving the open/close tween.
         let closed_h = CHIP_CARD_HEIGHT;
         let open_h = CHIP_CARD_HEIGHT
             + invocation.as_deref().map_or(0.0, detail_height)
@@ -975,6 +972,8 @@ impl Transcript {
                 .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
         let toggle_key = key.clone();
         let group_key = row_id.clone();
+        let chip_bg = theme.text.opacity(CHIP_SURFACE_BG_ALPHA);
+        let header_hover_bg = theme.text.opacity(CHIP_HEADER_HOVER_WASH_ALPHA);
         let mut card = div()
             .my(px((CHIP_HEIGHT - CHIP_CARD_HEIGHT) / 2.0))
             .ml(px(12.0))
@@ -984,13 +983,12 @@ impl Transcript {
             .flex_col()
             .overflow_hidden()
             .rounded(px(9.0))
-            .border_1()
-            .border_color(crate::kit::theme::hairline(0.07))
-            .bg(crate::kit::theme::ink(0.03))
+            .bg(chip_bg)
             .child(
                 div()
                     .id(key.clone())
                     .cursor_pointer()
+                    .hover(move |s| s.bg(header_hover_bg))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let entry = this.tool_details.entry(toggle_key.clone()).or_default();
                         let currently_open = entry.open.unwrap_or(false);

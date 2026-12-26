@@ -123,8 +123,7 @@ struct MemoryWriteCard: View {
         }
         .padding(.horizontal, 8)
         .frame(minHeight: 34)
-        .background(Theme.text.opacity(0.045), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.border, lineWidth: 1))
+        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha), in: RoundedRectangle(cornerRadius: 10))
         .padding(.vertical, 4)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("memory-card-decided")

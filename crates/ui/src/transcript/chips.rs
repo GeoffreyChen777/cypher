@@ -60,6 +60,17 @@ pub(super) const SUMMARY_PILL_PX_WITH_COUNT: f32 = 6.5;
 pub(super) const SUMMARY_PILL_PX_ICON_ONLY: f32 = 5.0;
 pub(super) const SUMMARY_PILL_BG_ALPHA: f32 = 0.055;
 pub(super) const SUMMARY_PILL_HOVER_BG_ALPHA: f32 = 0.09;
+/// Shared frameless fill alphas for transcript history bars (tool chips,
+/// nested thought chips, Question/Permission, Saved to memory) — matches the
+/// summary overview capsules so passive history rows share one quiet surface.
+pub(super) const CHIP_SURFACE_BG_ALPHA: f32 = SUMMARY_PILL_BG_ALPHA;
+pub(super) const CHIP_SURFACE_HOVER_BG_ALPHA: f32 = SUMMARY_PILL_HOVER_BG_ALPHA;
+/// Subtle hover wash on an expandable tool chip's header inside its card
+/// (composites over `CHIP_SURFACE_BG_ALPHA` to ~`0.088`, matching `0.09`
+/// without recoloring an open detail body below).
+pub(super) const CHIP_HEADER_HOVER_WASH_ALPHA: f32 = 0.035;
+/// Frameless danger wash for `error_chip` (replaces the former 0.05 fill + 0.16 border).
+pub(super) const ERROR_CHIP_BG_ALPHA: f32 = 0.09;
 pub(super) const SUMMARY_ITEM_GAP: f32 = 5.0;
 /// Subtle `·` dot separator width between main capsules and status/permission capsules.
 pub(super) const SUMMARY_SEP_W: f32 = 8.0;

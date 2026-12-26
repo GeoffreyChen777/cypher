@@ -537,9 +537,8 @@ struct ThoughtChipRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
-        .background(whiteAlpha(0.03))
+        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha))
         .clipShape(RoundedRectangle(cornerRadius: Self.radius))
-        .overlay(RoundedRectangle(cornerRadius: Self.radius).strokeBorder(whiteAlpha(0.05), lineWidth: 1))
         .padding(.leading, 12)
         .padding(.vertical, 4)
         .accessibilityValue(open ? "Expanded" : "Collapsed")
@@ -558,6 +557,12 @@ enum SummaryHeaderMetrics {
     static let pairGap: CGFloat = 4
     static let pillHeight: CGFloat = 21
     static let pillCornerRadius: CGFloat = 6
+    /// Shared frameless fill opacity for summary overview capsules and
+    /// transcript history bars (tool chips, nested thought chips, Question/
+    /// Permission, Saved to memory).
+    static let pillFillAlpha: Double = 0.055
+    /// Frameless danger wash for `ErrorChipView`.
+    static let errorFillAlpha: Double = 0.09
     static let pillPadWithCount: CGFloat = 6.5
     static let pillPadIconOnly: CGFloat = 5
     static let itemGap: CGFloat = 5
@@ -739,7 +744,7 @@ struct SummaryHeaderStrip: View {
                     .padding(.horizontal, SummaryHeaderMetrics.pillPadWithCount)
                     .frame(height: SummaryHeaderMetrics.pillHeight)
                     .background(
-                        whiteAlpha(0.055),
+                        whiteAlpha(SummaryHeaderMetrics.pillFillAlpha),
                         in: RoundedRectangle(cornerRadius: SummaryHeaderMetrics.pillCornerRadius))
             }
         }
@@ -786,7 +791,7 @@ struct SummaryHeaderStrip: View {
         .padding(.horizontal, padX)
         .frame(height: SummaryHeaderMetrics.pillHeight)
         .background(
-            whiteAlpha(0.055),
+            whiteAlpha(SummaryHeaderMetrics.pillFillAlpha),
             in: RoundedRectangle(
                 cornerRadius: SummaryHeaderMetrics.pillCornerRadius)
         )
@@ -846,7 +851,7 @@ struct ThoughtHeaderToggle: View {
                 )
                 .frame(height: SummaryHeaderMetrics.pillHeight)
                 .background(
-                    whiteAlpha(0.055),
+                    whiteAlpha(SummaryHeaderMetrics.pillFillAlpha),
                     in: RoundedRectangle(cornerRadius: SummaryHeaderMetrics.pillCornerRadius)
                 )
                 .fixedSize()
@@ -987,9 +992,8 @@ struct ToolChipRow: View {
                 TypedInputBody(text: text)
             }
         }
-        .background(whiteAlpha(0.03))
+        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha))
         .clipShape(RoundedRectangle(cornerRadius: Self.radius))
-        .overlay(RoundedRectangle(cornerRadius: Self.radius).strokeBorder(whiteAlpha(0.05), lineWidth: 1))
     }
 
     /// A call permission control held back did not fail: it reads calm,
@@ -1292,8 +1296,7 @@ struct ErrorChipView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 34)
-        .background(Theme.danger.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Theme.danger.opacity(0.16), lineWidth: 1))
+        .background(Theme.danger.opacity(SummaryHeaderMetrics.errorFillAlpha), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
@@ -1329,8 +1332,7 @@ struct InputChipView: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 34)
-        .background(whiteAlpha(0.045), in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(whiteAlpha(0.08), lineWidth: 1))
+        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
