@@ -103,7 +103,7 @@ impl DocHost {
                 if lock(&handle.room_slot).is_some() {
                     return true;
                 }
-                let urgent = self.pinned(&handle);
+                let urgent = self.urgent_for_room(&handle);
                 if let Some(slot) = slots.try_take(urgent) {
                     *lock(&handle.room_slot) = Some(slot);
                     return true;
@@ -194,6 +194,19 @@ mod tests {
     }
 
     impl Rig {
+        /// Seed an already-synced epoch-2 snapshot (`cursor = 1`) so opening
+        /// `chat` represents a synced idle doc rather than a brand-new offline
+        /// chat with an unacked first-contact outbox batch.
+        fn seed_synced(&self, chat: &str) {
+            let doc = SessionDoc::init(chat).unwrap();
+            let snap = doc.export_snapshot().unwrap();
+            self.host
+                .inner
+                .store
+                .save_snapshot_with_cursor(chat, &snap, 1, crate::host::chat2_host::CHAT2_DOC_EPOCH)
+                .unwrap();
+        }
+
         fn open(&self, chat: &str) -> Arc<ChatDocHandle> {
             let _entered = self.runtime.as_ref().unwrap().enter();
             self.host.open(chat).unwrap()
@@ -242,6 +255,7 @@ mod tests {
     fn a_waiting_join_gets_the_room_of_an_evicted_idle_doc() {
         let rig = rig(2);
         for (chat, idle) in [("idle-a", 900), ("idle-b", 600)] {
+            rig.seed_synced(chat);
             let handle = rig.open(chat);
             rig.until("an idle doc joins", || rig.joined(chat));
             age(&handle, idle);

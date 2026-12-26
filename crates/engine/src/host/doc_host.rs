@@ -17,7 +17,7 @@
 //! the host's relay receives it and warm-opens the doc, which drains the queue.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tokio::sync::watch;
@@ -57,7 +57,10 @@ pub(crate) use topics::version_hex;
 #[allow(unused_imports)]
 pub use topics::{FORWARDED, QUESTION_SETTLED, TOPIC_CLOSED, TOPIC_STARTED};
 
-use cache::{DOC_RESIDENT_FLOOR_BYTES, RESIDENT_BYTES_PER_SNAPSHOT_BYTE};
+use cache::{
+    DEFAULT_IDLE_EVICT_TTL, DEFAULT_IDLE_SWEEP_INTERVAL, DOC_RESIDENT_FLOOR_BYTES,
+    RESIDENT_BYTES_PER_SNAPSHOT_BYTE,
+};
 
 /// Debounce window for local snapshot saves after a doc change.
 const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
@@ -225,6 +228,22 @@ struct DocHostInner {
     converter: Mutex<Option<crate::e2e::Converter>>,
     /// How many chat rooms are joined at once (`rooms.rs`).
     room_slots: Arc<rooms::RoomSlots>,
+    /// Idle eviction TTL in milliseconds (default 10 minutes; configurable for tests).
+    idle_evict_ttl_ms: AtomicI64,
+    /// Periodic idle-eviction sweep interval in milliseconds (default 60s).
+    idle_sweep_interval_ms: AtomicU64,
+    /// Ensures at most one periodic idle-eviction sweeper runs per host.
+    idle_sweeper_started: AtomicBool,
+    /// Wakes the idle sweeper when its interval is reconfigured.
+    idle_sweep_notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for DocHostInner {
+    fn drop(&mut self) {
+        // Cancel weak-held background tasks (such as the idle sweeper) even
+        // when callers drop `DocHost` without calling `shutdown_workers()`.
+        self.shutdown.cancel();
+    }
 }
 
 /// Device trust as the command plane uses it (the engine's `device_trust`
@@ -309,6 +328,9 @@ pub struct ChatDocHandle {
     /// below and drained into the client on join (a user
     /// message typed during the dial must not silently never sync).
     chat2_pending_local: Mutex<Vec<Vec<u8>>>,
+    /// Local commits emitted by the Loro hook that have not yet finished
+    /// routing into `chat2` or `chat2_pending_local` on the feed pump task.
+    chat2_feed_queued: Arc<AtomicUsize>,
     /// Local-update feed into the chat2 client (drop = unsubscribe).
     chat2_local_sub: Mutex<Option<loro::Subscription>>,
     /// The sealing hook of the encrypted chat's `e2e1` room while the client
@@ -394,6 +416,16 @@ impl ChatDocHandle {
 
     fn touch(&self) {
         self.last_access.store(now_ms(), Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_access_ms(&self) -> i64 {
+        self.last_access.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_access_ms(&self, ms: i64) {
+        self.last_access.store(ms, Ordering::Relaxed);
     }
 
     pub fn connected(&self) -> bool {
@@ -581,6 +613,12 @@ impl DocHost {
                 e2e: OnceLock::new(),
                 converter: Mutex::new(None),
                 room_slots: rooms::RoomSlots::new(),
+                idle_evict_ttl_ms: AtomicI64::new(DEFAULT_IDLE_EVICT_TTL.as_millis() as i64),
+                idle_sweep_interval_ms: AtomicU64::new(
+                    DEFAULT_IDLE_SWEEP_INTERVAL.as_millis() as u64
+                ),
+                idle_sweeper_started: AtomicBool::new(false),
+                idle_sweep_notify: Arc::new(tokio::sync::Notify::new()),
             }),
         }
     }
@@ -757,6 +795,11 @@ impl DocHost {
     pub(crate) fn has_doc(&self, doc_id: &str) -> bool {
         lock(&self.inner.handles).contains_key(doc_id)
             || self.inner.store.has_snapshot(doc_id).unwrap_or(false)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_open(&self, doc_id: &str) -> bool {
+        lock(&self.inner.handles).contains_key(doc_id)
     }
 
     /// Best-effort catch-up pull for `chat_id` from Edge within `timeout`.

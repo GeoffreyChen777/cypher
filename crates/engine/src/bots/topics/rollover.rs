@@ -138,7 +138,8 @@ pub(super) fn row_asks(row: &p::Session) -> bool {
 }
 
 /// Whether `chat_id` waits on the owner: its row asks ([`row_asks`]) or its
-/// doc holds an unanswered question.
+/// doc holds an unanswered question. Reads local state without opening the
+/// handle, touching `last_access`, or dialing a room (CH1).
 pub(super) fn has_open_question(doc_host: &DocHost, chat_id: &str) -> bool {
     let asking = doc_host
         .sessions()
@@ -146,22 +147,24 @@ pub(super) fn has_open_question(doc_host: &DocHost, chat_id: &str) -> bool {
         .is_some_and(|s| row_asks(&s));
     asking
         || doc_host
-            .open(chat_id)
-            .ok()
-            .and_then(|handle| handle.doc().read_entries().ok())
-            .is_some_and(|entries| {
-                entries.iter().any(|e| {
-                    e.parts.iter().any(|part| {
-                        matches!(
-                            part,
-                            MessagePart::Input {
-                                resolved: false,
-                                ..
-                            }
-                        )
+            .read_local_readonly(chat_id, |doc| {
+                doc.read_entries().ok().is_some_and(|entries| {
+                    entries.iter().any(|e| {
+                        e.parts.iter().any(|part| {
+                            matches!(
+                                part,
+                                MessagePart::Input {
+                                    resolved: false,
+                                    ..
+                                }
+                            )
+                        })
                     })
                 })
             })
+            .ok()
+            .flatten()
+            .unwrap_or(false)
 }
 
 /// Where a rollover stands, saved after each step
@@ -242,72 +245,87 @@ impl Bots {
 
     /// What the triggers read about `chat_id` now. `ignore` is a message id
     /// whose command doesn't count as pending (the `/topic` being handled).
+    /// Reads local state without opening the handle, touching `last_access`,
+    /// or dialing a room (CH1).
     pub(in crate::bots) fn facts(
         &self,
         chat_id: &str,
         ignore: Option<&str>,
     ) -> Result<Facts, EngineError> {
         let doc_host = &self.inner.doc_host;
-        let handle = doc_host.open(chat_id)?;
-        let doc = handle.doc();
-        let entries = doc.read_entries()?;
-        let commands = doc.read_commands()?;
-        let agents = agent_message_ids(&commands);
-        let pending = commands.iter().any(|c| {
-            c.status == SessionCommandStatus::Pending
-                && (ignore.is_none() || message_id(&c.payload) != ignore)
-        });
-        let owners: Vec<&SessionMessageEntry> = entries
-            .iter()
-            .filter(|e| is_owner_entry(e, &agents))
-            .collect();
         let row = doc_host.sessions().and_then(|s| s.session_status(chat_id));
         let status = row.as_ref().map(|s| s.status);
-        let asking = row.as_ref().is_some_and(row_asks)
-            || entries.iter().any(|e| {
-                e.parts.iter().any(|part| {
-                    matches!(
-                        part,
-                        MessagePart::Input {
-                            resolved: false,
-                            ..
-                        }
-                    )
+        let row_asking = row.as_ref().is_some_and(row_asks);
+        let running = status == Some(SessionStatus::Working);
+        let Some(facts) = doc_host
+            .read_local_readonly(chat_id, |doc| -> Result<Facts, EngineError> {
+                let entries = doc.read_entries()?;
+                let commands = doc.read_commands()?;
+                let agents = agent_message_ids(&commands);
+                let pending = commands.iter().any(|c| {
+                    c.status == SessionCommandStatus::Pending
+                        && (ignore.is_none() || message_id(&c.payload) != ignore)
+                });
+                let owners: Vec<&SessionMessageEntry> = entries
+                    .iter()
+                    .filter(|e| is_owner_entry(e, &agents))
+                    .collect();
+                let asking = row_asking
+                    || entries.iter().any(|e| {
+                        e.parts.iter().any(|part| {
+                            matches!(
+                                part,
+                                MessagePart::Input {
+                                    resolved: false,
+                                    ..
+                                }
+                            )
+                        })
+                    });
+                let version = crate::host::doc_host::version_hex(doc.doc());
+                let cached = lock(&self.inner.topics.sizes)
+                    .get(chat_id)
+                    .filter(|(at, _)| *at == version)
+                    .map(|(_, bytes)| *bytes);
+                let bytes = match cached {
+                    Some(bytes) => bytes,
+                    None => {
+                        let bytes = doc.export_snapshot()?.len() as u64;
+                        lock(&self.inner.topics.sizes)
+                            .insert(chat_id.to_string(), (version, bytes));
+                        bytes
+                    }
+                };
+                let activity = |e: &SessionMessageEntry| e.completed_at.unwrap_or(e.created_at);
+                Ok(Facts {
+                    bytes,
+                    entries: entries.len() as u32,
+                    owner_messages: owners.len() as u32,
+                    owner_said: owners
+                        .iter()
+                        .filter(|e| !entry_text(e).trim_start().starts_with('/'))
+                        .count() as u32,
+                    first_at: entries.iter().map(|e| e.created_at).min(),
+                    last_at: entries.iter().map(activity).max(),
+                    last_owner_at: owners.iter().map(|e| e.created_at).max(),
+                    first_owner_message: owners
+                        .first()
+                        .map(|e| entry_text(e))
+                        .filter(|t| !t.trim().is_empty()),
+                    running,
+                    asking,
+                    pending,
                 })
+            })?
+            .transpose()?
+        else {
+            return Ok(Facts {
+                running,
+                asking: row_asking,
+                ..Default::default()
             });
-        let version = crate::host::doc_host::version_hex(doc.doc());
-        let cached = lock(&self.inner.topics.sizes)
-            .get(chat_id)
-            .filter(|(at, _)| *at == version)
-            .map(|(_, bytes)| *bytes);
-        let bytes = match cached {
-            Some(bytes) => bytes,
-            None => {
-                let bytes = doc.export_snapshot()?.len() as u64;
-                lock(&self.inner.topics.sizes).insert(chat_id.to_string(), (version, bytes));
-                bytes
-            }
         };
-        let activity = |e: &SessionMessageEntry| e.completed_at.unwrap_or(e.created_at);
-        Ok(Facts {
-            bytes,
-            entries: entries.len() as u32,
-            owner_messages: owners.len() as u32,
-            owner_said: owners
-                .iter()
-                .filter(|e| !entry_text(e).trim_start().starts_with('/'))
-                .count() as u32,
-            first_at: entries.iter().map(|e| e.created_at).min(),
-            last_at: entries.iter().map(activity).max(),
-            last_owner_at: owners.iter().map(|e| e.created_at).max(),
-            first_owner_message: owners
-                .first()
-                .map(|e| entry_text(e))
-                .filter(|t| !t.trim().is_empty()),
-            running: status == Some(SessionStatus::Working),
-            asking,
-            pending,
-        })
+        Ok(facts)
     }
 
     /// Evaluate idle timeout, size rollover, and explicit `/topic` requests
@@ -1247,5 +1265,205 @@ mod tests {
             &entry("m-2", MessageRole::Assistant),
             &agents
         ));
+    }
+
+    /// `has_open_question` and `Bots::facts` read warm, cold (snapshot +
+    /// outbox), and empty/uncreated chats without opening handles, without
+    /// updating `last_access`, and without dialing any ChatRoom sockets.
+    #[tokio::test]
+    async fn readonly_facts_and_open_question_do_not_touch_last_access_or_dial() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use cypher_doc::{MessageStatus, SessionDoc};
+        use cypher_proto::HarnessId;
+        use cypher_sync::DocsStore;
+
+        use crate::git::repos::Repos;
+        use crate::host::doc_host::{DocHost, DocHostConfig, EdgeConfig};
+        use crate::host::workspace_host::{WorkspaceHost, WorkspaceHostConfig};
+
+        let dials = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dial_count = dials.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                dial_count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+
+        // Seed a cold topic on disk: snapshot (owner message + unresolved input
+        // question) plus an uncompacted outbox update (second owner message).
+        let seeded = SessionDoc::init("cold-topic").unwrap();
+        seeded
+            .push_message(&SessionMessageEntry {
+                id: "m-cold-1".into(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text {
+                    id: "t1".into(),
+                    text: "first cold question".into(),
+                    agent_text: None,
+                }],
+                status: Some(MessageStatus::Complete),
+                device_id: "dev".into(),
+                created_at: 1_000,
+                continuation_of: None,
+                completed_at: Some(1_100),
+                comments: vec![],
+                models: vec![],
+                turn_changes: None,
+                recovery: None,
+            })
+            .unwrap();
+        seeded
+            .push_message(&SessionMessageEntry {
+                id: "m-cold-ask".into(),
+                role: MessageRole::Assistant,
+                parts: vec![MessagePart::Input {
+                    id: "q1".into(),
+                    request_id: "req-1".into(),
+                    questions: vec![],
+                    resolved: false,
+                }],
+                status: Some(MessageStatus::Complete),
+                device_id: "dev".into(),
+                created_at: 1_200,
+                continuation_of: None,
+                completed_at: Some(1_300),
+                comments: vec![],
+                models: vec![],
+                turn_changes: None,
+                recovery: None,
+            })
+            .unwrap();
+        let snap = seeded.export_snapshot().unwrap();
+        store
+            .save_snapshot_with_cursor(
+                "cold-topic",
+                &snap,
+                1,
+                crate::host::chat2_host::CHAT2_DOC_EPOCH,
+            )
+            .unwrap();
+        let vv = seeded.doc().oplog_vv();
+        seeded
+            .push_message(&SessionMessageEntry {
+                id: "m-cold-outbox".into(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text {
+                    id: "t2".into(),
+                    text: "outbox follow-up".into(),
+                    agent_text: None,
+                }],
+                status: Some(MessageStatus::Complete),
+                device_id: "dev".into(),
+                created_at: 2_000,
+                continuation_of: None,
+                completed_at: Some(2_100),
+                comments: vec![],
+                models: vec![],
+                turn_changes: None,
+                recovery: None,
+            })
+            .unwrap();
+        let delta = seeded.doc().export(loro::ExportMode::updates(&vv)).unwrap();
+        store
+            .enqueue_outbox("cold-topic", "b-cold", &delta)
+            .unwrap();
+
+        let doc_host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "dev".into(),
+                default_harness: HarnessId::Pi,
+                edge: Some(EdgeConfig::with_static_token(
+                    format!("http://{addr}"),
+                    "tok",
+                )),
+            },
+        );
+        let workspace = WorkspaceHost::open(
+            store,
+            WorkspaceHostConfig {
+                device_id: "dev".into(),
+                device_name: "Test".into(),
+                platform: "macos".into(),
+                org_id: "org".into(),
+                user_id: "user".into(),
+                edge: None,
+                allow_device_rejoin: false,
+            },
+        )
+        .unwrap();
+        let bots = Bots::new(
+            workspace,
+            doc_host.clone(),
+            Repos::new(dir.path(), "dev"),
+            dir.path().join("bots"),
+        );
+
+        // 1. Empty/uncreated chat: clean default facts, no open question, no handle opened.
+        assert!(!has_open_question(&doc_host, "empty-topic"));
+        let empty_facts = bots.facts("empty-topic", None).unwrap();
+        assert_eq!(empty_facts, Facts::default());
+        assert!(!doc_host.is_open("empty-topic"));
+
+        // 2. Cold on-disk chat (snapshot + outbox): sees all messages & open question
+        //    without opening a handle or dialing.
+        assert!(has_open_question(&doc_host, "cold-topic"));
+        let cold_facts = bots.facts("cold-topic", None).unwrap();
+        assert_eq!(cold_facts.entries, 3);
+        assert_eq!(cold_facts.owner_messages, 2);
+        assert_eq!(cold_facts.owner_said, 2);
+        assert_eq!(cold_facts.first_at, Some(1_000));
+        assert_eq!(cold_facts.last_at, Some(2_100));
+        assert_eq!(cold_facts.last_owner_at, Some(2_000));
+        assert_eq!(
+            cold_facts.first_owner_message.as_deref(),
+            Some("first cold question")
+        );
+        assert!(cold_facts.asking);
+        assert!(cold_facts.bytes > 0);
+        assert!(
+            !doc_host.is_open("cold-topic"),
+            "cold readonly reads must not insert into handles"
+        );
+
+        // 3. Warm in-memory chat: reads live doc without updating `last_access`.
+        let warm = doc_host.open_ephemeral("warm-topic").unwrap();
+        warm.write_user_message("m-warm-1", "live warm message", 3_000)
+            .unwrap();
+        let aged_ms = crate::util::now_ms() - 600_000;
+        warm.set_last_access_ms(aged_ms);
+        assert!(!has_open_question(&doc_host, "warm-topic"));
+        let warm_facts = bots.facts("warm-topic", None).unwrap();
+        assert_eq!(warm_facts.entries, 1);
+        assert_eq!(warm_facts.owner_messages, 1);
+        assert_eq!(warm_facts.owner_said, 1);
+        assert_eq!(
+            warm_facts.first_owner_message.as_deref(),
+            Some("live warm message")
+        );
+        assert_eq!(
+            warm.last_access_ms(),
+            aged_ms,
+            "readonly reads of a warm handle must not update last_access"
+        );
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            dials.load(Ordering::SeqCst),
+            0,
+            "rollover readonly checks must dial 0 ChatRoom sockets"
+        );
+        drop(warm);
+        server_task.abort();
+        doc_host.shutdown_workers().await;
     }
 }
