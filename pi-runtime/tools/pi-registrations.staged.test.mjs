@@ -24,12 +24,43 @@ const harnessPi = join(here, "..", "..", "crates", "harness", "src", "pi");
 const before = JSON.parse(readFileSync(join(here, "fixtures", "pi-registrations-4e75fcf9.json"), "utf8"));
 
 /**
- * Fields added on purpose since the snapshot, by `<extension> <tool>`: each is checked, then
- * taken out so the rest still compares byte for byte with the snapshot.
+ * Intentional changes to existing tools since the snapshot, by `<extension> <tool>`: each added
+ * optional property's exact schema and each updated description segment is asserted, then reverted
+ * to the snapshot's shape so the rest of the tool still compares byte for byte.
  */
-const ADDED_SINCE = {
+const CHANGED_SINCE = {
   // A plan step's session started as a goal (docs/design/commands.md §3.2, §9.5).
-  "bot-tools start_session": { property: "goal", schema: { type: "boolean" } },
+  "bot-tools start_session": {
+    addedProperties: {
+      goal: {
+        type: "boolean",
+        description:
+          "Run the prompt as the session's goal: Cypher keeps the session working on it, turn after turn, until it completes or reports a blocker (default off; the session must be on this workspace's device)",
+      },
+    },
+  },
+  // Parallel Topics (PR #139): topic-scoped vs standing workspace routines.
+  "bot-tools save_routine": {
+    addedProperties: {
+      scope: {
+        anyOf: [
+          { type: "string", const: "topic" },
+          { type: "string", const: "workspace" },
+        ],
+        description:
+          'Where finished runs surface: "topic" attaches this routine to an open topic (its results post there; default for `once` reminders), "workspace" makes it a standing workspace routine (results appear quietly in Routines; default for recurring/manual routines)',
+      },
+      topic_chat_id: {
+        type: "string",
+        description:
+          'Open topic chat id to scope this routine to (defaults to the current topic when `scope` is "topic"; pass "" or `scope: "workspace"` to make it a standing workspace routine)',
+      },
+    },
+    description: {
+      from: "; its result is posted in this chat",
+      to: '. Topic-scoped routines (such as one-off `once` reminders by default, or when `scope` is "topic") post their results back into their topic; standing workspace routines (`scope: "workspace"`, the default for recurring/manual routines) update quietly in Routines without interrupting open topics',
+    },
+  },
 };
 
 /**
@@ -93,31 +124,55 @@ function notAddedSince(extension, tools) {
   });
 }
 
-function withoutAdded(extension, tool) {
-  const added = ADDED_SINCE[`${extension} ${tool.name}`];
-  if (!added) return tool;
-  const parameters = JSON.parse(tool["parameters#json"]);
-  const field = parameters.properties[added.property];
-  assert.ok(field, `${extension} ${tool.name}: ${added.property} is there`);
-  for (const [key, value] of Object.entries(added.schema)) assert.equal(field[key], value, `${extension} ${tool.name}: ${added.property}.${key}`);
-  delete parameters.properties[added.property];
-  const { [added.property]: _parsed, ...properties } = tool.parameters.properties;
-  return { ...tool, parameters: { ...tool.parameters, properties }, "parameters#json": JSON.stringify(parameters) };
+function withoutChanges(extension, tool, snapshotTool) {
+  const change = CHANGED_SINCE[`${extension} ${tool.name}`];
+  if (!change) return tool;
+  assert.ok(snapshotTool, `${extension} ${tool.name}: present in snapshot`);
+  const copy = structuredClone(tool);
+  if (change.addedProperties) {
+    const parameters = JSON.parse(copy["parameters#json"]);
+    const required = parameters.required ?? [];
+    for (const [property, schema] of Object.entries(change.addedProperties)) {
+      assert.ok(!Object.hasOwn(snapshotTool.parameters.properties, property), `${extension} ${tool.name}: ${property} is new since snapshot`);
+      const field = parameters.properties[property];
+      assert.ok(field, `${extension} ${tool.name}: ${property} is there`);
+      assert.ok(!required.includes(property), `${extension} ${tool.name}: ${property} is optional`);
+      assert.deepEqual(field, schema, `${extension} ${tool.name}: ${property} schema`);
+      assert.equal(JSON.stringify(field), JSON.stringify(schema), `${extension} ${tool.name}: ${property} schema bytes`);
+      delete parameters.properties[property];
+      delete copy.parameters.properties[property];
+    }
+    copy["parameters#json"] = JSON.stringify(parameters);
+  }
+  if (change.description) {
+    const { from, to } = change.description;
+    assert.equal(snapshotTool.description.split(from).length, 2, `${extension} ${tool.name}: snapshot description matches replaced text once`);
+    const expected = snapshotTool.description.replace(from, to);
+    assert.equal(copy.description, expected, `${extension} ${tool.name}: description`);
+    copy.description = snapshotTool.description;
+  }
+  return copy;
 }
 
 test("registrations: what Pi receives is byte-identical to before the shared tool module", async () => {
   const now = await snapshot(stage, piRuntime, harnessPi);
   const added = new Set();
+  const changed = new Set();
   for (const extension of Object.keys(now)) {
-    for (const tool of now[extension].tools) if (TOOLS_ADDED_SINCE[`${extension} ${tool.name}`]) added.add(`${extension} ${tool.name}`);
+    for (const tool of now[extension].tools) {
+      const key = `${extension} ${tool.name}`;
+      if (TOOLS_ADDED_SINCE[key]) added.add(key);
+      if (CHANGED_SINCE[key]) changed.add(key);
+    }
     const snapshotTools = new Map((before[extension]?.tools ?? []).map((tool) => [tool.name, tool]));
     now[extension].tools = await Promise.all(
       notAddedSince(extension, now[extension].tools)
-        .map((tool) => withoutAdded(extension, tool))
+        .map((tool) => withoutChanges(extension, tool, snapshotTools.get(tool.name)))
         .map((tool) => asBeforePiChanged(extension, tool, snapshotTools.get(tool.name))),
     );
   }
   assert.deepEqual([...added].sort(), Object.keys(TOOLS_ADDED_SINCE).sort(), "every tool added since is registered");
+  assert.deepEqual([...changed].sort(), Object.keys(CHANGED_SINCE).sort(), "every tool changed since is registered");
   assert.deepEqual(Object.keys(now), Object.keys(before));
   for (const extension of Object.keys(before)) {
     assert.deepEqual(now[extension].tools.map((tool) => tool.name), before[extension].tools.map((tool) => tool.name), `${extension}: the same tools, in the same order`);
