@@ -483,8 +483,7 @@ struct TopicConversationPage: View {
                                     .onGeometryChange(for: CGFloat.self) {
                                         $0.frame(in: .global).minY
                                     } action: { [scroll] new in
-                                        scroll.insetTopGlobalY = new
-                                        scroll.insetTopChangedAt = Date().timeIntervalSinceReferenceDate
+                                        scroll.updateInsetTop(new)
                                     }
                             }
                     }

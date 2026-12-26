@@ -1781,8 +1781,7 @@ struct SessionView: View {
                 .onGeometryChange(for: CGFloat.self) {
                     $0.frame(in: .global).minY
                 } action: { [scroll] new in
-                    scroll.insetTopGlobalY = new
-                    scroll.insetTopChangedAt = Date().timeIntervalSinceReferenceDate
+                    scroll.updateInsetTop(new)
                 }
                 // safeAreaBar gives this custom control area the system's
                 // scroll-edge treatment, like the navigation title above.

@@ -290,6 +290,7 @@ struct BotThreadPage: View {
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @Environment(\.rightPanelClose) private var rightPanelClose
     @Environment(\.rightPanelIsSubpage) private var isSubpage
+    @Environment(\.rightPanelInteractive) private var rightPanelInteractive
     @Environment(\.dismiss) private var dismiss
     let chatId: String
     @State private var scroll = ScrollState()
@@ -308,12 +309,21 @@ struct BotThreadPage: View {
             Group {
                 if let chat = model.chat(id: chatId), let store = model.sessionStore(for: chat) {
                     TranscriptView(store: store, chatId: chatId, scroll: scroll)
-                        .id(chatId)
-                        .onAppear { model.sessionOnScreen(chatId) }
-                        .onDisappear {
-                            model.sessionOffScreen(chatId)
-                            model.releaseSessionStore(chatId: chatId)
+                        .id(ObjectIdentifier(store))
+                        // The line the transcript's bottom pad meets while
+                        // pinned (matching TopicConversationPage). Without this
+                        // report, every geometry callback re-jumped to the last
+                        // row and could feed an AttributeGraph layout loop.
+                        .safeAreaBar(edge: .bottom, spacing: 0) {
+                            Color.clear
+                                .frame(height: 0)
+                                .onGeometryChange(for: CGFloat.self) {
+                                    $0.frame(in: .global).minY
+                                } action: { [scroll] new in
+                                    scroll.updateInsetTop(new)
+                                }
                         }
+                        .trackSessionOnScreen(rightPanelInteractive ? chatId : nil)
                 } else {
                     ContentUnavailableView(
                         "Not on this device yet", systemImage: "bubble.left.and.text.bubble.right",

@@ -54,6 +54,10 @@ final class ScrollState {
     /// starts — while it's realized.
     @ObservationIgnored var loaderMaxY: CGFloat?
     @ObservationIgnored var insetTopGlobalY: CGFloat = 0
+    /// Fallback bottom boundary measured on the transcript's own `ScrollView`
+    /// frame (already inset by safe area and any bottom `.safeAreaBar`). Used
+    /// whenever a host view has not reported `insetTopGlobalY`.
+    @ObservationIgnored var viewportBottomGlobalY: CGFloat = 0
     /// When the boundary last moved — correctPin trails transitions.
     @ObservationIgnored var insetTopChangedAt: TimeInterval = 0
     /// True between UIKit's keyboardWillShow/Hide and didShow/Hide — the
@@ -62,6 +66,13 @@ final class ScrollState {
     /// Trailing re-check dedupe: one scheduled correction at a time.
     @ObservationIgnored var correctionScheduled = false
     @ObservationIgnored var correctionGeneration: UInt64 = 0
+    /// Loop-breaking state machine guarding `correctPin()` against zero-progress
+    /// retries and layout-feedback oscillations.
+    @ObservationIgnored var pinGuard = TranscriptPinGuard()
+    /// Coalesces synchronous geometry callbacks into at most one next-turn
+    /// `correctPin()` pass per main-actor turn.
+    @ObservationIgnored var pinCorrectionQueued = false
+    @ObservationIgnored var pinCorrectionForce = false
     /// Set by TranscriptView; SessionView invokes it on didShow/didHide.
     @ObservationIgnored var requestCorrection: () -> Void = {}
     /// Effective reading-column width (`min(containerWidth, maxContentWidth)`),
@@ -80,6 +91,41 @@ final class ScrollState {
     @ObservationIgnored var widthAnchorId: String?
     /// Monotonic token cancelling older width-reflow settle passes.
     @ObservationIgnored var widthReflowGeneration: UInt64 = 0
+
+    /// Active global-Y bottom boundary that the transcript's bottom pad meets
+    /// while pinned: the host-reported inset top edge when present, otherwise
+    /// the transcript `ScrollView`'s own measured safe-area bottom edge.
+    var pinBoundaryGlobalY: CGFloat {
+        if insetTopGlobalY > 0 { return insetTopGlobalY }
+        return viewportBottomGlobalY > 0 ? viewportBottomGlobalY : 0
+    }
+
+    /// Records the host's bottom inset global minY and resets `pinGuard` when
+    /// the boundary moves enough to warrant fresh convergence.
+    func updateInsetTop(_ globalY: CGFloat, now: TimeInterval = Date().timeIntervalSinceReferenceDate) {
+        guard globalY.isFinite else { return }
+        let previous = insetTopGlobalY
+        insetTopGlobalY = globalY
+        insetTopChangedAt = now
+        if abs(globalY - previous) > 1 {
+            pinGuard.reset()
+        }
+    }
+
+    /// Records the `ScrollView`'s own global maxY (quantized to 0.5pt to ignore
+    /// sub-pixel jitter). Returns `true` when the value changed by more than
+    /// 0.5pt, resetting `pinGuard` if this fallback is the active boundary.
+    @discardableResult
+    func updateViewportBottom(_ globalY: CGFloat) -> Bool {
+        guard globalY.isFinite, globalY > 0 else { return false }
+        let quantized = (globalY * 2).rounded() / 2
+        guard abs(quantized - viewportBottomGlobalY) > 0.5 else { return false }
+        viewportBottomGlobalY = quantized
+        if insetTopGlobalY <= 0 {
+            pinGuard.reset()
+        }
+        return true
+    }
 }
 
 struct JumpToBottomButton: View {
