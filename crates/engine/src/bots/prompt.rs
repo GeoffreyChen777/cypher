@@ -56,20 +56,49 @@ fn main_chat_lines(bot: &Bot, roots: &[String]) -> Vec<String> {
     if caps.work_directly && !roots.is_empty() {
         lines.push(format!(
             "- Work directly. With shell and file tools, under your owner's permission \
-             rules, you run commands and edit files yourself in {}. It is the quickest way: \
-             the result is here at once, in this conversation. Your working directory is a \
-             private folder of your own, not a checkout; the shell's \"getcwd\" warning \
-             about it is harmless.",
+             rules, you run commands and edit files yourself in {}. Always investigate \
+             read-only directly in this topic first (reading files, searching, checking \
+             git state or sessions). Keep small targeted local edits (around 5 files or \
+             fewer, quick verification, or git/PR/release housekeeping) direct for fast \
+             turnaround. Your working directory is a private folder of your own, not a \
+             checkout; the shell's \"getcwd\" warning about it is harmless.",
             roots.join(", ")
         ));
     }
     if caps.coordinate {
         lines.push(
-            "- Plans. propose_plan hands work to a background session that starts coding \
-             sessions in your projects: each in its own worktree, with its own transcript \
-             and diff, side by side where steps don't depend on each other, on other \
-             devices too, and each on its own model if you choose. Your owner approves the \
-             plan first and follows it beside this chat."
+            "- Delegate work. delegate_work immediately dispatches lightweight \
+             single-session background work in one local project (in an isolated git \
+             worktree by default, at the workspace default permission level, with no \
+             Approve card wait) anchored to this topic's context and reports back here \
+             when done. Use it when your owner has clearly directed the task and the work \
+             outgrows direct inline edits."
+                .to_string(),
+        );
+        lines.push(
+            "- Plans. propose_plan shows a Plan Card for your owner to approve before \
+             starting a background orchestration session that coordinates multiple steps \
+             (in sequence or parallel), works across projects or remote devices, picks \
+             per-step models/thinking, handles unapproved or ambiguous designs, or \
+             requests permission elevation above the workspace default (with verbatim \
+             level_quote)."
+                .to_string(),
+        );
+        lines.push(
+            "- Balanced routing before mutating work. Always investigate read-only in \
+             this topic first (Direct). Before the first mutating edit or heavy build/test, \
+             honor any owner routing preference in this topic, Decisions, or Memory; \
+             otherwise evaluate five objective triggers: (a) blast radius (small targeted \
+             local edits of ≤ 5 files or git/PR/release housekeeping stay Direct; larger \
+             single-repo implementation > 5 files or isolated feature/fix worktrees use \
+             delegate_work), (b) runtime weight (quick checks stay Direct; full builds, \
+             test suites, or simulator runs expected to take > 3–5 min use delegate_work), \
+             (c) topology (multi-step DAGs, cross-project or remote-device work, or \
+             per-step model/thinking choices use propose_plan), (d) clarity and permissions \
+             (unapproved/ambiguous designs or permission elevation above the workspace \
+             default use propose_plan), and (e) topic pressure (high topic context fullness \
+             or an active sibling checkout write-lease favors delegate_work in an isolated \
+             worktree)."
                 .to_string(),
         );
     }
@@ -464,7 +493,12 @@ mod tests {
             "- Answer from their work.",
             "- Work directly.",
             "in /src/billing",
+            "- Delegate work.",
             "- Plans.",
+            "- Balanced routing before mutating work.",
+            "delegate_work",
+            "propose_plan",
+            "Decisions, or Memory",
             "- Routines.",
             "- Shortcuts.",
             "- Memory.",
@@ -506,5 +540,352 @@ mod tests {
             "nothing here to work in"
         );
         assert!(no_checkout.contains("- Plans."));
+    }
+
+    /// 24-case deterministic Balanced Routing Policy specification test
+    /// (docs/design/work-v2.md §4–§5) verifying both the reference policy rules
+    /// and that the workspace chat system prompt encodes every trigger.
+    #[test]
+    fn balanced_routing_policy_24_case_spec() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Mode {
+            Direct,
+            Delegate,
+            Orchestrate,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum OwnerPref {
+            None,
+            PreferDirect,
+            PreferDelegate,
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        struct Scenario {
+            id: u8,
+            name: &'static str,
+            read_only: bool,
+            mutating_files: usize,
+            expected_runtime_min: u32,
+            housekeeping: bool,
+            multi_step_dag: bool,
+            cross_project: bool,
+            remote_device: bool,
+            per_step_model_choice: bool,
+            ambiguous_design: bool,
+            elevated_permission: bool,
+            topic_context_pct: u8,
+            sibling_write_lease: bool,
+            owner_pref: OwnerPref,
+            expected: Mode,
+        }
+
+        impl Scenario {
+            const fn base(id: u8, name: &'static str, expected: Mode) -> Self {
+                Self {
+                    id,
+                    name,
+                    read_only: false,
+                    mutating_files: 0,
+                    expected_runtime_min: 1,
+                    housekeeping: false,
+                    multi_step_dag: false,
+                    cross_project: false,
+                    remote_device: false,
+                    per_step_model_choice: false,
+                    ambiguous_design: false,
+                    elevated_permission: false,
+                    topic_context_pct: 20,
+                    sibling_write_lease: false,
+                    owner_pref: OwnerPref::None,
+                    expected,
+                }
+            }
+        }
+
+        fn route(s: &Scenario) -> Mode {
+            // Phase 1: Any read-only investigation always stays Direct in the Topic.
+            if s.read_only {
+                return Mode::Direct;
+            }
+            // Hard Orchestrate guardrails (docs/design/work-v2.md §3.1, §4):
+            // topology, remote device, per-step models, unapproved design, elevation.
+            if s.multi_step_dag
+                || s.cross_project
+                || s.remote_device
+                || s.per_step_model_choice
+                || s.ambiguous_design
+                || s.elevated_permission
+            {
+                return Mode::Orchestrate;
+            }
+            // Owner explicit preference in Decisions/Memory overrides default
+            // Direct-vs-Delegate threshold for safe local single-repo work.
+            match s.owner_pref {
+                OwnerPref::PreferDirect => return Mode::Direct,
+                OwnerPref::PreferDelegate => return Mode::Delegate,
+                OwnerPref::None => {}
+            }
+            // Objective single-repo triggers: blast radius, runtime weight,
+            // topic context pressure, sibling checkout write-lease.
+            if s.housekeeping
+                && s.mutating_files <= 5
+                && s.expected_runtime_min <= 3
+                && s.topic_context_pct < 65
+                && !s.sibling_write_lease
+            {
+                return Mode::Direct;
+            }
+            if s.mutating_files > 5
+                || s.expected_runtime_min > 3
+                || s.topic_context_pct >= 65
+                || s.sibling_write_lease
+            {
+                return Mode::Delegate;
+            }
+            Mode::Direct
+        }
+
+        let cases = [
+            // Read-only investigation (1-3)
+            Scenario {
+                read_only: true,
+                ..Scenario::base(1, "read-only grep & file search", Mode::Direct)
+            },
+            Scenario {
+                read_only: true,
+                ..Scenario::base(2, "read-only git status/diff & list_sessions", Mode::Direct)
+            },
+            Scenario {
+                read_only: true,
+                cross_project: true,
+                remote_device: true,
+                ..Scenario::base(3, "read-only cross-repo remote diagnosis", Mode::Direct)
+            },
+            // Small targeted local edits & housekeeping (4-7)
+            Scenario {
+                mutating_files: 1,
+                expected_runtime_min: 1,
+                ..Scenario::base(4, "single-file bugfix with quick unit test", Mode::Direct)
+            },
+            Scenario {
+                mutating_files: 5,
+                expected_runtime_min: 2,
+                ..Scenario::base(5, "5-file targeted local edit at low context", Mode::Direct)
+            },
+            Scenario {
+                mutating_files: 2,
+                expected_runtime_min: 1,
+                housekeeping: true,
+                ..Scenario::base(6, "git commit and open PR housekeeping", Mode::Direct)
+            },
+            Scenario {
+                mutating_files: 0,
+                expected_runtime_min: 1,
+                housekeeping: true,
+                ..Scenario::base(7, "release tag / branch cleanup housekeeping", Mode::Direct)
+            },
+            // Heavy single-repo -> Delegate (8-14)
+            Scenario {
+                mutating_files: 6,
+                expected_runtime_min: 2,
+                ..Scenario::base(
+                    8,
+                    "6-file edit crossing blast-radius threshold",
+                    Mode::Delegate,
+                )
+            },
+            Scenario {
+                mutating_files: 14,
+                expected_runtime_min: 8,
+                ..Scenario::base(
+                    9,
+                    "14-file feature refactor in isolated worktree",
+                    Mode::Delegate,
+                )
+            },
+            Scenario {
+                mutating_files: 2,
+                expected_runtime_min: 6,
+                ..Scenario::base(
+                    10,
+                    "full workspace Rust build & test suite (>5 min)",
+                    Mode::Delegate,
+                )
+            },
+            Scenario {
+                mutating_files: 1,
+                expected_runtime_min: 8,
+                ..Scenario::base(
+                    11,
+                    "local iOS simulator build & XCTest (>5 min)",
+                    Mode::Delegate,
+                )
+            },
+            Scenario {
+                mutating_files: 2,
+                expected_runtime_min: 1,
+                topic_context_pct: 72,
+                ..Scenario::base(
+                    12,
+                    "small edit when topic context is 72% full",
+                    Mode::Delegate,
+                )
+            },
+            Scenario {
+                mutating_files: 1,
+                expected_runtime_min: 1,
+                sibling_write_lease: true,
+                ..Scenario::base(
+                    13,
+                    "edit while sibling topic holds checkout lease",
+                    Mode::Delegate,
+                )
+            },
+            Scenario {
+                mutating_files: 3,
+                expected_runtime_min: 4,
+                topic_context_pct: 65,
+                ..Scenario::base(
+                    14,
+                    "moderate edit at exact 65% context threshold",
+                    Mode::Delegate,
+                )
+            },
+            // Orchestrate triggers (15-22)
+            Scenario {
+                mutating_files: 4,
+                multi_step_dag: true,
+                ..Scenario::base(
+                    15,
+                    "multi-step dependent DAG (build A then test B)",
+                    Mode::Orchestrate,
+                )
+            },
+            Scenario {
+                mutating_files: 8,
+                multi_step_dag: true,
+                ..Scenario::base(
+                    16,
+                    "parallel implementation + independent review track",
+                    Mode::Orchestrate,
+                )
+            },
+            Scenario {
+                mutating_files: 4,
+                cross_project: true,
+                ..Scenario::base(
+                    17,
+                    "cross-project change across two local repos",
+                    Mode::Orchestrate,
+                )
+            },
+            Scenario {
+                mutating_files: 1,
+                remote_device: true,
+                ..Scenario::base(18, "remote-device project edit", Mode::Orchestrate)
+            },
+            Scenario {
+                mutating_files: 3,
+                per_step_model_choice: true,
+                ..Scenario::base(
+                    19,
+                    "per-step model and thinking level selection",
+                    Mode::Orchestrate,
+                )
+            },
+            Scenario {
+                mutating_files: 4,
+                ambiguous_design: true,
+                ..Scenario::base(
+                    20,
+                    "unapproved or ambiguous architectural redesign",
+                    Mode::Orchestrate,
+                )
+            },
+            Scenario {
+                mutating_files: 1,
+                elevated_permission: true,
+                ..Scenario::base(
+                    21,
+                    "permission elevation above workspace default",
+                    Mode::Orchestrate,
+                )
+            },
+            Scenario {
+                mutating_files: 10,
+                expected_runtime_min: 10,
+                elevated_permission: true,
+                ..Scenario::base(
+                    22,
+                    "heavy single-repo work with elevation beats Delegate",
+                    Mode::Orchestrate,
+                )
+            },
+            // Owner Decisions/Memory preference overrides (23-24)
+            Scenario {
+                mutating_files: 7,
+                expected_runtime_min: 2,
+                owner_pref: OwnerPref::PreferDirect,
+                ..Scenario::base(
+                    23,
+                    "owner preference keeps safe local edit Direct",
+                    Mode::Direct,
+                )
+            },
+            Scenario {
+                mutating_files: 2,
+                expected_runtime_min: 1,
+                owner_pref: OwnerPref::PreferDelegate,
+                ..Scenario::base(
+                    24,
+                    "owner preference delegates even small local edit",
+                    Mode::Delegate,
+                )
+            },
+        ];
+
+        assert_eq!(cases.len(), 24, "exact 24-case routing policy spec");
+        for case in &cases {
+            assert_eq!(
+                route(case),
+                case.expected,
+                "case {} ({}) routed incorrectly",
+                case.id,
+                case.name
+            );
+        }
+
+        // Verify the workspace prompt encodes every trigger in the 24-case policy.
+        let text = main_prompt(
+            cypher_proto::BotCapabilities {
+                work_directly: true,
+                coordinate: true,
+                steer: false,
+            },
+            &["/src/billing".into()],
+        );
+        for phrase in [
+            "Always investigate read-only in this topic first (Direct)",
+            "Decisions, or Memory",
+            "blast radius",
+            "≤ 5 files",
+            "runtime weight",
+            "3–5 min",
+            "topology",
+            "remote-device",
+            "per-step model/thinking",
+            "unapproved/ambiguous designs",
+            "permission elevation",
+            "level_quote",
+            "topic context fullness",
+            "sibling checkout write-lease",
+        ] {
+            assert!(
+                text.contains(phrase),
+                "prompt missing balanced routing clause {phrase:?}:\n{text}"
+            );
+        }
     }
 }

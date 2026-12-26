@@ -40,8 +40,8 @@ type EngineClient = {
   close?(): void;
 };
 
-/** The engine's answer; `isError` when it refused the call or the call failed. */
-type Answer = { text: string; isError: boolean };
+/** The engine's answer; `isError` when it refused the call or the call failed. `hint` is an optional non-blocking routing hint sent alongside `text: "allow"`. */
+type Answer = { text: string; isError: boolean; hint?: string };
 
 function createBotCaller(sessionCtx?: SessionContextView) {
   let connecting: Promise<EngineClient> | undefined;
@@ -83,6 +83,7 @@ function createBotCaller(sessionCtx?: SessionContextView) {
       return {
         text: typeof reply?.text === "string" ? reply.text : JSON.stringify(reply),
         isError: reply?.isError === true,
+        ...(typeof reply?.hint === "string" && reply.hint.trim() ? { hint: reply.hint } : {}),
       };
     } catch (error) {
       // A dropped socket is redialed on the next call.
@@ -690,7 +691,23 @@ function workDirectly(
         { tool: event.toolName, command: field("command"), path: field("path") ?? field("file_path") },
         GATE_TIMEOUT_MS,
       );
-      return verdict.text === "allow" && !verdict.isError ? undefined : { block: true, reason: verdict.text };
+      if (verdict.text === "allow" && !verdict.isError) {
+        // Non-blocking routing hint (docs/design/work-v2.md §5): keep the exact
+        // `allow` verdict contract intact (never block the current edit) and
+        // deliver the hidden hint to the model at the next tool boundary.
+        if (verdict.hint && typeof (pi as any).sendMessage === "function") {
+          try {
+            (pi as any).sendMessage(
+              { customType: "cypher-work-hint", content: verdict.hint, display: false },
+              { triggerTurn: false, deliverAs: "steer" },
+            );
+          } catch {
+            // Best-effort hint delivery must never block an allowed tool call.
+          }
+        }
+        return undefined;
+      }
+      return { block: true, reason: verdict.text };
     } catch (error) {
       return {
         block: true,

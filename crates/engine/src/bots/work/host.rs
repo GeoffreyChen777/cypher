@@ -21,21 +21,24 @@
 //! ([`BotWork::close_steps`]).
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::time::Duration;
 
 use cypher_doc::{MessageRole, MessageStatus, SessionCommandPayload};
 use cypher_proto::{
     self as p, ActivityKind, ApprovalState, Bot, BotActivity, BotApproval, BotChat, BotOrigin,
-    BotThread, BotWork, Chat, RunRequest, Session, SessionStatus, StepState, WorkState,
+    BotThread, BotWork, Chat, ChatConfig, HarnessId, RunRequest, SandboxLevel, Session,
+    SessionStatus, StepState, WorkKind, WorkState,
 };
 use tokio_util::sync::CancellationToken;
 
 use super::bodies::{CLEANUP_EVERY, MISSING_BODY};
-use super::coordinate::{commands_of, last_answer, last_error};
+use super::coordinate::{SETTLE_SKEW_MS, commands_of, last_answer, last_error, worktree_line};
 use super::{text, workspace_roots};
 use crate::EngineError;
 use crate::bots::Bots;
 use crate::bots::notice::{Notice, NoticePass, Wake};
+use crate::bots::prompt::space_name;
 use crate::host::workspace_host::Fields;
 use crate::util::new_id;
 
@@ -65,7 +68,7 @@ pub(super) async fn run(bots: Bots, cancel: CancellationToken) {
     loop {
         let [begun, finished] = &bots.inner.work.passes;
         begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if let Err(err) = bots.reconcile_work() {
+        if let Err(err) = bots.reconcile_work().await {
             tracing::warn!(error = %err, "bot work pass failed");
         }
         finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -142,7 +145,7 @@ pub(super) fn prune(work: &[&BotWork], activity: &[&BotActivity]) -> (Vec<String
 
 impl Bots {
     /// One pass over the work of every bot hosted here.
-    fn reconcile_work(&self) -> Result<(), EngineError> {
+    async fn reconcile_work(&self) -> Result<(), EngineError> {
         let ws = &self.inner.workspace;
         let sessions: HashMap<String, Session> = ws
             .read_sessions()?
@@ -238,18 +241,22 @@ impl Bots {
                 self.mark_sessions(bot, w);
                 self.post_work_notice(bot, w, p::now_ms(), &notices);
             }
-            // Approved plans start oldest decision first, while the bot may
-            // start work and a slot is free.
+            // Approved plans and auto-approved delegated work start oldest
+            // decision first, while the bot may start work and a slot is free.
             approved.sort_by_key(|(at, _)| *at);
             for (_, w) in approved {
                 if bot.paused || !bot.capabilities.coordinate || running >= bot.plans.running_max()
                 {
                     break;
                 }
-                if let Err(err) = self.start_work(bot, w) {
-                    tracing::warn!(work = %w.id, error = %err, "could not start bot work");
+                match self.start_work(bot, w).await {
+                    Ok(true) => running += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!(work = %w.id, error = %err, "could not start bot work");
+                        running += 1;
+                    }
                 }
-                running += 1;
             }
             let activity: Vec<&BotActivity> = records
                 .activity
@@ -344,10 +351,18 @@ impl Bots {
         if self.notice_posted(&entry_id) {
             return;
         }
-        let (word, fallback) = match work.state {
-            WorkState::Done => ("finished", "The plan finished."),
-            WorkState::Failed => ("failed", "The plan failed."),
-            _ => ("was stopped", "The plan was stopped."),
+        let (word, fallback) = if work.is_delegate() {
+            match work.state {
+                WorkState::Done => ("finished", "The delegated work finished."),
+                WorkState::Failed => ("failed", "The delegated work failed."),
+                _ => ("was stopped", "The delegated work was stopped."),
+            }
+        } else {
+            match work.state {
+                WorkState::Done => ("finished", "The plan finished."),
+                WorkState::Failed => ("failed", "The plan failed."),
+                _ => ("was stopped", "The plan was stopped."),
+            }
         };
         // The post holds the whole result: from the chat doc when the row
         // keeps a preview.
@@ -362,6 +377,17 @@ impl Bots {
             .filter(|r| !r.trim().is_empty())
             .unwrap_or_else(|| fallback.to_string());
         let owner_stopped = work.state == WorkState::Stopped && work.stop_requested_at.is_some();
+        let (headline, what) = if work.is_delegate() {
+            (
+                format!("Work \"{}\" {word}", work.title),
+                "the delegated work you started just ended",
+            )
+        } else {
+            (
+                format!("Plan \"{}\" {word}", work.title),
+                "the plan you proposed just ended",
+            )
+        };
         let notice = Notice {
             preview: format!("{}: {text}", work.title),
             from: p::BotPost::Work {
@@ -373,8 +399,8 @@ impl Bots {
             },
             text,
             wake: (!owner_stopped).then(|| Wake {
-                headline: format!("Plan \"{}\" {word}", work.title),
-                what: "the plan you proposed just ended",
+                headline,
+                what,
                 author: cypher_doc::command_author::PLAN,
                 whole: Some(format!("get_work with work_id {} shows all of it", work.id)),
             }),
@@ -438,12 +464,24 @@ impl Bots {
         Ok(())
     }
 
-    /// Approved: create the orchestration thread and start it on the brief.
-    /// A plan whose row holds previews starts only with its full text here.
-    fn start_work(&self, bot: &Bot, work: &BotWork) -> Result<(), EngineError> {
-        if self.plan_text(work)?.plan.is_preview() {
-            return self.fail_without_body(bot, work);
+    /// Approved (or auto-approved `Delegate`): branch on `work.kind`.
+    /// Returns `Ok(true)` when work is now running and consumes a slot, or
+    /// `Ok(false)` when it failed cleanly or was skipped.
+    async fn start_work(&self, bot: &Bot, work: &BotWork) -> Result<bool, EngineError> {
+        let plan_text = self.plan_text(work)?;
+        if plan_text.plan.is_preview() {
+            self.fail_without_body(bot, work)?;
+            return Ok(false);
         }
+        match work.kind {
+            WorkKind::Delegate => self.start_delegate_work(bot, work, &plan_text).await,
+            WorkKind::Orchestrate => self.start_orchestrate_work(bot, work),
+        }
+    }
+
+    /// Orchestrate: create the hidden orchestration thread and start it on the
+    /// brief.
+    fn start_orchestrate_work(&self, bot: &Bot, work: &BotWork) -> Result<bool, EngineError> {
         let thread_id = new_id();
         let now = p::now_ms();
         // Running first: a crash after this finds the thread missing and
@@ -461,7 +499,7 @@ impl Bots {
             true
         })?;
         if started != Some(true) {
-            return Ok(());
+            return Ok(false);
         }
         let thread = self.create_thread(bot, work, &thread_id)?;
         self.log(
@@ -478,6 +516,298 @@ impl Bots {
         );
         self.dispatch_brief(bot, &work.id, &thread)?;
         tracing::info!(bot = %bot.id, work = %work.id, thread = %thread_id, "orchestration started");
+        Ok(true)
+    }
+
+    /// Delegate (`WorkKind::Delegate`): NO coordinator thread; directly
+    /// provision a linked worktree when `work.worktree != Some(false)`, start
+    /// 1 ordinary project session stamped with `ChatStartedBy`, and dispatch
+    /// its anchored brief. Failures settle cleanly as `Failed` (`notify = true`).
+    async fn start_delegate_work(
+        &self,
+        bot: &Bot,
+        work: &BotWork,
+        plan_text: &p::PlanText,
+    ) -> Result<bool, EngineError> {
+        let ws = &self.inner.workspace;
+        let now = p::now_ms();
+        let Some(step) = work.steps.first() else {
+            self.fail_delegate_start(bot, work, "Delegated work has no step definition.".into())?;
+            return Ok(false);
+        };
+        let Some(space_id) = step.project.as_deref() else {
+            self.fail_delegate_start(bot, work, "Delegated work has no target project.".into())?;
+            return Ok(false);
+        };
+        let spaces = ws.read_spaces()?;
+        let Some(space) = spaces
+            .iter()
+            .find(|s| s.id == space_id && bot.scope.sees_space(&s.id))
+            .cloned()
+        else {
+            self.fail_delegate_start(
+                bot,
+                work,
+                format!("Target project \"{space_id}\" is no longer in this workspace's scope."),
+            )?;
+            return Ok(false);
+        };
+        if space.device_id != self.device_id() {
+            self.fail_delegate_start(
+                bot,
+                work,
+                format!(
+                    "{} is on another device; delegated work runs only on the workspace's host \
+                     device. Use propose_plan for remote-device work.",
+                    space_name(&space)
+                ),
+            )?;
+            return Ok(false);
+        }
+
+        // Transition Proposed -> Running with NO coordinator thread.
+        let started = self.edit_work(&work.id, |w| {
+            if w.state != WorkState::Proposed || w.stop_requested_at.is_some() {
+                return false;
+            }
+            w.state = WorkState::Running;
+            w.thread_chat_id = None;
+            w.started_at = Some(now);
+            w.applied_level = Some(w.effective_level());
+            if let Some(first) = w.steps.first_mut() {
+                first.state = StepState::Running;
+                first.started_at.get_or_insert(now);
+                first.ended_at = None;
+            }
+            true
+        })?;
+        if started != Some(true) {
+            return Ok(false);
+        }
+
+        let name = space_name(&space);
+        let (cwd, worktree) = if work.worktree != Some(false) {
+            match self
+                .inner
+                .repos
+                .create_named_worktree(Path::new(&space.path), "HEAD", None)
+                .await
+            {
+                Ok(wt) => {
+                    self.log(
+                        &bot.id,
+                        ActivityKind::WorktreeCreated,
+                        worktree_line(&wt.path, &wt.branch, &name),
+                        Some(&work.chat_id),
+                        Some(&work.id),
+                        Some(&space.id),
+                    );
+                    (wt.path.clone(), Some(wt))
+                }
+                Err(err) => {
+                    self.fail_delegate_start(
+                        bot,
+                        work,
+                        format!(
+                            "Could not create an isolated git worktree for {name}: {err}. \
+                             Pass worktree: false if this folder is not a git repository or \
+                             direct checkout execution is required."
+                        ),
+                    )?;
+                    return Ok(false);
+                }
+            }
+        } else {
+            (space.path.clone(), None)
+        };
+
+        let start_result: Result<String, EngineError> = (|| {
+            let bot_config = match ws.chat(&work.chat_id)? {
+                Some(chat) => Some(chat),
+                None => ws.chat(&bot.chat_id)?,
+            }
+            .and_then(|c| c.config)
+            .unwrap_or(ChatConfig {
+                harness: HarnessId::Pi,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+            });
+            let choice = step.session_choice.or(&bot.session_choice);
+            let level = ws
+                .record::<BotWork>(p::KIND_BOT_WORK, &work.id)
+                .map_or_else(|| work.effective_level(), |w| w.effective_level());
+            let mut config = ChatConfig {
+                sandbox: level,
+                ..bot_config
+            };
+            choice.apply(&mut config);
+
+            let session_id = new_id();
+            let title = p::clip(&work.title, p::TITLE_MAX);
+            // Ordinary project session (`bot: None`): strict tool isolation
+            // (project session receives ZERO workspace tools).
+            ws.create_chat(
+                &session_id,
+                Some(&space.id),
+                None,
+                Some(config.clone()),
+                Some(cwd.clone()),
+            )?;
+            self.inner
+                .doc_host
+                .record_chat_launch(&session_id, false, true, false);
+            ws.rename_chat(&session_id, &title)?;
+            ws.set_chat_started_by(
+                &session_id,
+                &p::ChatStartedBy {
+                    bot_id: bot.id.clone(),
+                    work_id: Some(work.id.clone()),
+                },
+            )?;
+            // Record the worker session id before queueing its run (crash-safe).
+            self.edit_work(&work.id, |w| {
+                if let Some(first) = w.steps.first_mut() {
+                    if !first.sessions.contains(&session_id) {
+                        first.sessions.push(session_id.clone());
+                    }
+                    first.state = StepState::Running;
+                    first.started_at.get_or_insert(now);
+                    first.ended_at = None;
+                }
+            })?;
+            self.dispatch_delegate_run(
+                bot,
+                work,
+                plan_text,
+                &space,
+                worktree.as_ref(),
+                &session_id,
+                &config,
+                &cwd,
+            )?;
+            Ok(session_id)
+        })();
+
+        match start_result {
+            Ok(session_id) => {
+                let devices = ws.read_devices().unwrap_or_default();
+                let device_name = devices
+                    .iter()
+                    .find(|d| d.id == space.device_id)
+                    .map_or("this device", |d| d.name.as_str());
+                self.log(
+                    &bot.id,
+                    ActivityKind::SessionStarted,
+                    format!(
+                        "Started delegated session \"{}\" in {name} on {device_name}",
+                        work.title
+                    ),
+                    Some(&session_id),
+                    Some(&work.id),
+                    Some(&space.id),
+                );
+                tracing::info!(
+                    bot = %bot.id,
+                    work = %work.id,
+                    session = %session_id,
+                    worktree = worktree.is_some(),
+                    "delegated work started"
+                );
+                Ok(true)
+            }
+            Err(err) => {
+                self.fail_delegate_start(
+                    bot,
+                    work,
+                    format!("Could not start delegated worker session: {err}"),
+                )?;
+                Ok(false)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_delegate_run(
+        &self,
+        bot: &Bot,
+        work: &BotWork,
+        plan_text: &p::PlanText,
+        space: &p::Space,
+        worktree: Option<&p::Worktree>,
+        session_id: &str,
+        config: &ChatConfig,
+        cwd: &str,
+    ) -> Result<(), EngineError> {
+        let records = self.inner.workspace.read_bot_records();
+        let decisions = p::active_decisions(&records.decisions, &bot.id);
+        let excerpt = self.topic_context_excerpt(&work.chat_id, work.context_entry_id.as_deref());
+        let prompt = text::delegate_prompt(
+            bot,
+            work,
+            plan_text,
+            space,
+            worktree,
+            &decisions,
+            excerpt.as_deref(),
+        );
+        self.inner.doc_host.queue_agent_command(
+            session_id,
+            SessionCommandPayload::Run {
+                request: RunRequest {
+                    prompt,
+                    harness: Some(config.harness),
+                    model: config.model.clone(),
+                    reasoning: config.reasoning,
+                    model_options: config.model_options.clone(),
+                    cwd: cwd.to_string(),
+                    sandbox: config.sandbox,
+                    auto_approve: false,
+                    attachments: Vec::new(),
+                    pending_attachments: Vec::new(),
+                    resume: None,
+                    worktree: None,
+                },
+                message_id: format!("{}-delegate-run", work.id),
+                agent_prompt: None,
+            },
+            cypher_doc::command_author::PLAN,
+        )?;
+        Ok(())
+    }
+
+    /// Cleanly fail delegated work whose worktree or worker session could not
+    /// be started: transitions `Proposed | Running -> Failed` with `notify = true`.
+    fn fail_delegate_start(
+        &self,
+        bot: &Bot,
+        work: &BotWork,
+        reason: String,
+    ) -> Result<(), EngineError> {
+        let now = p::now_ms();
+        let failed = self.edit_work(&work.id, |w| {
+            if !w.is_live() {
+                return false;
+            }
+            w.state = WorkState::Failed;
+            w.result = Some(reason.clone());
+            w.ended_at = Some(now);
+            w.close_steps(now);
+            w.notify = true;
+            true
+        })?;
+        if failed == Some(true) {
+            tracing::warn!(work = %work.id, reason = %reason, "delegated work failed to start");
+            self.log(
+                &bot.id,
+                ActivityKind::WorkFailed,
+                format!("Delegated work failed to start: {}", work.title),
+                work.steer_target_chat_id().or(Some(work.chat_id.as_str())),
+                Some(&work.id),
+                work.steps.first().and_then(|s| s.project.as_deref()),
+            );
+        }
         Ok(())
     }
 
@@ -518,12 +848,13 @@ impl Bots {
                 &bot.id,
                 ActivityKind::PlanLevelChanged,
                 format!(
-                    "Your owner changed the plan's permission level from {} to {}: {}",
+                    "Your owner changed the {}'s permission level from {} to {}: {}",
+                    if work.is_delegate() { "work" } else { "plan" },
                     from.label(),
                     level.label(),
                     work.title
                 ),
-                work.thread_chat_id.as_deref(),
+                work.steer_target_chat_id().or(Some(work.chat_id.as_str())),
                 Some(&work.id),
                 None,
             ),
@@ -645,6 +976,9 @@ impl Bots {
             .clone()
             .unwrap_or_else(|| BotChat::owner(&bot.id));
         let roots = workspace_roots(ws, bot, &marker);
+        let records = ws.read_bot_records();
+        let decisions = p::active_decisions(&records.decisions, &bot.id);
+        let excerpt = self.topic_context_excerpt(&work.chat_id, work.context_entry_id.as_deref());
         let brief = text::brief(
             bot,
             &work,
@@ -653,6 +987,8 @@ impl Bots {
             &ws.read_devices()?,
             self.device_id(),
             &roots,
+            &decisions,
+            excerpt.as_deref(),
         );
         let config = thread.config.clone().unwrap_or(p::ChatConfig {
             harness: p::HarnessId::Pi,
@@ -687,14 +1023,19 @@ impl Bots {
         Ok(())
     }
 
-    /// A running orchestration: repair a missing thread or first run, settle
-    /// it once its run ends, and follow its sessions' questions.
+    /// Running work: branch on `work.kind`. `Delegate` watches its single
+    /// worker session directly (no coordinator thread); `Orchestrate` repairs
+    /// a missing thread or first run, settles once its run ends, and follows
+    /// its sessions' questions.
     fn follow_work(
         &self,
         bot: &Bot,
         work: &BotWork,
         sessions: &HashMap<String, Session>,
     ) -> Result<(), EngineError> {
+        if work.is_delegate() {
+            return self.follow_delegate_work(bot, work, sessions);
+        }
         let ws = &self.inner.workspace;
         let thread = match &work.thread_chat_id {
             Some(id) => ws.chat(id)?,
@@ -725,10 +1066,17 @@ impl Bots {
             );
         }
         let started = work.started_at.unwrap_or(work.created_at);
+        let now_ms = p::now_ms();
+        let command_in_flight = |row: &Session| {
+            commands.latest.is_some_and(|issued| {
+                row.updated_at.timestamp_millis() < issued && now_ms - issued < SETTLE_SKEW_MS
+            })
+        };
         if let Some(row) = row
             && matches!(row.status, SessionStatus::Idle | SessionStatus::Errored)
             && row.updated_at.timestamp_millis() >= started
             && !commands.pending
+            && !command_in_flight(row)
         {
             let entries = handle.doc().read_entries()?;
             let last = last_answer(&entries);
@@ -774,6 +1122,167 @@ impl Bots {
                     step.state = *state;
                 }
             })?;
+        }
+        Ok(())
+    }
+
+    /// Follow a running `WorkKind::Delegate` item by watching its single worker
+    /// session directly: never spawns a coordinator thread, tracks `Asking` via
+    /// `settle_steps`, and extracts the worker's final assistant message on
+    /// clean `Idle` completion (or fails on `Errored` / refused / cut-off).
+    fn follow_delegate_work(
+        &self,
+        bot: &Bot,
+        work: &BotWork,
+        sessions: &HashMap<String, Session>,
+    ) -> Result<(), EngineError> {
+        let ws = &self.inner.workspace;
+        let Some(worker_id) = work.steps.first().and_then(|s| s.sessions.first()) else {
+            return self.settle_work(
+                bot,
+                work,
+                Some("Delegated work did not start its worker session before shutdown.".into()),
+                None,
+            );
+        };
+        let Some(worker_chat) = ws.chat(worker_id)? else {
+            return self.settle_work(
+                bot,
+                work,
+                Some("The delegated worker session was deleted.".into()),
+                None,
+            );
+        };
+        let handle = self.inner.doc_host.open(worker_id)?;
+        let commands = commands_of(&handle.doc().read_commands()?);
+        let row = sessions.get(worker_id);
+        if row.is_none() && !commands.any {
+            // Crash between recording `session_id` and queueing its run:
+            // re-dispatch idempotently with the fixed message id.
+            let plan_text = self.plan_text(work)?;
+            if plan_text.plan.is_preview() {
+                return self.fail_without_body(bot, work);
+            }
+            let space_id = work
+                .steps
+                .first()
+                .and_then(|s| s.project.as_deref())
+                .or(worker_chat.space_id.as_deref());
+            let spaces = ws.read_spaces()?;
+            if let Some(space) = space_id.and_then(|id| spaces.iter().find(|s| s.id == id)) {
+                let config = worker_chat.config.clone().unwrap_or(ChatConfig {
+                    harness: HarnessId::Pi,
+                    model: None,
+                    reasoning: None,
+                    model_options: Default::default(),
+                    sandbox: work.effective_level(),
+                });
+                let cwd = worker_chat
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| space.path.clone());
+                let worktree = (cwd != space.path).then(|| p::Worktree {
+                    repo_path: space.path.clone(),
+                    path: cwd.clone(),
+                    branch: worker_chat.branch.clone().unwrap_or_default(),
+                    name: Path::new(&cwd)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    checkout_id: worker_chat.checkout_id.clone(),
+                });
+                return self.dispatch_delegate_run(
+                    bot,
+                    work,
+                    &plan_text,
+                    space,
+                    worktree.as_ref(),
+                    worker_id,
+                    &config,
+                    &cwd,
+                );
+            }
+            return self.settle_work(
+                bot,
+                work,
+                Some("Delegated work's project is no longer available.".into()),
+                None,
+            );
+        }
+        if let Some(reason) = &commands.refused {
+            return self.settle_work(
+                bot,
+                work,
+                Some(format!("Its worker session didn't start: {reason}")),
+                None,
+            );
+        }
+        // Check open questions first: an Idle worker session with an open
+        // question or permission prompt is still Asking, not Done.
+        let chats = ws.read_chats()?;
+        let tree = p::view::ChatTree::new(&chats);
+        let now = chrono::Utc::now();
+        let asking = |id: &str| {
+            p::view::plan_question(&tree, id, |c| sessions.get(c), |_| true, now).is_some()
+        };
+        let worker_asking = asking(worker_id);
+        if let Some(states) = settle_steps(work, asking) {
+            self.edit_work(&work.id, |w| {
+                for (step, state) in w.steps.iter_mut().zip(&states) {
+                    step.state = *state;
+                }
+            })?;
+        }
+        if worker_asking {
+            return Ok(());
+        }
+        let started = work.started_at.unwrap_or(work.created_at);
+        let now_ms = p::now_ms();
+        let command_in_flight = |row: &Session| {
+            commands.latest.is_some_and(|issued| {
+                row.updated_at.timestamp_millis() < issued && now_ms - issued < SETTLE_SKEW_MS
+            })
+        };
+        if let Some(row) = row
+            && matches!(row.status, SessionStatus::Idle | SessionStatus::Errored)
+            && row.updated_at.timestamp_millis() >= started
+            && !commands.pending
+            && !command_in_flight(row)
+        {
+            let entries = handle.doc().read_entries()?;
+            let last = last_answer(&entries);
+            let cut_off = entries
+                .iter()
+                .rev()
+                .find(|entry| entry.role == MessageRole::Assistant)
+                .is_some_and(|entry| entry.status == Some(MessageStatus::Aborted));
+            let error = if row.status == SessionStatus::Errored {
+                Some(
+                    last_error(&entries)
+                        .unwrap_or_else(|| "The delegated worker session failed.".into()),
+                )
+            } else if cut_off {
+                Some(match &last {
+                    Some(last) => format!(
+                        "The delegated worker session was stopped before it finished. \
+                         Its last message:\n\n{last}"
+                    ),
+                    None => "The delegated worker session was stopped before it finished.".into(),
+                })
+            } else {
+                None
+            };
+            let result = if error.is_none() {
+                last.or_else(|| {
+                    Some(format!(
+                        "Completed in session [{}](cypher://session/{worker_id}).",
+                        work.title
+                    ))
+                })
+            } else {
+                last
+            };
+            return self.settle_work(bot, work, error, result);
         }
         Ok(())
     }
@@ -828,18 +1337,19 @@ impl Bots {
             true
         })?;
         if settled == Some(true) {
-            let (kind, line) = if failed {
-                (ActivityKind::WorkFailed, "The plan failed")
-            } else {
-                (ActivityKind::WorkFinished, "Finished the plan")
+            let (kind, line) = match (work.is_delegate(), failed) {
+                (true, true) => (ActivityKind::WorkFailed, "Delegated work failed"),
+                (true, false) => (ActivityKind::WorkFinished, "Finished delegated work"),
+                (false, true) => (ActivityKind::WorkFailed, "The plan failed"),
+                (false, false) => (ActivityKind::WorkFinished, "Finished the plan"),
             };
             self.log(
                 &bot.id,
                 kind,
                 format!("{line}: {}", work.title),
-                work.thread_chat_id.as_deref(),
+                work.steer_target_chat_id().or(Some(work.chat_id.as_str())),
                 Some(&work.id),
-                None,
+                work.steps.first().and_then(|s| s.project.as_deref()),
             );
         }
         Ok(())
@@ -898,16 +1408,21 @@ impl Bots {
             true
         })?;
         if stopped == Some(true) {
+            let noun = if work.is_delegate() {
+                "delegated work"
+            } else {
+                "the plan"
+            };
             self.log(
                 &bot.id,
                 ActivityKind::WorkStopped,
                 match reason {
-                    Some(_) => format!("Stopped the plan at its time budget: {}", work.title),
-                    None => format!("Stopped the plan: {}", work.title),
+                    Some(_) => format!("Stopped {noun} at its time budget: {}", work.title),
+                    None => format!("Stopped {noun}: {}", work.title),
                 },
-                work.thread_chat_id.as_deref(),
+                work.steer_target_chat_id().or(Some(work.chat_id.as_str())),
                 Some(&work.id),
-                None,
+                work.steps.first().and_then(|s| s.project.as_deref()),
             );
         }
         Ok(())
@@ -932,31 +1447,47 @@ fn owes_warning(bot: &Bot, work: &BotWork, now_ms: i64) -> bool {
 }
 
 impl Bots {
-    /// Tell a running plan's coordinating session its time is nearly up,
-    /// once per deadline, so it can wrap up and report before it is stopped.
+    /// Tell a running plan's coordinating session (or a running `Delegate`'s
+    /// worker session) its time is nearly up, once per deadline, so it can wrap
+    /// up and report before it is stopped.
     fn warn_before_deadline(&self, bot: &Bot, work: &BotWork, now_ms: i64) {
         if !owes_warning(bot, work, now_ms) {
             return;
         }
-        let Some(thread) = work.thread_chat_id.as_deref() else {
+        let Some(target) = work.steer_target_chat_id() else {
             return;
         };
         let left = work
             .deadline_ms(bot.plans.time_limit_minutes())
             .map_or(0, |deadline| ((deadline - now_ms).max(0) / 60_000) as u32);
-        let text = format!(
-            "About {} left before this plan's time limit; then it is stopped with every \
-             session it started.",
-            p::describe_minutes(left.max(1))
-        );
-        let agent_prompt = format!(
-            "{text} Don't start anything new. Let running sessions finish what they can, \
-             record each step's state with update_step, and call finish_work with what was \
-             done and what is left, so your owner gets a result rather than a stopped plan. \
-             Your owner can add time from the plan's page; get_work shows the time left."
-        );
+        let (text, agent_prompt) = if work.is_delegate() {
+            let text = format!(
+                "About {} left before this delegated task's time limit; then this session will \
+                 be stopped.",
+                p::describe_minutes(left.max(1))
+            );
+            let agent_prompt = format!(
+                "{text} Don't start new work. Wrap up what you can, leave the repository in a \
+                 clean state, and write a concise final summary of what changed, what was \
+                 verified, and what remains."
+            );
+            (text, agent_prompt)
+        } else {
+            let text = format!(
+                "About {} left before this plan's time limit; then it is stopped with every \
+                 session it started.",
+                p::describe_minutes(left.max(1))
+            );
+            let agent_prompt = format!(
+                "{text} Don't start anything new. Let running sessions finish what they can, \
+                 record each step's state with update_step, and call finish_work with what was \
+                 done and what is left, so your owner gets a result rather than a stopped plan. \
+                 Your owner can add time from the plan's page; get_work shows the time left."
+            );
+            (text, agent_prompt)
+        };
         let queued = self.inner.doc_host.queue_agent_command(
-            thread,
+            target,
             SessionCommandPayload::Steer {
                 prompt: text,
                 message_id: Some(format!("{}-warn-{}", work.id, now_ms)),
@@ -965,13 +1496,13 @@ impl Bots {
             cypher_doc::command_author::PLAN,
         );
         if let Err(err) = queued {
-            tracing::warn!(work = %work.id, error = %err, "could not warn the plan's session");
+            tracing::warn!(work = %work.id, error = %err, "could not warn the work's session");
             return;
         }
         if let Err(err) = self.edit_work(&work.id, |w| w.warned_at = Some(now_ms)) {
             tracing::warn!(work = %work.id, error = %err, "could not record the warning");
         }
-        tracing::info!(work = %work.id, left_minutes = left, "warned the plan of its time limit");
+        tracing::info!(work = %work.id, left_minutes = left, "warned the work of its time limit");
     }
 }
 

@@ -51,6 +51,7 @@ mod tools;
 pub mod topics;
 mod work;
 
+pub use work::BotToolOutput;
 pub(crate) use work::linked_worktree_for_repo;
 
 /// The argument the `BotTool` RPC sets to the calling Pi tool call's id
@@ -436,7 +437,9 @@ pub fn turn_note(workspace: &WorkspaceHost, chat: &Chat) -> Option<String> {
             cypher_proto::WorkState::Proposed if w.awaiting_approval() => {
                 "awaiting your owner's approval".to_string()
             }
+            cypher_proto::WorkState::Proposed if w.is_delegate() => "starting".to_string(),
             cypher_proto::WorkState::Proposed => "approved, starting".to_string(),
+            cypher_proto::WorkState::Running if w.is_delegate() => "running".to_string(),
             cypher_proto::WorkState::Running => format!("running, {done} of {total} steps done"),
             cypher_proto::WorkState::Done => format!("done {}", ago(w.ended_at.unwrap_or(now))),
             cypher_proto::WorkState::Failed => format!("failed {}", ago(w.ended_at.unwrap_or(now))),

@@ -51,8 +51,14 @@ pub(super) async fn bot_tool(
             object.insert(crate::bots::TOOL_CALL_ID_ARG.into(), id.into());
         }
     }
-    match rpc.bots()?.tool(&p.chat_id, &p.tool, args).await {
-        Ok(text) => RpcReply::value(&serde_json::json!({ "text": text })),
+    match rpc.bots()?.tool_with_hint(&p.chat_id, &p.tool, args).await {
+        Ok(out) => match out.hint {
+            Some(hint) => RpcReply::value(&serde_json::json!({
+                "text": out.text,
+                "hint": hint,
+            })),
+            None => RpcReply::value(&serde_json::json!({ "text": out.text })),
+        },
         Err(err) => {
             RpcReply::value(&serde_json::json!({ "text": err.to_string(), "isError": true }))
         }
@@ -184,9 +190,9 @@ pub(super) fn focus_workspace_topic(
 ///
 /// **E2E invariant:** `prompt` is delivered ONLY over the E2E-encrypted
 /// `SessionCommandPayload::Steer` channel on `BotWork::steer_target_chat_id()`,
-/// NEVER stored in plaintext on `BotWork` registry rows.
+/// NEVER stored in plaintext on `BotWork` registry rows or `BotActivity`.
 pub(super) async fn steer_bot_work(
-    _rpc: &EngineRpc,
+    rpc: &EngineRpc,
     params: serde_json::Value,
 ) -> Result<RpcReply, RpcError> {
     let p: super::params::SteerBotWorkParams = parse_params(strip_target(params))?;
@@ -201,9 +207,8 @@ pub(super) async fn steer_bot_work(
     if req.prompt.trim().is_empty() {
         return Err(RpcError::BadParams("prompt must not be empty".into()));
     }
-    Err(RpcError::Failed(
-        "SteerBotWork execution is pending Work v2 Step 2.".into(),
-    ))
+    let reply = rpc.bots()?.steer_work(req).await.map_err(failed)?;
+    RpcReply::value(&reply)
 }
 
 impl EngineRpc {

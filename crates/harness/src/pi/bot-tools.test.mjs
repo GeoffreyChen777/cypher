@@ -101,6 +101,43 @@ test("the direct-tool gate lets a call through only on allow", async () => {
   assert.deepEqual(await gate({ toolName: "bash", input: { command: "ls" } }), { block: true, reason: "Work directly is off." });
   globalThis.botToolsEngine = async () => ({ text: "allow", isError: true });
   assert.equal((await gate({ toolName: "bash", input: { command: "ls" } })).block, true, "a flagged answer never allows");
+  // Backward-compatible non-blocking routing hint: `allow` with side-band `hint`
+  // never blocks even when `pi.sendMessage` is absent.
+  globalThis.botToolsEngine = async () => ({ text: "allow", hint: "[Cypher routing hint: delegate]" });
+  assert.equal(await gate({ toolName: "edit", input: { path: "/repo/f6.rs" } }), undefined);
+});
+
+test("the direct-tool gate delivers optional non-blocking routing hints via hidden steer without blocking", async () => {
+  const sent = [];
+  const localHandlers = new Map();
+  extension({
+    on: (event, handler) => localHandlers.set(event, handler),
+    appendEntry() {},
+    registerTool() {},
+    sendMessage: (message, options) => sent.push({ message, options }),
+  });
+  const gate = localHandlers.get("tool_call");
+  globalThis.botToolsEngine = async () => ({ text: "allow" });
+  assert.equal(await gate({ toolName: "edit", input: { path: "/repo/a.rs" } }), undefined);
+  assert.deepEqual(sent, []);
+
+  const hint = "[Cypher routing hint: this turn has edited 6 distinct files directly.]";
+  globalThis.botToolsEngine = async () => ({ text: "allow", hint });
+  assert.equal(await gate({ toolName: "edit", input: { path: "/repo/f6.rs" } }), undefined);
+  assert.deepEqual(sent, [
+    {
+      message: { customType: "cypher-work-hint", content: hint, display: false },
+      options: { triggerTurn: false, deliverAs: "steer" },
+    },
+  ]);
+
+  // Refusals never send a hint and still block.
+  globalThis.botToolsEngine = async () => ({ text: "Work directly is off.", isError: true, hint });
+  assert.deepEqual(await gate({ toolName: "edit", input: { path: "/repo/f7.rs" } }), {
+    block: true,
+    reason: "Work directly is off.",
+  });
+  assert.equal(sent.length, 1);
 });
 
 test("propose_plan's schema carries the engine's caps", () => {

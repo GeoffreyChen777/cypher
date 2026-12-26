@@ -236,7 +236,13 @@ async fn a_workspace_thread_starts_with_the_same_tools_on_claude_as_on_pi() {
                     &memory[..],
                     // A new workspace works directly and coordinates.
                     &cypher_proto::BOT_DIRECT_TOOLS[..],
-                    &["propose_plan", "list_work", "get_work", "stop_work"],
+                    &[
+                        "propose_plan",
+                        "delegate_work",
+                        "list_work",
+                        "get_work",
+                        "stop_work",
+                    ],
                     &cypher_proto::BOT_SCHEDULE_TOOLS[..],
                     &cypher_proto::BOT_SHORTCUT_TOOLS[..],
                     &cypher_proto::BOT_ACTIVITY_TOOLS[..],

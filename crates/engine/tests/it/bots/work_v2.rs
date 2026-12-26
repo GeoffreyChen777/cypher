@@ -1,0 +1,2017 @@
+//! Work v2 end-to-end engine integration tests (docs/design/work-v2.md):
+//! - `delegate_work` full lifecycle (auto-dispatch, NO coordinator thread,
+//!   linked worktree creation & `worktree: false`, failure recovery, completion
+//!   result extraction + originating-topic-only notice, `Asking`, `stop_work`,
+//!   `warn_before_deadline`, `apply_plan_level`, slot-limit queueing, and
+//!   elevation/remote/paused/archived/taint guardrails).
+//! - Live `SteerBotWork` across `Delegate` and `Orchestrate` (instant
+//!   `wait_for_session` wakeup returning `owner_steered`, non-running
+//!   rejection, zero plaintext steer prose on `BotWork` / `BotActivity`).
+//! - `Orchestrate` context anchor (`context_entry_id`) & `read_history` on the
+//!   originating open topic (preserving strict isolation for unrelated chats
+//!   and `Delegate` worker sessions).
+//! - `[Workspace now]` digest signals (topic context fullness >= 50% & sibling
+//!   checkout write-leases) + once-per-turn non-blocking `direct_tool` hint.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+
+use cypher_doc::{
+    MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionMessageEntry,
+};
+use cypher_engine::EngineCore;
+use cypher_proto::{
+    self as p, ActivityKind, ApprovalState, Bot, BotChat, BotDecision, BotOrigin, BotScope,
+    BotThread, BotWork, DoneStatus, HarnessId, PlanSettings, ProjectGrant, RunRequest,
+    SandboxLevel, SessionStatus, StepState, UserInputQuestion, WorkKind, WorkState,
+};
+
+use crate::support::{self, wait_for, wait_for_some};
+
+type RecordedRuns = Arc<Mutex<Vec<(String, RunRequest, Option<cypher_harness::BotRunEnv>)>>>;
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git invocation");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Test User"]);
+    run(&["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("README.md"), "# repo\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial"]);
+}
+
+fn fake_runtime(dir: &Path, enabled: bool) -> cypher_engine::pi::runtime::PiRuntimePaths {
+    let paths = cypher_engine::pi::runtime::PiRuntimePaths::for_data_dir(dir);
+    let current = &paths.current;
+    std::fs::create_dir_all(current.join("extensions")).unwrap();
+    std::fs::write(current.join("extensions/cypher-permissions.ts"), "").unwrap();
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    let bin = current
+        .join("npm/node_modules/@landstrip")
+        .join(format!("landstrip-{os}-{arch}"))
+        .join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let landstrip = bin.join("landstrip");
+    std::fs::write(
+        &landstrip,
+        "#!/bin/sh\necho '{\"ok\":true,\"implementation\":\"test\"}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&landstrip, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::fs::create_dir_all(&paths.agent_dir).unwrap();
+    std::fs::write(
+        paths.agent_dir.join("permissions.json"),
+        serde_json::json!({ "enabled": enabled }).to_string(),
+    )
+    .unwrap();
+    paths
+}
+
+fn push_message(
+    core: &EngineCore,
+    chat_id: &str,
+    id: &str,
+    role: MessageRole,
+    text: &str,
+    at: i64,
+) {
+    let handle = core.doc_host.open(chat_id).unwrap();
+    handle
+        .doc()
+        .push_message(&SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text {
+                id: format!("t-{id}"),
+                text: text.into(),
+                agent_text: None,
+            }],
+            created_at: at,
+            device_id: core.device_id.clone(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            completed_at: Some(at),
+            comments: Vec::new(),
+            models: Vec::new(),
+            turn_changes: None,
+            recovery: None,
+        })
+        .unwrap();
+}
+
+/// Stand-in Pi harness driven by prompt markers so each test controls
+/// completion, failure, asking, or holding-until-interrupt deterministically.
+fn test_harness(runs: RecordedRuns) -> support::TestHarness {
+    support::TestHarness::new(HarnessId::Pi, "WorkV2", move |request, controls| {
+        let chat_id = controls.host.chat_id.clone().unwrap_or_default();
+        runs.lock().unwrap().push((
+            chat_id,
+            request.clone(),
+            controls.host.profile.bot().cloned(),
+        ));
+        let started =
+            support::session_started(HarnessId::Pi, "mock-1", &request.cwd, "sess", "a-1");
+
+        // Orchestration brief or explicit hold markers run until interrupted.
+        let hold = request.prompt.starts_with("Carry out this approved plan")
+            || request.prompt.contains("MODE:HOLD")
+            || request
+                .prompt
+                .contains("left before this delegated task's time limit")
+            || request
+                .prompt
+                .contains("left before this plan's time limit");
+        if hold {
+            let interrupt = controls.interrupt.clone();
+            let rest = futures::stream::once(async move {
+                interrupt.cancelled().await;
+                futures::stream::iter([Ok(support::done_with(
+                    DoneStatus::Interrupted,
+                    Some("sess"),
+                ))])
+            })
+            .flatten();
+            return Ok(
+                futures::stream::iter([Ok(started), Ok(support::text("Working."))])
+                    .chain(rest)
+                    .boxed(),
+            );
+        }
+
+        if request.prompt.contains("MODE:FAIL") {
+            return Ok(futures::stream::iter([
+                Ok(started),
+                Ok(cypher_proto::AgentEvent::Error {
+                    message: "simulated build failure in worker".into(),
+                }),
+                Ok(support::done_with(DoneStatus::Errored, Some("sess"))),
+            ])
+            .boxed());
+        }
+
+        if request.prompt.contains("MODE:EMPTY") {
+            return Ok(futures::stream::iter([Ok(started), Ok(support::done("sess"))]).boxed());
+        }
+
+        if request.prompt.contains("MODE:ASK") {
+            let answer = (controls.request_input)(vec![UserInputQuestion {
+                id: "q1".into(),
+                header: "Choice".into(),
+                question: "Keep old API?".into(),
+                options: vec!["Yes".into(), "No".into()],
+                multi_select: false,
+                permission: None,
+                asked_by: None,
+            }]);
+            let rest = futures::stream::once(async move {
+                let picked = answer
+                    .await
+                    .ok()
+                    .and_then(|answers| answers.into_iter().next())
+                    .map(|a| a.labels.join(","))
+                    .unwrap_or_default();
+                futures::stream::iter([
+                    Ok(support::text(&format!("Completed after answer: {picked}."))),
+                    Ok(support::done("sess")),
+                ])
+            })
+            .flatten();
+            return Ok(futures::stream::iter([Ok(started)]).chain(rest).boxed());
+        }
+
+        if request.prompt.starts_with("[Work \"") || request.prompt.starts_with("[Plan \"") {
+            return support::reply(HarnessId::Pi, &request, "sess", "Noted the finished work.");
+        }
+
+        support::reply(
+            HarnessId::Pi,
+            &request,
+            "sess",
+            "Implemented fix and verified all unit tests pass.",
+        )
+    })
+}
+
+struct Rig {
+    core: EngineCore,
+    runs: RecordedRuns,
+    repo_path: PathBuf,
+    non_git_path: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let runs = RecordedRuns::default();
+        let core = support::engine_at(&root.path().join("data"), test_harness(runs.clone()));
+
+        let repo_path = root.path().join("sp-repo");
+        init_git_repo(&repo_path);
+        core.workspace
+            .create_space(
+                "sp-repo",
+                &core.device_id,
+                repo_path.to_str().unwrap(),
+                Some("billing".into()),
+                true,
+            )
+            .unwrap();
+
+        let non_git_path = root.path().join("sp-plain");
+        std::fs::create_dir_all(&non_git_path).unwrap();
+        core.workspace
+            .create_space(
+                "sp-plain",
+                &core.device_id,
+                non_git_path.to_str().unwrap(),
+                Some("plain-dir".into()),
+                false,
+            )
+            .unwrap();
+
+        // A project hosted on a remote device to exercise the cross-device guardrail.
+        core.workspace
+            .create_space(
+                "sp-remote",
+                "remote-device-2",
+                "/remote/app",
+                Some("remote-app".into()),
+                true,
+            )
+            .unwrap();
+
+        // An unrelated project outside the default bot's scope.
+        let private_path = root.path().join("sp-private");
+        std::fs::create_dir_all(&private_path).unwrap();
+        core.workspace
+            .create_space(
+                "sp-private",
+                &core.device_id,
+                private_path.to_str().unwrap(),
+                Some("private".into()),
+                false,
+            )
+            .unwrap();
+        core.workspace
+            .create_chat("chat-private", Some("sp-private"), None, None, None)
+            .unwrap();
+        push_message(
+            &core,
+            "chat-private",
+            "priv-1",
+            MessageRole::User,
+            "TOP SECRET PRIVATE SESSION CONTENT",
+            100,
+        );
+
+        Self {
+            core,
+            runs,
+            repo_path,
+            non_git_path,
+            _root: root,
+        }
+    }
+
+    fn client(&self) -> cypher_rpc::RpcClient {
+        cypher_rpc::memory_client(self.core.rpc_service())
+    }
+
+    async fn a_pass(&self) {
+        let (begun, _) = self.core.bots.work_passes();
+        wait_for(
+            || self.core.bots.work_passes().1 > begun,
+            "work host pass after change",
+        )
+        .await;
+    }
+
+    async fn create_bot(&self, plans: PlanSettings) -> Bot {
+        let value = self
+            .client()
+            .call(
+                cypher_rpc::methods::CREATE_BOT,
+                serde_json::json!({
+                    "targetDeviceId": self.core.device_id,
+                    "name": "WorkV2Bot",
+                    "scope": BotScope {
+                        projects: ProjectGrant::Selected {
+                            space_ids: vec!["sp-repo".into(), "sp-plain".into(), "sp-remote".into()],
+                        },
+                        ..Default::default()
+                    },
+                    "capabilities": { "workDirectly": true, "coordinate": true, "steer": false },
+                    "plans": plans,
+                }),
+            )
+            .await
+            .expect("CreateBot");
+        serde_json::from_value(value).expect("Bot")
+    }
+
+    async fn call_bot_tool(
+        &self,
+        chat_id: &str,
+        tool: &str,
+        args: serde_json::Value,
+        tool_call_id: Option<&str>,
+    ) -> serde_json::Value {
+        self.client()
+            .call(
+                cypher_rpc::methods::BOT_TOOL,
+                serde_json::json!({
+                    "chatId": chat_id,
+                    "tool": tool,
+                    "args": args,
+                    "toolCallId": tool_call_id,
+                }),
+            )
+            .await
+            .expect("BotTool RPC")
+    }
+
+    fn works(&self, bot_id: &str) -> Vec<BotWork> {
+        self.core
+            .workspace
+            .read_bot_records()
+            .work_of(bot_id)
+            .cloned()
+            .collect()
+    }
+
+    fn work(&self, id: &str) -> BotWork {
+        self.core
+            .workspace
+            .record::<BotWork>(p::KIND_BOT_WORK, id)
+            .expect("work row")
+    }
+
+    fn queue_run(&self, chat_id: &str, prompt: &str, msg_id: &str) {
+        let row = self.core.workspace.chat(chat_id).unwrap().unwrap();
+        let config = row.config.unwrap();
+        let request = RunRequest {
+            harness: Some(config.harness),
+            model: config.model,
+            cwd: row.cwd.unwrap(),
+            ..support::run_request(prompt)
+        };
+        self.core
+            .doc_host
+            .queue_command(
+                chat_id,
+                SessionCommandPayload::Run {
+                    request,
+                    message_id: msg_id.into(),
+                    agent_prompt: None,
+                },
+            )
+            .expect("queue run");
+    }
+
+    async fn say(&self, chat_id: &str, prompt: &str, msg_id: &str) -> String {
+        let before = self
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(cid, _, _)| cid == chat_id)
+            .count();
+        self.queue_run(chat_id, prompt, msg_id);
+        let seen = wait_for_some("turn prompt seen", || {
+            let runs = self.runs.lock().unwrap();
+            let matching: Vec<&RunRequest> = runs
+                .iter()
+                .filter(|(cid, _, _)| cid == chat_id)
+                .map(|(_, req, _)| req)
+                .collect();
+            (matching.len() > before).then(|| matching.last().unwrap().prompt.clone())
+        })
+        .await;
+        wait_for(
+            || {
+                support::status(&self.core, chat_id) != Some(SessionStatus::Working)
+                    && support::command_statuses(&self.core, chat_id)
+                        .iter()
+                        .all(|(_, s, _)| *s != cypher_doc::SessionCommandStatus::Pending)
+            },
+            "turn settles",
+        )
+        .await;
+        seen
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegate_work_full_lifecycle_worktree_completion_and_topic_notice() {
+    let rig = Rig::new();
+    let bot = rig.create_bot(PlanSettings::default()).await;
+    let topic_1 = bot.chat_id.clone();
+
+    // Open a sibling topic to verify notices ONLY wake the originating topic.
+    let sibling = rig
+        .client()
+        .open_workspace_topic(
+            &p::OpenWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                title: Some("Sibling topic".into()),
+                ..Default::default()
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .expect("open sibling topic");
+    let topic_2 = sibling.chat_id;
+
+    // Seed originating topic conversation + an active workspace decision.
+    push_message(
+        &rig.core,
+        &topic_1,
+        "m-1",
+        MessageRole::User,
+        "Please investigate why invoice totals fail rounding.",
+        1_000,
+    );
+    push_message(
+        &rig.core,
+        &topic_1,
+        "m-2",
+        MessageRole::Assistant,
+        "Found the bug in billing.rs: banker's rounding was skipped.",
+        1_100,
+    );
+    push_message(
+        &rig.core,
+        &topic_1,
+        "m-3",
+        MessageRole::User,
+        "Go ahead and implement the fix and tests in billing.",
+        1_200,
+    );
+    let decision = BotDecision {
+        id: "dec-1".into(),
+        bot_id: bot.id.clone(),
+        at: 1_200,
+        recorded_at: 1_200,
+        text: "Always use banker's rounding for invoice cents".into(),
+        words: "use banker's rounding".into(),
+        source: p::DecisionSource::Agent,
+        segment_id: topic_1.clone(),
+        chat_id: topic_1.clone(),
+        entry_id: Some("m-3".into()),
+        supersedes: Vec::new(),
+        superseded_by: None,
+        edit: None,
+        undo: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_DECISIONS,
+            &decision.id,
+            &decision,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+
+    // Invoke `delegate_work` from topic_1 (default worktree: true).
+    let reply = rig
+        .call_bot_tool(
+            &topic_1,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Fix invoice rounding",
+                "project": "sp-repo",
+                "prompt": "Apply banker's rounding in billing.rs and add unit tests.",
+                "summary": "Fix rounding in billing",
+            }),
+            Some("tc-del-1"),
+        )
+        .await;
+    assert_ne!(reply["isError"], true, "{reply}");
+    let reply_text = reply["text"].as_str().unwrap();
+    assert!(reply_text.contains("is starting now"), "{reply_text}");
+
+    // Push a post-anchor message into topic_1 to verify context anchoring stops at `m-3`.
+    push_message(
+        &rig.core,
+        &topic_1,
+        "m-4-post-anchor",
+        MessageRole::User,
+        "UNRELATED POST ANCHOR MESSAGE",
+        1_300,
+    );
+
+    let work = wait_for_some("delegated work finishes", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.state == WorkState::Done)
+    })
+    .await;
+
+    assert_eq!(work.kind, WorkKind::Delegate);
+    assert_eq!(work.chat_id, topic_1);
+    assert_eq!(work.tool_call_id.as_deref(), Some("tc-del-1"));
+    assert_eq!(work.context_entry_id.as_deref(), Some("m-3"));
+    assert_eq!(work.worktree, Some(true));
+    assert_eq!(
+        work.thread_chat_id, None,
+        "Delegate MUST NOT create a Coordinator thread"
+    );
+    assert_eq!(work.time_limit_minutes, Some(60));
+    assert_eq!(work.steps.len(), 1);
+    assert_eq!(work.steps[0].state, StepState::Done);
+    assert_eq!(work.steps[0].sessions.len(), 1);
+    let worker_id = work.steps[0].sessions[0].clone();
+    assert!(work.notify, "finished delegated work sets notify = true");
+    assert_eq!(
+        work.result.as_deref(),
+        Some("Implemented fix and verified all unit tests pass.")
+    );
+
+    // Verify NO BotThread::Work chat was created for this bot.
+    let chats = rig.core.workspace.read_chats().unwrap();
+    assert!(
+        !chats.iter().any(|c| {
+            c.bot
+                .as_ref()
+                .is_some_and(|m| m.bot_id == bot.id && matches!(m.thread, BotThread::Work { .. }))
+        }),
+        "no orchestration thread chat should exist for Delegate work"
+    );
+
+    // Verify worker session isolation, stamping, and isolated linked worktree cwd.
+    let worker_chat = rig.core.workspace.chat(&worker_id).unwrap().unwrap();
+    assert!(
+        worker_chat.bot.is_none(),
+        "worker session must be a plain project session with NO workspace marker"
+    );
+    assert_eq!(
+        worker_chat.started_by,
+        Some(p::ChatStartedBy {
+            bot_id: bot.id.clone(),
+            work_id: Some(work.id.clone()),
+        })
+    );
+    let worker_cwd = PathBuf::from(worker_chat.cwd.as_deref().unwrap());
+    let dot_git = worker_cwd.join(".git");
+    assert!(
+        dot_git.is_file(),
+        "worker cwd {} must be a linked git worktree (.git file)",
+        worker_cwd.display()
+    );
+    let gitdir_text = std::fs::read_to_string(&dot_git).unwrap();
+    let repo_canon = std::fs::canonicalize(&rig.repo_path).unwrap();
+    let worktree_git_dir = repo_canon.join(".git").join("worktrees");
+    assert!(
+        gitdir_text.contains(&worktree_git_dir.to_string_lossy().to_string())
+            || gitdir_text.contains("/.git/worktrees/"),
+        "expected linked worktree gitdir pointing at {}: {gitdir_text}",
+        worktree_git_dir.display()
+    );
+    assert_ne!(
+        std::fs::canonicalize(&worker_cwd).unwrap(),
+        repo_canon,
+        "worker must run in a linked worktree, not the primary checkout"
+    );
+
+    // Verify the worker run received NO BotRunEnv (zero workspace tools) and its prompt
+    // included (a) task brief, (b) active Decisions, and (c) bounded topic context up to m-3.
+    let (worker_req, worker_bot_env) = {
+        let runs = rig.runs.lock().unwrap();
+        runs.iter()
+            .find(|(cid, _, _)| cid == &worker_id)
+            .map(|(_, req, env)| (req.clone(), env.clone()))
+            .expect("worker run recorded")
+    };
+    assert!(
+        worker_bot_env.is_none(),
+        "Delegate worker session must NOT receive BotRunEnv / workspace tools"
+    );
+    assert!(
+        worker_req
+            .prompt
+            .contains("Apply banker's rounding in billing.rs"),
+        "{}",
+        worker_req.prompt
+    );
+    assert!(
+        worker_req
+            .prompt
+            .contains("Always use banker's rounding for invoice cents"),
+        "{}",
+        worker_req.prompt
+    );
+    assert!(
+        worker_req
+            .prompt
+            .contains("Found the bug in billing.rs: banker's rounding was skipped."),
+        "{}",
+        worker_req.prompt
+    );
+    assert!(
+        !worker_req.prompt.contains("UNRELATED POST ANCHOR MESSAGE"),
+        "context anchor must stop at m-3: {}",
+        worker_req.prompt
+    );
+
+    // Verify Result Notice card landed in originating topic_1 AND woke topic_1 ONLY (not topic_2).
+    let post_id = p::work_post_id(&work.id);
+    wait_for(
+        || {
+            rig.core
+                .doc_host
+                .read_transcript(&topic_1)
+                .ok()
+                .flatten()
+                .is_some_and(|entries| entries.iter().any(|e| e.id == post_id))
+        },
+        "result notice card posted in originating topic",
+    )
+    .await;
+    wait_for(
+        || {
+            rig.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(cid, req, _)| cid == &topic_1 && req.prompt.contains("Fix invoice rounding"))
+        },
+        "originating topic woken by result notice",
+    )
+    .await;
+    let topic_2_entries = rig
+        .core
+        .doc_host
+        .read_transcript(&topic_2)
+        .unwrap()
+        .unwrap_or_default();
+    assert!(
+        !topic_2_entries.iter().any(|e| e.id == post_id),
+        "sibling topic must not receive originating topic's result card"
+    );
+    assert!(
+        !rig.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(cid, _, _)| cid == &topic_2),
+        "sibling topic must not be woken by topic_1's delegated work"
+    );
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegate_work_without_worktree_and_worktree_failure_settle_cleanly() {
+    let rig = Rig::new();
+    let bot = rig.create_bot(PlanSettings::default()).await;
+
+    // 1. `worktree: false` runs directly in the project's checkout.
+    let ok = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Direct checkout run",
+                "project": "sp-plain",
+                "prompt": "Run checks directly.",
+                "worktree": false,
+            }),
+            Some("tc-nowt"),
+        )
+        .await;
+    assert_ne!(ok["isError"], true, "{ok}");
+    let done = wait_for_some("worktree=false finishes", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.title == "Direct checkout run" && w.state == WorkState::Done)
+    })
+    .await;
+    assert_eq!(done.worktree, Some(false));
+    let worker_chat = rig
+        .core
+        .workspace
+        .chat(&done.steps[0].sessions[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        worker_chat.cwd.as_deref(),
+        Some(rig.non_git_path.to_str().unwrap())
+    );
+
+    // 2. Empty assistant output falls back sensibly rather than failing.
+    let empty_ok = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Quiet worker",
+                "project": "sp-plain",
+                "prompt": "MODE:EMPTY finish quietly",
+                "worktree": false,
+            }),
+            Some("tc-empty"),
+        )
+        .await;
+    assert_ne!(empty_ok["isError"], true, "{empty_ok}");
+    let empty_done = wait_for_some("quiet worker finishes", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.title == "Quiet worker" && w.state == WorkState::Done)
+    })
+    .await;
+    assert!(
+        empty_done
+            .result
+            .as_deref()
+            .is_some_and(|r| r.contains("cypher://session/")),
+        "empty output should fall back with session link: {:?}",
+        empty_done.result
+    );
+
+    // 3. `worktree: true` on a non-git folder fails cleanly (`Failed`, `notify = true`)
+    // rather than leaving work wedged as `Running`.
+    let fail_wt = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Broken worktree",
+                "project": "sp-plain",
+                "prompt": "This needs a worktree on a non-git dir.",
+                "worktree": true,
+            }),
+            Some("tc-badwt"),
+        )
+        .await;
+    assert_ne!(fail_wt["isError"], true, "{fail_wt}");
+    let failed = wait_for_some("non-git worktree fails cleanly", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.title == "Broken worktree" && w.state == WorkState::Failed)
+    })
+    .await;
+    assert!(failed.notify, "worktree start failure sets notify = true");
+    assert!(
+        failed
+            .result
+            .as_deref()
+            .is_some_and(|r| r.contains("git worktree")),
+        "{:?}",
+        failed.result
+    );
+    assert_eq!(failed.steps[0].state, StepState::Failed);
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegate_work_controls_failure_asking_stop_deadline_warning_and_live_level() {
+    let rig = Rig::new();
+    let bot = rig
+        .create_bot(PlanSettings {
+            running_max: Some(4),
+            ..Default::default()
+        })
+        .await;
+
+    // 1. Worker session errors -> WorkState::Failed with error message & notify = true.
+    let err_call = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Failing build",
+                "project": "sp-plain",
+                "prompt": "MODE:FAIL run broken build",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(err_call["isError"], true, "{err_call}");
+    let failed = wait_for_some("errored worker settles Failed", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.title == "Failing build" && w.state == WorkState::Failed)
+    })
+    .await;
+    assert!(failed.notify);
+    assert!(
+        failed
+            .result
+            .as_deref()
+            .is_some_and(|r| r.contains("simulated build failure")),
+        "{:?}",
+        failed.result
+    );
+
+    // 2. Worker session asks a question -> step becomes Asking (not settled early),
+    // then finishes Done once answered.
+    let ask_call = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Asking worker",
+                "project": "sp-plain",
+                "prompt": "MODE:ASK ask owner before finishing",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(ask_call["isError"], true, "{ask_call}");
+    let asking_work = wait_for_some("delegate step transitions to Asking", || {
+        rig.works(&bot.id).into_iter().find(|w| {
+            w.title == "Asking worker"
+                && w.state == WorkState::Running
+                && w.steps
+                    .first()
+                    .is_some_and(|s| s.state == StepState::Asking)
+        })
+    })
+    .await;
+    let ask_worker_id = asking_work.steps[0].sessions[0].clone();
+    let req_id = wait_for_some("open input request", || {
+        rig.core
+            .workspace
+            .read_sessions()
+            .ok()?
+            .into_iter()
+            .find(|s| s.chat_id == ask_worker_id)
+            .and_then(|s| s.asking)
+            .map(|a| a.request_id)
+    })
+    .await;
+    rig.core
+        .doc_host
+        .queue_command(
+            &ask_worker_id,
+            SessionCommandPayload::RespondInput {
+                request_id: req_id,
+                answers: vec![p::UserInputAnswer {
+                    question_id: "q1".into(),
+                    labels: vec!["Yes".into()],
+                }],
+            },
+        )
+        .unwrap();
+    let ask_done = wait_for_some("asking worker finishes Done", || {
+        let w = rig.work(&asking_work.id);
+        (w.state == WorkState::Done).then_some(w)
+    })
+    .await;
+    assert_eq!(
+        ask_done.result.as_deref(),
+        Some("Completed after answer: Yes.")
+    );
+
+    // 3. Running worker: test `apply_plan_level`, `warn_before_deadline`, and `stop_work`.
+    let hold_call = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Long running task",
+                "project": "sp-plain",
+                "prompt": "MODE:HOLD keep running until controlled",
+                "worktree": false,
+                "time_limit_minutes": 15,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(hold_call["isError"], true, "{hold_call}");
+    let running = wait_for_some("holding worker is Running with session", || {
+        rig.works(&bot.id).into_iter().find(|w| {
+            w.title == "Long running task"
+                && w.state == WorkState::Running
+                && !w.steps[0].sessions.is_empty()
+        })
+    })
+    .await;
+    let hold_worker_id = running.steps[0].sessions[0].clone();
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&hold_worker_id)
+                .is_some_and(|s| s.status == SessionStatus::Working)
+        },
+        "worker session is Working",
+    )
+    .await;
+
+    // 3a. Live level propagation (`Mutate setBotWorkLevel` -> worker ChatConfig.sandbox).
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "setBotWorkLevel",
+                "workId": running.id,
+                "level": "danger-full-access",
+            }),
+        )
+        .await
+        .expect("setBotWorkLevel");
+    wait_for(
+        || {
+            rig.core
+                .workspace
+                .chat_config(&hold_worker_id)
+                .is_some_and(|c| c.sandbox == SandboxLevel::DangerFullAccess)
+        },
+        "apply_plan_level propagates to Delegate worker session",
+    )
+    .await;
+
+    // 3b. Deadline warning (`warn_before_deadline` steers worker directly, without
+    // mentioning workspace tools like `finish_work` / `update_step`).
+    let near_deadline_started = p::now_ms() - 10 * 60_000; // 5m left of 15m limit (<= 15m warn window)
+    let mut backdate = serde_json::Map::new();
+    backdate.insert("startedAt".into(), near_deadline_started.into());
+    rig.core
+        .workspace
+        .update_record(p::KIND_BOT_WORK, &running.id, backdate)
+        .unwrap();
+    wait_for(
+        || rig.work(&running.id).warned_at.is_some(),
+        "warn_before_deadline records warned_at for Delegate",
+    )
+    .await;
+    let worker_cmds = rig
+        .core
+        .doc_host
+        .open(&hold_worker_id)
+        .unwrap()
+        .doc()
+        .read_commands()
+        .unwrap();
+    let warn_steer = worker_cmds
+        .iter()
+        .find_map(|c| match &c.payload {
+            SessionCommandPayload::Steer {
+                prompt,
+                agent_prompt,
+                ..
+            } if prompt.contains("time limit") => Some((prompt.clone(), agent_prompt.clone())),
+            _ => None,
+        })
+        .expect("deadline steer queued on Delegate worker session");
+    let full_warn = warn_steer.1.unwrap_or(warn_steer.0);
+    assert!(
+        !full_warn.contains("finish_work") && !full_warn.contains("update_step"),
+        "Delegate worker deadline steer must not mention workspace tools: {full_warn}"
+    );
+
+    // 3c. `stop_work` interrupts worker session directly and settles `Stopped`.
+    let stop_reply = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "stop_work",
+            serde_json::json!({ "work_id": running.id }),
+            None,
+        )
+        .await;
+    assert_ne!(stop_reply["isError"], true, "{stop_reply}");
+    wait_for(
+        || rig.work(&running.id).state == WorkState::Stopped,
+        "Delegate settles Stopped",
+    )
+    .await;
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&hold_worker_id)
+                .is_some_and(|s| s.status == SessionStatus::Idle)
+        },
+        "Delegate worker session interrupted and settled Idle",
+    )
+    .await;
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn delegate_work_slot_limit_queueing_and_policy_guardrails() {
+    let rig = Rig::new();
+    let bot = rig
+        .create_bot(PlanSettings {
+            running_max: Some(1),
+            time_limit_minutes: Some(90),
+            level: Some(SandboxLevel::WorkspaceWrite),
+            ..Default::default()
+        })
+        .await;
+
+    // Guardrail 1: Elevation above bot.plans.level() is refused directing to propose_plan + level_quote.
+    let elevated = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Elevated attempt",
+                "project": "sp-plain",
+                "prompt": "Do privileged work.",
+                "worktree": false,
+                "level": "danger-full-access",
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(elevated["isError"], true, "{elevated}");
+    let text = elevated["text"].as_str().unwrap();
+    assert!(
+        text.contains("propose_plan") && text.contains("level_quote"),
+        "{text}"
+    );
+
+    // Guardrail 2: Passing level_quote is also refused.
+    let quoted = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Quoted attempt",
+                "project": "sp-plain",
+                "prompt": "Do work.",
+                "level_quote": "use full access",
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(quoted["isError"], true, "{quoted}");
+    assert!(quoted["text"].as_str().unwrap().contains("propose_plan"));
+
+    // Guardrail 3: Remote-device project is refused directing to propose_plan.
+    let remote = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Remote attempt",
+                "project": "sp-remote",
+                "prompt": "Run on remote.",
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(remote["isError"], true, "{remote}");
+    assert!(
+        remote["text"].as_str().unwrap().contains("propose_plan"),
+        "{remote}"
+    );
+
+    // Guardrail 4: Paused workspace refuses delegate_work.
+    rig.core
+        .workspace
+        .update_bot(
+            &bot.id,
+            &cypher_doc::BotUpdate {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let paused = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "While paused",
+                "project": "sp-plain",
+                "prompt": "Work.",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(paused["isError"], true, "{paused}");
+    assert!(paused["text"].as_str().unwrap().contains("paused"));
+    rig.core
+        .workspace
+        .update_bot(
+            &bot.id,
+            &cypher_doc::BotUpdate {
+                paused: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Guardrail 5: Tainted topic requires owner approval; declining prevents dispatch.
+    rig.core.bots.set_approval_wait(Duration::from_secs(5));
+    rig.core
+        .bots
+        .taint_thread(&bot.chat_id, "Peer workspace answered");
+    let client = rig.client();
+    let chat_id = bot.chat_id.clone();
+    let tainted_call = tokio::spawn(async move {
+        client
+            .call(
+                cypher_rpc::methods::BOT_TOOL,
+                serde_json::json!({
+                    "chatId": chat_id,
+                    "tool": "delegate_work",
+                    "args": {
+                        "title": "Tainted delegate",
+                        "project": "sp-plain",
+                        "prompt": "Do work after peer answer",
+                        "worktree": false,
+                    },
+                }),
+            )
+            .await
+            .unwrap()
+    });
+    let approval = wait_for_some("taint approval created", || {
+        rig.core
+            .workspace
+            .read_bot_records()
+            .approvals
+            .into_iter()
+            .find(|a| a.bot_id == bot.id && a.state == ApprovalState::Pending)
+    })
+    .await;
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "resolveBotApproval",
+                "approvalId": approval.id,
+                "approve": false,
+            }),
+        )
+        .await
+        .unwrap();
+    let tainted_reply = tainted_call.await.unwrap();
+    assert_eq!(tainted_reply["isError"], true, "{tainted_reply}");
+    assert!(
+        tainted_reply["text"].as_str().unwrap().contains("declined"),
+        "{tainted_reply}"
+    );
+    assert!(
+        rig.works(&bot.id).is_empty(),
+        "declined tainted call created no work"
+    );
+    // Clear taint by starting a clean topic.
+    let clean_topic = rig
+        .client()
+        .open_workspace_topic(
+            &p::OpenWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                title: Some("Clean topic".into()),
+                ..Default::default()
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .unwrap()
+        .chat_id;
+
+    // Guardrail 6: Time limit clamping (workspace limit = 90 -> explicit 120 clamps to 90;
+    // default is min(90, 60) = 60) + slot-limit queueing (running_max = 1).
+    let first_call = rig
+        .call_bot_tool(
+            &clean_topic,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Slot holder",
+                "project": "sp-plain",
+                "prompt": "MODE:HOLD hold the single slot",
+                "worktree": false,
+                "time_limit_minutes": 120,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(first_call["isError"], true, "{first_call}");
+    let first = wait_for_some("first delegate starts", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.title == "Slot holder" && w.state == WorkState::Running)
+    })
+    .await;
+    assert_eq!(
+        first.time_limit_minutes,
+        Some(90),
+        "explicit 120m clamped to workspace limit 90m"
+    );
+
+    let second_call = rig
+        .call_bot_tool(
+            &clean_topic,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Queued delegate",
+                "project": "sp-plain",
+                "prompt": "Run once slot frees",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(second_call["isError"], true, "{second_call}");
+    assert!(
+        second_call["text"].as_str().unwrap().contains("is queued"),
+        "{second_call}"
+    );
+    rig.a_pass().await;
+    let queued = rig
+        .works(&bot.id)
+        .into_iter()
+        .find(|w| w.title == "Queued delegate")
+        .unwrap();
+    assert_eq!(
+        queued.state,
+        WorkState::Proposed,
+        "must wait while running_max=1 slot is occupied"
+    );
+    assert_eq!(
+        queued.time_limit_minutes,
+        Some(60),
+        "default time limit is min(workspace, 60)"
+    );
+
+    // Stop the slot holder -> queued delegate starts automatically and completes Done!
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "stopBotWork", "workId": first.id }),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || rig.work(&queued.id).state == WorkState::Done,
+        "queued delegate auto-starts and finishes once slot frees",
+    )
+    .await;
+
+    // Guardrail 7: Archived topic refuses delegate_work.
+    rig.client()
+        .archive_workspace_topic(
+            &p::ArchiveWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                chat_id: clean_topic.clone(),
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .unwrap();
+    let archived_call = rig
+        .call_bot_tool(
+            &clean_topic,
+            "delegate_work",
+            serde_json::json!({
+                "title": "On archived topic",
+                "project": "sp-plain",
+                "prompt": "Should fail.",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_eq!(archived_call["isError"], true, "{archived_call}");
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steer_bot_work_across_delegate_and_orchestrate_with_instant_wait_wakeup_and_e2e_privacy() {
+    let rig = Rig::new();
+    let bot = rig
+        .create_bot(PlanSettings {
+            running_max: Some(4),
+            ..Default::default()
+        })
+        .await;
+    let client = rig.client();
+
+    // ── A. SteerBotWork on running Delegate ────────────────────────────────
+    let del_call = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Steerable delegate",
+                "project": "sp-plain",
+                "prompt": "MODE:HOLD wait for owner steer",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(del_call["isError"], true, "{del_call}");
+    let del_work = wait_for_some("delegate running with worker", || {
+        rig.works(&bot.id).into_iter().find(|w| {
+            w.title == "Steerable delegate"
+                && w.state == WorkState::Running
+                && !w.steps[0].sessions.is_empty()
+        })
+    })
+    .await;
+    let del_worker = del_work.steps[0].sessions[0].clone();
+    let secret_del_steer = "SECRET_DELEGATE_STEER_PROSE_918273";
+    let del_steered = client
+        .steer_bot_work(
+            &p::SteerBotWorkRequest {
+                work_id: del_work.id.clone(),
+                prompt: secret_del_steer.into(),
+                message_id: Some("steer-del-1".into()),
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .expect("SteerBotWork on Delegate");
+    assert_eq!(del_steered.work_id, del_work.id);
+    assert_eq!(del_steered.target_chat_id, del_worker);
+    assert!(!del_steered.command_id.is_empty());
+
+    // Confirm command landed on worker SessionDoc (owner-authored, author == None).
+    let del_cmds = rig
+        .core
+        .doc_host
+        .open(&del_worker)
+        .unwrap()
+        .doc()
+        .read_commands()
+        .unwrap();
+    assert!(
+        del_cmds.iter().any(|c| {
+            c.id == del_steered.command_id
+                && c.author.is_none()
+                && matches!(
+                    &c.payload,
+                    SessionCommandPayload::Steer { prompt, message_id, .. }
+                        if prompt == secret_del_steer && message_id.as_deref() == Some("steer-del-1")
+                )
+        }),
+        "owner Steer command must be queued on Delegate worker doc"
+    );
+
+    // ── B. SteerBotWork on running Orchestrate + instant wait_for_session wakeup ──
+    let plan_call = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "propose_plan",
+            serde_json::json!({
+                "title": "Steerable orchestration",
+                "steps": [{ "title": "Run worker", "project": "sp-plain", "detail": "hold" }],
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(plan_call["isError"], true, "{plan_call}");
+    let orch = rig
+        .works(&bot.id)
+        .into_iter()
+        .find(|w| w.title == "Steerable orchestration")
+        .unwrap();
+
+    // Non-running rejection: Proposed work cannot be steered.
+    let err_proposed = client
+        .steer_bot_work(
+            &p::SteerBotWorkRequest {
+                work_id: orch.id.clone(),
+                prompt: "too early".into(),
+                message_id: None,
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err_proposed.to_string().contains("Only running work"),
+        "{err_proposed}"
+    );
+
+    // Approve orchestration and wait for coordinator thread.
+    client
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "resolveBotPlan", "workId": orch.id, "approve": true }),
+        )
+        .await
+        .unwrap();
+    let orch_running = wait_for_some("orchestration running with thread", || {
+        let w = rig.work(&orch.id);
+        (w.state == WorkState::Running && w.thread_chat_id.is_some()).then_some(w)
+    })
+    .await;
+    let thread_id = orch_running.thread_chat_id.clone().unwrap();
+
+    // Start a holding worker session inside the orchestration.
+    let started_worker = rig
+        .call_bot_tool(
+            &thread_id,
+            "start_session",
+            serde_json::json!({
+                "step": "1",
+                "project": "sp-plain",
+                "prompt": "MODE:HOLD worker runs long",
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(started_worker["isError"], true, "{started_worker}");
+    let orch_worker = rig.work(&orch.id).steps[0].sessions[0].clone();
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&orch_worker)
+                .is_some_and(|s| s.status == SessionStatus::Working)
+        },
+        "orchestration worker is Working",
+    )
+    .await;
+
+    // Begin `wait_for_session` with a long 60s timeout on the holding worker.
+    let wait_client = rig.client();
+    let wait_thread = thread_id.clone();
+    let wait_worker = orch_worker.clone();
+    let t0 = Instant::now();
+    let waiter = tokio::spawn(async move {
+        wait_client
+            .call(
+                cypher_rpc::methods::BOT_TOOL,
+                serde_json::json!({
+                    "chatId": wait_thread,
+                    "tool": "wait_for_session",
+                    "args": { "session_id": wait_worker, "timeout_s": 60 },
+                }),
+            )
+            .await
+            .unwrap()
+    });
+    // Yield briefly so wait_for_session enters its select loop.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let secret_orch_steer = "SECRET_ORCHESTRATE_STEER_PROSE_445566";
+    let orch_steered = client
+        .steer_bot_work(
+            &p::SteerBotWorkRequest {
+                work_id: orch.id.clone(),
+                prompt: secret_orch_steer.into(),
+                message_id: Some("steer-orch-1".into()),
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .expect("SteerBotWork on Orchestrate");
+    assert_eq!(orch_steered.target_chat_id, thread_id);
+
+    // wait_for_session MUST wake immediately (<< 60s timeout) with `owner_steered`.
+    let wait_reply = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("wait_for_session woke promptly on owner steer")
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "expected instant wakeup, took {elapsed:?}"
+    );
+    assert_ne!(wait_reply["isError"], true, "{wait_reply}");
+    let wait_text = wait_reply["text"].as_str().unwrap();
+    assert!(
+        wait_text.contains("owner_steered"),
+        "wait_for_session must return owner_steered status: {wait_text}"
+    );
+
+    // ── C. E2E Privacy Invariant: ZERO plaintext steer prose on BotWork or BotActivity ──
+    let records = rig.core.workspace.read_bot_records();
+    let serialized_work = serde_json::to_string(&records.work).unwrap();
+    let serialized_activity = serde_json::to_string(&records.activity).unwrap();
+    for secret in [secret_del_steer, secret_orch_steer] {
+        assert!(
+            !serialized_work.contains(secret),
+            "BotWork registry MUST NEVER contain steer prose"
+        );
+        assert!(
+            !serialized_activity.contains(secret),
+            "BotActivity registry MUST NEVER contain steer prose"
+        );
+    }
+    assert!(
+        records
+            .activity
+            .iter()
+            .filter(|a| a.kind == ActivityKind::SessionSteered)
+            .count()
+            >= 2,
+        "SteerBotWork logs redacted SessionSteered activity"
+    );
+
+    // ── D. Delegate worker finishes after steer + Non-running rejection (Done, Stopped, unknown) ──
+    wait_for(
+        || {
+            rig.runs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(cid, req, _)| cid == &del_worker && req.prompt.contains(secret_del_steer))
+        },
+        "delegate worker received live steer",
+    )
+    .await;
+    wait_for(
+        || rig.work(&del_work.id).state == WorkState::Done,
+        "delegate completes after steer",
+    )
+    .await;
+    // Done work cannot be steered.
+    assert!(
+        client
+            .steer_bot_work(
+                &p::SteerBotWorkRequest {
+                    work_id: del_work.id.clone(),
+                    prompt: "after done".into(),
+                    message_id: None,
+                },
+                Some(&rig.core.device_id),
+            )
+            .await
+            .is_err()
+    );
+
+    // Stop the still-running orchestration -> Stopped work cannot be steered.
+    client
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "stopBotWork", "workId": orch.id }),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || rig.work(&orch.id).state == WorkState::Stopped,
+        "orchestration stopped",
+    )
+    .await;
+    assert!(
+        client
+            .steer_bot_work(
+                &p::SteerBotWorkRequest {
+                    work_id: orch.id.clone(),
+                    prompt: "after stop".into(),
+                    message_id: None,
+                },
+                Some(&rig.core.device_id),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .steer_bot_work(
+                &p::SteerBotWorkRequest {
+                    work_id: "nonexistent-work-id".into(),
+                    prompt: "hello".into(),
+                    message_id: None,
+                },
+                Some(&rig.core.device_id),
+            )
+            .await
+            .is_err()
+    );
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn orchestrate_context_anchor_and_read_history_isolation() {
+    let rig = Rig::new();
+    let bot = rig.create_bot(PlanSettings::default()).await;
+    let other_bot = rig.create_bot(PlanSettings::default()).await;
+    let topic = bot.chat_id.clone();
+
+    push_message(
+        &rig.core,
+        &topic,
+        "top-1",
+        MessageRole::User,
+        "Let's migrate the payment pipeline with zero downtime.",
+        2_000,
+    );
+    push_message(
+        &rig.core,
+        &topic,
+        "top-2",
+        MessageRole::Assistant,
+        "Checked schema: dual-write phase is needed first.",
+        2_100,
+    );
+    push_message(
+        &rig.core,
+        &other_bot.chat_id,
+        "other-1",
+        MessageRole::User,
+        "OTHER WORKSPACE SECRET DISCUSSION",
+        2_000,
+    );
+
+    // Record an active workspace decision.
+    let dec = BotDecision {
+        id: "dec-orch-1".into(),
+        bot_id: bot.id.clone(),
+        at: 2_100,
+        recorded_at: 2_100,
+        text: "Keep dual-write enabled for 48 hours".into(),
+        words: "dual-write for 48 hours".into(),
+        source: p::DecisionSource::Agent,
+        segment_id: topic.clone(),
+        chat_id: topic.clone(),
+        entry_id: Some("top-1".into()),
+        supersedes: Vec::new(),
+        superseded_by: None,
+        edit: None,
+        undo: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_DECISIONS,
+            &dec.id,
+            &dec,
+            cypher_engine::RecordFields::All,
+        )
+        .unwrap();
+
+    // Create a peer thread under `bot` (must NOT be readable by Work thread).
+    let peer_chat_id = "peer-thread-1";
+    let peer_chat = p::Chat {
+        id: peer_chat_id.into(),
+        device_id: rig.core.device_id.clone(),
+        title: Some("Peer ask".into()),
+        archived: false,
+        pinned: false,
+        cwd: None,
+        branch: None,
+        checkout_id: None,
+        config: None,
+        last_message_preview: None,
+        last_message_at: None,
+        created_at: chrono::Utc::now(),
+        harness_session_id: None,
+        harness_session_cwd: None,
+        space_id: None,
+        last_seen_at: None,
+        room_gen: Some(2),
+        child: None,
+        bot: Some(BotChat::thread(
+            &bot.id,
+            BotOrigin::Peer,
+            BotThread::Peer {
+                connection_id: "conn-1".into(),
+            },
+        )),
+        memory: None,
+        started_by: None,
+        runtime: None,
+        encryption: None,
+    };
+    rig.core.workspace.import_chat_row(&peer_chat).unwrap();
+    push_message(
+        &rig.core,
+        peer_chat_id,
+        "peer-m1",
+        MessageRole::User,
+        "PEER SECRET QUESTION",
+        2_050,
+    );
+
+    // Propose plan -> verify `context_entry_id` recorded as latest entry `top-2`.
+    let propose = rig
+        .call_bot_tool(
+            &topic,
+            "propose_plan",
+            serde_json::json!({
+                "title": "Zero-downtime migration",
+                "steps": [{ "title": "Add dual-write", "project": "sp-plain", "detail": "step 1" }],
+            }),
+            Some("tc-plan-1"),
+        )
+        .await;
+    assert_ne!(propose["isError"], true, "{propose}");
+    let work = rig.works(&bot.id).into_iter().next().unwrap();
+    assert_eq!(work.context_entry_id.as_deref(), Some("top-2"));
+
+    // Approve plan -> coordinator thread starts with brief carrying origin_topic_id + decisions + context.
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "resolveBotPlan", "workId": work.id, "approve": true }),
+        )
+        .await
+        .unwrap();
+    let running = wait_for_some("plan running with thread", || {
+        let w = rig.work(&work.id);
+        (w.state == WorkState::Running && w.thread_chat_id.is_some()).then_some(w)
+    })
+    .await;
+    let thread_id = running.thread_chat_id.clone().unwrap();
+    let brief_prompt = wait_for_some("coordinator brief dispatched", || {
+        rig.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(cid, _, _)| cid == &thread_id)
+            .map(|(_, req, _)| req.prompt.clone())
+    })
+    .await;
+    assert!(
+        brief_prompt.contains(&format!("origin_topic_id={topic}")),
+        "{brief_prompt}"
+    );
+    assert!(
+        brief_prompt.contains("Keep dual-write enabled for 48 hours"),
+        "{brief_prompt}"
+    );
+    assert!(
+        brief_prompt.contains("Checked schema: dual-write phase is needed first."),
+        "{brief_prompt}"
+    );
+    assert!(brief_prompt.contains("read_history"), "{brief_prompt}");
+
+    // BotThread::Work CAN read its originating open topic via `read_history(session_id: work.chat_id)`.
+    let history = rig
+        .core
+        .memory
+        .tool(
+            &thread_id,
+            "read_history",
+            serde_json::json!({ "session_id": topic }),
+            None,
+        )
+        .await
+        .expect("BotThread::Work can read originating topic via read_history");
+    assert!(
+        history.contains("migrate the payment pipeline with zero downtime"),
+        "{history}"
+    );
+    assert!(
+        history.contains("dual-write phase is needed first"),
+        "{history}"
+    );
+
+    // Isolation: BotThread::Work CANNOT read another workspace's topic, a peer thread,
+    // or an out-of-scope private project session.
+    for forbidden in [other_bot.chat_id.as_str(), peer_chat_id, "chat-private"] {
+        let denied = rig
+            .core
+            .memory
+            .tool(
+                &thread_id,
+                "read_history",
+                serde_json::json!({ "session_id": forbidden }),
+                None,
+            )
+            .await;
+        assert!(
+            denied.is_err(),
+            "BotThread::Work must NOT read unrelated chat {forbidden}: {denied:?}"
+        );
+    }
+
+    // Isolation: a Delegate worker session (plain project session) CANNOT read its
+    // originating workspace topic via `read_history`.
+    let del_call = rig
+        .call_bot_tool(
+            &topic,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Isolated worker",
+                "project": "sp-plain",
+                "prompt": "Verify isolation",
+                "worktree": false,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(del_call["isError"], true, "{del_call}");
+    let del_done = wait_for_some("isolated delegate finishes", || {
+        rig.works(&bot.id)
+            .into_iter()
+            .find(|w| w.title == "Isolated worker" && w.state == WorkState::Done)
+    })
+    .await;
+    let del_worker = &del_done.steps[0].sessions[0];
+    let worker_denied = rig
+        .core
+        .memory
+        .tool(
+            del_worker,
+            "read_history",
+            serde_json::json!({ "session_id": topic }),
+            None,
+        )
+        .await;
+    assert!(
+        worker_denied.is_err(),
+        "Delegate worker session must NOT read workspace topic via read_history: {worker_denied:?}"
+    );
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_signals_and_direct_tool_once_per_turn_escalation_hint() {
+    let rig = Rig::new();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    rig.core
+        .bots
+        .set_pi_runtime(fake_runtime(runtime_dir.path(), true));
+
+    let bot = rig.create_bot(PlanSettings::default()).await;
+    let topic_1 = bot.chat_id.clone();
+    let topic_2 = rig
+        .client()
+        .open_workspace_topic(
+            &p::OpenWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                title: Some("Refactor billing".into()),
+                ..Default::default()
+            },
+            Some(&rig.core.device_id),
+        )
+        .await
+        .unwrap()
+        .chat_id;
+
+    // 1. Sibling topic (`topic_2`) runs a turn and acquires a real write lease on `sp-repo`
+    // via `direct_tool`; while it is working, `topic_1`'s real turn receives `[Workspace now]`
+    // reporting BOTH topic context fullness >= 50% AND the sibling checkout write-lease.
+    rig.queue_run(&topic_2, "MODE:HOLD hold lease", "hold-lease-1");
+    wait_for(
+        || support::status(&rig.core, &topic_2) == Some(SessionStatus::Working),
+        "topic_2 working",
+    )
+    .await;
+    let repo_file = rig.repo_path.join("billing.rs");
+    let lease_reply = rig
+        .call_bot_tool(
+            &topic_2,
+            "direct_tool",
+            serde_json::json!({ "tool": "edit", "path": repo_file.to_str().unwrap() }),
+            None,
+        )
+        .await;
+    assert_eq!(lease_reply["text"], "allow", "{lease_reply}");
+
+    // Push ~650 KiB of incompressible text into topic_1 so the Loro snapshot
+    // exceeds 50% of SOFT_BYTES (1 MiB) and surfaces `Topic context: ~XX%`.
+    let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+    for i in 0..3 {
+        let mut chunk = String::with_capacity(230 * 1024);
+        for _ in 0..(230 * 1024) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let ch = (b'!' + (rng % 94) as u8) as char;
+            chunk.push(ch);
+        }
+        push_message(
+            &rig.core,
+            &topic_1,
+            &format!("big-{i}"),
+            MessageRole::User,
+            &chunk,
+            3_000 + i,
+        );
+    }
+    let prompt_1 = rig.say(&topic_1, "check status", "owner-msg-1").await;
+    assert!(
+        prompt_1.starts_with("[Workspace now, "),
+        "expected [Workspace now] block: {prompt_1}"
+    );
+    assert!(
+        prompt_1.contains("Topic context: ~"),
+        "expected Topic context fullness >= 50%: {prompt_1}"
+    );
+    assert!(
+        prompt_1.contains("Sibling checkout write-leases: billing (held by \"Refactor billing\")"),
+        "expected sibling write-lease signal: {prompt_1}"
+    );
+
+    // Finish topic_2's turn -> automatic `release_write_leases` clears the lease;
+    // topic_1's next turn refreshes `[Workspace now]` without the sibling write-lease line.
+    rig.core
+        .doc_host
+        .queue_command(&topic_2, SessionCommandPayload::Interrupt {})
+        .unwrap();
+    wait_for(
+        || support::status(&rig.core, &topic_2) != Some(SessionStatus::Working),
+        "topic_2 settles after interrupt",
+    )
+    .await;
+    let prompt_2 = rig.say(&topic_1, "check status again", "owner-msg-2").await;
+    assert!(
+        prompt_2.starts_with("[Workspace now, "),
+        "expected refreshed [Workspace now] when lease clears: {prompt_2}"
+    );
+    assert!(
+        !prompt_2.contains("Sibling checkout write-leases:"),
+        "{prompt_2}"
+    );
+
+    // 2. Direct-work once-per-turn non-blocking escalation hint through BotTool("direct_tool"):
+    // preserves exact `text == "allow"` and emits side-band `hint` ONCE on the 6th edited file,
+    // then resets on turn settle (`release_write_leases`).
+    let plain_str = rig.non_git_path.to_str().unwrap();
+    for i in 1..=5 {
+        let reply = rig
+            .call_bot_tool(
+                &topic_2,
+                "direct_tool",
+                serde_json::json!({ "tool": "edit", "path": format!("{plain_str}/file_{i}.rs") }),
+                None,
+            )
+            .await;
+        assert_eq!(reply["text"], "allow", "file {i} allowed: {reply}");
+        assert!(
+            reply.get("hint").is_none(),
+            "no hint before 6 files: {reply}"
+        );
+    }
+    let sixth = rig
+        .call_bot_tool(
+            &topic_2,
+            "direct_tool",
+            serde_json::json!({ "tool": "edit", "path": format!("{plain_str}/file_6.rs") }),
+            None,
+        )
+        .await;
+    assert_eq!(
+        sixth["text"], "allow",
+        "ALLOW contract must stay exact 'allow' even when hint is emitted"
+    );
+    assert!(sixth.get("isError").is_none());
+    let hint = sixth["hint"]
+        .as_str()
+        .expect("hint emitted on 6th edited file");
+    assert!(
+        hint.contains("6 distinct files") && hint.contains("delegate_work"),
+        "{hint}"
+    );
+
+    // 7th edited file in the same turn emits NO second hint.
+    let seventh = rig
+        .call_bot_tool(
+            &topic_2,
+            "direct_tool",
+            serde_json::json!({ "tool": "edit", "path": format!("{plain_str}/file_7.rs") }),
+            None,
+        )
+        .await;
+    assert_eq!(seventh["text"], "allow");
+    assert!(
+        seventh.get("hint").is_none(),
+        "at most one hint per turn: {seventh}"
+    );
+
+    // Turn settles -> tracker clears -> fresh turn counts from zero again.
+    rig.core.bots.release_write_leases(&topic_2);
+    let fresh_1 = rig
+        .call_bot_tool(
+            &topic_2,
+            "direct_tool",
+            serde_json::json!({ "tool": "edit", "path": format!("{plain_str}/fresh_1.rs") }),
+            None,
+        )
+        .await;
+    assert_eq!(fresh_1["text"], "allow");
+    assert!(fresh_1.get("hint").is_none());
+
+    rig.core.shutdown().await;
+}

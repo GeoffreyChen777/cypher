@@ -39,6 +39,10 @@ const LIST_MAX: usize = 8;
 const ENDED_LOOKBACK_MS: i64 = 24 * 3_600_000;
 const RESULT_PREVIEW: usize = 200;
 
+/// Context fullness threshold (%) at which `[Workspace now]` begins reporting
+/// approximate topic fullness to aid routing (docs/design/work-v2.md §4–5).
+const TOPIC_CONTEXT_REPORT_MIN_PCT: u8 = 50;
+
 /// The per-turn block's first line, minus its time.
 const TURN_HEAD: &str = "[Workspace now, ";
 
@@ -253,6 +257,12 @@ impl Bots {
                 "Idle"
             }
         });
+        let spaces = ws.read_spaces().unwrap_or_default();
+        let topic_context_pct = self.topic_context_percent_of(chat_id);
+        let topic_context =
+            (topic_context_pct >= TOPIC_CONTEXT_REPORT_MIN_PCT).then_some(topic_context_pct);
+        let sibling_leases =
+            sibling_write_leases_line(&self.sibling_write_leases(&bot.id, chat_id, &rows, &spaces));
         let first = file.turns == 0;
         let body = turn_body(&TurnInputs {
             bot: &bot,
@@ -264,6 +274,8 @@ impl Bots {
             announced: &file.announced,
             summary_ready: summary_ready.as_deref(),
             sibling_topics: sibling_topics.as_deref(),
+            topic_context_pct: topic_context,
+            sibling_write_leases: sibling_leases.as_deref(),
         });
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         body.state.hash(&mut hasher);
@@ -447,6 +459,36 @@ pub(super) struct TurnInputs<'a> {
     /// Concise 1-line awareness of open sibling topics in the same workspace
     /// (titles + status only, never transcripts).
     pub sibling_topics: Option<&'a str>,
+    /// Approximate topic context fullness percentage once `>= 50%` of the
+    /// rollover threshold (`SOFT_BYTES` / live context window usage).
+    pub topic_context_pct: Option<u8>,
+    /// Concise 1-line summary of active local checkout write-leases currently
+    /// held by sibling open topics.
+    pub sibling_write_leases: Option<&'a str>,
+}
+
+/// Format active local checkout write-leases held by sibling open topics into
+/// a concise 1-line `[Workspace now]` signal.
+pub(super) fn sibling_write_leases_line(leases: &[(String, String)]) -> Option<String> {
+    if leases.is_empty() {
+        return None;
+    }
+    let total = leases.len();
+    let mut parts: Vec<String> = leases
+        .iter()
+        .take(LIST_MAX)
+        .map(|(checkout, holder)| {
+            let clean_holder = holder.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("{checkout} (held by \"{}\")", p::clip(&clean_holder, 60))
+        })
+        .collect();
+    if total > LIST_MAX {
+        parts.push(format!("+{} more", total - LIST_MAX));
+    }
+    Some(format!(
+        "Sibling checkout write-leases: {}",
+        parts.join(", ")
+    ))
 }
 
 /// Concise 1-line summary of open sibling topics in the same workspace
@@ -515,16 +557,20 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
                 || (w.state == WorkState::Proposed && !w.awaiting_approval())
         })
         .map(|w| {
-            let (done, total) = w.progress();
-            let step = w
-                .current_step()
-                .map(|(i, s)| format!("step {} of {total}, \"{}\"", i + 1, s.title))
-                .unwrap_or_else(|| format!("{done} of {total} steps done"));
             let since = w
                 .started_at
                 .map(|at| format!(", since {}", day_time(at)))
                 .unwrap_or_default();
-            format!("\"{}\" ({step}{since}) [{}]", w.title, w.id)
+            if w.is_delegate() {
+                format!("\"{}\" (delegated{since}) [{}]", w.title, w.id)
+            } else {
+                let (done, total) = w.progress();
+                let step = w
+                    .current_step()
+                    .map(|(i, s)| format!("step {} of {total}, \"{}\"", i + 1, s.title))
+                    .unwrap_or_else(|| format!("{done} of {total} steps done"));
+                format!("\"{}\" ({step}{since}) [{}]", w.title, w.id)
+            }
         })
         .collect();
     if !running.is_empty() {
@@ -596,7 +642,31 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
     {
         lines.push(siblings.to_string());
     }
-    let state_lines = lines.len();
+    if let Some(leases) = inputs
+        .sibling_write_leases
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(leases.to_string());
+    }
+    let mut extra_state: Vec<String> = Vec::new();
+    if let Some(pct) = inputs
+        .topic_context_pct
+        .filter(|pct| *pct >= TOPIC_CONTEXT_REPORT_MIN_PCT)
+    {
+        lines.push(format!("Topic context: ~{pct}%"));
+        // Quantize state hash to 5% buckets so 1-2% fluctuations don't emit
+        // redundant `[Workspace now]` headers on every turn.
+        extra_state.push(format!("Topic context bucket: {}", pct / 5));
+    }
+    let state_lines = if inputs
+        .topic_context_pct
+        .is_some_and(|pct| pct >= TOPIC_CONTEXT_REPORT_MIN_PCT)
+    {
+        lines.len() - 1
+    } else {
+        lines.len()
+    };
     let mut ended: Vec<(i64, String)> = work
         .iter()
         .filter_map(|w| {
@@ -689,8 +759,9 @@ pub(super) fn turn_body(inputs: &TurnInputs<'_>) -> TurnBody {
             _ => {}
         }
     }
-    let ended_line = lines.len() > state_lines;
+    let ended_line = lines.len() > state_lines + usize::from(!extra_state.is_empty());
     let mut state: Vec<String> = lines[..state_lines].to_vec();
+    state.extend(extra_state);
     if !changed.is_empty() {
         let line = format!(
             "Decisions changed since this topic opened: {}",
@@ -922,6 +993,8 @@ mod tests {
             announced: &Default::default(),
             summary_ready: Some("We shipped."),
             sibling_topics: None,
+            topic_context_pct: None,
+            sibling_write_leases: None,
         });
         assert!(turn.news);
         assert!(!turn.state.contains("Ended since") && !turn.state.contains("Summary"));
@@ -950,6 +1023,8 @@ mod tests {
             announced: &Default::default(),
             summary_ready: None,
             sibling_topics: None,
+            topic_context_pct: None,
+            sibling_write_leases: None,
         });
         assert_eq!(quiet.text, "");
         assert!(!quiet.news);
@@ -979,6 +1054,8 @@ mod tests {
             announced: &Default::default(),
             summary_ready: None,
             sibling_topics: None,
+            topic_context_pct: None,
+            sibling_write_leases: None,
         });
         let body = asks.text;
         assert!(body.contains("Needs you (3): "), "{body}");
@@ -991,5 +1068,183 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("a routine run's goal is blocked"), "{body}");
+    }
+
+    #[test]
+    fn turn_block_surfaces_topic_context_fullness_and_sibling_write_leases() {
+        let bot = Bot {
+            id: "b".into(),
+            name: "W".into(),
+            icon: None,
+            color: None,
+            host_device_id: "h".into(),
+            chat_id: "c1".into(),
+            instructions: None,
+            scope: Default::default(),
+            capabilities: Default::default(),
+            paused: false,
+            created_at: chrono::Utc::now(),
+            plans: Default::default(),
+            session_choice: Default::default(),
+            topics: Default::default(),
+            bot_room_id: None,
+            migrated_at: None,
+        };
+        let empty = BotRecords::default();
+        let opened = HashMap::new();
+        let announced = HashSet::new();
+        let goals = HashSet::new();
+
+        // Under 50%: omitted.
+        let under = turn_body(&TurnInputs {
+            bot: &bot,
+            records: &empty,
+            needs: &[],
+            blocked_goals: &goals,
+            since: 0,
+            opened_with: &opened,
+            announced: &announced,
+            summary_ready: None,
+            sibling_topics: None,
+            topic_context_pct: Some(49),
+            sibling_write_leases: None,
+        });
+        assert!(
+            !under.text.contains("Topic context:"),
+            "below 50% must not emit: {}",
+            under.text
+        );
+
+        // At 68% + sibling checkout write-lease: both appear cleanly.
+        let leases_line = sibling_write_leases_line(&[
+            ("billing".into(), "Fix auth".into()),
+            ("api".into(), "DB migration".into()),
+        ])
+        .unwrap();
+        let rich = turn_body(&TurnInputs {
+            bot: &bot,
+            records: &empty,
+            needs: &[],
+            blocked_goals: &goals,
+            since: 0,
+            opened_with: &opened,
+            announced: &announced,
+            summary_ready: None,
+            sibling_topics: None,
+            topic_context_pct: Some(68),
+            sibling_write_leases: Some(&leases_line),
+        });
+        assert!(rich.text.contains("Topic context: ~68%"), "{}", rich.text);
+        assert!(
+            rich.text.contains(
+                "Sibling checkout write-leases: billing (held by \"Fix auth\"), api (held by \"DB migration\")"
+            ),
+            "{}",
+            rich.text
+        );
+        // Same 5% bucket (68% vs 69%) keeps identical state hash so turns don't spam;
+        // crossing to 70% updates the state hash.
+        let same_bucket = turn_body(&TurnInputs {
+            bot: &bot,
+            records: &empty,
+            needs: &[],
+            blocked_goals: &goals,
+            since: 0,
+            opened_with: &opened,
+            announced: &announced,
+            summary_ready: None,
+            sibling_topics: None,
+            topic_context_pct: Some(69),
+            sibling_write_leases: Some(&leases_line),
+        });
+        let next_bucket = turn_body(&TurnInputs {
+            bot: &bot,
+            records: &empty,
+            needs: &[],
+            blocked_goals: &goals,
+            since: 0,
+            opened_with: &opened,
+            announced: &announced,
+            summary_ready: None,
+            sibling_topics: None,
+            topic_context_pct: Some(70),
+            sibling_write_leases: Some(&leases_line),
+        });
+        assert_eq!(rich.state, same_bucket.state);
+        assert_ne!(rich.state, next_bucket.state);
+
+        // Delegate work running omits redundant "step 1 of 1" copy.
+        let mut del_work = p::BotWork {
+            id: "w-del".into(),
+            bot_id: "b".into(),
+            kind: p::WorkKind::Delegate,
+            context_entry_id: None,
+            worktree: Some(true),
+            title: "Fix tests".into(),
+            instruction: String::new(),
+            summary: None,
+            steps: vec![p::WorkStep {
+                id: "1".into(),
+                title: "Fix tests".into(),
+                project: Some("sp1".into()),
+                detail: None,
+                state: p::StepState::Running,
+                sessions: vec!["s1".into()],
+                note: None,
+                started_at: Some(2),
+                ended_at: None,
+                session_choice: Default::default(),
+            }],
+            state: WorkState::Running,
+            chat_id: "c1".into(),
+            tool_call_id: None,
+            thread_chat_id: None,
+            created_at: 1,
+            started_at: Some(2),
+            ended_at: None,
+            result: None,
+            decision: Some(p::PlanDecision {
+                approve: true,
+                at: 1,
+            }),
+            stop_requested_at: None,
+            notify: false,
+            time_limit_minutes: Some(60),
+            time_added_minutes: None,
+            warned_at: None,
+            coordinator_choice: Default::default(),
+            body_rev: None,
+            result_rev: None,
+            level: None,
+            proposed_level: None,
+            level_quote: None,
+            applied_level: None,
+            last_seen_at: None,
+            steered: Vec::new(),
+        };
+        del_work.clamp();
+        let del_records = BotRecords {
+            work: vec![del_work],
+            ..Default::default()
+        };
+        let del_turn = turn_body(&TurnInputs {
+            bot: &bot,
+            records: &del_records,
+            needs: &[],
+            blocked_goals: &goals,
+            since: 0,
+            opened_with: &opened,
+            announced: &announced,
+            summary_ready: None,
+            sibling_topics: None,
+            topic_context_pct: None,
+            sibling_write_leases: None,
+        });
+        assert!(
+            del_turn.text.contains("\"Fix tests\" (delegated, since ")
+                && !del_turn.text.contains("step 1 of 1"),
+            "{}",
+            del_turn.text
+        );
     }
 }
