@@ -765,3 +765,18 @@ pub(super) struct WatchAgentEventsParams {
     #[serde(default)]
     pub(super) after_seq: Option<u64>,
 }
+
+/// `SteerBotWork` RPC parameters (forwardable, owner-only, `chat_content: true`;
+/// docs/design/work-v2.md §7).
+///
+/// **E2E invariant:** `prompt` is delivered ONLY over the E2E-encrypted
+/// `SessionCommandPayload::Steer` channel on `BotWork::steer_target_chat_id()`,
+/// NEVER stored in plaintext on `BotWork` registry rows.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct SteerBotWorkParams {
+    pub(super) work_id: String,
+    pub(super) prompt: String,
+    #[serde(default)]
+    pub(super) message_id: Option<String>,
+}

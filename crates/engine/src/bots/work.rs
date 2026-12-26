@@ -168,11 +168,11 @@ pub(super) fn work_tools(marker: &BotChat, bot: Option<&Bot>) -> Vec<&'static st
             Role::Main => tools.extend(MAIN_TOOLS),
             // Proposing and stopping work are the workspace chat's; a
             // work thread ends its own work with finish_work.
-            Role::Work(_) => tools.extend(
-                p::BOT_WORK_TOOLS
-                    .into_iter()
-                    .filter(|tool| !matches!(*tool, "propose_plan" | "stop_work")),
-            ),
+            Role::Work(_) => {
+                tools.extend(p::BOT_WORK_TOOLS.into_iter().filter(|tool| {
+                    !matches!(*tool, "propose_plan" | "delegate_work" | "stop_work")
+                }))
+            }
             Role::Other => {}
         }
     }
@@ -1248,8 +1248,12 @@ mod tests {
             ["propose_plan", "list_work", "get_work", "stop_work"]
         );
         let worker_tools = work_tools(&thread, Some(&bot(caps(false, true))));
-        assert!(!worker_tools.contains(&"propose_plan") && !worker_tools.contains(&"stop_work"));
-        assert_eq!(worker_tools.len(), p::BOT_WORK_TOOLS.len() - 2);
+        assert!(
+            !worker_tools.contains(&"propose_plan")
+                && !worker_tools.contains(&"delegate_work")
+                && !worker_tools.contains(&"stop_work")
+        );
+        assert_eq!(worker_tools.len(), p::BOT_WORK_TOOLS.len() - 3);
         let both = work_tools(&thread, Some(&bot(caps(true, true))));
         assert!(both.contains(&"bash") && both.contains(&"start_session"));
         for origin in [BotOrigin::Routine, BotOrigin::Peer] {

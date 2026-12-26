@@ -333,6 +333,19 @@ impl RpcClient {
         .await
     }
 
+    /// Steer running `BotWork` on its host device (docs/design/work-v2.md §7).
+    /// Steer prose is delivered ONLY over the E2E-encrypted
+    /// `SessionCommandPayload::Steer` channel on `BotWork::steer_target_chat_id()`,
+    /// NEVER stored in plaintext on `BotWork` registry rows.
+    pub async fn steer_bot_work(
+        &self,
+        request: &cypher_proto::SteerBotWorkRequest,
+        target_device_id: Option<&str>,
+    ) -> Result<cypher_proto::SteerBotWorkReply, RpcError> {
+        self.call_targeted(crate::methods::STEER_BOT_WORK, request, target_device_id)
+            .await
+    }
+
     /// Streaming request: items arrive on the receiver; it closes when the server sends
     /// `{done}` or `{err}`, or the connection drops. Dropping the receiver cancels the
     /// stream server-side (the reader notices the dead channel and sends `{id, cancel}`).

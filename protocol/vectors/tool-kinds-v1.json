@@ -316,6 +316,27 @@
    }
   },
   {
+   "name": "delegate_work: a single-session delegation tool",
+   "runtime": "pi",
+   "tool": "delegate_work",
+   "input": {
+    "title": "Fix auth tests",
+    "project": "billing",
+    "prompt": "Fix the failing auth test suite and run cargo test.",
+    "worktree": true
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "delegate_work",
+    "input": {
+     "title": "Fix auth tests",
+     "project": "billing",
+     "prompt": "Fix the failing auth test suite and run cargo test.",
+     "worktree": true
+    }
+   }
+  },
+  {
    "name": "record_decision: a decision tool",
    "runtime": "pi",
    "tool": "record_decision",
@@ -1013,6 +1034,28 @@
     }
    },
    "piTwin": "a bot tool: an extension tool"
+  },
+  {
+   "name": "a delegation tool (mcp__cypher__delegate_work): unknown delegate_work",
+   "runtime": "claude",
+   "tool": "mcp__cypher__delegate_work",
+   "input": {
+    "title": "Fix auth tests",
+    "project": "billing",
+    "prompt": "Fix the failing auth test suite and run cargo test.",
+    "worktree": true
+   },
+   "expect": {
+    "kind": "unknown",
+    "name": "delegate_work",
+    "input": {
+     "title": "Fix auth tests",
+     "project": "billing",
+     "prompt": "Fix the failing auth test suite and run cargo test.",
+     "worktree": true
+    }
+   },
+   "piTwin": "delegate_work: a single-session delegation tool"
   },
   {
    "name": "a decision tool (mcp__cypher__record_decision): unknown record_decision",

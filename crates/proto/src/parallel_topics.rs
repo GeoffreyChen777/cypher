@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BotRecords, BotRoutine, BotSegment, BotWork, ChatIndicator, NeedsYou, ReasoningLevel,
-    RunOutcome, SegmentState, WorkState, card_title,
+    RunOutcome, SegmentState, WorkKind, WorkState, card_title,
 };
 
 /// Soft cap on open topics shown in the Active Topics zone. Opening a topic
@@ -366,7 +366,7 @@ pub fn topic_spine_children(
             WorkState::Cancelled => is_asking.then_some(SpineChildStatus::AwaitingInput),
         };
         if let Some(status) = status {
-            let sort_ts = work.ended_at.or(work.started_at).unwrap_or(work.created_at);
+            let sort_ts = work.activity_at();
             rows.push((
                 spine_rank(SpineChildKind::Work, status),
                 sort_ts,
@@ -706,6 +706,218 @@ pub fn aggregated_needs_you(
     }
 
     out
+}
+
+// ── Topic-grouped Work history & global All Work (docs/design/work-v2.md) ───
+
+/// One Topic paired with its spawned Work deliverables for Topic-grouped Work
+/// history (docs/design/work-v2.md §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TopicWorkGroup {
+    pub topic_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_colour_index: Option<usize>,
+    pub topic_open: bool,
+    pub work_ids: Vec<String>,
+    pub latest_work_at: i64,
+}
+
+/// One Work item in the global "All Work" history view paired with its
+/// originating parent Topic context (docs/design/work-v2.md §2.1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkHistoryEntry {
+    pub work_id: String,
+    pub kind: WorkKind,
+    pub state: WorkState,
+    pub topic_chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_colour_index: Option<usize>,
+    pub topic_open: bool,
+    pub activity_at: i64,
+}
+
+fn whole_segments_by_chat<'a>(
+    segments: &'a [BotSegment],
+    bot_id: &str,
+) -> HashMap<&'a str, &'a BotSegment> {
+    let mut whole: Vec<&BotSegment> = segments
+        .iter()
+        .filter(|s| s.bot_id == bot_id && !s.is_range())
+        .collect();
+    whole.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.cmp(&b.id)));
+    let mut by_chat: HashMap<&str, &BotSegment> = HashMap::new();
+    for seg in whole {
+        by_chat.entry(seg.chat_id.as_str()).or_insert(seg);
+    }
+    by_chat
+}
+
+fn work_matches_query(work: &BotWork, topic_title: Option<&str>, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let has = |text: &str| text.to_ascii_lowercase().contains(needle);
+    has(&work.title)
+        || work.summary.as_deref().is_some_and(has)
+        || has(&work.instruction)
+        || work.result.as_deref().is_some_and(has)
+        || work.steps.iter().any(|step| has(&step.title))
+        || topic_title.is_some_and(has)
+}
+
+/// Non-cancelled Work deliverables spawned from one Topic (`topic_chat_id`),
+/// ordered by most recent [`BotWork::activity_at`] descending then `id`
+/// ascending.
+pub fn topic_works<'a>(
+    works: &'a [BotWork],
+    bot_id: &str,
+    topic_chat_id: &str,
+) -> Vec<&'a BotWork> {
+    let topic_chat_id = topic_chat_id.trim();
+    if topic_chat_id.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<&BotWork> = works
+        .iter()
+        .filter(|w| {
+            w.bot_id == bot_id && w.chat_id == topic_chat_id && w.state != WorkState::Cancelled
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.activity_at()
+            .cmp(&a.activity_at())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    rows
+}
+
+/// Group a workspace's Work deliverables under their originating Topic for the
+/// Topic-grouped History view (docs/design/work-v2.md §2.1).
+///
+/// - Filters `w.bot_id == bot_id`, skips `WorkState::Cancelled` unless
+///   `include_cancelled`, skips blank `chat_id`, and filters by `query`
+///   (case-insensitive match against work title/summary/instruction/result/step
+///   titles or parent topic title).
+/// - Within each Topic group, `work_ids` are ordered by `activity_at`
+///   descending then `id` ascending.
+/// - Groups are ordered by `latest_work_at` descending, open Topics ahead of
+///   closed on ties, then `topic_chat_id` ascending.
+pub fn topic_work_groups(
+    works: &[BotWork],
+    segments: &[BotSegment],
+    bot_id: &str,
+    query: &str,
+    include_cancelled: bool,
+) -> Vec<TopicWorkGroup> {
+    let needle = query.trim().to_ascii_lowercase();
+    let open = all_open_topics(segments, bot_id);
+    let open_colours = open_topic_colours(&open);
+    let by_chat = whole_segments_by_chat(segments, bot_id);
+
+    let mut grouped: HashMap<&str, Vec<&BotWork>> = HashMap::new();
+    for work in works.iter().filter(|w| {
+        w.bot_id == bot_id
+            && (include_cancelled || w.state != WorkState::Cancelled)
+            && !w.chat_id.trim().is_empty()
+    }) {
+        let seg = by_chat.get(work.chat_id.as_str()).copied();
+        let topic_title = seg.map(card_title);
+        if !work_matches_query(work, topic_title.as_deref(), &needle) {
+            continue;
+        }
+        grouped.entry(work.chat_id.as_str()).or_default().push(work);
+    }
+
+    let mut groups: Vec<TopicWorkGroup> = grouped
+        .into_iter()
+        .map(|(chat_id, mut items)| {
+            items.sort_by(|a, b| {
+                b.activity_at()
+                    .cmp(&a.activity_at())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let latest_work_at = items[0].activity_at();
+            let seg = by_chat.get(chat_id).copied();
+            TopicWorkGroup {
+                topic_chat_id: chat_id.to_string(),
+                segment_id: seg.map(|s| s.id.clone()),
+                topic_title: seg.map(card_title),
+                topic_colour_index: seg.and_then(|s| open_colours.get(s.chat_id.as_str()).copied()),
+                topic_open: seg.is_some_and(|s| s.state == SegmentState::Open),
+                work_ids: items.into_iter().map(|w| w.id.clone()).collect(),
+                latest_work_at,
+            }
+        })
+        .collect();
+
+    groups.sort_by(|a, b| {
+        b.latest_work_at
+            .cmp(&a.latest_work_at)
+            .then_with(|| b.topic_open.cmp(&a.topic_open))
+            .then_with(|| a.topic_chat_id.cmp(&b.topic_chat_id))
+    });
+    groups
+}
+
+/// Global flat "All Work" view across every Topic of workspace `bot_id`, each
+/// row carrying its parent Topic context (docs/design/work-v2.md §2.1).
+///
+/// Ordered by `activity_at` descending then `work_id` ascending.
+pub fn all_work_entries(
+    works: &[BotWork],
+    segments: &[BotSegment],
+    bot_id: &str,
+    query: &str,
+    include_cancelled: bool,
+) -> Vec<WorkHistoryEntry> {
+    let needle = query.trim().to_ascii_lowercase();
+    let open = all_open_topics(segments, bot_id);
+    let open_colours = open_topic_colours(&open);
+    let by_chat = whole_segments_by_chat(segments, bot_id);
+
+    let mut entries: Vec<WorkHistoryEntry> = works
+        .iter()
+        .filter(|w| {
+            w.bot_id == bot_id
+                && (include_cancelled || w.state != WorkState::Cancelled)
+                && !w.chat_id.trim().is_empty()
+        })
+        .filter_map(|work| {
+            let seg = by_chat.get(work.chat_id.as_str()).copied();
+            let topic_title = seg.map(card_title);
+            if !work_matches_query(work, topic_title.as_deref(), &needle) {
+                return None;
+            }
+            Some(WorkHistoryEntry {
+                work_id: work.id.clone(),
+                kind: work.kind,
+                state: work.state,
+                topic_chat_id: work.chat_id.clone(),
+                segment_id: seg.map(|s| s.id.clone()),
+                topic_title,
+                topic_colour_index: seg.and_then(|s| open_colours.get(s.chat_id.as_str()).copied()),
+                topic_open: seg.is_some_and(|s| s.state == SegmentState::Open),
+                activity_at: work.activity_at(),
+            })
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        b.activity_at
+            .cmp(&a.activity_at)
+            .then_with(|| a.work_id.cmp(&b.work_id))
+    });
+    entries
 }
 
 // ── Parallel topic RPC wire shapes ──────────────────────────────────────────

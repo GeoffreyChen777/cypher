@@ -3,7 +3,8 @@
 Status: **P0–P4 built, with Review mode, the outgoing scrub and *Coordinate: steer*
 from P5, the whole Workspaces (§13.1) and the iPhone and iPad app's (§13.2).** A bot reads its projects (P0, P1), works in
 them directly, plans work that runs in orchestration threads and worker sessions on any
-owner device (P2), keeps a memory ([memory.md](memory.md)) and runs routines (P3),
+owner device (P2; redesigned with single-session `Delegate` mode, automatic routing,
+Topic context anchoring and E2E-safe live Steer in [Work v2](work-v2.md)), keeps a memory ([memory.md](memory.md)) and runs routines (P3),
 and answers other users' bots by invite (P4). Not built: event triggers for routines,
 groups (§11.7), the iPhone app's handling of Needs you push notifications (the Worker
 sends them; see [notifications.md](notifications.md)), and end-to-end encrypted
@@ -248,6 +249,8 @@ A routine's or connection's scope can only narrow the bot's. Anything outside th
 effective scope answers exactly like something missing, so the model cannot probe for it.
 
 ## 6. Orchestration
+
+> For the Work v2 redesign — unified **Topic → Work** hierarchy, auto-dispatched single-session `Delegate` mode (`delegate_work`), balanced automatic routing, Topic context anchoring (`contextEntryId`), and E2E-safe live steer (`SteerBotWork`) — see [Work v2](work-v2.md).
 
 ### 6.1 Flow
 
@@ -1658,6 +1661,7 @@ Each method is one constant plus one `SPECS` entry in `cypher_rpc::methods`.
 | `BotTool` | unary, local | P0 | The extension's entry point; refusals come back as text for the model. Carries the Pi tool call's id (P2), and serves the engine-only `direct_tool` gate. |
 | `Mutate updateBot` / `deleteBot` | unary | P0 | LWW edits; delete takes the bot's chats with it (and later its connections and room). |
 | `Mutate resolveBotPlan` / `stopBotWork` / `resolveBotApproval` | unary | P2 | An owner device writes the control field (`decision`, `stopRequestedAt`, an approval's `decision`); the registry syncs it to the bot's host, whose work host acts on it. Built. |
+| `SteerBotWork` | unary, forwardable | Work v2 | Live owner steer into running Work (`{workId, prompt, messageId?}` → `{workId, targetChatId, commandId}`); queues `SessionCommandPayload::Steer` on `BotWork::steer_target_chat_id()` without writing steer prose to `BotWork` registry rows. See [Work v2 §7](work-v2.md#7-e2e-safe-live-steer-steerbotwork). |
 | `Mutate deleteBotWork` | unary | P2 | Deletes finished work and its background session (the sessions it started in projects stay); proposed or running work is refused until it is cancelled or stopped. The Work panel's Delete, after a confirm. |
 | `WatchBotRecords` | stream | P2 | Every bot record (work, activity, approvals, notes, routines, network), for the cards and panes. Built. |
 | `Mutate saveBotNote` / `deleteBotNote` | unary | P3 | Owner notes (source `owner`) and deleting any note. |

@@ -180,6 +180,32 @@ pub(super) fn focus_workspace_topic(
     RpcReply::value(&reply)
 }
 
+/// `SteerBotWork` on the workspace's host (docs/design/work-v2.md §7).
+///
+/// **E2E invariant:** `prompt` is delivered ONLY over the E2E-encrypted
+/// `SessionCommandPayload::Steer` channel on `BotWork::steer_target_chat_id()`,
+/// NEVER stored in plaintext on `BotWork` registry rows.
+pub(super) async fn steer_bot_work(
+    _rpc: &EngineRpc,
+    params: serde_json::Value,
+) -> Result<RpcReply, RpcError> {
+    let p: super::params::SteerBotWorkParams = parse_params(strip_target(params))?;
+    let req = cypher_proto::SteerBotWorkRequest {
+        work_id: p.work_id,
+        prompt: p.prompt,
+        message_id: p.message_id,
+    };
+    if req.work_id.trim().is_empty() {
+        return Err(RpcError::BadParams("workId must not be empty".into()));
+    }
+    if req.prompt.trim().is_empty() {
+        return Err(RpcError::BadParams("prompt must not be empty".into()));
+    }
+    Err(RpcError::Failed(
+        "SteerBotWork execution is pending Work v2 Step 2.".into(),
+    ))
+}
+
 impl EngineRpc {
     /// `Mutate revertTopicMigration`: on the workspace's host, which owns
     /// every field it writes back.

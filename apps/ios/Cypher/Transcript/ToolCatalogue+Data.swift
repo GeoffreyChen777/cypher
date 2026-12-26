@@ -57,6 +57,7 @@ enum ToolCatalogueData {
          ],
          "groups": [
           {"id": "plan", "verb": "proposed", "one": "a plan", "many": "{n} plans", "icon": "tasks"},
+          {"id": "delegate-work", "verb": "delegated", "one": "work", "many": "{n} pieces of work", "icon": "play"},
           {"id": "worktree", "verb": "created", "one": "a worktree", "many": "{n} worktrees", "icon": "git"},
           {"id": "start-session", "verb": "started", "one": "a session", "many": "{n} sessions", "icon": "play"},
           {"id": "answer", "verb": "answered", "one": "a session", "many": "{n} questions", "icon": "steer"},
@@ -160,6 +161,7 @@ enum ToolCatalogueData {
           {"key": "read_session", "names": ["read_session"], "label": "Read session", "icon": "chat", "detail": "session_id", "group": "session", "runtimes": ["workspace"], "keep": [{"field": "session_id", "label": "Session", "cap": 120}, {"field": "from", "label": "From message", "type": "number"}]},
           {"key": "project_git", "names": ["project_git"], "label": "Read git state", "icon": "git", "detail": "project", "group": "git", "runtimes": ["workspace"], "keep": [{"field": "project", "label": "Project", "cap": 120}]},
           {"key": "propose_plan", "names": ["propose_plan"], "label": "Proposed a plan", "icon": "tasks", "detail": "title", "group": "plan", "runtimes": ["workspace"], "keep": [{"field": "title", "label": "Title", "cap": 200}, {"field": "summary", "label": "Summary", "cap": 500}, {"field": "steps", "label": "Steps", "type": "list", "items": 12, "cap": 120, "text": ["title"]}]},
+          {"key": "delegate_work", "names": ["delegate_work"], "label": "Delegated work", "icon": "play", "detail": "title", "group": "delegate-work", "runtimes": ["workspace"], "keep": [{"field": "title", "label": "Title", "cap": 200}, {"field": "project", "label": "Project", "cap": 120}, {"field": "summary", "label": "Summary", "cap": 500}, {"field": "worktree", "label": "New worktree", "type": "bool"}]},
           {"key": "list_work", "names": ["list_work"], "label": "Checked its tasks", "icon": "list", "detail": null, "group": "listing", "runtimes": ["workspace"], "keep": []},
           {"key": "get_work", "names": ["get_work"], "label": "Read task", "icon": "tasks", "detail": "work_id", "group": "listing", "runtimes": ["workspace"], "keep": [{"field": "work_id", "label": "Task", "cap": 120}]},
           {"key": "stop_work", "names": ["stop_work"], "label": "Stopped task", "icon": "stop", "detail": null, "group": "stop-work", "runtimes": ["workspace"], "keep": [{"field": "work_id", "label": "Task", "cap": 120}]},

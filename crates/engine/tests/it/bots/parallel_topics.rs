@@ -861,6 +861,9 @@ async fn work_and_topic_routine_notices_route_strictly_to_originating_topic() {
     let archived_work = BotWork {
         id: "work-archived-topic".into(),
         bot_id: bot.id.clone(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: "Late Plan".into(),
         instruction: "Run".into(),
         summary: None,
@@ -1212,6 +1215,9 @@ async fn archive_topic_promotes_routines_advances_primary_and_tends_independentl
     let unread_work = BotWork {
         id: "w-t3-unread".into(),
         bot_id: bot.id.clone(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: "Finished unread check".into(),
         instruction: "check".into(),
         summary: None,
@@ -1877,6 +1883,9 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
     let live_work = BotWork {
         id: "w-t2-size".into(),
         bot_id: bot.id.clone(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: "Add Redis read-through cache".into(),
         instruction: "cache".into(),
         summary: None,

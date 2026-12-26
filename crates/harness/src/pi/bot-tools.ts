@@ -254,7 +254,7 @@ const TOOLS: ToolDef[] = [
     // itself, never from a script.
     exposure: "model-only",
     description:
-      "Propose a plan for work that takes more than a couple of steps or touches another device. It shows your owner a plan card to approve; once approved, a background session carries it out and reports back here. That session reads only the plan and your owner's last message, not this conversation, so the steps' details must carry whatever else it needs. Text over a limit is refused, never cut. Set time_limit_minutes, a coordinator or a step's session only when your owner asked for it (\"give it 8 hours\", \"use Opus with high thinking for the fix\"); otherwise the workspace's settings apply. The same for level, the permission level its sessions run at: only your owner chooses it, so propose one above the workspace's only with level_quote, their own words asking for it, copied exactly. After proposing, stop and wait: end your turn.",
+      "Propose a plan for multi-step or cross-project/remote-device work, per-step model choices, unapproved/ambiguous designs, or permission elevation above the workspace default (for straightforward single-repo implementation the owner already directed, use delegate_work instead). It shows your owner a plan card to approve; once approved, a background orchestration session carries it out and reports back here. The host automatically attaches a bounded context brief anchored to this topic, so focus the steps' details on the execution plan, constraints, and cross-step handoffs rather than hand-copying the full chat. Text over a limit is refused, never cut. Set time_limit_minutes, a coordinator or a step's session only when your owner asked for it (\"give it 8 hours\", \"use Opus with high thinking for the fix\"); otherwise the workspace's settings apply. The same for level, the permission level its sessions run at: only your owner chooses it, so propose one above the workspace's only with level_quote, their own words asking for it, copied exactly. After proposing, stop and wait: end your turn.",
     parameters: Type.Object({
       title: Type.String({ maxLength: L.TITLE_MAX, description: `Short title of the task, at most ${L.TITLE_MAX} characters` }),
       summary: Type.Optional(Type.String({ maxLength: L.DETAIL_MAX, description: `One or two sentences, at most ${L.DETAIL_MAX} characters: the approach and how the steps depend on each other` })),
@@ -287,6 +287,30 @@ const TOOLS: ToolDef[] = [
       ),
       level_quote: Type.Optional(
         Type.String({ maxLength: L.LEVEL_QUOTE_MAX, description: `For a level above the workspace's: your owner's own words in this chat that ask for it, copied exactly, at most ${L.LEVEL_QUOTE_MAX} characters` }),
+      ),
+    }),
+  },
+  {
+    name: "delegate_work",
+    label: "Delegated work",
+    // Draws an inline work card in the topic transcript, so the model invokes
+    // it directly rather than from a codemode script.
+    exposure: "model-only",
+    description:
+      "Dispatch lightweight single-session background work in one project immediately, without an Approve card interruption, when your owner has clearly directed implementation, heavy single-repo edits, or long builds/tests and the workspace default permission level is sufficient. Starts one worker session (in an isolated git worktree by default) anchored to this topic's context and reports back here when done. Use propose_plan instead for multi-step or cross-project/remote-device work, unapproved/ambiguous designs, or any permission elevation above the workspace default.",
+    parameters: Type.Object({
+      title: Type.String({ maxLength: L.TITLE_MAX, description: `Short title of the work, at most ${L.TITLE_MAX} characters` }),
+      project: Type.String({ description: "Project id or name it works in" }),
+      prompt: Type.String({ maxLength: L.PLAN_BODY_MAX, description: `Self-contained implementation brief for the worker session (what to change, verify, and report; the host attaches bounded topic context up to this point automatically); at most ${n(L.PLAN_BODY_MAX)} characters` }),
+      summary: Type.Optional(Type.String({ maxLength: L.DETAIL_MAX, description: `One-line summary for the work card, at most ${L.DETAIL_MAX} characters` })),
+      worktree: Type.Optional(Type.Boolean({ description: "Run in a new isolated git worktree (default: true). Pass false only when editing the main checkout directly is required" })),
+      session: Type.Optional(
+        Type.Object(choiceFields("the workspace's choice for sessions"), {
+          description: "The model, thinking level and Fast mode of the worker session",
+        }),
+      ),
+      time_limit_minutes: Type.Optional(
+        Type.Integer({ minimum: L.PLAN_TIME_LIMIT_MIN_MINUTES, maximum: L.PLAN_TIME_LIMIT_MAX_MINUTES, description: `How long the delegated work may run, in minutes, ${L.PLAN_TIME_LIMIT_MIN_MINUTES} to ${L.PLAN_TIME_LIMIT_MAX_MINUTES} (cannot exceed the workspace's limit; default: min(workspace limit, 60))` }),
       ),
     }),
   },

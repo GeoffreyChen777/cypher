@@ -645,6 +645,10 @@ impl Bots {
                 "propose_plan only works in the workspace chat; you are already carrying out an \
                  approved plan.",
             )),
+            (Role::Work(_), "delegate_work") => Err(refuse(
+                "delegate_work only works in a workspace topic chat; use start_session to run \
+                 worker sessions inside this orchestration.",
+            )),
             (Role::Main, _) => Err(refuse(format!(
                 "{tool} only works in a plan's background session. Propose a plan with \
                  propose_plan; once your owner approves it, the thread it starts can use {tool}."
@@ -887,6 +891,9 @@ impl Bots {
             steered: Vec::new(),
             id: new_id(),
             bot_id: view.bot.id.clone(),
+            kind: p::WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: title.to_string(),
             instruction,
             summary: args

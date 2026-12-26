@@ -863,6 +863,9 @@ mod tests {
         let work = |id: &str, state: WorkState, ended: Option<i64>| p::BotWork {
             id: id.into(),
             bot_id: "b".into(),
+            kind: p::WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: format!("Plan {id}"),
             instruction: String::new(),
             summary: None,

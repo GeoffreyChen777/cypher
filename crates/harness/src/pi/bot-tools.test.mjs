@@ -129,6 +129,55 @@ test("propose_plan's schema carries the engine's caps", () => {
     ["read-only", "workspace-write", "danger-full-access"],
   );
   assert.equal(schema.properties.level_quote.maxLength, PLAN_LIMITS.LEVEL_QUOTE_MAX);
+  assert.match(tools.get("propose_plan").description, /delegate_work/);
+  assert.match(tools.get("propose_plan").description, /bounded context brief anchored to this topic/);
+});
+
+test("delegate_work is model-only, carries the engine's caps, and forwards through BotTool", async () => {
+  const registered = tools.get("delegate_work");
+  assert.ok(registered, "delegate_work is registered");
+  assert.equal(registered.label, "Delegated work");
+  assert.equal(registered.exposure, "model-only");
+  const descriptor = BOT_TOOL_DESCRIPTORS.find((tool) => tool.name === "delegate_work");
+  assert.ok(descriptor && !descriptor.readOnly, "delegate_work mutates state");
+
+  const schema = registered.parameters;
+  assert.deepEqual(schema.required, ["title", "project", "prompt"]);
+  assert.deepEqual(Object.keys(schema.properties), [
+    "title",
+    "project",
+    "prompt",
+    "summary",
+    "worktree",
+    "session",
+    "time_limit_minutes",
+  ]);
+  assert.equal(schema.properties.title.maxLength, PLAN_LIMITS.TITLE_MAX);
+  assert.equal(schema.properties.prompt.maxLength, PLAN_LIMITS.PLAN_BODY_MAX);
+  assert.equal(schema.properties.summary.maxLength, PLAN_LIMITS.DETAIL_MAX);
+  assert.equal(schema.properties.worktree.type, "boolean");
+  assert.deepEqual(Object.keys(schema.properties.session.properties), ["model", "thinking", "fast"]);
+  assert.deepEqual(
+    [schema.properties.time_limit_minutes.minimum, schema.properties.time_limit_minutes.maximum],
+    [PLAN_LIMITS.PLAN_TIME_LIMIT_MIN_MINUTES, PLAN_LIMITS.PLAN_TIME_LIMIT_MAX_MINUTES],
+  );
+
+  const calls = [];
+  const args = { title: "Fix auth tests", project: "billing", prompt: "Fix failing tests", worktree: true };
+  globalThis.botToolsEngine = async (method, params) => {
+    calls.push({ method, params });
+    return { text: 'Delegated work "Fix auth tests" (work w2) started.' };
+  };
+  const ok = await registered.execute("call-del-1", args);
+  assert.equal(ok.isError, undefined);
+  assert.deepEqual(calls, [
+    { method: "BotTool", params: { chatId: "bot-chat", tool: "delegate_work", args, toolCallId: "call-del-1" } },
+  ]);
+
+  globalThis.botToolsEngine = async () => ({ text: "Permission elevation requires propose_plan.", isError: true });
+  const refused = await registered.execute("call-del-2", args);
+  assert.equal(refused.isError, true);
+  assert.equal(refused.content[0].text, "Permission elevation requires propose_plan.");
 });
 
 test("a routine's prompt and a shortcut's request carry their cap", () => {

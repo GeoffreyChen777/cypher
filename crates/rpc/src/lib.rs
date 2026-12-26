@@ -447,6 +447,13 @@ pub mod methods {
     /// Focus one open topic of a workspace on its host, updating `Bot.chatId`
     /// (forwardable): `FocusWorkspaceTopicRequest` → `FocusWorkspaceTopicReply`.
     pub const FOCUS_WORKSPACE_TOPIC: &str = "FocusWorkspaceTopic";
+    /// Steer running `BotWork` on its host (forwardable, owner-only,
+    /// `chat_content: true`; docs/design/work-v2.md §7):
+    /// `SteerBotWorkRequest` → `SteerBotWorkReply`.
+    /// Steer prose is delivered ONLY over the E2E-encrypted
+    /// `SessionCommandPayload::Steer` channel on `BotWork::steer_target_chat_id()`,
+    /// NEVER stored in plaintext on `BotWork` registry rows.
+    pub const STEER_BOT_WORK: &str = "SteerBotWork";
     // Memory (docs/design/memory.md). Every engine holds every store (they
     // sync like chats), so none of these is forwarded.
     /// One memory tool call from a run's memory extension (unary,
@@ -862,6 +869,9 @@ pub mod methods {
         MethodSpec::unary(FOCUS_WORKSPACE_TOPIC)
             .forwardable()
             .chat_content(),
+        MethodSpec::unary(STEER_BOT_WORK)
+            .forwardable()
+            .chat_content(),
         MethodSpec::unary(OWNER_WORDS).chat_content(),
         MethodSpec::unary(PERMISSION_LEVEL),
         MethodSpec::unary(MEMORY_TOOL).chat_content(),
@@ -1140,6 +1150,7 @@ pub mod methods {
                 "OpenWorkspaceTopic",
                 "ArchiveWorkspaceTopic",
                 "FocusWorkspaceTopic",
+                "SteerBotWork",
                 "UploadChunk",
                 "UploadCommit",
                 "StartSideChat",
@@ -1540,6 +1551,16 @@ mod tests {
                             primary_chat_id: req.chat_id,
                         })
                     }
+                    methods::STEER_BOT_WORK => {
+                        let req: cypher_proto::SteerBotWorkRequest = parse_params(params)?;
+                        assert_eq!(target.as_deref(), Some("host-1"));
+                        assert_eq!(req.prompt, "Run unit tests only");
+                        RpcReply::value(&cypher_proto::SteerBotWorkReply {
+                            work_id: req.work_id,
+                            target_chat_id: "sess-1".into(),
+                            command_id: "cmd-1".into(),
+                        })
+                    }
                     other => Err(RpcError::UnknownMethod(other.into())),
                 }
             }
@@ -1588,10 +1609,26 @@ mod tests {
             .unwrap();
         assert_eq!(focused.primary_chat_id, "c1");
 
+        let steered = client
+            .steer_bot_work(
+                &cypher_proto::SteerBotWorkRequest {
+                    work_id: "w1".into(),
+                    prompt: "Run unit tests only".into(),
+                    message_id: Some("msg-1".into()),
+                },
+                Some("host-1"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(steered.work_id, "w1");
+        assert_eq!(steered.target_chat_id, "sess-1");
+        assert_eq!(steered.command_id, "cmd-1");
+
         for method in [
             methods::OPEN_WORKSPACE_TOPIC,
             methods::ARCHIVE_WORKSPACE_TOPIC,
             methods::FOCUS_WORKSPACE_TOPIC,
+            methods::STEER_BOT_WORK,
         ] {
             let spec = methods::spec(method).unwrap();
             assert!(spec.forwardable && !spec.stream && spec.chat_content && !spec.local);

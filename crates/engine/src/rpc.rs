@@ -1071,6 +1071,7 @@ impl RpcService for EngineRpc {
                 Box::pin(bots::archive_workspace_topic(self, params)).await
             }
             methods::FOCUS_WORKSPACE_TOPIC => bots::focus_workspace_topic(self, params),
+            methods::STEER_BOT_WORK => Box::pin(bots::steer_bot_work(self, params)).await,
             methods::MEMORY_TOOL => Box::pin(memory::memory_tool(self, params)).await,
             methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),

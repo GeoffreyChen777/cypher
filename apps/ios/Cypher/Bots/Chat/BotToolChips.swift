@@ -9,7 +9,7 @@ import Foundation
 /// A workspace tool (and the memory tool every run gets), by what it does.
 enum BotToolKind: Hashable, CaseIterable {
     case listProjects, listSessions, sessionActivity, searchSessions, readSession, projectGit
-    case proposePlan, listWork, getWork, stopWork, createWorktree, startSession, waitForSession
+    case proposePlan, delegateWork, listWork, getWork, stopWork, createWorktree, startSession, waitForSession
     case answerSession, steerSession, stopSession, updateStep, finishWork
     case listRoutines, saveRoutine, runRoutine, deleteRoutine, saveProjectTask, listActivity
     case listShortcuts, saveShortcut, deleteShortcut, listConnections, askBot
@@ -35,6 +35,7 @@ enum BotToolKind: Hashable, CaseIterable {
         case "read_session": self = .readSession
         case "project_git": self = .projectGit
         case "propose_plan": self = .proposePlan
+        case "delegate_work": self = .delegateWork
         case "list_work": self = .listWork
         case "get_work": self = .getWork
         case "stop_work": self = .stopWork
@@ -133,6 +134,7 @@ enum BotToolKind: Hashable, CaseIterable {
         case .readSession: return arg("session_id") ?? ""
         case .projectGit: return arg("project") ?? ""
         case .proposePlan: return arg("title") ?? ""
+        case .delegateWork: return inProject(arg("title") ?? "")
         case .listWork: return ""
         case .getWork: return arg("work_id") ?? ""
         case .stopWork: return ""
