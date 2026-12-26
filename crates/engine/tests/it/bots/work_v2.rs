@@ -1459,6 +1459,16 @@ async fn steer_bot_work_across_delegate_and_orchestrate_with_instant_wait_wakeup
     .await;
 
     // Begin `wait_for_session` with a long 60s timeout on the holding worker.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some(entered_tx)));
+    rig.core.bots.set_wait_read_hook(Arc::new(move || {
+        let tx = gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some(tx) = tx {
+                let _ = tx.send(());
+            }
+        })
+    }));
     let wait_client = rig.client();
     let wait_thread = thread_id.clone();
     let wait_worker = orch_worker.clone();
@@ -1476,8 +1486,12 @@ async fn steer_bot_work_across_delegate_and_orchestrate_with_instant_wait_wakeup
             .await
             .unwrap()
     });
-    // Yield briefly so wait_for_session enters its select loop.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Synchronize deterministically once wait_for_session has taken its initial
+    // steer watermark and entered its loop (no sleep).
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("wait_for_session entered its loop")
+        .unwrap();
 
     let secret_orch_steer = "SECRET_ORCHESTRATE_STEER_PROSE_445566";
     let orch_steered = client

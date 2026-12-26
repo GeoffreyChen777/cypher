@@ -2282,6 +2282,11 @@ impl Bots {
         let key = (chat.id.clone(), session.id.clone());
         let was_running = work.state == WorkState::Running;
         loop {
+            // Register the steer wakeup before reading the coordinator doc so a
+            // steer arriving between the read and `select!` cannot be missed.
+            let steer_notified = self.inner.work.steer_wake.notified();
+            tokio::pin!(steer_notified);
+            steer_notified.as_mut().enable();
             // The status row first, then the doc: the session's run writes
             // its final entry before its final status, so a row that says
             // the run is over comes with every entry it wrote. Read the other
@@ -2370,7 +2375,7 @@ impl Bots {
             }
             tokio::select! {
                 () = cancelled.cancelled() => {}
-                () = self.inner.work.steer_wake.notified() => {}
+                () = &mut steer_notified => {}
                 () = tokio::time::sleep(WAIT_POLL) => {}
             }
         }

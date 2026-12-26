@@ -142,8 +142,8 @@ fn decision_lines(decisions: &[&BotDecision]) -> Vec<String> {
 
 /// The first message of an orchestration thread: the approved plan with
 /// step ids, projects and devices, the owner's instruction verbatim,
-/// originating topic anchor (`origin_topic_id`) + active workspace decisions
-/// + optional bounded context excerpt, and what the thread may do in plain
+/// originating topic anchor (`origin_topic_id`), active workspace decisions,
+/// and optional bounded context excerpt, plus what the thread may do in plain
 /// words. `text` is the plan's full text ([`PlanText::of`] with its body);
 /// the host never briefs from previews.
 #[allow(clippy::too_many_arguments)]
