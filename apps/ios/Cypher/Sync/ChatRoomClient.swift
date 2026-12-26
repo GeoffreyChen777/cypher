@@ -88,6 +88,8 @@ actor ChatRoomClient {
         /// The room is an encrypted chat's stub (`state.stub`): nothing was
         /// imported and the client stopped; the chat lives in `e2e1`.
         var stubbed: @MainActor @Sendable () -> Void = {}
+        /// All locally enqueued push batches have drained (acked or retired).
+        var outboxDrained: @MainActor @Sendable () -> Void = {}
     }
 
     private struct PendingPush {
@@ -232,12 +234,16 @@ actor ChatRoomClient {
                 let ack = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                 let seq = (ack["seq"] as? NSNumber)?.uint64Value
             {
+                let hadPending = !pending.isEmpty
                 pending.removeAll { $0.batchId == push.batchId }
                 await delegate.ledgerNote(seq, push.bytes)
                 // A Chat2 ACK is not permission to skip an interleaved row.
                 let cursor = await delegate.cursor()
                 if seq == cursor + 1 {
                     await delegate.advanceCursor(seq)
+                }
+                if hadPending && pending.isEmpty {
+                    await delegate.outboxDrained()
                 }
             } else if (400...499).contains(http.statusCode) {
                 // Retire only a parsed permanent edge verdict. An arbitrary
@@ -246,7 +252,7 @@ actor ChatRoomClient {
                     (try? JSONSerialization.jsonObject(with: data))
                     .flatMap { $0 as? [String: Any] }?["error"] as? String
                 if ["bad_push", "too_large", "empty"].contains(code) {
-                    pending.removeAll { $0.batchId == push.batchId }
+                    await retirePending(batchId: push.batchId)
                 } else {
                     break
                 }
@@ -356,6 +362,23 @@ actor ChatRoomClient {
         checkpointLoad?.task.cancel()
         checkpointLoad = nil
         checkpointPartial = nil
+    }
+
+    /// Stops the client only when no local push batches remain pending.
+    /// Runs atomically on the client actor so an idle disconnect can never
+    /// race an in-flight `enqueue(update:)` and strand unpushed writes.
+    func stopIfIdle() -> Bool {
+        guard pending.isEmpty else { return false }
+        stop()
+        return true
+    }
+
+    private func retirePending(batchId: String) async {
+        let hadPending = !pending.isEmpty
+        pending.removeAll { $0.batchId == batchId }
+        if hadPending && pending.isEmpty {
+            await delegate.outboxDrained()
+        }
     }
 
     /// Local batches the server hasn't acked yet. The queue is in-memory
@@ -573,6 +596,7 @@ actor ChatRoomClient {
             if let acked = pending.first(where: { $0.batchId == batchId }) {
                 await delegate.ledgerNote(seq, acked.bytes)
             }
+            let hadPending = !pending.isEmpty
             pending.removeAll { $0.batchId == batchId }
             let cursor = await delegate.cursor()
             if seq > cursor + 1 {
@@ -586,6 +610,9 @@ actor ChatRoomClient {
             // handler un-flagged (sparse mobile queues — no livelock risk).
             await pushPending()
             await maybeRepairGap(gen: gen)
+            if hadPending && pending.isEmpty {
+                await delegate.outboxDrained()
+            }
 
         case ChatFrameType.probeOk:
             break  // liveness proven; clocks already advanced above
@@ -709,7 +736,7 @@ actor ChatRoomClient {
             // replays on every reconnect forever — the wedge class this
             // design exists to kill. The ops stay in the local doc.
             if !batchId.isEmpty {
-                pending.removeAll { $0.batchId == batchId }
+                await retirePending(batchId: batchId)
             }
         case "quota":
             // Transient: the window passes on its own — keep the batch

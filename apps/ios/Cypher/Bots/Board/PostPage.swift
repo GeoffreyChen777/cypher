@@ -12,15 +12,22 @@ struct BotPostPage: View {
     let entryId: String
 
     var body: some View {
-        if let (from, text) = post, let notice = BotPostNotice(from) {
-            page(from, text: text, notice: notice)
-        } else {
-            BotEmptyState(
-                symbol: "tray", title: "Not on this device yet",
-                hint: "The result syncs with the workspace's conversation."
-            )
-            .rightPanelFallbackChrome(title: "Result", symbol: "tray")
+        Group {
+            if let (from, text) = post, let notice = BotPostNotice(from) {
+                page(from, text: text, notice: notice)
+            } else {
+                BotEmptyState(
+                    symbol: "tray", title: "Not on this device yet",
+                    hint: "The result syncs with the workspace's conversation."
+                )
+                .rightPanelFallbackChrome(title: "Result", symbol: "tray")
+            }
         }
+        .trackSessionOnScreen(botChatId)
+    }
+
+    private var botChatId: String? {
+        model.bot(id: botId)?.chatId
     }
 
     /// The post in the workspace's conversation.

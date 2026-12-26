@@ -293,6 +293,7 @@ struct AskingCard: View {
         } message: {
             Text(answerError ?? "")
         }
+        .trackSessionOnScreen(chat.id)
     }
 
     /// Any other question, answered here whatever it takes

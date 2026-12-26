@@ -66,6 +66,8 @@ final class WorkspaceStore: WorkspaceData {
     @ObservationIgnored private var postSuspensionPresenceGraceUntil: Int64?
     @ObservationIgnored var clockMs: () -> Int64 = nowMs
     private let config: AppConfig
+    private let transport: any WebSocketTransport
+    private let clock: any RoomClock
 
     /// `pendingActivity` lets the registry room's presence beat carry the
     /// viewport's periodic activity refresh. That beat already flows every 15s
@@ -73,11 +75,15 @@ final class WorkspaceStore: WorkspaceData {
     /// billable request every time.
     init(
         config: AppConfig, initialDocument: RegistryDoc? = nil,
-        pendingActivity: @escaping @MainActor @Sendable () -> ActivityReport? = { nil }
+        pendingActivity: @escaping @MainActor @Sendable () -> ActivityReport? = { nil },
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(),
+        clock: any RoomClock = SystemRoomClock()
     ) {
         self.config = config
         self.doc = initialDocument ?? RegistryDoc(deviceId: config.deviceId)
         self.pendingActivity = pendingActivity
+        self.transport = transport
+        self.clock = clock
         if doc.sealer == nil { doc.sealer = config.e2e?.cache }
         project()
     }
@@ -145,7 +151,7 @@ final class WorkspaceStore: WorkspaceData {
             pushRequest: { [config] in
                 await config.registryPushRequest()
             },
-            delegate: delegate)
+            delegate: delegate, transport: transport, clock: clock)
         self.client = client
         Task { await client.start() }
     }

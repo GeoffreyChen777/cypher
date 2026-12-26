@@ -121,6 +121,7 @@ extension AppModel {
         notifications.disconnect()
         workspace?.stop()
         workspace = nil
+        cancelAllIdleDisconnects()
         sessionStores.values.forEach { $0.stop() }
         sessionStores.removeAll()
         recentSessionIds.removeAll()
@@ -182,7 +183,8 @@ extension AppModel {
         keyring.start()
         let store = WorkspaceStore(
             config: config,
-            pendingActivity: { [notifications] in notifications.pendingActivity })
+            pendingActivity: { [notifications] in notifications.pendingActivity },
+            transport: roomTransport, clock: roomClock)
         store.onProject = { [weak self] in self?.reconsiderRooms() }
         workspace = store
         notifications.notifyOverSocket = { [weak self, weak config] path, body in

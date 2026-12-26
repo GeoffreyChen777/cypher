@@ -151,6 +151,7 @@ extension AppModel {
     func deleteChat(_ chat: Chat) async -> String? {
         guard let data else { return "Not connected" }
         let notice = await data.deleteChat(chat, hostOnline: deviceOnline(chat.deviceId))
+        cancelIdleDisconnect(chat.id)
         sessionStores.removeValue(forKey: chat.id)?.stop()
         recentSessionIds.removeAll { $0 == chat.id }
         return notice
@@ -324,11 +325,6 @@ extension AppModel {
         return references
     }
 
-    /// Quiet window after a cold copy first shows content: backfill lands as
-    /// a checkpoint then its rows (composer.rs SESSION_REPLICA_SETTLE).
-    private static let referenceSettle: TimeInterval = 0.4
-    private static let referenceTimeout: TimeInterval = 8
-
     private func referenceContext(_ chat: Chat) async throws -> String {
         if let demo {
             let entries = SessionReferences.entries(demo.sessionStore(for: chat.id).fedEntries)
@@ -337,18 +333,27 @@ extension AppModel {
         guard let store = warmSessionStore(for: chat) else {
             throw SessionReferenceError("Couldn't load the referenced session — check your connection and try again.")
         }
-        // A copy that already has content is current enough (it syncs live);
-        // a cold one waits for its backfill to land and go quiet.
+        await store.waitForInitialProjection()
+        // A copy that already has content from disk/memory is current enough;
+        // a cold empty one connects on demand, waits for its backfill to land
+        // and go quiet, and respects idle disconnect afterward.
         if store.entries.isEmpty {
-            let deadline = Date().addingTimeInterval(Self.referenceTimeout)
+            sessionOnScreen(chat.id)
+            defer {
+                sessionOffScreen(chat.id)
+                releaseSessionStore(chatId: chat.id)
+            }
+            let clock = roomClock
+            let deadline = clock.now() &+ Self.referenceTimeoutNs
             var revision = store.revision
-            var quietSince: Date?
-            while Date() < deadline {
-                try await Task.sleep(nanoseconds: 100_000_000)
+            var quietSince: UInt64?
+            while clock.now() < deadline {
+                await clock.sleep(nanoseconds: Self.referencePollIntervalNs)
+                try Task.checkCancellation()
                 if store.revision != revision {
                     revision = store.revision
-                    quietSince = store.entries.isEmpty ? nil : Date()
-                } else if let quietSince, Date().timeIntervalSince(quietSince) >= Self.referenceSettle {
+                    quietSince = store.entries.isEmpty ? nil : clock.now()
+                } else if let quietSince, clock.now() - quietSince >= Self.referenceSettleNs {
                     break
                 }
             }
@@ -449,7 +454,7 @@ extension AppModel {
 
     /// Whether live sync rooms are active (signed in, not offline demo).
     var hasActiveRooms: Bool {
-        workspace != nil || !sessionStores.isEmpty
+        workspace != nil || sessionStores.values.contains { $0.wantsRoomConnection || $0.hasRoomClient }
     }
 
     /// Persist every open doc now (app backgrounding and keep-alive expiration).
@@ -473,22 +478,74 @@ extension AppModel {
         }
     }
 
-    /// Foreground hook: end any active background task and wake every room.
+    /// Foreground hook: end any active background task and wake active rooms.
     /// - Case A (returned before keep-alive expiration / short switch): sockets
-    ///   stayed live — lightweight non-disruptive kick with zero teardown.
+    ///   stayed live — lightweight non-disruptive kick on workspace and active
+    ///   (on-screen or unpushed) sessions with zero teardown.
     /// - Case B (after suspension): immediately tear down suspended sockets and
-    ///   redial in parallel across workspace, open sessions, and host relays.
+    ///   redial workspace plus on-screen / unpushed sessions, while clean
+    ///   off-screen grace stores disconnect instead of redialing.
     @discardableResult
     func foregrounded() -> BackgroundKeepAlive.ForegroundResult {
         let resume = backgroundKeepAlive.didBecomeActive()
         trimSessionStores()
-        kickAllRooms(afterSuspension: resume.afterSuspension)
+        kickActiveRooms(
+            afterSuspension: resume.afterSuspension,
+            disconnectCleanOffScreenGrace: resume.afterSuspension)
         return resume
     }
 
-    private func kickAllRooms(afterSuspension: Bool = false) {
+    /// Network path recovery / interface handover hook (called by `NWPathMonitor`
+    /// and directly by tests): kicks workspace plus on-screen/pending sessions,
+    /// and disconnects clean off-screen grace stores instead of redialing them.
+    func handleNetworkPathRecovery(key: String) {
+        roomLog.info("network path recovered (\(key, privacy: .public)); kicking active rooms")
+        kickActiveRooms(afterSuspension: false, disconnectCleanOffScreenGrace: true)
+    }
+
+    private func kickActiveRooms(afterSuspension: Bool, disconnectCleanOffScreenGrace: Bool) {
         workspace?.kickRoom(afterSuspension: afterSuspension)
-        sessionStores.values.forEach { $0.kickRoom(afterSuspension: afterSuspension) }
+        for (id, store) in sessionStores {
+            if onScreenSessions[id] != nil {
+                store.kickRoom(afterSuspension: afterSuspension)
+                continue
+            }
+            let hasLiveOrGrace =
+                store.wantsRoomConnection
+                || store.hasRoomClient
+                || idleDisconnectTasks[id] != nil
+                || awaitingOutboxDrain.contains(id)
+            guard hasLiveOrGrace || store.hasLocalPendingWrites else { continue }
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionStores[id] === store else { return }
+                if self.onScreenSessions[id] != nil {
+                    store.kickRoom(afterSuspension: afterSuspension)
+                    return
+                }
+                let hasUnpushed = await store.hasUnpushedUpdates()
+                guard self.sessionStores[id] === store else { return }
+                if self.onScreenSessions[id] != nil {
+                    store.kickRoom(afterSuspension: afterSuspension)
+                    return
+                }
+                if hasUnpushed {
+                    store.connectRoom()
+                    store.kickRoom(afterSuspension: afterSuspension)
+                    return
+                }
+                guard disconnectCleanOffScreenGrace else { return }
+                if await store.disconnectRoom() {
+                    self.cancelIdleDisconnect(id)
+                } else if self.onScreenSessions[id] == nil, self.sessionStores[id] === store {
+                    // A local write raced in and blocked disconnect; revive it
+                    // and keep idle disconnect armed.
+                    store.kickRoom(afterSuspension: afterSuspension)
+                    if self.idleDisconnectTasks[id] == nil && !self.awaitingOutboxDrain.contains(id) {
+                        self.scheduleIdleDisconnect(id)
+                    }
+                }
+            }
+        }
     }
 
     /// Kick rooms the moment the network path recovers or hops interfaces
@@ -514,8 +571,7 @@ extension AppModel {
                 self.lastPathKey = key
                 // First callback reports the initial state — nothing to revive.
                 guard let previous, previous != key, path.status == .satisfied else { return }
-                roomLog.info("network path recovered (\(key, privacy: .public)); kicking rooms")
-                self.kickAllRooms()
+                self.handleNetworkPathRecovery(key: key)
             }
         }
         monitor.start(queue: DispatchQueue(label: "cypher.path-monitor"))
