@@ -169,10 +169,34 @@ fn smallest(provider: &str, pi: bool, catalogue: &[Model]) -> Option<String> {
     })
 }
 
+/// Whether `model` names an Antigravity model (`antigravity/<id>`).
+pub(crate) fn is_antigravity_model(model: &str) -> bool {
+    model
+        .trim()
+        .strip_prefix(cypher_harness::agy::wire::MODEL_PREFIX)
+        .is_some_and(|id| !id.is_empty())
+}
+
+/// Route an explicitly configured Automatic titles model (titles and progress
+/// readings for Cypher's own UI only — Context recovery and handoff summaries
+/// keep [`crate::registry::one_shot_route`] and never route to Antigravity).
+/// `antigravity/<id>` runs on unmodified `agy` as a tool-less one-shot ACP
+/// session; `claude-bridge/<id>` on the Claude runtime; everything else on Pi.
+pub(crate) fn route_title_model(model: &str) -> (HarnessId, String) {
+    let trimmed = model.trim();
+    if let Some(agy) = trimmed
+        .strip_prefix(cypher_harness::agy::wire::MODEL_PREFIX)
+        .filter(|id| !id.is_empty())
+    {
+        return (HarnessId::Antigravity, agy.to_owned());
+    }
+    crate::registry::one_shot_route(trimmed)
+}
+
 /// Where a helper completion of a chat on `harness` (its current model
 /// `chat_model`) runs, and on which model (`None`: the runtime's default):
-/// 1. `title_model` (Settings → Titles), when set, routed like any one-shot
-///    model ([`crate::registry::one_shot_route`]);
+/// 1. `title_model` (Settings → Agents → Automatic titles), when set, routed
+///    via [`route_title_model`];
 /// 2. else the smallest model of the chat's own provider in `catalogue`
 ///    (the runtime's model list) that [`HELPER_PROVIDERS`] matches;
 /// 3. else the chat's own model.
@@ -183,7 +207,7 @@ pub(crate) fn pick(
     catalogue: &[Model],
 ) -> (HarnessId, Option<String>) {
     if let Some(model) = title_model.filter(|m| !m.trim().is_empty()) {
-        let (harness, model) = crate::registry::one_shot_route(model);
+        let (harness, model) = route_title_model(model);
         return (harness, Some(model));
     }
     let small = provider_of(harness, chat_model)
@@ -261,7 +285,7 @@ pub(crate) async fn try_configured<T>(
     timeout: Duration,
     mut parse: impl FnMut(&str) -> Option<T>,
 ) -> Result<T, String> {
-    let (harness_id, model) = crate::registry::one_shot_route(configured_model);
+    let (harness_id, model) = route_title_model(configured_model);
     let mut last_reason = String::new();
     for attempt in 0..2 {
         match complete(
@@ -491,6 +515,31 @@ mod tests {
             pick(HarnessId::Pi, Some("openai/gpt-6"), Some(" "), &catalogue).1,
             Some("openai/gpt-6".into())
         );
+    }
+
+    #[test]
+    fn route_title_model_handles_antigravity_without_changing_one_shot_route() {
+        assert_eq!(
+            route_title_model("antigravity/gemini-4-hydrogen"),
+            (HarnessId::Antigravity, "gemini-4-hydrogen".to_owned())
+        );
+        assert_eq!(
+            route_title_model("claude-bridge/claude-haiku-5-5"),
+            (HarnessId::ClaudeCode, "claude-haiku-5-5".to_owned())
+        );
+        assert_eq!(
+            route_title_model("openai/gpt-6-mini"),
+            (HarnessId::Pi, "openai/gpt-6-mini".to_owned())
+        );
+        // Context recovery / handoff summaries still use `one_shot_route` and
+        // must never route to Antigravity.
+        assert_eq!(
+            crate::registry::one_shot_route("antigravity/gemini-4-hydrogen"),
+            (HarnessId::Pi, "antigravity/gemini-4-hydrogen".to_owned())
+        );
+        assert!(is_antigravity_model("antigravity/gemini-4-hydrogen"));
+        assert!(!is_antigravity_model("antigravity/"));
+        assert!(!is_antigravity_model("openai/gpt-6-mini"));
     }
 
     #[test]

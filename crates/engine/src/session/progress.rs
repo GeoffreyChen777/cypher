@@ -506,6 +506,7 @@ pub async fn ask(
         registry,
         title_model,
         None,
+        true,
         harness_id,
         run_model,
         cwd,
@@ -517,9 +518,13 @@ pub async fn ask(
 /// [`ask`] backed by this device's [`TitleSettingsStore`]: when an explicitly
 /// configured title model fails, resets the stored choice back to Automatic
 /// (`model: None`) if unchanged and falls back to the Automatic pick at once.
+/// When `allow_antigravity` is false (peer `ask_bot` chats), a configured
+/// `antigravity/<id>` title model is skipped for this chat without altering
+/// the owner's device setting.
 pub(crate) async fn ask_with_settings(
     registry: &Arc<HarnessRegistry>,
     settings: Option<&crate::session::title_settings::TitleSettingsStore>,
+    allow_antigravity: bool,
     harness_id: HarnessId,
     run_model: Option<&str>,
     cwd: &str,
@@ -536,6 +541,7 @@ pub(crate) async fn ask_with_settings(
         registry,
         title_model.as_deref(),
         settings,
+        allow_antigravity,
         harness_id,
         run_model,
         cwd,
@@ -544,16 +550,24 @@ pub(crate) async fn ask_with_settings(
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper threading settings, peer guard, and run context"
+)]
 async fn ask_inner(
     registry: &Arc<HarnessRegistry>,
     title_model: Option<&str>,
     settings: Option<&crate::session::title_settings::TitleSettingsStore>,
+    allow_antigravity: bool,
     harness_id: HarnessId,
     run_model: Option<&str>,
     cwd: &str,
     prompt: String,
 ) -> Option<RunProgress> {
-    let configured = title_model.map(str::trim).filter(|m| !m.is_empty());
+    let configured = title_model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .filter(|m| allow_antigravity || !crate::session::helper_model::is_antigravity_model(m));
     let mut failed_configured: Option<(HarnessId, String)> = None;
     if let Some(configured_model) = configured {
         match crate::session::helper_model::try_configured(
@@ -572,7 +586,9 @@ async fn ask_inner(
                 if let Some(store) = settings {
                     store.fallback_to_auto(configured_model, &reason);
                 }
-                failed_configured = Some(crate::registry::one_shot_route(configured_model));
+                failed_configured = Some(crate::session::helper_model::route_title_model(
+                    configured_model,
+                ));
             }
         }
     }
@@ -930,6 +946,7 @@ mod tests {
         let reading = ask_with_settings(
             &registry,
             Some(&store),
+            true,
             HarnessId::Antigravity,
             Some("gemini-4-neon"),
             "",
@@ -951,6 +968,7 @@ mod tests {
         let reading = ask_with_settings(
             &registry,
             Some(&store),
+            true,
             HarnessId::Pi,
             Some("fake/large"),
             "",
@@ -971,6 +989,7 @@ mod tests {
         let reading = ask_with_settings(
             &registry,
             Some(&store),
+            true,
             HarnessId::Pi,
             Some("fake/large"),
             "",
@@ -991,6 +1010,7 @@ mod tests {
         let reading = ask_with_settings(
             &registry,
             Some(&store),
+            true,
             HarnessId::Pi,
             Some("fake/large"),
             "",
@@ -1001,6 +1021,81 @@ mod tests {
         assert_eq!(reading.current, "other/flaky");
         assert_eq!(store.load().unwrap().model.as_deref(), Some("other/flaky"));
         assert_eq!(pi_runs.load(Ordering::SeqCst), 0);
+    }
+
+    /// Selecting `antigravity/<id>` as the title model runs Pi progress
+    /// readings on one-shot `agy` (never through `model_service`), skips `agy`
+    /// for peer chats without altering the owner's setting, and resets to
+    /// Automatic if Antigravity is unavailable.
+    #[tokio::test]
+    async fn antigravity_title_model_serves_pi_progress_and_skips_peer_chats() {
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        let (registry, pi_runs) = registry_with(Some(fake.service.clone()));
+        let agy_runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        registry.register(Arc::new(AgyFixture {
+            runs: agy_runs.clone(),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::title_settings::TitleSettingsStore::new(dir.path());
+        store
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("antigravity/gemini-4-hydrogen".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Owner's Pi run uses Antigravity one-shot without starting model_service.
+        let reading = ask_with_settings(
+            &registry,
+            Some(&store),
+            true,
+            HarnessId::Pi,
+            Some("fake/large"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("agy progress reading for Pi chat");
+        assert_eq!(reading.current, "agy gemini-4-hydrogen");
+        assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(fake.starts(), 0);
+        assert_eq!(pi_runs.load(Ordering::SeqCst), 0);
+
+        // Peer Pi run skips Antigravity and keeps the owner's setting intact.
+        let reading = ask_with_settings(
+            &registry,
+            Some(&store),
+            false,
+            HarnessId::Pi,
+            Some("fake/large"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("peer progress reading uses Automatic");
+        assert_eq!(reading.current, "fake/mini");
+        assert_eq!(agy_runs.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            store.load().unwrap().model.as_deref(),
+            Some("antigravity/gemini-4-hydrogen")
+        );
+
+        // Unavailable Antigravity resets the setting to Automatic and falls back.
+        let (no_agy_registry, _) = registry_with(Some(fake.service.clone()));
+        let reading = ask_with_settings(
+            &no_agy_registry,
+            Some(&store),
+            true,
+            HarnessId::Pi,
+            Some("fake/large"),
+            "",
+            READING.into(),
+        )
+        .await
+        .expect("fallback reading when agy unavailable");
+        assert_eq!(reading.current, "fake/mini");
+        assert_eq!(store.load().unwrap().model, None);
     }
 
     /// A Runtime without the service: the one-shot run, as before.

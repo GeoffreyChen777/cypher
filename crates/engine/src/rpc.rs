@@ -343,6 +343,43 @@ impl EngineRpc {
         Ok(())
     }
 
+    /// Reject a title-model selection outside THIS device's catalog (Pi +
+    /// Claude subscription, or Antigravity for `antigravity/<id>`).
+    async fn require_title_catalog_model(
+        &self,
+        model: &str,
+        timeout: Duration,
+    ) -> Result<(), RpcError> {
+        if let Some(bare) = model.strip_prefix(cypher_harness::agy::wire::MODEL_PREFIX) {
+            if bare.is_empty() {
+                return Err(RpcError::BadParams(
+                    "Choose a valid model from this device's catalog".into(),
+                ));
+            }
+            let available =
+                tokio::time::timeout(timeout, self.registry.list_models(HarnessId::Antigravity))
+                    .await
+                    .map_err(|_| RpcError::Failed("Antigravity model catalog timed out".into()))?
+                    .map_err(failed)?
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect::<HashSet<_>>();
+            if !available.contains(bare) && !available.contains(model) {
+                return Err(RpcError::BadParams(
+                    "Model is not in this device's Antigravity catalog; refresh and choose again"
+                        .into(),
+                ));
+            }
+            return Ok(());
+        }
+        self.require_pi_catalog_models(
+            &[model],
+            timeout,
+            "Model is not in this device's Pi catalog; refresh and choose again",
+        )
+        .await
+    }
+
     fn local_importer(&self) -> Result<&crate::host::local_import::LocalImporter, RpcError> {
         self.local_import
             .as_ref()

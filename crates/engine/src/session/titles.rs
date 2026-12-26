@@ -243,6 +243,10 @@ impl TitleGenerator {
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("chat has no workspace row".into()))?;
         let is_topic = chat.bot.as_ref().is_some_and(|m| m.is_owner_chat());
+        let is_peer = chat
+            .bot
+            .as_ref()
+            .is_some_and(|m| m.origin == cypher_proto::BotOrigin::Peer);
         if is_topic {
             if !Self::is_owner_topic_prompt(message_id, prompt) || !self.topic_needs_title(chat_id)
             {
@@ -253,7 +257,7 @@ impl TitleGenerator {
         }
 
         let generated = self
-            .run_title_model(harness_id, chat_model, prompt, cwd)
+            .run_title_model(harness_id, chat_model, prompt, cwd, !is_peer)
             .await;
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
@@ -360,6 +364,7 @@ impl TitleGenerator {
         chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
+        allow_antigravity: bool,
     ) -> Option<String> {
         let configured = match &self.inner.settings {
             Some(store) => match store.load() {
@@ -370,7 +375,12 @@ impl TitleGenerator {
                 }
             },
             None => None,
-        };
+        }
+        // Peer `ask_bot` runs must never spend the owner's Antigravity
+        // entitlement (Antigravity Additional Terms cl. 6): ignore a
+        // configured Antigravity title model for peer chats without altering
+        // the owner's device setting.
+        .filter(|m| allow_antigravity || !crate::session::helper_model::is_antigravity_model(m));
         let title_prompt = format!(
             "Reply with ONLY a concise 3-5 word title in Title Case (no quotes, no punctuation) \
              for a coding session that begins with this request:\n\n{prompt}"
@@ -396,7 +406,9 @@ impl TitleGenerator {
                     if let Some(store) = self.inner.settings.as_ref() {
                         store.fallback_to_auto(&configured_model, &reason);
                     }
-                    failed_configured = Some(crate::registry::one_shot_route(&configured_model));
+                    failed_configured = Some(crate::session::helper_model::route_title_model(
+                        &configured_model,
+                    ));
                 }
             }
         }
@@ -1264,6 +1276,220 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1, "no agy run once set");
         assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
         core.shutdown().await;
+    }
+
+    /// Setting Automatic titles to `antigravity/<id>` titles Pi chats via
+    /// one-shot `agy` (never via `model_service`), skips Antigravity on peer
+    /// `ask_bot` chats without altering the owner's setting, and switches back
+    /// to Automatic if Antigravity is unavailable.
+    #[tokio::test]
+    async fn antigravity_title_model_titles_pi_chats_skips_peer_chats_and_falls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Pi,
+            models: vec![
+                model("openai/gpt-6", "GPT-6"),
+                model("openai/gpt-6-mini", "GPT-6 mini"),
+            ],
+            requests: requests.clone(),
+        }));
+        registry.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Antigravity,
+            models: vec![
+                model("gemini-4-neon", "Gemini 4 Neon"),
+                model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ],
+            requests: requests.clone(),
+        }));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("antigravity/gemini-4-hydrogen".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+
+        // 1. Owner's Pi chat uses the configured Antigravity model (one-shot, never service).
+        core.workspace
+            .create_chat(
+                "pi-owner",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        generator
+            .generate(
+                "pi-owner",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Refactor title picker",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            core.workspace
+                .chat("pi-owner")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("gemini-4-hydrogen Title")
+        );
+        assert_eq!(
+            fake.starts(),
+            0,
+            "antigravity title model must not use model_service"
+        );
+        {
+            let reqs = requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].harness, Some(HarnessId::Antigravity));
+            assert_eq!(reqs[0].model.as_deref(), Some("gemini-4-hydrogen"));
+        }
+
+        // 2. Peer `ask_bot` chat never runs Antigravity and preserves the owner's setting.
+        let peer_chat = cypher_proto::Chat {
+            id: "peer-chat".into(),
+            device_id: core.device_id.clone(),
+            title: None,
+            archived: false,
+            pinned: false,
+            cwd: Some(dir.path().to_string_lossy().into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: None,
+            room_gen: Some(2),
+            child: None,
+            bot: Some(cypher_proto::BotChat::thread(
+                "bot-1",
+                cypher_proto::BotOrigin::Peer,
+                cypher_proto::BotThread::Peer {
+                    connection_id: "conn-1".into(),
+                },
+            )),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        };
+        core.workspace.import_chat_row(&peer_chat).unwrap();
+        generator
+            .generate(
+                "peer-chat",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Peer status question",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        let peer_title = core
+            .workspace
+            .chat("peer-chat")
+            .unwrap()
+            .unwrap()
+            .title
+            .unwrap();
+        assert!(
+            peer_title.starts_with("openai/gpt-6-mini|minimal|Reply"),
+            "{peer_title}"
+        );
+        assert_eq!(
+            core.title_settings.load().unwrap().model.as_deref(),
+            Some("antigravity/gemini-4-hydrogen"),
+            "peer chat skipping agy must not clear the owner's setting"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "peer chat must never spawn agy"
+        );
+        core.shutdown().await;
+
+        // 3. When Antigravity is unavailable on this host, switches back to Automatic
+        //    and falls back to Pi's small model.
+        let dir2 = tempfile::tempdir().unwrap();
+        let registry2 = Arc::new(HarnessRegistry::new());
+        registry2.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Pi,
+            models: vec![
+                model("openai/gpt-6", "GPT-6"),
+                model("openai/gpt-6-mini", "GPT-6 mini"),
+            ],
+            requests: Arc::default(),
+        }));
+        let fake2 =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry2.set_model_service(fake2.service.clone());
+        let core2 =
+            crate::EngineCore::assemble(dir2.path(), registry2.clone(), HarnessId::Pi, None)
+                .unwrap();
+        core2.memory.shutdown().await;
+        core2
+            .title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("antigravity/gemini-4-hydrogen".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let generator2 =
+            TitleGenerator::new(core2.workspace.clone(), registry2, core2.repos.clone())
+                .with_settings(core2.title_settings.clone());
+        core2
+            .workspace
+            .create_chat(
+                "pi-fallback",
+                None,
+                Some(&core2.device_id),
+                None,
+                Some(dir2.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        generator2
+            .generate(
+                "pi-fallback",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Fallback title test",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        let fallback_title = core2
+            .workspace
+            .chat("pi-fallback")
+            .unwrap()
+            .unwrap()
+            .title
+            .unwrap();
+        assert!(
+            fallback_title.starts_with("openai/gpt-6-mini|minimal|Reply"),
+            "{fallback_title}"
+        );
+        assert_eq!(core2.title_settings.load().unwrap().model, None);
+        core2.shutdown().await;
     }
 
     fn model(id: &str, label: &str) -> Model {

@@ -565,6 +565,14 @@ impl<'r> RunLoop<'r> {
         let run_model = lock(&inner.last_requests)
             .get(chat_id)
             .and_then(|r| r.model.clone());
+        let allow_antigravity = !inner
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| {
+                chat.bot
+                    .as_ref()
+                    .is_some_and(|m| m.origin == cypher_proto::BotOrigin::Peer)
+            });
         let in_flight = self.narration.start(prompt.activity);
         let inner = Arc::clone(inner);
         let chat_id = chat_id.to_string();
@@ -575,6 +583,7 @@ impl<'r> RunLoop<'r> {
             let progress = crate::session::progress::ask_with_settings(
                 &inner.registry,
                 settings.as_ref(),
+                allow_antigravity,
                 harness_id,
                 run_model.as_deref(),
                 &cwd,

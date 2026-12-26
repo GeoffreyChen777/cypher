@@ -53,12 +53,8 @@ pub(super) async fn set_title_model_settings(
         RpcError::Failed("Title settings unavailable; update this device's engine".into())
     })?;
     if let Some(model) = &settings.model {
-        rpc.require_pi_catalog_models(
-            &[model.as_str()],
-            Duration::from_secs(20),
-            "Model is not in this device's Pi catalog; refresh and choose again",
-        )
-        .await?;
+        rpc.require_title_catalog_model(model, Duration::from_secs(20))
+            .await?;
     }
     store.save(&settings).map_err(failed)?;
     RpcReply::value(&settings)
