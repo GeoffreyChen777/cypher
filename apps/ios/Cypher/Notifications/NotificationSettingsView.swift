@@ -1,4 +1,5 @@
-// Notification settings sheet and the in-app banner for foreground pushes.
+// Notification settings sheet and the rich two-line in-app banner for
+// foreground pushes.
 
 import SwiftUI
 
@@ -14,6 +15,23 @@ struct NotificationSettingsView: View {
                 next[keyPath: keyPath] = value
                 Task { await controller.updateSettings(next) }
             })
+    }
+    private func muteToggle(id: String, title: String, subtitle: String) -> some View {
+        Toggle(
+            isOn: Binding(
+                get: { controller.settings.mutedProjects.contains(id) },
+                set: { muted in
+                    var next = controller.settings
+                    next.mutedProjects.removeAll { $0 == id }
+                    if muted { next.mutedProjects.append(id) }
+                    Task { await controller.updateSettings(next) }
+                })
+        ) {
+            VStack(alignment: .leading) {
+                Text(title)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
     var body: some View {
         NavigationStack {
@@ -61,34 +79,33 @@ struct NotificationSettingsView: View {
                     if model.demo != nil { Text("Notifications are not sent in Demo mode.") }
                 }
                 Section {
-                    Toggle("Waiting for input", isOn: setting(\.input))
-                    Toggle("Task failed", isOn: setting(\.failed))
-                    Toggle("Task completed", isOn: setting(\.completed))
+                    Toggle("Approvals & questions", isOn: setting(\.input))
+                    Toggle("Failures", isOn: setting(\.failed))
+                    Toggle("Completions", isOn: setting(\.completed))
+                    Toggle("Standing routine runs", isOn: setting(\.standingRoutines))
                     Toggle("Subagent results", isOn: setting(\.subagents))
                 } footer: {
                     Text(
-                        "Only the last device used for this session receives its notification. Alerts wait 10 seconds so a new session action can supersede them. Subagent results remain off by default."
+                        "Only the last device used for a session receives its notification, after a 10-second grace window. One-time reminders always notify unless their workspace is muted; standing routine runs and subagent results stay off by default."
                     )
                 }
                 .disabled(!controller.available || controller.busy)
-                Section("Muted projects") {
-                    ForEach(model.spaces) { project in
-                        Toggle(
-                            isOn: Binding(
-                                get: {
-                                    controller.settings.mutedProjects.contains(project.id)
-                                },
-                                set: { muted in
-                                    var next = controller.settings
-                                    next.mutedProjects.removeAll { $0 == project.id }
-                                    if muted { next.mutedProjects.append(project.id) }
-                                    Task { await controller.updateSettings(next) }
-                                })
-                        ) {
-                            VStack(alignment: .leading) {
-                                Text(project.displayName)
-                                Text(model.deviceName(project.deviceId)).font(.caption).foregroundStyle(.secondary)
-                            }
+                Section("Muted projects & workspaces") {
+                    if model.spaces.isEmpty && model.bots.isEmpty {
+                        Text("No projects or workspaces yet.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(model.spaces) { project in
+                            muteToggle(
+                                id: project.id,
+                                title: project.displayName,
+                                subtitle: model.deviceName(project.deviceId))
+                        }
+                        ForEach(model.bots) { bot in
+                            muteToggle(
+                                id: bot.id,
+                                title: bot.name,
+                                subtitle: "Workspace · \(model.deviceName(bot.hostDeviceId))")
                         }
                     }
                 }
@@ -99,7 +116,7 @@ struct NotificationSettingsView: View {
                     )
                     .font(.footnote).foregroundStyle(.secondary)
                     Text(
-                        "Notification preferences apply to this account. Lock-screen alerts do not include chat text, task details, or project names."
+                        "Notification preferences apply to this account. Lock-screen alerts show the event type and, for project sessions, the project name — never chat text, titles, workspace names, or commands."
                     )
                     .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -114,20 +131,68 @@ struct NotificationSettingsView: View {
 
 struct InAppNotificationBanner: View {
     let controller: NotificationController
+    var data: (any WorkspaceData)? = nil
+
+    private func iconColor(_ tone: NotificationBannerTone) -> Color {
+        switch tone {
+        case .warning: return Theme.warning
+        case .danger: return Theme.danger
+        case .accent: return Theme.accent
+        case .success: return Theme.success
+        case .neutral: return Theme.textMuted
+        }
+    }
+
     var body: some View {
         if let banner = controller.banner {
+            let content = NotificationBannerFormatter.format(banner, data: data)
             Button {
                 controller.pendingNavigation = banner
                 controller.banner = nil
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "bell").font(.system(size: 13))
-                    Text(banner.title).font(Theme.sans(13, weight: .medium))
-                    Spacer()
-                    Image(systemName: "chevron.right").font(.system(size: 10))
+                    Image(systemName: content.symbol)
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(iconColor(content.tone))
+                        .frame(width: 22)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(content.title)
+                                .font(Theme.sans(13, weight: .semibold))
+                                .foregroundStyle(Theme.text)
+                                .lineLimit(1)
+                                .layoutPriority(1)
+                            if let place = content.place, !place.isEmpty {
+                                Text("·")
+                                    .font(Theme.sans(12, weight: .medium))
+                                    .foregroundStyle(Theme.textFaint)
+                                Text(place)
+                                    .font(Theme.sans(12, weight: .medium))
+                                    .foregroundStyle(Theme.textMuted)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        if !content.detail.isEmpty {
+                            Text(content.detail)
+                                .font(Theme.sans(12))
+                                .foregroundStyle(Theme.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Theme.textFaint)
                 }
-                .padding(14)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
                 .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14)
+                        .strokeBorder(Theme.border, lineWidth: 0.5)
+                )
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 16)

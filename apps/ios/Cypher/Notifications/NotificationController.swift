@@ -81,6 +81,10 @@ final class NotificationController {
     @ObservationIgnored var apnsEnvironment: () -> String? = {
         Bundle.main.object(forInfoDictionaryKey: "CypherAPNSEnvironment") as? String
     }
+    /// Optional resolver for whether a synced workspace routine (`botId`,
+    /// `routineId`) is a standing workspace routine (`topicChatId == nil`),
+    /// used by foreground `permits(_:standingRoutine:)` gating.
+    @ObservationIgnored var resolveStandingRoutine: ((String, String) -> Bool?)?
     private static let storageKey = "push-registration-v1"
 
     private func load() {
@@ -564,7 +568,13 @@ final class NotificationController {
             pendingNavigation = payload
             return
         }
-        guard foreground, settings.permits(payload),
+        let standingRoutine: Bool?
+        if let botId = payload.workspaceId, case .routine(let routineId) = payload.item {
+            standingRoutine = resolveStandingRoutine?(botId, routineId)
+        } else {
+            standingRoutine = nil
+        }
+        guard foreground, settings.permits(payload, standingRoutine: standingRoutine),
             seenEvents.insert(payload.eventId).inserted
         else { return }
         if seenEvents.count > 512 { seenEvents = [payload.eventId] }

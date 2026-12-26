@@ -469,4 +469,87 @@ final class NotificationControllerTests: XCTestCase {
         XCTAssertEqual(wsCalls.count, 4)
         XCTAssertEqual(f.activities[1]["chatId"] as? String, "chat")
     }
+
+    func testForegroundGatingHonorsRemindersStandingRoutinesMutedWorkspacesAndSubagents() async throws {
+        let f = NotificationFixture()
+        defer { f.controller.disconnect() }
+        let scope = String(repeating: "a", count: 64)
+        f.controller.resolveStandingRoutine = { botId, routineId in
+            guard botId == "bot-1" else { return nil }
+            return routineId == "routine-standing"
+        }
+        f.preferences = NotificationPreferences(
+            completed: true, failed: true, input: true, subagents: false, standingRoutines: false,
+            mutedProjects: [])
+        f.bind()
+        try await wait { f.controller.scope == scope }
+
+        // Standing routine completion is suppressed while standingRoutines is false.
+        let standingPush = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-bot", projectId: "bot-1",
+            kind: "completed", workspaceId: "bot-1", item: .routine("routine-standing"),
+            eventKind: .routineCompleted, sourceKind: .routine)
+        f.controller.receive(standingPush, tapped: false)
+        XCTAssertNil(f.controller.banner)
+
+        // Topic-scoped routine completion is permitted under completed=true.
+        let topicRoutinePush = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-bot", projectId: "bot-1",
+            kind: "completed", workspaceId: "bot-1", item: .routine("routine-topic"),
+            eventKind: .routineCompleted, sourceKind: .routine)
+        f.controller.receive(topicRoutinePush, tapped: false)
+        XCTAssertEqual(f.controller.banner, topicRoutinePush)
+        f.controller.banner = nil
+
+        // Turning standingRoutines on via updateSettings persists and permits standing routines.
+        var nextPrefs = f.controller.settings
+        nextPrefs.standingRoutines = true
+        nextPrefs.completed = false
+        await f.controller.updateSettings(nextPrefs)
+        XCTAssertTrue(f.preferences.standingRoutines)
+        let standingPush2 = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-bot", projectId: "bot-1",
+            kind: "completed", workspaceId: "bot-1", item: .routine("routine-standing"),
+            eventKind: .routineCompleted, sourceKind: .routine)
+        f.controller.receive(standingPush2, tapped: false)
+        XCTAssertEqual(f.controller.banner, standingPush2)
+        f.controller.banner = nil
+
+        // One-time reminder notifies even with completed=false and standingRoutines=false,
+        // until its workspace is muted.
+        nextPrefs.standingRoutines = false
+        await f.controller.updateSettings(nextPrefs)
+        let reminderPush = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-bot", projectId: "bot-1",
+            kind: "completed", workspaceId: "bot-1", item: .routine("routine-once"),
+            eventKind: .reminder, sourceKind: .routine)
+        f.controller.receive(reminderPush, tapped: false)
+        XCTAssertEqual(f.controller.banner, reminderPush)
+        f.controller.banner = nil
+
+        nextPrefs.mutedProjects = ["bot-1"]
+        await f.controller.updateSettings(nextPrefs)
+        let mutedReminder = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-bot", projectId: "bot-1",
+            kind: "completed", workspaceId: "bot-1", item: .routine("routine-once"),
+            eventKind: .reminder, sourceKind: .routine)
+        f.controller.receive(mutedReminder, tapped: false)
+        XCTAssertNil(f.controller.banner)
+
+        // Subagent failure stays off while subagents=false, but subagent permission still shows.
+        nextPrefs.mutedProjects = []
+        nextPrefs.subagents = false
+        await f.controller.updateSettings(nextPrefs)
+        let subFail = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-sub", projectId: "space-1",
+            kind: "failed", eventKind: .subagentFailed, sourceKind: .subagent)
+        f.controller.receive(subFail, tapped: false)
+        XCTAssertNil(f.controller.banner)
+
+        let subAsk = PushPayload(
+            eventId: UUID().uuidString, scope: scope, chatId: "chat-sub", projectId: "space-1",
+            kind: "input", eventKind: .permissionCommand, sourceKind: .subagent)
+        f.controller.receive(subAsk, tapped: false)
+        XCTAssertEqual(f.controller.banner, subAsk)
+    }
 }
