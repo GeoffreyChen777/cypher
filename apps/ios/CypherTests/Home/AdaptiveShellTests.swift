@@ -899,19 +899,27 @@ final class AdaptiveShellTests: XCTestCase {
             hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
             .init(width: 534, isWideningSlide: true))
 
-        hold.commit(
-            targetWidth: 834,
-            containerWidth: 834,
-            animateLayout: true,
-            reduceMotion: false,
-            widenDelay: .milliseconds(40))
-        XCTAssertTrue(hold.hasActiveHold)
-        XCTAssertEqual(
-            hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
-            .init(width: 534, isWideningSlide: true))
-
-        // After the widen delay expires, the hold releases cleanly in one pass.
-        try? await Task.sleep(for: .milliseconds(80))
+        // Commit starts the deferred widen timer; wait on `releaseGeneration`
+        // directly (no test sleep) until the timer releases the hold in one pass.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            withObservationTracking {
+                _ = hold.releaseGeneration
+            } onChange: {
+                Task { @MainActor in
+                    continuation.resume()
+                }
+            }
+            hold.commit(
+                targetWidth: 834,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false,
+                widenDelay: .milliseconds(1))
+            XCTAssertTrue(hold.hasActiveHold)
+            XCTAssertEqual(
+                hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
+                .init(width: 534, isWideningSlide: true))
+        }
         XCTAssertFalse(hold.hasActiveHold)
         XCTAssertEqual(hold.releaseGeneration, 1)
         XCTAssertEqual(
