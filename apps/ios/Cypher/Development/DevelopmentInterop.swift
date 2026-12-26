@@ -29,6 +29,7 @@
                 result("failed", "desktop chat did not arrive")
                 return
             }
+            store.connectRoom()
             model.launchRoute = .chat(chatId)
             do {
                 let models = try await model.workspace!.listModels(deviceId: chat.deviceId, harness: "mock")

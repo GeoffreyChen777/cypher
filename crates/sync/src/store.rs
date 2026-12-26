@@ -839,6 +839,17 @@ impl DocsStore {
             .collect::<Result<Vec<_>, _>>()?)
     }
 
+    /// Whether `doc_id` has at least one unretired batch in the durable outbox.
+    /// Presence only (uses `chat_outbox_doc` index, no blob reads).
+    pub fn has_outbox(&self, doc_id: &str) -> Result<bool, StoreError> {
+        let exists: i64 = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM chat_outbox WHERE doc_id = ?1)",
+            params![doc_id],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn enqueue_outbox(
         &self,
         doc_id: &str,
@@ -1578,5 +1589,23 @@ mod tests {
         );
         assert_eq!(reopened.delete_chat_read_roots("chat-2").unwrap(), 1);
         assert!(reopened.chat_ids_with_read_roots().unwrap().is_empty());
+    }
+
+    #[test]
+    fn has_outbox_tracks_enqueue_and_acknowledge() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+
+        assert!(!store.has_outbox("chat-1").unwrap());
+        assert!(!store.has_outbox("chat-2").unwrap());
+
+        store.enqueue_outbox("chat-1", "b1", b"delta-1").unwrap();
+        assert!(store.has_outbox("chat-1").unwrap());
+        assert!(!store.has_outbox("chat-2").unwrap());
+
+        store
+            .acknowledge_outbox("chat-1", "b1", b"snap", 1, 2)
+            .unwrap();
+        assert!(!store.has_outbox("chat-1").unwrap());
     }
 }

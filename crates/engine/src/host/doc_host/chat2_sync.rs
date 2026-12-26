@@ -28,6 +28,7 @@ impl DocHost {
     /// lock, outside any Loro hook.
     pub(super) fn install_chat2_local_feed(&self, handle: &Arc<ChatDocHandle>) {
         let (feed_tx, mut feed_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, bool)>();
+        let queued_hook = handle.chat2_feed_queued.clone();
         let sub = handle
             .doc
             .doc()
@@ -35,15 +36,26 @@ impl DocHost {
                 // The deferral mark is read here, inside the commit on the
                 // committing thread — a thread-local, so no lock.
                 let deferred = cypher_doc::local_commit_is_deferrable();
+                queued_hook.fetch_add(1, Ordering::AcqRel);
                 // `false` unsubscribes once the pump is gone (handle evicted).
-                feed_tx.send((bytes.clone(), deferred)).is_ok()
+                if feed_tx.send((bytes.clone(), deferred)).is_err() {
+                    queued_hook.fetch_sub(1, Ordering::AcqRel);
+                    false
+                } else {
+                    true
+                }
             }));
         *lock(&handle.chat2_local_sub) = Some(sub);
         let weak = Arc::downgrade(handle);
+        let queued_pump = handle.chat2_feed_queued.clone();
         self.spawn_worker(async move {
             while let Some((bytes, deferred)) = feed_rx.recv().await {
-                let Some(handle) = weak.upgrade() else { return };
+                let Some(handle) = weak.upgrade() else {
+                    queued_pump.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                };
                 handle.route_local_update(bytes, deferred);
+                queued_pump.fetch_sub(1, Ordering::AcqRel);
             }
         });
     }

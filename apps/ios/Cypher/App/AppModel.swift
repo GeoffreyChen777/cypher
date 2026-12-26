@@ -27,16 +27,35 @@ final class AppModel {
     var demo: DemoDataset?
     let notifications = NotificationController()
     var sessionStores: [String: SessionStore] = [:]
-    /// Chats with a session store, most recently opened first. Only the
-    /// first `liveSessionLimit` keep their rooms; the rest are released.
+    /// Chats with a warm in-memory session store, most recently opened first.
+    /// Up to `liveSessionLimit` stay hydrated in memory; live `ChatRoom`
+    /// sockets are held only while on screen, within the idle grace window, or
+    /// while unpushed local updates remain.
     @ObservationIgnored var recentSessionIds: [String] = []
-    /// Session screens up per chat (`sessionOnScreen`): never trimmed.
+    /// Session screens up per chat (`sessionOnScreen`): never trimmed and kept
+    /// connected while non-empty.
     @ObservationIgnored var onScreenSessions: [String: Int] = [:]
-    /// Every live store holds a chat room WebSocket, and each (re)connect is a
-    /// billed DO request plus a catch-up read. Warming every chat made each
-    /// foreground a 100+ request reconnect storm; the sidebar needs none of
-    /// it (registry rows carry previews, activity and unread state).
+    /// Maximum number of hydrated session stores kept warm in memory. Room
+    /// sockets are decoupled from this cache so foreground returns and network
+    /// hops never redial off-screen warm stores.
     static let liveSessionLimit = 8
+    /// Grace period after the last screen showing a chat leaves before
+    /// disconnecting its `ChatRoom` WebSocket while preserving its hydrated
+    /// in-memory snapshot.
+    static let idleDisconnectGraceNs: UInt64 = 45_000_000_000
+    @ObservationIgnored var idleDisconnectGraceNs: UInt64 = AppModel.idleDisconnectGraceNs
+    /// Injectable clock and socket transport for room clients and idle timers.
+    @ObservationIgnored var roomClock: any RoomClock = SystemRoomClock()
+    @ObservationIgnored var roomTransport: any WebSocketTransport = URLSessionWebSocketTransport()
+    /// Pending idle-disconnect grace timers for warm off-screen stores.
+    @ObservationIgnored var idleDisconnectTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    /// Off-screen stores whose idle grace elapsed while unpushed updates were
+    /// still in flight; disconnected as soon as the outbox drains.
+    @ObservationIgnored var awaitingOutboxDrain: Set<String> = []
+    /// Timings for waiting on a cold `@session` reference backfill.
+    static let referenceSettleNs: UInt64 = 400_000_000
+    static let referenceTimeoutNs: UInt64 = 8_000_000_000
+    static let referencePollIntervalNs: UInt64 = 100_000_000
     var config: AppConfig?
     /// The signed-in account's name, email and picture (AccountProfile):
     /// the toolbar's avatar. nil before sign-in, and in development mode.

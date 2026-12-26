@@ -170,6 +170,10 @@ async fn lost_ack_recovers_same_batch_despite_unrelated_protocol_traffic() {
 #[tokio::test(start_paused = true)]
 async fn foreground_probe_repairs_a_missed_phone_command_without_http() {
     let mut room = room().await;
+    // Focus probes are ignored while the room had progress within the 30s
+    // quiet guard; once quiet past `FOCUS_PROBE_QUIET_DEFAULT`, the hint fires.
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT).await;
+    settle().await;
     // Foreground/resume uses the existing ProbeSync → chat.probe path.
     room.client.probe();
     expect_kind(&mut room.end, frame_type::PROBE).await;
@@ -211,6 +215,8 @@ async fn foreground_probe_repairs_a_missed_phone_command_without_http() {
 async fn presence_does_not_cancel_a_probe_or_a_stalled_row_repair_deadline() {
     for answer_probe in [false, true] {
         let mut room = room().await;
+        tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT).await;
+        settle().await;
         room.client.probe();
         expect_kind(&mut room.end, frame_type::PROBE).await;
         let deadline = if answer_probe {
@@ -378,6 +384,8 @@ async fn presence_only_traffic_cannot_postpone_the_quiet_business_probe() {
 async fn incomplete_row_repairs_are_bounded_then_recover_over_http() {
     let mut room = room().await;
     lock(&room.http.rows).push(("phone-command".into(), b"command".to_vec()));
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT).await;
+    settle().await;
     room.client.probe();
     expect_kind(&mut room.end, frame_type::PROBE).await;
     send(
@@ -821,5 +829,302 @@ async fn chat_online_wakes_are_rate_limited_to_once_per_ten_seconds() {
         before + 2,
         "sibling wake after 10s cooldown is honored"
     );
+    client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn has_pending_pushes_covers_queued_and_in_flight_until_ack() {
+    let mut room = room().await;
+    assert!(!room.client.has_pending_pushes());
+
+    // Deferred updates stay queued without opening a push until flushed.
+    room.client.enqueue_deferred_update(vec![0x01]);
+    assert!(room.client.has_pending_pushes());
+    room.client.flush_pending();
+    let push = expect_kind(&mut room.end, frame_type::PUSH).await;
+    // Still true while in flight awaiting ACK.
+    assert!(room.client.has_pending_pushes());
+
+    send(
+        &room.end,
+        frame_type::ACK,
+        serde_json::json!({"batchId": push.header["batchId"], "seq": 1}),
+        &[],
+    )
+    .await;
+    settle().await;
+    assert!(!room.client.has_pending_pushes());
+    room.client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn manual_probe_honors_focus_probe_quiet_and_skips_when_probe_in_flight() {
+    let mut room = room().await;
+
+    // Immediately after join (0s elapsed): focus probe is suppressed.
+    room.client.probe();
+    settle().await;
+    assert!(
+        room.end.rx.try_recv().is_err(),
+        "manual probe must be ignored before focus_probe_quiet elapses"
+    );
+
+    // Still inside the 30s quiet guard (29s elapsed): suppressed even after presence.
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT - Duration::from_secs(1)).await;
+    send(&room.end, frame_type::PRESENCE, serde_json::json!({}), &[]).await;
+    settle().await;
+    room.client.probe();
+    settle().await;
+    assert!(
+        room.end.rx.try_recv().is_err(),
+        "manual probe at 29s must still be suppressed"
+    );
+
+    // At 30s (presence did not reset `last_progress`): probe fires once.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    room.client.probe();
+    let first = expect_kind(&mut room.end, frame_type::PROBE).await;
+    assert_eq!(first.kind, frame_type::PROBE);
+
+    // While the first probe is still in flight (`probe_deadline.is_some()`),
+    // another manual probe must be skipped.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    room.client.probe();
+    settle().await;
+    assert!(
+        room.end.rx.try_recv().is_err(),
+        "manual probe must be skipped while a probe is already in flight"
+    );
+
+    // PROBE_OK clears `probe_deadline` and resets `last_progress`, so an
+    // immediate follow-up probe is suppressed for another 30s.
+    send(
+        &room.end,
+        frame_type::PROBE_OK,
+        serde_json::json!({"headSeq": 0}),
+        &[],
+    )
+    .await;
+    settle().await;
+    room.client.probe();
+    settle().await;
+    assert!(
+        room.end.rx.try_recv().is_err(),
+        "PROBE_OK refreshes last_progress and re-arms the 30s quiet guard"
+    );
+
+    // A durable ROW also resets `last_progress`.
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT - Duration::from_secs(5)).await;
+    send(
+        &room.end,
+        frame_type::ROW,
+        serde_json::json!({"seq": 1, "device": "dev-b", "batchId": "r1"}),
+        b"row-1",
+    )
+    .await;
+    settle().await;
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+    room.client.probe();
+    settle().await;
+    assert!(
+        room.end.rx.try_recv().is_err(),
+        "durable ROW resets last_progress for focus probe quiet guard"
+    );
+
+    // After another 20s (30s since the ROW), the probe fires again.
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT - Duration::from_secs(10)).await;
+    settle().await;
+    room.client.probe();
+    let second = expect_kind(&mut room.end, frame_type::PROBE).await;
+    assert_eq!(second.kind, frame_type::PROBE);
+
+    room.client.shutdown().await;
+}
+
+/// System wake in steady state disconnects cleanly with `stalled = false` and
+/// fresh backoff, so post-wake reconnects use C1's `HEDGE_DELAY` (1.5s) and
+/// issue zero unhedged `GET /rows` HTTP pulls when the socket rejoins in time.
+#[tokio::test(start_paused = true)]
+async fn system_wake_in_steady_state_reconnects_hedged_on_fresh_backoff_with_zero_http_pulls() {
+    let (wake_tx, wake_rx) = broadcast::channel(4);
+    let (p1, mut e1) = pipe_pair();
+    let (p2, mut e2) = pipe_pair();
+    let (p3, mut e3) = pipe_pair();
+    let (p4, mut e4) = pipe_pair();
+    let (p5, mut e5) = pipe_pair();
+    let (s4_ready_tx, s4_ready_rx) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let rows = (1..=WARM)
+            .map(|seq| (seq, "dev-b", vec![seq as u8]))
+            .collect();
+        // First 3 sessions drop immediately to escalate backoff past BACKOFF_BASE
+        // (250ms -> 500ms -> 1s -> 2s).
+        serve_join(&mut e1, state(WARM), &[], rows, false).await;
+        drop(e1);
+        serve_join(&mut e2, state(WARM), &[], vec![], true).await;
+        drop(e2);
+        serve_join(&mut e3, state(WARM), &[], vec![], true).await;
+        drop(e3);
+        // Session 4 stays open until system wake tears it down (< HEALTHY_SESSION).
+        serve_join(&mut e4, state(WARM), &[], vec![], true).await;
+        let _ = s4_ready_tx.send(());
+        let _ = e4.rx.recv().await;
+        drop(e4);
+        // Session 5 is the post-wake reconnect; joins immediately inside HEDGE_DELAY.
+        serve_join(&mut e5, state(WARM), &[], vec![], true).await;
+        e5
+    });
+
+    let http = Arc::new(CountingTransport::default());
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_with_all_options(
+        connector(vec![p1, p2, p3, p4, p5]),
+        Arc::new(RecordingSink::default()),
+        fetch,
+        "dev-a",
+        WARM,
+        ChatTuning::default(),
+        Some(http.clone()),
+        None,
+        Some(wake_rx),
+    )
+    .await
+    .unwrap();
+
+    // Advance until session 4 is in steady state (rejoins == 4 when local-first).
+    let mut s4_ready = std::pin::pin!(s4_ready_rx);
+    for _ in 0..80 {
+        if s4_ready.as_mut().try_recv().is_ok() {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        settle().await;
+    }
+    settle().await;
+    assert!(client.stats().connected);
+    let rejoins_before_wake = client.stats().rejoins;
+    assert_eq!(rejoins_before_wake, 4);
+    assert_eq!(http.pulls.load(Ordering::SeqCst), 0);
+
+    // Stay in session 4 for only 2s (< HEALTHY_SESSION = 30s) so backoff is
+    // still escalated (~2s+), then fire a system wake.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    settle().await;
+    wake_tx.send(()).unwrap();
+    settle().await;
+
+    // Fresh backoff (BACKOFF_BASE = 250ms ±20% <= 300ms) reconnects session 5
+    // well before the escalated backoff would have elapsed, and within 1.5s
+    // HEDGE_DELAY so zero HTTP pulls fire.
+    tokio::time::advance(Duration::from_millis(350)).await;
+    settle().await;
+    let _e5 = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("post-wake session should reconnect on fresh backoff")
+        .unwrap();
+    settle().await;
+    assert!(client.stats().connected);
+    assert_eq!(client.stats().rejoins, rejoins_before_wake + 1);
+    assert_eq!(
+        http.pulls.load(Ordering::SeqCst),
+        0,
+        "post-wake hedged reconnect must not fire unhedged GET /rows"
+    );
+    client.shutdown().await;
+}
+
+/// Stale and lagged wake notifications queued before entering `steady_state`
+/// are drained so a wake that already triggered the dial never tears down the
+/// freshly joined session.
+#[tokio::test(start_paused = true)]
+async fn stale_wake_notifications_are_drained_before_steady_state() {
+    let (wake_tx, wake_rx) = broadcast::channel(4);
+    let (p1, mut e1) = pipe_pair();
+    let (p2, mut e2) = pipe_pair();
+    let (hello_seen_tx, hello_seen_rx) = oneshot::channel();
+    let (proceed_tx, proceed_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        let hello = expect_kind(&mut e1, frame_type::HELLO).await;
+        assert_eq!(hello.kind, frame_type::HELLO);
+        let _ = hello_seen_tx.send(());
+        let _ = proceed_rx.await;
+        send(&e1, frame_type::STATE, state(WARM), &[]).await;
+        let _req = expect_kind(&mut e1, frame_type::ROWS_REQ).await;
+        for seq in 1..=WARM {
+            send(
+                &e1,
+                frame_type::ROW,
+                serde_json::json!({"seq": seq, "batchId": format!("r-{seq}"), "device": "dev-b"}),
+                &[seq as u8],
+            )
+            .await;
+        }
+        send(
+            &e1,
+            frame_type::ROWS_DONE,
+            serde_json::json!({"headSeq": WARM}),
+            &[],
+        )
+        .await;
+        // Wait for an explicit post-steady-state wake to close e1.
+        let _ = e1.rx.recv().await;
+        drop(e1);
+        serve_join(&mut e2, state(WARM), &[], vec![], true).await;
+        e2
+    });
+
+    let http = Arc::new(CountingTransport::default());
+    let (fetch, _) = fetcher(b"");
+    let client = ChatClient::connect_with_all_options(
+        connector(vec![p1, p2]),
+        Arc::new(RecordingSink::default()),
+        fetch,
+        "dev-a",
+        WARM,
+        ChatTuning::default(),
+        Some(http.clone()),
+        None,
+        Some(wake_rx),
+    )
+    .await
+    .unwrap();
+
+    hello_seen_rx.await.unwrap();
+    // Flood > channel capacity (4) while still in handshake to trigger both
+    // buffered messages and `TryRecvError::Lagged`.
+    for _ in 0..6 {
+        let _ = wake_tx.send(());
+    }
+    let _ = proceed_tx.send(());
+    settle().await;
+    assert!(client.stats().connected);
+
+    // Advance 10s in steady state: none of the stale wakes may kill session 1.
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+    assert!(client.stats().connected);
+    assert_eq!(
+        client.stats().disconnects,
+        0,
+        "stale/lagged wakes before steady_state must be drained"
+    );
+
+    // A fresh wake now DOES trigger WakeReconnect cleanly with zero HTTP pulls.
+    let _ = wake_tx.send(());
+    settle().await;
+    tokio::time::advance(Duration::from_millis(350)).await;
+    settle().await;
+    let _e2 = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("fresh wake should reconnect")
+        .unwrap();
+    settle().await;
+    assert!(client.stats().connected);
+    assert_eq!(client.stats().disconnects, 1);
+    assert_eq!(http.pulls.load(Ordering::SeqCst), 0);
     client.shutdown().await;
 }

@@ -150,10 +150,34 @@ final class SessionStore {
     /// Whether the room client may start (tests wait for it before changing
     /// the row under an open store).
     var isHydrated: Bool { hydrated }
+    /// Whether this store currently wants a live `ChatRoomClient` socket.
+    @ObservationIgnored private var wantsRoom = false
+    /// Read-only view of whether the store currently wants a live room socket.
+    var wantsRoomConnection: Bool { wantsRoom }
+    /// Whether a live `ChatRoomClient` instance is currently active.
+    var hasRoomClient: Bool { chatRoom != nil }
+    /// Incremented on every `connectRoom()` or local write so an in-flight
+    /// `disconnectRoom()` aborts if fresh room demand arrives while checking
+    /// actor outbox state.
+    @ObservationIgnored private var roomDemandGeneration: UInt64 = 0
+    /// Called when the store transitions into wanting a live room socket (e.g.
+    /// auto-connect on a local write while off-screen), so `AppModel` can arm
+    /// idle disconnect if no screen is showing this chat.
+    @ObservationIgnored var onRoomActivated: (() -> Void)?
+    /// Called when either `ChatRoomClient`'s push queue or `pendingSends`
+    /// drains to empty, so `AppModel` can disconnect an off-screen store whose
+    /// idle grace already elapsed.
+    @ObservationIgnored var onOutboxDrained: (() -> Void)?
+    @ObservationIgnored private var initialProjectionDone = false
+    @ObservationIgnored private var initialProjectionWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     @ObservationIgnored private var stopped = false
     /// Local updates committed before the room client existed (while the
-    /// snapshot hydrated), handed to it when it starts.
+    /// snapshot hydrated or while disconnected), handed to it when it starts.
     @ObservationIgnored private var unsentLocalUpdates: [Data] = []
+    /// Synchronously counts local Loro updates between `doc.commit()` and their
+    /// handoff into `unsentLocalUpdates` or `chatRoom.enqueue(update:)`, so
+    /// `hasUnpushedUpdates()` never observes a gap during the async hop.
+    @ObservationIgnored private let inFlightLocalEnqueues = LocalUpdateCounter()
     /// The room is catching up: its rows land in a burst, shown at most
     /// every `catchUpProjectionInterval` rather than one projection each.
     @ObservationIgnored private var catchingUp = false
@@ -162,6 +186,8 @@ final class SessionStore {
     private var chatRoom: ChatRoomClient?
     private var subscriptions: [Subscription] = []
     private let config: AppConfig
+    private let transport: any WebSocketTransport
+    private let clock: any RoomClock
     @ObservationIgnored private var started = false
 
     /// Demo mode: no room, entries driven externally.
@@ -182,10 +208,16 @@ final class SessionStore {
         var respondInput: (_ requestId: String, _ answers: [UserInputAnswer]) -> Bool
     }
 
-    init(chatId: String, config: AppConfig, offline: Bool = false) {
+    init(
+        chatId: String, config: AppConfig, offline: Bool = false,
+        transport: any WebSocketTransport = URLSessionWebSocketTransport(),
+        clock: any RoomClock = SystemRoomClock()
+    ) {
         self.chatId = chatId
         self.config = config
         self.offline = offline
+        self.transport = transport
+        self.clock = clock
         AttachmentImageCache.shared.configure(config: config)
     }
 
@@ -331,27 +363,57 @@ final class SessionStore {
 
     @ObservationIgnored private var saver: DocSaver?
 
-    func start() {
-        guard !started, !offline else { return }
+    /// Hydrates the local `DocDisk` snapshot and ledger into memory without
+    /// dialing a `ChatRoomClient` WebSocket.
+    func hydrate() {
+        start(connectRoom: false)
+    }
+
+    /// Starts disk hydration and local-update tracking; dials the `ChatRoom`
+    /// WebSocket only when `connectRoom` is true (or once `connectRoom()` or a
+    /// local write activates it).
+    func start(connectRoom: Bool = true) {
+        guard !stopped, !offline else { return }
+        if connectRoom {
+            roomDemandGeneration &+= 1
+        }
+        let activated = connectRoom && !wantsRoom
+        if connectRoom { wantsRoom = true }
+        guard !started else {
+            if connectRoom {
+                connectIfReady()
+                if activated { onRoomActivated?() }
+            }
+            return
+        }
         started = true
         // Subscription BEFORE any connect: every local commit lands in the
-        // client when it exists, or waits for it in `unsentLocalUpdates`;
-        // commits made before this are covered by the first-contact full-log
-        // push (cursor 0 whenever no client has ever acked — see
-        // connectIfReady).
+        // client when it exists, or waits for it in `unsentLocalUpdates` and
+        // auto-connects the room on demand; commits made before this are
+        // covered by the first-contact full-log push (cursor 0 whenever no
+        // client has ever acked — see connectIfReady).
+        let counter = inFlightLocalEnqueues
         let localSub = doc.subscribeLocalUpdate { [weak self] update in
             let bytes = Data(update)
+            counter.increment()
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.stopped else {
+                    counter.decrement()
+                    return
+                }
+                self.roomDemandGeneration &+= 1
                 if let room = self.chatRoom {
-                    Task { await room.enqueue(update: bytes) }
+                    await room.enqueue(update: bytes)
                 } else {
                     self.unsentLocalUpdates.append(bytes)
+                    self.connectRoom()
                 }
+                counter.decrement()
                 self.saver?.poke()
             }
         }
         subscriptions.append(localSub)
+        if activated { onRoomActivated?() }
         // Local-first: the last-synced chat2 snapshot renders as soon as it
         // is read (even when the host device is offline); the join backfills
         // incrementally from its cursor. Read off the main thread: a long
@@ -378,9 +440,120 @@ final class SessionStore {
                     doc: self.doc, id: self.chatId, cursor: self.cursor, honest: self.cursorHonest, room: self.room,
                     ledger: self.ledger)
             }
-            if !self.unsentLocalUpdates.isEmpty { self.saver?.poke() }
-            self.connectIfReady()
+            if !self.unsentLocalUpdates.isEmpty {
+                self.saver?.poke()
+                let newlyActivated = !self.wantsRoom
+                self.roomDemandGeneration &+= 1
+                self.wantsRoom = true
+                if newlyActivated { self.onRoomActivated?() }
+            }
+            if self.wantsRoom {
+                self.connectIfReady()
+            } else {
+                self.refreshEncryptionState()
+            }
             self.project()
+        }
+    }
+
+    /// Idempotently activates the live `ChatRoom` WebSocket for this store.
+    /// If disk hydration is still in flight, the socket dials as soon as
+    /// hydration finishes.
+    func connectRoom() {
+        guard !stopped, !offline else { return }
+        if !started {
+            start(connectRoom: true)
+            return
+        }
+        roomDemandGeneration &+= 1
+        let newlyActivated = !wantsRoom
+        wantsRoom = true
+        connectIfReady()
+        if newlyActivated { onRoomActivated?() }
+    }
+
+    /// Stops `ChatRoomClient` and `hostRelay` while preserving the hydrated
+    /// in-memory `LoroDoc`, `entries`, `cursor`, `ledger`, and `saver` so
+    /// reopening renders immediately and backfills only incremental rows.
+    ///
+    /// Refuses to disconnect (returning `false`) whenever unpushed local
+    /// updates remain or fresh room demand arrived while checking actor state.
+    @discardableResult
+    func disconnectRoom() async -> Bool {
+        guard !stopped else { return false }
+        let generation = roomDemandGeneration
+        guard !(await hasUnpushedUpdates()) else { return false }
+        guard !stopped, roomDemandGeneration == generation, !hasLocalPendingWrites else { return false }
+        if let chatRoom {
+            let stoppedIdle = await chatRoom.stopIfIdle()
+            guard stoppedIdle else { return false }
+            guard !stopped, roomDemandGeneration == generation else {
+                if self.chatRoom === chatRoom {
+                    self.chatRoom = nil
+                    self.cipher = nil
+                    self.connected = false
+                }
+                if self.wantsRoom { self.connectIfReady() }
+                return false
+            }
+            if self.chatRoom === chatRoom {
+                self.chatRoom = nil
+                self.cipher = nil
+            }
+        }
+        wantsRoom = false
+        if let relay = hostRelay?.client {
+            Task { await relay.close() }
+        }
+        hostRelay = nil
+        catchUpProjection?.cancel()
+        catchUpProjection = nil
+        catchingUp = false
+        connected = false
+        let hadPreview = previewProjection.displayed != nil || previewProjection.grant != nil
+        previewProjection = PreviewProjection()
+        if hadPreview {
+            entries = durableEntries
+            revision &+= 1
+        }
+        return true
+    }
+
+    /// Waits until disk hydration and the store's initial projection have
+    /// completed (or the store is stopped / cancelled).
+    func waitForInitialProjection() async {
+        guard started, !stopped, !offline, !initialProjectionDone else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if initialProjectionDone || stopped || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    initialProjectionWaiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.initialProjectionWaiters.removeValue(forKey: id)?.resume()
+            }
+        }
+    }
+
+    private func markInitialProjectionDone() {
+        guard !initialProjectionDone else { return }
+        initialProjectionDone = true
+        let waiters = initialProjectionWaiters.values
+        initialProjectionWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Updates `encryption` from the current row/key state without opening or
+    /// resetting a room (used for snapshot-only warm stores).
+    private func refreshEncryptionState() {
+        switch roomChoice {
+        case .locked: setEncryption(.locked)
+        case .chat2: setEncryption(.plain)
+        case .e2e1: setEncryption(.encrypted)
         }
     }
 
@@ -394,6 +567,10 @@ final class SessionStore {
     /// the open cipher the keys the row now has.
     func reconsiderRoom() {
         guard started, hydrated, !stopped, !offline else { return }
+        guard wantsRoom || chatRoom != nil else {
+            refreshEncryptionState()
+            return
+        }
         let choice = roomChoice
         if case .e2e1(let keys) = choice, let cipher, chatRoom != nil, room == E2EEnvelope.room {
             if cipher.keys != keys { cipher.update(keys) }
@@ -447,7 +624,7 @@ final class SessionStore {
     }
 
     private func connectIfReady() {
-        guard started, hydrated, !stopped, !offline, chatRoom == nil else { return }
+        guard started, hydrated, !stopped, !offline, wantsRoom, chatRoom == nil else { return }
         let choice = roomChoice
         let roomName: String
         switch choice {
@@ -581,6 +758,9 @@ final class SessionStore {
                 self.stubbed = true
                 self.dropRoom()
                 self.reconsiderRoom()
+            },
+            outboxDrained: { [weak self] in
+                self?.onOutboxDrained?()
             }
         )
         let client = ChatRoomClient(
@@ -595,7 +775,8 @@ final class SessionStore {
             pushRequest: { [config, chatId] batchId in
                 await config.chat2PushRequest(chatId: chatId, batchId: batchId, room: roomName)
             },
-            delegate: delegate, previewEnabled: config.streamPreviewEnabled, cipher: cipher)
+            delegate: delegate, previewEnabled: config.streamPreviewEnabled, cipher: cipher,
+            transport: transport, clock: clock)
         chatRoom = client
         let unsent = unsentLocalUpdates
         unsentLocalUpdates = []
@@ -604,8 +785,11 @@ final class SessionStore {
         // process that died before the ack) go up with the catch-up's heal,
         // ahead of these: the room ledger names everything the room lacks.
         if !unsent.isEmpty {
+            let counter = inFlightLocalEnqueues
+            counter.increment()
             Task {
                 for update in unsent { await client.enqueue(update: update) }
+                counter.decrement()
             }
         }
         Task { await client.start() }
@@ -628,32 +812,42 @@ final class SessionStore {
         Task { await chatRoom.kick(afterSuspension: afterSuspension) }
     }
 
+    /// Synchronous main-actor check for locally queued sends or updates not
+    /// yet handed to `ChatRoomClient`.
+    var hasLocalPendingWrites: Bool {
+        !pendingSends.isEmpty || !unsentLocalUpdates.isEmpty || inFlightLocalEnqueues.value > 0
+    }
+
     /// Whether local commits are still waiting on the room (unacked pushes or
     /// unmaterialized sends) — stopping now would strand them, since the push
     /// queue doesn't survive the client.
     func hasUnpushedUpdates() async -> Bool {
-        if !pendingSends.isEmpty || !unsentLocalUpdates.isEmpty { return true }
+        if hasLocalPendingWrites { return true }
         guard let chatRoom else { return false }
         return await chatRoom.hasPendingPushes
     }
 
     func stop() {
         stopped = true
+        wantsRoom = false
+        markInitialProjectionDone()
         subscriptions.removeAll()
         saver?.flush()
         catchUpProjection?.cancel()
         catchUpProjection = nil
+        catchingUp = false
         if let chatRoom {
             Task { await chatRoom.stop() }
         }
         chatRoom = nil
+        cipher = nil
         if let relay = hostRelay?.client {
             Task { await relay.close() }
         }
         hostRelay = nil
         connected = false
-        previewProjection.disconnect()
-        entries = previewProjection.overlay(durableEntries, coverage: durablePreviewCoverage)
+        previewProjection = PreviewProjection()
+        entries = durableEntries
     }
 
     private func handle(_ event: ChatRoomEvent) {
@@ -775,6 +969,9 @@ final class SessionStore {
             }
             self.setShownStart(read.0.start)
             self.apply(read.0.entries, coverage: read.0.coverage)
+            if self.hydrated {
+                self.markInitialProjectionDone()
+            }
             if self.projectPending {
                 self.projectPending = false
                 self.project()
@@ -915,6 +1112,7 @@ final class SessionStore {
         durablePreviewCoverage = coverage
         entries = previewProjection.overlay(decoded, coverage: coverage)
         // Drop echoes the host has materialized.
+        let hadPendingSends = !pendingSends.isEmpty
         let ids = Set(decoded.map(\.id))
         pendingSends.removeAll { ids.contains($0.messageId) }
         settleAnsweredInputs()
@@ -922,6 +1120,9 @@ final class SessionStore {
         // If no transcript view is open, settle the parses now (off-main) so
         // the eventual open is memo hits all the way down.
         transcriptCache.prewarm(entries: entries)
+        if hadPendingSends && pendingSends.isEmpty {
+            onOutboxDrained?()
+        }
     }
 
     /// Whole-doc decode. `nil` means the doc has no map root yet — leave the
@@ -1427,6 +1628,9 @@ final class SessionStore {
             }
             doc.commit()
         } catch { return nil }
+        if started, !stopped, !offline {
+            connectRoom()
+        }
         nudgeHost()
         return id
     }
@@ -1481,6 +1685,9 @@ final class SessionStore {
             let map = try doc.getList(id: "launch").pushContainer(child: LoroMap())
             for (key, value) in fields { try map.insert(key: key, v: value) }
             doc.commit()
+            if started, !stopped, !offline {
+                connectRoom()
+            }
         } catch {}
     }
 
@@ -1506,6 +1713,21 @@ final class SessionStore {
         Task { [config, chatId] in
             await config.nudge(deviceId: hostDeviceId, chatId: chatId)
         }
+    }
+}
+
+private final class LocalUpdateCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+
+    func decrement() {
+        lock.withLock { count = max(0, count - 1) }
     }
 }
 

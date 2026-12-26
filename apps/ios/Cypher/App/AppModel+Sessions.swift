@@ -1,7 +1,9 @@
-// AppModel session-store cache: at most `liveSessionLimit` chats keep their
-// rooms; the rest are released.
+// AppModel session-store cache: up to `liveSessionLimit` chats stay hydrated
+// in memory, while live `ChatRoom` WebSockets connect only for on-screen
+// sessions, active grace windows, and unpushed local writes.
 
 import Foundation
+import SwiftUI
 
 extension AppModel {
     // MARK: Session stores
@@ -16,24 +18,38 @@ extension AppModel {
         return store
     }
 
-    /// The chat's store, created (hydrated from disk, room started) when
-    /// missing. Doesn't touch recency.
-    func warmSessionStore(for chat: Chat) -> SessionStore? {
+    /// The chat's store, created and hydrated from disk when missing without
+    /// dialing its `ChatRoom` WebSocket unless `connectRoom` is true or a
+    /// screen is already showing this chat. Doesn't touch recency.
+    func warmSessionStore(for chat: Chat, connectRoom: Bool = false) -> SessionStore? {
         guard let config else { return nil }
+        let shouldConnect = connectRoom || onScreenSessions[chat.id] != nil
         if let existing = sessionStores[chat.id] {
             existing.hostDeviceId = chat.deviceId
+            if shouldConnect {
+                if onScreenSessions[chat.id] != nil { cancelIdleDisconnect(chat.id) }
+                existing.connectRoom()
+            }
             return existing
         }
-        let store = SessionStore(chatId: chat.id, config: config)
+        let store = SessionStore(
+            chatId: chat.id, config: config,
+            transport: roomTransport, clock: roomClock)
         store.hostDeviceId = chat.deviceId
         let chatId = chat.id
         store.row = { [weak self] in self?.chat(id: chatId) }
         if let cache = config.e2e?.cache {
             store.keys = { e2e in cache.keys(kind: "chats", id: chatId, e2e: e2e) }
         }
+        store.onRoomActivated = { [weak self] in
+            self?.handleStoreRoomActivated(chatId: chatId)
+        }
+        store.onOutboxDrained = { [weak self] in
+            self?.handleStoreOutboxDrained(chatId: chatId)
+        }
         sessionStores[chat.id] = store
         if !recentSessionIds.contains(chat.id) { recentSessionIds.append(chat.id) }
-        store.start()
+        store.start(connectRoom: shouldConnect)
         return store
     }
 
@@ -44,10 +60,22 @@ extension AppModel {
         return warmSessionStore(for: chat)
     }
 
-    /// The registry or the key ring changed: every live store looks again
-    /// at which room its chat names (docs/design/e2e-chats.md §5.3).
+    /// The registry or the key ring changed: stores that currently want a live
+    /// room connection (on-screen, active grace, or unpushed updates) look
+    /// again at which room their chat names (docs/design/e2e-chats.md §5.3).
+    /// Cold/warm off-screen snapshot-only stores are never spontaneously dialed.
     func reconsiderRooms() {
-        for store in sessionStores.values { store.reconsiderRoom() }
+        for (id, store) in sessionStores {
+            let wantsLive =
+                onScreenSessions[id] != nil
+                || idleDisconnectTasks[id] != nil
+                || awaitingOutboxDrain.contains(id)
+                || store.wantsRoomConnection
+                || store.hasRoomClient
+                || store.hasLocalPendingWrites
+            guard wantsLive else { continue }
+            store.reconsiderRoom()
+        }
     }
 
     /// This iPhone's encryption state, as Account › Encryption shows it: the
@@ -103,21 +131,124 @@ extension AppModel {
         trimSessionStores()
     }
 
-    /// A session screen appeared. Its store stays live while any is up:
-    /// on iPad another window may show the session past the recency cap.
+    /// A session screen appeared. Its store stays live and connected while any
+    /// is up: on iPad another window may show the session past the recency cap.
     func sessionOnScreen(_ chatId: String) {
         onScreenSessions[chatId, default: 0] += 1
+        cancelIdleDisconnect(chatId)
+        sessionStores[chatId]?.connectRoom()
     }
 
     func sessionOffScreen(_ chatId: String) {
         let count = (onScreenSessions[chatId] ?? 0) - 1
-        onScreenSessions[chatId] = count > 0 ? count : nil
+        if count > 0 {
+            onScreenSessions[chatId] = count
+            return
+        }
+        onScreenSessions[chatId] = nil
+        guard let store = sessionStores[chatId],
+            store.wantsRoomConnection || store.hasRoomClient || store.hasLocalPendingWrites
+        else { return }
+        scheduleIdleDisconnect(chatId)
+    }
+
+    func cancelIdleDisconnect(_ chatId: String) {
+        idleDisconnectTasks.removeValue(forKey: chatId)?.task.cancel()
+        awaitingOutboxDrain.remove(chatId)
+    }
+
+    func cancelAllIdleDisconnects() {
+        for entry in idleDisconnectTasks.values { entry.task.cancel() }
+        idleDisconnectTasks.removeAll()
+        awaitingOutboxDrain.removeAll()
+    }
+
+    func scheduleIdleDisconnect(_ chatId: String) {
+        idleDisconnectTasks.removeValue(forKey: chatId)?.task.cancel()
+        awaitingOutboxDrain.remove(chatId)
+        let token = UUID()
+        let graceNs = idleDisconnectGraceNs
+        let clock = roomClock
+        let task = Task { @MainActor [weak self] in
+            if graceNs > 0 {
+                await clock.sleep(nanoseconds: graceNs)
+            }
+            guard let self, !Task.isCancelled else { return }
+            if self.idleDisconnectTasks[chatId]?.id == token {
+                self.idleDisconnectTasks.removeValue(forKey: chatId)
+            }
+            await self.disconnectIfIdleOrAwaitDrain(chatId: chatId)
+        }
+        idleDisconnectTasks[chatId] = (token, task)
+    }
+
+    private func disconnectIfIdleOrAwaitDrain(chatId: String) async {
+        guard onScreenSessions[chatId] == nil,
+            let store = sessionStores[chatId],
+            store.wantsRoomConnection || store.hasRoomClient
+        else {
+            awaitingOutboxDrain.remove(chatId)
+            return
+        }
+        // Record awaiting drain BEFORE suspending on actor state so an
+        // outboxDrained callback racing our check cannot be missed.
+        awaitingOutboxDrain.insert(chatId)
+        if await store.disconnectRoom() {
+            awaitingOutboxDrain.remove(chatId)
+            return
+        }
+        guard onScreenSessions[chatId] == nil,
+            sessionStores[chatId] === store,
+            store.wantsRoomConnection || store.hasRoomClient
+        else {
+            awaitingOutboxDrain.remove(chatId)
+            return
+        }
+        // Re-check once in case the outbox drained right before `disconnectRoom`
+        // returned false; otherwise stay in `awaitingOutboxDrain` until drained.
+        if awaitingOutboxDrain.contains(chatId),
+            !(await store.hasUnpushedUpdates()),
+            await store.disconnectRoom()
+        {
+            awaitingOutboxDrain.remove(chatId)
+        }
+    }
+
+    private func handleStoreRoomActivated(chatId: String) {
+        guard onScreenSessions[chatId] == nil,
+            idleDisconnectTasks[chatId] == nil,
+            !awaitingOutboxDrain.contains(chatId)
+        else { return }
+        scheduleIdleDisconnect(chatId)
+    }
+
+    private func handleStoreOutboxDrained(chatId: String) {
+        guard onScreenSessions[chatId] == nil, let store = sessionStores[chatId] else { return }
+        if awaitingOutboxDrain.contains(chatId) {
+            Task { @MainActor [weak self] in
+                guard let self,
+                    self.onScreenSessions[chatId] == nil,
+                    self.sessionStores[chatId] === store,
+                    self.awaitingOutboxDrain.contains(chatId)
+                else { return }
+                if await store.disconnectRoom() {
+                    self.awaitingOutboxDrain.remove(chatId)
+                    self.trimSessionStores()
+                }
+            }
+        } else if idleDisconnectTasks[chatId] == nil,
+            store.wantsRoomConnection || store.hasRoomClient
+        {
+            scheduleIdleDisconnect(chatId)
+        } else {
+            trimSessionStores()
+        }
     }
 
     /// Warm the most recently active sessions, up to the live limit: stores
-    /// hydrate from disk instantly and keep their rooms syncing, so opening
-    /// one never shows a loading state. Any other chat hydrates from its disk
-    /// snapshot on open and catches up over one connection.
+    /// hydrate their local snapshots from disk into memory without opening
+    /// `ChatRoom` WebSockets, so opening one renders immediately and connects
+    /// on demand.
     func preloadSessions() {
         let all = overviewChats + projectlessChats + quickChats
         if let demo {
@@ -148,10 +279,57 @@ extension AppModel {
                     rank >= Self.liveSessionLimit,
                     self.onScreenSessions[id] == nil
                 else { return }
+                self.cancelIdleDisconnect(id)
                 self.sessionStores.removeValue(forKey: id)
                 self.recentSessionIds.remove(at: rank)
                 store.stop()
             }
         }
+    }
+}
+
+/// Keeps `AppModel.sessionOnScreen` / `sessionOffScreen` balanced across view
+/// appearance, dynamic `chatId` switches, and disappearance.
+private struct SessionScreenTracking: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let chatId: String?
+    let releaseOnLeave: Bool
+    @State private var visible = false
+    @State private var trackedChatId: String?
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear {
+                visible = true
+                syncTracking(to: chatId)
+            }
+            .onChange(of: chatId) { _, next in
+                if visible { syncTracking(to: next) }
+            }
+            .onDisappear {
+                visible = false
+                syncTracking(to: nil)
+            }
+    }
+
+    private func syncTracking(to next: String?) {
+        guard trackedChatId != next else { return }
+        if let previous = trackedChatId {
+            trackedChatId = nil
+            model.sessionOffScreen(previous)
+            if releaseOnLeave { model.releaseSessionStore(chatId: previous) }
+        }
+        if let next {
+            trackedChatId = next
+            model.sessionOnScreen(next)
+        }
+    }
+}
+
+extension View {
+    /// Marks `chatId` on screen while this view is visible, cleanly handling
+    /// `chatId` changes and releasing off-screen stores on exit.
+    func trackSessionOnScreen(_ chatId: String?, releaseOnLeave: Bool = true) -> some View {
+        modifier(SessionScreenTracking(chatId: chatId, releaseOnLeave: releaseOnLeave))
     }
 }

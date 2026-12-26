@@ -15,7 +15,7 @@ pub mod frame_type {
     pub const ROW: u8 = 0x04;
     pub const ROWS_DONE: u8 = 0x05;
     pub const PUSH: u8 = 0x06;
-    pub(crate) const ACK: u8 = 0x07;
+    pub const ACK: u8 = 0x07;
     pub(crate) const PRESENCE: u8 = 0x08;
     pub(crate) const PROBE: u8 = 0x09;
     pub(crate) const PROBE_OK: u8 = 0x0a;

@@ -308,3 +308,248 @@ async fn online_wakes_are_rate_limited_to_once_per_ten_seconds() {
     );
     client.shutdown().await;
 }
+
+/// A counting HTTPS transport for RegistryClient tests.
+#[derive(Default)]
+struct CountingRegistryTransport {
+    fetches: AtomicUsize,
+}
+
+impl RegistryTransport for CountingRegistryTransport {
+    fn fetch(&self, _since: u64) -> BoxFuture<'static, Result<String, SyncError>> {
+        self.fetches.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async {
+            Ok(r#"{"seq":1,"full":false,"gcFloor":0,"rows":[],"presence":{}}"#.to_string())
+        })
+    }
+
+    fn push(&self, _body: String) -> BoxFuture<'static, Result<String, SyncError>> {
+        Box::pin(async { Ok(r#"{"batch":"b","seq":1}"#.to_string()) })
+    }
+}
+
+struct QueueTextConnector {
+    pipes: Mutex<std::collections::VecDeque<TextPipe>>,
+}
+
+impl QueueTextConnector {
+    fn new(pipes: Vec<TextPipe>) -> Arc<Self> {
+        Arc::new(Self {
+            pipes: Mutex::new(pipes.into()),
+        })
+    }
+}
+
+impl TextConnector for QueueTextConnector {
+    fn connect(&self) -> BoxFuture<'static, Result<TextPipe, SyncError>> {
+        let pipe = lock(&self.pipes).pop_front();
+        Box::pin(async move { pipe.ok_or_else(|| SyncError::WebSocket("no pipe".into())) })
+    }
+}
+
+fn text_pipe_pair() -> (TextPipe, mpsc::Sender<String>, mpsc::Receiver<String>) {
+    let (c_tx, s_rx) = mpsc::channel::<String>(16);
+    let (s_tx, c_rx) = mpsc::channel::<String>(16);
+    (TextPipe { tx: c_tx, rx: c_rx }, s_tx, s_rx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn registry_manual_probe_honors_focus_probe_quiet_and_skips_in_flight() {
+    let (pipe, s_tx, mut s_rx) = text_pipe_pair();
+    let server = tokio::spawn(async move {
+        let hello = s_rx.recv().await.unwrap();
+        assert!(hello.contains(r#""t":"hello""#), "{hello}");
+        s_tx.send(
+            r#"{"t":"state","seq":1,"full":true,"gcFloor":0,"rows":[],"presence":{}}"#.into(),
+        )
+        .await
+        .unwrap();
+        (s_tx, s_rx)
+    });
+
+    let doc = Arc::new(Mutex::new(RegistryDoc::new("dev-a")));
+    let client = RegistryClient::connect_with_tuned(
+        QueueTextConnector::new(vec![pipe]),
+        doc,
+        "dev-a",
+        RegistryTuning::default(),
+    )
+    .await
+    .unwrap();
+    let (s_tx, mut s_rx) = server.await.unwrap();
+    settle().await;
+
+    // Immediately after join (0s) and at 29s: manual probe is ignored.
+    client.probe();
+    settle().await;
+    assert_eq!(client.stats().probes, 0);
+    assert!(s_rx.try_recv().is_err());
+
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT - Duration::from_secs(1)).await;
+    settle().await;
+    client.probe();
+    settle().await;
+    assert_eq!(client.stats().probes, 0);
+    assert!(s_rx.try_recv().is_err());
+
+    // At 30s: manual probe sends one frame.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    client.probe();
+    settle().await;
+    let frame = s_rx.try_recv().expect("probe frame sent at 30s");
+    assert!(frame.contains(r#""t":"probe""#), "{frame}");
+    assert_eq!(client.stats().probes, 1);
+
+    // While probe is still in flight (`probe_deadline.is_some()`), a second
+    // manual probe is skipped.
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    client.probe();
+    settle().await;
+    assert_eq!(client.stats().probes, 1);
+    assert!(s_rx.try_recv().is_err());
+
+    // probe-ok refreshes `last_frame` and clears `probe_deadline`; immediate
+    // follow-up probe is suppressed until another 30s passes.
+    s_tx.send(r#"{"t":"probe-ok","seq":1}"#.into())
+        .await
+        .unwrap();
+    settle().await;
+    client.probe();
+    settle().await;
+    assert_eq!(client.stats().probes, 1);
+    assert!(s_rx.try_recv().is_err());
+
+    tokio::time::advance(FOCUS_PROBE_QUIET_DEFAULT).await;
+    settle().await;
+    client.probe();
+    settle().await;
+    let second = s_rx.try_recv().expect("second probe sent after 30s");
+    assert!(second.contains(r#""t":"probe""#), "{second}");
+    assert_eq!(client.stats().probes, 2);
+
+    drop(s_tx);
+    client.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn registry_system_wake_reconnects_hedged_on_fresh_backoff_and_drains_stale_wakes() {
+    let (wake_tx, wake_rx) = broadcast::channel(4);
+    let (p1, s1_tx, mut s1_rx) = text_pipe_pair();
+    let (p2, s2_tx, mut s2_rx) = text_pipe_pair();
+    let (p3, s3_tx, mut s3_rx) = text_pipe_pair();
+    let (p4, s4_tx, mut s4_rx) = text_pipe_pair();
+    let (p5, s5_tx, mut s5_rx) = text_pipe_pair();
+    let (p1_hello_tx, p1_hello_rx) = oneshot::channel();
+    let (p1_proceed_tx, p1_proceed_rx) = oneshot::channel();
+    let (s4_ready_tx, s4_ready_rx) = oneshot::channel();
+
+    let server = tokio::spawn(async move {
+        // Session 1: pause during handshake so the test can flood stale/lagged
+        // wakes before steady_state begins, then stay alive until drop.
+        let _ = s1_rx.recv().await;
+        let _ = p1_hello_tx.send(());
+        let _ = p1_proceed_rx.await;
+        let state = r#"{"t":"state","seq":1,"full":false,"gcFloor":0,"rows":[],"presence":{}}"#;
+        s1_tx.send(state.into()).await.unwrap();
+        // Wait for the test to verify stale wakes did NOT kill session 1, then
+        // drop sessions 1..3 rapidly to escalate backoff.
+        let _ = tokio::time::timeout(Duration::from_secs(5), s1_rx.recv()).await;
+        drop((s1_tx, s1_rx));
+
+        let _ = s2_rx.recv().await;
+        s2_tx.send(state.into()).await.unwrap();
+        drop((s2_tx, s2_rx));
+
+        let _ = s3_rx.recv().await;
+        s3_tx.send(state.into()).await.unwrap();
+        drop((s3_tx, s3_rx));
+
+        // Session 4 stays open until system wake tears it down (< 30s).
+        let _ = s4_rx.recv().await;
+        s4_tx.send(state.into()).await.unwrap();
+        let _ = s4_ready_tx.send(());
+        let _ = s4_rx.recv().await;
+        drop((s4_tx, s4_rx));
+
+        // Session 5 is the post-wake hedged reconnect.
+        let _ = s5_rx.recv().await;
+        s5_tx.send(state.into()).await.unwrap();
+        (s5_tx, s5_rx)
+    });
+
+    // Warm doc (cursor = 1) so C1 hedging applies on start and reconnect.
+    let doc = Arc::new(Mutex::new(RegistryDoc::new("dev-a")));
+    lock(&doc).apply_state(1, true, 0, vec![]);
+    let transport = Arc::new(CountingRegistryTransport::default());
+    let client = RegistryClient::connect_with_transport_and_wake(
+        QueueTextConnector::new(vec![p1, p2, p3, p4, p5]),
+        doc,
+        "dev-a",
+        RegistryTuning::default(),
+        Some(transport.clone()),
+        Some(wake_rx),
+    )
+    .await
+    .unwrap();
+
+    p1_hello_rx.await.unwrap();
+    // Flood > channel capacity (4) before steady_state starts.
+    for _ in 0..6 {
+        let _ = wake_tx.send(());
+    }
+    let _ = p1_proceed_tx.send(());
+    settle().await;
+    assert!(client.stats().connected);
+
+    // Stay in session 1 for 4s: none of the stale/lagged wakes may kill it.
+    tokio::time::advance(Duration::from_secs(4)).await;
+    settle().await;
+    assert!(client.stats().connected);
+    assert_eq!(
+        client.stats().disconnects,
+        0,
+        "stale/lagged wakes before steady_state must be drained"
+    );
+
+    // Let session 1 close at 5s and sessions 2 & 3 flap rapidly so backoff
+    // escalates before session 4 connects.
+    let mut s4_ready = std::pin::pin!(s4_ready_rx);
+    for _ in 0..80 {
+        if s4_ready.as_mut().try_recv().is_ok() {
+            break;
+        }
+        tokio::time::advance(Duration::from_millis(100)).await;
+        settle().await;
+    }
+    settle().await;
+    assert!(client.stats().connected);
+    let rejoins_before_wake = client.stats().rejoins;
+    assert_eq!(rejoins_before_wake, 4);
+    assert_eq!(transport.fetches.load(Ordering::SeqCst), 0);
+
+    // Fire a system wake after only 2s in session 4 (< HEALTHY_SESSION = 30s).
+    tokio::time::advance(Duration::from_secs(2)).await;
+    settle().await;
+    wake_tx.send(()).unwrap();
+    settle().await;
+
+    // Fresh backoff (<= 300ms) reconnects session 5 inside C1's 1.5s hedge,
+    // issuing zero unhedged HTTPS fetches.
+    tokio::time::advance(Duration::from_millis(350)).await;
+    settle().await;
+    let _s5 = tokio::time::timeout(Duration::from_secs(2), server)
+        .await
+        .expect("post-wake registry reconnect should use fresh backoff")
+        .unwrap();
+    settle().await;
+    assert!(client.stats().connected);
+    assert_eq!(client.stats().rejoins, rejoins_before_wake + 1);
+    assert_eq!(
+        transport.fetches.load(Ordering::SeqCst),
+        0,
+        "post-wake hedged registry reconnect must not fire unhedged HTTPS fetch"
+    );
+    client.shutdown().await;
+}

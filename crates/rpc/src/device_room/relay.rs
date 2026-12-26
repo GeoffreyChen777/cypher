@@ -23,7 +23,7 @@ use super::{
     BOTS_NUDGE_KIND, NUDGE_KIND, NudgeHandler, PING_INTERVAL, RELAY_KIND, RPC_KIND, SILENCE_LEASE,
     TokenSource, device_room_ws_url, token_changed,
 };
-use crate::{ClientFrame, RpcError, RpcService, ServerFrame, lock, serve_connection};
+use crate::{ClientFrame, RpcService, ServerFrame, lock, serve_connection};
 
 pub struct HostRelayConfig {
     /// Edge base URL (`http(s)://…`; rewritten to `ws(s)` for the socket).
@@ -57,7 +57,7 @@ impl HostRelayConfig {
             edge_url: edge_url.into(),
             device_id: device_id.into(),
             token,
-            retry: Duration::from_secs(5),
+            retry: HOST_RETRY_CAP,
             trust: Arc::new(NoTrust),
             on_bots_nudge: None,
             on_join: None,
@@ -98,85 +98,33 @@ impl HostRelay {
         on_nudge: NudgeHandler,
     ) -> Self {
         let task = tokio::spawn(async move {
-            let mut wake = cypher_net::wake::subscribe();
-            let mut online = cypher_net::wake::subscribe_online();
-            let mut token_changes = config.token.subscribe();
-            // Fast-rejoin bookkeeping: the edge DO periodically ends healthy
-            // host sessions (hibernation/deploys). Every second the host is
-            // away, client dials bounce with "readiness check failed" (user
-            // report) — so a session that ENDED CLEANLY after a healthy
-            // stretch rejoins near-instantly, and only rapid consecutive
-            // failures walk the backoff.
-            let mut delay = HOST_REJOIN_MIN;
-            loop {
-                if let Some(token) = config.token.token().await {
-                    let url = device_room_ws_url(
-                        &config.edge_url,
-                        &config.device_id,
-                        "host",
-                        None,
-                        &token,
-                    );
-                    let started = tokio::time::Instant::now();
-                    let outcome = {
-                        let session = host_session(
-                            &url,
-                            &service,
-                            &on_nudge,
-                            config.on_bots_nudge.as_ref(),
-                            config.on_join.as_ref(),
-                            &config.trust,
-                            &config.device_id,
-                        );
-                        tokio::pin!(session);
-                        loop {
-                            tokio::select! {
-                                outcome = &mut session => break outcome,
-                                _ = token_changed(&mut token_changes) => {
-                                    // Token rotations keep a healthy socket alive. Sign-out is
-                                    // different: dropping the session closes the authenticated
-                                    // socket and every virtual RPC connection immediately.
-                                    if config.token.token().await.is_none() {
-                                        tracing::info!(
-                                            "device-room: credentials removed; closing host session"
-                                        );
-                                        break Ok(());
-                                    }
-                                }
-                            }
-                        }
-                    };
-                    let healthy = started.elapsed() >= HOST_HEALTHY_SESSION;
-                    match outcome {
-                        Ok(()) => {
-                            tracing::info!("device-room: host session ended; reconnecting");
-                            delay = HOST_REJOIN_MIN;
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "device-room: host session failed");
-                            delay = if healthy {
-                                HOST_REJOIN_MIN
-                            } else {
-                                (delay * 2).min(config.retry)
-                            };
-                        }
-                    }
-                } else {
-                    // Signed out: poll for credentials at the configured pace.
-                    delay = config.retry;
+            let wake = cypher_net::wake::subscribe();
+            let online = cypher_net::wake::subscribe_online();
+            let on_bots_nudge = config.on_bots_nudge.clone();
+            let on_join = config.on_join.clone();
+            let trust = config.trust.clone();
+            let device_id = config.device_id.clone();
+            run_host_relay(config, wake, online, jitter, move |url| {
+                let service = service.clone();
+                let on_nudge = on_nudge.clone();
+                let on_bots_nudge = on_bots_nudge.clone();
+                let on_join = on_join.clone();
+                let trust = trust.clone();
+                let device_id = device_id.clone();
+                async move {
+                    host_session(
+                        &url,
+                        &service,
+                        &on_nudge,
+                        on_bots_nudge.as_ref(),
+                        on_join.as_ref(),
+                        &trust,
+                        &device_id,
+                    )
+                    .await
                 }
-                // Drain stale events (our own dial success notifies too) so
-                // only wakes/successes DURING this wait cut it short.
-                while online.try_recv().is_ok() {}
-                tokio::select! {
-                    _ = tokio::time::sleep(delay + jitter()) => {}
-                    // Wake = redial NOW (the old socket died with the suspend).
-                    _ = wake.recv() => { delay = HOST_REJOIN_MIN; }
-                    // A sibling dial succeeded = the network is back.
-                    _ = online.recv() => { delay = HOST_REJOIN_MIN; }
-                    _ = token_changed(&mut token_changes) => { delay = HOST_REJOIN_MIN; }
-                }
-            }
+            })
+            .await;
         });
         Self { task }
     }
@@ -188,6 +136,13 @@ impl Drop for HostRelay {
     }
 }
 
+/// Default error/rapid-close backoff cap for the host relay.
+const HOST_RETRY_CAP: Duration = Duration::from_secs(60);
+
+/// Extended backoff cap when the Edge rejects the host upgrade with HTTP 403
+/// (persistent device-ownership refusal).
+const HOST_FORBIDDEN_RETRY_CAP: Duration = Duration::from_secs(300);
+
 /// Floor for host-relay rejoins after a clean/healthy session end — the DO
 /// evicting an idle host must not leave a multi-second unreachable window.
 const HOST_REJOIN_MIN: Duration = Duration::from_millis(250);
@@ -195,6 +150,161 @@ const HOST_REJOIN_MIN: Duration = Duration::from_millis(250);
 /// A session that lasted at least this long counts as healthy: its end is the
 /// DO's lifecycle, not our failure, so the rejoin does not escalate.
 const HOST_HEALTHY_SESSION: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+enum HostSessionError {
+    /// Edge rejected the WebSocket upgrade with HTTP 403 (ownership refusal).
+    Forbidden(String),
+    Transport(String),
+}
+
+impl std::fmt::Display for HostSessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Forbidden(msg) | Self::Transport(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostAttemptOutcome {
+    Closed,
+    Error,
+    Forbidden,
+}
+
+fn next_host_delay(
+    current: Duration,
+    healthy: bool,
+    outcome: HostAttemptOutcome,
+    retry_cap: Duration,
+) -> Duration {
+    let cap = match outcome {
+        HostAttemptOutcome::Forbidden => retry_cap.max(HOST_FORBIDDEN_RETRY_CAP),
+        HostAttemptOutcome::Closed | HostAttemptOutcome::Error => retry_cap,
+    };
+    if healthy && outcome != HostAttemptOutcome::Forbidden {
+        HOST_REJOIN_MIN.min(cap)
+    } else {
+        current.saturating_mul(2).min(cap)
+    }
+}
+
+fn drain_broadcast(rx: &mut tokio::sync::broadcast::Receiver<()>) {
+    while matches!(
+        rx.try_recv(),
+        Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+}
+
+async fn run_host_relay<F, Fut>(
+    config: HostRelayConfig,
+    mut wake: tokio::sync::broadcast::Receiver<()>,
+    mut online: tokio::sync::broadcast::Receiver<()>,
+    jitter_fn: fn() -> Duration,
+    mut run_session: F,
+) where
+    F: FnMut(String) -> Fut,
+    Fut: std::future::Future<Output = Result<(), HostSessionError>>,
+{
+    let mut token_changes = config.token.subscribe();
+    // Fast-rejoin bookkeeping: the edge DO periodically ends healthy host
+    // sessions (hibernation/deploys). A session that stayed up for at least
+    // `HOST_HEALTHY_SESSION` rejoins near-instantly; rapid closes (including
+    // `4409` superseded loops) and errors walk exponential backoff up to the
+    // configured retry cap (or `HOST_FORBIDDEN_RETRY_CAP` on HTTP 403).
+    let mut delay = HOST_REJOIN_MIN;
+    let mut wake_enabled = true;
+    let mut online_channel_open = true;
+    loop {
+        let mut online_enabled = false;
+        let wait = if let Some(token) = config.token.token().await {
+            let url = device_room_ws_url(&config.edge_url, &config.device_id, "host", None, &token);
+            let started = tokio::time::Instant::now();
+            let outcome = {
+                let session = run_session(url);
+                tokio::pin!(session);
+                loop {
+                    tokio::select! {
+                        outcome = &mut session => break outcome,
+                        _ = token_changed(&mut token_changes) => {
+                            // Token rotations keep a healthy socket alive. Sign-out is
+                            // different: dropping the session closes the authenticated
+                            // socket and every virtual RPC connection immediately.
+                            if config.token.token().await.is_none() {
+                                tracing::info!(
+                                    "device-room: credentials removed; closing host session"
+                                );
+                                break Ok(());
+                            }
+                        }
+                    }
+                }
+            };
+            let healthy = started.elapsed() >= HOST_HEALTHY_SESSION;
+            match outcome {
+                Ok(()) => {
+                    tracing::info!("device-room: host session ended; reconnecting");
+                    delay =
+                        next_host_delay(delay, healthy, HostAttemptOutcome::Closed, config.retry);
+                    online_enabled = online_channel_open;
+                }
+                Err(HostSessionError::Forbidden(err)) => {
+                    tracing::warn!(error = %err, "device-room: host session forbidden");
+                    delay =
+                        next_host_delay(delay, false, HostAttemptOutcome::Forbidden, config.retry);
+                }
+                Err(HostSessionError::Transport(err)) => {
+                    tracing::warn!(error = %err, "device-room: host session failed");
+                    delay =
+                        next_host_delay(delay, healthy, HostAttemptOutcome::Error, config.retry);
+                    online_enabled = online_channel_open;
+                }
+            }
+            delay
+        } else {
+            // Signed out: poll for credentials at the configured pace.
+            delay = HOST_REJOIN_MIN;
+            config.retry
+        };
+        // Drain stale online events (our own dial success notifies too) so
+        // only sibling successes DURING this wait cut it short.
+        drain_broadcast(&mut online);
+        let sleep = tokio::time::sleep(wait + jitter_fn());
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                // Wake = redial NOW on fresh backoff (the old socket died with suspend).
+                res = wake.recv(), if wake_enabled => match res {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        delay = HOST_REJOIN_MIN;
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        wake_enabled = false;
+                    }
+                },
+                // A sibling dial succeeded = the network may be back; retry
+                // immediately WITHOUT resetting earned `delay` (matching
+                // `ChatClient`'s `Waited::Online` rule).
+                res = online.recv(), if online_enabled => match res {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        online_channel_open = false;
+                        online_enabled = false;
+                    }
+                },
+                _ = token_changed(&mut token_changes) => {
+                    delay = HOST_REJOIN_MIN;
+                    break;
+                }
+            }
+        }
+    }
+}
 
 fn jitter() -> Duration {
     // Cheap decorrelation without a rand dependency.
@@ -277,10 +387,17 @@ async fn host_session(
     on_join: Option<&JoinHandler>,
     trust: &Arc<dyn PeerTrust>,
     device_id: &str,
-) -> Result<(), RpcError> {
+) -> Result<(), HostSessionError> {
     let ws = cypher_net::dial::connect_ws(url)
         .await
-        .map_err(|e| RpcError::Transport(format!("device room unreachable: {e}")))?;
+        .map_err(|e| match &e {
+            tokio_tungstenite::tungstenite::Error::Http(resp)
+                if resp.status() == tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN =>
+            {
+                HostSessionError::Forbidden(format!("device room forbidden (HTTP 403): {e}"))
+            }
+            _ => HostSessionError::Transport(format!("device room unreachable: {e}")),
+        })?;
     tracing::info!("device-room: host connected");
     if let Some(on_join) = on_join {
         on_join();
@@ -590,5 +707,449 @@ impl Host {
                 self.send(from, RPC_KIND, text.as_bytes()).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{broadcast, watch};
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    use super::*;
+    use crate::{RpcError, RpcReply, StaticToken};
+
+    struct NoopService;
+
+    #[async_trait]
+    impl RpcService for NoopService {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            Err(RpcError::UnknownMethod(method.into()))
+        }
+    }
+
+    struct SwitchableToken {
+        value: Mutex<Option<String>>,
+        changes: watch::Sender<u64>,
+    }
+
+    impl SwitchableToken {
+        fn new(initial: Option<&str>) -> Arc<Self> {
+            let (changes, _) = watch::channel(0);
+            Arc::new(Self {
+                value: Mutex::new(initial.map(str::to_string)),
+                changes,
+            })
+        }
+
+        fn replace(&self, token: &str) {
+            *self.value.lock().unwrap() = Some(token.to_string());
+            self.changes.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    #[async_trait]
+    impl TokenSource for SwitchableToken {
+        async fn token(&self) -> Option<String> {
+            self.value.lock().unwrap().clone()
+        }
+
+        fn subscribe(&self) -> Option<watch::Receiver<u64>> {
+            Some(self.changes.subscribe())
+        }
+    }
+
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Hold a scripted session open for `hold` on a paused clock without using
+    /// `sleep(` (test sleep lint).
+    async fn hold_for(hold: Duration) {
+        if hold.is_zero() {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + hold;
+        let _ = tokio::time::timeout_at(deadline, std::future::pending::<()>()).await;
+    }
+
+    fn zero_jitter() -> Duration {
+        Duration::ZERO
+    }
+
+    #[test]
+    fn default_retry_cap_is_60s() {
+        let cfg = HostRelayConfig::new(
+            "http://127.0.0.1:1",
+            "dev-a",
+            Arc::new(StaticToken("tok".into())),
+        );
+        assert_eq!(cfg.retry, Duration::from_secs(60));
+    }
+
+    /// Rapid `Ok(())` closes (such as 4409 superseded loops) must NOT reset
+    /// backoff: they double up to the 60s cap just like errors, and only a
+    /// healthy session (`>= 30s`) resets backoff back to `HOST_REJOIN_MIN`.
+    #[tokio::test(start_paused = true)]
+    async fn rapid_ok_and_4409_closes_escalate_to_60s_and_healthy_session_resets() {
+        let (_wake_tx, wake_rx) = broadcast::channel(4);
+        let (_online_tx, online_rx) = broadcast::channel(4);
+        let script = Arc::new(Mutex::new(VecDeque::from([
+            // 9 rapid Ok(()) closes (< 30s): delays 500ms, 1s, 2s, 4s, 8s, 16s, 32s, 60s, 60s
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            (Duration::ZERO, Ok(())),
+            // 10th attempt: healthy session (>= 30s) ending in Ok(()) -> resets to 250ms
+            (HOST_HEALTHY_SESSION, Ok(())),
+            // 11th attempt: healthy session (>= 30s) ending in Transport error -> resets to 250ms
+            (
+                HOST_HEALTHY_SESSION,
+                Err(HostSessionError::Transport("late drop".into())),
+            ),
+            // 12th attempt: park forever
+            (Duration::from_secs(86_400), Ok(())),
+        ])));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_task = attempts.clone();
+        let script_task = script.clone();
+
+        let cfg = HostRelayConfig::new(
+            "http://127.0.0.1:1",
+            "dev-a",
+            Arc::new(StaticToken("tok".into())),
+        );
+        let task = tokio::spawn(run_host_relay(
+            cfg,
+            wake_rx,
+            online_rx,
+            zero_jitter,
+            move |_url| {
+                let attempts = attempts_task.clone();
+                let script = script_task.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let (hold, outcome) = script
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or((Duration::from_secs(86_400), Ok(())));
+                    hold_for(hold).await;
+                    outcome
+                }
+            },
+        ));
+
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let expected_waits = [
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(32),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        ];
+        for (idx, wait) in expected_waits.into_iter().enumerate() {
+            let expected_before = idx + 1;
+            tokio::time::advance(wait - Duration::from_millis(1)).await;
+            settle().await;
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                expected_before,
+                "must not fire before wait {wait:?} (step {idx})"
+            );
+            tokio::time::advance(Duration::from_millis(1)).await;
+            settle().await;
+            assert_eq!(
+                attempts.load(Ordering::SeqCst),
+                expected_before + 1,
+                "must fire at wait {wait:?} (step {idx})"
+            );
+        }
+
+        // Attempt 10 runs for HOST_HEALTHY_SESSION (30s) then ends Ok(()),
+        // resetting delay to HOST_REJOIN_MIN (250ms).
+        tokio::time::advance(HOST_HEALTHY_SESSION).await;
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 10);
+        tokio::time::advance(HOST_REJOIN_MIN - Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 10);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            11,
+            "healthy Ok(()) session resets backoff to HOST_REJOIN_MIN"
+        );
+
+        // Attempt 11 runs for HOST_HEALTHY_SESSION (30s) then ends Err,
+        // resetting delay to HOST_REJOIN_MIN (250ms) too.
+        tokio::time::advance(HOST_HEALTHY_SESSION).await;
+        settle().await;
+        tokio::time::advance(HOST_REJOIN_MIN).await;
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            12,
+            "healthy Err session resets backoff to HOST_REJOIN_MIN"
+        );
+
+        task.abort();
+    }
+
+    /// Persistent HTTP 403 ownership refusal escalates up to the 300s cap and
+    /// is not cut short by sibling `online` wakes, while `token_changed` still
+    /// wakes immediately and resets backoff.
+    #[tokio::test(start_paused = true)]
+    async fn http_403_refusal_escalates_to_300s_cap_and_ignores_online_wakes() {
+        let (_wake_tx, wake_rx) = broadcast::channel(4);
+        let (online_tx, online_rx) = broadcast::channel(4);
+        let token = SwitchableToken::new(Some("tok-1"));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_task = attempts.clone();
+
+        let cfg = HostRelayConfig::new("http://127.0.0.1:1", "dev-a", token.clone());
+        let task = tokio::spawn(run_host_relay(
+            cfg,
+            wake_rx,
+            online_rx,
+            zero_jitter,
+            move |_url| {
+                let attempts = attempts_task.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(HostSessionError::Forbidden("403 forbidden".into()))
+                }
+            },
+        ));
+
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        let expected_waits = [
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+            Duration::from_secs(16),
+            Duration::from_secs(32),
+            Duration::from_secs(64),
+            Duration::from_secs(128),
+            Duration::from_secs(256),
+            Duration::from_secs(300),
+        ];
+        for (idx, wait) in expected_waits.into_iter().enumerate() {
+            tokio::time::advance(wait - Duration::from_millis(1)).await;
+            settle().await;
+            assert_eq!(attempts.load(Ordering::SeqCst), idx + 1);
+            tokio::time::advance(Duration::from_millis(1)).await;
+            settle().await;
+            assert_eq!(attempts.load(Ordering::SeqCst), idx + 2);
+        }
+
+        // Now parked in a 300s wait: sibling `online` must NOT wake a 403 wait.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle().await;
+        let before_online = attempts.load(Ordering::SeqCst);
+        let _ = online_tx.send(());
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            before_online,
+            "sibling online wake must not cut short HTTP 403 backoff"
+        );
+
+        // A token refresh wakes immediately and resets backoff to HOST_REJOIN_MIN,
+        // so the next 403 waits 500ms rather than 300s.
+        token.replace("tok-2");
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), before_online + 1);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            before_online + 2,
+            "token_changed resets delay to HOST_REJOIN_MIN"
+        );
+
+        task.abort();
+    }
+
+    /// `online.recv()` wakes immediately to retry WITHOUT resetting earned
+    /// `delay`, whereas `wake.recv()` and `token_changed` both wake immediately
+    /// AND reset `delay = HOST_REJOIN_MIN`.
+    #[tokio::test(start_paused = true)]
+    async fn online_preserves_earned_delay_while_wake_and_token_reset_it() {
+        let (wake_tx, wake_rx) = broadcast::channel(4);
+        let (online_tx, online_rx) = broadcast::channel(4);
+        let token = SwitchableToken::new(Some("tok-1"));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_task = attempts.clone();
+
+        let cfg = HostRelayConfig::new("http://127.0.0.1:1", "dev-a", token.clone());
+        let task = tokio::spawn(run_host_relay(
+            cfg,
+            wake_rx,
+            online_rx,
+            zero_jitter,
+            move |_url| {
+                let attempts = attempts_task.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    Err(HostSessionError::Transport("unreachable".into()))
+                }
+            },
+        ));
+
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        // Walk 500ms -> 1s -> 2s -> now parked in a 4s wait (attempt 4 ran).
+        for wait in [
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        ] {
+            tokio::time::advance(wait).await;
+            settle().await;
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 4);
+
+        // `online` wakes immediately during the 4s wait, WITHOUT resetting delay.
+        tokio::time::advance(Duration::from_millis(100)).await;
+        settle().await;
+        online_tx.send(()).unwrap();
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            5,
+            "online wakes immediately"
+        );
+
+        // Attempt 5 also failed -> delay doubled from earned 4s to 8s (NOT 500ms!).
+        tokio::time::advance(Duration::from_secs(7)).await;
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            5,
+            "online must preserve earned delay so next failure waits 8s"
+        );
+
+        // Now `wake` fires during the 8s wait -> wakes immediately AND resets delay.
+        wake_tx.send(()).unwrap();
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            6,
+            "wake retries immediately"
+        );
+
+        // Attempt 6 failed after reset -> next wait is 500ms (HOST_REJOIN_MIN * 2).
+        tokio::time::advance(Duration::from_millis(499)).await;
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 6);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            7,
+            "wake reset earned delay back to HOST_REJOIN_MIN"
+        );
+
+        // Escalate again (1s, 2s -> parked at 4s), then fire `token_changed`.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        settle().await;
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 9);
+
+        token.replace("tok-2");
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            10,
+            "token_changed wakes immediately"
+        );
+        tokio::time::advance(Duration::from_millis(500)).await;
+        settle().await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            11,
+            "token_changed reset earned delay back to HOST_REJOIN_MIN"
+        );
+
+        task.abort();
+    }
+
+    /// Real local TCP/WS server verifies `host_session` classifies an HTTP 403
+    /// upgrade rejection as `HostSessionError::Forbidden` and a 4409 supersede
+    /// close frame as `Ok(())`.
+    #[tokio::test]
+    async fn real_ws_server_classifies_http_403_as_forbidden_and_4409_close_as_ok() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Connection 1: respond with HTTP 403 Forbidden.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await;
+            s1.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            let _ = s1.shutdown().await;
+
+            // Connection 2: accept WS upgrade and immediately send 4409 Close.
+            let (s2, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(s2).await.unwrap();
+            let _ = ws
+                .send(WsMessage::Close(Some(CloseFrame {
+                    code: CloseCode::Library(4409),
+                    reason: "superseded".into(),
+                })))
+                .await;
+            let _ = ws.close(None).await;
+        });
+
+        let url = format!("ws://{addr}/device/dev-a/ws?role=host&token=tok");
+        let service: Arc<dyn RpcService> = Arc::new(NoopService);
+        let on_nudge: NudgeHandler = Arc::new(|_| {});
+        let trust: Arc<dyn PeerTrust> = Arc::new(NoTrust);
+
+        let first = host_session(&url, &service, &on_nudge, None, None, &trust, "dev-a").await;
+        assert!(
+            matches!(first, Err(HostSessionError::Forbidden(_))),
+            "expected HTTP 403 to map to HostSessionError::Forbidden, got {first:?}"
+        );
+
+        let second = host_session(&url, &service, &on_nudge, None, None, &trust, "dev-a").await;
+        assert!(
+            second.is_ok(),
+            "expected 4409 WS close to return Ok(()), got {second:?}"
+        );
+
+        server.await.unwrap();
     }
 }

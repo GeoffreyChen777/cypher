@@ -139,6 +139,7 @@ impl DocHost {
             checkpointing: Arc::new(AtomicBool::new(false)),
             chat2: Mutex::new(None),
             chat2_pending_local: Mutex::new(Vec::new()),
+            chat2_feed_queued: Arc::new(AtomicUsize::new(0)),
             chat2_local_sub: Mutex::new(None),
             e2e_cipher: Mutex::new(None),
             e2e_stubbed: AtomicBool::new(false),
@@ -234,6 +235,7 @@ impl DocHost {
             self.spawn_chat2_join(edge.clone(), &handle, chat2_cursor);
         }
         self.spawn_worker(chat_task(self.clone(), Arc::downgrade(&handle), changed_rx));
+        self.ensure_idle_sweeper();
         self.evict_over_budget();
         Ok(handle)
     }
@@ -326,6 +328,7 @@ impl DocHost {
             checkpointing: Arc::new(AtomicBool::new(false)),
             chat2: Mutex::new(None),
             chat2_pending_local: Mutex::new(Vec::new()),
+            chat2_feed_queued: Arc::new(AtomicUsize::new(0)),
             chat2_local_sub: Mutex::new(None),
             e2e_cipher: Mutex::new(None),
             e2e_stubbed: AtomicBool::new(false),

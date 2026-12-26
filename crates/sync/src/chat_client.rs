@@ -55,6 +55,9 @@ const HEALTHY_SESSION: Duration = Duration::from_secs(30);
 const ACK_RETRY_BASE: Duration = Duration::from_secs(1);
 /// Quiet-room probe cadence default (matches the registry's fleet math).
 const PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(900);
+/// Minimum protocol-progress silence before a manual/focus `probe()` hint is
+/// honored (matches `DocHost::probe_open_chats`).
+pub(crate) const FOCUS_PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(30);
 /// A checkpoint fetch that hasn't finished by now is treated as a dead link
 /// and the session redials (the fetch itself is Range-resumable, so a retry
 /// picks up where the bytes stopped). Sized for MAX_CHECKPOINT_BYTES over
@@ -81,6 +84,9 @@ const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug)]
 pub struct ChatTuning {
     pub probe_quiet: Duration,
+    /// Minimum protocol-progress silence before a manual/focus `probe()` hint
+    /// sends a `PROBE` frame (default 30s).
+    pub focus_probe_quiet: Duration,
     /// Bound one HTTPS sync cycle so a stalled request cannot wedge the
     /// single-flight gate forever.
     pub http_timeout: Duration,
@@ -99,6 +105,7 @@ impl Default for ChatTuning {
     fn default() -> Self {
         Self {
             probe_quiet: PROBE_QUIET_DEFAULT,
+            focus_probe_quiet: FOCUS_PROBE_QUIET_DEFAULT,
             http_timeout: HTTP_SYNC_TIMEOUT,
             push_ack_deadline: PUSH_ACK_DEADLINE,
             hedge_initial_connect: false,
@@ -921,6 +928,32 @@ impl ChatClient {
         transport: Option<Arc<dyn ChatTransport>>,
         cipher: Option<Arc<RoomCipher>>,
     ) -> Result<Self, SyncError> {
+        Self::connect_with_all_options(
+            connector,
+            sink,
+            fetcher,
+            device_id,
+            initial_cursor,
+            tuning,
+            transport,
+            cipher,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn connect_with_all_options(
+        connector: Arc<dyn BinConnector>,
+        sink: Arc<dyn ChatDocSink>,
+        fetcher: Arc<dyn CheckpointFetcher>,
+        device_id: &str,
+        initial_cursor: u64,
+        tuning: ChatTuning,
+        transport: Option<Arc<dyn ChatTransport>>,
+        cipher: Option<Arc<RoomCipher>>,
+        wake: Option<broadcast::Receiver<()>>,
+    ) -> Result<Self, SyncError> {
         let (events, _) = broadcast::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -990,6 +1023,7 @@ impl ChatClient {
             stalled: false,
             cipher,
             lease,
+            wake,
         };
         let task = tokio::spawn(actor.run(ready_tx));
 
@@ -1132,7 +1166,16 @@ impl ChatClient {
         let _ = self.nudge.try_send(());
     }
 
-    /// Liveness hint: probe the room now (deadline-checked).
+    /// Whether this client has local updates not yet durably acknowledged by
+    /// the room — either queued for push or currently in flight awaiting ACK.
+    pub fn has_pending_pushes(&self) -> bool {
+        let shared = lock(&self.shared);
+        !shared.pending.is_empty() || shared.in_flight.is_some()
+    }
+
+    /// Liveness hint: probe the room if it has been progress-quiet for at least
+    /// `ChatTuning::focus_probe_quiet` (default 30s) and no probe is already
+    /// in flight (deadline-checked).
     pub fn probe(&self) {
         let _ = self.probe.try_send(());
     }

@@ -31,3 +31,5 @@ cypher-trust.workspace = true
 cypher-env.workspace = true
 cypher-doc.workspace = true
 tempfile.workspace = true
+# `start_paused` virtual-clock tests (HostRelay backoff/healthy-session gate).
+tokio = { workspace = true, features = ["test-util"] }
