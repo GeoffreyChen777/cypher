@@ -67,7 +67,7 @@ struct ProgressRing: View {
 
     var body: some View {
         let paused =
-            !moving || reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
+            !moving || reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isPaused == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let phase = !paused ? timeline.date.timeIntervalSinceReferenceDate / Self.period : 0
             Canvas { context, canvas in

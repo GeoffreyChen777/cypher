@@ -878,5 +878,285 @@ final class AdaptiveShellTests: XCTestCase {
 
     func testPanelSettleDelayOutlastsSpringDecelerationTail() {
         XCTAssertGreaterThanOrEqual(TabletGlassPanelStyle.panelSettleDelay, .milliseconds(550))
+        XCTAssertGreaterThanOrEqual(TabletGlassPanelStyle.dockedWidenDelay, .milliseconds(280))
+        XCTAssertLessThan(TabletGlassPanelStyle.dockedWidenDelay, TabletGlassPanelStyle.panelSettleDelay)
+    }
+
+    @MainActor
+    func testDockedCanvasWidthHoldDefersWideningOnCloseAndSnapsOnNarrowResizeOrCancel() async {
+        let hold = DockedCanvasWidthHold()
+
+        // Cold mount (`animateLayout: false`): snaps directly and commits baseline.
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 534, containerWidth: 834, animateLayout: false, reduceMotion: false),
+            .init(width: 534, isWideningSlide: false))
+        hold.commit(targetWidth: 534, containerWidth: 834, animateLayout: false, reduceMotion: false)
+        XCTAssertFalse(hold.hasActiveHold)
+
+        // Frame 0 of docked left close (`534 -> 834` at fixed `834`) must hold `534`
+        // BEFORE `.onChange` calls `commit(...)`.
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
+            .init(width: 534, isWideningSlide: true))
+
+        // Commit starts the deferred widen timer; wait on `releaseGeneration`
+        // directly (no test sleep) until the timer releases the hold in one pass.
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            withObservationTracking {
+                _ = hold.releaseGeneration
+            } onChange: {
+                Task { @MainActor in
+                    continuation.resume()
+                }
+            }
+            hold.commit(
+                targetWidth: 834,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false,
+                widenDelay: .milliseconds(1))
+            XCTAssertTrue(hold.hasActiveHold)
+            XCTAssertEqual(
+                hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
+                .init(width: 534, isWideningSlide: true))
+        }
+        XCTAssertFalse(hold.hasActiveHold)
+        XCTAssertEqual(hold.releaseGeneration, 1)
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
+            .init(width: 834, isWideningSlide: false))
+
+        // Narrowing (opening a docked panel) snaps immediately on frame 0.
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false),
+            .init(width: 534, isWideningSlide: false))
+        hold.commit(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false)
+        XCTAssertFalse(hold.hasActiveHold)
+
+        // Mid-slide re-open cancels the hold immediately with zero extra reflow.
+        hold.commit(
+            targetWidth: 834,
+            containerWidth: 834,
+            animateLayout: true,
+            reduceMotion: false,
+            widenDelay: .seconds(5))
+        XCTAssertTrue(hold.hasActiveHold)
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false),
+            .init(width: 534, isWideningSlide: false))
+        hold.commit(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false)
+        XCTAssertFalse(hold.hasActiveHold)
+
+        // Container resize (rotation / multitasking split) snaps immediately.
+        hold.commit(
+            targetWidth: 834,
+            containerWidth: 834,
+            animateLayout: true,
+            reduceMotion: false,
+            widenDelay: .seconds(5))
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 1_194, containerWidth: 1_194, animateLayout: true, reduceMotion: false),
+            .init(width: 1_194, isWideningSlide: false))
+        hold.commit(targetWidth: 1_194, containerWidth: 1_194, animateLayout: true, reduceMotion: false)
+        XCTAssertFalse(hold.hasActiveHold)
+
+        // Reduce Motion never defers widening.
+        hold.commit(targetWidth: 694, containerWidth: 1_376, animateLayout: true, reduceMotion: false)
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 1_076, containerWidth: 1_376, animateLayout: true, reduceMotion: true),
+            .init(width: 1_076, isWideningSlide: false))
+
+        // Closing a second docked panel in `.threeColumn` while the first hold is
+        // active keeps the narrower `694` width until both closes finish.
+        hold.commit(
+            targetWidth: 994,
+            containerWidth: 1_376,
+            animateLayout: true,
+            reduceMotion: false,
+            widenDelay: .seconds(5))
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 1_376, containerWidth: 1_376, animateLayout: true, reduceMotion: false),
+            .init(width: 694, isWideningSlide: true))
+        hold.commit(
+            targetWidth: 1_376,
+            containerWidth: 1_376,
+            animateLayout: true,
+            reduceMotion: false,
+            widenDelay: .seconds(5))
+        XCTAssertEqual(
+            hold.resolve(targetWidth: 1_376, containerWidth: 1_376, animateLayout: true, reduceMotion: false),
+            .init(width: 694, isWideningSlide: true))
+        hold.cancel()
+    }
+
+    func testTabletShellSlideDirectionsMatchOpenCloseAndTwoColumnSwaps() {
+        // Portrait drawer open vs close.
+        var portrait = AdaptiveShellState(usableWidth: 669)
+        portrait.toggleLeftSidebar()
+        let portraitOpenMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            layout: portrait,
+            hasRightPanelContent: false,
+            hasVerticalRail: true)
+        let portraitOpenDir = TabletShellSlideDirections.resolve(
+            metrics: portraitOpenMetrics, isCanvasWidening: false, leftWasDrawer: false)
+        XCTAssertEqual(portraitOpenDir.left, .opening)
+        XCTAssertEqual(portraitOpenDir.scrim, .opening)
+
+        portrait.closeLeftDrawer()
+        let portraitCloseMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 669, height: 951),
+            layout: portrait,
+            hasRightPanelContent: false,
+            hasVerticalRail: true)
+        let portraitCloseDir = TabletShellSlideDirections.resolve(
+            metrics: portraitCloseMetrics, isCanvasWidening: false, leftWasDrawer: true)
+        XCTAssertEqual(portraitCloseDir.left, .closing)
+        XCTAssertEqual(portraitCloseDir.scrim, .closing)
+
+        // Two-column docked left close vs open.
+        var twoCol = AdaptiveShellState(usableWidth: 834)
+        twoCol.toggleLeftSidebar()
+        let leftCloseMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 834, height: 1_194),
+            layout: twoCol,
+            hasRightPanelContent: false,
+            hasVerticalRail: false)
+        let leftCloseDir = TabletShellSlideDirections.resolve(
+            metrics: leftCloseMetrics, isCanvasWidening: true, leftWasDrawer: false)
+        XCTAssertEqual(leftCloseDir.left, .closing)
+        XCTAssertEqual(leftCloseDir.canvas, .closing)
+
+        twoCol.toggleLeftSidebar()
+        let leftOpenMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 834, height: 1_194),
+            layout: twoCol,
+            hasRightPanelContent: false,
+            hasVerticalRail: false)
+        let leftOpenDir = TabletShellSlideDirections.resolve(
+            metrics: leftOpenMetrics, isCanvasWidening: false, leftWasDrawer: false)
+        XCTAssertEqual(leftOpenDir.left, .opening)
+        XCTAssertEqual(leftOpenDir.canvas, .opening)
+
+        // Two-column right open auto-tucks left: all three layers share `.opening`.
+        twoCol.setRightPanelOpen(true)
+        let rightSwapOpenMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 834, height: 1_194),
+            layout: twoCol,
+            hasRightPanelContent: true,
+            hasVerticalRail: false)
+        let rightSwapOpenDir = TabletShellSlideDirections.resolve(
+            metrics: rightSwapOpenMetrics, isCanvasWidening: false, leftWasDrawer: false)
+        XCTAssertEqual(rightSwapOpenDir.canvas, .opening)
+        XCTAssertEqual(rightSwapOpenDir.left, .opening)
+        XCTAssertEqual(rightSwapOpenDir.right, .opening)
+
+        // Closing a left drawer over an open docked right panel still uses `.closing`.
+        let drawerCloseOverRightDir = TabletShellSlideDirections.resolve(
+            metrics: rightSwapOpenMetrics, isCanvasWidening: false, leftWasDrawer: true)
+        XCTAssertEqual(drawerCloseOverRightDir.left, .closing)
+        XCTAssertEqual(drawerCloseOverRightDir.scrim, .closing)
+
+        // Two-column right close auto-restores left while canvas widens: all three share `.closing`.
+        twoCol.setRightPanelOpen(false)
+        let rightSwapCloseMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 834, height: 1_194),
+            layout: twoCol,
+            hasRightPanelContent: false,
+            hasVerticalRail: false)
+        let rightSwapCloseDir = TabletShellSlideDirections.resolve(
+            metrics: rightSwapCloseMetrics, isCanvasWidening: true, leftWasDrawer: false)
+        XCTAssertEqual(rightSwapCloseDir.canvas, .closing)
+        XCTAssertEqual(rightSwapCloseDir.left, .closing)
+        XCTAssertEqual(rightSwapCloseDir.right, .closing)
+
+        // Three-column left close while right stays docked uses `.closing` on left + canvas.
+        var threeCol = AdaptiveShellState(usableWidth: 1_376, isRightPanelOpen: true)
+        threeCol.toggleLeftSidebar()
+        let threeColLeftCloseMetrics = TabletShellLayoutMetrics.resolve(
+            containerSize: CGSize(width: 1_376, height: 1_032),
+            layout: threeCol,
+            hasRightPanelContent: true,
+            hasVerticalRail: false)
+        let threeColLeftCloseDir = TabletShellSlideDirections.resolve(
+            metrics: threeColLeftCloseMetrics, isCanvasWidening: true, leftWasDrawer: false)
+        XCTAssertEqual(threeColLeftCloseDir.canvas, .closing)
+        XCTAssertEqual(threeColLeftCloseDir.left, .closing)
+    }
+
+    @MainActor
+    func testPanelSpinnerPauseCoordinatorPausesBeforePresentationPublishesAndAvoidsRedundantFlips() {
+        let controller = TabletShellController(usableWidth: 834)
+        let coordinator = PanelSpinnerPauseCoordinator()
+        coordinator.animationsEnabled = true
+
+        var sawPausedBeforePublish = false
+        controller.onWillChangePanelPresentation = { _, next in
+            coordinator.beginSlide(duration: .seconds(5))
+            coordinator.setLeftHidden(next.leftPresentation == .hidden)
+            // Hook must run before `controller.leftPresentation` publishes `.hidden`.
+            sawPausedBeforePublish =
+                controller.leftPresentation == .docked
+                && coordinator.canvas.isPaused
+                && coordinator.left.isPaused
+        }
+
+        controller.toggleLeftSidebar()
+        XCTAssertTrue(sawPausedBeforePublish)
+        XCTAssertEqual(controller.leftPresentation, .hidden)
+        XCTAssertTrue(coordinator.canvas.isPaused)
+        XCTAssertTrue(coordinator.left.isPaused)
+
+        // Ending the slide resumes canvas spinners while hidden left stays paused
+        // with zero spurious observation notifications on `left.isPaused`.
+        let leftNotified = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = coordinator.left.isPaused
+        } onChange: {
+            leftNotified.withLock { $0 = true }
+        }
+
+        coordinator.endSlide()
+        XCTAssertFalse(coordinator.canvas.isPaused)
+        XCTAssertTrue(coordinator.left.isPaused)
+        XCTAssertFalse(leftNotified.withLock { $0 })
+
+        // Re-opening keeps left paused throughout the slide with zero notifications,
+        // then resumes only when the slide ends.
+        controller.toggleLeftSidebar()
+        XCTAssertTrue(coordinator.canvas.isPaused)
+        XCTAssertTrue(coordinator.left.isPaused)
+        XCTAssertFalse(leftNotified.withLock { $0 })
+
+        coordinator.endSlide()
+        XCTAssertFalse(coordinator.canvas.isPaused)
+        XCTAssertFalse(coordinator.left.isPaused)
+        XCTAssertTrue(leftNotified.withLock { $0 })
+    }
+
+    func testCachedTopicDatesAndBotTimePreserveTimezoneFormatting() throws {
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let tokyo = try XCTUnwrap(TimeZone(secondsFromGMT: 9 * 3_600))
+        // 2026-12-26 22:30:00 UTC -> 2026-12-27 07:30:00 JST.
+        let instant: Int64 = 1_798_324_200_000
+        let sameYearNow: Int64 = 1_798_330_000_000
+
+        // Repeated calls across alternating zones must not cross-contaminate cached formatters.
+        for _ in 0..<3 {
+            XCTAssertEqual(TopicDates.card(at: instant, now: sameYearNow, zone: utc), "26 Dec")
+            XCTAssertEqual(TopicDates.card(at: instant, now: sameYearNow, zone: tokyo), "27 Dec")
+            XCTAssertEqual(TopicDates.cardTimes(first: instant, last: instant + 600_000, zone: utc), "22:30–22:40")
+            XCTAssertEqual(TopicDates.cardTimes(first: instant, last: instant + 600_000, zone: tokyo), "07:30–07:40")
+
+            var utcCal = Calendar(identifier: .gregorian)
+            utcCal.timeZone = utc
+            var tokyoCal = Calendar(identifier: .gregorian)
+            tokyoCal.timeZone = tokyo
+            XCTAssertEqual(BotTime.past(instant, now: instant, calendar: utcCal), "Today 22:30")
+            XCTAssertEqual(BotTime.past(instant, now: instant, calendar: tokyoCal), "Today 07:30")
+            let parsed = try XCTUnwrap(Schedule.onceDate("2026-12-26T22:30", calendar: utcCal))
+            XCTAssertEqual(Schedule.onceText(parsed, calendar: utcCal), "2026-12-26T22:30")
+            XCTAssertEqual(Schedule.onceText(parsed, calendar: tokyoCal), "2026-12-27T07:30")
+        }
     }
 }

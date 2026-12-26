@@ -10,6 +10,7 @@
 // `unknown`, as serde's `#[serde(other)]` does.
 
 import Foundation
+import os
 
 enum TopicLimits {
     static let titleMax = 120
@@ -610,39 +611,79 @@ func topicCardDetail(_ segment: BotSegment, decisions: Int, zone: TimeZone = .cu
 }
 
 enum TopicDates {
-    private static func formatter(_ format: String, _ zone: TimeZone) -> DateFormatter {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.timeZone = zone
-        f.dateFormat = format
-        return f
+    private struct FormatterKey: Hashable {
+        let format: String
+        let timeZone: TimeZone
     }
+
+    /// Guarded strictly by `cache`; no `DateFormatter` reference ever escapes
+    /// the lock so concurrent callers never race on ICU formatter state.
+    private struct CacheState: @unchecked Sendable {
+        var formatters: [FormatterKey: DateFormatter] = [:]
+        var calendars: [TimeZone: Calendar] = [:]
+
+        mutating func formatter(_ format: String, _ zone: TimeZone) -> DateFormatter {
+            let key = FormatterKey(format: format, timeZone: zone)
+            if let cached = formatters[key] {
+                return cached
+            }
+            if formatters.count >= 64 {
+                formatters.removeAll(keepingCapacity: true)
+            }
+            let f = DateFormatter()
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = zone
+            f.dateFormat = format
+            formatters[key] = f
+            return f
+        }
+
+        mutating func calendar(_ zone: TimeZone) -> Calendar {
+            if let cached = calendars[zone] {
+                return cached
+            }
+            if calendars.count >= 32 {
+                calendars.removeAll(keepingCapacity: true)
+            }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            calendars[zone] = calendar
+            return calendar
+        }
+    }
+
+    private static let cache = OSAllocatedUnfairLock(initialState: CacheState())
 
     /// "27 Nov 08:40–22:05" within a day, "26–27 Nov" within a month,
     /// "30 Nov – 2 Dec" across months, "27 Nov 08:40" for one time.
     static func span(first: Int64, last: Int64?, zone: TimeZone = .current) -> String {
         let from = Date(timeIntervalSince1970: Double(first) / 1000)
-        let dayTime = formatter("d MMM HH:mm", zone)
-        guard let last, last > first else { return dayTime.string(from: from) }
-        let to = Date(timeIntervalSince1970: Double(last) / 1000)
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
-        if calendar.isDate(from, inSameDayAs: to) {
-            return "\(dayTime.string(from: from))–\(formatter("HH:mm", zone).string(from: to))"
+        return cache.withLock { state in
+            let dayTime = state.formatter("d MMM HH:mm", zone)
+            guard let last, last > first else { return dayTime.string(from: from) }
+            let to = Date(timeIntervalSince1970: Double(last) / 1000)
+            let calendar = state.calendar(zone)
+            if calendar.isDate(from, inSameDayAs: to) {
+                return "\(dayTime.string(from: from))–\(state.formatter("HH:mm", zone).string(from: to))"
+            }
+            let month = state.formatter("yyyy-MM", zone)
+            if month.string(from: from) == month.string(from: to) {
+                let startDay = state.formatter("d", zone).string(from: from)
+                let endDayMonth = state.formatter("d MMM", zone).string(from: to)
+                return "\(startDay)–\(endDayMonth)"
+            }
+            let day = state.formatter("d MMM", zone)
+            return "\(day.string(from: from)) – \(day.string(from: to))"
         }
-        let month = formatter("yyyy-MM", zone)
-        if month.string(from: from) == month.string(from: to) {
-            return "\(formatter("d", zone).string(from: from))–\(formatter("d MMM", zone).string(from: to))"
-        }
-        let day = formatter("d MMM", zone)
-        return "\(day.string(from: from)) – \(day.string(from: to))"
     }
 
     /// "New topic · Thu 28 Nov, 09:12".
     static func divider(at: Int64, zone: TimeZone = .current) -> String {
         guard at > 0 else { return "New topic" }
         let date = Date(timeIntervalSince1970: Double(at) / 1000)
-        return "New topic · \(formatter("EEE d MMM, HH:mm", zone).string(from: date))"
+        return cache.withLock { state in
+            "New topic · \(state.formatter("EEE d MMM, HH:mm", zone).string(from: date))"
+        }
     }
 
     /// This phone's clock, epoch ms: what a card's date is read against.
@@ -655,9 +696,12 @@ enum TopicDates {
     static func card(at: Int64, now: Int64, zone: TimeZone = .current) -> String {
         guard at > 0 else { return "" }
         let date = Date(timeIntervalSince1970: Double(at) / 1000)
-        let year = formatter("yyyy", zone)
-        let thisYear = year.string(from: Date(timeIntervalSince1970: Double(now) / 1000))
-        return formatter(year.string(from: date) == thisYear ? "d MMM" : "d MMM yyyy", zone).string(from: date)
+        let nowDate = Date(timeIntervalSince1970: Double(now) / 1000)
+        return cache.withLock { state in
+            let year = state.formatter("yyyy", zone)
+            let sameYear = year.string(from: date) == year.string(from: nowDate)
+            return state.formatter(sameYear ? "d MMM" : "d MMM yyyy", zone).string(from: date)
+        }
     }
 
     /// A card's times, in `zone`: "23:20–23:40" within a local day, one time
@@ -666,13 +710,20 @@ enum TopicDates {
     static func cardTimes(first: Int64?, last: Int64?, zone: TimeZone = .current) -> String {
         guard let first, first > 0 else { return "" }
         let from = Date(timeIntervalSince1970: Double(first) / 1000)
-        let clock = formatter("HH:mm", zone)
-        guard let last, last > first else { return clock.string(from: from) }
+        guard let last, last > first else {
+            return cache.withLock { state in
+                state.formatter("HH:mm", zone).string(from: from)
+            }
+        }
         let to = Date(timeIntervalSince1970: Double(last) / 1000)
-        var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = zone
-        if calendar.isDate(from, inSameDayAs: to) {
+        let sameDayResult: String? = cache.withLock { state in
+            let calendar = state.calendar(zone)
+            guard calendar.isDate(from, inSameDayAs: to) else { return nil }
+            let clock = state.formatter("HH:mm", zone)
             return "\(clock.string(from: from))–\(clock.string(from: to))"
+        }
+        if let sameDayResult {
+            return sameDayResult
         }
         return span(first: first, last: last, zone: zone)
     }

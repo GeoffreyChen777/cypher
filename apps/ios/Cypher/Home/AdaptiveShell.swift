@@ -480,6 +480,11 @@ final class TabletShellController {
     /// needed when regular sessions, projects, or other workspaces are opened
     /// from links or the right panel).
     @ObservationIgnored var onOpenRoute: ((Route) -> Void)?
+    /// Notified synchronously just before a panel presentation change commits,
+    /// allowing `TabletShellView` to pause decorative spinners before frame 0
+    /// renders instead of waiting for `.onChange`.
+    @ObservationIgnored var onWillChangePanelPresentation:
+        ((_ old: AdaptiveShellState, _ next: AdaptiveShellState) -> Void)?
 
     init(usableWidth: CGFloat = 0) {
         let initial = AdaptiveShellState(usableWidth: usableWidth)
@@ -661,6 +666,12 @@ final class TabletShellController {
         var next = _state
         body(&next)
         guard next != _state else { return }
+        let old = _state
+        if old.leftPresentation != next.leftPresentation
+            || old.rightPresentation != next.rightPresentation
+        {
+            onWillChangePanelPresentation?(old, next)
+        }
         _state = next
         if tier != next.tier { tier = next.tier }
         if isRightPanelOpen != next.isRightPanelOpen { isRightPanelOpen = next.isRightPanelOpen }

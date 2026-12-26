@@ -4,14 +4,19 @@
 // iOS Liquid Glass rounded cards without mechanical divider walls.
 //
 // Performance design:
-// - The center canvas snaps directly to its resting width in one layout pass
-//   and glides horizontally via an isolated, CoreAnimation-backed `.offset(x:)`
-//   transform (zero custom `GeometryEffect` display-link ticks and zero
-//   per-frame TextKit relayout storms across 20 intermediate widths).
+// - Opening a docked panel narrows the center canvas in one layout pass on
+//   frame 0 and glides it horizontally via an isolated, CoreAnimation-backed
+//   `.offset(x:)` transform (zero custom `GeometryEffect` display-link ticks
+//   and zero per-frame TextKit relayout storms across 20 intermediate widths).
+// - Closing a docked panel mirrors that invariant: the narrower pre-close
+//   canvas width is held through the entire close slide so frame 0 never
+//   clips off the trailing edge or triggers synchronous `LazyVStack` / TextKit
+//   widening reflow mid-slide, then snaps cleanly to full width once the slide
+//   clears (`dockedWidenDelay`).
 // - Both the left sidebar and right detail panel stay persistently mounted and
 //   slide off-edge via CoreAnimation-backed GPU transforms (culling opacity
-//   once the spring fully settles) so toggling panels never tears down or
-//   rebuilds sidebar lists or `BotBoard`'s `UINavigationController`.
+//   once settled) so toggling panels never tears down or rebuilds sidebar
+//   lists or `BotBoard`'s `UINavigationController`.
 // - Full-height side panels render as lightweight elevated rounded cards
 //   (pre-baked 1x `SidebarAmbientBackdrop` + frost wash on the left, clean
 //   elevated surface on the right, hairline rim, and analytic shape shadow)
@@ -23,14 +28,285 @@ import SwiftUI
     import UIKit
 #endif
 
-/// Shared observable gate owned by `TabletShellView` so active panel slides
-/// pause decorative 30fps `TimelineView` spinners directly at the leaf spinner
-/// views without invalidating `TabletShellView.body` or propagating environment
-/// diffs through the canvas and side panels on frame 1.
+/// Per-zone observable gate owned by `TabletShellView` so hidden panels and
+/// active panel slides pause decorative 30fps `TimelineView` spinners directly
+/// at the leaf spinner views without invalidating `TabletShellView.body` or
+/// propagating `EnvironmentValues` diffs through the canvas and side panels on
+/// frame 0.
 @MainActor
 @Observable
 final class PanelSpinnerPauseGate {
-    var isSliding = false
+    @ObservationIgnored private var _isSliding = false
+    @ObservationIgnored private var _isZoneHidden = false
+    /// Single observed flag so leaf spinners only re-evaluate when the
+    /// effective paused state actually flips.
+    private(set) var isPaused = false
+
+    var isSliding: Bool {
+        get { _isSliding }
+        set {
+            guard _isSliding != newValue else { return }
+            _isSliding = newValue
+            syncPaused()
+        }
+    }
+
+    var isZoneHidden: Bool {
+        get { _isZoneHidden }
+        set {
+            guard _isZoneHidden != newValue else { return }
+            _isZoneHidden = newValue
+            syncPaused()
+        }
+    }
+
+    private func syncPaused() {
+        let next = _isSliding || _isZoneHidden
+        if isPaused != next {
+            isPaused = next
+        }
+    }
+}
+
+/// Coordinates per-zone `PanelSpinnerPauseGate` instances (canvas, left
+/// sidebar, right detail panel) and the active-slide pause timer so panel
+/// toggles pause spinners synchronously before frame 0 with zero environment
+/// diffs across zone subtrees.
+@MainActor
+final class PanelSpinnerPauseCoordinator {
+    let canvas = PanelSpinnerPauseGate()
+    let left = PanelSpinnerPauseGate()
+    let right = PanelSpinnerPauseGate()
+    var animationsEnabled = false
+
+    private var slidePauseTask: Task<Void, Never>?
+
+    func beginSlide(duration: Duration = TabletGlassPanelStyle.panelSettleDelay) {
+        guard animationsEnabled else { return }
+        slidePauseTask?.cancel()
+        canvas.isSliding = true
+        left.isSliding = true
+        right.isSliding = true
+        slidePauseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: duration)
+            guard !Task.isCancelled, let self else { return }
+            self.endSlide()
+        }
+    }
+
+    func endSlide() {
+        slidePauseTask?.cancel()
+        slidePauseTask = nil
+        canvas.isSliding = false
+        left.isSliding = false
+        right.isSliding = false
+    }
+
+    func setLeftHidden(_ hidden: Bool) {
+        left.isZoneHidden = hidden
+    }
+
+    func setRightHidden(_ hidden: Bool) {
+        right.isZoneHidden = hidden
+    }
+}
+
+/// Direction of a panel transition, selecting the tuned open spring vs close
+/// cubic-bezier timing curve.
+enum PanelSlideDirection: Equatable, Sendable {
+    case opening
+    case closing
+
+    var animation: Animation {
+        switch self {
+        case .opening: TabletGlassPanelStyle.panelOpenAnimation
+        case .closing: TabletGlassPanelStyle.panelCloseAnimation
+        }
+    }
+}
+
+/// Per-layer curve selection so panels, scrim, and docked center canvas stay
+/// in exact lockstep across single toggles and `.twoColumn` panel swaps.
+struct TabletShellSlideDirections: Equatable, Sendable {
+    let canvas: PanelSlideDirection
+    let left: PanelSlideDirection
+    let right: PanelSlideDirection
+    let scrim: PanelSlideDirection
+
+    static func resolve(
+        metrics: TabletShellLayoutMetrics,
+        isCanvasWidening: Bool,
+        leftWasDrawer: Bool
+    ) -> TabletShellSlideDirections {
+        let canvas: PanelSlideDirection = isCanvasWidening ? .closing : .opening
+        let left: PanelSlideDirection
+        if metrics.isLeftVisible {
+            // In `.twoColumn`, closing the right panel auto-restores the docked
+            // left sidebar while the canvas widens; match the closing curve so
+            // all three layers move in lockstep.
+            left = (metrics.isLeftDocked && isCanvasWidening) ? .closing : .opening
+        } else {
+            // In `.twoColumn`, opening the right panel auto-tucks the docked
+            // left sidebar while the canvas narrows; match the opening curve so
+            // the retreating sidebar never collides with the gliding canvas.
+            let isAutoTuck = metrics.isRightDocked && !leftWasDrawer && !isCanvasWidening
+            left = isAutoTuck ? .opening : .closing
+        }
+        let right: PanelSlideDirection = metrics.isRightVisible ? .opening : .closing
+        let scrim: PanelSlideDirection = metrics.showsScrim ? .opening : .closing
+        return TabletShellSlideDirections(canvas: canvas, left: left, right: right, scrim: scrim)
+    }
+}
+
+/// Holds the narrower pre-close canvas width on frame 0 and throughout a
+/// docked panel close slide so the canvas never clips past the trailing edge
+/// or triggers mid-slide TextKit/`LazyVStack` widening reflow, then releases
+/// to the full target width in one non-animated pass once `dockedWidenDelay`
+/// elapses.
+@MainActor
+@Observable
+final class DockedCanvasWidthHold {
+    struct Resolution: Equatable, Sendable {
+        let width: CGFloat
+        let isWideningSlide: Bool
+    }
+
+    /// Incremented only when the deferred widen timer expires, invalidating
+    /// `TabletShellView.body` without ever mutating observable state during
+    /// view evaluation.
+    private(set) var releaseGeneration = 0
+
+    @ObservationIgnored private var committedContainerWidth: CGFloat = 0
+    @ObservationIgnored private var committedTargetWidth: CGFloat = 0
+    @ObservationIgnored private var activeHeldWidth: CGFloat?
+    @ObservationIgnored private var activeHoldContainerWidth: CGFloat = 0
+    @ObservationIgnored private var activeHoldTargetWidth: CGFloat = 0
+    @ObservationIgnored private var releaseTask: Task<Void, Never>?
+
+    var hasActiveHold: Bool { activeHeldWidth != nil }
+
+    /// Pure read safe to call inside `View.body` on frame 0 before `.onChange`
+    /// commits. Never mutates observable properties.
+    func resolve(
+        targetWidth: CGFloat,
+        containerWidth: CGFloat,
+        animateLayout: Bool,
+        reduceMotion: Bool
+    ) -> Resolution {
+        _ = releaseGeneration
+        guard animateLayout, !reduceMotion, targetWidth > 0, containerWidth > 0 else {
+            return Resolution(width: targetWidth, isWideningSlide: false)
+        }
+        // Keep holding across body passes while a widening slide is in flight
+        // (including if a second docked panel starts closing before the first
+        // widen timer fires).
+        if let held = activeHeldWidth,
+            abs(containerWidth - activeHoldContainerWidth) <= 0.5,
+            targetWidth > held + 0.5,
+            targetWidth >= activeHoldTargetWidth - 0.5
+        {
+            return Resolution(width: held, isWideningSlide: true)
+        }
+        // Frame 0 of a newly initiated docked close, before `.onChange` runs.
+        if Self.shouldHoldPreviousWidth(
+            previousTargetWidth: committedTargetWidth,
+            nextTargetWidth: targetWidth,
+            previousContainerWidth: committedContainerWidth,
+            nextContainerWidth: containerWidth,
+            animateLayout: animateLayout,
+            reduceMotion: reduceMotion)
+        {
+            return Resolution(width: committedTargetWidth, isWideningSlide: true)
+        }
+        return Resolution(width: targetWidth, isWideningSlide: false)
+    }
+
+    /// Commits geometry updates from `.onChange` after frame 0 and schedules
+    /// or cancels the deferred widen timer.
+    func commit(
+        targetWidth: CGFloat,
+        containerWidth: CGFloat,
+        animateLayout: Bool,
+        reduceMotion: Bool,
+        widenDelay: Duration = TabletGlassPanelStyle.dockedWidenDelay
+    ) {
+        let shouldHold = Self.shouldHoldPreviousWidth(
+            previousTargetWidth: committedTargetWidth,
+            nextTargetWidth: targetWidth,
+            previousContainerWidth: committedContainerWidth,
+            nextContainerWidth: containerWidth,
+            animateLayout: animateLayout,
+            reduceMotion: reduceMotion)
+
+        if shouldHold {
+            let held: CGFloat
+            if let existing = activeHeldWidth,
+                abs(containerWidth - activeHoldContainerWidth) <= 0.5,
+                existing < committedTargetWidth
+            {
+                held = existing
+            } else {
+                held = committedTargetWidth
+            }
+            activeHeldWidth = held
+            activeHoldContainerWidth = containerWidth
+            activeHoldTargetWidth = targetWidth
+            committedTargetWidth = targetWidth
+            committedContainerWidth = containerWidth
+            scheduleRelease(after: widenDelay)
+            return
+        }
+
+        let containerChanged = abs(containerWidth - activeHoldContainerWidth) > 0.5
+        let targetChanged = abs(targetWidth - activeHoldTargetWidth) > 0.5
+        if activeHeldWidth != nil,
+            !animateLayout || reduceMotion || containerChanged || targetChanged
+        {
+            releaseTask?.cancel()
+            releaseTask = nil
+            activeHeldWidth = nil
+            activeHoldContainerWidth = 0
+            activeHoldTargetWidth = 0
+        }
+        committedTargetWidth = targetWidth
+        committedContainerWidth = containerWidth
+    }
+
+    func cancel() {
+        releaseTask?.cancel()
+        releaseTask = nil
+        activeHeldWidth = nil
+        activeHoldContainerWidth = 0
+        activeHoldTargetWidth = 0
+    }
+
+    private func scheduleRelease(after delay: Duration) {
+        releaseTask?.cancel()
+        releaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            self.releaseTask = nil
+            guard self.activeHeldWidth != nil else { return }
+            self.activeHeldWidth = nil
+            self.activeHoldContainerWidth = 0
+            self.activeHoldTargetWidth = 0
+            self.releaseGeneration &+= 1
+        }
+    }
+
+    static func shouldHoldPreviousWidth(
+        previousTargetWidth: CGFloat,
+        nextTargetWidth: CGFloat,
+        previousContainerWidth: CGFloat,
+        nextContainerWidth: CGFloat,
+        animateLayout: Bool,
+        reduceMotion: Bool
+    ) -> Bool {
+        guard animateLayout, !reduceMotion else { return false }
+        guard previousTargetWidth > 0, previousContainerWidth > 0 else { return false }
+        guard abs(nextContainerWidth - previousContainerWidth) <= 0.5 else { return false }
+        return nextTargetWidth > previousTargetWidth + 0.5
+    }
 }
 
 extension EnvironmentValues {
@@ -71,14 +347,24 @@ enum TabletGlassPanelStyle {
     /// Slightly wider gap beside the Duo hinge crease when the right panel opens.
     static let duoRightCanvasGap: CGFloat = 6
 
-    /// Critically damped spring curve scoped strictly to GPU panel slide
-    /// transforms and scrim fade (zero overshoot so sliding panels never cross
-    /// into horizontal safe areas or vibrate at rest).
-    static let panelAnimation: Animation = .smooth(duration: 0.26, extraBounce: 0)
+    /// Critically damped spring curve for opening panels (zero overshoot; fast
+    /// offscreen acceleration followed by a long gentle on-screen deceleration).
+    static let panelOpenAnimation: Animation = .smooth(duration: 0.26, extraBounce: 0)
+    /// Alias preserved for callers and tests referencing the base open curve.
+    static let panelAnimation: Animation = panelOpenAnimation
+    /// Symmetric cubic-bezier curve for closing panels, closing scrim, and
+    /// closing docked-canvas glides. Starts smoothly from rest instead of a
+    /// spring's immediate velocity burst (which whipped panels offscreen in
+    /// ~108ms) and completes cleanly at 280ms with no offscreen tail.
+    static let panelCloseAnimation: Animation = .timingCurve(0.32, 0.0, 0.28, 1.0, duration: 0.28)
+    /// Delay after a docked close starts before widening the held narrower
+    /// canvas to its resting width (clears the 280ms `panelCloseAnimation`
+    /// with a 20ms margin so widening never competes with the slide).
+    static let dockedWidenDelay: Duration = .milliseconds(300)
     /// Settling margin before culling offscreen panel opacity or releasing
-    /// transient right-panel sessions after a `panelAnimation` slide finishes.
-    /// Exceeds `.smooth(duration: 0.26, extraBounce: 0)`'s ~500ms deceleration
-    /// tail so hidden culling never fires mid-slide.
+    /// transient right-panel sessions after a `panelOpenAnimation` slide
+    /// finishes. Exceeds `.smooth(duration: 0.26, extraBounce: 0)`'s ~500ms
+    /// deceleration tail so hidden culling never fires mid-slide.
     static let panelSettleDelay: Duration = .milliseconds(600)
 
     /// Resolves the Right Detail Panel width for `tier`, aligning to the Duo
@@ -597,13 +883,23 @@ struct TabletShellView<
     @State private var leftWasDrawer = false
     @State private var rightWasDrawer = false
     @State private var rightSettleTask: Task<Void, Never>?
-    /// Pauses decorative 30fps spinners across the shell during active panel
-    /// slides directly at leaf spinner views (zero `TabletShellView.body` pass).
-    @State private var spinnerPauseGate = PanelSpinnerPauseGate()
-    @State private var slidePauseTask: Task<Void, Never>?
+    /// Per-zone spinner pause gates (canvas, left sidebar, right panel) paused
+    /// synchronously before frame 0 on panel toggles without propagating
+    /// `EnvironmentValues` diffs into child trees.
+    @State private var spinnerCoordinator = PanelSpinnerPauseCoordinator()
+    /// Holds the pre-close narrower canvas width during docked close slides
+    /// so frame 0 never clips or triggers mid-slide widening reflow.
+    @State private var canvasWidthHold = DockedCanvasWidthHold()
 
-    private var panelAnimation: Animation? {
-        animateLayout && !reduceMotion ? TabletGlassPanelStyle.panelAnimation : nil
+    private struct CanvasGeometryKey: Equatable {
+        let targetWidth: CGFloat
+        let containerWidth: CGFloat
+        let animateLayout: Bool
+        let reduceMotion: Bool
+    }
+
+    private func animation(for direction: PanelSlideDirection) -> Animation? {
+        animateLayout && !reduceMotion ? direction.animation : nil
     }
 
     var body: some View {
@@ -629,18 +925,35 @@ struct TabletShellView<
             let displayedRightInspector = metrics.isRightVisible ? activeInspector : cachedRightInspector
             let hasRenderedRightContent = displayedRightTarget != nil || displayedRightInspector != nil
 
+            let railClearance = metrics.railClearance(hasVerticalRail: hasVerticalRail)
+            let targetCanvasFrameWidth = max(0, metrics.canvasWidth - railClearance)
+            let canvasResolution = canvasWidthHold.resolve(
+                targetWidth: targetCanvasFrameWidth,
+                containerWidth: metrics.containerWidth,
+                animateLayout: animateLayout,
+                reduceMotion: reduceMotion)
+            let canvasFrameWidth = canvasResolution.width
+            let canvasSlideOffset = metrics.canvasCenterShift - railClearance / 2
+            let slideDirections = TabletShellSlideDirections.resolve(
+                metrics: metrics,
+                isCanvasWidening: canvasResolution.isWideningSlide,
+                leftWasDrawer: leftWasDrawer)
+            let canvasGeometryKey = CanvasGeometryKey(
+                targetWidth: targetCanvasFrameWidth,
+                containerWidth: metrics.containerWidth,
+                animateLayout: animateLayout,
+                reduceMotion: reduceMotion)
+
             ZStack(alignment: .topLeading) {
-                // Layer 0: Center canvas. Width snaps ONCE per docked panel
-                // toggle (zero per-frame TextKit reflow) inside a fixed
-                // `containerWidth` `.geometryGroup()` box so ONLY the
-                // center-shift `.offset(x:)` animates (no double origin +
-                // offset shift). Horizontal container safe areas are already
-                // cleared by `TabletShellView` so sliding never triggers Duo's
-                // 84pt trailing Vertical Bar safe-area bounce.
-                let railClearance = metrics.railClearance(hasVerticalRail: hasVerticalRail)
-                let canvasFrameWidth = max(0, metrics.canvasWidth - railClearance)
-                let canvasSlideOffset = metrics.canvasCenterShift - railClearance / 2
-                IsolatedHorizontalSlide(offsetX: canvasSlideOffset, animation: panelAnimation) {
+                // Layer 0: Center canvas. Opening a docked panel narrows once
+                // on frame 0; closing holds the narrower width through the
+                // slide and widens once after `dockedWidenDelay` so the canvas
+                // stays strictly inside `containerWidth` with zero mid-slide
+                // TextKit/`LazyVStack` reflow.
+                IsolatedHorizontalSlide(
+                    offsetX: canvasSlideOffset,
+                    animation: animation(for: slideDirections.canvas)
+                ) {
                     canvas
                         .frame(width: canvasFrameWidth, height: metrics.containerHeight)
                         .clipped()
@@ -649,6 +962,7 @@ struct TabletShellView<
                 }
                 .frame(width: metrics.containerWidth, height: metrics.containerHeight, alignment: .topLeading)
                 .clipped()
+                .environment(\.panelSpinnerPauseGate, spinnerCoordinator.canvas)
                 .zIndex(0)
 
                 // Layer 2: Scrim behind open drawers (pure GPU opacity fade).
@@ -664,12 +978,15 @@ struct TabletShellView<
                     .accessibilityIdentifier("shell-scrim")
                     .accessibilityHidden(!metrics.showsScrim)
                     .opacity(metrics.showsScrim ? 1 : 0)
-                    .animation(panelAnimation, value: metrics.showsScrim)
+                    .animation(animation(for: slideDirections.scrim), value: metrics.showsScrim)
                     .zIndex(2)
 
                 // Layer 1 (docked) or 3 (drawer): Single persistent Left Sidebar.
                 // Never destroyed/recreated on toggle; glides via GPU transform only.
-                IsolatedHorizontalSlide(offsetX: metrics.leftOffsetX, animation: panelAnimation) {
+                IsolatedHorizontalSlide(
+                    offsetX: metrics.leftOffsetX,
+                    animation: animation(for: slideDirections.left)
+                ) {
                     leftSidebar(width: metrics.leftWidth)
                         .padding(.top, inset)
                         .padding(.bottom, inset)
@@ -677,7 +994,7 @@ struct TabletShellView<
                         .ignoresSafeArea(.container, edges: .horizontal)
                         .allowsHitTesting(metrics.isLeftVisible)
                         .accessibilityHidden(!metrics.isLeftVisible)
-                        .environment(\.pauseSpinnerAnimations, !metrics.isLeftVisible)
+                        .environment(\.panelSpinnerPauseGate, spinnerCoordinator.left)
                         .opacity(leftHiddenSettled && !metrics.isLeftVisible ? 0 : 1)
                 }
                 .zIndex(leftAboveScrim ? 3 : 1)
@@ -690,7 +1007,10 @@ struct TabletShellView<
                 ZStack(alignment: .trailing) {
                     Color.clear
                         .allowsHitTesting(false)
-                    IsolatedHorizontalSlide(offsetX: metrics.rightOffsetX, animation: panelAnimation) {
+                    IsolatedHorizontalSlide(
+                        offsetX: metrics.rightOffsetX,
+                        animation: animation(for: slideDirections.right)
+                    ) {
                         Group {
                             if hasRenderedRightContent {
                                 rightPanelContainer(
@@ -712,7 +1032,7 @@ struct TabletShellView<
                         .allowsHitTesting(metrics.isRightVisible)
                         .accessibilityHidden(!metrics.isRightVisible)
                         .environment(\.rightPanelInteractive, metrics.isRightVisible)
-                        .environment(\.pauseSpinnerAnimations, !metrics.isRightVisible)
+                        .environment(\.panelSpinnerPauseGate, spinnerCoordinator.right)
                         .opacity(rightHiddenSettled && !metrics.isRightVisible ? 0 : 1)
                     }
                 }
@@ -723,6 +1043,13 @@ struct TabletShellView<
                 .zIndex(rightAboveScrim ? 3 : 1)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .onChange(of: canvasGeometryKey, initial: true) { _, next in
+                canvasWidthHold.commit(
+                    targetWidth: next.targetWidth,
+                    containerWidth: next.containerWidth,
+                    animateLayout: next.animateLayout,
+                    reduceMotion: next.reduceMotion)
+            }
             .onChange(of: layout.leftPresentation, initial: true) { old, next in
                 handleLeftPresentationChange(from: old, to: next)
             }
@@ -752,39 +1079,47 @@ struct TabletShellView<
         .background(Theme.bg.ignoresSafeArea())
         // Shell chrome already cleared outer occlusions so children do not double-pad.
         .environment(\.duoOcclusionInsets, .zero)
-        .environment(\.panelSpinnerPauseGate, spinnerPauseGate)
         .background {
             concentricRadiusProbe
+        }
+        .onAppear {
+            wirePreTransitionPauseHook()
+        }
+        .onChange(of: reduceMotion, initial: true) { _, next in
+            spinnerCoordinator.animationsEnabled = animateLayout && !next
         }
         .task {
             await Task.yield()
             animateLayout = true
+            spinnerCoordinator.animationsEnabled = !reduceMotion
         }
         .onDisappear {
+            shell.onWillChangePanelPresentation = nil
             leftSettleTask?.cancel()
             rightSettleTask?.cancel()
-            slidePauseTask?.cancel()
+            spinnerCoordinator.endSlide()
+            canvasWidthHold.cancel()
         }
     }
 
-    private func markPanelSlideActive() {
-        guard animateLayout, !reduceMotion else { return }
-        slidePauseTask?.cancel()
-        if !spinnerPauseGate.isSliding {
-            spinnerPauseGate.isSliding = true
-        }
-        slidePauseTask = Task { @MainActor in
-            try? await Task.sleep(for: TabletGlassPanelStyle.panelSettleDelay)
-            guard !Task.isCancelled else { return }
-            spinnerPauseGate.isSliding = false
+    private func wirePreTransitionPauseHook() {
+        let coordinator = spinnerCoordinator
+        shell.onWillChangePanelPresentation = { [weak coordinator] _, next in
+            guard let coordinator else { return }
+            coordinator.beginSlide()
+            coordinator.setLeftHidden(next.leftPresentation == .hidden)
+            if next.rightPresentation == .hidden {
+                coordinator.setRightHidden(true)
+            }
         }
     }
 
     private func handleLeftPresentationChange(
         from old: ShellPanelPresentation, to next: ShellPanelPresentation
     ) {
+        spinnerCoordinator.setLeftHidden(next == .hidden)
         if old != next {
-            markPanelSlideActive()
+            spinnerCoordinator.beginSlide()
         }
         leftSettleTask?.cancel()
         if next != .hidden {
@@ -809,8 +1144,9 @@ struct TabletShellView<
     private func handleRightPresentationChange(
         from old: ShellPanelPresentation, to next: ShellPanelPresentation
     ) {
+        spinnerCoordinator.setRightHidden(next == .hidden)
         if old != next {
-            markPanelSlideActive()
+            spinnerCoordinator.beginSlide()
         }
         rightSettleTask?.cancel()
         if next != .hidden {
