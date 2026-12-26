@@ -10,13 +10,13 @@ import XCTest
 /// partway (`hold`) until the test finishes it, or drop the connection.
 final class CheckpointStub: URLProtocol, @unchecked Sendable {
     enum Reply {
-        /// Status, body, and what follows the body: finish, drop, or wait for `finish()`.
+        /// Status, body, and what follows the body: finish, or hold until `send`/`finish`/`drop`.
         case body(status: Int, data: Data, end: End)
         /// The connection fails before any response.
         case fail
     }
 
-    enum End { case finish, drop, hold }
+    enum End { case finish, hold }
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var replies: [Reply] = []
@@ -109,12 +109,15 @@ final class CheckpointStub: URLProtocol, @unchecked Sendable {
         client?.urlProtocol(self, didLoad: data)
         switch end {
         case .finish: client?.urlProtocolDidFinishLoading(self)
-        case .drop: client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
         case .hold: Self.lock.withLock { Self.held = self }
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        Self.lock.withLock {
+            if Self.held === self { Self.held = nil }
+        }
+    }
 }
 
 @MainActor
@@ -187,10 +190,16 @@ final class ChatRoomCatchUpTests: XCTestCase {
         ChatWire.encode(ChatFrameType.row, header: ["seq": seq, "device": "mac", "batchId": "b\(seq)"])
     }
 
-    private func socket(_ index: Int) async -> FakeWebSocket {
-        await eventually("socket \(index) never opened") { transport.sockets.count > index }
-        let socket = transport.sockets[index]
-        await eventually("no hello on socket \(index)") { !self.frames(socket, ChatFrameType.hello).isEmpty }
+    private func socket(
+        _ index: Int, file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> FakeWebSocket {
+        try await waitUntil("socket \(index) never opened", file: file, line: line) {
+            transport.sockets.count > index
+        }
+        let socket = try transport.socket(at: index, file: file, line: line)
+        try await waitUntil("no hello on socket \(index)", file: file, line: line) {
+            !self.frames(socket, ChatFrameType.hello).isEmpty
+        }
         return socket
     }
 
@@ -234,16 +243,16 @@ final class ChatRoomCatchUpTests: XCTestCase {
         XCTAssertEqual(doc.cursor, 0, "a stopped client's ACK moved the next room's cursor")
     }
 
-    func testABackfillThatKeepsDrainingOutlivesTheDeadline() async {
+    func testABackfillThatKeepsDrainingOutlivesTheDeadline() async throws {
         doc.contains = true
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state(checkpointSize: 0)))
         _ = await rowsReqAfter(first)
         // 150 seconds of rows, one every 10: past 120s in total, never 120s quiet.
         for seq in 1...15 {
             first.deliver(.data(row(UInt64(seq))))
-            await settle()
+            await eventually("row \(seq) never applied") { self.doc.cursor == UInt64(seq) }
             for _ in 0..<10 { await tick(clock) }
         }
         XCTAssertNil(first.closeCode, "a backfill still landing rows was redialed")
@@ -254,10 +263,10 @@ final class ChatRoomCatchUpTests: XCTestCase {
         XCTAssertEqual(log.events.suffix(2), ["catchingUp(false)", "connected"])
     }
 
-    func testABackfillWithNoProgressRedials() async {
+    func testABackfillWithNoProgressRedials() async throws {
         doc.contains = true
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state(checkpointSize: 0)))
         _ = await rowsReqAfter(first)
         // Pongs keep the socket's lease; nothing moves the catch-up along.
@@ -271,41 +280,46 @@ final class ChatRoomCatchUpTests: XCTestCase {
         await eventually { self.log.events.contains("catchingUp(false)") }
     }
 
-    func testAnHonestCursorSkipsTheAmnestyRefetch() async {
+    func testAnHonestCursorSkipsTheAmnestyRefetch() async throws {
         doc.cursor = 50
         doc.honest = true
         doc.contains = true
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state()))
         let after = await rowsReqAfter(first)
         XCTAssertEqual(after, 50, "only the rows after the honest cursor")
     }
 
-    func testAnUnvouchedCursorIsClampedToTheCheckpoint() async {
+    func testAnUnvouchedCursorIsClampedToTheCheckpoint() async throws {
         doc.cursor = 50
         doc.contains = true
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state()))
         let after = await rowsReqAfter(first)
         XCTAssertEqual(after, 10, "every row since the checkpoint, once")
     }
 
-    func testASlowCheckpointDownloadKeepsItsSocket() async {
+    func testASlowCheckpointDownloadKeepsItsSocket() async throws {
         let bytes = Self.checkpoint
         CheckpointStub.reset([.body(status: 200, data: bytes.prefix(1000), end: .hold)])
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state()))
-        await eventually("no checkpoint request") { CheckpointStub.holding }
+        await eventually("initial checkpoint bytes never buffered") {
+            CheckpointStub.holding && self.client.checkpointBytesReceived >= 1000
+        }
         // 500 bytes every 10 seconds: 180 seconds for the rest, and the
         // socket's own frames unread all the while.
         for chunk in 0..<18 {
             for _ in 0..<10 { await tick(clock) }
             let start = 1000 + chunk * 500
-            CheckpointStub.send(bytes.subdata(in: start..<(start + 500)))
-            await settle()
+            let expected = start + 500
+            CheckpointStub.send(bytes.subdata(in: start..<expected))
+            await eventually("checkpoint chunk \(chunk) never buffered") {
+                self.client.checkpointBytesReceived >= expected
+            }
         }
         XCTAssertNil(first.closeCode, "a download still moving was cut off")
         CheckpointStub.finish()
@@ -315,22 +329,25 @@ final class ChatRoomCatchUpTests: XCTestCase {
         XCTAssertEqual(doc.checkpoints, [bytes])
     }
 
-    func testARedialJoinsTheCheckpointDownloadInFlight() async {
+    func testARedialJoinsTheCheckpointDownloadInFlight() async throws {
         let bytes = Self.checkpoint
         CheckpointStub.reset([.body(status: 200, data: bytes.prefix(4000), end: .hold)])
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state()))
-        await eventually("no checkpoint request") { CheckpointStub.holding }
+        await eventually("initial checkpoint bytes never buffered") {
+            CheckpointStub.holding && self.client.checkpointBytesReceived >= 4000
+        }
         // The download stalls: the socket's lease runs out and it redials.
         for _ in 0..<60 where first.closeCode == nil {
             await tick(clock) { first.closeCode != nil }
         }
         await eventually { first.closeCode == .abnormalClosure }
-        await eventually { clock.hasSleeper(lasting: 250 * Self.ms) }
+        await eventually { clock.hasSleeper(lasting: 250 * Self.ms, for: .reconnect) }
         clock.advance(nanoseconds: 250 * Self.ms)
-        let second = await socket(1)
+        let second = try await socket(1)
         second.deliver(.data(state()))
+        await eventually("second socket never entered catch-up") { self.log.count("catchingUp(true)") == 2 }
         await settle()
         CheckpointStub.finish(bytes.subdata(in: 4000..<bytes.count))
         let after = await rowsReqAfter(second)
@@ -340,7 +357,7 @@ final class ChatRoomCatchUpTests: XCTestCase {
         XCTAssertTrue(frames(first, ChatFrameType.rowsReq).isEmpty)
     }
 
-    func testACutOffCheckpointDownloadResumesWhereItStopped() async {
+    func testACutOffCheckpointDownloadResumesWhereItStopped() async throws {
         let bytes = Self.checkpoint
         // The first load gets 4000 bytes and then no answer at all: its
         // attempts run out and the session redials.
@@ -349,19 +366,23 @@ final class ChatRoomCatchUpTests: XCTestCase {
             .body(status: 206, data: bytes.subdata(in: 4000..<bytes.count), end: .finish),
         ])
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state()))
-        await eventually("no checkpoint request") { CheckpointStub.holding }
-        // No pause for the 4000 bytes: URLSession hands a task's data to its
-        // delegate before the task's end, so the drop cannot overtake them.
+        // Wait until URLSession has actually delivered the 4000 bytes to
+        // ChunkedFetch: unlike urlProtocolDidFinishLoading, didFailWithError
+        // aborts and discards buffered URLProtocol data that has not yet
+        // reached the delegate after didReceive:completionHandler:.
+        await eventually("checkpoint request never buffered initial 4000 bytes") {
+            CheckpointStub.holding && self.client.checkpointBytesReceived >= 4000
+        }
         CheckpointStub.drop()
         await eventually("the first load to give up (requests: \(CheckpointStub.ranges))") {
             first.closeCode == .abnormalClosure
         }
         XCTAssertTrue(doc.checkpoints.isEmpty)
-        await eventually { clock.hasSleeper(lasting: 250 * Self.ms) }
+        await eventually { clock.hasSleeper(lasting: 250 * Self.ms, for: .reconnect) }
         clock.advance(nanoseconds: 250 * Self.ms)
-        let second = await socket(1)
+        let second = try await socket(1)
         second.deliver(.data(state()))
         let after = await rowsReqAfter(second)
         XCTAssertEqual(after, 10)

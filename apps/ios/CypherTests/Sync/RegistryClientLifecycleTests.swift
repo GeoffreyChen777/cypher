@@ -31,10 +31,12 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await client.stop()
     }
 
-    private func open() async -> FakeWebSocket {
+    private func open(file: StaticString = #filePath, line: UInt = #line) async throws -> FakeWebSocket {
         await client.start()
-        await eventually { transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true }
-        return transport.sockets[0]
+        try await waitUntil("initial hello never sent", file: file, line: line) {
+            transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        return try transport.socket(at: 0, file: file, line: line)
     }
 
     private func join(_ socket: FakeWebSocket) async {
@@ -59,30 +61,40 @@ final class RegistryClientLifecycleTests: XCTestCase {
     }
 
     /// Moves time past a reconnect delay once its timer is armed.
-    private func expectRedial(after delayMs: UInt64, sockets expected: Int) async {
-        await eventually("backoff timer of \(delayMs)ms never armed") { clock.hasSleeper(lasting: delayMs * Self.ms) }
+    @discardableResult
+    private func expectRedial(
+        after delayMs: UInt64, sockets expected: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> FakeWebSocket {
+        try await waitUntil("backoff timer of \(delayMs)ms never armed", file: file, line: line) {
+            clock.hasSleeper(lasting: delayMs * Self.ms, for: .reconnect)
+        }
         clock.advance(nanoseconds: (delayMs - 1) * Self.ms)
         await settle()
-        XCTAssertEqual(transport.sockets.count, expected - 1, "redialed before \(delayMs)ms")
+        XCTAssertEqual(
+            transport.sockets.count, expected - 1, "redialed before \(delayMs)ms", file: file, line: line)
         clock.advance(nanoseconds: Self.ms)
-        await eventually("no redial after \(delayMs)ms") { transport.sockets.count == expected }
+        try await waitUntil("no redial after \(delayMs)ms", file: file, line: line) {
+            transport.sockets.count == expected
+        }
+        return try transport.socket(at: expected - 1, file: file, line: line)
     }
 
     private func probes(_ socket: FakeWebSocket) -> Int {
         socket.sentStrings.filter { $0.contains(#""t":"probe""#) }.count
     }
 
-    func testUnansweredHelloRedialsAfterItsDeadline() async {
-        let socket = await open()
+    func testUnansweredHelloRedialsAfterItsDeadline() async throws {
+        let socket = try await open()
         await advance(seconds: 14)
         XCTAssertNil(socket.closeCode)
         await advance(upTo: 3) { socket.closeCode == .abnormalClosure }
         XCTAssertGreaterThanOrEqual(log.count("disconnected"), 1)
-        await expectRedial(after: 250, sockets: 2)
+        try await expectRedial(after: 250, sockets: 2)
     }
 
-    func testUnansweredProbeRedialsAfterItsDeadline() async {
-        let socket = await open()
+    func testUnansweredProbeRedialsAfterItsDeadline() async throws {
+        let socket = try await open()
         await join(socket)
         await client.kick()
         XCTAssertEqual(probes(socket), 1)
@@ -91,8 +103,8 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await advance(upTo: 3) { socket.closeCode == .abnormalClosure }
     }
 
-    func testAnsweredProbeKeepsTheSession() async {
-        let socket = await open()
+    func testAnsweredProbeKeepsTheSession() async throws {
+        let socket = try await open()
         await join(socket)
         await client.kick()
         socket.deliver(.string(#"{"t":"probe-ok"}"#))
@@ -102,40 +114,42 @@ final class RegistryClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 1)
     }
 
-    func testBackoffDoublesPerFailureAndResetsOnlyAfterHealthySession() async {
-        let first = await open()
+    func testBackoffDoublesPerFailureAndResetsOnlyAfterHealthySession() async throws {
+        let first = try await open()
         first.fail()
-        await expectRedial(after: 250, sockets: 2)
-        transport.sockets[1].fail()
-        await expectRedial(after: 500, sockets: 3)
-        let third = transport.sockets[2]
+        let second = try await expectRedial(after: 250, sockets: 2)
+        second.fail()
+        let third = try await expectRedial(after: 500, sockets: 3)
         await eventually { third.sentStrings.contains { $0.contains(#""t":"hello""#) } }
         await join(third)
         // Dropped before 30s healthy-session threshold: backoff keeps doubling (1000ms).
         clock.advance(nanoseconds: 10_000_000_000)
+        // Confirm the 1 s liveness tick re-armed so expectRedial(after: 1000)
+        // must distinguish the 1000 ms reconnect backoff from it.
+        await eventually("liveness tick never re-armed") {
+            clock.hasSleeper(lasting: livenessTickNs, for: .liveness)
+        }
         third.fail()
-        await expectRedial(after: 1000, sockets: 4)
-
-        let fourth = transport.sockets[3]
+        let fourth = try await expectRedial(after: 1000, sockets: 4)
         await eventually { fourth.sentStrings.contains { $0.contains(#""t":"hello""#) } }
         await join(fourth)
         // Stayed connected for >= 30s: healthy session resets backoff to 250ms.
         clock.advance(nanoseconds: 30_000_000_000)
         fourth.fail()
-        await expectRedial(after: 250, sockets: 5)
+        try await expectRedial(after: 250, sockets: 5)
     }
 
-    func testKickRedialsAnUnjoinedSessionImmediately() async {
-        _ = await open()
+    func testKickRedialsAnUnjoinedSessionImmediately() async throws {
+        _ = try await open()
         await client.kick()
         await eventually { transport.sockets.count == 2 }
     }
 
-    func testFramesFromASupersededSocketAreIgnored() async {
-        let first = await open()
+    func testFramesFromASupersededSocketAreIgnored() async throws {
+        let first = try await open()
         await client.kick()
-        await eventually { transport.sockets.count == 2 }
-        let second = transport.sockets[1]
+        try await waitUntil("kick never dialed second socket") { transport.sockets.count == 2 }
+        let second = try transport.socket(at: 1)
         first.deliver(.string(Self.state))
         await settle()
         XCTAssertEqual(log.count("connected"), 0, "a stale socket's state must not join")
@@ -143,8 +157,8 @@ final class RegistryClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 2)
     }
 
-    func testKickProbesAJoinedSessionOnce() async {
-        let socket = await open()
+    func testKickProbesAJoinedSessionOnce() async throws {
+        let socket = try await open()
         await join(socket)
         await client.kick()
         await client.kick()
@@ -153,61 +167,61 @@ final class RegistryClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 1)
     }
 
-    func testKickRestartsBackoff() async {
-        let first = await open()
+    func testKickRestartsBackoff() async throws {
+        let first = try await open()
         first.fail()
-        await expectRedial(after: 250, sockets: 2)
-        transport.sockets[1].fail()
-        await eventually { clock.hasSleeper(lasting: 500 * Self.ms) }
+        let second = try await expectRedial(after: 250, sockets: 2)
+        second.fail()
+        await eventually { clock.hasSleeper(lasting: 500 * Self.ms, for: .reconnect) }
         await client.kick()
-        await eventually { transport.sockets.count == 3 }
-        transport.sockets[2].fail()
-        await expectRedial(after: 250, sockets: 4)
+        try await waitUntil("kick never dialed third socket") { transport.sockets.count == 3 }
+        try transport.socket(at: 2).fail()
+        try await expectRedial(after: 250, sockets: 4)
     }
 
-    func testDeadlineTeardownRedialsOnce() async {
-        let socket = await open()
+    func testDeadlineTeardownRedialsOnce() async throws {
+        let socket = try await open()
         await advance(seconds: 14)
         await advance(upTo: 3) { socket.closeCode == .abnormalClosure }
-        await expectRedial(after: 250, sockets: 2)
+        try await expectRedial(after: 250, sockets: 2)
         clock.advance(nanoseconds: 1_000 * Self.ms)
         await settle()
         XCTAssertEqual(transport.sockets.count, 2, "the torn-down socket's own error must not redial again")
         XCTAssertEqual(log.count("disconnected"), 1)
     }
 
-    func testKickDuringBackoffDialsOnce() async {
-        let first = await open()
+    func testKickDuringBackoffDialsOnce() async throws {
+        let first = try await open()
         first.fail()
-        await eventually { clock.hasSleeper(lasting: 250 * Self.ms) }
+        await eventually { clock.hasSleeper(lasting: 250 * Self.ms, for: .reconnect) }
         await client.kick()
-        await eventually { transport.sockets.count == 2 }
+        try await waitUntil("kick never dialed second socket") { transport.sockets.count == 2 }
         clock.advance(nanoseconds: 300 * Self.ms)
         await settle()
         XCTAssertEqual(transport.sockets.count, 2, "the superseded backoff timer must not dial again")
-        XCTAssertNil(transport.sockets[1].closeCode)
+        XCTAssertNil(try transport.socket(at: 1).closeCode)
     }
 
-    func testRedialClosesTheSupersededSocket() async {
-        let first = await open()
+    func testRedialClosesTheSupersededSocket() async throws {
+        let first = try await open()
         await client.kick()
-        await eventually { transport.sockets.count == 2 }
+        try await waitUntil("kick never dialed second socket") { transport.sockets.count == 2 }
         XCTAssertNotNil(first.closeCode, "a replaced socket must be closed, not leaked")
         await settle()
         XCTAssertEqual(log.count("disconnected"), 0)
-        XCTAssertNil(transport.sockets[1].closeCode)
+        XCTAssertNil(try transport.socket(at: 1).closeCode)
     }
 
     // MARK: Chain-head pushes (T1, docs/design/do-cost.md)
 
-    func testHelloDeclaresTheTrustE2e1AndNotifyCapabilities() async {
-        let socket = await open()
+    func testHelloDeclaresTheTrustE2e1AndNotifyCapabilities() async throws {
+        let socket = try await open()
         let hello = socket.sentStrings.first { $0.contains(#""t":"hello""#) } ?? ""
         XCTAssertTrue(hello.contains(#""caps":["trust","e2e1","notify"]"#), hello)
     }
 
-    func testStateTrustAndTrustFramesBecomeTrustEvents() async {
-        let socket = await open()
+    func testStateTrustAndTrustFramesBecomeTrustEvents() async throws {
+        let socket = try await open()
         socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"trust":{"length":3}}"#))
         await eventually { log.events.contains("trust(length: 3, e2e: nil)") }
         let connected = log.events.firstIndex(of: "connected")
@@ -219,9 +233,9 @@ final class RegistryClientLifecycleTests: XCTestCase {
         XCTAssertNil(socket.closeCode, "a known frame keeps the session")
     }
 
-    func testAStateWithoutTrustReportsNoHead() async {
+    func testAStateWithoutTrustReportsNoHead() async throws {
         // An older Worker: no `state.trust`, so DeviceTrustStore keeps polling.
-        let socket = await open()
+        let socket = try await open()
         await join(socket)
         await settle()
         XCTAssertFalse(log.events.contains { $0.hasPrefix("trust") }, "\(log.events)")
@@ -255,7 +269,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
         let (warm, pulls) = countingClient(cursor: 7)
         await warm.start()
         await eventually { transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true }
-        await eventually("first poll never armed") { clock.hasSleeper(lasting: Self.firstPollNs) }
+        await eventually("first poll never armed") { clock.hasSleeper(lasting: Self.firstPollNs, for: .poll) }
         await settle()
         XCTAssertEqual(pulls.value, 0, "no pull beside the dial")
         clock.advance(nanoseconds: Self.firstPollNs)
@@ -263,12 +277,14 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await warm.stop()
     }
 
-    func testAJoinInsideTheHedgeNeverPolls() async {
+    func testAJoinInsideTheHedgeNeverPolls() async throws {
         let (warm, pulls) = countingClient(cursor: 7)
         await warm.start()
-        await eventually { transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true }
-        await join(transport.sockets[0])
-        await eventually("first poll never armed") { clock.hasSleeper(lasting: Self.firstPollNs) }
+        try await waitUntil("initial hello never sent") {
+            transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        await join(try transport.socket(at: 0))
+        await eventually("first poll never armed") { clock.hasSleeper(lasting: Self.firstPollNs, for: .poll) }
         clock.advance(nanoseconds: Self.firstPollNs)
         await settle()
         XCTAssertEqual(pulls.value, 0)
@@ -284,7 +300,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
 
     // MARK: Post-suspension immediate redial & reconnect grace
 
-    func testKickAfterSuspensionImmediatelyRedialsJoinedSessionAndResetsPushable() async {
+    func testKickAfterSuspensionImmediatelyRedialsJoinedSessionAndResetsPushable() async throws {
         let resetCount = PullCount()
         let localLog = EventLog()
         let localTransport = FakeWebSocketTransport()
@@ -301,18 +317,20 @@ final class RegistryClientLifecycleTests: XCTestCase {
             transport: localTransport, clock: localClock)
 
         await localClient.start()
-        await eventually { localTransport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true }
-        let first = localTransport.sockets[0]
+        try await waitUntil("local initial hello never sent") {
+            localTransport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        let first = try localTransport.socket(at: 0)
         first.deliver(.string(Self.state))
         await eventually { localLog.count("connected") == 1 }
 
         await localClient.kick(afterSuspension: true)
-        await eventually("post-suspension kick did not redial immediately") { localTransport.sockets.count == 2 }
+        try await waitUntil("post-suspension kick did not redial immediately") { localTransport.sockets.count == 2 }
         XCTAssertEqual(resetCount.value, 1, "in-flight batches must become pushable again before redial")
         XCTAssertEqual(first.closeCode, .goingAway)
         XCTAssertEqual(probes(first), 0, "suspended socket must be torn down directly, not probed")
 
-        let second = localTransport.sockets[1]
+        let second = try localTransport.socket(at: 1)
         await eventually { second.sentStrings.contains { $0.contains(#""t":"hello""#) } }
         second.deliver(.string(Self.state))
         await eventually { localLog.count("connected") == 2 }
@@ -320,14 +338,16 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await localClient.stop()
     }
 
-    func testKickAfterSuspensionSurfacesDisconnectedWhenGraceWindowExpires() async {
+    func testKickAfterSuspensionSurfacesDisconnectedWhenGraceWindowExpires() async throws {
         let graceNs = RoomSocketLifecycle<RegistryClient>.Timing().reconnectGraceNs
-        let first = await open()
+        let first = try await open()
         await join(first)
 
         await client.kick(afterSuspension: true)
-        await eventually { transport.sockets.count == 2 }
-        await eventually("reconnect grace timer never armed") { clock.hasSleeper(lasting: graceNs) }
+        try await waitUntil("post-suspension kick never dialed second socket") { transport.sockets.count == 2 }
+        await eventually("reconnect grace timer never armed") {
+            clock.hasSleeper(lasting: graceNs, for: .reconnectGrace)
+        }
 
         clock.advance(nanoseconds: graceNs - 1)
         await settle()
@@ -337,13 +357,13 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await eventually("grace expiry must surface disconnected") { log.count("disconnected") == 1 }
     }
 
-    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenFreshDialFails() async {
-        let first = await open()
+    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenFreshDialFails() async throws {
+        let first = try await open()
         await join(first)
 
         await client.kick(afterSuspension: true)
-        await eventually { transport.sockets.count == 2 }
-        let second = transport.sockets[1]
+        try await waitUntil("post-suspension kick never dialed second socket") { transport.sockets.count == 2 }
+        let second = try transport.socket(at: 1)
         await eventually { second.sentStrings.contains { $0.contains(#""t":"hello""#) } }
 
         // Immediate socket failure reports disconnected right away (no grace delay).
@@ -351,7 +371,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await eventually { log.count("disconnected") == 1 }
     }
 
-    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenTokenUnavailable() async {
+    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenTokenUnavailable() async throws {
         final class URLToggle: @unchecked Sendable {
             private let lock = NSLock()
             private var allow = true
@@ -377,8 +397,10 @@ final class RegistryClientLifecycleTests: XCTestCase {
             transport: localTransport, clock: localClock)
 
         await localClient.start()
-        await eventually { localTransport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true }
-        localTransport.sockets[0].deliver(.string(Self.state))
+        try await waitUntil("local initial hello never sent") {
+            localTransport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        try localTransport.socket(at: 0).deliver(.string(Self.state))
         await eventually { localLog.count("connected") == 1 }
 
         toggle.enabled = false
@@ -389,8 +411,8 @@ final class RegistryClientLifecycleTests: XCTestCase {
         await localClient.stop()
     }
 
-    func testKickWithoutSuspensionPreservesJoinedSocket() async {
-        let socket = await open()
+    func testKickWithoutSuspensionPreservesJoinedSocket() async throws {
+        let socket = try await open()
         await join(socket)
 
         await client.kick(afterSuspension: false)
@@ -460,7 +482,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
     }
 
     func testNotifyResolvesOnMatchingNotifiedReply() async throws {
-        let socket = await open()
+        let socket = try await open()
         socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#))
         await eventually { log.count("connected") == 1 }
 
@@ -500,7 +522,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
         }
 
         // Legacy Worker: state omits `notify: true`.
-        let socket = await open()
+        let socket = try await open()
         await join(socket)
         do {
             _ = try await client.notify(path: "activity", body: payload)
@@ -512,7 +534,7 @@ final class RegistryClientLifecycleTests: XCTestCase {
     }
 
     func testNotifyFailsInFlightWhenSocketDropsAndOnTimeout() async throws {
-        let socket = await open()
+        let socket = try await open()
         socket.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#))
         await eventually { log.count("connected") == 1 }
 
@@ -531,14 +553,13 @@ final class RegistryClientLifecycleTests: XCTestCase {
         }
 
         // Reconnect and verify deterministic timeout via ManualRoomClock.
-        await expectRedial(after: 250, sockets: 2)
-        let second = transport.sockets[1]
+        let second = try await expectRedial(after: 250, sockets: 2)
         await eventually { second.sentStrings.contains { $0.contains(#""t":"hello""#) } }
         second.deliver(.string(#"{"t":"state","seq":1,"full":true,"rows":[],"notify":true}"#))
         await eventually { log.count("connected") == 2 }
 
         let timedOut = Task { try await client.notify(path: "activity", body: payload, timeout: .seconds(5)) }
-        await eventually("timeout sleeper armed") { clock.hasSleeper(lasting: 5_000_000_000) }
+        await eventually("timeout sleeper armed") { clock.hasSleeper(lasting: 5_000_000_000, for: .notifyTimeout) }
         clock.advance(nanoseconds: 5_000_000_000)
         do {
             _ = try await timedOut.value

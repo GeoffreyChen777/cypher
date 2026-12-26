@@ -329,10 +329,16 @@ final class ChatRoomHealTests: XCTestCase {
             payload: frontier)
     }
 
-    private func socket(_ index: Int) async -> FakeWebSocket {
-        await eventually("socket \(index) never opened") { transport.sockets.count > index }
-        let socket = transport.sockets[index]
-        await eventually("no hello") { !self.frames(socket, ChatFrameType.hello).isEmpty }
+    private func socket(
+        _ index: Int, file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> FakeWebSocket {
+        try await waitUntil("socket \(index) never opened", file: file, line: line) {
+            transport.sockets.count > index
+        }
+        let socket = try transport.socket(at: index, file: file, line: line)
+        try await waitUntil("no hello", file: file, line: line) {
+            !self.frames(socket, ChatFrameType.hello).isEmpty
+        }
         return socket
     }
 
@@ -358,7 +364,7 @@ final class ChatRoomHealTests: XCTestCase {
         phone.cursor = 15
 
         await client.start()
-        let first = await socket(0)
+        let first = try await socket(0)
         first.deliver(.data(state(checkpointSeq: 10, headSeq: 16, frontier: frontier)))
         await eventually("no rows request") { !self.frames(first, ChatFrameType.rowsReq).isEmpty }
         let request = try XCTUnwrap(frames(first, ChatFrameType.rowsReq).first)
@@ -389,9 +395,9 @@ final class ChatRoomHealTests: XCTestCase {
         first.deliver(.data(ChatWire.encode(ChatFrameType.ack, header: ["batchId": batchId, "seq": 17, "dup": false])))
         await eventually("the ack never reached the ledger") { self.phone.ledger.through == 17 }
         first.fail()
-        await eventually("no backoff armed") { self.clock.hasSleeper(lasting: 250 * 1_000_000) }
+        await eventually("no backoff armed") { self.clock.hasSleeper(lasting: 250 * 1_000_000, for: .reconnect) }
         clock.advance(nanoseconds: 250 * 1_000_000)
-        let second = await socket(1)
+        let second = try await socket(1)
         second.deliver(.data(state(checkpointSeq: 10, headSeq: 17, frontier: frontier)))
         await eventually("no rows request") { !self.frames(second, ChatFrameType.rowsReq).isEmpty }
         XCTAssertEqual(

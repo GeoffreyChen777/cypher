@@ -142,6 +142,9 @@ actor ChatRoomClient {
     private let checkpointProgress = FetchProgress()
     private var checkpointBytesSeen = 0
 
+    /// Total checkpoint bytes buffered by `ChunkedFetch` across attempts.
+    nonisolated var checkpointBytesReceived: Int { checkpointProgress.bytes }
+
     init(
         chatId: String,
         device: String,
@@ -719,7 +722,7 @@ actor ChatRoomClient {
             quotaTask?.cancel()
             let clock = life.clock
             let retry = Task { [weak self] in
-                await clock.sleep(nanoseconds: ChatRoomClient.quotaRetryNs)
+                await clock.sleep(nanoseconds: ChatRoomClient.quotaRetryNs, for: .quotaRetry)
                 guard !Task.isCancelled, let self else { return }
                 await self.pushHead(gen: gen)
             }
