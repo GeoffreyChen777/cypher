@@ -228,6 +228,9 @@ impl Shell {
                         crate::transcript::TranscriptEvent::OpenBotWork { work_id } => {
                             this.open_bot_work(work_id, cx);
                         }
+                        crate::transcript::TranscriptEvent::OpenBotSession { chat_id } => {
+                            this.open_chat(chat_id.clone(), cx);
+                        }
                         crate::transcript::TranscriptEvent::OpenBotPost { entry_id } => {
                             this.open_bot_post(entry_id, cx);
                         }

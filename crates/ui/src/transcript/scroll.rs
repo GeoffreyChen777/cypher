@@ -911,6 +911,12 @@ impl Transcript {
                     &s.bot_records,
                     s.selected_chat.as_deref(),
                     s.selected_bot().map(|bot| bot.id.as_str()),
+                ) ^ super::bot_plan::work_chats_key(
+                    &s.bot_records,
+                    &s.chats,
+                    &s.sessions,
+                    s.selected_chat.as_deref(),
+                    s.selected_bot().map(|bot| bot.id.as_str()),
                 ),
                 memory_cards.key,
                 // A catalog is replaced, never edited: its address keys it.
@@ -981,7 +987,9 @@ impl Transcript {
         for row in &mut new_rows {
             match row.kind {
                 // (A routine's card reads its schedule from its record.)
-                RowKind::BotPlan { .. } | RowKind::BotRoutine { .. } => row.version ^= plans_key,
+                RowKind::BotPlan { .. }
+                | RowKind::BotDelegate { .. }
+                | RowKind::BotRoutine { .. } => row.version ^= plans_key,
                 RowKind::MemoryWrite { .. } => row.version ^= self.memory_cards.key,
                 _ => {}
             }

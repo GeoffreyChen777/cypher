@@ -16,7 +16,7 @@
 use std::collections::HashSet;
 
 use super::*;
-use cypher_proto::{BotRecords, BotWork, WorkState};
+use cypher_proto::{BotRecords, BotWork, StepState, WorkState};
 
 /// Where a plan stands, as its card says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,48 +86,20 @@ pub fn plan_phase(work: &BotWork) -> PlanPhase {
 
 /// A duration in its largest units: "40s", "12m", "1h 5m", "3d".
 pub fn format_span(ms: i64) -> String {
-    let s = (ms / 1000).max(0);
-    match s {
-        0..60 => format!("{s}s"),
-        60..3_600 => format!("{}m", s / 60),
-        3_600..86_400 if (s / 60) % 60 == 0 => format!("{}h", s / 3_600),
-        3_600..86_400 => format!("{}h {}m", s / 3_600, (s / 60) % 60),
-        _ => format!("{}d", s / 86_400),
-    }
+    cypher_proto::format_work_span(ms)
 }
 
+#[cfg(test)]
 fn steps_word(n: usize) -> String {
     format!("{n} step{}", if n == 1 { "" } else { "s" })
 }
 
-/// The plan's state in one line: "Running · step 2 of 4 · 12m",
-/// "Done · took 25m", "Awaiting your approval · 3 steps".
+/// The plan/work item's state in one line, delegating to Step 1's shared
+/// single-task-aware helper (`BotWork::phase_summary`):
+/// - `Delegate`: `"Running · 12m"`, `"Done · took 25m"` (omits `"step 1 of 1"`).
+/// - `Orchestrate`: `"Running · step 2 of 4 · 12m"`, `"Awaiting your approval · 3 steps"`.
 pub fn phase_line(work: &BotWork, now_ms: i64) -> String {
-    let (done, total) = work.progress();
-    let took = work
-        .started_at
-        .zip(work.ended_at)
-        .map(|(start, end)| format_span(end - start));
-    match plan_phase(work) {
-        PlanPhase::Awaiting => format!("Awaiting your approval · {}", steps_word(total)),
-        PlanPhase::Starting => "Approved · starting…".into(),
-        PlanPhase::Cancelling => "Cancelling…".into(),
-        PlanPhase::Running => {
-            let step = work
-                .current_step()
-                .map_or(done.min(total), |(ix, _)| ix + 1);
-            let mut line = format!("Running · step {step} of {total}");
-            if let Some(start) = work.started_at {
-                line.push_str(&format!(" · {}", format_span(now_ms - start)));
-            }
-            line
-        }
-        PlanPhase::Stopping => "Stopping…".into(),
-        PlanPhase::Done => took.map_or("Done".into(), |t| format!("Done · took {t}")),
-        PlanPhase::Failed => took.map_or("Failed".into(), |t| format!("Failed after {t}")),
-        PlanPhase::Stopped => took.map_or("Stopped".into(), |t| format!("Stopped after {t}")),
-        PlanPhase::Cancelled => "Cancelled".into(),
-    }
+    work.phase_summary(now_ms)
 }
 
 /// How long a step took, or has been running.
@@ -204,7 +176,49 @@ pub(super) fn plans_key(records: &BotRecords, chat_id: Option<&str>, bot_id: Opt
     if acc.is_empty() { 0 } else { fnv1a(&acc) }
 }
 
-/// The plan title a `propose_plan` call names.
+/// Companion hash for worker session metadata (existence, branch, cwd, asking
+/// state) read by inline `delegate_work` cards so a worker session landing,
+/// switching branches, or asking a question re-renders its inline card.
+pub(super) fn work_chats_key(
+    records: &BotRecords,
+    chats: &[cypher_proto::Chat],
+    sessions: &[cypher_proto::Session],
+    chat_id: Option<&str>,
+    bot_id: Option<&str>,
+) -> u64 {
+    let Some(chat_id) = chat_id else {
+        return 0;
+    };
+    let mut acc: Vec<u8> = Vec::new();
+    for work in records
+        .work
+        .iter()
+        .filter(|w| w.is_delegate() && (w.chat_id == chat_id || Some(w.bot_id.as_str()) == bot_id))
+    {
+        if let Some(worker_id) = work.steps.first().and_then(|s| s.sessions.first()) {
+            acc.extend_from_slice(worker_id.as_bytes());
+            acc.push(0);
+            if let Some(chat) = chats.iter().find(|c| c.id == *worker_id) {
+                acc.push(1);
+                if let Some(branch) = &chat.branch {
+                    acc.extend_from_slice(branch.as_bytes());
+                }
+                acc.push(0);
+                if let Some(cwd) = &chat.cwd {
+                    acc.extend_from_slice(cwd.as_bytes());
+                }
+                acc.push(0);
+            }
+            if let Some(session) = sessions.iter().find(|s| s.chat_id == *worker_id) {
+                acc.push(2);
+                acc.push(session.asking.is_some() as u8);
+            }
+        }
+    }
+    if acc.is_empty() { 0 } else { fnv1a(&acc) }
+}
+
+/// The plan/work title a `propose_plan` or `delegate_work` call names.
 pub(super) fn call_title(call: &ToolCall) -> String {
     match call {
         ToolCall::Unknown {
@@ -219,12 +233,32 @@ pub(super) fn call_title(call: &ToolCall) -> String {
     }
 }
 
+/// The target project a `delegate_work` call names (used while streaming
+/// before its `BotWork` row lands).
+pub(super) fn call_project(call: &ToolCall) -> String {
+    match call {
+        ToolCall::Unknown {
+            input: Some(input), ..
+        } => input
+            .get("project")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
 /// How the engine answers a `propose_plan` call it accepted (`The plan
 /// "<title>" (work <id>) is waiting for your owner's approval…`, since the
 /// tool shipped). Older builds answered a refusal as an ordinary result
 /// (not flagged an error), so their transcripts tell a refused call by its
 /// answer: anything else.
 pub(super) const PLAN_MADE_PREFIX: &str = "The plan \"";
+
+/// How the engine answers a `delegate_work` call it accepted (`Delegated work
+/// "<title>" (work <id>) in <project> is …`).
+pub(super) const DELEGATE_MADE_PREFIX: &str = "Delegated work \"";
 
 /// The `propose_plan` calls a plan record was written for, by call id: such
 /// a call is a card whatever its answer said.
@@ -289,6 +323,36 @@ pub(super) fn is_plan_call(part: &MessagePart, plans: &PlanCalls) -> bool {
         || output
             .as_deref()
             .is_some_and(|text| text.trim_start().starts_with(PLAN_MADE_PREFIX));
+    !is_error && made
+}
+
+/// Whether a tool part is drawn as an inline delegated Work card: a
+/// `delegate_work` call with a `BotWork` record, else one that did not fail.
+/// A refused `delegate_work` call stays an ordinary failed chip.
+pub(super) fn is_delegate_call(part: &MessagePart, plans: &PlanCalls) -> bool {
+    let MessagePart::Tool {
+        id,
+        call,
+        is_error,
+        resolved,
+        output,
+        ..
+    } = part
+    else {
+        return false;
+    };
+    if cypher_proto::view::bot_tool_kind(call)
+        != Some(cypher_proto::view::BotToolKind::DelegateWork)
+    {
+        return false;
+    }
+    if plans.ids.contains(id) {
+        return true;
+    }
+    let made = !*resolved
+        || output
+            .as_deref()
+            .is_some_and(|text| text.trim_start().starts_with(DELEGATE_MADE_PREFIX));
     !is_error && made
 }
 
@@ -522,6 +586,7 @@ pub fn decision_word(phase: PlanPhase) -> Option<(&'static str, bool)> {
 
 /// A plan card's one quiet line: "Plan · 4 steps · web-api · Studio",
 /// and its time limit when it asked for its own: "· up to 8h".
+#[cfg(test)]
 pub fn plan_sub(steps: usize, place: Option<&str>, limit: Option<u32>) -> String {
     let mut sub = format!("Plan · {}", steps_word(steps));
     if let Some(place) = place {
@@ -535,18 +600,181 @@ pub fn plan_sub(steps: usize, place: Option<&str>, limit: Option<u32>) -> String
 
 /// A time limit in hours and minutes: "8h", "1h 30m", "45m", "36h".
 pub fn limit_words(minutes: u32) -> String {
-    match (minutes / 60, minutes % 60) {
-        (0, m) => format!("{m}m"),
-        (h, 0) => format!("{h}h"),
-        (h, m) => format!("{h}h {m}m"),
+    cypher_proto::format_work_limit(minutes)
+}
+
+/// A work item's own time limit, when it differs from its workspace default
+/// (`workspace_minutes.min(60)` for `Delegate`, `workspace_minutes` for
+/// `Orchestrate`).
+pub fn own_limit(work: &BotWork, workspace_minutes: u32) -> Option<u32> {
+    let default = if work.is_delegate() {
+        workspace_minutes.min(60)
+    } else {
+        workspace_minutes
+    };
+    work.time_limit_minutes
+        .map(cypher_proto::clamp_time_limit)
+        .filter(|minutes| *minutes != default)
+}
+
+/// Live phase shown on an inline `delegate_work` card (auto-dispatched
+/// single-session Work: never shows `Awaiting approval` or Approve/Reject).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DelegateCardPhase {
+    Starting,
+    Running,
+    Asking,
+    Stopping,
+    Done,
+    Failed,
+    Stopped,
+}
+
+impl DelegateCardPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Starting => "Starting…",
+            Self::Running => "Running",
+            Self::Asking => "Asking",
+            Self::Stopping => "Stopping…",
+            Self::Done => "Done",
+            Self::Failed => "Failed",
+            Self::Stopped => "Stopped",
+        }
     }
 }
 
-/// A plan's own time limit, when it differs from its workspace's.
-pub fn own_limit(work: &BotWork, workspace_minutes: u32) -> Option<u32> {
-    work.time_limit_minutes
-        .map(cypher_proto::clamp_time_limit)
-        .filter(|minutes| *minutes != workspace_minutes)
+/// Pure lifecycle phase for an inline `delegate_work` card.
+pub fn delegate_card_phase(work: &BotWork, session_asking: bool) -> DelegateCardPhase {
+    match work.state {
+        WorkState::Proposed => match &work.decision {
+            Some(decision) if !decision.approve => DelegateCardPhase::Stopped,
+            _ => DelegateCardPhase::Starting,
+        },
+        WorkState::Running if work.stop_requested_at.is_some() => DelegateCardPhase::Stopping,
+        WorkState::Running
+            if session_asking || work.steps.iter().any(|s| s.state == StepState::Asking) =>
+        {
+            DelegateCardPhase::Asking
+        }
+        WorkState::Running => DelegateCardPhase::Running,
+        WorkState::Done => DelegateCardPhase::Done,
+        WorkState::Failed => DelegateCardPhase::Failed,
+        WorkState::Stopped | WorkState::Cancelled => DelegateCardPhase::Stopped,
+    }
+}
+
+/// Pure view model for an inline `delegate_work` card (pinned by unit tests
+/// and mirrored by iOS Step 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegateCardModel {
+    pub work_id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub summary: Option<String>,
+    pub phase: DelegateCardPhase,
+    pub worker_chat_id: Option<String>,
+    /// Auto-dispatched Delegate cards NEVER show approval buttons/chrome.
+    pub show_approval_controls: bool,
+}
+
+/// Build the pure inline `delegate_work` card model using Step 1's shared
+/// single-task-aware `BotWork::card_subtitle`.
+pub fn delegate_card_model(
+    work: &BotWork,
+    place: Option<&str>,
+    branch: Option<&str>,
+    limit: Option<u32>,
+    session_asking: bool,
+) -> DelegateCardModel {
+    let place_clean = place.map(str::trim).filter(|s| !s.is_empty());
+    let branch_clean = branch.map(str::trim).filter(|s| !s.is_empty());
+    let combined_place = match (place_clean, branch_clean) {
+        (Some(p), Some(b)) => Some(format!("{p} · {b}")),
+        (Some(p), None) => Some(p.to_string()),
+        (None, Some(b)) => Some(b.to_string()),
+        (None, None) => None,
+    };
+    let title = single_line(&work.title);
+    let summary = work
+        .summary
+        .as_deref()
+        .map(single_line)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case(&title));
+    let worker_chat_id = work
+        .steps
+        .first()
+        .and_then(|s| s.sessions.first())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    DelegateCardModel {
+        work_id: work.id.clone(),
+        title,
+        subtitle: work.card_subtitle(combined_place.as_deref(), limit),
+        summary,
+        phase: delegate_card_phase(work, session_asking),
+        worker_chat_id,
+        show_approval_controls: false,
+    }
+}
+
+/// Fallback title & subtitle for a `delegate_work` card before its `BotWork`
+/// record lands (or after it was pruned).
+pub fn delegate_pending_copy(title: &str, project: &str, resolved: bool) -> (String, String) {
+    let title = {
+        let clean = single_line(title);
+        if clean.is_empty() {
+            "Delegated work".to_string()
+        } else {
+            clean
+        }
+    };
+    let project = single_line(project);
+    let subtitle = if resolved {
+        "This work is no longer available.".to_string()
+    } else if project.is_empty() {
+        "Work · Starting…".to_string()
+    } else {
+        format!("Work · {project} · Starting…")
+    };
+    (title, subtitle)
+}
+
+/// "Session ›": direct jump from a delegated Work card to its worker session.
+fn session_link(key: SharedString, theme: &Theme) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(key.clone())
+        .flex_none()
+        .h(px(24.0))
+        .pl(px(7.0))
+        .pr(px(5.0))
+        .rounded(px(7.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(4.0))
+        .cursor_pointer()
+        .text_size(px(12.0))
+        .text_color(motion::hover_blend(&key, theme.text_muted, theme.text))
+        .bg(motion::hover_blend(
+            &key,
+            crate::kit::theme::wash(0.0),
+            crate::kit::theme::wash(0.08),
+        ))
+        .on_hover(motion::hover_listener(key.clone()))
+        .child(
+            crate::kit::icons::icon(crate::kit::icons::CHAT_ROUND_LINE)
+                .size(px(11.0))
+                .text_color(motion::hover_blend(&key, theme.text_muted, theme.text)),
+        )
+        .child(SharedString::from("Session"))
+        .child(
+            crate::kit::icons::icon(crate::kit::icons::ALT_ARROW_RIGHT)
+                .size(px(10.0))
+                .text_color(motion::hover_blend(&key, theme.text_faint, theme.text)),
+        )
 }
 
 /// When a notice happened, as its card says it: "Today 09:00", "Nov 3, 09:00".
@@ -657,7 +885,7 @@ impl Transcript {
             crate::kit::icons::CHECKLIST,
             tone,
             single_line(&work.title).into(),
-            plan_sub(work.steps.len(), place.as_deref(), limit).into(),
+            work.card_subtitle(place.as_deref(), limit).into(),
             theme,
         );
         let Some((word, approved)) = decision_word(phase) else {
@@ -703,8 +931,16 @@ impl Transcript {
                             cx,
                         )
                     }));
+            let card_sel = format!("bot-plan-card-{}", work.id);
+            let await_sel = format!("bot-plan-awaiting-{}", work.id);
             return notice_surface(theme)
-                .child(head.child(notice_status(None, "Awaiting approval", theme.warning)))
+                .debug_selector(move || card_sel.clone())
+                .child(
+                    head.child(
+                        notice_status(None, "Work · Awaiting approval", theme.warning)
+                            .debug_selector(move || await_sel.clone()),
+                    ),
+                )
                 .children(summary.map(|summary| {
                     div()
                         .px(px(12.0))
@@ -740,12 +976,186 @@ impl Transcript {
         };
         // Until it ends its level can still change, here as on its page.
         let picker = self.plan_level_picker(row_id, &work, theme, cx);
+        let card_sel = format!("bot-plan-card-{}", work.id);
         notice_surface(theme)
+            .debug_selector(move || card_sel.clone())
             .child(
                 head.pr(px(8.0))
                     .children(picker)
                     .child(notice_status(Some(glyph), word, color))
                     .child(details),
+            )
+            .into_any_element()
+    }
+
+    /// The inline Work card for a `delegate_work` call ([`RowKind::BotDelegate`]):
+    /// auto-dispatched single-session background work with title, target
+    /// project/branch, live phase (`Running`/`Asking`/`Done`/`Failed`/`Stopped`),
+    /// quick action to open Work detail, and (when `steps[0].sessions[0]`
+    /// exists) a direct jump to the worker session. No approval chrome.
+    pub(super) fn render_bot_delegate(
+        &mut self,
+        row_id: &SharedString,
+        kind: &RowKind,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let RowKind::BotDelegate {
+            call_id,
+            title,
+            project,
+            resolved,
+        } = kind
+        else {
+            return gpui::Empty.into_any_element();
+        };
+        let found = {
+            let state = self.state.read(cx);
+            let bot_id = state.selected_bot().map(|bot| bot.id.clone());
+            find_plan(
+                &state.bot_records,
+                call_id,
+                self.chat_id.as_deref(),
+                bot_id.as_deref(),
+                title,
+            )
+            .map(|work| {
+                let space = work
+                    .steps
+                    .first()
+                    .and_then(|step| step.project.as_deref())
+                    .and_then(|id| state.space_row(id));
+                let place = space.map(|space| match state.device_name(&space.device_id) {
+                    Some(device) => format!("{} · {device}", space.display_name()),
+                    None => space.display_name().to_string(),
+                });
+                let worker_chat = work
+                    .steps
+                    .first()
+                    .and_then(|step| step.sessions.first())
+                    .and_then(|cid| state.chats.iter().find(|c| c.id == *cid));
+                let branch = worker_chat.and_then(|chat| {
+                    chat.branch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|b| !b.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| {
+                            let cwd = chat.cwd.as_deref()?.trim();
+                            let differs = space.is_none_or(|s| s.path.as_str() != cwd);
+                            if !differs {
+                                return None;
+                            }
+                            cwd.trim_end_matches(['/', '\\'])
+                                .rsplit(['/', '\\'])
+                                .next()
+                                .filter(|part| !part.is_empty())
+                                .map(str::to_string)
+                        })
+                });
+                let session_asking = worker_chat.is_some_and(|chat| {
+                    let tree = state.chat_tree();
+                    state
+                        .plan_question_in(&tree, &chat.id, chrono::Utc::now())
+                        .is_some()
+                });
+                let workspace_limit = state
+                    .bots
+                    .iter()
+                    .find(|b| b.id == work.bot_id)
+                    .map_or(240, |b| b.plans.time_limit_minutes());
+                delegate_card_model(
+                    work,
+                    place.as_deref(),
+                    branch.as_deref(),
+                    own_limit(work, workspace_limit),
+                    session_asking,
+                )
+            })
+        };
+        let Some(model) = found else {
+            let (fallback_title, fallback_sub) = delegate_pending_copy(title, project, *resolved);
+            let pending_sel = format!("bot-delegate-pending-{call_id}");
+            return notice_surface(theme)
+                .debug_selector(move || pending_sel.clone())
+                .child(notice_head(
+                    crate::kit::icons::PLAY,
+                    theme.text_muted,
+                    fallback_title.into(),
+                    fallback_sub.into(),
+                    theme,
+                ))
+                .into_any_element();
+        };
+        let tile_tone = match model.phase {
+            DelegateCardPhase::Asking => theme.warning,
+            _ => theme.text_muted,
+        };
+        let (status_glyph, status_color) = match model.phase {
+            DelegateCardPhase::Starting | DelegateCardPhase::Running => (None, theme.text),
+            DelegateCardPhase::Asking => (Some(crate::kit::icons::QUESTION_CIRCLE), theme.warning),
+            DelegateCardPhase::Stopping | DelegateCardPhase::Stopped => (None, theme.text_muted),
+            DelegateCardPhase::Done => (Some(crate::kit::icons::CHECK), theme.text_muted),
+            DelegateCardPhase::Failed => (Some(crate::kit::icons::DANGER_TRIANGLE), theme.danger),
+        };
+        let open_id = model.work_id.clone();
+        let details_sel = format!("bot-delegate-details-{}", model.work_id);
+        let details = details_link(format!("{row_id}-details").into(), theme)
+            .debug_selector(move || details_sel.clone())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(super::TranscriptEvent::OpenBotWork {
+                    work_id: open_id.clone(),
+                })
+            }));
+        let session_btn = model.worker_chat_id.as_ref().map(|chat_id| {
+            let chat_id = chat_id.clone();
+            let sess_sel = format!("bot-delegate-session-{}", model.work_id);
+            session_link(format!("{row_id}-session").into(), theme)
+                .debug_selector(move || sess_sel.clone())
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(super::TranscriptEvent::OpenBotSession {
+                        chat_id: chat_id.clone(),
+                    })
+                }))
+        });
+        let head = notice_head(
+            crate::kit::icons::PLAY,
+            tile_tone,
+            model.title.into(),
+            model.subtitle.into(),
+            theme,
+        )
+        .child(notice_status(
+            status_glyph,
+            model.phase.label(),
+            status_color,
+        ));
+        let card_sel = format!("bot-delegate-card-{}", model.work_id);
+        notice_surface(theme)
+            .debug_selector(move || card_sel.clone())
+            .child(head)
+            .children(model.summary.map(|summary| {
+                div()
+                    .px(px(12.0))
+                    .pb(px(8.0))
+                    .text_size(px(12.5))
+                    .line_height(px(18.0))
+                    .text_color(theme.text.opacity(0.82))
+                    .line_clamp(2)
+                    .child(SharedString::from(summary))
+            }))
+            .child(plan_rule())
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(details)
+                    .child(div().flex_1())
+                    .children(session_btn),
             )
             .into_any_element()
     }
@@ -1543,5 +1953,192 @@ mod tests {
                 Row { kind: RowKind::ToolGroup { .. }, .. },
             ] if name.as_ref() == "Morning brief" && routine_id.as_ref() == "r1"
         ));
+    }
+
+    #[test]
+    fn delegate_work_tool_call_becomes_inline_card_and_refused_stays_chip() {
+        let tool =
+            |id: &str, is_error: bool, resolved: bool, output: Option<&str>| MessagePart::Tool {
+                id: id.into(),
+                call: ToolCall::Unknown {
+                    name: "delegate_work".into(),
+                    input: Some(serde_json::json!({
+                        "title": "Add webhook retry backoff",
+                        "project": "web-api",
+                    })),
+                },
+                is_error,
+                resolved,
+                output: output.map(String::from),
+                progress: None,
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                permission: None,
+            };
+        let made =
+            "Delegated work \"Add webhook retry backoff\" (work w-del) in web-api is starting now.";
+        let refusal = "delegate_work always runs at the workspace default permission level.";
+        let none = PlanCalls::default();
+
+        assert!(is_delegate_call(&tool("c-live", false, false, None), &none));
+        assert!(is_delegate_call(
+            &tool("c-ok", false, true, Some(made)),
+            &none
+        ));
+        assert!(!is_delegate_call(
+            &tool("c-err", true, true, Some(refusal)),
+            &none
+        ));
+        assert!(!is_delegate_call(
+            &tool("c-old-refusal", false, true, Some(refusal)),
+            &none
+        ));
+        assert!(!is_delegate_call(
+            &tool("c-empty", false, true, None),
+            &none
+        ));
+
+        let mut del = work(WorkState::Running, vec![step(StepState::Running)]);
+        del.id = "w-del".into();
+        del.kind = cypher_proto::WorkKind::Delegate;
+        del.tool_call_id = Some("c-timeout".into());
+        let plans = PlanCalls::of(&BotRecords {
+            work: vec![del],
+            ..Default::default()
+        });
+        assert!(
+            is_delegate_call(
+                &tool("c-timeout", true, true, Some("IPC timed out")),
+                &plans
+            ),
+            "record matched by tool_call_id turns into inline card even after timeout"
+        );
+
+        let entry = SessionMessageEntry {
+            role: MessageRole::Assistant,
+            parts: vec![
+                tool("refused", false, true, Some(refusal)),
+                tool("c-ok", false, true, Some(made)),
+            ],
+            ..crate::test_fixtures::entry()
+        };
+        let mut parse = |_: &str, text: &str| Arc::new(parse_full(text));
+        let rows = entry_rows(&entry, false, &Default::default(), &none, &mut parse);
+        assert!(matches!(
+            &rows[..],
+            [
+                Row { kind: RowKind::ToolGroup { tools, .. }, .. },
+                Row {
+                    kind: RowKind::BotDelegate { call_id, title, project, resolved: true },
+                    ..
+                },
+            ] if tools.len() == 1
+                && tools[0].is_error
+                && call_id.as_ref() == "c-ok"
+                && title.as_ref() == "Add webhook retry backoff"
+                && project.as_ref() == "web-api"
+        ));
+    }
+
+    #[test]
+    fn delegate_card_model_has_no_approval_chrome_and_tracks_live_phases() {
+        let mut del = work(WorkState::Proposed, vec![step(StepState::Pending)]);
+        del.id = "w-del".into();
+        del.kind = cypher_proto::WorkKind::Delegate;
+        del.title = "Add webhook retry backoff".into();
+        del.summary = Some("Add exponential backoff with jitter and unit tests.".into());
+        del.decision = Some(cypher_proto::PlanDecision {
+            approve: true,
+            at: 100,
+        });
+        del.time_limit_minutes = Some(60);
+
+        // Default Delegate limit is workspace.min(60), so 60m is omitted; 90m is shown.
+        assert_eq!(own_limit(&del, 240), None);
+        del.time_limit_minutes = Some(90);
+        assert_eq!(own_limit(&del, 240), Some(90));
+
+        // Queued / starting before worker session lands: no approval controls, no session jump yet.
+        let starting = delegate_card_model(&del, Some("web-api"), None, Some(90), false);
+        assert!(!starting.show_approval_controls);
+        assert_eq!(starting.phase, DelegateCardPhase::Starting);
+        assert_eq!(starting.phase.label(), "Starting…");
+        assert_eq!(starting.subtitle, "Work · web-api · up to 1h 30m");
+        assert!(!starting.subtitle.contains("1 step"));
+        assert_eq!(starting.worker_chat_id, None);
+
+        // Running with worker session and branch: exposes direct session jump and branch subtitle.
+        del.state = WorkState::Running;
+        del.steps[0].state = StepState::Running;
+        del.steps[0].sessions = vec!["sess-1".into()];
+        let running = delegate_card_model(&del, Some("web-api"), Some("fix/retry"), None, false);
+        assert!(!running.show_approval_controls);
+        assert_eq!(running.phase, DelegateCardPhase::Running);
+        assert_eq!(running.phase.label(), "Running");
+        assert_eq!(running.subtitle, "Work · web-api · fix/retry");
+        assert_eq!(running.worker_chat_id.as_deref(), Some("sess-1"));
+
+        // Asking via session question OR step state.
+        assert_eq!(delegate_card_phase(&del, true), DelegateCardPhase::Asking);
+        del.steps[0].state = StepState::Asking;
+        assert_eq!(delegate_card_phase(&del, false), DelegateCardPhase::Asking);
+
+        // Stopping, Done, Failed, Stopped.
+        del.stop_requested_at = Some(200);
+        assert_eq!(
+            delegate_card_phase(&del, false),
+            DelegateCardPhase::Stopping
+        );
+        del.stop_requested_at = None;
+        del.state = WorkState::Done;
+        assert_eq!(delegate_card_phase(&del, false), DelegateCardPhase::Done);
+        del.state = WorkState::Failed;
+        assert_eq!(delegate_card_phase(&del, false), DelegateCardPhase::Failed);
+        del.state = WorkState::Stopped;
+        assert_eq!(delegate_card_phase(&del, false), DelegateCardPhase::Stopped);
+
+        // Streaming / pruned fallback copy before BotWork lands.
+        assert_eq!(
+            delegate_pending_copy("Add retry", "web-api", false),
+            ("Add retry".into(), "Work · web-api · Starting…".into())
+        );
+        assert_eq!(
+            delegate_pending_copy("", "", false),
+            ("Delegated work".into(), "Work · Starting…".into())
+        );
+        assert_eq!(
+            delegate_pending_copy("Add retry", "web-api", true),
+            (
+                "Add retry".into(),
+                "This work is no longer available.".into()
+            )
+        );
+
+        // Orchestrate Plan Card preserves multi-step subtitle & approval decision states.
+        let orch = work(
+            WorkState::Proposed,
+            vec![step(StepState::Pending), step(StepState::Pending)],
+        );
+        assert_eq!(
+            orch.card_subtitle(Some("web-api"), None),
+            "Plan · 2 steps · web-api"
+        );
+        assert_eq!(decision_word(plan_phase(&orch)), None);
+
+        // Worker metadata changes bump work_chats_key so the inline card redraws.
+        let records = BotRecords {
+            work: vec![del],
+            ..Default::default()
+        };
+        let mut chat = crate::test_fixtures::chat();
+        chat.id = "sess-1".into();
+        chat.branch = Some("fix/retry".into());
+        let k1 = work_chats_key(&records, &[chat.clone()], &[], Some("chat"), Some("b"));
+        chat.branch = Some("fix/retry-v2".into());
+        let k2 = work_chats_key(&records, &[chat], &[], Some("chat"), Some("b"));
+        assert_ne!(k1, k2);
     }
 }

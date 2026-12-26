@@ -22,9 +22,7 @@ use super::items::{
 use super::panel::{PanelHead, PanelItem};
 use super::*;
 use crate::transcript::bot_plan::{PlanPhase, format_span, phase_line, plan_phase, step_span};
-#[cfg(test)]
-use cypher_proto::WorkState;
-use cypher_proto::{BotWork, PlanText, StepState, WorkBodies};
+use cypher_proto::{BotWork, PlanText, StepState, WorkBodies, WorkState};
 
 #[cfg(test)]
 use super::board::CARD_SHORT;
@@ -61,6 +59,194 @@ impl PlanBodyWatch {
     pub(super) fn stop(&mut self) {
         self.task = None;
     }
+}
+
+/// Bottom live-steer input bar state for the currently open running Work item
+/// (docs/design/work-v2.md §7).
+///
+/// **E2E invariant:** Steer prose is NEVER written to `BotWork`; it goes
+/// strictly through `SteerBotWork` RPC (`SessionCommandPayload::Steer`).
+pub(in crate::shell) struct WorkSteerUi {
+    work_id: String,
+    input: Entity<TextInput>,
+    busy: bool,
+    error: Option<String>,
+    sent_note: Option<String>,
+    sent_clear: Option<Task<()>>,
+    _events: Subscription,
+}
+
+impl WorkSteerUi {
+    pub(super) fn work_id(&self) -> &str {
+        &self.work_id
+    }
+}
+
+/// How long the quiet "Steer sent" confirmation lingers before clearing.
+const STEER_SENT_CLEAR: Duration = Duration::from_millis(2500);
+
+/// Which Work Detail layout a `BotWork` renders (single-task `Delegate` vs
+/// multi-step `Orchestrate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::shell) enum WorkDetailLayout {
+    Delegate,
+    Orchestrate,
+}
+
+pub(in crate::shell) fn work_detail_layout(work: &BotWork) -> WorkDetailLayout {
+    if work.is_delegate() {
+        WorkDetailLayout::Delegate
+    } else {
+        WorkDetailLayout::Orchestrate
+    }
+}
+
+/// Whether the live Steer bar should show at the foot of the Work Detail panel
+/// (docs/design/work-v2.md §7): ONLY while the work item is actively running,
+/// not stopping, and has a live `steer_target_chat_id()`.
+pub(in crate::shell) fn can_steer_work(work: &BotWork) -> bool {
+    work.state == WorkState::Running
+        && work.stop_requested_at.is_none()
+        && work.steer_target_chat_id().is_some()
+}
+
+/// Exact `SteerBotWork` RPC request params (using Step 2's
+/// `SteerBotWorkRequest` contract verbatim plus optional `targetDeviceId`
+/// forwarding to the workspace's host device).
+pub(in crate::shell) fn steer_work_params(
+    work_id: &str,
+    prompt: &str,
+    message_id: &str,
+    target_device_id: Option<&str>,
+) -> serde_json::Value {
+    let req = cypher_proto::SteerBotWorkRequest {
+        work_id: work_id.to_string(),
+        prompt: prompt.to_string(),
+        message_id: Some(message_id.to_string()),
+    };
+    let mut params = serde_json::to_value(&req).unwrap_or_default();
+    if let Some(target) = target_device_id.map(str::trim).filter(|id| !id.is_empty())
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert(
+            "targetDeviceId".into(),
+            serde_json::Value::String(target.into()),
+        );
+    }
+    params
+}
+
+/// Fallback time limit in minutes when a `BotWork` row omits
+/// `time_limit_minutes` (`workspace_minutes.min(60)` for `Delegate`,
+/// `workspace_minutes` for `Orchestrate`).
+pub(super) fn work_time_fallback(work: &BotWork, workspace_minutes: u32) -> u32 {
+    if work.is_delegate() {
+        workspace_minutes.min(60)
+    } else {
+        workspace_minutes
+    }
+}
+
+/// Concise elapsed / limit summary for single-task `Delegate` Work Detail:
+/// - Running with `started_at`: `"12m / 1h"`
+/// - Running/Starting before `started_at`: `"up to 1h"`
+/// - Ended with `started_at` and `ended_at`: `"Took 14m"`
+pub(in crate::shell) fn delegate_time_summary(
+    work: &BotWork,
+    workspace_minutes: u32,
+    now_ms: i64,
+) -> Option<String> {
+    let fallback = work_time_fallback(work, workspace_minutes);
+    let limit = cypher_proto::format_work_limit(work.limit_minutes(fallback));
+    match plan_phase(work) {
+        PlanPhase::Running | PlanPhase::Stopping => match work.started_at {
+            Some(start) => Some(format!("{} / {limit}", format_span(now_ms - start))),
+            None => Some(format!("up to {limit}")),
+        },
+        PlanPhase::Awaiting | PlanPhase::Starting => Some(format!("up to {limit}")),
+        PlanPhase::Done | PlanPhase::Failed | PlanPhase::Stopped => work
+            .started_at
+            .zip(work.ended_at)
+            .map(|(start, end)| format!("Took {}", format_span(end - start))),
+        PlanPhase::Cancelling | PlanPhase::Cancelled => None,
+    }
+}
+
+/// Pure single-task model for `WorkKind::Delegate` detail panel: omits
+/// multi-step rail & coordinator chrome and projects session, brief, and
+/// live steer gating cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::shell) struct DelegateDetailView {
+    pub worker_chat_id: Option<String>,
+    pub live_note: Option<String>,
+    pub summary: Option<String>,
+    pub brief: Option<String>,
+    pub brief_loading: bool,
+    pub shows_step_rail: bool,
+    pub shows_coordinator_link: bool,
+    pub shows_steer_bar: bool,
+}
+
+pub(in crate::shell) fn delegate_detail_view(
+    work: &BotWork,
+    text: &PlanText,
+) -> DelegateDetailView {
+    let worker_chat_id = work
+        .steps
+        .first()
+        .and_then(|s| s.sessions.first())
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let live_note = work
+        .steps
+        .first()
+        .and_then(|s| s.note.as_deref())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string);
+    let step_prompt = text
+        .detail(0)
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    let request_fallback = shows_request(work)
+        .then(|| text.instruction.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let brief = step_prompt.or(request_fallback);
+    let summary = work
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            brief
+                .as_deref()
+                .is_none_or(|b| !b.trim().eq_ignore_ascii_case(s))
+        })
+        .filter(|s| !s.eq_ignore_ascii_case(work.title.trim()))
+        .map(str::to_string);
+    let brief_loading = text.plan.is_preview() && brief.as_deref().is_some_and(is_cut);
+    DelegateDetailView {
+        worker_chat_id,
+        live_note,
+        summary,
+        brief,
+        brief_loading,
+        shows_step_rail: false,
+        shows_coordinator_link: false,
+        shows_steer_bar: can_steer_work(work),
+    }
+}
+
+/// Worker session metadata resolved from `state.chats` for a `Delegate` work item.
+struct DelegateWorkerRow {
+    chat_id: String,
+    title: String,
+    status: ChatIndicator,
+    branch: Option<String>,
+    listed: bool,
 }
 
 /// Whether the page needs `work`'s body: its row was cut to previews.
@@ -177,18 +363,10 @@ pub(super) fn work_card<'a>(
     }
 }
 
-/// A running item's second line: "Step 2 of 4 · Run the tests in web".
+/// A running item's second line, reusing Step 1's single-task-aware
+/// `BotWork::running_step_summary` (`Delegate` omits `"Step 1 of 1"`).
 pub(super) fn current_step_line(work: &BotWork) -> String {
-    let total = work.steps.len();
-    match work.current_step() {
-        Some((ix, step)) => format!(
-            "Step {} of {total} · {}",
-            ix + 1,
-            transcript::single_line(&step.title)
-        ),
-        None if total > 0 => format!("Finishing · {total} of {total} steps done"),
-        None => "Starting…".to_string(),
-    }
+    work.running_step_summary()
 }
 
 /// A finished item's one line: its result's first paragraph, else how it
@@ -272,8 +450,15 @@ impl WorkStatusTip {
     fn of(work: &BotWork) -> Self {
         let now = Utc::now().timestamp_millis();
         let when = parts::past_full_ms;
-        let mut times = vec![("Proposed", when(work.created_at))];
-        if let Some(decision) = &work.decision {
+        let created_label = if work.is_delegate() {
+            "Delegated"
+        } else {
+            "Proposed"
+        };
+        let mut times = vec![(created_label, when(work.created_at))];
+        if !work.is_delegate()
+            && let Some(decision) = &work.decision
+        {
             times.push((
                 if decision.approve {
                     "Approved"
@@ -436,7 +621,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<(PanelHead, gpui::Div)> {
         let now = Utc::now();
-        let (work, steps, thread_listed, shared) = {
+        let (work, steps, worker_row, thread_listed, shared, workspace_limit) = {
             let state = self.state.read(cx);
             let work = state
                 .bot_records
@@ -474,20 +659,90 @@ impl Shell {
                     (project, sessions)
                 })
                 .collect();
-            let thread_listed = work
-                .thread_chat_id
-                .as_deref()
-                .is_some_and(|id| state.chats.iter().any(|c| c.id == id));
+            let worker_row = work
+                .is_delegate()
+                .then(|| {
+                    let chat_id = work
+                        .steps
+                        .first()
+                        .and_then(|s| s.sessions.first())
+                        .map(String::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())?;
+                    let space_path = work
+                        .steps
+                        .first()
+                        .and_then(|s| s.project.as_deref())
+                        .and_then(|id| state.space_row(id))
+                        .map(|s| s.path.as_str());
+                    match state.chats.iter().find(|c| c.id == chat_id) {
+                        Some(chat) => {
+                            let title = transcript::single_line(
+                                super::items::plain_markdown(
+                                    chat.title.as_deref().unwrap_or(&work.title),
+                                )
+                                .trim_start_matches(['-', '*', '#', '>', ' ']),
+                            );
+                            let branch = chat
+                                .branch
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|b| !b.is_empty())
+                                .map(str::to_string)
+                                .or_else(|| {
+                                    let cwd = chat.cwd.as_deref()?.trim();
+                                    let differs = space_path.is_none_or(|p| p != cwd);
+                                    differs.then(|| super::topics::worktree_chip_label(cwd))
+                                });
+                            Some(DelegateWorkerRow {
+                                chat_id: chat_id.to_string(),
+                                title,
+                                status: state.display_status_for(chat, now),
+                                branch,
+                                listed: true,
+                            })
+                        }
+                        None => Some(DelegateWorkerRow {
+                            chat_id: chat_id.to_string(),
+                            title: "A session not on this device yet".to_string(),
+                            status: ChatIndicator::Idle,
+                            branch: None,
+                            listed: false,
+                        }),
+                    }
+                })
+                .flatten();
+            let thread_listed = !work.is_delegate()
+                && work
+                    .thread_chat_id
+                    .as_deref()
+                    .is_some_and(|id| state.chats.iter().any(|c| c.id == id));
             let shared = shared_project(&work).and_then(|space| {
                 project_label(state, space, theme).map(|label| (space.to_string(), label))
             });
-            (work, steps, thread_listed, shared)
+            let workspace_limit = state
+                .bots
+                .iter()
+                .find(|b| b.id == work.bot_id)
+                .map_or(240, |b| b.plans.time_limit_minutes());
+            (
+                work,
+                steps,
+                worker_row,
+                thread_listed,
+                shared,
+                workspace_limit,
+            )
         };
         let phase = plan_phase(&work);
         self.follow_plan_body(&work, cx);
         let text = self.plan_text(&work);
         let head = PanelHead {
-            glyph: icons::HIERARCHY,
+            glyph: if work.is_delegate() {
+                icons::PLAY
+            } else {
+                icons::HIERARCHY
+            },
             tint: None,
             title: work.title.clone(),
         };
@@ -497,102 +752,676 @@ impl Shell {
             phase,
             shared.as_ref(),
             thread_listed,
+            workspace_limit,
             theme,
             cx,
         ));
 
         let mut body = div().p(px(8.0)).pb(px(14.0)).flex().flex_col();
-        // What was asked, as a quote, while the plan is still to judge
-        // against it; after that the title stands for it (the request is
-        // its tooltip).
-        let quoted = phase.awaiting() && shows_request(&work);
-        let loading = plan_loading_at(&text, quoted, |ix| {
-            shows_plan(phase) && self.step_open(&work.id, ix, true)
-        });
-        if quoted {
-            body = body.child(
-                div()
-                    .mx(px(8.0))
-                    .mt(px(6.0))
-                    .mb(px(10.0))
-                    .pl(px(10.0))
-                    .border_l_2()
-                    .border_color(crate::kit::theme::hairline(0.2))
-                    .child(super::items::panel_markdown(
-                        &text.instruction,
-                        format!("bot-work-request-{}", work.id),
-                        12.5,
-                        theme.text_muted,
-                        theme,
-                        window,
-                    ))
-                    .when(loading == Some(PlanLoading::Request), |el| {
-                        el.child(loading_line(PLAN_LOADING, theme))
-                    }),
-            );
-        }
         let mut resulted = false;
         // What it produced comes before how it got there.
-        if let Some(result) = text
-            .result
-            .as_ref()
-            .filter(|r| phase.ended() && !r.trim().is_empty())
-        {
+        let render_result = |this: &Self,
+                             work: &BotWork,
+                             text: &PlanText,
+                             result: &String,
+                             cx: &mut Context<Self>| {
             let key = format!("bot-work-result-{}", work.id);
-            body = body.child(
-                div()
-                    .id(SharedString::from(key.clone()))
-                    .on_hover(motion::hover_listener(key.clone()))
-                    .flex()
-                    .flex_col()
-                    .child(
-                        section_head("Result", true, theme)
-                            .child(div().flex_1())
-                            // Copy, shown with the pointer over the result.
-                            .child(
-                                self.copy_button(
-                                    format!("{key}-copy"),
-                                    result.clone(),
-                                    motion::hover_t(&key),
-                                    theme,
-                                    cx,
-                                )
-                                .mr(px(-6.0)),
-                            ),
-                    )
-                    .child(
+            div()
+                .id(SharedString::from(key.clone()))
+                .on_hover(motion::hover_listener(key.clone()))
+                .flex()
+                .flex_col()
+                .child(
+                    section_head("Result", true, theme)
+                        .child(div().flex_1())
+                        // Copy, shown with the pointer over the result.
+                        .child(
+                            this.copy_button(
+                                format!("{key}-copy"),
+                                result.clone(),
+                                motion::hover_t(&key),
+                                theme,
+                                cx,
+                            )
+                            .mr(px(-6.0)),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .child(super::items::panel_markdown(
+                            result,
+                            format!("{key}-text"),
+                            13.0,
+                            theme.text,
+                            theme,
+                            window,
+                        ))
+                        .when(text.result_source.is_preview(), |el| {
+                            el.child(loading_line(RESULT_LOADING, theme))
+                        }),
+                )
+        };
+
+        match work_detail_layout(&work) {
+            WorkDetailLayout::Delegate => {
+                if let Some(result) = text
+                    .result
+                    .as_ref()
+                    .filter(|r| phase.ended() && !r.trim().is_empty())
+                {
+                    body = body.child(render_result(self, &work, &text, result, cx));
+                    resulted = true;
+                }
+                body = body.child(self.render_delegate_body(
+                    &work,
+                    &text,
+                    worker_row.as_ref(),
+                    phase,
+                    resulted,
+                    theme,
+                    window,
+                    cx,
+                ));
+            }
+            WorkDetailLayout::Orchestrate => {
+                // What was asked, as a quote, while the plan is still to judge
+                // against it; after that the title stands for it (the request is
+                // its tooltip).
+                let quoted = phase.awaiting() && shows_request(&work);
+                let loading = plan_loading_at(&text, quoted, |ix| {
+                    shows_plan(phase) && self.step_open(&work.id, ix, true)
+                });
+                if quoted {
+                    body = body.child(
                         div()
-                            .px(px(8.0))
+                            .mx(px(8.0))
+                            .mt(px(6.0))
+                            .mb(px(10.0))
+                            .pl(px(10.0))
+                            .border_l_2()
+                            .border_color(crate::kit::theme::hairline(0.2))
                             .child(super::items::panel_markdown(
-                                result,
-                                format!("{key}-text"),
-                                13.0,
-                                theme.text,
+                                &text.instruction,
+                                format!("bot-work-request-{}", work.id),
+                                12.5,
+                                theme.text_muted,
                                 theme,
                                 window,
                             ))
-                            .when(text.result_source.is_preview(), |el| {
-                                el.child(loading_line(RESULT_LOADING, theme))
+                            .when(loading == Some(PlanLoading::Request), |el| {
+                                el.child(loading_line(PLAN_LOADING, theme))
                             }),
-                    ),
-            );
-            resulted = true;
+                    );
+                }
+                if let Some(result) = text
+                    .result
+                    .as_ref()
+                    .filter(|r| phase.ended() && !r.trim().is_empty())
+                {
+                    body = body.child(render_result(self, &work, &text, result, cx));
+                    resulted = true;
+                }
+                if !work.steps.is_empty() {
+                    body = body.child(
+                        self.work_flow(
+                            &work,
+                            &text,
+                            loading,
+                            steps,
+                            phase,
+                            resulted,
+                            shared.is_some(),
+                            theme,
+                            window,
+                            cx,
+                        )
+                        .debug_selector(|| "bot-work-orchestrate-flow".into()),
+                    );
+                }
+            }
         }
-        if !work.steps.is_empty() {
-            body = body.child(self.work_flow(
-                &work,
-                &text,
-                loading,
-                steps,
-                phase,
-                resulted,
-                shared.is_some(),
-                theme,
-                window,
-                cx,
-            ));
+
+        // Bottom live Steer bar (docs/design/work-v2.md §7): visible ONLY on
+        // actively running, non-stopping Work with a live steer target chat id.
+        if can_steer_work(&work) {
+            self.board.panel_footer = Some(self.render_work_steer_bar(&work, theme, cx));
+        } else if self
+            .board
+            .work_steer
+            .as_ref()
+            .is_some_and(|steer| steer.work_id == work.id)
+        {
+            self.board.work_steer = None;
         }
         Some((head, body))
+    }
+
+    /// Single-task layout for `WorkKind::Delegate` Work Detail: omits
+    /// redundant `"Step 1 of 1"` / multi-step rail chrome and surfaces the
+    /// clickable worker session row (with branch & Git diff jump), any live
+    /// step note, and the concise brief.
+    #[allow(clippy::too_many_arguments)]
+    fn render_delegate_body(
+        &self,
+        work: &BotWork,
+        text: &PlanText,
+        worker: Option<&DelegateWorkerRow>,
+        phase: PlanPhase,
+        resulted: bool,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let view = delegate_detail_view(work, text);
+        let ticker = self.pulse_ticker.entity_id();
+        let asking = phase.running() && work.steps.iter().any(|s| s.state == StepState::Asking);
+        let mut container = div()
+            .debug_selector(|| "bot-work-delegate-body".into())
+            .flex()
+            .flex_col();
+
+        // ── Worker session ──
+        if resulted {
+            container = container.child(section_rule());
+        }
+        container = container.child(section_head("Session", !resulted, theme));
+
+        match worker {
+            Some(worker) if worker.listed => {
+                let chat_id = worker.chat_id.clone();
+                let diff_chat_id = worker.chat_id.clone();
+                let row_key = format!("bot-work-delegate-session-{}", worker.chat_id);
+                let diff_key = format!("bot-work-delegate-diff-{}", worker.chat_id);
+                let branch_glyph = if work.worktree == Some(true) {
+                    icons::GIT_WORKTREE
+                } else {
+                    icons::GIT_BRANCH
+                };
+                let branch_label = worker.branch.clone().or_else(|| {
+                    (work.worktree == Some(true)).then(|| "Isolated worktree".to_string())
+                });
+                let diff_button =
+                    div()
+                        .id(SharedString::from(diff_key.clone()))
+                        .debug_selector(|| "bot-work-delegate-diff".into())
+                        .flex_none()
+                        .h(px(22.0))
+                        .px(px(6.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .cursor_pointer()
+                        .text_size(px(11.0))
+                        .text_color(motion::hover_blend(&diff_key, theme.text_muted, theme.text))
+                        .bg(motion::hover_blend(
+                            &diff_key,
+                            crate::kit::theme::ink(0.03),
+                            crate::kit::theme::ink(0.08),
+                        ))
+                        .on_hover(motion::hover_listener(diff_key.clone()))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                super::super::session::FindTooltip(
+                                    "Inspect branch changes in Git".into(),
+                                )
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.open_worker_session_diff(diff_chat_id.clone(), cx);
+                        }))
+                        .child(icon(branch_glyph).size(px(11.0)).flex_none().text_color(
+                            motion::hover_blend(&diff_key, theme.text_muted, theme.text),
+                        ))
+                        .child(SharedString::from("Diff"));
+                let row = div()
+                    .id(SharedString::from(row_key.clone()))
+                    .debug_selector(|| "bot-work-delegate-session".into())
+                    .mx(px(2.0))
+                    .px(px(6.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .cursor_pointer()
+                    .bg(motion::hover_blend(
+                        &row_key,
+                        crate::kit::theme::wash(0.0),
+                        crate::kit::theme::wash(0.05),
+                    ))
+                    .on_hover(motion::hover_listener(row_key.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_chat(chat_id.clone(), cx);
+                    }))
+                    .when_some(session_word(worker.status, theme), |el, (word, _)| {
+                        el.tooltip(move |_, cx| {
+                            cx.new(|_| super::super::session::FindTooltip(word.into()))
+                                .into()
+                        })
+                    })
+                    .child(mark_cell(session_mark(worker.status, ticker, theme)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .line_height(px(17.0))
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(worker.title.clone())),
+                            )
+                            .when_some(branch_label, |el, branch| {
+                                el.child(
+                                    div()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .child(
+                                            icon(branch_glyph)
+                                                .size(px(10.5))
+                                                .flex_none()
+                                                .text_color(theme.text_muted.opacity(0.75)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .line_height(px(14.0))
+                                                .text_color(theme.text_muted)
+                                                .child(SharedString::from(branch)),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(diff_button)
+                    .child(arrow_in(&row_key, theme));
+                container = container.child(row);
+            }
+            Some(worker) => {
+                container = container.child(
+                    div()
+                        .debug_selector(|| "bot-work-delegate-session".into())
+                        .mx(px(2.0))
+                        .px(px(6.0))
+                        .py(px(6.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(mark_cell(session_mark(ChatIndicator::Idle, ticker, theme)))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_faint)
+                                .child(SharedString::from(worker.title.clone())),
+                        ),
+                );
+            }
+            None => {
+                let waiting_copy = match phase {
+                    PlanPhase::Starting => "Queued for an available slot…",
+                    PlanPhase::Running | PlanPhase::Stopping => "Starting worker session…",
+                    _ => "No worker session started.",
+                };
+                container = container.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(waiting_copy)),
+                );
+            }
+        }
+
+        if let Some(note) = view.live_note {
+            container = container.child(div().px(px(8.0)).pt(px(4.0)).child(
+                super::items::panel_markdown(
+                    &note,
+                    format!("bot-work-delegate-note-{}", work.id),
+                    12.0,
+                    if asking {
+                        theme.warning
+                    } else {
+                        theme.text_muted
+                    },
+                    theme,
+                    window,
+                ),
+            ));
+        }
+
+        // ── Concise brief ──
+        if view.summary.is_some() || view.brief.is_some() {
+            container = container
+                .child(section_rule())
+                .child(section_head("Brief", false, theme));
+            if let Some(summary) = view.summary {
+                container = container.child(
+                    div()
+                        .px(px(8.0))
+                        .pb(px(6.0))
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(theme.text)
+                        .child(SharedString::from(summary)),
+                );
+            }
+            if let Some(brief) = view.brief {
+                container = container.child(
+                    div()
+                        .px(px(8.0))
+                        .child(super::items::panel_markdown(
+                            &brief,
+                            format!("bot-work-delegate-brief-{}", work.id),
+                            12.5,
+                            theme.text_muted,
+                            theme,
+                            window,
+                        ))
+                        .when(view.brief_loading, |el| {
+                            el.child(loading_line(PLAN_LOADING, theme))
+                        }),
+                );
+            }
+        }
+
+        container
+    }
+
+    /// Ensure the bottom live-steer input exists for `work_id`.
+    fn ensure_work_steer(&mut self, work_id: &str, cx: &mut Context<Self>) {
+        if self
+            .board
+            .work_steer
+            .as_ref()
+            .is_some_and(|s| s.work_id == work_id)
+        {
+            return;
+        }
+        let input = cx.new(|cx| {
+            let mut field = TextInput::new("Steer this work…", cx);
+            field.set_metrics(12.5, 18.0);
+            field
+        });
+        let wid = work_id.to_string();
+        let events = cx.subscribe(&input, move |this: &mut Shell, _, event, cx| match event {
+            TextInputEvent::Submitted | TextInputEvent::ModSubmitted => {
+                this.submit_work_steer(&wid, cx);
+            }
+            TextInputEvent::Edited => {
+                let has_text = this
+                    .board
+                    .work_steer
+                    .as_ref()
+                    .filter(|s| s.work_id == wid)
+                    .is_some_and(|s| !s.input.read(cx).text().is_empty());
+                if has_text
+                    && let Some(steer) = this.board.work_steer.as_mut().filter(|s| s.work_id == wid)
+                {
+                    steer.error = None;
+                    steer.sent_note = None;
+                    steer.sent_clear = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.board.work_steer = Some(WorkSteerUi {
+            work_id: work_id.to_string(),
+            input,
+            busy: false,
+            error: None,
+            sent_note: None,
+            sent_clear: None,
+            _events: events,
+        });
+    }
+
+    /// Send the typed steer prompt through `SteerBotWork` RPC with a fresh
+    /// `message_id` (NEVER stored on `BotWork`).
+    pub(super) fn submit_work_steer(&mut self, work_id: &str, cx: &mut Context<Self>) {
+        let Some(steer) = self
+            .board
+            .work_steer
+            .as_ref()
+            .filter(|s| s.work_id == work_id)
+        else {
+            return;
+        };
+        if steer.busy {
+            return;
+        }
+        let input = steer.input.clone();
+        let prompt = input.read(cx).text().trim().to_string();
+        if prompt.is_empty() {
+            return;
+        }
+        let (steerable, target_device_id) = {
+            let state = self.state.read(cx);
+            let work = state.bot_records.work.iter().find(|w| w.id == work_id);
+            let steerable = work.is_some_and(can_steer_work);
+            let host = work
+                .and_then(|w| state.bots.iter().find(|b| b.id == w.bot_id))
+                .map(|b| b.host_device_id.clone());
+            (steerable, host)
+        };
+        if !steerable {
+            if let Some(steer) = self
+                .board
+                .work_steer
+                .as_mut()
+                .filter(|s| s.work_id == work_id)
+            {
+                steer.error = Some("This work is no longer running.".into());
+            }
+            cx.notify();
+            return;
+        }
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let params = steer_work_params(work_id, &prompt, &message_id, target_device_id.as_deref());
+        if let Some(steer) = self
+            .board
+            .work_steer
+            .as_mut()
+            .filter(|s| s.work_id == work_id)
+        {
+            steer.busy = true;
+            steer.error = None;
+            steer.sent_note = None;
+            steer.sent_clear = None;
+        }
+        cx.notify();
+
+        let wid = work_id.to_string();
+        self.board_call(
+            methods::STEER_BOT_WORK,
+            params,
+            cx,
+            move |this, result, cx| match result {
+                Ok(_) => {
+                    let clear_wid = wid.clone();
+                    if let Some(steer) = this.board.work_steer.as_mut().filter(|s| s.work_id == wid)
+                    {
+                        let clear_input = steer.input.clone();
+                        clear_input.update(cx, |field, cx| field.set_text("", cx));
+                        steer.busy = false;
+                        steer.error = None;
+                        steer.sent_note = Some("Steer sent".into());
+                        steer.sent_clear = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(STEER_SENT_CLEAR).await;
+                            let _ = this.update(cx, |this, cx| {
+                                if let Some(steer) = this
+                                    .board
+                                    .work_steer
+                                    .as_mut()
+                                    .filter(|s| s.work_id == clear_wid)
+                                {
+                                    steer.sent_note = None;
+                                    steer.sent_clear = None;
+                                    cx.notify();
+                                }
+                            });
+                        }));
+                    }
+                    cx.notify();
+                }
+                Err(err) => {
+                    if let Some(steer) = this.board.work_steer.as_mut().filter(|s| s.work_id == wid)
+                    {
+                        steer.busy = false;
+                        steer.sent_note = None;
+                        steer.error = Some(match err {
+                            super::parts::CallError::Unknown => {
+                                "Live steer requires a newer engine on this host.".into()
+                            }
+                            other => other.to_string(),
+                        });
+                    }
+                    cx.notify();
+                }
+            },
+        );
+    }
+
+    /// Compact bottom live-steer input bar pinned in `panel_footer`.
+    fn render_work_steer_bar(
+        &mut self,
+        work: &BotWork,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_work_steer(&work.id, cx);
+        let Some(steer) = self
+            .board
+            .work_steer
+            .as_ref()
+            .filter(|s| s.work_id == work.id)
+        else {
+            return gpui::Empty.into_any_element();
+        };
+        let input = steer.input.clone();
+        let busy = steer.busy;
+        let error = steer.error.clone();
+        let sent_note = steer.sent_note.clone();
+        let has_text = !input.read(cx).text().trim().is_empty();
+        let ready = has_text && !busy;
+        let send_wid = work.id.clone();
+        let focus_input = input.clone();
+        let send_key = format!("bot-work-steer-send-{}", work.id);
+
+        let send_btn = div()
+            .id(SharedString::from(send_key.clone()))
+            .debug_selector(|| "bot-work-steer-send".into())
+            .flex_none()
+            .h(px(24.0))
+            .px(px(if busy { 8.0 } else { 6.0 }))
+            .rounded(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .when(ready, |el| {
+                el.cursor_pointer()
+                    .bg(motion::hover_blend(
+                        &send_key,
+                        crate::kit::theme::ink(0.08),
+                        crate::kit::theme::ink(0.14),
+                    ))
+                    .on_hover(motion::hover_listener(send_key.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.submit_work_steer(&send_wid, cx);
+                    }))
+            })
+            .when(!ready, |el| el.opacity(0.45))
+            .tooltip(|_, cx| {
+                cx.new(|_| super::super::session::FindTooltip("Send steer (Enter)".into()))
+                    .into()
+            })
+            .child(if busy {
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child("Sending…")
+                    .into_any_element()
+            } else {
+                icon(icons::ARROW_UP)
+                    .size(px(12.0))
+                    .text_color(theme.text)
+                    .into_any_element()
+            });
+
+        div()
+            .id(SharedString::from(format!("bot-work-steer-{}", work.id)))
+            .debug_selector(|| "bot-work-steer-bar".into())
+            .px(px(4.0))
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(crate::kit::theme::hairline(0.10))
+                    .bg(crate::kit::theme::ink(0.035))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        let handle = focus_input.focus_handle(cx);
+                        window.focus(&handle, cx);
+                    })
+                    .child(
+                        icon(icons::STEER)
+                            .size(px(12.0))
+                            .flex_none()
+                            .text_color(theme.text_muted),
+                    )
+                    .child(div().flex_1().min_w_0().child(input))
+                    .child(send_btn),
+            )
+            .when_some(error, |el, err| {
+                el.child(
+                    div()
+                        .debug_selector(|| "bot-work-steer-error".into())
+                        .px(px(4.0))
+                        .text_size(px(11.5))
+                        .line_height(px(15.0))
+                        .text_color(theme.danger)
+                        .child(SharedString::from(err)),
+                )
+            })
+            .when_some(sent_note, |el, note| {
+                el.child(
+                    div()
+                        .debug_selector(|| "bot-work-steer-sent".into())
+                        .px(px(4.0))
+                        .text_size(px(11.5))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(note)),
+                )
+            })
+            .into_any_element()
     }
 
     /// Whether step `ix` of `work_id` shows its details: as the owner
@@ -718,6 +1547,27 @@ impl Shell {
         })
     }
 
+    /// Tests: the bottom live-steer text input when visible for the open work.
+    #[cfg(test)]
+    pub(in crate::shell) fn work_steer_input_for_test(&self) -> Option<Entity<TextInput>> {
+        self.board.work_steer.as_ref().map(|s| s.input.clone())
+    }
+
+    /// Tests: `(work_id, busy, error, sent_note)` of the open live-steer bar.
+    #[cfg(test)]
+    pub(in crate::shell) fn work_steer_state_for_test(
+        &self,
+    ) -> Option<(String, bool, Option<String>, Option<String>)> {
+        self.board.work_steer.as_ref().map(|s| {
+            (
+                s.work_id.clone(),
+                s.busy,
+                s.error.clone(),
+                s.sent_note.clone(),
+            )
+        })
+    }
+
     /// The work page's header. A bar of controls at the very top: the
     /// status at the left (its mark and a word, the times on hover), every
     /// button at the right. Then the title, and under it only the project
@@ -731,6 +1581,7 @@ impl Shell {
         phase: PlanPhase,
         shared: Option<&(String, super::items::ProjectLabel)>,
         thread_listed: bool,
+        workspace_limit: u32,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -754,7 +1605,7 @@ impl Shell {
         // The level its sessions run at, while it can still change: the
         // header says it once, and a pick on a running plan applies at once.
         controls.extend(self.level_picker("bot-work-level", work, theme, cx));
-        if thread_listed {
+        if !work.is_delegate() && thread_listed {
             let thread = PanelItem::Thread(work.thread_chat_id.clone().unwrap_or_default());
             let tip = match super::choice::choice_words(&work.coordinator_choice, |id| {
                 self.known_model_label(id)
@@ -768,6 +1619,7 @@ impl Shell {
                 // Not a step's session (those are rows under their step):
                 // the one that runs the plan and starts them.
                 super::items::icon_button("bot-work-thread", icons::HIERARCHY, tip, theme)
+                    .debug_selector(|| "bot-work-thread".into())
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.open_panel(thread.clone(), cx)),
                     )
@@ -917,27 +1769,58 @@ impl Shell {
                 cx,
             )
         });
-        let subtitle: Option<AnyElement> = match (source_topic, place) {
-            (Some(topic_el), Some(place)) => Some(
+        let time_summary = work
+            .is_delegate()
+            .then(|| {
+                delegate_time_summary(work, workspace_limit, Utc::now().timestamp_millis()).map(
+                    |span| {
+                        div()
+                            .debug_selector(|| "bot-work-delegate-time".into())
+                            .flex_none()
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(span))
+                            .into_any_element()
+                    },
+                )
+            })
+            .flatten();
+        let mut sub_parts: Vec<AnyElement> = Vec::new();
+        if let Some(topic_el) = source_topic {
+            sub_parts.push(topic_el);
+        }
+        if let Some(place_el) = place {
+            sub_parts.push(place_el.into_any_element());
+        }
+        if let Some(time_el) = time_summary {
+            sub_parts.push(time_el);
+        }
+        let subtitle: Option<AnyElement> = match sub_parts.len() {
+            0 => None,
+            1 => Some(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(sub_parts.pop().expect("single subtitle part"))
+                    .into_any_element(),
+            ),
+            _ => {
+                let mut row = div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(topic_el)
-                    .child(div().flex_none().text_color(theme.text_faint).child("·"))
-                    .child(place)
-                    .into_any_element(),
-            ),
-            (Some(topic_el), None) => {
-                Some(div().flex_1().min_w_0().child(topic_el).into_any_element())
+                    .gap(px(6.0));
+                for (ix, part) in sub_parts.into_iter().enumerate() {
+                    if ix > 0 {
+                        row = row.child(div().flex_none().text_color(theme.text_faint).child("·"));
+                    }
+                    row = row.child(part);
+                }
+                Some(row.into_any_element())
             }
-            (None, Some(place)) => Some(place.into_any_element()),
-            (None, None) => None,
         };
-        // Under the title: source topic badge and (when shared) the project.
+        // Under the title: source topic badge, shared project, and (for Delegate) elapsed/limit.
         super::items::item_header(status, controls, title, subtitle, theme)
     }
 
@@ -960,6 +1843,7 @@ impl Shell {
             Some(quote) => {
                 format!("Permissions for this plan's sessions. You asked: \u{201c}{quote}\u{201d}")
             }
+            None if work.is_delegate() => "Permissions for this work's session".to_string(),
             None => "Permissions for this plan's sessions".to_string(),
         });
         let selector = key.to_string();
@@ -1022,13 +1906,14 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let fallback = self
+        let workspace_limit = self
             .state
             .read(cx)
             .bots
             .iter()
             .find(|b| b.id == work.bot_id)
             .map_or(240, |b| b.plans.time_limit_minutes());
+        let fallback = work_time_fallback(work, workspace_limit);
         let deadline = work.deadline_ms(fallback)?;
         let added = work.time_added_minutes.unwrap_or(0);
         if added + 60 > cypher_proto::PLAN_TIME_ADDED_MAX_MINUTES {
@@ -1825,5 +2710,131 @@ mod tests {
         assert_eq!(result_line(&done), "Done · took 1m");
         done.result = Some("Opened PR #42\nwith the fix".into());
         assert_eq!(result_line(&done), "Opened PR #42 with the fix");
+    }
+
+    #[test]
+    fn delegate_detail_uses_single_task_layout_without_step_rail() {
+        let mut del = work("w-del", WorkState::Running, 1_000);
+        del.kind = cypher_proto::WorkKind::Delegate;
+        del.title = "Add webhook retry backoff".into();
+        del.summary = Some("Add capped exponential backoff with jitter.".into());
+        del.instruction = "Update src/webhooks/dispatch.ts and run webhook unit tests.".into();
+        del.started_at = Some(1_000);
+        del.ended_at = None;
+        del.time_limit_minutes = Some(60);
+        let mut s = step("Add webhook retry backoff", StepState::Running);
+        s.sessions = vec!["sess-worker-1".into()];
+        s.note = Some("Running npm test -- webhook".into());
+        del.steps = vec![s];
+
+        assert_eq!(work_detail_layout(&del), WorkDetailLayout::Delegate);
+        assert_eq!(work_time_fallback(&del, 240), 60);
+        assert_eq!(
+            delegate_time_summary(&del, 240, 1_000 + 12 * 60_000),
+            Some("12m / 1h".into())
+        );
+        assert_eq!(current_step_line(&del), "Running npm test -- webhook");
+        assert!(!phase_line(&del, 1_000 + 12 * 60_000).contains("step 1 of 1"));
+
+        let text = PlanText::of(&del, None);
+        let view = delegate_detail_view(&del, &text);
+        assert!(!view.shows_step_rail);
+        assert!(!view.shows_coordinator_link);
+        assert_eq!(view.worker_chat_id.as_deref(), Some("sess-worker-1"));
+        assert_eq!(
+            view.live_note.as_deref(),
+            Some("Running npm test -- webhook")
+        );
+        assert_eq!(
+            view.summary.as_deref(),
+            Some("Add capped exponential backoff with jitter.")
+        );
+        assert_eq!(
+            view.brief.as_deref(),
+            Some("Update src/webhooks/dispatch.ts and run webhook unit tests.")
+        );
+        assert!(!view.brief_loading);
+
+        // Orchestrate preserves multi-step rail and workspace fallback limit.
+        let mut orch = work("w-orch", WorkState::Running, 1_000);
+        orch.steps = vec![
+            step("Profile", StepState::Done),
+            step("Fix", StepState::Running),
+        ];
+        assert_eq!(work_detail_layout(&orch), WorkDetailLayout::Orchestrate);
+        assert_eq!(work_time_fallback(&orch, 240), 240);
+    }
+
+    #[test]
+    fn live_steer_bar_gating_and_rpc_params_match_contract() {
+        // Delegate: Running + worker session + not stopping -> steerable.
+        let mut del = work("w-del", WorkState::Running, 1_000);
+        del.kind = cypher_proto::WorkKind::Delegate;
+        del.ended_at = None;
+        let mut s = step("Run tests", StepState::Running);
+        s.sessions = vec!["sess-worker-1".into()];
+        del.steps = vec![s];
+        assert!(can_steer_work(&del));
+
+        // Stopping hides steer bar.
+        del.stop_requested_at = Some(2_000);
+        assert!(!can_steer_work(&del));
+        del.stop_requested_at = None;
+
+        // Missing or blank worker session hides steer bar.
+        del.steps[0].sessions = vec!["  ".into()];
+        assert!(!can_steer_work(&del));
+        del.steps[0].sessions.clear();
+        assert!(!can_steer_work(&del));
+        del.steps[0].sessions = vec!["sess-worker-1".into()];
+
+        // Proposed and ended states hide steer bar.
+        for state in [
+            WorkState::Proposed,
+            WorkState::Done,
+            WorkState::Failed,
+            WorkState::Stopped,
+            WorkState::Cancelled,
+        ] {
+            del.state = state;
+            assert!(!can_steer_work(&del), "Delegate {state:?} must hide steer");
+        }
+
+        // Orchestrate: Running + thread_chat_id + not stopping -> steerable.
+        let mut orch = work("w-orch", WorkState::Running, 1_000);
+        orch.ended_at = None;
+        assert!(!can_steer_work(&orch), "no thread_chat_id yet");
+        orch.thread_chat_id = Some("coord-1".into());
+        assert!(can_steer_work(&orch));
+        orch.stop_requested_at = Some(2_000);
+        assert!(!can_steer_work(&orch));
+        orch.stop_requested_at = None;
+        for state in [
+            WorkState::Proposed,
+            WorkState::Done,
+            WorkState::Failed,
+            WorkState::Stopped,
+            WorkState::Cancelled,
+        ] {
+            orch.state = state;
+            assert!(
+                !can_steer_work(&orch),
+                "Orchestrate {state:?} must hide steer"
+            );
+        }
+
+        // Exact SteerBotWork RPC params shape.
+        let params = steer_work_params("w-del", "Skip snapshot update", "msg-123", Some("dev-1"));
+        assert_eq!(
+            params,
+            serde_json::json!({
+                "workId": "w-del",
+                "prompt": "Skip snapshot update",
+                "messageId": "msg-123",
+                "targetDeviceId": "dev-1",
+            })
+        );
+        let local_params = steer_work_params("w-del", "Use 3 retries", "msg-456", None);
+        assert!(local_params.get("targetDeviceId").is_none());
     }
 }

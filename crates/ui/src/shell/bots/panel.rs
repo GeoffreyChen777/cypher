@@ -186,6 +186,14 @@ impl Shell {
         {
             self.board.plan_body = None;
         }
+        if self
+            .board
+            .work_steer
+            .as_ref()
+            .is_some_and(|steer| Some(steer.work_id()) != shown)
+        {
+            self.board.work_steer = None;
+        }
         if !matches!(
             self.board.panel,
             Some(PanelItem::NeedsYou | PanelItem::Need(_))

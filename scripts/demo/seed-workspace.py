@@ -3,15 +3,16 @@
 sessions and pending decisions to judge the whole workspace layout.
 
   "Atlas"   the full picture: a chat that reads like a week of work (a saved
-            routine, plans approved, rejected and still waiting, result
-            notices with the agent's short answer), three plans running with
-            their steps and sessions, one approved and waiting for a slot,
-            finished, failed, stopped and rejected ones, six routines (one
-            running, one waiting on a permission prompt, one failed, a
-            reminder, a switched-off one), sessions it runs in three
-            projects, and a Needs you page with permission prompts,
+            routine, delegated work, plans approved, rejected and still
+            waiting, result notices with the agent's short answer), three
+            plans running with their steps and sessions, one approved and
+            waiting for a slot, finished, failed, stopped and rejected ones,
+            six routines (one running, one waiting on a permission prompt,
+            one failed, a reminder, a switched-off one), sessions it runs in
+            three projects, and a Needs you page with permission prompts,
             questions and plans to approve
-  "Scout"   a second workspace with one plan to approve, for the switcher
+  "Scout"   a second workspace with a running delegated work item and one
+            plan to approve, for the switcher
   Sessions  a few sessions of the owner's own in the same projects
 
 Atlas also gets connections to four other people's workspaces, with the
@@ -272,6 +273,84 @@ class Workspace:
         tool(self.chat, "propose_plan", {"title": title, "summary": summary, "steps": steps}, call_id)
         return wait(f"the plan {title}", lambda: next((w["id"] for w in records()["work"] if w["botId"] == self.id and w["title"] == title), None))
 
+    def delegate(
+        self,
+        words,
+        title,
+        project,
+        prompt,
+        script,
+        summary=None,
+        until="idle",
+        told=None,
+        looked=("search_sessions",),
+        answer=None,
+        mark_seen=False,
+    ):
+        """The owner asks for a scoped task; the agent dispatches single-session
+        delegated work directly (no approval step). Returns `(work_id, chat_id)`."""
+        call_id = "call-" + new_id()[:8]
+        answer = answer or f"Started `{title}` in {project}."
+        rule("session", [prompt], script)
+        if until == "idle" and told:
+            rule("notice", [f'[Work "{title}" finished]', NOTICE], [text(told)])
+        reply = [used(name) for name in looked]
+        reply.append(
+            {
+                "tool": {
+                    "id": call_id,
+                    "call": {
+                        "kind": "unknown",
+                        "name": "delegate_work",
+                        "input": {"title": title, "project": project},
+                    },
+                    "output": f'Delegated work "{title}" in {project} is starting now.',
+                }
+            }
+        )
+        reply.append(text(answer))
+        self.say(words, reply)
+        args = {
+            "title": title,
+            "project": SPACES[project],
+            "prompt": prompt,
+            "worktree": False,
+        }
+        if summary:
+            args["summary"] = summary
+        said = tool(self.chat, "delegate_work", args, call_id)
+        if not said.startswith('Delegated work "'):
+            sys.exit(f"delegate_work refused: {said}")
+        work_id = wait(
+            f"delegated work {title}",
+            lambda: next(
+                (
+                    w["id"]
+                    for w in records()["work"]
+                    if w["botId"] == self.id and w.get("toolCallId") == call_id
+                ),
+                None,
+            ),
+        )
+        worker_chat = wait(
+            f"{title}'s worker session",
+            lambda: next(
+                (
+                    step["sessions"][0]
+                    for step in (work_row(work_id) or {}).get("steps", [])
+                    if step.get("sessions")
+                ),
+                None,
+            ),
+        )
+        wait(f"delegated session {title}", lambda: status_of(worker_chat) == until)
+        if until == "idle" and told:
+            wait(f"{title} to finish", lambda: (work_row(work_id) or {}).get("state") == "done")
+            wait_said(self.chat, told)
+        if mark_seen:
+            mutate("markChatSeen", chatId=worker_chat)
+        return work_id, worker_chat
+
     def approve(self, work_id, title):
         """Approve a plan and wait for its background session, which then
         waits on its sessions until the plan ends."""
@@ -454,7 +533,27 @@ atlas.run_routine(
      text("**Overnight**\n\n- *Currency column for the ledger* finished in billing: the migration and the model field are in.\n- *Upgrade to Node 22* finished in web-api; `sharp` went to 0.34.\n\n**Stuck**\n\n- *Rate-limit the login endpoint* has been waiting on your answer since yesterday: where the attempt counters should live.\n- *Crash on cold start (Android 14)* is still running its device tests.\n\n**Needs you**\n\n- The login question above. Nothing else.")],
     told="Two sessions finished overnight and one is waiting on you: the login rate limit needs to know where its counters live.")
 
-print("▸ plans that ended")
+print("▸ plans and delegated work that ended")
+atlas.delegate(
+    "Add exponential backoff to webhook retries in web-api.",
+    "Add webhook retry backoff",
+    "web-api",
+    "Add capped exponential backoff with jitter (1s, 2s, 4s, max 30s) to the webhook dispatcher and add unit tests covering retry scheduling.",
+    [
+        ran("npm test -- webhook", "18 passing"),
+        text(
+            "Added capped exponential backoff with jitter in `src/webhooks/dispatch.ts` "
+            "(1s base, 30s cap, 5 attempts) and added 6 unit tests covering backoff bounds and dead-letter handling. "
+            "All 18 webhook tests pass."
+        ),
+    ],
+    summary="Add capped exponential backoff with jitter and unit tests for webhook delivery retries.",
+    until="idle",
+    told="Webhook delivery now retries with capped exponential backoff and jitter; all 18 webhook tests pass.",
+    looked=("search_sessions",),
+    answer="Delegated that to a worker session in web-api.",
+    mark_seen=True,
+)
 title = "Fix invoice rounding"
 work = atlas.plan(
     "The CSV export and the web app disagree on invoice totals. Find out why and fix it.", title,
@@ -706,6 +805,20 @@ print("▸ Scout")
 scout = Workspace("Scout", {"projects": {"mode": "selected", "spaceIds": [SPACES["mobile-app"]]}})
 scout.routine("Crash report digest", "Summarise yesterday's crash reports: new crashes, the top five, and what regressed.",
               {"kind": "daily", "time": "08:30"})
+scout.delegate(
+    "Fix the dark-mode tab bar contrast in the mobile app.",
+    "Fix dark-mode tab bar contrast",
+    "mobile-app",
+    "Raise inactive tab bar icon and label contrast in dark mode to meet WCAG AA and run the UI snapshot tests.",
+    [
+        text("Checking the tab bar color tokens and running snapshot verification."),
+        hold("xcodebuild test -scheme MobileApp"),
+    ],
+    summary="Raise dark-mode inactive tab bar contrast to WCAG AA and verify UI snapshots.",
+    until="working",
+    looked=("list_projects",),
+    answer="Started a background worker in mobile-app to adjust the tab bar tokens and run snapshot tests.",
+)
 scout.plan(
     "Triage the top five crashes from this week.", "Triage this week's top crashes",
     "Reproduce each of the five most frequent crashes and open a fix or an issue for it.",

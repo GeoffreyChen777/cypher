@@ -253,9 +253,14 @@ pub(super) fn ring_mark(
 }
 
 /// A work item's mark: its progress ring while it runs ([`ring_mark`]),
-/// then how it ended.
+/// then how it ended. Single-task `Delegate` items omit a 0/1 step arc and
+/// spin cleanly as an indeterminate ring.
 pub(super) fn work_mark(work: &BotWork, ticker: gpui::EntityId, theme: &Theme) -> AnyElement {
-    let progress = work.progress();
+    let progress = if work.is_delegate() {
+        (0, 0)
+    } else {
+        work.progress()
+    };
     let glyph_mark = |path, color| {
         icon(path)
             .size(px(12.0))

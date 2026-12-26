@@ -289,23 +289,64 @@ pub(super) fn topic_badge_for_chat(
         })
 }
 
-/// Executed work items attached to an archived topic (`work.chat_id == chat_id`),
-/// newest first, excluding rejected/cancelled proposals.
+/// Non-cancelled work deliverables attached to a topic (`work.chat_id == chat_id`),
+/// delegating to Step 1's shared `cypher_proto::topic_works` projection.
 pub(super) fn topic_executed_works<'a>(
     works: &'a [BotWork],
     bot_id: &str,
     chat_id: &str,
 ) -> Vec<&'a BotWork> {
-    let mut rows: Vec<&BotWork> = works
-        .iter()
-        .filter(|w| {
-            w.bot_id == bot_id
-                && w.chat_id == chat_id
-                && w.state != cypher_proto::WorkState::Cancelled
-        })
-        .collect();
-    rows.sort_by_key(|w| std::cmp::Reverse(w.ended_at.or(w.started_at).unwrap_or(w.created_at)));
-    rows
+    cypher_proto::topic_works(works, bot_id, chat_id)
+}
+
+/// Concise right-hand corner label for a `Work` child row on an Active Topic's
+/// 2-level spine, using Step 1's single-task-aware helpers:
+/// - `Orchestrate` running: `"2/4 · 12m"` (step progress badge + elapsed)
+/// - `Delegate` running: `"12m"` (omits redundant `"0/1"` / `"1/1"`)
+/// - Asking session: `"1/3 · Asking"` (`Orchestrate`) or `"Asking"` (`Delegate`)
+/// - Proposed plan awaiting approval: `"3 steps"` (else relative age)
+/// - Queued waiting for slot: `"Queued"`
+/// - Finished unread: relative age since `finished_at()`
+pub(in crate::shell) fn spine_work_corner(
+    work: &BotWork,
+    status: SpineChildStatus,
+    now: chrono::DateTime<Utc>,
+) -> Option<String> {
+    let now_ms = now.timestamp_millis();
+    match status {
+        SpineChildStatus::Running => {
+            let elapsed =
+                cypher_proto::format_work_span(now_ms - work.started_at.unwrap_or(work.created_at));
+            match work.progress_badge() {
+                Some(badge) => Some(format!("{badge} · {elapsed}")),
+                None => Some(elapsed),
+            }
+        }
+        SpineChildStatus::AwaitingInput => {
+            if work.awaiting_approval() {
+                work.step_count_label()
+                    .or_else(|| Some(super::items::ago(work.created_at, now)))
+            } else {
+                match work.progress_badge() {
+                    Some(badge) => Some(format!("{badge} · Asking")),
+                    None => Some("Asking".to_string()),
+                }
+            }
+        }
+        SpineChildStatus::Waiting => Some("Queued".to_string()),
+        SpineChildStatus::Unread => Some(super::items::ago(work.finished_at(), now)),
+        SpineChildStatus::Idle => None,
+    }
+}
+
+/// Quiet tooltip for a `Work` child row on an Active Topic's spine, reusing
+/// Step 1's single-task-aware `running_step_summary` / `phase_summary`.
+pub(in crate::shell) fn spine_work_tooltip(work: &BotWork, now_ms: i64) -> String {
+    if work.state == cypher_proto::WorkState::Running && work.stop_requested_at.is_none() {
+        work.running_step_summary()
+    } else {
+        work.phase_summary(now_ms)
+    }
 }
 
 /// The workspace settings' "Auto-archive idle topics" choices (`Bot.topics`),
@@ -814,7 +855,8 @@ impl Shell {
         );
         let can_split = projection.open_topics.len() + projection.hidden_open_topics.len() > 1;
         let state_ref = self.state.read(cx);
-        let now_ms = Utc::now().timestamp_millis();
+        let now_utc = Utc::now();
+        let now_ms = now_utc.timestamp_millis();
         let now_local = chrono::Local::now();
 
         let mut elements: Vec<AnyElement> = Vec::new();
@@ -1128,9 +1170,14 @@ impl Shell {
                                         && !w.awaiting_approval() =>
                                 {
                                     if w.state == cypher_proto::WorkState::Running {
+                                        let progress = if w.is_delegate() {
+                                            (0, 0)
+                                        } else {
+                                            w.progress()
+                                        };
                                         super::items::ring_mark(
                                             super::items::RingState::Asking,
-                                            w.progress(),
+                                            progress,
                                             ticker,
                                             theme,
                                         )
@@ -1143,36 +1190,13 @@ impl Shell {
                                     spine_fallback_mark(child.kind, child.status, ticker, theme)
                                 }
                             };
-                            // Main-parity icon-only status: never render status words
-                            // or noisy blue dots; finished unread Work already shows
-                            // green check / red X on the left and quiet relative time
-                            // on the right.
-                            let corner: Option<AnyElement> = match child.status {
-                                SpineChildStatus::Running => work.map(|w| {
-                                    let elapsed = crate::transcript::bot_plan::format_span(
-                                        now_ms - w.started_at.unwrap_or(w.created_at),
-                                    );
-                                    card_corner(elapsed, None, theme)
-                                }),
-                                SpineChildStatus::AwaitingInput => work.map(|w| {
-                                    card_corner(
-                                        super::items::ago(w.created_at, Utc::now()),
-                                        None,
-                                        theme,
-                                    )
-                                }),
-                                SpineChildStatus::Unread => work.map(|w| {
-                                    card_corner(
-                                        super::items::ago(
-                                            w.ended_at.unwrap_or(w.created_at),
-                                            Utc::now(),
-                                        ),
-                                        None,
-                                        theme,
-                                    )
-                                }),
-                                SpineChildStatus::Waiting | SpineChildStatus::Idle => None,
-                            };
+                            // Single-task-aware neutral corner: Delegate omits
+                            // redundant 0/1 step counts; Orchestrate shows
+                            // step progress (e.g. `2/4 · 12m`) in neutral ink.
+                            let corner: Option<AnyElement> = work
+                                .and_then(|w| spine_work_corner(w, child.status, now_utc))
+                                .map(|text| card_corner(text, None, theme));
+                            let tooltip = work.map(|w| spine_work_tooltip(w, now_ms));
                             let key = format!("bot-spine-work-{work_id}");
                             let selector = key.clone();
                             let click_id = work_id.clone();
@@ -1187,6 +1211,14 @@ impl Shell {
                                     theme,
                                 )
                                 .debug_selector(move || selector.clone())
+                                .when_some(tooltip, |el, tip| {
+                                    el.tooltip(move |_, cx| {
+                                        cx.new(|_| {
+                                            super::super::session::FindTooltip(tip.clone().into())
+                                        })
+                                        .into()
+                                    })
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.open_bot_work_from_sidebar(&click_id, cx);
                                 }))
@@ -1521,6 +1553,7 @@ impl Shell {
                     use crate::transcript::TranscriptEvent as E;
                     match event {
                         E::OpenBotWork { work_id } => this.open_bot_work(work_id, cx),
+                        E::OpenBotSession { chat_id } => this.open_chat(chat_id.clone(), cx),
                         E::OpenBotPost { entry_id } => this.open_bot_post(entry_id, cx),
                         E::OpenBotRoutine { routine_id } => {
                             this.open_bot_routine(routine_id, false, cx)
@@ -1627,8 +1660,11 @@ impl Shell {
                 let work_id = w.id.clone();
                 let key = format!("topic-panel-work-{work_id}");
                 let selector = key.clone();
-                let when =
-                    super::items::ago(w.ended_at.or(w.started_at).unwrap_or(w.created_at), now);
+                let when = format!(
+                    "{} · {}",
+                    super::history::work_kind_cue(&w),
+                    super::items::ago(w.activity_at(), now)
+                );
                 list = list.child(
                     super::items::item_row(&key, false)
                         .debug_selector(move || selector.clone())
@@ -1874,5 +1910,84 @@ mod tests {
         assert_eq!(format_idle_choice(1_440), "24 h");
         assert_eq!(format_idle_choice(4_320), "3 d");
         assert_eq!(format_idle_choice(90), "90 m");
+    }
+
+    #[test]
+    fn spine_work_corner_and_tooltip_distinguish_delegate_and_orchestrate() {
+        use cypher_proto::{StepState, WorkKind, WorkState, WorkStep};
+        let now_ms = 1_764_230_400_000_i64 + 10 * 60_000;
+        let now_utc = chrono::DateTime::<Utc>::from_timestamp_millis(now_ms).unwrap();
+
+        let make_step = |title: &str, state: StepState| WorkStep {
+            id: title.into(),
+            title: title.into(),
+            project: None,
+            detail: None,
+            state,
+            sessions: vec![],
+            note: None,
+            started_at: None,
+            ended_at: None,
+            session_choice: Default::default(),
+        };
+
+        // Delegate: concise elapsed or status, never redundant "0/1" or "step 1 of 1".
+        let mut del = crate::test_fixtures::bot_work("w-del", "b");
+        del.kind = WorkKind::Delegate;
+        del.title = "Run tests".into();
+        del.state = WorkState::Running;
+        del.started_at = Some(now_ms - 10 * 60_000);
+        del.steps = vec![make_step("Run tests", StepState::Running)];
+        assert_eq!(
+            spine_work_corner(&del, SpineChildStatus::Running, now_utc).as_deref(),
+            Some("10m")
+        );
+        assert_eq!(
+            spine_work_corner(&del, SpineChildStatus::AwaitingInput, now_utc).as_deref(),
+            Some("Asking")
+        );
+        let tip = spine_work_tooltip(&del, now_ms);
+        assert_eq!(tip, "Starting…");
+        del.steps[0].sessions = vec!["sess-1".into()];
+        let tip = spine_work_tooltip(&del, now_ms);
+        assert_eq!(tip, "Running");
+        assert!(!tip.contains("step 1 of 1"), "tip={tip}");
+        del.steps[0].note = Some("Compiling crate".into());
+        assert_eq!(spine_work_tooltip(&del, now_ms), "Compiling crate");
+
+        del.state = WorkState::Proposed;
+        del.decision = Some(cypher_proto::PlanDecision {
+            approve: true,
+            at: now_ms - 60_000,
+        });
+        assert_eq!(
+            spine_work_corner(&del, SpineChildStatus::Waiting, now_utc).as_deref(),
+            Some("Queued")
+        );
+
+        // Orchestrate: preserves step progress like "1/3 · 10m" / "1/3 · Asking" / "3 steps".
+        let mut orch = crate::test_fixtures::bot_work("w-orch", "b");
+        orch.kind = WorkKind::Orchestrate;
+        orch.state = WorkState::Running;
+        orch.started_at = Some(now_ms - 10 * 60_000);
+        orch.steps = vec![
+            make_step("Profile", StepState::Done),
+            make_step("Batch queries", StepState::Running),
+            make_step("Benchmark", StepState::Pending),
+        ];
+        assert_eq!(
+            spine_work_corner(&orch, SpineChildStatus::Running, now_utc).as_deref(),
+            Some("1/3 · 10m")
+        );
+        assert_eq!(
+            spine_work_corner(&orch, SpineChildStatus::AwaitingInput, now_utc).as_deref(),
+            Some("1/3 · Asking")
+        );
+        orch.state = WorkState::Proposed;
+        orch.decision = None;
+        assert_eq!(
+            spine_work_corner(&orch, SpineChildStatus::AwaitingInput, now_utc).as_deref(),
+            Some("3 steps")
+        );
     }
 }

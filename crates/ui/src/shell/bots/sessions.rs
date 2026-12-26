@@ -169,7 +169,7 @@ impl Shell {
         if let Some(owner) = owner {
             let tip = match owner {
                 PanelItem::Routine(_) => "Back to the routine",
-                _ => "Back to the plan",
+                _ => "Back to the work",
             };
             self.set_panel_back("bot-session-back", tip, owner, cx);
         }
