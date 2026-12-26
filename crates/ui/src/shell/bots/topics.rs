@@ -867,11 +867,12 @@ impl Shell {
                 ),
             };
 
-            // Quiet right corner: keep only the split icon when open beside
-            // (fades out cleanly as hover actions fade in).
-            let right_mark_el: Option<AnyElement> = topic
-                .beside
-                .then(|| card_glyph(icons::DIFF_SPLIT, theme.text_muted.opacity(0.65)));
+            const ACTION_BTN_SIZE: f32 = 20.0;
+            const ACTION_BTN_GAP: f32 = 2.0;
+            const BESIDE_MARK_W: f32 = 14.0;
+            const REST_BESIDE_GAP: f32 = 8.0;
+            const HOVER_ACTIONS_GAP: f32 = 6.0;
+            const HOVER_RIGHT_OUTSET: f32 = 4.0;
 
             let bot_id_focus = bot.id.clone();
             let chat_id_focus = topic.chat_id.clone();
@@ -881,18 +882,49 @@ impl Shell {
             let chat_id_archive = topic.chat_id.clone();
             let is_beside = topic.beside;
             let is_focused = topic.focused;
+            let show_beside_btn = can_split && !is_focused;
 
             let beside_key = format!("bot-topic-beside-{}", topic.chat_id);
             let archive_key = format!("bot-topic-archive-{}", topic.chat_id);
             let selector_topic = row_key.clone();
+            let selector_title = format!("bot-topic-title-{}", topic.chat_id);
+            let selector_worktree = format!("bot-topic-worktree-{}", topic.chat_id);
             let selector_archive = archive_key.clone();
             let selector_beside = beside_key.clone();
 
-            // Absolute right-aligned hover actions overlay: never changes row
-            // height or shifts the title column.
-            let hover_actions = (hover_t > 0.01).then(|| {
-                let beside_btn =
-                    (can_split && !is_focused).then(|| {
+            // In-flow trailing slot on the title line: reserves zero width at
+            // rest (or 14 px for the quiet split badge when open beside) and
+            // expands smoothly on hover so the title truncates cleanly to the
+            // left of the action buttons instead of painting underneath them.
+            let actions_w = if show_beside_btn {
+                ACTION_BTN_SIZE * 2.0 + ACTION_BTN_GAP
+            } else {
+                ACTION_BTN_SIZE
+            };
+            let rest_w = if is_beside { BESIDE_MARK_W } else { 0.0 };
+            let rest_ml = if is_beside { REST_BESIDE_GAP } else { 0.0 };
+            let slot_w = motion::lerp(rest_w, actions_w, hover_t);
+            let slot_ml = motion::lerp(rest_ml, HOVER_ACTIONS_GAP, hover_t);
+            let slot_mr = motion::lerp(0.0, -HOVER_RIGHT_OUTSET, hover_t);
+            let trailing_slot = (is_beside || hover_t > 0.01).then(|| {
+                let resting_mark = (is_beside && hover_t < 0.99).then(|| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(BESIDE_MARK_W))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .opacity(1.0 - hover_t)
+                        .child(card_glyph(
+                            icons::DIFF_SPLIT,
+                            theme.text_muted.opacity(0.65),
+                        ))
+                });
+                let hover_actions = (hover_t > 0.01).then(|| {
+                    let beside_btn = show_beside_btn.then(|| {
                         let tip = if is_beside {
                             "Close split"
                         } else {
@@ -902,7 +934,7 @@ impl Shell {
                             .id(SharedString::from(beside_key.clone()))
                             .debug_selector(move || selector_beside.clone())
                             .flex_none()
-                            .size(px(20.0))
+                            .size(px(ACTION_BTN_SIZE))
                             .rounded(px(5.0))
                             .flex()
                             .items_center()
@@ -930,53 +962,66 @@ impl Shell {
                                 },
                             ))
                     });
-                let archive_btn = div()
-                    .id(SharedString::from(archive_key.clone()))
-                    .debug_selector(move || selector_archive.clone())
-                    .flex_none()
-                    .size(px(20.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(motion::hover_blend(
-                        &archive_key,
-                        crate::kit::theme::wash(0.0),
-                        crate::kit::theme::wash(0.14),
-                    ))
-                    .on_hover(motion::hover_listener(archive_key.clone()))
-                    .tooltip(|_, cx| {
-                        cx.new(|_| super::super::session::FindTooltip("Archive topic".into()))
-                            .into()
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.archive_workspace_topic_ui(&bot_id_archive, &chat_id_archive, cx);
-                    }))
-                    .child(icon(icons::ARCHIVE_MINIMALISTIC).size(px(11.0)).text_color(
-                        motion::hover_blend(&archive_key, theme.text_muted, theme.text),
-                    ));
+                    let archive_btn = div()
+                        .id(SharedString::from(archive_key.clone()))
+                        .debug_selector(move || selector_archive.clone())
+                        .flex_none()
+                        .size(px(ACTION_BTN_SIZE))
+                        .rounded(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .bg(motion::hover_blend(
+                            &archive_key,
+                            crate::kit::theme::wash(0.0),
+                            crate::kit::theme::wash(0.14),
+                        ))
+                        .on_hover(motion::hover_listener(archive_key.clone()))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| super::super::session::FindTooltip("Archive topic".into()))
+                                .into()
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.archive_workspace_topic_ui(&bot_id_archive, &chat_id_archive, cx);
+                        }))
+                        .child(icon(icons::ARCHIVE_MINIMALISTIC).size(px(11.0)).text_color(
+                            motion::hover_blend(&archive_key, theme.text_muted, theme.text),
+                        ));
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(actions_w))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(ACTION_BTN_GAP))
+                        .opacity(hover_t)
+                        .children(beside_btn)
+                        .child(archive_btn)
+                });
                 div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right(px(4.0))
-                    .pl(px(8.0))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(2.0))
-                    .opacity(hover_t)
-                    .children(beside_btn)
-                    .child(archive_btn)
+                    .flex_none()
+                    .relative()
+                    .h(px(ACTION_BTN_SIZE))
+                    .w(px(slot_w))
+                    .ml(px(slot_ml))
+                    .mr(px(slot_mr))
+                    .overflow_hidden()
+                    .children(resting_mark)
+                    .children(hover_actions)
             });
 
             // Subtle worktree chip sub-line when the host isolated this topic
             // onto a linked worktree.
+            let has_worktree = topic.worktree_label.is_some();
             let worktree_line = topic.worktree_label.as_ref().map(|wt| {
                 div()
-                    .mt(px(2.0))
+                    .debug_selector(move || selector_worktree.clone())
                     .pl(px(14.0 + 9.0))
                     .flex()
                     .flex_row()
@@ -990,6 +1035,7 @@ impl Shell {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(px(10.5))
@@ -1002,7 +1048,6 @@ impl Shell {
             let topic_row = div()
                 .id(SharedString::from(row_key.clone()))
                 .debug_selector(move || selector_topic.clone())
-                .relative()
                 .flex()
                 .flex_col()
                 .rounded(px(8.0))
@@ -1010,7 +1055,10 @@ impl Shell {
                 .mb(px(2.0))
                 .pl(px(ROW_MARK_INSET))
                 .pr(px(8.0))
-                .py(px(6.0))
+                // 4 + 20 + 4 = 28 px (matches card_row's 6 + 16 + 6) so hover
+                // buttons fit in-flow on the title line with zero height jump.
+                .pt(px(4.0))
+                .pb(px(if has_worktree { 6.0 } else { 4.0 }))
                 .cursor_pointer()
                 .text_color(motion::hover_blend(&row_key, rest_text, theme.text))
                 .bg(motion::hover_blend(&row_key, rest_bg, target_bg))
@@ -1020,10 +1068,11 @@ impl Shell {
                 }))
                 .child(
                     div()
+                        .h(px(ACTION_BTN_SIZE))
+                        .min_w_0()
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
                         .child(
                             div()
                                 .flex_1()
@@ -1043,6 +1092,7 @@ impl Shell {
                                 )
                                 .child(
                                     div()
+                                        .debug_selector(move || selector_title.clone())
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
@@ -1054,19 +1104,9 @@ impl Shell {
                                         .child(SharedString::from(topic.title.clone())),
                                 ),
                         )
-                        .children(right_mark_el.map(|mark| {
-                            div()
-                                .flex_none()
-                                .min_w(px(14.0))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .opacity(1.0 - hover_t)
-                                .child(mark)
-                        })),
+                        .children(trailing_slot),
                 )
-                .children(worktree_line)
-                .children(hover_actions);
+                .children(worktree_line);
 
             elements.push(topic_row.into_any_element());
 

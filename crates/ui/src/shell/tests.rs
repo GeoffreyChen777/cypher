@@ -6341,3 +6341,235 @@ fn right_slot_mutual_exclusion_parks_and_restores_beside_topic(cx: &mut gpui::Te
         assert_eq!(s.board.beside_topic.as_deref(), Some("t1"));
     });
 }
+
+/// Hovering a sidebar topic row must shrink its title in-flow so the beside and
+/// archive buttons never overlap long titles (or a worktree sub-line), must keep
+/// row height invariant, and must keep both hover buttons clickable without
+/// focusing the row.
+#[gpui::test]
+fn topic_hover_actions_never_overlap_long_titles_or_change_row_height(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    let long_title =
+        "A very long parallel topic title that must truncate cleanly before hover buttons appear";
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t1".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t1", false),
+            topic_chat("t2", false),
+            topic_chat("t3", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t1", 1, "open", long_title, None),
+                parallel_segment("t2", 2, "open", long_title, None),
+                parallel_segment(
+                    "t3",
+                    3,
+                    "open",
+                    long_title,
+                    Some("/tmp/wt/very-long-worktree-branch-name"),
+                ),
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    // Resting state: no hover buttons mounted; capture baseline heights and title widths.
+    assert!(vcx.debug_bounds("bot-topic-archive-t1").is_none());
+    assert!(vcx.debug_bounds("bot-topic-beside-t2").is_none());
+    assert!(vcx.debug_bounds("bot-topic-archive-t2").is_none());
+    let row_t1_rest = vcx.debug_bounds("bot-topic-t1").expect("t1 row");
+    let row_t2_rest = vcx.debug_bounds("bot-topic-t2").expect("t2 row");
+    let row_t3_rest = vcx.debug_bounds("bot-topic-t3").expect("t3 row");
+    let title_t1_rest = vcx.debug_bounds("bot-topic-title-t1").expect("t1 title");
+    let title_t2_rest = vcx.debug_bounds("bot-topic-title-t2").expect("t2 title");
+    let title_t3_rest = vcx.debug_bounds("bot-topic-title-t3").expect("t3 title");
+
+    // 1. Hover unfocused topic `t2` (both Open beside + Archive buttons).
+    crate::kit::motion::set_hover("bot-topic-t2", true, true);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let row_t2_hover = vcx.debug_bounds("bot-topic-t2").expect("t2 row hovered");
+    let title_t2_hover = vcx
+        .debug_bounds("bot-topic-title-t2")
+        .expect("t2 title hovered");
+    let beside_t2 = vcx
+        .debug_bounds("bot-topic-beside-t2")
+        .expect("t2 beside button");
+    let archive_t2 = vcx
+        .debug_bounds("bot-topic-archive-t2")
+        .expect("t2 archive button");
+
+    assert!(
+        f32::from(title_t2_hover.right()) + 5.0 <= f32::from(beside_t2.left()),
+        "t2 title right ({:?}) must sit strictly left of beside button ({:?})",
+        title_t2_hover.right(),
+        beside_t2.left()
+    );
+    assert!(
+        beside_t2.right() < archive_t2.left(),
+        "t2 beside button ({:?}) must sit left of archive button ({:?})",
+        beside_t2.right(),
+        archive_t2.left()
+    );
+    assert!(
+        archive_t2.right() <= row_t2_hover.right(),
+        "t2 archive button ({:?}) must remain inside row ({:?})",
+        archive_t2.right(),
+        row_t2_hover.right()
+    );
+    assert!(
+        title_t2_hover.size.width < title_t2_rest.size.width,
+        "t2 title must shrink in-flow on hover ({:?} vs rest {:?})",
+        title_t2_hover.size.width,
+        title_t2_rest.size.width
+    );
+    assert!(
+        (f32::from(row_t2_hover.size.height) - f32::from(row_t2_rest.size.height)).abs() < 0.5,
+        "hovering t2 must not change row height ({:?} vs rest {:?})",
+        row_t2_hover.size.height,
+        row_t2_rest.size.height
+    );
+
+    // Clicking beside button opens `t2` beside without switching focused topic `t1`.
+    vcx.simulate_click(beside_t2.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t1"));
+    assert_eq!(
+        shell
+            .read_with(vcx, |s, _| s.board.beside_topic.clone())
+            .as_deref(),
+        Some("t2")
+    );
+
+    // Unhovered `t2` while open beside: quiet split badge keeps height invariant and shrinks title vs plain rest.
+    crate::kit::motion::set_hover("bot-topic-t2", false, true);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("bot-topic-archive-t2").is_none());
+    let row_t2_beside_rest = vcx
+        .debug_bounds("bot-topic-t2")
+        .expect("t2 beside rest row");
+    let title_t2_beside_rest = vcx
+        .debug_bounds("bot-topic-title-t2")
+        .expect("t2 beside rest title");
+    assert!(
+        title_t2_beside_rest.size.width < title_t2_rest.size.width,
+        "beside badge should reserve space at rest ({:?} vs {:?})",
+        title_t2_beside_rest.size.width,
+        title_t2_rest.size.width
+    );
+    assert!(
+        (f32::from(row_t2_beside_rest.size.height) - f32::from(row_t2_rest.size.height)).abs()
+            < 0.5
+    );
+
+    // Re-hover `t2` (now open beside) and click Archive button -> dispatches ArchiveWorkspaceTopic without focusing `t2`.
+    crate::kit::motion::set_hover("bot-topic-t2", true, true);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let title_t2_beside_hover = vcx
+        .debug_bounds("bot-topic-title-t2")
+        .expect("t2 beside title hovered");
+    let beside_t2_again = vcx
+        .debug_bounds("bot-topic-beside-t2")
+        .expect("t2 beside button again");
+    let archive_t2_again = vcx
+        .debug_bounds("bot-topic-archive-t2")
+        .expect("t2 archive button again");
+    assert!(f32::from(title_t2_beside_hover.right()) + 5.0 <= f32::from(beside_t2_again.left()));
+    shell.update(vcx, |shell, _| {
+        shell.board_calls_for_test();
+    });
+    vcx.simulate_click(archive_t2_again.center(), Default::default());
+    vcx.run_until_parked();
+    let calls = shell.update(vcx, |shell, _| shell.board_calls_for_test());
+    assert!(
+        calls.iter().any(|(method, params)| {
+            method == methods::ARCHIVE_WORKSPACE_TOPIC && params["chatId"] == "t2"
+        }),
+        "clicking archive button must call ArchiveWorkspaceTopic for t2: {calls:?}"
+    );
+    assert_eq!(board_chat(&shell, vcx).as_deref(), Some("t1"));
+    crate::kit::motion::set_hover("bot-topic-t2", false, true);
+
+    // 2. Hover focused topic `t1` (Archive button only).
+    crate::kit::motion::set_hover("bot-topic-t1", true, true);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let row_t1_hover = vcx.debug_bounds("bot-topic-t1").expect("t1 row hovered");
+    let title_t1_hover = vcx
+        .debug_bounds("bot-topic-title-t1")
+        .expect("t1 title hovered");
+    assert!(vcx.debug_bounds("bot-topic-beside-t1").is_none());
+    let archive_t1 = vcx
+        .debug_bounds("bot-topic-archive-t1")
+        .expect("t1 archive button");
+    assert!(
+        f32::from(title_t1_hover.right()) + 5.0 <= f32::from(archive_t1.left()),
+        "t1 title right ({:?}) must sit strictly left of archive button ({:?})",
+        title_t1_hover.right(),
+        archive_t1.left()
+    );
+    assert!(archive_t1.right() <= row_t1_hover.right());
+    assert!(title_t1_hover.size.width < title_t1_rest.size.width);
+    assert!((f32::from(row_t1_hover.size.height) - f32::from(row_t1_rest.size.height)).abs() < 0.5);
+    crate::kit::motion::set_hover("bot-topic-t1", false, true);
+
+    // 3. Hover topic `t3` with a worktree sub-line: buttons stay on the title line and never overlap title or worktree.
+    crate::kit::motion::set_hover("bot-topic-t3", true, true);
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let row_t3_hover = vcx.debug_bounds("bot-topic-t3").expect("t3 row hovered");
+    let title_t3_hover = vcx
+        .debug_bounds("bot-topic-title-t3")
+        .expect("t3 title hovered");
+    let worktree_t3 = vcx
+        .debug_bounds("bot-topic-worktree-t3")
+        .expect("t3 worktree line");
+    let beside_t3 = vcx
+        .debug_bounds("bot-topic-beside-t3")
+        .expect("t3 beside button");
+    let archive_t3 = vcx
+        .debug_bounds("bot-topic-archive-t3")
+        .expect("t3 archive button");
+
+    assert!(f32::from(title_t3_hover.right()) + 5.0 <= f32::from(beside_t3.left()));
+    assert!(beside_t3.right() < archive_t3.left());
+    assert!(title_t3_hover.size.width < title_t3_rest.size.width);
+    assert!(
+        f32::from(beside_t3.bottom()) <= f32::from(worktree_t3.top()) + 0.5,
+        "beside button ({:?}) must stay above worktree sub-line ({:?})",
+        beside_t3.bottom(),
+        worktree_t3.top()
+    );
+    assert!(
+        f32::from(archive_t3.bottom()) <= f32::from(worktree_t3.top()) + 0.5,
+        "archive button ({:?}) must stay above worktree sub-line ({:?})",
+        archive_t3.bottom(),
+        worktree_t3.top()
+    );
+    assert!(
+        (f32::from(row_t3_hover.size.height) - f32::from(row_t3_rest.size.height)).abs() < 0.5,
+        "hovering worktree topic t3 must not change row height ({:?} vs rest {:?})",
+        row_t3_hover.size.height,
+        row_t3_rest.size.height
+    );
+    crate::kit::motion::set_hover("bot-topic-t3", false, true);
+}
