@@ -103,10 +103,10 @@ final class E2ERoomTests: XCTestCase {
         await client.start()
     }
 
-    private func socket() async -> FakeWebSocket {
-        await eventually("no socket") { !self.transport.sockets.isEmpty }
-        let socket = transport.sockets[0]
-        await eventually("no hello") { !self.frames(socket, ChatFrameType.hello).isEmpty }
+    private func socket(file: StaticString = #filePath, line: UInt = #line) async throws -> FakeWebSocket {
+        try await waitUntil("no socket", file: file, line: line) { !self.transport.sockets.isEmpty }
+        let socket = try transport.socket(at: 0, file: file, line: line)
+        try await waitUntil("no hello", file: file, line: line) { !self.frames(socket, ChatFrameType.hello).isEmpty }
         return socket
     }
 
@@ -140,7 +140,7 @@ final class E2ERoomTests: XCTestCase {
     func testRowsOpenAndOnesThatDontAreSkippedWithTheCursorAdvanced() async throws {
         let cipher = E2ERoomCipher(chatId: "chat-1", keys: E2ERowKeys(read: [key], write: key))
         await start(cipher: cipher)
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state()))
         await eventually("no rows request") { !self.frames(socket, ChatFrameType.rowsReq).isEmpty }
         var tampered = try sealedRow(Data("two".utf8), batch: "b2")
@@ -166,7 +166,7 @@ final class E2ERoomTests: XCTestCase {
             E2ERowKeys(read: [key, newer], write: newer)
         }
         await start(cipher: cipher)
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state()))
         await eventually { !self.frames(socket, ChatFrameType.rowsReq).isEmpty }
         socket.deliver(
@@ -179,7 +179,7 @@ final class E2ERoomTests: XCTestCase {
     func testPushesAreSealedAsTheirFrameIsBuilt() async throws {
         let cipher = E2ERoomCipher(chatId: "chat-1", keys: E2ERowKeys(read: [key], write: key))
         await start(cipher: cipher)
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state()))
         await eventually { !self.frames(socket, ChatFrameType.rowsReq).isEmpty }
         socket.deliver(.data(ChatWire.encode(ChatFrameType.rowsDone, header: [:])))
@@ -201,7 +201,7 @@ final class E2ERoomTests: XCTestCase {
     func testWithoutAWriteKeyNothingIsPushed() async throws {
         let cipher = E2ERoomCipher(chatId: "chat-1", keys: E2ERowKeys(read: [key], write: nil))
         await start(cipher: cipher)
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state()))
         await eventually { !self.frames(socket, ChatFrameType.rowsReq).isEmpty }
         socket.deliver(.data(ChatWire.encode(ChatFrameType.rowsDone, header: [:])))
@@ -231,7 +231,7 @@ final class E2ERoomTests: XCTestCase {
         let pair = try sealedPair(id: id, frontier: frontier, snapshot: snapshot)
         CheckpointStub.reset([.body(status: 200, data: pair.body, end: .finish)])
         await start(cipher: E2ERoomCipher(chatId: "chat-1", keys: E2ERowKeys(read: [key], write: key)))
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state(checkpointSeq: 10, size: pair.body.count, payload: pair.frontier)))
         await eventually("no checkpoint") { !self.doc.checkpoints.isEmpty }
         XCTAssertEqual(doc.checkpoints, [snapshot], "the Loro snapshot, opened")
@@ -245,7 +245,7 @@ final class E2ERoomTests: XCTestCase {
             id: E2EBytes.random(16), frontierId: E2EBytes.random(16), frontier: Data([1]), snapshot: Data("s".utf8))
         CheckpointStub.reset([.body(status: 200, data: pair.body, end: .finish)])
         await start(cipher: E2ERoomCipher(chatId: "chat-1", keys: E2ERowKeys(read: [key], write: key)))
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state(checkpointSeq: 10, size: pair.body.count, payload: pair.frontier)))
         await eventually("a torn pair kept its socket") { socket.closeCode == .abnormalClosure }
         XCTAssertTrue(doc.checkpoints.isEmpty)
@@ -257,7 +257,7 @@ final class E2ERoomTests: XCTestCase {
         CheckpointStub.reset([.body(status: 200, data: pair.body, end: .finish)])
         doc.contains = true
         await start(cipher: E2ERoomCipher(chatId: "chat-1", keys: E2ERowKeys(read: [key], write: key)))
-        let socket = await socket()
+        let socket = try await socket()
         // A plaintext frontier in an e2e1 room: refused, so the checkpoint
         // can't be confirmed either.
         socket.deliver(.data(state(checkpointSeq: 10, size: pair.body.count, payload: Data([1, 2, 3]))))
@@ -269,7 +269,7 @@ final class E2ERoomTests: XCTestCase {
     func testAPlaintextClientLeavesAStubRoomWithoutImporting() async throws {
         CheckpointStub.reset([.body(status: 200, data: Data("stub doc".utf8), end: .finish)])
         await start(cipher: nil)
-        let socket = await socket()
+        let socket = try await socket()
         socket.deliver(.data(state(["stub": "e2e1"], checkpointSeq: 3, size: 8, payload: Data([1]))))
         await eventually("not told about the stub") { self.doc.stubbed == 1 }
         await settle()
@@ -608,12 +608,15 @@ final class E2ERegistryTests: XCTestCase {
                 event: { log.append($0) }),
             transport: transport, clock: ManualRoomClock())
         await client.start()
-        await eventually { transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true }
-        let hello = try XCTUnwrap(transport.sockets[0].sentStrings.first { $0.contains(#""t":"hello""#) })
+        try await waitUntil("initial hello never sent") {
+            transport.last?.sentStrings.contains { $0.contains(#""t":"hello""#) } == true
+        }
+        let socket = try transport.socket(at: 0)
+        let hello = try XCTUnwrap(socket.sentStrings.first { $0.contains(#""t":"hello""#) })
         let caps = try XCTUnwrap(
             (try JSONSerialization.jsonObject(with: Data(hello.utf8)) as? [String: Any])?["caps"] as? [String])
         XCTAssertEqual(caps, ["trust", "e2e1", "notify"])
-        transport.sockets[0].deliver(
+        socket.deliver(
             .string(
                 #"{"t":"state","seq":1,"full":true,"rows":[],"clients":[{"device":"mac","at":5,"caps":["trust","e2e1"]},{"device":"ios-old","at":4,"caps":["trust"]}],"trust":{"length":7,"e2e":{"keys":2,"recoveryRev":1,"policyRev":0,"rev":9}}}"#
             ))
@@ -621,7 +624,7 @@ final class E2ERegistryTests: XCTestCase {
         XCTAssertTrue(log.events.contains { $0.contains("clients(") && $0.contains("ios-old") })
         XCTAssertTrue(log.events.contains { $0.contains("rev: 9") }, log.events.joined(separator: "\n"))
         // A malformed key head costs the head, never the join.
-        transport.sockets[0].deliver(.string(#"{"t":"trust","length":8,"e2e":{"keys":"x"}}"#))
+        socket.deliver(.string(#"{"t":"trust","length":8,"e2e":{"keys":"x"}}"#))
         await eventually { log.events.contains("trust(length: 8, e2e: nil)") }
         await client.stop()
     }

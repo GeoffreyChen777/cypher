@@ -12,6 +12,7 @@ final class ManualRoomClock: RoomClock, @unchecked Sendable {
         let id: UUID
         let duration: UInt64
         let deadline: UInt64
+        let timer: RoomClockTimer
         let continuation: CheckedContinuation<Void, Never>
     }
 
@@ -22,7 +23,7 @@ final class ManualRoomClock: RoomClock, @unchecked Sendable {
 
     func now() -> UInt64 { lock.withLock { current } }
 
-    func sleep(nanoseconds: UInt64) async {
+    func sleep(nanoseconds: UInt64, for timer: RoomClockTimer) async {
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
@@ -30,7 +31,8 @@ final class ManualRoomClock: RoomClock, @unchecked Sendable {
                     if cancelled.remove(id) != nil || nanoseconds == 0 { return true }
                     sleepers.append(
                         Sleeper(
-                            id: id, duration: nanoseconds, deadline: current + nanoseconds, continuation: continuation))
+                            id: id, duration: nanoseconds, deadline: current + nanoseconds, timer: timer,
+                            continuation: continuation))
                     return false
                 }
                 if wakeNow { continuation.resume() }
@@ -47,10 +49,17 @@ final class ManualRoomClock: RoomClock, @unchecked Sendable {
         }
     }
 
-    /// Whether some task is asleep for exactly `nanoseconds` — lets a test
-    /// wait until a timer is armed before moving time past it.
-    func hasSleeper(lasting nanoseconds: UInt64) -> Bool {
-        lock.withLock { sleepers.contains { $0.duration == nanoseconds } }
+    /// Whether some task is asleep for exactly `nanoseconds` (and optionally
+    /// for a specific timer kind) — lets a test wait until a specific timer is
+    /// armed before moving time past it, without confusing distinct timers that
+    /// happen to share a duration (such as the 1 s liveness tick and a 1000 ms
+    /// reconnect backoff).
+    func hasSleeper(lasting nanoseconds: UInt64, for timer: RoomClockTimer? = nil) -> Bool {
+        lock.withLock {
+            sleepers.contains { sleeper in
+                sleeper.duration == nanoseconds && (timer == nil || sleeper.timer == timer)
+            }
+        }
     }
 
     func advance(nanoseconds: UInt64) {
@@ -141,6 +150,14 @@ final class FakeWebSocketTransport: WebSocketTransport, @unchecked Sendable {
     var requests: [URLRequest] { lock.withLock { _requests } }
     var last: FakeWebSocket? { sockets.last }
 
+    func socket(at index: Int, file: StaticString = #filePath, line: UInt = #line) throws -> FakeWebSocket {
+        let current = sockets
+        return try XCTUnwrap(
+            current.indices.contains(index) ? current[index] : nil,
+            "expected socket at index \(index), have \(current.count)",
+            file: file, line: line)
+    }
+
     func open(_ request: URLRequest) -> any WebSocketConnection {
         let socket = FakeWebSocket()
         lock.withLock {
@@ -172,8 +189,7 @@ func eventually(
     try? await waitUntil(message(), file: file, line: line) { await condition() }
 }
 
-/// `RoomSocketLifecycle.Timing.livenessTickNs`: the only timer that sleeps
-/// exactly this long.
+/// `RoomSocketLifecycle.Timing.livenessTickNs` (and `DeviceRelayClient.Timing.watchTickNs`).
 let livenessTickNs: UInt64 = 1_000_000_000
 
 /// Moves `clock` one liveness tick, once a tick is armed to wake on it. A
@@ -183,7 +199,9 @@ let livenessTickNs: UInt64 = 1_000_000_000
 /// down re-arms no tick.
 @MainActor
 func tick(_ clock: ManualRoomClock, unless done: () -> Bool = { false }) async {
-    await eventually("liveness tick never re-armed") { clock.hasSleeper(lasting: livenessTickNs) || done() }
+    await eventually("liveness tick never re-armed") {
+        clock.hasSleeper(lasting: livenessTickNs, for: .liveness) || done()
+    }
     guard !done() else { return }
     clock.advance(nanoseconds: livenessTickNs)
     await settle()

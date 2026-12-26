@@ -82,6 +82,7 @@ final class RoomSocketLifecycle<Owner: Actor> {
     private var tasks: [Task<Void, Never>] = []
     private var pollTask: Task<Void, Never>?
     private var graceTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private(set) var generation = 0
     private(set) var closed = false
     private(set) var joined = false
@@ -143,7 +144,7 @@ final class RoomSocketLifecycle<Owner: Actor> {
             await hooks.wake(starting, .startPoll, 0)
             var wait = first
             while !Task.isCancelled {
-                await clock.sleep(nanoseconds: wait)
+                await clock.sleep(nanoseconds: wait, for: .poll)
                 wait = interval
                 guard let owner, !Task.isCancelled else { return }
                 await hooks.wake(owner, .poll, 0)
@@ -159,6 +160,8 @@ final class RoomSocketLifecycle<Owner: Actor> {
         pollTask = nil
         graceTask?.cancel()
         graceTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         socket?.cancel(with: .goingAway, reason: nil)
         socket = nil
         joined = false
@@ -185,6 +188,8 @@ final class RoomSocketLifecycle<Owner: Actor> {
         cancelTasks()
         graceTask?.cancel()
         graceTask = nil
+        reconnectTask?.cancel()
+        reconnectTask = nil
         generation += 1
         joined = false
         joinedAt = nil
@@ -200,7 +205,7 @@ final class RoomSocketLifecycle<Owner: Actor> {
             let clock = clock
             let grace = timing.reconnectGraceNs
             graceTask = Task { [weak owner] in
-                await clock.sleep(nanoseconds: grace)
+                await clock.sleep(nanoseconds: grace, for: .reconnectGrace)
                 guard let owner, !Task.isCancelled else { return }
                 await hooks.wake(owner, .reconnectGrace, gen)
             }
@@ -246,10 +251,17 @@ final class RoomSocketLifecycle<Owner: Actor> {
     ) -> Task<Void, Never> {
         let hooks = hooks
         let clock = clock
+        let timer: RoomClockTimer =
+            switch wake {
+            case .ping: .ping
+            case .liveness: .liveness
+            case .timer(let index): .extra(index)
+            default: .unspecified
+            }
         return Task { [weak owner] in
             while !Task.isCancelled {
-                await clock.sleep(nanoseconds: interval)
-                guard let owner else { return }
+                await clock.sleep(nanoseconds: interval, for: timer)
+                guard let owner, !Task.isCancelled else { return }
                 await hooks.wake(owner, wake, gen)
             }
         }
@@ -375,12 +387,14 @@ final class RoomSocketLifecycle<Owner: Actor> {
         socket?.cancel(with: .abnormalClosure, reason: nil)
         socket = nil
         cancelTasks()
+        reconnectTask?.cancel()
         let delay = backoffMs
         backoffMs = min(backoffMs * 2, timing.backoffCapMs)
         let hooks = hooks
         let clock = clock
-        Task {
-            await clock.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+        reconnectTask = Task { [weak owner] in
+            await clock.sleep(nanoseconds: UInt64(delay) * 1_000_000, for: .reconnect)
+            guard let owner, !Task.isCancelled else { return }
             await hooks.wake(owner, .reconnect, gen)
         }
     }

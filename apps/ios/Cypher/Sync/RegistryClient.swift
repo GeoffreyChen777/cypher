@@ -242,7 +242,7 @@ actor RegistryClient {
                     return
                 }
                 let timeoutTask = Task { [weak self] in
-                    await clock.sleep(nanoseconds: timeoutNs)
+                    await clock.sleep(nanoseconds: timeoutNs, for: .notifyTimeout)
                     guard !Task.isCancelled else { return }
                     await self?.failNotify(id: id, error: RegistryNotifyError.timedOut)
                 }

@@ -59,10 +59,10 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         await eventually { self.kinds(socket).contains(ChatFrameType.hello) }
     }
 
-    private func open() async -> FakeWebSocket {
+    private func open(file: StaticString = #filePath, line: UInt = #line) async throws -> FakeWebSocket {
         await client.start()
-        await eventually { transport.sockets.count == 1 }
-        let socket = transport.sockets[0]
+        try await waitUntil("initial socket never opened", file: file, line: line) { transport.sockets.count == 1 }
+        let socket = try transport.socket(at: 0, file: file, line: line)
         await waitForHello(socket)
         return socket
     }
@@ -94,26 +94,36 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         await eventually("still waiting after \(seconds)s") { condition() }
     }
 
-    private func expectRedial(after delayMs: UInt64, sockets expected: Int) async {
-        await eventually("backoff timer of \(delayMs)ms never armed") { clock.hasSleeper(lasting: delayMs * Self.ms) }
+    @discardableResult
+    private func expectRedial(
+        after delayMs: UInt64, sockets expected: Int,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> FakeWebSocket {
+        try await waitUntil("backoff timer of \(delayMs)ms never armed", file: file, line: line) {
+            clock.hasSleeper(lasting: delayMs * Self.ms, for: .reconnect)
+        }
         clock.advance(nanoseconds: (delayMs - 1) * Self.ms)
         await settle()
-        XCTAssertEqual(transport.sockets.count, expected - 1, "redialed before \(delayMs)ms")
+        XCTAssertEqual(
+            transport.sockets.count, expected - 1, "redialed before \(delayMs)ms", file: file, line: line)
         clock.advance(nanoseconds: Self.ms)
-        await eventually("no redial after \(delayMs)ms") { transport.sockets.count == expected }
+        try await waitUntil("no redial after \(delayMs)ms", file: file, line: line) {
+            transport.sockets.count == expected
+        }
+        return try transport.socket(at: expected - 1, file: file, line: line)
     }
 
-    func testUnansweredHelloRedialsAfterItsDeadline() async {
-        let socket = await open()
+    func testUnansweredHelloRedialsAfterItsDeadline() async throws {
+        let socket = try await open()
         await advance(seconds: 14)
         XCTAssertNil(socket.closeCode)
         await advance(upTo: 3) { socket.closeCode == .abnormalClosure }
         XCTAssertGreaterThanOrEqual(log.count("disconnected"), 1)
-        await expectRedial(after: 250, sockets: 2)
+        try await expectRedial(after: 250, sockets: 2)
     }
 
-    func testUnansweredProbeRedialsAfterItsDeadline() async {
-        let socket = await open()
+    func testUnansweredProbeRedialsAfterItsDeadline() async throws {
+        let socket = try await open()
         await join(socket)
         await client.kick()
         XCTAssertEqual(probes(socket), 1)
@@ -122,8 +132,8 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         await advance(upTo: 3) { socket.closeCode == .abnormalClosure }
     }
 
-    func testAnsweredProbeKeepsTheSession() async {
-        let socket = await open()
+    func testAnsweredProbeKeepsTheSession() async throws {
+        let socket = try await open()
         await join(socket)
         await client.kick()
         socket.deliver(.data(ChatWire.encode(ChatFrameType.probeOk, header: [:])))
@@ -133,31 +143,33 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 1)
     }
 
-    func testBackoffDoublesPerFailureAndResetsOnlyAfterHealthySession() async {
-        let first = await open()
+    func testBackoffDoublesPerFailureAndResetsOnlyAfterHealthySession() async throws {
+        let first = try await open()
         first.fail()
-        await expectRedial(after: 250, sockets: 2)
-        transport.sockets[1].fail()
-        await expectRedial(after: 500, sockets: 3)
-        let third = transport.sockets[2]
+        let second = try await expectRedial(after: 250, sockets: 2)
+        second.fail()
+        let third = try await expectRedial(after: 500, sockets: 3)
         await waitForHello(third)
         await join(third)
         // Dropped before 30s healthy-session threshold: backoff keeps doubling (1000ms).
         clock.advance(nanoseconds: 10_000_000_000)
+        // Confirm the 1 s liveness tick re-armed so expectRedial(after: 1000)
+        // must distinguish the 1000 ms reconnect backoff from it.
+        await eventually("liveness tick never re-armed") {
+            clock.hasSleeper(lasting: livenessTickNs, for: .liveness)
+        }
         third.fail()
-        await expectRedial(after: 1000, sockets: 4)
-
-        let fourth = transport.sockets[3]
+        let fourth = try await expectRedial(after: 1000, sockets: 4)
         await waitForHello(fourth)
         await join(fourth)
         // Stayed connected for >= 30s: healthy session resets backoff to 250ms.
         clock.advance(nanoseconds: 30_000_000_000)
         fourth.fail()
-        await expectRedial(after: 250, sockets: 5)
+        try await expectRedial(after: 250, sockets: 5)
     }
 
-    func testKickNeverRedialsOverAHandshakeInFlight() async {
-        let socket = await open()
+    func testKickNeverRedialsOverAHandshakeInFlight() async throws {
+        let socket = try await open()
         await client.kick()
         await settle()
         XCTAssertEqual(transport.sockets.count, 1, "hello pending: its own deadline polices it")
@@ -168,16 +180,16 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         XCTAssertNil(socket.closeCode)
     }
 
-    func testKickDialsADeadSessionImmediately() async {
-        let first = await open()
+    func testKickDialsADeadSessionImmediately() async throws {
+        let first = try await open()
         first.fail()
-        await eventually { clock.hasSleeper(lasting: 250 * Self.ms) }
+        await eventually { clock.hasSleeper(lasting: 250 * Self.ms, for: .reconnect) }
         await client.kick()
         await eventually { transport.sockets.count == 2 }
     }
 
-    func testKickProbesAJoinedSessionOnce() async {
-        let socket = await open()
+    func testKickProbesAJoinedSessionOnce() async throws {
+        let socket = try await open()
         await join(socket)
         await client.kick()
         await client.kick()
@@ -186,84 +198,85 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.sockets.count, 1)
     }
 
-    func testKickRestartsBackoff() async {
-        let first = await open()
+    func testKickRestartsBackoff() async throws {
+        let first = try await open()
         first.fail()
-        await expectRedial(after: 250, sockets: 2)
-        transport.sockets[1].fail()
-        await eventually { clock.hasSleeper(lasting: 500 * Self.ms) }
+        let second = try await expectRedial(after: 250, sockets: 2)
+        second.fail()
+        await eventually { clock.hasSleeper(lasting: 500 * Self.ms, for: .reconnect) }
         await client.kick()
-        await eventually { transport.sockets.count == 3 }
-        transport.sockets[2].fail()
-        await expectRedial(after: 250, sockets: 4)
+        try await waitUntil("kick never dialed third socket") { transport.sockets.count == 3 }
+        try transport.socket(at: 2).fail()
+        try await expectRedial(after: 250, sockets: 4)
     }
 
-    func testDeadlineTeardownRedialsOnce() async {
-        let socket = await open()
+    func testDeadlineTeardownRedialsOnce() async throws {
+        let socket = try await open()
         await advance(seconds: 14)
         await advance(upTo: 3) { socket.closeCode == .abnormalClosure }
-        await expectRedial(after: 250, sockets: 2)
+        try await expectRedial(after: 250, sockets: 2)
         clock.advance(nanoseconds: 1_000 * Self.ms)
         await settle()
         XCTAssertEqual(transport.sockets.count, 2, "the torn-down socket's own error must not redial again")
         XCTAssertEqual(log.count("disconnected"), 1)
     }
 
-    func testKickDuringBackoffDialsOnce() async {
-        let first = await open()
+    func testKickDuringBackoffDialsOnce() async throws {
+        let first = try await open()
         first.fail()
-        await eventually { clock.hasSleeper(lasting: 250 * Self.ms) }
+        await eventually { clock.hasSleeper(lasting: 250 * Self.ms, for: .reconnect) }
         await client.kick()
-        await eventually { transport.sockets.count == 2 }
+        try await waitUntil("kick never dialed second socket") { transport.sockets.count == 2 }
         clock.advance(nanoseconds: 300 * Self.ms)
         await settle()
         XCTAssertEqual(transport.sockets.count, 2, "the superseded backoff timer must not dial again")
-        XCTAssertNil(transport.sockets[1].closeCode)
+        XCTAssertNil(try transport.socket(at: 1).closeCode)
     }
 
-    func testKickAfterSuspensionImmediatelyRedialsJoinedSessionWithoutProbeWait() async {
-        let first = await open()
+    func testKickAfterSuspensionImmediatelyRedialsJoinedSessionWithoutProbeWait() async throws {
+        let first = try await open()
         await join(first)
 
         await client.kick(afterSuspension: true)
-        await eventually("post-suspension kick did not dial immediately") { transport.sockets.count == 2 }
+        try await waitUntil("post-suspension kick did not dial immediately") { transport.sockets.count == 2 }
         XCTAssertEqual(first.closeCode, .goingAway)
         XCTAssertEqual(probes(first), 0, "suspended socket must be replaced directly, not probed")
 
-        let second = transport.sockets[1]
+        let second = try transport.socket(at: 1)
         await waitForHello(second)
         await join(second)
         XCTAssertEqual(log.count("disconnected"), 0, "fast post-suspension redial must not flash disconnected")
     }
 
-    func testKickAfterSuspensionRedialsStalledHandshakeAndResetsBackoff() async {
-        let first = await open()
+    func testKickAfterSuspensionRedialsStalledHandshakeAndResetsBackoff() async throws {
+        let first = try await open()
         first.fail()
-        await expectRedial(after: 250, sockets: 2)
-        let second = transport.sockets[1]
+        let second = try await expectRedial(after: 250, sockets: 2)
         await waitForHello(second)
 
         // Unlike `kick(afterSuspension: false)`, a post-suspension kick tears
         // down a stalled handshake immediately instead of waiting out 15s.
         await client.kick(afterSuspension: true)
-        await eventually { transport.sockets.count == 3 }
+        try await waitUntil("post-suspension kick never dialed third socket") { transport.sockets.count == 3 }
         XCTAssertEqual(second.closeCode, .goingAway)
 
         // Backoff was reset to base (250ms, not 500ms).
-        let third = transport.sockets[2]
+        let third = try transport.socket(at: 2)
         await waitForHello(third)
         third.fail()
-        await expectRedial(after: 250, sockets: 4)
+        try await expectRedial(after: 250, sockets: 4)
     }
 
-    func testKickAfterSuspensionSurfacesDisconnectedWhenGraceWindowExpires() async {
+    func testKickAfterSuspensionSurfacesDisconnectedWhenGraceWindowExpires() async throws {
         let graceNs = RoomSocketLifecycle<ChatRoomClient>.Timing().reconnectGraceNs
-        let first = await open()
+        let first = try await open()
         await join(first)
 
         await client.kick(afterSuspension: true)
-        await eventually { transport.sockets.count == 2 }
-        await eventually("reconnect grace timer never armed") { clock.hasSleeper(lasting: graceNs) }
+        try await waitUntil("post-suspension kick never dialed second socket") { transport.sockets.count == 2 }
+        await eventually("reconnect grace timer never armed") {
+            clock.hasSleeper(lasting: graceNs, for: .reconnectGrace)
+        }
 
         clock.advance(nanoseconds: graceNs - 1)
         await settle()
@@ -273,12 +286,13 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
         await eventually("grace expiry must surface disconnected") { log.count("disconnected") == 1 }
 
         // Even if the hello later times out on the same generation, don't emit a duplicate disconnect.
-        await advance(upTo: 16) { transport.sockets[1].closeCode == .abnormalClosure }
+        let second = try transport.socket(at: 1)
+        await advance(upTo: 16) { second.closeCode == .abnormalClosure }
         await settle()
         XCTAssertEqual(log.count("disconnected"), 1)
     }
 
-    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenTokenUnavailable() async {
+    func testKickAfterSuspensionSurfacesDisconnectedImmediatelyWhenTokenUnavailable() async throws {
         final class URLToggle: @unchecked Sendable {
             private let lock = NSLock()
             private var allow = true
@@ -310,8 +324,8 @@ final class ChatRoomClientLifecycleTests: XCTestCase {
             delegate: delegate, transport: localTransport, clock: localClock)
 
         await localClient.start()
-        await eventually { localTransport.sockets.count == 1 }
-        let first = localTransport.sockets[0]
+        try await waitUntil("local initial socket never opened") { localTransport.sockets.count == 1 }
+        let first = try localTransport.socket(at: 0)
         await waitForHello(first)
         first.deliver(.data(Self.state))
         await eventually { self.kinds(first).contains(ChatFrameType.rowsReq) }

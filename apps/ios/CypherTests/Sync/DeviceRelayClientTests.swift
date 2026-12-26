@@ -125,7 +125,9 @@ final class DeviceRelayClientTests: XCTestCase {
     /// Lets the pause before a call is sent again run out.
     private func passRetryPause() async {
         let pause = DeviceRelayClient.Timing().retrySpacingNs
-        await eventually("the call was not queued to be sent again") { clock.hasSleeper(lasting: pause) }
+        await eventually("the call was not queued to be sent again") {
+            clock.hasSleeper(lasting: pause, for: .relayRetry)
+        }
         clock.advance(nanoseconds: pause)
     }
 

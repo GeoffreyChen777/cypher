@@ -252,7 +252,7 @@ actor DeviceRelayClient {
         let pingInterval = timing.pingIntervalNs
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
-                await clock.sleep(nanoseconds: pingInterval)
+                await clock.sleep(nanoseconds: pingInterval, for: .ping)
                 guard !Task.isCancelled else { return }
                 guard let self else {
                     task.cancel(with: .goingAway, reason: nil)
@@ -276,7 +276,7 @@ actor DeviceRelayClient {
         let clock = clock
         let deadline = timing.handshakeNs
         let timer = Task {
-            await clock.sleep(nanoseconds: deadline)
+            await clock.sleep(nanoseconds: deadline, for: .relayHandshake)
             // The sleep also returns when this timer is cancelled.
             guard !Task.isCancelled else { return }
             task.cancel(with: .goingAway, reason: nil)
@@ -415,7 +415,7 @@ actor DeviceRelayClient {
         let tick = timing.watchTickNs
         watchTask = Task { [weak self] in
             while !Task.isCancelled {
-                await clock.sleep(nanoseconds: tick)
+                await clock.sleep(nanoseconds: tick, for: .liveness)
                 guard let self, !Task.isCancelled, await self.watchTick(gen: gen) else { return }
             }
         }
@@ -491,7 +491,7 @@ actor DeviceRelayClient {
                 case .hostOffline, .notConnected:
                     // The link is gone (`callOnce` saw to it); the call is
                     // sent again on a fresh one.
-                    await clock.sleep(nanoseconds: UInt64(attempt + 1) * timing.retrySpacingNs)
+                    await clock.sleep(nanoseconds: UInt64(attempt + 1) * timing.retrySpacingNs, for: .relayRetry)
                 case .rpc, .timeout, .notPaired:
                     throw error
                 }
@@ -529,7 +529,7 @@ actor DeviceRelayClient {
                 failCall(id: id, error: (error as? RelayError) ?? .notConnected)
             }
             Task { [weak self] in
-                await clock.sleep(nanoseconds: timeoutSeconds * 1_000_000_000)
+                await clock.sleep(nanoseconds: timeoutSeconds * 1_000_000_000, for: .relayCallTimeout)
                 await self?.timeoutCall(id: id)
             }
         }
