@@ -51,6 +51,18 @@ pub(super) struct Actor {
     /// HTTPS cycle it spawns keep a clone, so the next client of the same
     /// document loads the outbox only once all of them have stopped.
     pub(super) lease: Option<Arc<crate::OutboxLease>>,
+    /// Optional private wake channel for isolated tests; production subscribes
+    /// to `cypher_net::wake::subscribe()`.
+    pub(super) wake: Option<broadcast::Receiver<()>>,
+}
+
+/// Drain every buffered or lagged notification from a broadcast receiver so
+/// only events published AFTER this point fire.
+fn drain_broadcast(rx: &mut broadcast::Receiver<()>) {
+    while matches!(
+        rx.try_recv(),
+        Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_))
+    ) {}
 }
 
 /// Resolves once the client is shut down or dropped (its sender gone).
@@ -133,6 +145,10 @@ fn open_state_frontier(
 
 enum SessionEnd {
     Reconnect,
+    /// System suspend/resume while in steady state: reconnect on fresh backoff
+    /// with hedged catch-up (`stalled = false`), avoiding an unhedged HTTP pull
+    /// alongside the post-wake WebSocket dial.
+    WakeReconnect,
     Stop,
 }
 
@@ -180,7 +196,7 @@ impl Actor {
         // Suspend/resume and sibling-dial successes are EVENTS that end a
         // backoff wait immediately (see room.rs) — without them a recovered
         // network still waited out the full accumulated delay.
-        let mut wake = cypher_net::wake::subscribe();
+        let mut wake = self.wake.take().unwrap_or_else(cypher_net::wake::subscribe);
         let mut online = cypher_net::wake::subscribe_online();
         let mut last_online_wake: Option<tokio::time::Instant> = None;
         loop {
@@ -269,14 +285,15 @@ impl Actor {
             };
 
             let session_started = tokio::time::Instant::now();
-            match self.run_session(pipe, &mut ready).await {
+            match self.run_session(pipe, &mut ready, &mut wake).await {
                 SessionEnd::Stop => {
                     if let Some(preview) = self.sink.preview() {
                         preview.disconnected();
                     }
                     return;
                 }
-                SessionEnd::Reconnect => {
+                end @ (SessionEnd::Reconnect | SessionEnd::WakeReconnect) => {
+                    let woke = matches!(end, SessionEnd::WakeReconnect);
                     if let Some(preview) = self.sink.preview() {
                         preview.disconnected();
                     }
@@ -294,13 +311,22 @@ impl Actor {
                         }
                         return;
                     }
-                    let stalled = std::mem::take(&mut self.stalled);
-                    // Only a session that stayed up resets the backoff. One
-                    // that ends right after every join (a fault that repeats
-                    // per session) otherwise redialed every 250 ms forever —
-                    // the 0.4.12 ACK wedge ran at ~2/s exactly so.
-                    if joined && session_started.elapsed() >= HEALTHY_SESSION {
+                    let stalled = if woke {
+                        self.stalled = false;
+                        false
+                    } else {
+                        std::mem::take(&mut self.stalled)
+                    };
+                    // Only a session that stayed up (or was closed by a system
+                    // wake) resets the backoff. One that ends right after every
+                    // join (a fault that repeats per session) otherwise redialed
+                    // every 250 ms forever — the 0.4.12 ACK wedge ran at ~2/s
+                    // exactly so.
+                    if woke || (joined && session_started.elapsed() >= HEALTHY_SESSION) {
                         backoff = BACKOFF_BASE;
+                        if woke {
+                            last_online_wake = None;
+                        }
                     }
                     if joined && !stalled {
                         // C1: the next session's `state` and backfill carry
@@ -446,15 +472,21 @@ impl Actor {
     ) -> Waited {
         // Drain stale events: only wakes/successes DURING this wait count,
         // or our own last dial would cut every wait to zero.
-        while wake.try_recv().is_ok() {}
-        while online.try_recv().is_ok() {}
+        drain_broadcast(wake);
+        drain_broadcast(online);
         let deadline = tokio::time::sleep(crate::backoff::jitter_backoff(wait));
         tokio::pin!(deadline);
+        let mut wake_enabled = true;
         let mut online_enabled = dial_failed;
         loop {
             tokio::select! {
                 _ = &mut deadline => return Waited::Elapsed,
-                _ = wake.recv() => return Waited::Woke,
+                res = wake.recv(), if wake_enabled => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => return Waited::Woke,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        wake_enabled = false;
+                    }
+                },
                 res = online.recv(), if online_enabled => match res {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let now = tokio::time::Instant::now();
@@ -485,6 +517,7 @@ impl Actor {
         &mut self,
         mut pipe: BinPipe,
         ready: &mut Option<oneshot::Sender<Result<(), SyncError>>>,
+        wake: &mut broadcast::Receiver<()>,
     ) -> SessionEnd {
         let (state_frame, state, cursor) = match self.handshake(&mut pipe, ready.is_some()).await {
             Ok(joined) => joined,
@@ -496,7 +529,7 @@ impl Actor {
         {
             return end;
         }
-        self.steady_state(&mut pipe).await
+        self.steady_state(&mut pipe, wake).await
     }
 
     /// Send HELLO, wait for the room's STATE, and apply the once-per-client
@@ -767,7 +800,15 @@ impl Actor {
     }
 
     /// Live traffic until the link must be redialed or the client stops.
-    async fn steady_state(&mut self, pipe: &mut BinPipe) -> SessionEnd {
+    async fn steady_state(
+        &mut self,
+        pipe: &mut BinPipe,
+        wake: &mut broadcast::Receiver<()>,
+    ) -> SessionEnd {
+        // Drain stale wake notifications right before entering steady state so
+        // a wake that already triggered this dial cannot kill the fresh session.
+        drain_broadcast(wake);
+        let mut wake_enabled = true;
         let preview = self.sink.preview();
         let preview_notify = preview
             .as_ref()
@@ -860,10 +901,22 @@ impl Actor {
                     }
                 }
                 _ = self.probe_rx.recv() => {
-                    if !self.send_probe(pipe, &mut probe_deadline).await {
+                    if probe_deadline.is_none()
+                        && last_progress.elapsed() >= self.tuning.focus_probe_quiet
+                        && !self.send_probe(pipe, &mut probe_deadline).await
+                    {
                         return SessionEnd::Reconnect;
                     }
                 }
+                res = wake.recv(), if wake_enabled => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        tracing::info!("chat2: system wake; reconnecting with hedged catch-up");
+                        return SessionEnd::WakeReconnect;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        wake_enabled = false;
+                    }
+                },
                 _ = self.redial_rx.recv() => {
                     tracing::info!("chat2: redial requested");
                     return SessionEnd::Reconnect;

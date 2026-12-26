@@ -231,6 +231,7 @@ async fn timed_out_http_sync_releases_single_flight_for_retry() {
     let tuning = RegistryTuning {
         probe_quiet: Duration::from_secs(60),
         http_timeout: Duration::from_millis(20),
+        ..RegistryTuning::default()
     };
     let client = RegistryClient::connect_via_transport_tuned(
         Arc::new(ws_url()),
@@ -453,6 +454,7 @@ async fn a_waiting_local_write_pulls_at_once() {
         RegistryTuning {
             probe_quiet: Duration::from_secs(60),
             http_timeout: Duration::from_millis(100),
+            ..RegistryTuning::default()
         },
         transport.clone(),
     )

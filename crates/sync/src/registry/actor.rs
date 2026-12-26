@@ -30,11 +30,27 @@ pub(super) struct Actor {
     /// The last session ended on its probe deadline: the socket stayed open
     /// but stopped answering. The reconnect then pulls at once.
     pub(super) stalled: bool,
+    /// Optional private wake channel for isolated tests; production subscribes
+    /// to `cypher_net::wake::subscribe()`.
+    pub(super) wake: Option<broadcast::Receiver<()>>,
+}
+
+/// Drain every buffered or lagged notification from a broadcast receiver so
+/// only events published AFTER this point fire.
+fn drain_broadcast(rx: &mut broadcast::Receiver<()>) {
+    while matches!(
+        rx.try_recv(),
+        Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_))
+    ) {}
 }
 
 enum SessionEnd {
     /// Transport died / probe deadline / requested redial: back off, redial.
     Reconnect,
+    /// System suspend/resume while in steady state: reconnect on fresh backoff
+    /// with hedged catch-up (`stalled = false`), avoiding an unhedged HTTP pull
+    /// alongside the post-wake WebSocket dial.
+    WakeReconnect,
     /// Shutdown requested: stop the actor.
     Stop,
 }
@@ -70,7 +86,7 @@ impl Actor {
         // Suspend/resume and sibling-dial successes are EVENTS that end a
         // backoff wait immediately (`cypher_net::wake`) — without them a recovered
         // network still waited out the full accumulated delay.
-        let mut wake = cypher_net::wake::subscribe();
+        let mut wake = self.wake.take().unwrap_or_else(cypher_net::wake::subscribe);
         let mut online = cypher_net::wake::subscribe_online();
         let mut last_online_wake: Option<tokio::time::Instant> = None;
         loop {
@@ -149,12 +165,13 @@ impl Actor {
             };
 
             let session_started = tokio::time::Instant::now();
-            match self.run_session(pipe, &mut ready).await {
+            match self.run_session(pipe, &mut ready, &mut wake).await {
                 SessionEnd::Stop => {
                     self.fail_notify_waiters();
                     return;
                 }
-                SessionEnd::Reconnect => {
+                end @ (SessionEnd::Reconnect | SessionEnd::WakeReconnect) => {
+                    let woke = matches!(end, SessionEnd::WakeReconnect);
                     lock(&self.doc).mark_disconnected();
                     let joined = self
                         .stats
@@ -180,12 +197,20 @@ impl Actor {
                         }
                         return;
                     }
-                    let stalled = std::mem::take(&mut self.stalled);
-                    // Only a session that stayed up resets the backoff (G1a):
-                    // one that dies right after every join otherwise redialed
-                    // every 250ms forever.
-                    if joined && session_started.elapsed() >= HEALTHY_SESSION {
+                    let stalled = if woke {
+                        self.stalled = false;
+                        false
+                    } else {
+                        std::mem::take(&mut self.stalled)
+                    };
+                    // Only a session that stayed up (or was closed by a system
+                    // wake) resets the backoff (G1a): one that dies right after
+                    // every join otherwise redialed every 250ms forever.
+                    if woke || (joined && session_started.elapsed() >= HEALTHY_SESSION) {
                         backoff = BACKOFF_BASE;
+                        if woke {
+                            last_online_wake = None;
+                        }
                     }
                     if joined && !stalled {
                         // C1: the next session's `state` carries the rows;
@@ -378,15 +403,21 @@ impl Actor {
     ) -> Waited {
         // Drain stale events: only wakes/successes DURING this wait count,
         // or our own last dial would cut every wait to zero.
-        while wake.try_recv().is_ok() {}
-        while online.try_recv().is_ok() {}
+        drain_broadcast(wake);
+        drain_broadcast(online);
         let deadline = tokio::time::sleep(crate::backoff::jitter_backoff(wait));
         tokio::pin!(deadline);
+        let mut wake_enabled = true;
         let mut online_enabled = dial_failed;
         loop {
             tokio::select! {
                 _ = &mut deadline => return Waited::Elapsed,
-                _ = wake.recv() => return Waited::Woke,
+                res = wake.recv(), if wake_enabled => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => return Waited::Woke,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        wake_enabled = false;
+                    }
+                },
                 res = online.recv(), if online_enabled => match res {
                     Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         let now = tokio::time::Instant::now();
@@ -420,6 +451,7 @@ impl Actor {
         &mut self,
         mut pipe: TextPipe,
         ready: &mut Option<oneshot::Sender<Result<(), SyncError>>>,
+        wake: &mut broadcast::Receiver<()>,
     ) -> SessionEnd {
         use std::sync::atomic::Ordering::Relaxed;
 
@@ -534,6 +566,10 @@ impl Actor {
         }
 
         // ── steady state ────────────────────────────────────────────────────
+        // Drain stale wake notifications right before entering steady state so
+        // a wake that already triggered this dial cannot kill the fresh session.
+        drain_broadcast(wake);
+        let mut wake_enabled = true;
         let mut last_frame = tokio::time::Instant::now();
         let mut probe_deadline: Option<tokio::time::Instant> = None;
         loop {
@@ -606,10 +642,22 @@ impl Actor {
                     }
                 }
                 _ = self.probe_rx.recv() => {
-                    if !self.send_probe(&mut pipe, &mut probe_deadline).await {
+                    if probe_deadline.is_none()
+                        && last_frame.elapsed() >= self.tuning.focus_probe_quiet
+                        && !self.send_probe(&mut pipe, &mut probe_deadline).await
+                    {
                         return SessionEnd::Reconnect;
                     }
                 }
+                res = wake.recv(), if wake_enabled => match res {
+                    Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                        tracing::info!("registry: system wake; reconnecting with hedged catch-up");
+                        return SessionEnd::WakeReconnect;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        wake_enabled = false;
+                    }
+                },
                 _ = self.redial_rx.recv() => {
                     tracing::info!("registry: redial requested");
                     return SessionEnd::Reconnect;

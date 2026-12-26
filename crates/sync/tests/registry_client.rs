@@ -296,9 +296,17 @@ async fn presence_beats_reach_peers() {
 async fn probe_answers_and_stats_flow() {
     let server = MockRegistryServer::start().await;
     let doc = new_doc("dev-a");
-    let client = RegistryClient::connect(&server.url(), doc, "dev-a")
-        .await
-        .expect("connects");
+    let client = RegistryClient::connect_via_tuned(
+        Arc::new(cypher_sync::StaticUrl(server.url())),
+        doc,
+        "dev-a",
+        cypher_sync::RegistryTuning {
+            focus_probe_quiet: Duration::ZERO,
+            ..cypher_sync::RegistryTuning::default()
+        },
+    )
+    .await
+    .expect("connects");
     let before = client.stats();
     assert!(before.connected);
     client.probe();

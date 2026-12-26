@@ -64,12 +64,18 @@ const MAX_HTTP_PULL_BYTES: usize = 8 * 1024 * 1024;
 /// Quiet-room probe cadence default. The workspace registry is one room per
 /// engine, so a fixed 15min cadence costs ~100 DO wakes/day total.
 const PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(900);
+/// Minimum protocol-frame silence before a manual/focus `probe()` hint is
+/// honored.
+pub(crate) const FOCUS_PROBE_QUIET_DEFAULT: Duration = Duration::from_secs(30);
 
 /// Per-client tuning.
 #[derive(Clone, Copy, Debug)]
 pub struct RegistryTuning {
     /// Send a liveness probe after this much protocol-frame silence.
     pub probe_quiet: Duration,
+    /// Minimum protocol-frame silence before a manual/focus `probe()` hint
+    /// sends a `probe` frame (default 30s).
+    pub focus_probe_quiet: Duration,
     /// Bound one HTTPS push/pull operation so a stalled socket cannot wedge
     /// the single-flight gate forever.
     pub http_timeout: Duration,
@@ -79,6 +85,7 @@ impl Default for RegistryTuning {
     fn default() -> Self {
         Self {
             probe_quiet: PROBE_QUIET_DEFAULT,
+            focus_probe_quiet: FOCUS_PROBE_QUIET_DEFAULT,
             http_timeout: HTTP_SYNC_TIMEOUT,
         }
     }
@@ -346,6 +353,18 @@ impl RegistryClient {
         tuning: RegistryTuning,
         transport: Option<Arc<dyn RegistryTransport>>,
     ) -> Result<Self, SyncError> {
+        Self::connect_with_transport_and_wake(connector, doc, device_id, tuning, transport, None)
+            .await
+    }
+
+    pub(crate) async fn connect_with_transport_and_wake(
+        connector: Arc<dyn TextConnector>,
+        doc: Arc<Mutex<RegistryDoc>>,
+        device_id: &str,
+        tuning: RegistryTuning,
+        transport: Option<Arc<dyn RegistryTransport>>,
+        wake: Option<broadcast::Receiver<()>>,
+    ) -> Result<Self, SyncError> {
         let (events, _) = broadcast::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -385,6 +404,7 @@ impl RegistryClient {
             sync_rx,
             hedge: crate::hedge::Hedge::default(),
             stalled: false,
+            wake,
         };
         let task = tokio::spawn(actor.run(ready_tx));
 
@@ -499,7 +519,9 @@ impl RegistryClient {
             .collect()
     }
 
-    /// Liveness hint: probe the room now (deadline-checked).
+    /// Liveness hint: probe the room if it has been frame-quiet for at least
+    /// `RegistryTuning::focus_probe_quiet` (default 30s) and no probe is
+    /// already in flight (deadline-checked).
     pub fn probe(&self) {
         let _ = self.probe.try_send(());
     }
