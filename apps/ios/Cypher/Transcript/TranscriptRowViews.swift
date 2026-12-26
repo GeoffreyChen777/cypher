@@ -1195,9 +1195,10 @@ struct RunningArcGlyph: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
+    @Environment(\.panelSpinnerPauseGate) private var panelSpinnerPauseGate
 
     var body: some View {
-        let paused = reduceMotion || pauseSpinnerAnimations
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isPaused == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let turns =
                 paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / ToolStatusIcon.spinPeriod

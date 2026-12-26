@@ -39,22 +39,13 @@ extension Schedule {
 
     /// A once-only schedule's "YYYY-MM-DDTHH:MM" in `calendar`'s zone.
     static func onceDate(_ text: String, calendar: Calendar = .current) -> Date? {
-        onceFormatter(calendar).date(from: text)
+        BotTime.parse("yyyy-MM-dd'T'HH:mm", text, calendar)
     }
 
     /// `date` as a once-only schedule's "YYYY-MM-DDTHH:MM", local to
     /// `calendar`.
     static func onceText(_ date: Date, calendar: Calendar = .current) -> String {
-        onceFormatter(calendar).string(from: date)
-    }
-
-    private static func onceFormatter(_ calendar: Calendar) -> DateFormatter {
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "en_US_POSIX")
-        f.calendar = calendar
-        f.timeZone = calendar.timeZone
-        f.dateFormat = "yyyy-MM-dd'T'HH:mm"
-        return f
+        BotTime.format("yyyy-MM-dd'T'HH:mm", date, calendar)
     }
 }
 

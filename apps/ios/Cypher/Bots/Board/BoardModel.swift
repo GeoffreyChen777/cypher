@@ -502,13 +502,8 @@ struct ActivityDay: Identifiable, Equatable {
         let distance = calendar.dateComponents([.day], from: day, to: today).day ?? 0
         if distance <= 0 { return "Today" }
         if distance == 1 { return "Yesterday" }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
         let sameYear = calendar.component(.year, from: day) == calendar.component(.year, from: today)
-        formatter.dateFormat = sameYear ? "EEE, MMM d" : "MMM d, yyyy"
-        return formatter.string(from: day)
+        return BotTime.format(sameYear ? "EEE, MMM d" : "MMM d, yyyy", day, calendar)
     }
 }
 

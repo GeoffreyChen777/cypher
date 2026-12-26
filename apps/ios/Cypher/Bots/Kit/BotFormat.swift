@@ -4,6 +4,7 @@
 // "Running · step 2 of 4 · 12m" or "Today 09:00" the same way.
 
 import SwiftUI
+import os
 
 // MARK: - Times
 
@@ -89,14 +90,47 @@ enum BotTime {
         calendar.dateComponents([.day], from: calendar.startOfDay(for: from), to: calendar.startOfDay(for: to)).day ?? 0
     }
 
+    private struct FormatterKey: Hashable {
+        let pattern: String
+        let calendar: Calendar
+    }
+
+    /// Guarded strictly by `formatterCache`; no `DateFormatter` escapes the lock.
+    private struct FormatterCache: @unchecked Sendable {
+        var formatters: [FormatterKey: DateFormatter] = [:]
+
+        mutating func formatter(pattern: String, calendar: Calendar) -> DateFormatter {
+            let key = FormatterKey(pattern: pattern, calendar: calendar)
+            if let cached = formatters[key] {
+                return cached
+            }
+            if formatters.count >= 64 {
+                formatters.removeAll(keepingCapacity: true)
+            }
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.calendar = calendar
+            formatter.timeZone = calendar.timeZone
+            formatter.dateFormat = pattern
+            formatters[key] = formatter
+            return formatter
+        }
+    }
+
+    private static let formatterCache = OSAllocatedUnfairLock(initialState: FormatterCache())
+
     /// Fixed English month and weekday names, as on the desktop.
-    private static func format(_ pattern: String, _ date: Date, _ calendar: Calendar) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.calendar = calendar
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = pattern
-        return formatter.string(from: date)
+    static func format(_ pattern: String, _ date: Date, _ calendar: Calendar) -> String {
+        formatterCache.withLock { cache in
+            cache.formatter(pattern: pattern, calendar: calendar).string(from: date)
+        }
+    }
+
+    /// Parses a date string using a cached POSIX formatter for `pattern` and `calendar`.
+    static func parse(_ pattern: String, _ text: String, _ calendar: Calendar) -> Date? {
+        formatterCache.withLock { cache in
+            cache.formatter(pattern: pattern, calendar: calendar).date(from: text)
+        }
     }
 }
 

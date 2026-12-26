@@ -70,9 +70,10 @@ struct FlightRing: View {
     /// Whether anything of it still moves at `now`.
     let moving: (Int64) -> Bool
     @Environment(\.pauseSpinnerAnimations) private var pauseSpinnerAnimations
+    @Environment(\.panelSpinnerPauseGate) private var panelSpinnerPauseGate
 
     var body: some View {
-        if pauseSpinnerAnimations {
+        if pauseSpinnerAnimations || (panelSpinnerPauseGate?.isPaused == true) {
             ProgressRing(state: .waiting)
         } else {
             TimelineView(.periodic(from: .now, by: 5)) { context in

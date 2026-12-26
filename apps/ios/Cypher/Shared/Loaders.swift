@@ -50,7 +50,7 @@ struct WorkingSpinner: View {
     var body: some View {
         let gap = cellSize * 0.8
         let side = cellSize * 3 + gap * 2
-        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isPaused == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
             Canvas { context, _ in
@@ -92,7 +92,7 @@ struct MiniSpinner: View {
         let gap = cellSize * 0.8
         let width = cellSize * 2 + gap
         let height = cellSize * 3 + gap * 2
-        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isPaused == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate / Motion.gradientSpinPeriod
             Canvas { context, _ in
@@ -124,7 +124,7 @@ struct CypherPulse: View {
     var body: some View {
         let gap = cellSize / 2
         let width = cellSize * 5 + gap * 4
-        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isSliding == true)
+        let paused = reduceMotion || pauseSpinnerAnimations || (panelSpinnerPauseGate?.isPaused == true)
         TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: paused)) { timeline in
             let t = paused ? 0 : timeline.date.timeIntervalSinceReferenceDate
             Canvas { context, _ in

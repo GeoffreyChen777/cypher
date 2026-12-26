@@ -271,8 +271,13 @@ struct TranscriptView: View {
                 // SHRINK leaves the held offset past the content — a black
                 // viewport until the user's scroll clamps it (t3 re-pins on
                 // itemLayout for exactly this). Keep a pinned feed glued through
-                // reflows; never touch a user's in-flight drag.
-                if scroll.pinned, !scroll.userScrolling, new.contentHeight < old.contentHeight - 1 {
+                // reflows; never touch a user's in-flight drag or fight an
+                // active width-reflow stabilization task (which calls
+                // `correctPin()` once it finishes).
+                if scroll.pinned, !scroll.userScrolling,
+                    Date().timeIntervalSinceReferenceDate >= scroll.widthReflowUntil,
+                    new.contentHeight < old.contentHeight - 1
+                {
                     correctPin()
                 }
             }
