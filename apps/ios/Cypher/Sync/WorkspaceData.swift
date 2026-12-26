@@ -177,6 +177,9 @@ protocol WorkspaceData: AnyObject {
     func markBotWorkSeen(workId: String, at: Int64?) async throws
     /// Mark a routine's latest finished run seen by the owner (`Mutate markBotRoutineSeen`).
     func markBotRoutineSeen(routineId: String, at: Int64?) async throws
+    /// Send a live steer prompt to a running work item (`SteerBotWork` RPC,
+    /// docs/design/work-v2.md §7). Never writes steer prose to `BotWork`.
+    func steerBotWork(workId: String, prompt: String, messageId: String?) async throws -> SteerBotWorkReply
 }
 
 extension Chat {
@@ -233,6 +236,10 @@ extension WorkspaceData {
     }
     func markBotRoutineSeen(routineId: String) async throws {
         try await markBotRoutineSeen(routineId: routineId, at: nil)
+    }
+    @discardableResult
+    func steerBotWork(workId: String, prompt: String) async throws -> SteerBotWorkReply {
+        try await steerBotWork(workId: workId, prompt: prompt, messageId: nil)
     }
     /// Pause, resume or clear (the goal strip's buttons).
     func setChatGoal(deviceId: String, chatId: String, action: String) async throws -> String {

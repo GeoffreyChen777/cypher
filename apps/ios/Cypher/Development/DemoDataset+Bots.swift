@@ -518,6 +518,34 @@ extension DemoDataset {
         botRecords.routines[ix].lastSeenRunAt = seenAt
     }
 
+    func steerBotWork(workId: String, prompt: String, messageId: String?) async throws -> SteerBotWorkReply {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw BotActionError("Type a steering message first.") }
+        guard let work = botRecords.work.first(where: { $0.id == workId }) else {
+            throw BotActionError.missing("work item")
+        }
+        guard work.state == .running else {
+            throw BotActionError("Only running work can be steered.")
+        }
+        guard work.stopRequestedAt == nil else {
+            throw BotActionError("This work is stopping and can no longer be steered.")
+        }
+        guard let targetChatId = work.steerTargetChatId else {
+            throw BotActionError("This work does not have an active session to steer yet.")
+        }
+        guard let bot = bot(id: work.botId) else { throw BotActionError.missing("workspace") }
+        guard botHostOnline(bot) else { throw BotActionError.hostOffline(bot) }
+        let msgId = messageId ?? "steer-\(UUID().uuidString.lowercased())"
+        let store = sessionStore(for: targetChatId)
+        var entries = store.fedEntries
+        entries.append(
+            MessageEntry(
+                id: msgId, role: .user, parts: [.text(id: "\(msgId)-t", text: trimmed)],
+                createdAt: nowMs(), deviceId: "ios-demo", status: .complete, isSteer: true))
+        store.setEntries(entries)
+        return SteerBotWorkReply(workId: workId, targetChatId: targetChatId, commandId: "cmd-\(msgId)")
+    }
+
     func searchWorkspaceHistory(bot: Bot, query: String, limit: Int) async throws -> TopicSearchReply {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return TopicSearchReply() }
@@ -749,6 +777,153 @@ extension DemoDataset {
                 id: "act-\(now)-\(botRecords.activity.count)", botId: botId, at: now, kind: kind, text: text,
                 chatId: chatId, workId: workId),
             at: 0)
+    }
+
+    /// `-demo-work-v2`: adds a running delegated Work item on Atlas's
+    /// `chat-atlas-topic-auth` topic (with inline `delegate_work` card and
+    /// isolated worktree worker session) plus a finished delegated Work item
+    /// on the archived onboarding topic, leaving `DemoDataset.standard()` intact.
+    func addDelegateWorkDemo() {
+        let now = nowMs()
+        let minute: Int64 = 60_000
+        let hour: Int64 = 3_600_000
+        let day: Int64 = 86_400_000
+        let workerChatId = "chat-atlas-delegate-auth"
+        let delegateWorkId = "work-delegate-auth"
+        let delegateCallId = "call-delegate-auth"
+
+        if !chats.contains(where: { $0.id == workerChatId }) {
+            chats.append(
+                Chat(
+                    id: workerChatId, deviceId: "dev-mac", title: "Fix auth refresh race",
+                    archived: false, cwd: "/Users/dev/.cypher/worktrees/cypher-auth-refresh",
+                    branch: "cypher/auth-refresh-race", checkoutId: nil,
+                    config: ChatConfig(harness: "pi", model: "claude-sonnet-4-5", reasoning: "medium"),
+                    lastMessagePreview: "Adding regression test for concurrent refresh.",
+                    lastMessageAt: now - 2 * minute, createdAt: now - 14 * minute,
+                    spaceId: "space-cypher", lastSeenAt: now - 10 * minute,
+                    startedBy: ChatStartedBy(botId: Self.atlasId, workId: delegateWorkId)))
+            sessions[workerChatId] = SessionRow(
+                chatId: workerChatId, deviceId: "dev-mac", status: .working,
+                startedAt: now - 14 * minute, updatedAt: now - 10_000)
+            sessionStore(for: workerChatId).setEntries([
+                MessageEntry(
+                    id: "del-auth-u1", role: .user,
+                    parts: [
+                        .text(
+                            id: "del-auth-u1-t",
+                            text: "Fix the auth token refresh race and add a regression test.")
+                    ],
+                    createdAt: now - 14 * minute, deviceId: "dev-mac", status: .complete),
+                MessageEntry(
+                    id: "del-auth-a1", role: .assistant,
+                    parts: [
+                        .text(
+                            id: "del-auth-a1-t",
+                            text:
+                                "Reproduced the concurrent token refresh race in `auth/refresh.rs`. Guarding refresh with an in-flight lock and writing a unit test now."
+                        )
+                    ],
+                    createdAt: now - 12 * minute, deviceId: "dev-mac", status: .complete),
+            ])
+        }
+
+        if !botRecords.work.contains(where: { $0.id == delegateWorkId }) {
+            botRecords.work.append(
+                BotWork(
+                    id: delegateWorkId,
+                    botId: Self.atlasId,
+                    title: "Fix auth token refresh race",
+                    instruction: "Fix the concurrent auth token refresh race and add a unit test.",
+                    summary: "Guard token refresh with a single-flight lock and add a regression test.",
+                    steps: [
+                        WorkStep(
+                            id: "1",
+                            title: "Fix auth token refresh race",
+                            project: "space-cypher",
+                            detail:
+                                "Guard concurrent token refresh calls with a single-flight lock and add a regression test covering simultaneous expiry.",
+                            state: .running,
+                            sessions: [workerChatId],
+                            note: "Writing regression test for simultaneous expiry",
+                            startedAt: now - 14 * minute)
+                    ],
+                    state: .running,
+                    chatId: "chat-atlas-topic-auth",
+                    toolCallId: delegateCallId,
+                    threadChatId: nil,
+                    createdAt: now - 15 * minute,
+                    startedAt: now - 14 * minute,
+                    timeLimitMinutes: 60,
+                    proposedLevel: "workspace-write",
+                    appliedLevel: "workspace-write",
+                    kind: .delegate,
+                    contextEntryId: "atlas-auth-u1",
+                    worktree: true))
+        }
+
+        if !botRecords.work.contains(where: { $0.id == "work-delegate-onboarding" }) {
+            botRecords.work.append(
+                BotWork(
+                    id: "work-delegate-onboarding",
+                    botId: Self.atlasId,
+                    title: "Audit onboarding error copy",
+                    instruction: "Check pairing error strings for consistency.",
+                    summary: "Aligned pairing error wording across iOS and Desktop.",
+                    steps: [
+                        WorkStep(
+                            id: "1",
+                            title: "Audit onboarding error copy",
+                            project: "space-cypher",
+                            detail: "Inspect pairing error messages and align phrasing.",
+                            state: .done,
+                            sessions: ["chat-atlas-delegate-onboarding"],
+                            startedAt: now - 2 * day - hour,
+                            endedAt: now - 2 * day - 42 * minute)
+                    ],
+                    state: .done,
+                    chatId: "chat-atlas-topic-onboarding",
+                    createdAt: now - 2 * day - hour,
+                    startedAt: now - 2 * day - hour,
+                    endedAt: now - 2 * day - 42 * minute,
+                    result: "Aligned three pairing refusal strings and verified vector tests pass.",
+                    lastSeenAt: now - 2 * day,
+                    kind: .delegate,
+                    worktree: true))
+        }
+
+        let authStore = sessionStore(for: "chat-atlas-topic-auth")
+        var entries = authStore.fedEntries
+        if !entries.contains(where: { $0.id == "atlas-auth-delegate" }) {
+            entries.append(
+                MessageEntry(
+                    id: "atlas-auth-delegate",
+                    role: .assistant,
+                    parts: [
+                        .tool(
+                            id: delegateCallId,
+                            call: RenderToolCall(
+                                tag: "unknown",
+                                fields: [
+                                    "name": "delegate_work",
+                                    "output":
+                                        "Delegated work \"Fix auth token refresh race\" (work \(delegateWorkId)) in cypher is running.",
+                                ],
+                                input: [
+                                    "title": .string("Fix auth token refresh race"),
+                                    "project": .string("cypher"),
+                                ]),
+                            isError: false,
+                            resolved: true),
+                        .text(
+                            id: "atlas-auth-delegate-t",
+                            text: "I started a worker session in an isolated worktree to fix the token refresh race."),
+                    ],
+                    createdAt: now - 15 * minute,
+                    deviceId: "dev-mac",
+                    status: .complete))
+            authStore.setEntries(entries)
+        }
     }
 }
 

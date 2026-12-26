@@ -19,7 +19,8 @@ struct BotPlanCard: View {
     @State private var error: String?
 
     var body: some View {
-        if let work = model.botRecords.plan(forCall: callId, chatId: chatId) {
+        let botId = model.chat(id: chatId)?.bot?.botId
+        if let work = model.botRecords.plan(forCall: callId, chatId: chatId, botId: botId) {
             card(work)
         } else {
             BotCardSurface {
@@ -35,8 +36,7 @@ struct BotPlanCard: View {
         // Where it works, named when every step shares the project.
         let common = places.first.flatMap { $0 }.flatMap { first in places.allSatisfy { $0 == first } ? first : nil }
         let workspaceLimit = model.bot(id: work.botId)?.plans.timeLimit ?? PlanSettings.defaultTimeLimit
-        let subtitle = BotWork.planLine(
-            steps: work.steps.count, place: common, limit: work.ownLimit(workspace: workspaceLimit))
+        let subtitle = work.cardSubtitle(place: common, limitMinutes: work.ownLimit(workspace: workspaceLimit))
         let details: () -> Void = { openPage?(.workItem(work.id)) }
         return BotCardSurface {
             if let decision = work.decisionWord {
@@ -60,7 +60,7 @@ struct BotPlanCard: View {
                 .accessibilityHint("Opens the plan")
             } else {
                 NoticeHead(symbol: "checklist", tint: Theme.warning, title: work.title, subtitle: subtitle) {
-                    Text("Awaiting approval")
+                    Text("Work · Awaiting approval")
                         .font(Theme.sans(12, weight: .medium, relativeTo: .footnote))
                         .foregroundStyle(Theme.warning)
                         .fixedSize()
@@ -178,6 +178,291 @@ extension BotWork {
         if let limit { line += " · up to \(PlanSettings.limitWords(limit))" }
         return line
     }
+}
+
+// MARK: - Delegated Work card (`delegate_work`)
+
+/// Live phase shown on an inline `delegate_work` card (auto-dispatched
+/// single-session Work: never shows `Awaiting approval` or Approve/Reject;
+/// mirrors desktop `bot_plan.rs DelegateCardPhase`).
+enum DelegateCardPhase: String, Hashable, Sendable {
+    case starting, running, asking, stopping, done, failed, stopped
+
+    var label: String {
+        switch self {
+        case .starting: "Starting…"
+        case .running: "Running"
+        case .asking: "Asking"
+        case .stopping: "Stopping…"
+        case .done: "Done"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        }
+    }
+
+    var tone: BotTone {
+        switch self {
+        case .asking: .waiting
+        case .done: .done
+        case .failed: .failed
+        case .starting, .running, .stopping: .active
+        case .stopped: .muted
+        }
+    }
+
+    var symbol: String? {
+        switch self {
+        case .asking: "questionmark.circle"
+        case .done: "checkmark"
+        case .failed: "xmark.circle"
+        case .stopped: "stop.circle"
+        case .starting, .running, .stopping: nil
+        }
+    }
+
+    var ring: RingState? {
+        switch self {
+        case .starting: .waiting
+        case .running: .running
+        case .stopping: .stopping
+        case .asking, .done, .failed, .stopped: nil
+        }
+    }
+}
+
+/// Pure lifecycle phase for an inline `delegate_work` card (mirrors desktop
+/// `bot_plan.rs delegate_card_phase`).
+func delegateCardPhase(_ work: BotWork, sessionAsking: Bool) -> DelegateCardPhase {
+    switch work.state {
+    case .proposed:
+        if let decision = work.decision, !decision.approve {
+            return .stopped
+        }
+        return .starting
+    case .running where work.stopRequestedAt != nil:
+        return .stopping
+    case .running where sessionAsking || work.steps.contains(where: { $0.state == .asking }):
+        return .asking
+    case .running:
+        return .running
+    case .done:
+        return .done
+    case .failed:
+        return .failed
+    case .stopped, .cancelled:
+        return .stopped
+    }
+}
+
+/// Pure view model for an inline `delegate_work` card (mirrors desktop
+/// `bot_plan.rs DelegateCardModel`).
+struct DelegateCardModel: Equatable, Sendable {
+    var workId: String
+    var title: String
+    var subtitle: String
+    var summary: String?
+    var phase: DelegateCardPhase
+    var workerChatId: String?
+    /// Auto-dispatched Delegate cards NEVER show approval buttons/chrome.
+    var showApprovalControls: Bool
+}
+
+/// Build the pure inline `delegate_work` card model using `BotWork.cardSubtitle`
+/// (mirrors desktop `bot_plan.rs delegate_card_model`).
+func delegateCardModel(
+    work: BotWork,
+    place: String?,
+    branch: String?,
+    limit: Int?,
+    sessionAsking: Bool
+) -> DelegateCardModel {
+    let placeClean = place?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    let branchClean = branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    let combinedPlace: String? =
+        switch (placeClean, branchClean) {
+        case (let p?, let b?): "\(p) · \(b)"
+        case (let p?, nil): p
+        case (nil, let b?): b
+        case (nil, nil): nil
+        }
+    let title = singleLine(work.title)
+    let summary = work.summary
+        .map(singleLine)
+        .flatMap { text -> String? in
+            guard !text.isEmpty, text.caseInsensitiveCompare(title) != .orderedSame else { return nil }
+            return text
+        }
+    let workerChatId = work.steps.first?.sessions.first
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .flatMap { $0.isEmpty ? nil : $0 }
+    return DelegateCardModel(
+        workId: work.id,
+        title: title,
+        subtitle: work.cardSubtitle(place: combinedPlace, limitMinutes: limit),
+        summary: summary,
+        phase: delegateCardPhase(work, sessionAsking: sessionAsking),
+        workerChatId: workerChatId,
+        showApprovalControls: false)
+}
+
+/// Fallback title & subtitle for a `delegate_work` card before its `BotWork`
+/// record lands (or after it was pruned; mirrors desktop `bot_plan.rs
+/// delegate_pending_copy`).
+func delegatePendingCopy(title: String, project: String, resolved: Bool) -> (title: String, subtitle: String) {
+    let cleanTitle = singleLine(title)
+    let resolvedTitle = cleanTitle.isEmpty ? "Delegated work" : cleanTitle
+    let cleanProject = singleLine(project)
+    let subtitle: String =
+        if resolved {
+            "This work is no longer available."
+        } else if cleanProject.isEmpty {
+            "Work · Starting…"
+        } else {
+            "Work · \(cleanProject) · Starting…"
+        }
+    return (resolvedTitle, subtitle)
+}
+
+/// Inline card for a workspace's `delegate_work` tool call (docs/design/work-v2.md §3).
+/// Auto-dispatched single-task presentation: NO "Awaiting approval" chrome or
+/// Approve/Reject buttons, with quick `Details` and `Session` jumps.
+struct BotDelegateCard: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.openBotPage) private var openPage
+    @Environment(\.openBotChat) private var openChat
+    let callId: String
+    let chatId: String
+    let fallbackTitle: String
+    let fallbackProject: String
+    let resolved: Bool
+
+    var body: some View {
+        let botId = model.chat(id: chatId)?.bot?.botId
+        if let work = model.botRecords.plan(forCall: callId, chatId: chatId, botId: botId, title: fallbackTitle) {
+            loadedCard(work)
+        } else {
+            let pending = delegatePendingCopy(title: fallbackTitle, project: fallbackProject, resolved: resolved)
+            BotCardSurface {
+                NoticeHead(
+                    symbol: "play", tint: Theme.textMuted, title: pending.title, subtitle: pending.subtitle
+                ) {
+                    if !resolved {
+                        ProgressRing(state: .waiting, size: 12)
+                    }
+                }
+            }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("delegate-card-pending")
+        }
+    }
+
+    private func loadedCard(_ work: BotWork) -> some View {
+        let workspaceLimit = model.bot(id: work.botId)?.plans.timeLimit ?? PlanSettings.defaultTimeLimit
+        let workerId = work.steps.first?.sessions.first
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let workerChat = workerId.flatMap { model.chat(id: $0) }
+        let place = work.steps.first?.project.flatMap { projectPlace($0, botId: work.botId) }
+        let branch = workerChat?.branch?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let sessionAsking = workerId.map { model.data?.sessionAsking($0) ?? false } ?? false
+        let card = delegateCardModel(
+            work: work,
+            place: place,
+            branch: branch,
+            limit: work.ownLimit(workspace: workspaceLimit),
+            sessionAsking: sessionAsking)
+        let tileTint: Color =
+            switch card.phase {
+            case .asking: Theme.warning
+            case .done: Theme.success
+            case .failed: Theme.danger
+            case .starting, .running, .stopping, .stopped: Theme.textMuted
+            }
+
+        return BotCardSurface {
+            NoticeHead(symbol: "play", tint: tileTint, title: card.title, subtitle: card.subtitle) {
+                phaseBadge(card.phase)
+            }
+            if let summary = card.summary {
+                Text(BotPlanCard.inline(summary))
+                    .font(Theme.sans(13.5, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.text.opacity(0.85))
+                    .lineLimit(2)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+            }
+            BotCardRule()
+            HStack(spacing: 12) {
+                Button {
+                    openPage?(.workItem(card.workId))
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("Details")
+                        NoticeChevron()
+                    }
+                    .font(Theme.sans(13.5, weight: .medium, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.textMuted)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(openPage == nil)
+                .accessibilityIdentifier("delegate-card-details")
+
+                Spacer(minLength: 0)
+
+                if let workerChatId = card.workerChatId {
+                    Button {
+                        openChat?(workerChatId)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "bubble.left")
+                                .font(.system(size: 11, weight: .medium))
+                            Text("Session")
+                            NoticeChevron()
+                        }
+                        .font(Theme.sans(13.5, weight: .medium, relativeTo: .subheadline))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(minHeight: 32)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(openChat == nil)
+                    .accessibilityIdentifier("delegate-card-session")
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("delegate-card-\(work.id)")
+    }
+
+    private func phaseBadge(_ phase: DelegateCardPhase) -> some View {
+        HStack(spacing: 5) {
+            if let ring = phase.ring {
+                ProgressRing(state: ring, size: 12)
+            } else if let symbol = phase.symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            Text(phase.label)
+                .font(Theme.sans(12, weight: .medium, relativeTo: .footnote))
+        }
+        .foregroundStyle(phase.tone.color)
+        .fixedSize()
+        .accessibilityIdentifier("delegate-status")
+    }
+
+    private func projectPlace(_ spaceId: String, botId: String) -> String? {
+        guard let space = model.spaces.first(where: { $0.id == spaceId }) else { return nil }
+        return model.placeName(space, for: model.bot(id: botId))
+    }
+}
+
+extension String {
+    fileprivate var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 // MARK: - Result notice

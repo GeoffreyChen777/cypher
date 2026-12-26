@@ -1,13 +1,13 @@
-// Workspace History (docs/design/workspace-segments.md §8.3 + parallel-topics
-// two-zone archive): browses and searches archived Topics (with attached
-// executed Work counts) alongside a dedicated `Work` filter tab so completed &
-// read work stays accessible after collapsing off the Active Topics spine.
+// Workspace History (docs/design/workspace-segments.md §8.3 + docs/design/work-v2.md §2.1):
+// default `Topics` tab anchors every Topic with its spawned Work deliverables
+// nested directly beneath it (strict Topic -> Work hierarchy), paired with a
+// secondary global `All Work` cross-topic filter tab carrying parent Topic context.
 
 import SwiftUI
 
 enum WorkspaceHistoryTab: String, CaseIterable, Identifiable {
     case topics = "Topics"
-    case work = "Work"
+    case work = "All Work"
 
     var id: Self { self }
 }
@@ -159,43 +159,82 @@ struct HistorySearchView: View {
     @ViewBuilder private var topicsContent: some View {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let currentChatId = model.focusedTopicChatId(for: bot)
+        let now = nowMs()
         if trimmed.isEmpty {
-            let archived = model.data?.archivedTopics(of: bot.id) ?? []
-            if archived.isEmpty {
-                Text("Archived topics and past conversations appear here. Search above across every topic.")
+            let cards = historyTopicCards(
+                works: model.botRecords.work,
+                segments: segments,
+                botId: bot.id
+            ) { segment in
+                TopicDates.card(at: segment.closedAt ?? segment.lastAt ?? segment.openedAt, now: now)
+            }
+            if cards.isEmpty {
+                Text("Topics and their work deliverables appear here. Search above across every topic.")
                     .font(Theme.sans(13))
                     .foregroundStyle(Theme.textMuted)
             } else {
                 Section {
-                    ForEach(archived) { segment in
-                        archivedTopicRow(segment, currentChatId: currentChatId)
+                    ForEach(cards) { card in
+                        historyTopicCardRow(card, currentChatId: currentChatId, now: now)
                     }
                 } header: {
-                    Text("Archived topics")
+                    Text("Topics")
                 }
             }
         } else if let failure {
+            let localTopics = TopicHitGroup.localMatches(segments, botId: bot.id, query: trimmed)
+            let workGroups = topicWorkGroups(
+                works: model.botRecords.work, segments: segments, botId: bot.id, query: trimmed,
+                includeCancelled: false)
+            let workByChat = Dictionary(uniqueKeysWithValues: workGroups.map { ($0.topicChatId, $0) })
+            let localChats = Set(localTopics.map(\.chatId))
+            let extraWorkGroups = workGroups.filter { !localChats.contains($0.topicChatId) }
             Section {
-                ForEach(TopicHitGroup.localMatches(segments, botId: bot.id, query: trimmed)) { segment in
-                    Button {
-                        choose(
-                            TopicJump(
-                                segmentId: segment.id, chatId: segment.chatId,
-                                entryId: segment.range?.from ?? "", segments: segments,
-                                currentChatId: currentChatId))
-                    } label: {
-                        Text(segment.cardTitle).foregroundStyle(Theme.text)
+                if localTopics.isEmpty && extraWorkGroups.isEmpty {
+                    ContentUnavailableView.search(text: trimmed)
+                }
+                ForEach(localTopics) { segment in
+                    let matchedWorkIds = segment.isRange ? [] : (workByChat[segment.chatId]?.workIds ?? [])
+                    VStack(alignment: .leading, spacing: 6) {
+                        Button {
+                            choose(
+                                TopicJump(
+                                    segmentId: segment.id, chatId: segment.chatId,
+                                    entryId: segment.range?.from ?? "", segments: segments,
+                                    currentChatId: currentChatId))
+                        } label: {
+                            Text(singleLine(segment.cardTitle))
+                                .font(Theme.sans(15, weight: .medium, relativeTo: .body))
+                                .foregroundStyle(Theme.text)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .tint(Theme.text)
+                        if !matchedWorkIds.isEmpty {
+                            nestedWorkRows(matchedWorkIds, now: now)
+                        }
                     }
+                    .padding(.vertical, 2)
+                }
+                ForEach(extraWorkGroups, id: \.topicChatId) { group in
+                    searchWorkGroupBlock(group, currentChatId: currentChatId, now: now)
                 }
             } header: {
                 Text(failure)
             }
         } else if let reply {
             let groups = TopicHitGroup.group(reply.hits, segments: segments, currentChatId: currentChatId)
-            if groups.isEmpty, !searching {
+            let workGroups = topicWorkGroups(
+                works: model.botRecords.work, segments: segments, botId: bot.id, query: trimmed,
+                includeCancelled: false)
+            let workByChat = Dictionary(uniqueKeysWithValues: workGroups.map { ($0.topicChatId, $0) })
+            let hitChats = Set(groups.compactMap { $0.hits.first?.chatId })
+            let extraWorkGroups = workGroups.filter { !hitChats.contains($0.topicChatId) }
+            if groups.isEmpty, extraWorkGroups.isEmpty, !searching {
                 ContentUnavailableView.search(text: trimmed)
             }
             ForEach(groups) { group in
+                let groupChatId = group.hits.first?.chatId
+                let matchedWorkIds = groupChatId.flatMap { workByChat[$0]?.workIds } ?? []
                 Section {
                     ForEach(Array(group.hits.enumerated()), id: \.offset) { _, hit in
                         Button {
@@ -205,11 +244,30 @@ struct HistorySearchView: View {
                         }
                         .accessibilityIdentifier("history-hit-\(hit.entryId)")
                     }
+                    if !matchedWorkIds.isEmpty {
+                        nestedWorkRows(matchedWorkIds, now: now)
+                            .padding(.vertical, 2)
+                    }
                 } header: {
                     HStack(alignment: .firstTextBaseline) {
                         Text(group.title)
                         Spacer()
                         if let when = group.when { Text(when) }
+                    }
+                }
+            }
+            ForEach(extraWorkGroups, id: \.topicChatId) { group in
+                Section {
+                    nestedWorkRows(group.workIds, now: now)
+                        .padding(.vertical, 2)
+                } header: {
+                    HStack(spacing: 6) {
+                        if let colourIndex = group.topicColourIndex {
+                            TopicColourDot(colourIndex: colourIndex, size: 7)
+                        }
+                        Text(group.topicTitle.map(singleLine) ?? "Earlier topic")
+                        Spacer()
+                        if group.topicOpen { Text("Open") }
                     }
                 }
             }
@@ -227,115 +285,269 @@ struct HistorySearchView: View {
         }
     }
 
-    private func archivedTopicRow(_ segment: BotSegment, currentChatId: String) -> some View {
-        let works = model.data?.executedWorks(in: segment.chatId) ?? []
-        let date = TopicDates.card(at: segment.closedAt ?? segment.lastAt ?? segment.openedAt, now: nowMs())
-        return Button {
-            choose(
-                TopicJump(
-                    segmentId: segment.id, chatId: segment.chatId,
-                    entryId: segment.range?.from ?? "", segments: segments,
-                    currentChatId: currentChatId))
-        } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(singleLine(segment.cardTitle))
+    private func historyTopicCardRow(
+        _ card: HistoryTopicCard,
+        currentChatId: String,
+        now: Int64
+    ) -> some View {
+        let segment = card.segmentId.flatMap { id in segments.first { $0.id == id } }
+        let summary = segment?.summary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                openTopicCard(card, segment: segment, currentChatId: currentChatId)
+            } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 8) {
+                        if let colourIndex = card.topicColourIndex {
+                            TopicColourDot(colourIndex: colourIndex, size: 8)
+                        } else {
+                            Image(systemName: card.topicOpen ? "bubble.left" : "archivebox")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(Theme.textFaint)
+                                .accessibilityHidden(true)
+                        }
+                        Text(card.title)
+                            .font(Theme.sans(15, weight: .medium, relativeTo: .body))
+                            .foregroundStyle(Theme.text)
+                            .lineLimit(2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if !card.when.isEmpty {
+                            Text(card.when)
+                                .font(Theme.sans(12, relativeTo: .caption))
+                                .foregroundStyle(Theme.textFaint)
+                                .monospacedDigit()
+                                .fixedSize()
+                        }
+                    }
+                    if let summary, !summary.isEmpty {
+                        Text(singleLine(topicPlainParagraph(summary)))
+                            .font(Theme.sans(13, relativeTo: .subheadline))
+                            .foregroundStyle(Theme.textMuted)
+                            .lineLimit(2)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("history-archived-\(card.segmentId ?? card.topicChatId)")
+
+            if !card.workIds.isEmpty {
+                nestedWorkRows(card.workIds, now: now)
+            }
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func searchWorkGroupBlock(
+        _ group: TopicWorkGroup,
+        currentChatId: String,
+        now: Int64
+    ) -> some View {
+        let segment = group.segmentId.flatMap { id in segments.first { $0.id == id } }
+        let title = group.topicTitle.map(singleLine).flatMap { $0.isEmpty ? nil : $0 } ?? "Earlier topic"
+        return VStack(alignment: .leading, spacing: 6) {
+            Button {
+                let card = HistoryTopicCard(
+                    topicChatId: group.topicChatId,
+                    segmentId: group.segmentId,
+                    title: title,
+                    topicOpen: group.topicOpen,
+                    topicColourIndex: group.topicColourIndex,
+                    when: group.topicOpen ? "Open" : "",
+                    workIds: group.workIds,
+                    sortAt: group.latestWorkAt,
+                    seq: segment?.seq ?? 0)
+                openTopicCard(card, segment: segment, currentChatId: currentChatId)
+            } label: {
+                HStack(spacing: 8) {
+                    if let colourIndex = group.topicColourIndex {
+                        TopicColourDot(colourIndex: colourIndex, size: 8)
+                    } else {
+                        Image(systemName: group.topicOpen ? "bubble.left" : "archivebox")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    Text(title)
                         .font(Theme.sans(15, weight: .medium, relativeTo: .body))
                         .foregroundStyle(Theme.text)
-                        .lineLimit(2)
+                        .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if !date.isEmpty {
-                        Text(date)
+                    if group.topicOpen {
+                        Text("Open")
                             .font(Theme.sans(12, relativeTo: .caption))
                             .foregroundStyle(Theme.textFaint)
-                            .monospacedDigit()
                     }
                 }
-                if let summary = segment.summary, !summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(singleLine(topicPlainParagraph(summary)))
-                        .font(Theme.sans(13, relativeTo: .subheadline))
-                        .foregroundStyle(Theme.textMuted)
-                        .lineLimit(2)
-                }
-                if !works.isEmpty {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.bullet.indent")
-                            .font(.system(size: 10.5, weight: .medium))
-                        Text(
-                            works.count == 1
-                                ? "1 executed work · \(singleLine(works[0].title))"
-                                : "\(works.count) executed works"
-                        )
-                        .font(Theme.sans(12, relativeTo: .caption))
-                        .lineLimit(1)
-                    }
-                    .foregroundStyle(Theme.textFaint)
-                    .padding(.top, 1)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            nestedWorkRows(group.workIds, now: now)
+        }
+        .padding(.vertical, 2)
+    }
+
+    /// Strict Topic -> Work child rows nested beneath a Topic in History.
+    private func nestedWorkRows(_ workIds: [String], now: Int64) -> some View {
+        let works = workIds.compactMap { model.data?.work(id: $0) }
+        return HStack(alignment: .top, spacing: 0) {
+            Rectangle()
+                .fill(Theme.border.opacity(0.65))
+                .frame(width: 1)
+                .padding(.vertical, 2)
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(works) { work in
+                    nestedWorkRow(work, now: now)
                 }
             }
-            .padding(.vertical, 2)
+            .padding(.leading, 10)
         }
-        .tint(Theme.text)
-        .accessibilityIdentifier("history-archived-\(segment.id)")
+        .padding(.leading, 4)
+    }
+
+    @ViewBuilder
+    private func nestedWorkRow(_ work: BotWork, now: Int64) -> some View {
+        let cue = workKindCue(work)
+        let age = BotTime.ago(work.activityAt, now: now)
+        let label = HStack(alignment: .center, spacing: 8) {
+            HistoryWorkGlyph(work: work)
+                .frame(width: 16)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(singleLine(work.title))
+                    .font(Theme.sans(13.5, weight: .medium, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                Text("\(cue) · \(age)")
+                    .font(Theme.sans(11.5, relativeTo: .caption))
+                    .foregroundStyle(Theme.textMuted)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            NoticeChevron()
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
+
+        if let onOpenWork {
+            Button {
+                onOpenWork(work.id)
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("history-topic-work-\(work.id)")
+        } else {
+            NavigationLink(value: BotPage.workItem(work.id)) {
+                label
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("history-topic-work-\(work.id)")
+        }
+    }
+
+    private func openTopicCard(_ card: HistoryTopicCard, segment: BotSegment?, currentChatId: String) {
+        if card.topicOpen {
+            model.selectWorkspaceTopic(botId: bot.id, chatId: card.topicChatId)
+            choose(
+                TopicJump(
+                    segmentId: card.segmentId ?? card.topicChatId,
+                    chatId: card.topicChatId,
+                    entryId: "",
+                    segments: segments,
+                    currentChatId: card.topicChatId))
+        } else if let segment {
+            choose(
+                TopicJump(
+                    segmentId: segment.id,
+                    chatId: segment.chatId,
+                    entryId: segment.range?.from ?? "",
+                    segments: segments,
+                    currentChatId: currentChatId))
+        } else {
+            choose(
+                TopicJump(
+                    segmentId: card.segmentId ?? card.topicChatId,
+                    chatId: card.topicChatId,
+                    entryId: "",
+                    segments: segments,
+                    currentChatId: currentChatId))
+        }
     }
 
     @ViewBuilder private var workContent: some View {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let allWork = model.data?.work(of: bot.id) ?? []
-        let filtered =
-            trimmed.isEmpty
-            ? allWork
-            : allWork.filter { work in
-                let hay = "\(work.title) \(work.instruction) \(work.summary ?? "") \(work.result ?? "")".lowercased()
-                return hay.contains(trimmed)
-            }
-        let lists = BoardWorkLists(filtered)
-        if lists.isEmpty {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let entries = model.data?.allWorkEntries(of: bot.id, query: trimmed, includeCancelled: false) ?? []
+        let now = nowMs()
+        if entries.isEmpty {
             if trimmed.isEmpty {
-                Text("Executed plans and work runs appear here.")
+                Text("Delegated and orchestrated work across every topic appears here.")
                     .font(Theme.sans(13))
                     .foregroundStyle(Theme.textMuted)
             } else {
                 ContentUnavailableView.search(text: query)
             }
         } else {
-            workSection("Running", lists.running)
-            workSection("Proposed", lists.proposed)
-            workSection("Finished", lists.finished)
+            Section {
+                ForEach(entries) { entry in
+                    if let work = model.data?.work(id: entry.workId) {
+                        allWorkRow(entry: entry, work: work, now: now)
+                    }
+                }
+            } header: {
+                Text("All Work")
+            }
         }
     }
 
     @ViewBuilder
-    private func workSection(_ title: String, _ items: [BotWork]) -> some View {
-        if !items.isEmpty {
-            Section {
-                ForEach(items) { work in
-                    let context = model.data?.topicContext(chatId: work.chatId, botId: bot.id)
-                    let row = VStack(alignment: .leading, spacing: 3) {
-                        WorkRow(work: work)
-                        if let context, context.topicTitle?.isEmpty == false {
-                            TopicSourceTag(context: context, fontSize: 11.5)
-                                .padding(.leading, BoardRowMetrics.textInset)
-                        }
-                    }
-                    if let onOpenWork {
-                        Button {
-                            onOpenWork(work.id)
-                        } label: {
-                            row
-                        }
-                        .tint(Theme.text)
-                        .accessibilityIdentifier("history-work-\(work.id)")
-                    } else {
-                        NavigationLink(value: BotPage.workItem(work.id)) {
-                            row
-                        }
-                        .accessibilityIdentifier("history-work-\(work.id)")
-                    }
+    private func allWorkRow(entry: WorkHistoryEntry, work: BotWork, now: Int64) -> some View {
+        let topicTitle = entry.topicTitle.map(singleLine).flatMap { $0.isEmpty ? nil : $0 } ?? "Earlier topic"
+        let cue = workKindCue(work)
+        let age = BotTime.ago(entry.activityAt, now: now)
+        let row = HStack(alignment: .firstTextBaseline, spacing: BoardRowMetrics.markGap) {
+            HistoryWorkGlyph(work: work)
+                .frame(width: BoardRowMetrics.mark)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(singleLine(work.title))
+                        .font(Theme.sans(15, weight: .medium, relativeTo: .body))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(age)
+                        .font(Theme.sans(12, relativeTo: .caption))
+                        .foregroundStyle(Theme.textFaint)
+                        .monospacedDigit()
+                        .fixedSize()
                 }
-            } header: {
-                Text(title)
+                HStack(spacing: 5) {
+                    if let colourIndex = entry.topicColourIndex {
+                        TopicColourDot(colourIndex: colourIndex, size: 7)
+                    }
+                    Text("\(topicTitle) · \(cue)")
+                        .font(Theme.sans(12.5, relativeTo: .footnote))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineLimit(1)
+                }
             }
+        }
+        .padding(.vertical, 2)
+        .contentShape(Rectangle())
+
+        if let onOpenWork {
+            Button {
+                onOpenWork(work.id)
+            } label: {
+                row
+            }
+            .tint(Theme.text)
+            .accessibilityIdentifier("history-work-\(work.id)")
+        } else {
+            NavigationLink(value: BotPage.workItem(work.id)) {
+                row
+            }
+            .accessibilityIdentifier("history-work-\(work.id)")
         }
     }
 

@@ -269,6 +269,31 @@ extension WorkspaceStore {
         return try await call(bot, method: "FocusWorkspaceTopic", params: try jsonParams(request), hostOnly: true)
     }
 
+    /// Send a live steer prompt to a running work item's target session
+    /// (`SteerBotWork` RPC, docs/design/work-v2.md §7).
+    ///
+    /// **E2E invariant:** `prompt` travels strictly over the RPC -> E2E
+    /// `SessionCommandPayload::Steer` channel and is NEVER written to `botWork`.
+    func steerBotWork(workId: String, prompt: String, messageId: String?) async throws -> SteerBotWorkReply {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw BotActionError("Type a steering message first.") }
+        guard let work = botRecords.work.first(where: { $0.id == workId }) else {
+            throw BotActionError.missing("work item")
+        }
+        guard work.state == .running else {
+            throw BotActionError("Only running work can be steered.")
+        }
+        guard work.stopRequestedAt == nil else {
+            throw BotActionError("This work is stopping and can no longer be steered.")
+        }
+        guard work.steerTargetChatId != nil else {
+            throw BotActionError("This work does not have an active session to steer yet.")
+        }
+        guard let bot = bot(id: work.botId) else { throw BotActionError.missing("workspace") }
+        let request = SteerBotWorkRequest(workId: workId, prompt: trimmed, messageId: messageId)
+        return try await call(bot, method: "SteerBotWork", params: try jsonParams(request), hostOnly: true)
+    }
+
     /// Mark a finished work item seen (`Mutate markBotWorkSeen`), falling back
     /// to an owner-field registry update when offline.
     func markBotWorkSeen(workId: String, at: Int64?) async throws {

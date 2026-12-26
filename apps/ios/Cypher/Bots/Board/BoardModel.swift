@@ -176,12 +176,12 @@ extension BotWork {
         return BotStatusLabel(word, phase.tone)
     }
 
-    /// When it was proposed, decided, started and ended, and how long it
+    /// When it was proposed/delegated, decided, started and ended, and how long it
     /// took or has run (work.rs `WorkStatusTip`): what a tap on its status
     /// shows, and its page nowhere else.
     func times(now: Int64 = nowMs()) -> [(label: String, value: String)] {
-        var rows = [("Proposed", BotTime.past(createdAt, now: now))]
-        if let decision {
+        var rows = [(isDelegate ? "Delegated" : "Proposed", BotTime.past(createdAt, now: now))]
+        if !isDelegate, let decision {
             rows.append((decision.approve ? "Approved" : "Rejected", BotTime.past(decision.at, now: now)))
         }
         if let startedAt {

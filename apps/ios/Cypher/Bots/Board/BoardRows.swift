@@ -111,7 +111,7 @@ struct WorkMark: View {
 
     var body: some View {
         if let ring = work.ring {
-            let (done, total) = work.progress
+            let (done, total) = work.isDelegate ? (0, 0) : work.progress
             ProgressRing(state: ring, done: done, total: total)
         } else {
             BoardGlyph(symbol: work.phaseSymbol, color: work.phase.tone.color)

@@ -325,6 +325,59 @@ struct UnreadDot: View {
     }
 }
 
+/// Subtle 8 pt topic colour dot from `topicPalette` (the ONLY allowed colour
+/// cue for open topics under Parallel Topics visual rules).
+struct TopicColourDot: View {
+    let colourIndex: Int
+    var size: CGFloat = 8
+
+    private var color: Color {
+        let hue = topicPalette[abs(colourIndex) % topicPalette.count]
+        return Theme.adaptive(light: Self.sRGB(hue.light), dark: Self.sRGB(hue.dark))
+    }
+
+    private static func sRGB(_ hex: UInt32) -> Color {
+        let r = Double((hex >> 16) & 0xFF) / 255.0
+        let g = Double((hex >> 8) & 0xFF) / 255.0
+        let b = Double(hex & 0xFF) / 255.0
+        return Color(.sRGB, red: r, green: g, blue: b, opacity: 1)
+    }
+
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Strictly neutral status glyph for a Work row in History (respecting
+/// Cypher Workspace's neutral-status-ink rule; mirrors desktop
+/// `history.rs history_work_glyph`).
+struct HistoryWorkGlyph: View {
+    let work: BotWork
+
+    var body: some View {
+        let (done, total) = work.isDelegate ? (0, 0) : work.progress
+        switch work.phase {
+        case .starting:
+            ProgressRing(state: .waiting, done: done, total: total, size: 13)
+        case .running:
+            ProgressRing(state: work.asking ? .asking : .running, done: done, total: total, size: 13)
+        case .stopping:
+            ProgressRing(state: .stopping, done: done, total: total, size: 13)
+        case .awaiting:
+            BoardGlyph(symbol: "checklist", color: Theme.textMuted)
+        case .done:
+            BoardGlyph(symbol: "checkmark", color: Theme.textMuted)
+        case .failed:
+            BoardGlyph(symbol: "xmark.circle", color: Theme.textMuted)
+        case .stopped, .cancelled, .cancelling:
+            BoardGlyph(symbol: "stop.circle", color: Theme.textMuted)
+        }
+    }
+}
+
 /// Quiet muted source-topic title. Renders nothing for workspace-wide items
 /// with no topic title.
 struct TopicSourceTag: View {
@@ -408,7 +461,7 @@ struct SpineChildMark: View {
             if let work {
                 if child.status == .awaitingInput, !work.awaitingApproval {
                     if work.state == .running {
-                        let (done, total) = work.progress
+                        let (done, total) = work.isDelegate ? (0, 0) : work.progress
                         ProgressRing(state: .asking, done: done, total: total, size: 12)
                     } else {
                         BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)

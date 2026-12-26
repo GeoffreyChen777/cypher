@@ -34,6 +34,14 @@ EVERYTHING = (
 # from the Edge; test_changed_areas.py checks these against their users.
 RUST_READS = (
     "apps/edge/src/install.sh",
+    "apps/ios/Cypher/Bots/BotModels.swift",
+    "apps/ios/Cypher/Bots/BotNetwork.swift",
+    "apps/ios/Cypher/Bots/BotRecordSet.swift",
+    "apps/ios/Cypher/Bots/BotRecords.swift",
+    "apps/ios/Cypher/Bots/BotTopics.swift",
+    "apps/ios/Cypher/Bots/MemoryModels.swift",
+    "apps/ios/Cypher/Bots/ParallelTopics.swift",
+    "apps/ios/Cypher/Bots/TopicPlain.swift",
     "apps/ios/Cypher/Sync/ChatFrames.swift",
     "apps/ios/Cypher/Sync/CommandSignature.swift",
     "apps/ios/Cypher/Sync/DeviceTrust.swift",

@@ -523,22 +523,28 @@ struct TopicConversationPage: View {
 
     private func executedWorksStrip(_ works: [BotWork]) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Executed work")
+            Text("Work")
                 .font(Theme.sans(11.5, weight: .semibold, relativeTo: .caption))
                 .foregroundStyle(Theme.textFaint)
             ForEach(works) { work in
                 NavigationLink(value: BotPage.workItem(work.id)) {
                     HStack(spacing: 8) {
-                        WorkMark(work: work)
+                        HistoryWorkGlyph(work: work)
                             .frame(width: 16)
-                        Text(singleLine(work.title))
-                            .font(Theme.sans(13, weight: .medium, relativeTo: .footnote))
-                            .foregroundStyle(Theme.text)
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(singleLine(work.title))
+                                .font(Theme.sans(13, weight: .medium, relativeTo: .footnote))
+                                .foregroundStyle(Theme.text)
+                                .lineLimit(1)
+                            Text(workKindCue(work))
+                                .font(Theme.sans(11, relativeTo: .caption2))
+                                .foregroundStyle(Theme.textMuted)
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         Text(work.statusWord.text)
                             .font(Theme.sans(11.5, relativeTo: .caption))
-                            .foregroundStyle(work.statusWord.tone.color)
+                            .foregroundStyle(Theme.textMuted)
                         Image(systemName: "chevron.right")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(Theme.textFaint)

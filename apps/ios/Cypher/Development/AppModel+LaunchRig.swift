@@ -21,6 +21,8 @@ extension AppModel {
         }
         // DemoDataset+Topics.swift: earlier topics above Ember's chat.
         if args.contains("-demo-topics") { demo?.addTopics() }
+        // DemoDataset+Bots.swift: delegated Work v2 card, detail & steer demo.
+        if args.contains("-demo-work-v2") { demo?.addDelegateWorkDemo() }
         // DemoDataset+PlanAsks.swift: a plan's questions, every way one asks.
         if args.contains("-demo-plan-asks") { demo?.addPlanAsks() }
         // `-plan-asks-answer <chat id>`: that question answered elsewhere

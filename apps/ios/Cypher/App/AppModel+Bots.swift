@@ -142,6 +142,14 @@ extension AppModel {
         try await workspaceData().markBotRoutineSeen(routineId: routineId, at: at)
     }
 
+    /// Send a live steer prompt to a running work item (`SteerBotWork` RPC,
+    /// docs/design/work-v2.md §7). Never stores steer prose on `BotWork`.
+    @discardableResult
+    func steerBotWork(workId: String, prompt: String, messageId: String? = nil) async throws -> SteerBotWorkReply {
+        let id = messageId ?? UUID().uuidString.lowercased()
+        return try await workspaceData().steerBotWork(workId: workId, prompt: prompt, messageId: id)
+    }
+
     /// Sends a shortcut request to a workspace's currently focused topic chat.
     @discardableResult
     func sendWorkspaceShortcutRequest(_ text: String, bot: Bot) -> Bool {

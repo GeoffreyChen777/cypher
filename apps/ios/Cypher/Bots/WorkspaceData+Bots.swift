@@ -185,9 +185,38 @@ extension WorkspaceData {
             }
     }
 
-    /// Works executed under `topicChatId`, newest first.
+    /// Non-cancelled works executed under `topicChatId`, newest activity first.
     func executedWorks(in topicChatId: String) -> [BotWork] {
         Cypher.topicExecutedWorks(topicChatId: topicChatId, works: botRecords.work)
+    }
+
+    /// Non-cancelled Work deliverables spawned from `topicChatId` in `botId`
+    /// (`parallel_topics.rs topic_works`).
+    func topicWorks(of botId: String, in topicChatId: String) -> [BotWork] {
+        Cypher.topicWorks(works: botRecords.work, botId: botId, topicChatId: topicChatId)
+    }
+
+    /// Topic-grouped Work deliverables for `botId` (`parallel_topics.rs topic_work_groups`).
+    func topicWorkGroups(
+        of botId: String,
+        query: String = "",
+        includeCancelled: Bool = false
+    ) -> [TopicWorkGroup] {
+        Cypher.topicWorkGroups(
+            works: botRecords.work, segments: botRecords.segments, botId: botId,
+            query: query, includeCancelled: includeCancelled)
+    }
+
+    /// Global flat "All Work" entries for `botId` with parent Topic context
+    /// (`parallel_topics.rs all_work_entries`).
+    func allWorkEntries(
+        of botId: String,
+        query: String = "",
+        includeCancelled: Bool = false
+    ) -> [WorkHistoryEntry] {
+        Cypher.allWorkEntries(
+            works: botRecords.work, segments: botRecords.segments, botId: botId,
+            query: query, includeCancelled: includeCancelled)
     }
 
     func needsYouCount(botId: String) -> Int {

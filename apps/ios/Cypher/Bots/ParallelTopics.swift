@@ -329,11 +329,10 @@ func topicSpineChildren(
         }
 
         if let status {
-            let sortTs = work.endedAt ?? work.startedAt ?? work.createdAt
             rows.append(
                 (
                     spineRank(.work, status),
-                    sortTs,
+                    work.activityAt,
                     TopicSpineChild(kind: .work, id: work.id, title: work.title, status: status)
                 ))
         }
@@ -669,6 +668,237 @@ func aggregatedNeedsYou(
     return out
 }
 
+// MARK: - Topic-grouped Work history & All Work projections (Work v2)
+
+/// One Topic paired with the Work deliverables spawned from it, for the
+/// Topic-grouped History view (`parallel_topics.rs TopicWorkGroup`,
+/// pinned by `protocol/vectors/work-v2-v1.json`).
+struct TopicWorkGroup: Hashable, Sendable {
+    var topicChatId: String
+    var segmentId: String?
+    var topicTitle: String?
+    var topicColourIndex: Int?
+    var topicOpen: Bool
+    var workIds: [String]
+    var latestWorkAt: Int64
+}
+
+extension TopicWorkGroup: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case topicChatId, segmentId, topicTitle, topicColourIndex, topicOpen, workIds, latestWorkAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        topicChatId = try c.decode(String.self, forKey: .topicChatId)
+        segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
+        topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
+        topicColourIndex = try c.decodeIfPresent(Int.self, forKey: .topicColourIndex)
+        topicOpen = (try? c.decodeIfPresent(Bool.self, forKey: .topicOpen)) ?? false
+        workIds = (try? c.decodeIfPresent([String].self, forKey: .workIds)) ?? []
+        latestWorkAt = try c.decode(Int64.self, forKey: .latestWorkAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(topicChatId, forKey: .topicChatId)
+        try c.encodeIfPresent(segmentId, forKey: .segmentId)
+        try c.encodeIfPresent(topicTitle, forKey: .topicTitle)
+        try c.encodeIfPresent(topicColourIndex, forKey: .topicColourIndex)
+        try c.encode(topicOpen, forKey: .topicOpen)
+        try c.encode(workIds, forKey: .workIds)
+        try c.encode(latestWorkAt, forKey: .latestWorkAt)
+    }
+}
+
+/// One row in the global "All Work" History tab with parent Topic context
+/// (`parallel_topics.rs WorkHistoryEntry`, pinned by
+/// `protocol/vectors/work-v2-v1.json`).
+struct WorkHistoryEntry: Hashable, Identifiable, Sendable {
+    var workId: String
+    var kind: WorkKind
+    var state: WorkState
+    var topicChatId: String
+    var segmentId: String?
+    var topicTitle: String?
+    var topicColourIndex: Int?
+    var topicOpen: Bool
+    var activityAt: Int64
+
+    var id: String { workId }
+}
+
+extension WorkHistoryEntry: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case workId, kind, state, topicChatId, segmentId, topicTitle, topicColourIndex, topicOpen, activityAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workId = try c.decode(String.self, forKey: .workId)
+        if let rawKind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? nil {
+            kind = WorkKind(rawValue: rawKind) ?? .orchestrate
+        } else {
+            kind = .orchestrate
+        }
+        state = try c.decode(WorkState.self, forKey: .state)
+        topicChatId = try c.decode(String.self, forKey: .topicChatId)
+        segmentId = try c.decodeIfPresent(String.self, forKey: .segmentId)
+        topicTitle = try c.decodeIfPresent(String.self, forKey: .topicTitle)
+        topicColourIndex = try c.decodeIfPresent(Int.self, forKey: .topicColourIndex)
+        topicOpen = (try? c.decodeIfPresent(Bool.self, forKey: .topicOpen)) ?? false
+        activityAt = try c.decode(Int64.self, forKey: .activityAt)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(workId, forKey: .workId)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(state, forKey: .state)
+        try c.encode(topicChatId, forKey: .topicChatId)
+        try c.encodeIfPresent(segmentId, forKey: .segmentId)
+        try c.encodeIfPresent(topicTitle, forKey: .topicTitle)
+        try c.encodeIfPresent(topicColourIndex, forKey: .topicColourIndex)
+        try c.encode(topicOpen, forKey: .topicOpen)
+        try c.encode(activityAt, forKey: .activityAt)
+    }
+}
+
+private func wholeSegmentsByChat(_ segments: [BotSegment], botId: String) -> [String: BotSegment] {
+    let whole =
+        segments
+        .filter { $0.botId == botId && !$0.isRange }
+        .sorted { lhs, rhs in
+            if lhs.seq != rhs.seq { return lhs.seq < rhs.seq }
+            return utf8Less(lhs.id, rhs.id)
+        }
+    var byChat: [String: BotSegment] = [:]
+    for seg in whole where byChat[seg.chatId] == nil {
+        byChat[seg.chatId] = seg
+    }
+    return byChat
+}
+
+private func workMatchesQuery(_ work: BotWork, topicTitle: String?, needle: String) -> Bool {
+    if needle.isEmpty { return true }
+    let has: (String) -> Bool = { asciiLowercased($0).contains(needle) }
+    return has(work.title)
+        || (work.summary.map(has) ?? false)
+        || has(work.instruction)
+        || (work.result.map(has) ?? false)
+        || work.steps.contains { has($0.title) }
+        || (topicTitle.map(has) ?? false)
+}
+
+/// Non-cancelled Work deliverables spawned from one Topic (`topicChatId`),
+/// ordered by most recent `BotWork.activityAt` descending then `id` ascending
+/// (`parallel_topics.rs topic_works`).
+func topicWorks(works: [BotWork], botId: String, topicChatId: String) -> [BotWork] {
+    let trimmed = topicChatId.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    return
+        works
+        .filter { $0.botId == botId && $0.chatId == trimmed && $0.state != .cancelled }
+        .sorted { lhs, rhs in
+            if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
+            return utf8Less(lhs.id, rhs.id)
+        }
+}
+
+/// Group a workspace's Work deliverables under their originating Topic for the
+/// Topic-grouped History view (`parallel_topics.rs topic_work_groups`).
+func topicWorkGroups(
+    works: [BotWork],
+    segments: [BotSegment],
+    botId: String,
+    query: String = "",
+    includeCancelled: Bool = false
+) -> [TopicWorkGroup] {
+    let needle = asciiLowercased(query.trimmingCharacters(in: .whitespacesAndNewlines))
+    let open = allOpenTopics(segments: segments, botId: botId)
+    let openColours = openTopicColours(open)
+    let byChat = wholeSegmentsByChat(segments, botId: botId)
+
+    var grouped: [String: [BotWork]] = [:]
+    for work in works
+    where work.botId == botId
+        && (includeCancelled || work.state != .cancelled)
+        && !work.chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+        let seg = byChat[work.chatId]
+        let title = seg?.cardTitle
+        guard workMatchesQuery(work, topicTitle: title, needle: needle) else { continue }
+        grouped[work.chatId, default: []].append(work)
+    }
+
+    var groups: [TopicWorkGroup] = grouped.map { chatId, items in
+        let sorted = items.sorted { lhs, rhs in
+            if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
+            return utf8Less(lhs.id, rhs.id)
+        }
+        let latestWorkAt = sorted[0].activityAt
+        let seg = byChat[chatId]
+        return TopicWorkGroup(
+            topicChatId: chatId,
+            segmentId: seg?.id,
+            topicTitle: seg?.cardTitle,
+            topicColourIndex: seg.flatMap { openColours[$0.chatId] },
+            topicOpen: seg?.state == .open,
+            workIds: sorted.map(\.id),
+            latestWorkAt: latestWorkAt)
+    }
+
+    groups.sort { lhs, rhs in
+        if lhs.latestWorkAt != rhs.latestWorkAt { return lhs.latestWorkAt > rhs.latestWorkAt }
+        if lhs.topicOpen != rhs.topicOpen { return lhs.topicOpen && !rhs.topicOpen }
+        return utf8Less(lhs.topicChatId, rhs.topicChatId)
+    }
+    return groups
+}
+
+/// Global flat "All Work" view across every Topic of workspace `botId`, each
+/// row carrying its parent Topic context (`parallel_topics.rs all_work_entries`).
+func allWorkEntries(
+    works: [BotWork],
+    segments: [BotSegment],
+    botId: String,
+    query: String = "",
+    includeCancelled: Bool = false
+) -> [WorkHistoryEntry] {
+    let needle = asciiLowercased(query.trimmingCharacters(in: .whitespacesAndNewlines))
+    let open = allOpenTopics(segments: segments, botId: botId)
+    let openColours = openTopicColours(open)
+    let byChat = wholeSegmentsByChat(segments, botId: botId)
+
+    var entries: [WorkHistoryEntry] = []
+    for work in works
+    where work.botId == botId
+        && (includeCancelled || work.state != .cancelled)
+        && !work.chatId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+        let seg = byChat[work.chatId]
+        let title = seg?.cardTitle
+        guard workMatchesQuery(work, topicTitle: title, needle: needle) else { continue }
+        entries.append(
+            WorkHistoryEntry(
+                workId: work.id,
+                kind: work.kind,
+                state: work.state,
+                topicChatId: work.chatId,
+                segmentId: seg?.id,
+                topicTitle: title,
+                topicColourIndex: seg.flatMap { openColours[$0.chatId] },
+                topicOpen: seg?.state == .open,
+                activityAt: work.activityAt))
+    }
+
+    entries.sort { lhs, rhs in
+        if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
+        return utf8Less(lhs.workId, rhs.workId)
+    }
+    return entries
+}
+
 // MARK: - Parallel topic RPC wire shapes
 
 /// `OpenWorkspaceTopic` request parameters (forwardable via `targetDeviceId`
@@ -754,15 +984,165 @@ func worktreeChipLabel(_ path: String?) -> String? {
     return last.isEmpty ? raw : last
 }
 
-/// Works executed under `topicChatId`, newest first, for archived topic
-/// inspection in History and the Right Detail Panel.
+/// Non-cancelled works executed under `topicChatId`, newest activity first,
+/// for archived topic inspection in History and the Right Detail Panel.
 func topicExecutedWorks(topicChatId: String, works: [BotWork]) -> [BotWork] {
     works
-        .filter { $0.chatId == topicChatId }
+        .filter { $0.chatId == topicChatId && $0.state != .cancelled }
         .sorted { lhs, rhs in
-            if lhs.finishedAt != rhs.finishedAt { return lhs.finishedAt > rhs.finishedAt }
+            if lhs.activityAt != rhs.activityAt { return lhs.activityAt > rhs.activityAt }
             return utf8Less(lhs.id, rhs.id)
         }
+}
+
+/// Concise right-hand corner label for a `Work` child row on an Active Topic's
+/// 2-level spine (matching desktop `topics.rs spine_work_corner`):
+/// - `Orchestrate` running: `"2/4 · 12m"` (step progress badge + elapsed)
+/// - `Delegate` running: `"12m"` (omits redundant `"0/1"` / `"1/1"`)
+/// - Asking session: `"1/3 · Asking"` (`Orchestrate`) or `"Asking"` (`Delegate`)
+/// - Proposed plan awaiting approval: `"3 steps"` (else relative age)
+/// - Queued waiting for slot: `"Queued"`
+/// - Finished unread: relative age since `finishedAt`
+func spineWorkCorner(
+    work: BotWork,
+    status: SpineChildStatus,
+    now: Int64,
+    formatAgo: (Int64, Int64) -> String
+) -> String? {
+    switch status {
+    case .running:
+        let elapsed = formatWorkSpan(now - (work.startedAt ?? work.createdAt))
+        if let badge = work.progressBadge {
+            return "\(badge) · \(elapsed)"
+        }
+        return elapsed
+    case .awaitingInput:
+        if work.awaitingApproval {
+            return work.stepCountLabel ?? formatAgo(work.createdAt, now)
+        }
+        if let badge = work.progressBadge {
+            return "\(badge) · Asking"
+        }
+        return "Asking"
+    case .waiting:
+        return "Queued"
+    case .unread:
+        return formatAgo(work.finishedAt, now)
+    case .idle:
+        return nil
+    }
+}
+
+/// Concise single-task-aware mode cue for a Work row in History (matching
+/// desktop `history.rs work_kind_cue`):
+/// - `Delegate`: `"Delegate"` (omits redundant `"1 step"`).
+/// - `Orchestrate`: `"Orchestrate · 2/4"` while running, `"Orchestrate · 3 steps"`
+///   otherwise, else `"Orchestrate"`.
+func workKindCue(_ work: BotWork) -> String {
+    if work.isDelegate { return "Delegate" }
+    if work.state == .running, let badge = work.progressBadge {
+        return "Orchestrate · \(badge)"
+    }
+    if let steps = work.stepCountLabel {
+        return "Orchestrate · \(steps)"
+    }
+    return "Orchestrate"
+}
+
+/// One Topic card in the default History `Topics` tab, anchoring its spawned
+/// Work deliverables (`workIds`, from `topicWorkGroups`) directly beneath the
+/// parent Topic (both archived and open topics; matching desktop
+/// `history.rs HistoryTopicCard`).
+struct HistoryTopicCard: Hashable, Identifiable, Sendable {
+    var topicChatId: String
+    var segmentId: String?
+    var title: String
+    var topicOpen: Bool
+    var topicColourIndex: Int?
+    var when: String
+    var workIds: [String]
+    var sortAt: Int64
+    var seq: Int
+
+    var id: String { segmentId ?? "topic:\(topicChatId)" }
+}
+
+/// Build the Topic-anchored cards for the default History `Topics` tab when
+/// browsing (empty query): combines archived Topics and any open/legacy Topics
+/// that spawned non-cancelled Work deliverables, reusing `topicWorkGroups`
+/// (matching desktop `history.rs history_topic_cards`).
+func historyTopicCards(
+    works: [BotWork],
+    segments: [BotSegment],
+    botId: String,
+    formatWhen: (BotSegment) -> String
+) -> [HistoryTopicCard] {
+    let groups = topicWorkGroups(works: works, segments: segments, botId: botId, query: "", includeCancelled: false)
+    var byChat: [String: TopicWorkGroup] = [:]
+    for group in groups {
+        byChat[group.topicChatId] = group
+    }
+    var coveredChats = Set<String>()
+    var cards: [HistoryTopicCard] = []
+
+    let archived =
+        segments
+        .filter { $0.botId == botId && $0.state != .open }
+        .sorted { lhs, rhs in
+            let lAt = lhs.closedAt ?? lhs.lastAt ?? lhs.openedAt
+            let rAt = rhs.closedAt ?? rhs.lastAt ?? rhs.openedAt
+            if lAt != rAt { return lAt > rAt }
+            if lhs.seq != rhs.seq { return lhs.seq > rhs.seq }
+            return utf8Less(lhs.id, rhs.id)
+        }
+
+    for segment in archived {
+        let group = segment.isRange ? nil : byChat.removeValue(forKey: segment.chatId)
+        if !segment.isRange {
+            coveredChats.insert(segment.chatId)
+        }
+        let segAt = segment.closedAt ?? segment.lastAt ?? segment.openedAt
+        let sortAt = group.map { max($0.latestWorkAt, segAt) } ?? segAt
+        let cleanTitle = segment.cardTitle.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        cards.append(
+            HistoryTopicCard(
+                topicChatId: segment.chatId,
+                segmentId: segment.id,
+                title: cleanTitle,
+                topicOpen: false,
+                topicColourIndex: nil,
+                when: formatWhen(segment),
+                workIds: group?.workIds ?? [],
+                sortAt: sortAt,
+                seq: segment.seq))
+    }
+
+    for group in groups where !coveredChats.contains(group.topicChatId) {
+        let seq = group.segmentId.flatMap { id in segments.first { $0.id == id }?.seq } ?? 0
+        let cleanTitle =
+            group.topicTitle
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "Earlier topic"
+        cards.append(
+            HistoryTopicCard(
+                topicChatId: group.topicChatId,
+                segmentId: group.segmentId,
+                title: cleanTitle,
+                topicOpen: group.topicOpen,
+                topicColourIndex: group.topicColourIndex,
+                when: group.topicOpen ? "Open" : "",
+                workIds: group.workIds,
+                sortAt: group.latestWorkAt,
+                seq: seq))
+    }
+
+    cards.sort { lhs, rhs in
+        if lhs.sortAt != rhs.sortAt { return lhs.sortAt > rhs.sortAt }
+        if lhs.topicOpen != rhs.topicOpen { return lhs.topicOpen && !rhs.topicOpen }
+        if lhs.seq != rhs.seq { return lhs.seq > rhs.seq }
+        return utf8Less(lhs.topicChatId, rhs.topicChatId)
+    }
+    return cards
 }
 
 // MARK: - Rust-parity string helpers
