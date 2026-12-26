@@ -42,6 +42,7 @@ struct TranscriptView: View {
     @Environment(\.tabletShell) private var tabletShell
     @Environment(\.adaptiveShellTier) private var shellTier
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelInteractive) private var rightPanelInteractive
     @State private var veils = VeilStore()
     @State private var folds: [String: Bool] = [:]
     /// Toggles the reader tapped (a translation's original, a thought, a
@@ -150,6 +151,18 @@ struct TranscriptView: View {
                 .scrollTargetLayout()
                 .frame(maxWidth: Self.maxContentWidth)
                 .frame(maxWidth: .infinity)
+            }
+            // Self-measured safe-area bottom edge as a fallback boundary so any
+            // bare caller without an external `.safeAreaBar` still converges
+            // instead of spinning with `insetTopGlobalY == 0`.
+            .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .global).maxY
+            } action: { [scroll] _, new in
+                if scroll.updateViewportBottom(new), scroll.insetTopGlobalY <= 0,
+                    scroll.pinned, !scroll.userScrolling
+                {
+                    queuePinCorrection()
+                }
             }
             .accessibilityIdentifier("chat-transcript")
             // The indicator would run through the turn scrubber's ticks; it
@@ -278,7 +291,7 @@ struct TranscriptView: View {
                     Date().timeIntervalSinceReferenceDate >= scroll.widthReflowUntil,
                     new.contentHeight < old.contentHeight - 1
                 {
-                    correctPin()
+                    queuePinCorrection()
                 }
             }
             .onScrollGeometryChange(for: CGFloat.self) { geo in
@@ -319,7 +332,7 @@ struct TranscriptView: View {
                     // and the edge math lies by the keyboard inset anyway) —
                     // correctPin trails the transition and lands one measured,
                     // animated lift when the boundary goes quiet.
-                    correctPin()
+                    queuePinCorrection()
                 }
             }
             .onScrollPhaseChange { [scroll] _, newPhase in
@@ -330,7 +343,10 @@ struct TranscriptView: View {
                 // In particular, a second touch starts at tracking, not interacting.
                 scroll.correctionGeneration &+= 1
                 scroll.correctionScheduled = false
+                scroll.pinCorrectionQueued = false
+                scroll.pinCorrectionForce = false
                 if newPhase != .idle {
+                    scroll.pinGuard.reset()
                     cancelWidthReflow()
                 }
                 // A gesture can END stranded past the content (a shrink landed
@@ -338,7 +354,7 @@ struct TranscriptView: View {
                 // scroll view goes quiet there is no later geometry event to
                 // catch it — clamp here or the viewport stays blank.
                 if newPhase == .idle {
-                    correctPin()  // self-gates: pinned re-glue or stranded clamp
+                    queuePinCorrection()  // self-gates: pinned re-glue or stranded clamp
                     pageEarlier()  // self-gates too: trails the bounce's quiet
                 }
             }
@@ -375,14 +391,14 @@ struct TranscriptView: View {
                         // the composer boundary is mid-transition, so it never
                         // fights a keyboard animation the way raw edge-scrolls
                         // here used to.
-                        correctPin()
+                        queuePinCorrection()
                     } else if scroll.pinned, new.distance > old.distance + 1, new.distance > Self.stickThreshold {
                         // The bottom moved out from under a pinned feed with no
                         // user input — estimated heights resolving AFTER the
                         // settle loop exited. Growth-only (`new > old`), so the
                         // streamed-append spring, which closes the distance frame
                         // by frame, is never fought.
-                        correctPin()
+                        queuePinCorrection()
                     }
                 }
                 // The only observable write, and only at the threshold crossing —
@@ -397,6 +413,7 @@ struct TranscriptView: View {
                 if turns.atBottom != atBottom { turns.atBottom = atBottom }
             }
             .onChange(of: contentSignature(rows)) {
+                scroll.pinGuard.reset()
                 // Until the reveal, settleToBottom owns positioning (it follows
                 // growth by measurement). An animated scroll started while the
                 // transcript is hidden never reports its phase back to idle —
@@ -405,6 +422,7 @@ struct TranscriptView: View {
                 // later correctPin. `hydrated` covers the first rows arriving
                 // before the rows-arrived handler has flipped `settled`.
                 guard settled, hydrated else { return }
+                guard !hostedInGlassPanel || rightPanelInteractive else { return }
                 // A page shown above: the reveal positions for it.
                 guard !scroll.revealPending else { return }
                 guard scroll.pinned else { return }
@@ -413,7 +431,7 @@ struct TranscriptView: View {
                 else {
                     // The idle correction uses the latest geometry, coalescing
                     // all tokens that arrived while the user owned the scroll.
-                    correctPin()
+                    queuePinCorrection()
                     return
                 }
                 if reduceMotion {
@@ -424,6 +442,18 @@ struct TranscriptView: View {
                     withAnimation(.spring(duration: 0.3)) {
                         scrollPosition.scrollTo(edge: .bottom)
                     }
+                }
+            }
+            .onChange(of: rightPanelInteractive) { _, interactive in
+                if interactive {
+                    scroll.pinGuard.reset()
+                    queuePinCorrection()
+                } else {
+                    cancelWidthReflow()
+                    scroll.correctionGeneration &+= 1
+                    scroll.correctionScheduled = false
+                    scroll.pinCorrectionQueued = false
+                    scroll.pinCorrectionForce = false
                 }
             }
             .overlay(alignment: .top) {
@@ -478,6 +508,7 @@ struct TranscriptView: View {
                 // per-frame scroll path.
                 JumpToBottomButton(scroll: scroll) {
                     scroll.pinned = true
+                    scroll.pinGuard.reset()
                     scroll.animatingUntil = Date().timeIntervalSinceReferenceDate + 0.4
                     withAnimation(.spring(duration: 0.35)) {
                         scrollPosition.scrollTo(edge: .bottom)
@@ -491,6 +522,9 @@ struct TranscriptView: View {
                 cancelWidthReflow()
                 scroll.correctionGeneration &+= 1
                 scroll.correctionScheduled = false
+                scroll.pinCorrectionQueued = false
+                scroll.pinCorrectionForce = false
+                scroll.pinGuard.reset()
                 scroll.requestCorrection = {}
             }
         }
@@ -508,7 +542,7 @@ struct TranscriptView: View {
             } action: { [scroll, padOwner] new in
                 scroll.padGlobalMaxY = new
                 scroll.padOwner = padOwner
-                correctPin()
+                queuePinCorrection()
             }
             .onDisappear { [scroll, padOwner] in
                 if scroll.padOwner == padOwner {
@@ -532,6 +566,25 @@ struct TranscriptView: View {
         }
     }
 
+    /// Coalesces synchronous geometry and scroll-phase callbacks into at most
+    /// one `correctPin()` pass on the next main-actor turn so `@State
+    /// scrollPosition` is never mutated synchronously inside an active
+    /// AttributeGraph layout pass.
+    private func queuePinCorrection(force: Bool = false) {
+        guard !hostedInGlassPanel || rightPanelInteractive else { return }
+        if force { scroll.pinCorrectionForce = true }
+        guard !scroll.pinCorrectionQueued else { return }
+        scroll.pinCorrectionQueued = true
+        let generation = scroll.correctionGeneration
+        Task { @MainActor in
+            guard !Task.isCancelled, generation == scroll.correctionGeneration else { return }
+            let forced = scroll.pinCorrectionForce
+            scroll.pinCorrectionQueued = false
+            scroll.pinCorrectionForce = false
+            correctPin(force: forced)
+        }
+    }
+
     /// Measured re-pin. The scroll-geometry numbers LIE while the keyboard is
     /// up: UIKit's interactive-dismiss avoidance and the SwiftUI safe area
     /// each count the keyboard inset once (the jump-button comment's
@@ -542,10 +595,11 @@ struct TranscriptView: View {
     /// same lying insets, it reads ≈0 there, which is why clamps built on it
     /// never caught this. On-screen GLOBAL frames don't lie: when pinned,
     /// nudge the offset by the measured gap between the bottom pad and the
-    /// composer boundary. Falls back to the edge scroll until both frames
-    /// have reported (first layout), and stays out of the way of user drags
-    /// and in-flight programmatic springs.
+    /// active bottom boundary (`pinBoundaryGlobalY`). Decisions route through
+    /// `TranscriptPinGuard` so missing boundaries, clamped offsets, or
+    /// oscillating estimates can never feed a layout loop.
     private func correctPin(force: Bool = false) {
+        guard !hostedInGlassPanel || rightPanelInteractive else { return }
         guard !scroll.motion.isMoving else { return }
         let now = Date().timeIntervalSinceReferenceDate
         if scroll.motion.blocksPositioning(now: now) {
@@ -575,34 +629,31 @@ struct TranscriptView: View {
             return
         }
         scroll.motion.didSettle()
-        guard let pad = padFrame, scroll.insetTopGlobalY > 0 else {
-            if scroll.pinned { jumpToBottomRow() }
+        let rows = transcriptRows()
+        let snapshot = TranscriptPinSnapshot(
+            pinned: scroll.pinned,
+            settled: settled,
+            padGlobalMaxY: padFrame,
+            boundaryGlobalY: scroll.pinBoundaryGlobalY,
+            scrollY: scroll.scrollY,
+            viewportHeight: scroll.viewportHeight,
+            lastRowId: rows.last?.id)
+        switch scroll.pinGuard.evaluate(snapshot, now: now, force: force) {
+        case .none:
             return
-        }
-        // < 0 after native motion settles: overshot past the end due to a
-        //      reflow — not the legitimate rubber-band we yield to above.
-        // > 0: tail parked short of the boundary — only wrong for a PINNED
-        //      feed (an unpinned reader mid-history always measures > 0).
-        let error = pad - scroll.insetTopGlobalY
-        guard error < -2 || (scroll.pinned && error > 2) else { return }
-        // Avoid scrolling past y = 0 when a short transcript sits above the boundary.
-        if error < 0, scroll.scrollY <= 0.5 { return }
-        // A keyboard-sized lift reads as motion — glide it. Tiny nudges (late
-        // row measurements) stay instant and invisible. So does anything
-        // while the transcript is hidden for its reveal, or longer than a
-        // viewport: an animated scroll renders every row it passes (a long
-        // transcript's estimate error glided through thousands of rows), and
-        // one started while hidden never reports its phase back to idle.
-        if abs(error) > scroll.viewportHeight {
-            // See jumpToBottomRow: a long correction goes by row, not offset.
-            jumpToBottomRow()
-        } else if settled, abs(error) > 48 {
+        case .jumpToBottomRow(let rowId):
+            if let rowId {
+                scrollPosition.scrollTo(id: rowId, anchor: .bottom)
+            } else {
+                scrollPosition.scrollTo(edge: .bottom)
+            }
+        case .scrollAnimated(let targetY):
             scroll.animatingUntil = now + 0.35
             withAnimation(.spring(duration: 0.3)) {
-                scrollPosition.scrollTo(y: scroll.scrollY + error)
+                scrollPosition.scrollTo(y: targetY)
             }
-        } else {
-            scrollPosition.scrollTo(y: scroll.scrollY + error)
+        case .scrollImmediate(let targetY):
+            scrollPosition.scrollTo(y: targetY)
         }
     }
 
@@ -642,7 +693,9 @@ struct TranscriptView: View {
         guard abs(nextWidth - previousWidth) > 1 else { return false }
         scroll.readingWidth = nextWidth
 
-        guard settled, hydrated, !scroll.userScrolling else { return false }
+        guard settled, hydrated, !scroll.userScrolling, !hostedInGlassPanel || rightPanelInteractive else {
+            return false
+        }
         if !scroll.motion.isMoving {
             scroll.motion.didSettle()
         }
@@ -694,8 +747,9 @@ struct TranscriptView: View {
                     guard !Task.isCancelled, generation == scroll.widthReflowGeneration else { return }
                     guard scroll.pinned, !scroll.userScrolling, !scroll.keyboardTransitioning else { break }
                     if !scroll.motion.isMoving {
-                        if let pad = padFrame, scroll.insetTopGlobalY > 0 {
-                            let error = pad - scroll.insetTopGlobalY
+                        let boundary = scroll.pinBoundaryGlobalY
+                        if let pad = padFrame, boundary > 0 {
+                            let error = pad - boundary
                             if abs(error) < 1.5 || (error < 0 && scroll.scrollY <= 0.5) {
                                 cleanTicks += 1
                                 if cleanTicks >= 2 { break }
@@ -723,6 +777,7 @@ struct TranscriptView: View {
                 scroll.widthReflowUntil = 0
                 scroll.widthAnchorId = nil
                 widthReflowTask = nil
+                scroll.pinGuard.reset()
                 correctPin()
             }
         } else if let anchorId {
@@ -741,6 +796,7 @@ struct TranscriptView: View {
                 widthReflowTask = nil
                 // If widening shrank content past the viewport end, clamp without re-pinning.
                 if scroll.distanceFromBottom < -1 {
+                    scroll.pinGuard.reset()
                     correctPin()
                 }
             }
@@ -880,9 +936,10 @@ struct TranscriptView: View {
             scroll.revealAnchorId = nil
             return
         }
+        let boundary = scroll.pinBoundaryGlobalY
         guard let target = scroll.revealTarget, abs(scroll.scrollY - target) <= 0.5,
             let seen = scroll.revealAnchorSeen, seen > 0,
-            scroll.insetTopGlobalY <= 0 || seen < scroll.insetTopGlobalY
+            boundary <= 0 || seen < boundary
         else { return }
         scroll.revealSettleUntil = max(scroll.revealSettleUntil, now + 0.5)
         let error = seen - scroll.revealAnchorY
@@ -1040,6 +1097,7 @@ struct TranscriptView: View {
     private func settleToBottom() async {
         for _ in 0..<60 {
             guard !Task.isCancelled, scroll.pinned, !scroll.userScrolling else { break }
+            guard !hostedInGlassPanel || rightPanelInteractive else { break }
             // Don't chase targets through a keyboard transition — the edge
             // math lies there and the budget burns on garbage jumps. The
             // didShow correction handles that endpoint; just wait it out.
@@ -1049,19 +1107,21 @@ struct TranscriptView: View {
                 try? await Task.sleep(nanoseconds: 60_000_000)
                 continue
             }
-            if let pad = padFrame, scroll.insetTopGlobalY > 0 {
-                let error = pad - scroll.insetTopGlobalY
-                // Near-pinned is good enough to reveal — correctPin's trailing
+            let boundary = scroll.pinBoundaryGlobalY
+            if let pad = padFrame, boundary > 0 {
+                let error = pad - boundary
+                // Near-pinned (or a short transcript resting at y == 0 above
+                // the bottom boundary) is converged — correctPin's trailing
                 // nudges close the last few points invisibly, while every
                 // 50ms spent here is the user staring at the loader.
-                if abs(error) < 24 { break }
-                if abs(error) > scroll.viewportHeight {
+                if abs(error) < 24 || (error < 0 && scroll.scrollY <= 0.5) { break }
+                if scroll.viewportHeight > 0, abs(error) > scroll.viewportHeight {
                     // Off by more than a screen: the estimated heights are
                     // wrong, and an offset jump would make the lazy stack lay
                     // out every row in between (thousands on a long session).
                     jumpToBottomRow()
                 } else {
-                    scrollPosition.scrollTo(y: scroll.scrollY + error)
+                    scrollPosition.scrollTo(y: max(0, scroll.scrollY + error))
                 }
             } else {
                 jumpToBottomRow()
@@ -1078,6 +1138,10 @@ struct TranscriptView: View {
         // — focusing the composer — happened to drag it back).
         if !store.entries.isEmpty || !store.pendingSends.isEmpty {
             store.hasRevealed = true
+        }
+        if scroll.pinned, !scroll.userScrolling {
+            scroll.pinGuard.reset()
+            queuePinCorrection()
         }
     }
 
