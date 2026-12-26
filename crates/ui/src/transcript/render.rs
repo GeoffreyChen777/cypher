@@ -1377,15 +1377,11 @@ fn peer_answer_header(header: &SharedString, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// The transcript ErrorChip — a port of zeron's `ErrorChip`
-/// (34px-minimum row, `rounded-[10px] border border-red-400/[0.16]
-/// bg-red-400/[0.05] px-2 text-[12px]`) with a 20px red-washed tile holding a
-/// 12px DangerTriangle (`bg-red-400/[0.12] text-red-300/80`), a medium
-/// "Error" label, then the human message at `text-foreground/80` — a subtle
-/// red-tinted wash, never a bare red-stroke box. Unlike the web port, the
-/// message WRAPS instead of truncating: startup-crash errors carry the
-/// agent's exit status and stderr, and a one-line ellipsis was exactly what
-/// made zeronsh/comet#95 undiagnosable from the screenshot.
+/// The transcript ErrorChip — a 34px-minimum frameless bar (`rounded-[10px]`,
+/// subtle red-tinted wash, no outer border) with a 12px DangerTriangle, a
+/// medium "Error" label, and the human message at `text-foreground/80`. The
+/// message WRAPS instead of truncating: startup-crash errors carry the agent's
+/// exit status and stderr, and a one-line ellipsis hid them in screenshots.
 fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
     let red_300 = theme.danger_muted; // tailwind red-300
     let danger = theme.danger; // red-400
@@ -1401,9 +1397,7 @@ fn error_chip(message: SharedString, theme: &Theme) -> AnyElement {
                 .gap(px(8.0))
                 .overflow_hidden()
                 .rounded(px(10.0))
-                .border_1()
-                .border_color(danger.opacity(0.16))
-                .bg(danger.opacity(0.05))
+                .bg(danger.opacity(ERROR_CHIP_BG_ALPHA))
                 .px(px(8.0))
                 .py(px(7.0))
                 .text_size(px(12.0))
@@ -1498,15 +1492,11 @@ fn worked_rule(label: SharedString, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A passive one-line chip marking a question the agent asked — the
-/// interactive controls live in the composer (chat-view.tsx `InputChip`):
-/// 34px row, `rounded-[10px] border-white/[0.08] bg-white/[0.045] px-2
-/// text-[12px]`, a 20px `bg-white/[0.09]` icon tile with a 12px
-/// ChatRoundLine, the medium "Question" label, then the truncating value —
-/// the first question's header once resolved, "Awaiting your answer…" while
-/// pending. Neutral tones throughout; resolution never recolors the chip.
-/// A resolved question's one-line record. A permission prompt that has no
-/// call to file under says "Permission" with a shield, not "Question".
+/// A passive one-line frameless chip marking a question or permission prompt
+/// the agent asked — the interactive controls live in the composer: 34px row,
+/// `rounded-[10px]`, matching the summary capsules' borderless `0.055` fill.
+/// Neutral tones throughout; resolution never recolors the chip. A permission
+/// prompt with no call to file under says "Permission" with a shield.
 fn input_chip(header: SharedString, resolved: bool, permission: bool, theme: &Theme) -> AnyElement {
     let value: SharedString = if resolved {
         header
@@ -1525,9 +1515,7 @@ fn input_chip(header: SharedString, resolved: bool, permission: bool, theme: &Th
                 .gap(px(8.0))
                 .overflow_hidden()
                 .rounded(px(10.0))
-                .border_1()
-                .border_color(crate::kit::theme::hairline(0.08))
-                .bg(crate::kit::theme::ink(0.045))
+                .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
                 .px(px(8.0))
                 .text_size(px(12.0))
                 .child(
@@ -1991,7 +1979,7 @@ pub(super) fn chip_header(
     chip_header_row(tool, thumb, Some(open), theme, view)
 }
 
-/// A plain (non-expandable) chip: guide rail + bordered card.
+/// A plain (non-expandable) chip: guide rail + frameless card.
 pub(super) fn tool_chip(
     tool: &ToolItem,
     thumb: Option<AnyElement>,
@@ -2016,9 +2004,7 @@ pub(super) fn tool_chip(
                 .flex_1()
                 .overflow_hidden()
                 .rounded(px(9.0))
-                .border_1()
-                .border_color(crate::kit::theme::hairline(0.07))
-                .bg(crate::kit::theme::ink(0.03))
+                .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
                 .child(chip_header_row(tool, thumb, None, theme, view)),
         )
         .into_any_element()

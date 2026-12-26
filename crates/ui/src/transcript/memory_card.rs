@@ -205,9 +205,7 @@ fn decided_line(saved: bool, file: &str, theme: &Theme) -> AnyElement {
                 .gap(px(8.0))
                 .overflow_hidden()
                 .rounded(px(10.0))
-                .border_1()
-                .border_color(crate::kit::theme::hairline(0.08))
-                .bg(crate::kit::theme::ink(0.045))
+                .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
                 .px(px(8.0))
                 .text_size(px(12.0))
                 .child(
