@@ -31,6 +31,63 @@ pub fn automatic_model_hint(settings: &TitleModelSettings) -> Option<&'static st
 }
 
 const AUTOMATIC_MODEL_HINT: &str = "If you don't choose one, each chat uses a small model from its own provider, or its own model.";
+const ANTIGRAVITY_PREFIX: &str = "antigravity/";
+
+fn is_antigravity_model(id: &str) -> bool {
+    id.starts_with(ANTIGRAVITY_PREFIX)
+}
+
+fn prefix_antigravity_models(models: Vec<Model>) -> Vec<Model> {
+    models
+        .into_iter()
+        .map(|mut model| {
+            if !model.id.starts_with(ANTIGRAVITY_PREFIX) {
+                model.id = format!("{ANTIGRAVITY_PREFIX}{}", model.id);
+            }
+            model
+        })
+        .collect()
+}
+
+/// Merge Pi (+ Claude subscription) and Antigravity models for the Automatic
+/// titles picker. Antigravity's refusal (off, signed out, or an older engine)
+/// is treated as an empty list, never an error; if Pi failed while Antigravity
+/// answered with models, those models are still offered.
+fn merge_title_models(
+    pi: Result<Vec<Model>, String>,
+    agy: Result<Vec<Model>, String>,
+) -> Loadable<Vec<Model>> {
+    let agy = agy.map(prefix_antigravity_models).unwrap_or_default();
+    let mut combined = match pi {
+        Ok(models) => models,
+        Err(_) if !agy.is_empty() => Vec::new(),
+        Err(error) => {
+            return Loadable::Error(format!("Couldn't load this device's models: {error}"));
+        }
+    };
+    for model in agy {
+        if !combined.iter().any(|existing| existing.id == model.id) {
+            combined.push(model);
+        }
+    }
+    combined.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then(a.id.cmp(&b.id))
+    });
+    Loadable::Ready(combined)
+}
+
+fn format_selected_label(id: &str, models: Option<&[Model]>) -> String {
+    match models.and_then(|models| models.iter().find(|model| model.id == id)) {
+        Some(model) if is_antigravity_model(&model.id) => {
+            format!("{} \u{b7} Antigravity", model.label)
+        }
+        Some(model) => model.label.clone(),
+        None => id.to_owned(),
+    }
+}
 
 pub struct TitlesPage {
     state: Entity<AppState>,
@@ -154,23 +211,34 @@ impl TitlesPage {
                 matches!(page.settings, Loadable::Ready(_))
             }).unwrap_or(false);
             if !loaded { return; }
-            let models = engine.client().call(
-                methods::LIST_MODELS, ticket.params(serde_json::json!({"harness":"pi"})),
-            ).await;
+            let (pi_models, agy_models) = futures::join!(
+                engine.client().call(
+                    methods::LIST_MODELS,
+                    ticket.params(serde_json::json!({"harness": "pi"})),
+                ),
+                engine.client().call(
+                    methods::LIST_MODELS,
+                    ticket.params(serde_json::json!({"harness": "antigravity"})),
+                ),
+            );
+            fn decode<E: std::fmt::Display>(
+                reply: Result<serde_json::Value, E>,
+            ) -> Result<Vec<Model>, String> {
+                match reply {
+                    Ok(value) => serde_json::from_value::<Vec<Model>>(value)
+                        .map_err(|error| error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            let merged = merge_title_models(decode(pi_models), decode(agy_models));
             this.update(cx, |page, cx| {
-                if !page.target.read(cx).matches(&ticket) { return; }
-                page.models = match models {
-                    Ok(value) => match serde_json::from_value::<Vec<Model>>(value) {
-                        Ok(mut models) => {
-                            models.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()).then(a.id.cmp(&b.id)));
-                            Loadable::Ready(models)
-                        }
-                        Err(error) => Loadable::Error(error.to_string()),
-                    },
-                    Err(error) => Loadable::Error(format!("Couldn't load this device's Pi models: {error}")),
-                };
+                if !page.target.read(cx).matches(&ticket) {
+                    return;
+                }
+                page.models = merged;
                 cx.notify();
-            }).ok();
+            })
+            .ok();
         }));
         cx.notify();
     }
@@ -244,16 +312,7 @@ impl TitlesPage {
     fn selected_label(&self, settings: &TitleModelSettings) -> String {
         match &settings.model {
             None => "Automatic".into(),
-            Some(id) => self
-                .models
-                .ready()
-                .and_then(|models| {
-                    models
-                        .iter()
-                        .find(|model| &model.id == id)
-                        .map(|model| model.label.clone())
-                })
-                .unwrap_or_else(|| id.clone()),
+            Some(id) => format_selected_label(id, self.models.ready().map(Vec::as_slice)),
         }
     }
 
@@ -278,6 +337,7 @@ impl TitlesPage {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = model.map(|model| model.id.clone());
+        let is_agy = id.as_deref().is_some_and(is_antigravity_model);
         let label = model
             .map(|model| model.label.clone())
             .unwrap_or_else(|| "Automatic".into());
@@ -317,6 +377,15 @@ impl TitlesPage {
                     .text_color(theme.text)
                     .child(SharedString::from(label)),
             )
+            .when(is_agy, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child("Antigravity"),
+                )
+            })
             .child(div().w(px(16.0)).when(selected, |row| {
                 row.child(
                     icons::icon(icons::CHECK)
@@ -369,7 +438,7 @@ impl TitlesPage {
                             .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .child(if models.is_empty() {
-                                "No Pi models available."
+                                "No models available."
                             } else {
                                 "No matching models."
                             }),
@@ -569,5 +638,79 @@ mod tests {
         let settings: TitleModelSettings =
             serde_json::from_value(serde_json::json!({ "model": "openai/gpt-6-mini" })).unwrap();
         assert_eq!(automatic_model_hint(&settings), None);
+    }
+
+    fn model(id: &str, label: &str) -> Model {
+        Model {
+            id: id.into(),
+            label: label.into(),
+            description: None,
+            reasoning_levels: vec![],
+            options: vec![],
+            group_detail: None,
+        }
+    }
+
+    #[test]
+    fn merge_title_models_includes_prefixed_antigravity_and_ignores_agy_errors() {
+        let merged = merge_title_models(
+            Ok(vec![
+                model("openai/gpt-6-mini", "GPT-6 mini"),
+                model("claude-bridge/claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            ]),
+            Ok(vec![
+                model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+                model("claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            ]),
+        );
+        let Loadable::Ready(models) = merged else {
+            panic!("expected ready models");
+        };
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "antigravity/claude-sonnet-5-5",
+                "claude-bridge/claude-sonnet-5-5",
+                "antigravity/gemini-4-hydrogen",
+                "openai/gpt-6-mini",
+            ]
+        );
+        assert_eq!(
+            format_selected_label("antigravity/gemini-4-hydrogen", Some(&models)),
+            "Gemini 4 Hydrogen \u{b7} Antigravity"
+        );
+        assert_eq!(
+            format_selected_label("openai/gpt-6-mini", Some(&models)),
+            "GPT-6 mini"
+        );
+
+        // Antigravity off / signed out / older engine is ignored without error.
+        let pi_only = merge_title_models(
+            Ok(vec![model("openai/gpt-6-mini", "GPT-6 mini")]),
+            Err("not connected".into()),
+        );
+        let Loadable::Ready(pi_only) = pi_only else {
+            panic!("expected Pi models when Antigravity is unavailable");
+        };
+        assert_eq!(pi_only.len(), 1);
+        assert_eq!(pi_only[0].id, "openai/gpt-6-mini");
+
+        // Pi error still offers Antigravity models when Antigravity succeeded.
+        let agy_only = merge_title_models(
+            Err("pi offline".into()),
+            Ok(vec![model("gemini-4-hydrogen", "Gemini 4 Hydrogen")]),
+        );
+        let Loadable::Ready(agy_only) = agy_only else {
+            panic!("expected Antigravity models when Pi fails");
+        };
+        assert_eq!(agy_only.len(), 1);
+        assert_eq!(agy_only[0].id, "antigravity/gemini-4-hydrogen");
+
+        // Both failing yields an error.
+        assert!(matches!(
+            merge_title_models(Err("pi offline".into()), Err("agy offline".into())),
+            Loadable::Error(_)
+        ));
     }
 }

@@ -363,10 +363,22 @@ pub(crate) mod fake {
 import { appendFileSync } from "node:fs";
 const { createService, serve } = await import(process.env.FAKE_SERVICE_MODULE);
 appendFileSync(process.env.FAKE_SERVICE_LOG, `start ${process.pid}\n`);
+const seen = new Map();
 const answer = async (model, reasoning, prompt) => {
   if (prompt.startsWith("crash")) process.exit(3);
   const wait = /^sleep (\d+)/.exec(prompt);
   if (wait) await new Promise((resolve) => setTimeout(resolve, Number(wait[1])));
+  const count = (seen.get(model) ?? 0) + 1;
+  seen.set(model, count);
+  if (model.endsWith("/broken")) {
+    return { stopReason: "error", content: [] };
+  }
+  if (model.endsWith("/flaky") && count === 1) {
+    return { stopReason: "error", content: [] };
+  }
+  if (model.endsWith("/unreadable")) {
+    return { stopReason: "stop", content: [{ type: "text", text: "not json at all" }] };
+  }
   const text = prompt.includes("<agent_activity>")
     ? JSON.stringify({ percent: 40, current: model, next: [] })
     : `${model}|${reasoning ?? "-"}|${prompt}`;
@@ -374,7 +386,7 @@ const answer = async (model, reasoning, prompt) => {
 };
 const service = createService({
   registry: async () => ({
-    find: (provider, id) => ({ provider, id, reasoning: true }),
+    find: (provider, id) => (id === "missing" ? null : { provider, id, reasoning: true }),
     streamSimple: (model, context, options) => ({
       result: () => answer(`${model.provider}/${model.id}`, options.reasoning, context.messages[0].content),
     }),

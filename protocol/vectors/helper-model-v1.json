@@ -170,6 +170,27 @@
     { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
    ],
    "expect": { "runtime": "pi", "model": "openai/gpt-6" }
+  },
+  {
+   "name": "an Antigravity title model set: runs on agy as its bare id for a Pi chat",
+   "runtime": "pi",
+   "chatModel": "openai/gpt-6",
+   "titleModel": "antigravity/gemini-4-hydrogen",
+   "catalogue": [
+    { "id": "openai/gpt-6-mini", "label": "GPT-6 mini" }
+   ],
+   "expect": { "runtime": "agy", "model": "gemini-4-hydrogen" }
+  },
+  {
+   "name": "an Antigravity title model set: pins the chosen agy model on an Antigravity chat",
+   "runtime": "agy",
+   "chatModel": "gemini-4-neon",
+   "titleModel": "antigravity/gemini-4-neon",
+   "catalogue": [
+    { "id": "gemini-4-neon", "label": "Gemini 4 Neon" },
+    { "id": "gemini-4-hydrogen", "label": "Gemini 4 Hydrogen" }
+   ],
+   "expect": { "runtime": "agy", "model": "gemini-4-neon" }
   }
  ]
 }

@@ -818,6 +818,101 @@ async fn device_settings_route_catalogs_titles_and_web_search_to_the_target() {
     assert_eq!(b.title_settings.load().unwrap().model, None);
     assert_eq!(a.title_settings.load().unwrap().model, None);
 
+    // Antigravity models (`antigravity/<id>`) validate against the target
+    // device's Antigravity catalog for Automatic titles, while Context recovery
+    // continues rejecting Antigravity models (ToS cl. 6).
+    {
+        struct AgyCatalogFixture;
+        #[async_trait::async_trait]
+        impl cypher_harness::Harness for AgyCatalogFixture {
+            fn id(&self) -> HarnessId {
+                HarnessId::Antigravity
+            }
+            fn display_name(&self) -> &str {
+                "Antigravity fixture"
+            }
+            fn supports_steering(&self) -> bool {
+                false
+            }
+            fn steering_mode(&self) -> cypher_proto::SteeringMode {
+                cypher_proto::SteeringMode::TurnBoundary
+            }
+            fn reasoning_levels(&self) -> &[cypher_proto::ReasoningLevel] {
+                &[]
+            }
+            async fn models(
+                &self,
+            ) -> Result<Vec<cypher_proto::Model>, cypher_harness::HarnessError> {
+                Ok(vec![cypher_proto::Model {
+                    id: "gemini-4-hydrogen".into(),
+                    label: "Gemini 4 Hydrogen".into(),
+                    description: None,
+                    reasoning_levels: vec![],
+                    options: vec![],
+                    group_detail: None,
+                }])
+            }
+            async fn run(
+                &self,
+                _: cypher_proto::RunRequest,
+                _: cypher_harness::RunControls,
+            ) -> Result<
+                futures::stream::BoxStream<
+                    'static,
+                    Result<cypher_proto::AgentEvent, cypher_harness::HarnessError>,
+                >,
+                cypher_harness::HarnessError,
+            > {
+                Err(cypher_harness::HarnessError::Unsupported("fixture".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(AgyCatalogFixture));
+        let core = support::assemble_device(dir.path(), "agy-host", registry);
+        let agy_client = cypher_rpc::memory_client(core.rpc_service());
+        let saved = agy_client
+            .call(
+                methods::SET_TITLE_MODEL_SETTINGS,
+                serde_json::json!({"model": "antigravity/gemini-4-hydrogen"}),
+            )
+            .await
+            .expect("valid antigravity title model accepted");
+        assert_eq!(saved["model"], "antigravity/gemini-4-hydrogen");
+        assert_eq!(
+            core.title_settings.load().unwrap().model.as_deref(),
+            Some("antigravity/gemini-4-hydrogen")
+        );
+        for bad in ["antigravity/missing", "antigravity/"] {
+            assert!(
+                agy_client
+                    .call(
+                        methods::SET_TITLE_MODEL_SETTINGS,
+                        serde_json::json!({"model": bad}),
+                    )
+                    .await
+                    .is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(
+            agy_client
+                .call(
+                    methods::SET_CONTEXT_RECOVERY_SETTINGS,
+                    serde_json::json!({
+                        "model": "antigravity/gemini-4-hydrogen",
+                        "enabledModels": [],
+                        "triggers": ["rate_limit"],
+                        "instruction": ""
+                    }),
+                )
+                .await
+                .is_err(),
+            "Context recovery must still reject Antigravity models"
+        );
+        core.shutdown().await;
+    }
+
     // The web-search fallback went with pi-claude-bridge (phase 4b): a host,
     // local or remote, answers a desktop that still asks (0.4.10's
     // Settings → Providers → Claude) with the reason, which it shows.

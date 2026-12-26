@@ -117,16 +117,13 @@ impl TitleGenerator {
         self
     }
 
-    /// This device's title model (Settings → Titles), which progress
-    /// readings share; `None` when unset or unreadable (logged).
-    pub(crate) fn configured_model(&self) -> Option<String> {
-        match self.inner.settings.as_ref()?.load() {
-            Ok(settings) => settings.model,
-            Err(error) => {
-                tracing::warn!(%error, "title preferences unavailable");
-                None
-            }
-        }
+    /// This device's title settings store (Settings → Agents → Automatic
+    /// titles), which progress readings share so a failed manual choice can
+    /// switch back to Automatic from either path.
+    pub(crate) fn settings_store(
+        &self,
+    ) -> Option<crate::session::title_settings::TitleSettingsStore> {
+        self.inner.settings.clone()
     }
 
     /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
@@ -246,6 +243,10 @@ impl TitleGenerator {
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("chat has no workspace row".into()))?;
         let is_topic = chat.bot.as_ref().is_some_and(|m| m.is_owner_chat());
+        let is_peer = chat
+            .bot
+            .as_ref()
+            .is_some_and(|m| m.origin == cypher_proto::BotOrigin::Peer);
         if is_topic {
             if !Self::is_owner_topic_prompt(message_id, prompt) || !self.topic_needs_title(chat_id)
             {
@@ -256,7 +257,7 @@ impl TitleGenerator {
         }
 
         let generated = self
-            .run_title_model(harness_id, chat_model, prompt, cwd)
+            .run_title_model(harness_id, chat_model, prompt, cwd, !is_peer)
             .await;
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
@@ -354,13 +355,16 @@ impl TitleGenerator {
     /// One-shot titling run: collect TextDeltas until Done; retries on failure.
     /// The model is the helper rule's ([`crate::session::helper_model::pick`]):
     /// the title model when set, else the chat's provider's small model, else
-    /// the chat's own model.
+    /// the chat's own model. If an explicitly configured title model fails, the
+    /// preference switches back to Automatic (`None`) and this call falls back
+    /// to the Automatic pick immediately.
     async fn run_title_model(
         &self,
         harness_id: HarnessId,
         chat_model: Option<&str>,
         prompt: &str,
         cwd: &str,
+        allow_antigravity: bool,
     ) -> Option<String> {
         let configured = match &self.inner.settings {
             Some(store) => match store.load() {
@@ -371,31 +375,69 @@ impl TitleGenerator {
                 }
             },
             None => None,
-        };
-        let (harness_id, picked) = crate::session::helper_model::pick_for(
-            &self.inner.registry,
-            harness_id,
-            chat_model,
-            configured.as_deref(),
-        )
-        .await;
+        }
+        // Peer `ask_bot` runs must never spend the owner's Antigravity
+        // entitlement (Antigravity Additional Terms cl. 6): ignore a
+        // configured Antigravity title model for peer chats without altering
+        // the owner's device setting.
+        .filter(|m| allow_antigravity || !crate::session::helper_model::is_antigravity_model(m));
         let title_prompt = format!(
             "Reply with ONLY a concise 3-5 word title in Title Case (no quotes, no punctuation) \
              for a coding session that begins with this request:\n\n{prompt}"
         );
-        for attempt in 0..=RETRY_DELAYS_MS.len() {
-            // Only the automatic pick may fall back, on its last retry, to the
-            // chat's own model. An explicit choice stays pinned even if
-            // unavailable or removed from the catalogue.
-            let model = title_model_for_attempt(
-                configured.is_some(),
-                picked.as_deref(),
-                chat_model,
-                attempt,
-            );
+        let mut failed_configured: Option<(HarnessId, String)> = None;
+        if let Some(configured_model) = configured {
+            match crate::session::helper_model::try_configured(
+                &self.inner.registry,
+                &configured_model,
+                &title_prompt,
+                cwd,
+                Some(ReasoningLevel::Minimal),
+                ATTEMPT_TIMEOUT,
+                |raw| {
+                    let candidate = clean_title(raw);
+                    (!candidate.is_empty()).then_some(candidate)
+                },
+            )
+            .await
+            {
+                Ok(title) => return Some(title),
+                Err(reason) => {
+                    if let Some(store) = self.inner.settings.as_ref() {
+                        store.fallback_to_auto(&configured_model, &reason);
+                    }
+                    failed_configured = Some(crate::session::helper_model::route_title_model(
+                        &configured_model,
+                    ));
+                }
+            }
+        }
+
+        let (auto_harness, picked) = crate::session::helper_model::pick_for(
+            &self.inner.registry,
+            harness_id,
+            chat_model,
+            None,
+        )
+        .await;
+        // If Automatic resolves to the exact same (harness, model) that just
+        // failed above, skip straight to the chat's own model (if different).
+        let same_as_failed = failed_configured
+            .as_ref()
+            .is_some_and(|(h, m)| *h == auto_harness && picked.as_deref() == Some(m.as_str()));
+        let start_attempt = if same_as_failed {
+            if chat_model == picked.as_deref() {
+                return None;
+            }
+            RETRY_DELAYS_MS.len()
+        } else {
+            0
+        };
+        for attempt in start_attempt..=RETRY_DELAYS_MS.len() {
+            let model = title_model_for_attempt(picked.as_deref(), chat_model, attempt);
             let answer = crate::session::helper_model::complete(
                 &self.inner.registry,
-                harness_id,
+                auto_harness,
                 model.as_deref(),
                 title_prompt.clone(),
                 cwd,
@@ -427,15 +469,14 @@ impl TitleGenerator {
     }
 }
 
-/// The model of one title attempt: a pinned title model every time; the
-/// automatic pick until the last retry, which takes the chat's own model.
+/// The model of one automatic title attempt: the provider's small model until
+/// the last retry, which takes the chat's own model.
 fn title_model_for_attempt(
-    pinned: bool,
     picked: Option<&str>,
     chat_model: Option<&str>,
     attempt: usize,
 ) -> Option<String> {
-    if pinned || attempt < RETRY_DELAYS_MS.len() {
+    if attempt < RETRY_DELAYS_MS.len() {
         picked.map(str::to_owned)
     } else {
         chat_model.map(str::to_owned)
@@ -507,22 +548,14 @@ mod tests {
     use cypher_proto::{Model, SandboxLevel};
 
     #[test]
-    fn explicit_title_model_is_pinned_for_every_retry() {
-        for attempt in 0..=RETRY_DELAYS_MS.len() {
-            assert_eq!(
-                title_model_for_attempt(true, Some("provider/chosen"), Some("own"), attempt)
-                    .as_deref(),
-                Some("provider/chosen")
-            );
-        }
+    fn automatic_title_model_falls_back_to_chat_model_on_last_retry() {
         assert_eq!(
-            title_model_for_attempt(false, Some("cheap"), Some("own"), 0).as_deref(),
+            title_model_for_attempt(Some("cheap"), Some("own"), 0).as_deref(),
             Some("cheap")
         );
         // The automatic pick's last retry is the chat's own model.
         assert_eq!(
-            title_model_for_attempt(false, Some("cheap"), Some("own"), RETRY_DELAYS_MS.len())
-                .as_deref(),
+            title_model_for_attempt(Some("cheap"), Some("own"), RETRY_DELAYS_MS.len()).as_deref(),
             Some("own")
         );
     }
@@ -586,7 +619,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn device_choice_updates_live_and_failure_never_changes_model() {
+    async fn device_choice_updates_live_and_failure_switches_to_auto() {
         let dir = tempfile::tempdir().unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let registry = Arc::new(HarnessRegistry::new());
@@ -621,28 +654,27 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            // Even a chat using another harness must use the configured Pi model.
+            // A Pi chat with a working own model uses the configured model while
+            // healthy; when the configured model fails, settings switch back to
+            // Automatic and this chat falls back to its own model.
             generator
                 .generate(
                     id,
-                    HarnessId::Mock,
-                    None,
+                    HarnessId::Pi,
+                    Some("provider/own"),
                     "Fix the title picker",
                     dir.path().to_str().unwrap(),
                     None,
                 )
                 .await
                 .unwrap();
-            let expected = if id == "failure" {
-                "Fix the title picker"
-            } else {
-                "Chosen Model Title"
-            };
             assert_eq!(
                 core.workspace.chat(id).unwrap().unwrap().title.as_deref(),
-                Some(expected)
+                Some("Chosen Model Title")
             );
         }
+        // The failing manual choice was switched back to Automatic (`None`).
+        assert_eq!(core.title_settings.load().unwrap().model, None);
         let models: Vec<_> = requests
             .lock()
             .unwrap()
@@ -659,15 +691,152 @@ mod tests {
                 Some("provider/second".into()),
                 Some("provider/failing".into()),
                 Some("provider/failing".into()),
-                Some("provider/failing".into()),
+                Some("provider/own".into()),
             ]
         );
         // Previously named chats must not be renamed by a changed preference.
         generator
-            .generate("one", HarnessId::Mock, None, "different prompt", "", None)
+            .generate(
+                "one",
+                HarnessId::Pi,
+                Some("provider/own"),
+                "different prompt",
+                "",
+                None,
+            )
             .await
             .unwrap();
         assert_eq!(requests.lock().unwrap().len(), 5);
+        core.shutdown().await;
+    }
+
+    /// When the explicitly configured title model is missing (`unknown model`)
+    /// or broken, Automatic titles resets to `Automatic` (`None`) and falls
+    /// back immediately to the chat's own provider small model (here Hydrogen
+    /// on Antigravity), so subsequent chats skip the dead model completely.
+    #[tokio::test]
+    async fn missing_configured_title_model_switches_to_auto_and_titles_on_agy() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Antigravity,
+            models: vec![
+                model("gemini-4-neon", "Gemini 4 Neon"),
+                model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ],
+            requests: requests.clone(),
+        }));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/missing".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+
+        for id in ["agy-1", "agy-2"] {
+            core.workspace
+                .create_chat(
+                    id,
+                    None,
+                    Some(&core.device_id),
+                    None,
+                    Some(dir.path().to_string_lossy().into()),
+                )
+                .unwrap();
+            generator
+                .generate(
+                    id,
+                    HarnessId::Antigravity,
+                    Some("gemini-4-neon"),
+                    "Investigate panel stutter",
+                    "",
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                core.workspace.chat(id).unwrap().unwrap().title.as_deref(),
+                Some("gemini-4-hydrogen Title")
+            );
+        }
+        assert_eq!(
+            core.title_settings.load().unwrap().model,
+            None,
+            "missing configured model must switch settings back to Automatic"
+        );
+        {
+            let agy_reqs = requests.lock().unwrap();
+            assert_eq!(agy_reqs.len(), 2);
+            assert!(
+                agy_reqs
+                    .iter()
+                    .all(|r| r.model.as_deref() == Some("gemini-4-hydrogen"))
+            );
+        }
+        core.shutdown().await;
+    }
+
+    /// A single transient failure on a configured title model retries once and
+    /// preserves the user's chosen setting when the retry succeeds.
+    #[tokio::test]
+    async fn transient_configured_title_model_recovers_without_resetting_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("provider/flaky".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+        core.workspace
+            .create_chat(
+                "flaky-chat",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        generator
+            .generate(
+                "flaky-chat",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Fix the title picker",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        let title = core
+            .workspace
+            .chat("flaky-chat")
+            .unwrap()
+            .unwrap()
+            .title
+            .unwrap();
+        assert!(title.starts_with("provider/flaky|minimal|Reply"), "{title}");
+        assert_eq!(
+            core.title_settings.load().unwrap().model.as_deref(),
+            Some("provider/flaky")
+        );
         core.shutdown().await;
     }
 
@@ -1107,6 +1276,220 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1, "no agy run once set");
         assert!(!core.title_settings.load_for_page().unwrap().agy_unserved);
         core.shutdown().await;
+    }
+
+    /// Setting Automatic titles to `antigravity/<id>` titles Pi chats via
+    /// one-shot `agy` (never via `model_service`), skips Antigravity on peer
+    /// `ask_bot` chats without altering the owner's setting, and switches back
+    /// to Automatic if Antigravity is unavailable.
+    #[tokio::test]
+    async fn antigravity_title_model_titles_pi_chats_skips_peer_chats_and_falls_back_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Pi,
+            models: vec![
+                model("openai/gpt-6", "GPT-6"),
+                model("openai/gpt-6-mini", "GPT-6 mini"),
+            ],
+            requests: requests.clone(),
+        }));
+        registry.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Antigravity,
+            models: vec![
+                model("gemini-4-neon", "Gemini 4 Neon"),
+                model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ],
+            requests: requests.clone(),
+        }));
+        let fake =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry.set_model_service(fake.service.clone());
+        let core =
+            crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Pi, None).unwrap();
+        core.memory.shutdown().await;
+        core.title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("antigravity/gemini-4-hydrogen".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone())
+            .with_settings(core.title_settings.clone());
+
+        // 1. Owner's Pi chat uses the configured Antigravity model (one-shot, never service).
+        core.workspace
+            .create_chat(
+                "pi-owner",
+                None,
+                Some(&core.device_id),
+                None,
+                Some(dir.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        generator
+            .generate(
+                "pi-owner",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Refactor title picker",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            core.workspace
+                .chat("pi-owner")
+                .unwrap()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("gemini-4-hydrogen Title")
+        );
+        assert_eq!(
+            fake.starts(),
+            0,
+            "antigravity title model must not use model_service"
+        );
+        {
+            let reqs = requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].harness, Some(HarnessId::Antigravity));
+            assert_eq!(reqs[0].model.as_deref(), Some("gemini-4-hydrogen"));
+        }
+
+        // 2. Peer `ask_bot` chat never runs Antigravity and preserves the owner's setting.
+        let peer_chat = cypher_proto::Chat {
+            id: "peer-chat".into(),
+            device_id: core.device_id.clone(),
+            title: None,
+            archived: false,
+            pinned: false,
+            cwd: Some(dir.path().to_string_lossy().into()),
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: chrono::Utc::now(),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: None,
+            room_gen: Some(2),
+            child: None,
+            bot: Some(cypher_proto::BotChat::thread(
+                "bot-1",
+                cypher_proto::BotOrigin::Peer,
+                cypher_proto::BotThread::Peer {
+                    connection_id: "conn-1".into(),
+                },
+            )),
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        };
+        core.workspace.import_chat_row(&peer_chat).unwrap();
+        generator
+            .generate(
+                "peer-chat",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Peer status question",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        let peer_title = core
+            .workspace
+            .chat("peer-chat")
+            .unwrap()
+            .unwrap()
+            .title
+            .unwrap();
+        assert!(
+            peer_title.starts_with("openai/gpt-6-mini|minimal|Reply"),
+            "{peer_title}"
+        );
+        assert_eq!(
+            core.title_settings.load().unwrap().model.as_deref(),
+            Some("antigravity/gemini-4-hydrogen"),
+            "peer chat skipping agy must not clear the owner's setting"
+        );
+        assert_eq!(
+            requests.lock().unwrap().len(),
+            1,
+            "peer chat must never spawn agy"
+        );
+        core.shutdown().await;
+
+        // 3. When Antigravity is unavailable on this host, switches back to Automatic
+        //    and falls back to Pi's small model.
+        let dir2 = tempfile::tempdir().unwrap();
+        let registry2 = Arc::new(HarnessRegistry::new());
+        registry2.register(Arc::new(CatalogueHarness {
+            id: HarnessId::Pi,
+            models: vec![
+                model("openai/gpt-6", "GPT-6"),
+                model("openai/gpt-6-mini", "GPT-6 mini"),
+            ],
+            requests: Arc::default(),
+        }));
+        let fake2 =
+            crate::session::model_service::fake::service(crate::session::model_service::IDLE_AFTER);
+        registry2.set_model_service(fake2.service.clone());
+        let core2 =
+            crate::EngineCore::assemble(dir2.path(), registry2.clone(), HarnessId::Pi, None)
+                .unwrap();
+        core2.memory.shutdown().await;
+        core2
+            .title_settings
+            .save(&cypher_proto::TitleModelSettings {
+                model: Some("antigravity/gemini-4-hydrogen".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let generator2 =
+            TitleGenerator::new(core2.workspace.clone(), registry2, core2.repos.clone())
+                .with_settings(core2.title_settings.clone());
+        core2
+            .workspace
+            .create_chat(
+                "pi-fallback",
+                None,
+                Some(&core2.device_id),
+                None,
+                Some(dir2.path().to_string_lossy().into()),
+            )
+            .unwrap();
+        generator2
+            .generate(
+                "pi-fallback",
+                HarnessId::Pi,
+                Some("openai/gpt-6"),
+                "Fallback title test",
+                "",
+                None,
+            )
+            .await
+            .unwrap();
+        let fallback_title = core2
+            .workspace
+            .chat("pi-fallback")
+            .unwrap()
+            .unwrap()
+            .title
+            .unwrap();
+        assert!(
+            fallback_title.starts_with("openai/gpt-6-mini|minimal|Reply"),
+            "{fallback_title}"
+        );
+        assert_eq!(core2.title_settings.load().unwrap().model, None);
+        core2.shutdown().await;
     }
 
     fn model(id: &str, label: &str) -> Model {

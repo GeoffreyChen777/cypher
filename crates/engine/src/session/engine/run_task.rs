@@ -565,16 +565,25 @@ impl<'r> RunLoop<'r> {
         let run_model = lock(&inner.last_requests)
             .get(chat_id)
             .and_then(|r| r.model.clone());
+        let allow_antigravity = !inner
+            .workspace()
+            .and_then(|ws| ws.chat(chat_id).ok().flatten())
+            .is_some_and(|chat| {
+                chat.bot
+                    .as_ref()
+                    .is_some_and(|m| m.origin == cypher_proto::BotOrigin::Peer)
+            });
         let in_flight = self.narration.start(prompt.activity);
         let inner = Arc::clone(inner);
         let chat_id = chat_id.to_string();
         let harness_id = self.scope.harness_id;
         let cwd = self.scope.run_cwd.to_string();
         tokio::spawn(async move {
-            let title_model = inner.titles.get().and_then(|t| t.configured_model());
-            let progress = crate::session::progress::ask(
+            let settings = inner.titles.get().and_then(|t| t.settings_store());
+            let progress = crate::session::progress::ask_with_settings(
                 &inner.registry,
-                title_model.as_deref(),
+                settings.as_ref(),
+                allow_antigravity,
                 harness_id,
                 run_model.as_deref(),
                 &cwd,

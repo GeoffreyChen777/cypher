@@ -1934,7 +1934,12 @@ driver process plus the Agent SDK's query. They now go to one long-lived process
   progress readings pick their model by one table-driven rule for every runtime
   (`helper_model::pick`; the table is `protocol/vectors/helper-model-v1.json`):
   1. this device's title model (Settings → Agents → Automatic titles), when set, wins, routed
-     where it is served (`one_shot_route`);
+     via `helper_model::route_title_model` (`antigravity/<id>` as a tool-less one-shot `agy` ACP
+     session for Cypher's own UI titles/progress only — skipped on peer `ask_bot` chats —
+     `claude-bridge/<id>` on the Claude runtime, everything else on Pi); if it fails (e.g.
+     removed from the catalogue, missing credentials, error, or timeout), the device preference
+     automatically switches back to `Automatic` (`model: null`, compare-and-swapped so a newer
+     manual choice is kept) and that call immediately falls back to rule 2;
   2. else the smallest model of the chat's **current provider** that the table matches in that
      runtime's own model list: the Claude subscription's Haiku-class model on the Claude
      runtime; on Pi, the chat's `provider/` rows only (OpenAI and the ChatGPT subscription
