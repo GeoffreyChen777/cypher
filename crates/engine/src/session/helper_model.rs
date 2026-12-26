@@ -213,6 +213,99 @@ pub(crate) async fn pick_for(
     pick(harness, chat_model, title_model, &catalogue)
 }
 
+/// Short pause before retrying a configured helper model once on a potentially
+/// transient failure (never spent on permanent config errors or timeouts).
+pub(crate) const CONFIGURED_RETRY_DELAY: Duration = Duration::from_millis(250);
+
+/// Whether a helper completion error won't be cured by an immediate retry:
+/// a missing/unconfigured model, unavailable runtime, or a request that
+/// already spent its full timeout budget.
+pub(crate) fn skip_configured_retry(err: &EngineError) -> bool {
+    match err {
+        EngineError::Harness(
+            cypher_harness::HarnessError::NotInstalled(_)
+            | cypher_harness::HarnessError::Unsupported(_),
+        ) => true,
+        _ => {
+            let msg = err.to_string().to_ascii_lowercase();
+            [
+                "unknown model",
+                "model not found",
+                "not configured",
+                "no api key",
+                "model must be provider/model",
+                "not reachable",
+                "runtime is unavailable",
+                "could not start",
+                "timed out",
+                "did not answer within",
+                "no answer within",
+            ]
+            .iter()
+            .any(|needle| msg.contains(needle))
+        }
+    }
+}
+
+/// Try a helper completion on an explicitly configured `configured_model`, with
+/// at most one quick retry for potentially transient failures. Returns
+/// `Ok(value)` once `parse` accepts the model's answer, or `Err(reason)` when
+/// the configured model could not produce a usable answer (so the caller can
+/// switch Automatic titles back to Automatic and fall back immediately).
+pub(crate) async fn try_configured<T>(
+    registry: &HarnessRegistry,
+    configured_model: &str,
+    prompt: &str,
+    cwd: &str,
+    reasoning: Option<ReasoningLevel>,
+    timeout: Duration,
+    mut parse: impl FnMut(&str) -> Option<T>,
+) -> Result<T, String> {
+    let (harness_id, model) = crate::registry::one_shot_route(configured_model);
+    let mut last_reason = String::new();
+    for attempt in 0..2 {
+        match complete(
+            registry,
+            harness_id,
+            Some(&model),
+            prompt.to_owned(),
+            cwd,
+            reasoning,
+            timeout,
+        )
+        .await
+        {
+            Ok(raw) => {
+                if let Some(parsed) = parse(&raw) {
+                    return Ok(parsed);
+                }
+                last_reason = "empty or unreadable response".to_owned();
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    model = configured_model,
+                    "configured helper model returned an unusable answer"
+                );
+            }
+            Err(err) => {
+                last_reason = err.to_string();
+                tracing::warn!(
+                    attempt = attempt + 1,
+                    model = configured_model,
+                    error = %err,
+                    "configured helper model attempt failed"
+                );
+                if skip_configured_retry(&err) {
+                    break;
+                }
+            }
+        }
+        if attempt == 0 {
+            tokio::time::sleep(CONFIGURED_RETRY_DELAY).await;
+        }
+    }
+    Err(last_reason)
+}
+
 /// One helper completion of `prompt` on `model` (`None` = the harness's
 /// default), bounded by `timeout`. Logged once at info with the runtime, the
 /// model, where it ran (`service` or a `one-shot` run of the harness) and how
