@@ -42,6 +42,7 @@ Every language loads the same JSON file and runs every case in it.
 | Sealed writes without a key: what a write to an encrypted row sends, holds for the key, or leaves out when the device has no write key (docs/design/e2e-chats.md §6.1) | [`crates/doc/src/registry/sealing.rs`](../crates/doc/src/registry/sealing.rs) (`seal_set`); [`registry/tests.rs`](../crates/doc/src/registry/tests.rs) (`shared_vectors_sealed_writes_without_a_key`) | — | [`Sync/E2EFields.swift`](../apps/ios/Cypher/Sync/E2EFields.swift) (`keylessWrite`), [`Sync/RegistryCore.swift`](../apps/ios/Cypher/Sync/RegistryCore.swift) (`sealedForWrite`, `held`, `writeHeld`); [`SealedWritesVectorTests.swift`](../apps/ios/CypherTests/Sync/SealedWritesVectorTests.swift) | [`sealed-writes-v1.json`](vectors/sealed-writes-v1.json) |
 | Policy calls: the Pi ↔ Claude Code tool pairs (D3) and every audit-replay case's outcome, reason class and owner question (docs/design/runtimes.md §5.3) | — | [`pi-runtime/tools/policy-calls.staged.test.mjs`](../pi-runtime/tools/policy-calls.staged.test.mjs) (Pi adapter; the fake-SDK half is skipped until phase 2) | — | [`policy-calls-v1.json`](vectors/policy-calls-v1.json) |
 | Permission control's master switch: on unless the device's `permissions.json` says `"enabled": false` (docs/design/permission-control.md, Master switch) | [`crates/engine/src/pi/permissions.rs`](../crates/engine/src/pi/permissions.rs) (`control_enabled`; test `the_master_switch_follows_the_shared_vectors`) | [`pi-runtime/policy/config.ts`](../pi-runtime/policy/config.ts) (`permissionControlEnabled`); [`cypher-permissions.test.mjs`](../pi-runtime/extensions/cypher-permissions.test.mjs) | — (reads the engine's `enabled`; [`Models/PermissionSettings.swift`](../apps/ios/Cypher/Models/PermissionSettings.swift) reads a missing one as on) | [`permission-control-v1.json`](vectors/permission-control-v1.json) |
+| Unified notification semantics (Phase 1): `(SessionAsk, context) → (eventKind, sourceKind)`, `projectName` sanitization, APNs `{title, body}` formatting, and settings/routine gating (docs/design/notifications.md) | [`crates/proto/src/notifications.rs`](../crates/proto/src/notifications.rs); [`crates/proto/tests/notification_semantics_vectors.rs`](../crates/proto/tests/notification_semantics_vectors.rs) | Step 2 (`apps/edge/src/notifications/`) | Step 4 (`apps/ios/Cypher/Notifications/`) | [`notification-semantics-v1.json`](vectors/notification-semantics-v1.json) |
 
 The two preview files are also run without a simulator: the macOS stage of
 `scripts/check.sh` compiles the iOS sources with
@@ -316,6 +317,17 @@ double split survives JSON: `{"null": true}`, `{"bool": b}`, `{"i64": "n"}`
 `{"list": [...]}`, `{"map": {...}}`. The first case is an entry as the engine
 writes it; the second covers every type, key ordering by bytes and the
 fields the signature leaves out; the third is a `launch` record.
+
+### `notification-semantics-v1.json`
+
+An object pinning the unified Phase 1 notification contract (docs/design/notifications.md):
+
+- `constants`: `shortRunMs` (30 000), `projectNameMaxChars` (64), `titleSeparator` (`" · "`), `goalAskPrefix` (`"goal:"`).
+- `eventKinds`: the 22 semantic event kinds with their legacy `kind` (`completed | failed | input`) and short semantic `label`; `sourceKinds` (5); `itemKinds` (5).
+- `classification`: `{name, input, expect}` — tagged `trigger` (`session | plan | approval | review | routine`) → `{eventKind, sourceKind, legacyKind, itemKind}`.
+- `projectNameSanitization`: `{name, raw, workspace, expect}` — whitespace flattening, `Cc` control-char stripping, 64-scalar cap with `'…'`, empty/workspace omission.
+- `apnsAlert`: `{name, input, expect}` — `{kind, eventKind, sourceKind, workspace, projectName}` → `{title, body, projectName}` (including legacy fallback when `eventKind` is `null`).
+- `gating`: `{name, input, expect}` — `{eventKind, sourceKind, projectId, child, standingRoutine, durationMs, settings}` → `{allow, reason}` covering `once` reminders, standing vs topic-scoped routines, failures, subagent outcomes vs asks, action-required notices, `SHORT_RUN_MS`, and muted projects/workspaces.
 
 ## Where the loaders run
 

@@ -152,15 +152,18 @@ impl ChatKeys for ChatRoomKeys {
     }
 }
 
-/// The open question as an encrypted chat's notification event carries it
-/// (§7): ids and times; the goal's objective and reason, the permission and
-/// who asked stay on the host.
+/// The open question as a notification event carries it
+/// (docs/design/e2e-chats.md §7): ids, times, and pure non-text permission
+/// and tone enums (`requestId`, `askedAt`, `fromChatId`, `permission`,
+/// `tone`). Free-text fields (`askedBy`, `goal.objective`, `goal.reason`)
+/// stay on the host; a blocked goal is identified solely by its `goal:`
+/// `requestId` prefix.
 pub fn asking_stand_in(asking: &cypher_proto::SessionAsk) -> cypher_proto::SessionAsk {
     cypher_proto::SessionAsk {
         request_id: asking.request_id.clone(),
         asked_at: asking.asked_at,
-        permission: None,
-        tone: None,
+        permission: asking.permission,
+        tone: asking.tone,
         asked_by: None,
         from_chat_id: asking.from_chat_id.clone(),
         goal: None,

@@ -1,6 +1,6 @@
-//! Settings → Notifications: the session ping toggles — the completion/
-//! question chime and the desktop banner ride the same status transitions
-//! (`shell::on_state_changed`), and the Dock badge counts the sessions still
+//! Settings → Notifications: Desktop chime, banner, routine, and Dock badge
+//! preferences. Chimes and desktop banners share one unified transition
+//! detector (`shell::notifications`), and the Dock badge counts sessions still
 //! waiting on you; this page flips their `UiSettings` flags.
 //!
 //! The ShortcutsPage arrangement: the page holds a working copy, every flip
@@ -15,11 +15,12 @@ use crate::settings::widgets;
 
 #[derive(Debug, Clone)]
 pub enum NotificationsEvent {
-    /// A toggle flipped — persist all four flags.
+    /// A toggle flipped — persist all five flags.
     Changed {
         sound: bool,
         desktop: bool,
         background_only: bool,
+        standing_routines: bool,
         dock_badge: bool,
     },
 }
@@ -28,6 +29,7 @@ pub struct NotificationsPage {
     sound: bool,
     desktop: bool,
     background_only: bool,
+    standing_routines: bool,
     dock_badge: bool,
 }
 
@@ -38,6 +40,7 @@ impl NotificationsPage {
         sound: bool,
         desktop: bool,
         background_only: bool,
+        standing_routines: bool,
         dock_badge: bool,
         _cx: &mut Context<Self>,
     ) -> Self {
@@ -45,6 +48,7 @@ impl NotificationsPage {
             sound,
             desktop,
             background_only,
+            standing_routines,
             dock_badge,
         }
     }
@@ -54,6 +58,7 @@ impl NotificationsPage {
             sound: self.sound,
             desktop: self.desktop,
             background_only: self.background_only,
+            standing_routines: self.standing_routines,
             dock_badge: self.dock_badge,
         });
     }
@@ -65,6 +70,7 @@ impl Render for NotificationsPage {
         let sound = self.sound;
         let desktop = self.desktop;
         let background_only = self.background_only;
+        let standing_routines = self.standing_routines;
         let dock_badge = self.dock_badge;
         let card = widgets::section_card(&theme)
             .child(
@@ -82,7 +88,8 @@ impl Render for NotificationsPage {
                                 vec![
                                     div()
                                         .child(SharedString::from(
-                                            "Chime when a run finishes or an agent asks a question.",
+                                            "Play a chime for completions, failures, approvals, \
+                                             questions, plans, and reminders.",
                                         ))
                                         .into_any_element(),
                                 ],
@@ -114,8 +121,8 @@ impl Render for NotificationsPage {
                                 vec![
                                     div()
                                         .child(SharedString::from(
-                                            "Show a system banner on the same events, so pings \
-                                             reach you while Cypher is in the background.",
+                                            "Show a system banner for completions, failures, \
+                                             approvals, questions, plans, and reminders.",
                                         ))
                                         .into_any_element(),
                                 ],
@@ -161,14 +168,47 @@ impl Render for NotificationsPage {
                         widgets::toggle_switch(&theme, background_only)
                             .id("notifications-background-toggle")
                             .when(desktop, |el| {
-                                el.cursor_pointer().on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                el.cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         this.background_only = !this.background_only;
                                         this.emit(cx);
                                         cx.notify();
-                                    },
-                                ))
+                                    }))
                             }),
+                    ),
+            )
+            .child(
+                widgets::card_row(&theme, false)
+                    .child(widgets::row_tile(&theme, icons::CLOCK))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(widgets::row_title(&theme, "Standing routine notifications"))
+                            .child(widgets::meta_line(
+                                &theme,
+                                vec![
+                                    div()
+                                        .child(SharedString::from(
+                                            "Notify when standing workspace routines finish. \
+                                             One-time reminders and routine failures always \
+                                             notify.",
+                                        ))
+                                        .into_any_element(),
+                                ],
+                            )),
+                    )
+                    .child(
+                        widgets::toggle_switch(&theme, standing_routines)
+                            .id("notifications-standing-routines-toggle")
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.standing_routines = !this.standing_routines;
+                                this.emit(cx);
+                                cx.notify();
+                            })),
                     ),
             )
             // Only macOS draws the badge (`notify::set_badge`); elsewhere the
@@ -220,8 +260,8 @@ impl Render for NotificationsPage {
                     .child(
                         widgets::page_subtitle(
                             &theme,
-                            "How session pings reach you when a run finishes or an agent is \
-                             waiting on your input.",
+                            "How chimes and banners reach you for completions, failures, \
+                             approvals, questions, plans, and reminders.",
                         )
                         .max_w(px(512.0))
                         .line_height(px(20.0)),

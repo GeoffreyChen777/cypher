@@ -70,11 +70,58 @@ final class NotificationRoutingTests: XCTestCase {
             page(.asking("chat-atlas-routine-tests")), .some(.asking(chatId: "chat-atlas-routine-tests", workId: nil)))
         // Decided since: its page says how it ended.
         XCTAssertEqual(page(.plan("work-notes")), .some(.workItem("work-notes")))
+        XCTAssertEqual(page(.plan("work-loro")), .some(.workItem("work-loro")))
+        XCTAssertEqual(page(.plan("work-docs")), .some(.workItem("work-docs")))
+        // Routine notices map to the routine's board page.
+        XCTAssertEqual(page(.routine("routine-brief")), .some(.routine("routine-brief")))
+        XCTAssertEqual(page(.routine("routine-flaky-watch")), .some(.routine("routine-flaky-watch")))
+        XCTAssertEqual(page(.routine("routine-release")), .some(.routine("routine-release")))
+    }
+
+    func testParallelOpenTopicsRouteToTheirOwnTopicChatWhileClosedTopicsStayBlocked() throws {
+        // Secondary open parallel topics of Atlas route directly to their own chatId.
+        let authTarget = try XCTUnwrap(demo.notificationTarget(workspace(chat: "chat-atlas-topic-auth")))
+        XCTAssertEqual(
+            authTarget, .workspace(botId: DemoDataset.atlasId, chatId: "chat-atlas-topic-auth", page: nil))
+        XCTAssertEqual(authTarget.route, .bot(DemoDataset.atlasId))
+        XCTAssertEqual(authTarget.chatId, "chat-atlas-topic-auth")
+
+        let billingPlan = try XCTUnwrap(
+            demo.notificationTarget(workspace(chat: "chat-atlas-topic-billing", item: .plan("work-rounding"))))
+        XCTAssertEqual(
+            billingPlan,
+            .workspace(
+                botId: DemoDataset.atlasId, chatId: "chat-atlas-topic-billing", page: .workItem("work-rounding")))
+
+        // Closed/archived topic segments are rejected.
+        XCTAssertNil(demo.notificationTarget(workspace(chat: "chat-atlas-topic-onboarding")))
+
+        // A live non-archived owner main chat before its BotSegment hydrates is accepted;
+        // once archived it is rejected.
+        let now = nowMs()
+        demo.chats.append(
+            Chat(
+                id: "chat-atlas-topic-fresh", deviceId: "dev-mac", title: "Fresh parallel topic",
+                archived: false, cwd: "/Users/dev/.cypher/bots/bot-atlas", branch: nil, checkoutId: nil,
+                config: nil, lastMessagePreview: nil, lastMessageAt: now, createdAt: now, spaceId: nil,
+                lastSeenAt: nil, bot: BotChatMarker(botId: DemoDataset.atlasId)))
+        XCTAssertEqual(
+            demo.notificationTarget(workspace(chat: "chat-atlas-topic-fresh")),
+            .workspace(botId: DemoDataset.atlasId, chatId: "chat-atlas-topic-fresh", page: nil))
+
+        demo.chats.append(
+            Chat(
+                id: "chat-atlas-topic-archived", deviceId: "dev-mac", title: "Archived topic",
+                archived: true, cwd: "/Users/dev/.cypher/bots/bot-atlas", branch: nil, checkoutId: nil,
+                config: nil, lastMessagePreview: nil, lastMessageAt: now, createdAt: now, spaceId: nil,
+                lastSeenAt: nil, bot: BotChatMarker(botId: DemoDataset.atlasId)))
+        XCTAssertNil(demo.notificationTarget(workspace(chat: "chat-atlas-topic-archived")))
     }
 
     func testAGoneItemFallsBackToTheWorkspacesChat() {
         for item: PushItem in [
             .plan("work-gone"), .approval("approval-gone"), .review("ex-gone"), .asking("chat-gone"),
+            .routine("routine-gone"),
             // Not a thread of this workspace: its own chat, another
             // workspace's chat, a project session.
             .asking("chat-atlas"), .asking("chat-scout"), .asking("chat-veil"),
@@ -85,6 +132,10 @@ final class NotificationRoutingTests: XCTestCase {
         let scoutPlan = demo.notificationTarget(
             workspace(DemoDataset.scoutId, chat: "chat-scout", item: .plan("work-rounding")))
         XCTAssertEqual(scoutPlan, .workspace(botId: DemoDataset.scoutId, chatId: "chat-scout", page: nil))
+        let atlasScoutRoutine = demo.notificationTarget(
+            workspace(DemoDataset.atlasId, chat: "chat-atlas", item: .routine("routine-scout-logs")))
+        XCTAssertEqual(
+            atlasScoutRoutine, .workspace(botId: DemoDataset.atlasId, chatId: "chat-atlas", page: nil))
     }
 
     func testABoardRequestExpires() {

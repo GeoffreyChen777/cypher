@@ -301,6 +301,9 @@ pub struct AppState {
     /// Every bot record: plans, notes, routines, tasks, activity, approvals
     /// and the network (the Botboard's cards).
     pub bot_records: cypher_proto::BotRecords,
+    /// First `WatchBotRecords` frame has landed: baseline-seeded consumers
+    /// (Desktop notifications) wait for this so boot hydration never floods.
+    pub bot_records_synced: bool,
     /// Permission levels picked on plans still to approve, by work id,
     /// until Approve confirms one ([`crate::plan_level`]); the card and
     /// the plan's page share them.
@@ -596,6 +599,7 @@ impl AppState {
             chats_synced: false,
             spaces_synced: false,
             bots_synced: false,
+            bot_records_synced: false,
             chats_generation: 0,
             scope: ProjectScope::default(),
             transcript_watches: true,
@@ -637,6 +641,7 @@ impl AppState {
         seed.bots = m.bots.clone();
         seed.bot_records = m.bot_records.clone();
         seed.bots_synced = m.bots_synced;
+        seed.bot_records_synced = m.bot_records_synced;
         seed.encryption = m.encryption.clone();
         seed.device_keys_put_off = m.device_keys_put_off.clone();
         seed.chats_synced = m.chats_synced;
@@ -766,6 +771,7 @@ impl AppState {
             chats_synced,
             spaces_synced,
             bots_synced,
+            bot_records_synced,
             scope,
         );
         // Only a chats frame judges the selection (see `chats_generation`);
@@ -861,6 +867,11 @@ impl AppState {
 
     pub fn project_scope(&self) -> &ProjectScope {
         &self.scope
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_project_scope_for_test(&mut self, scope: ProjectScope) {
+        self.scope = scope;
     }
 
     /// The project a project window is dedicated to (`None` in the main

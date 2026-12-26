@@ -419,6 +419,7 @@ impl Shell {
                             self.settings.sound_enabled,
                             self.settings.notifications_enabled,
                             self.settings.notifications_background_only,
+                            self.settings.standing_routine_notifications,
                             self.settings.dock_badge_enabled,
                             cx,
                         )
@@ -431,11 +432,13 @@ impl Shell {
                                 sound,
                                 desktop,
                                 background_only,
+                                standing_routines,
                                 dock_badge,
                             } = *event;
                             this.settings.sound_enabled = sound;
                             this.settings.notifications_enabled = desktop;
                             this.settings.notifications_background_only = background_only;
+                            this.settings.standing_routine_notifications = standing_routines;
                             this.settings.dock_badge_enabled = dock_badge;
                             this.sync_dock_badge(cx);
                             this.schedule_save(cx);

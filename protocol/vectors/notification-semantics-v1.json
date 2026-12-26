@@ -1,0 +1,2392 @@
+{
+  "about": "Unified notification semantics (Phase 1): event and source classification, projectName sanitization, APNs lock-screen copy, and settings/routine gating (docs/design/notifications.md). Consumed by Rust (crates/proto), Edge TypeScript (Step 2), and iOS Swift (Step 4).",
+  "version": 1,
+  "constants": {
+    "shortRunMs": 30000,
+    "projectNameMaxChars": 64,
+    "titleSeparator": " · ",
+    "goalAskPrefix": "goal:"
+  },
+  "eventKinds": [
+    {
+      "eventKind": "permission_warning",
+      "legacyKind": "input",
+      "label": "High-risk approval needed"
+    },
+    {
+      "eventKind": "permission_command",
+      "legacyKind": "input",
+      "label": "Command approval needed"
+    },
+    {
+      "eventKind": "permission_access",
+      "legacyKind": "input",
+      "label": "File access approval needed"
+    },
+    {
+      "eventKind": "permission_network",
+      "legacyKind": "input",
+      "label": "Network approval needed"
+    },
+    {
+      "eventKind": "permission_tool",
+      "legacyKind": "input",
+      "label": "Tool approval needed"
+    },
+    {
+      "eventKind": "question",
+      "legacyKind": "input",
+      "label": "Question waiting"
+    },
+    {
+      "eventKind": "goal_blocked",
+      "legacyKind": "input",
+      "label": "Goal blocked"
+    },
+    {
+      "eventKind": "plan_proposed",
+      "legacyKind": "input",
+      "label": "Plan awaiting approval"
+    },
+    {
+      "eventKind": "bot_approval",
+      "legacyKind": "input",
+      "label": "Workspace approval needed"
+    },
+    {
+      "eventKind": "peer_review",
+      "legacyKind": "input",
+      "label": "Peer reply ready for review"
+    },
+    {
+      "eventKind": "session_completed",
+      "legacyKind": "completed",
+      "label": "Session finished"
+    },
+    {
+      "eventKind": "session_failed",
+      "legacyKind": "failed",
+      "label": "Session failed"
+    },
+    {
+      "eventKind": "subagent_completed",
+      "legacyKind": "completed",
+      "label": "Subagent finished"
+    },
+    {
+      "eventKind": "subagent_failed",
+      "legacyKind": "failed",
+      "label": "Subagent failed"
+    },
+    {
+      "eventKind": "topic_replied",
+      "legacyKind": "completed",
+      "label": "Workspace replied"
+    },
+    {
+      "eventKind": "topic_failed",
+      "legacyKind": "failed",
+      "label": "Workspace reply failed"
+    },
+    {
+      "eventKind": "plan_completed",
+      "legacyKind": "completed",
+      "label": "Plan completed"
+    },
+    {
+      "eventKind": "plan_failed",
+      "legacyKind": "failed",
+      "label": "Plan failed"
+    },
+    {
+      "eventKind": "plan_stopped",
+      "legacyKind": "completed",
+      "label": "Plan stopped"
+    },
+    {
+      "eventKind": "reminder",
+      "legacyKind": "completed",
+      "label": "Reminder"
+    },
+    {
+      "eventKind": "routine_completed",
+      "legacyKind": "completed",
+      "label": "Routine finished"
+    },
+    {
+      "eventKind": "routine_failed",
+      "legacyKind": "failed",
+      "label": "Routine failed"
+    }
+  ],
+  "sourceKinds": [
+    "session",
+    "topic",
+    "plan",
+    "routine",
+    "subagent"
+  ],
+  "itemKinds": [
+    "plan",
+    "approval",
+    "review",
+    "asking",
+    "routine"
+  ],
+  "classification": [
+    {
+      "name": "session escalate permission with warning tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-1",
+          "permission": "escalate",
+          "tone": "warning",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session access permission with warning tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-2",
+          "permission": "access",
+          "tone": "warning",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session network permission with warning tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-3",
+          "permission": "network",
+          "tone": "warning",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session tool permission with warning tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-4",
+          "permission": "tool",
+          "tone": "warning",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session escalate permission with neutral tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-5",
+          "permission": "escalate",
+          "tone": "neutral",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_command",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session escalate permission with omitted tone defaults to neutral",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-6",
+          "permission": "escalate",
+          "tone": null,
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_command",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session access permission with neutral tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-7",
+          "permission": "access",
+          "tone": "neutral",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_access",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session network permission with neutral tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-8",
+          "permission": "network",
+          "tone": "neutral",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_network",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session tool permission with neutral tone",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-9",
+          "permission": "tool",
+          "tone": "neutral",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_tool",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session plain question",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-10",
+          "permission": null,
+          "tone": null,
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "question",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session legacy awaitingInput with no ask metadata",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "question",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "warning tone without permission stays plain question",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-11",
+          "permission": null,
+          "tone": "warning",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "question",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session blocked goal via goal: prefix alone (E2E stand-in)",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "goal:g-1",
+          "permission": null,
+          "tone": null,
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "goal_blocked",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "session blocked goal via hasGoal present",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "custom-id",
+          "permission": null,
+          "tone": null,
+          "fromChatId": null,
+          "hasGoal": true
+        }
+      },
+      "expect": {
+        "eventKind": "goal_blocked",
+        "sourceKind": "session",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "direct subagent child chat asking command permission",
+      "input": {
+        "trigger": "session",
+        "chatRole": "subagent",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-sub-1",
+          "permission": "escalate",
+          "tone": "neutral",
+          "fromChatId": "chat-sub-1",
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_command",
+        "sourceKind": "subagent",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "mirrored subagent warning ask on root project session",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-sub-2",
+          "permission": "escalate",
+          "tone": "warning",
+          "fromChatId": "chat-sub-2",
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_warning",
+        "sourceKind": "subagent",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "mirrored subagent question on workspace topic",
+      "input": {
+        "trigger": "session",
+        "chatRole": "topic",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-sub-3",
+          "permission": null,
+          "tone": null,
+          "fromChatId": "chat-sub-3",
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "question",
+        "sourceKind": "subagent",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "workspace topic direct question",
+      "input": {
+        "trigger": "session",
+        "chatRole": "topic",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-topic-1",
+          "permission": null,
+          "tone": null,
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "question",
+        "sourceKind": "topic",
+        "legacyKind": "input",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "workspace plan thread asking file access permission",
+      "input": {
+        "trigger": "session",
+        "chatRole": "plan",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-plan-1",
+          "permission": "access",
+          "tone": "neutral",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_access",
+        "sourceKind": "plan",
+        "legacyKind": "input",
+        "itemKind": "asking"
+      }
+    },
+    {
+      "name": "workspace plan session mirroring subagent warning keeps plan source",
+      "input": {
+        "trigger": "session",
+        "chatRole": "plan",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-plan-2",
+          "permission": "escalate",
+          "tone": "warning",
+          "fromChatId": "chat-sub-4",
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_warning",
+        "sourceKind": "plan",
+        "legacyKind": "input",
+        "itemKind": "asking"
+      }
+    },
+    {
+      "name": "workspace routine thread asking network permission",
+      "input": {
+        "trigger": "session",
+        "chatRole": "routine",
+        "outcome": "input",
+        "ask": {
+          "requestId": "req-routine-1",
+          "permission": "network",
+          "tone": "neutral",
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "permission_network",
+        "sourceKind": "routine",
+        "legacyKind": "input",
+        "itemKind": "asking"
+      }
+    },
+    {
+      "name": "workspace routine thread blocked goal",
+      "input": {
+        "trigger": "session",
+        "chatRole": "routine",
+        "outcome": "input",
+        "ask": {
+          "requestId": "goal:g-routine",
+          "permission": null,
+          "tone": null,
+          "fromChatId": null,
+          "hasGoal": false
+        }
+      },
+      "expect": {
+        "eventKind": "goal_blocked",
+        "sourceKind": "routine",
+        "legacyKind": "input",
+        "itemKind": "asking"
+      }
+    },
+    {
+      "name": "project session completed",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "completed",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "legacyKind": "completed",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "project session failed",
+      "input": {
+        "trigger": "session",
+        "chatRole": "session",
+        "outcome": "failed",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "session_failed",
+        "sourceKind": "session",
+        "legacyKind": "failed",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "subagent completed",
+      "input": {
+        "trigger": "session",
+        "chatRole": "subagent",
+        "outcome": "completed",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "subagent_completed",
+        "sourceKind": "subagent",
+        "legacyKind": "completed",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "subagent failed",
+      "input": {
+        "trigger": "session",
+        "chatRole": "subagent",
+        "outcome": "failed",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "subagent_failed",
+        "sourceKind": "subagent",
+        "legacyKind": "failed",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "workspace topic replied",
+      "input": {
+        "trigger": "session",
+        "chatRole": "topic",
+        "outcome": "completed",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "topic_replied",
+        "sourceKind": "topic",
+        "legacyKind": "completed",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "workspace topic failed",
+      "input": {
+        "trigger": "session",
+        "chatRole": "topic",
+        "outcome": "failed",
+        "ask": null
+      },
+      "expect": {
+        "eventKind": "topic_failed",
+        "sourceKind": "topic",
+        "legacyKind": "failed",
+        "itemKind": null
+      }
+    },
+    {
+      "name": "workspace plan proposed",
+      "input": {
+        "trigger": "plan",
+        "workState": "proposed"
+      },
+      "expect": {
+        "eventKind": "plan_proposed",
+        "sourceKind": "plan",
+        "legacyKind": "input",
+        "itemKind": "plan"
+      }
+    },
+    {
+      "name": "workspace plan completed",
+      "input": {
+        "trigger": "plan",
+        "workState": "done"
+      },
+      "expect": {
+        "eventKind": "plan_completed",
+        "sourceKind": "plan",
+        "legacyKind": "completed",
+        "itemKind": "plan"
+      }
+    },
+    {
+      "name": "workspace plan failed",
+      "input": {
+        "trigger": "plan",
+        "workState": "failed"
+      },
+      "expect": {
+        "eventKind": "plan_failed",
+        "sourceKind": "plan",
+        "legacyKind": "failed",
+        "itemKind": "plan"
+      }
+    },
+    {
+      "name": "workspace plan stopped",
+      "input": {
+        "trigger": "plan",
+        "workState": "stopped"
+      },
+      "expect": {
+        "eventKind": "plan_stopped",
+        "sourceKind": "plan",
+        "legacyKind": "completed",
+        "itemKind": "plan"
+      }
+    },
+    {
+      "name": "workspace approval from topic",
+      "input": {
+        "trigger": "approval",
+        "hasWorkId": false,
+        "fromRoutine": false
+      },
+      "expect": {
+        "eventKind": "bot_approval",
+        "sourceKind": "topic",
+        "legacyKind": "input",
+        "itemKind": "approval"
+      }
+    },
+    {
+      "name": "workspace approval from plan",
+      "input": {
+        "trigger": "approval",
+        "hasWorkId": true,
+        "fromRoutine": false
+      },
+      "expect": {
+        "eventKind": "bot_approval",
+        "sourceKind": "plan",
+        "legacyKind": "input",
+        "itemKind": "approval"
+      }
+    },
+    {
+      "name": "workspace approval from routine",
+      "input": {
+        "trigger": "approval",
+        "hasWorkId": false,
+        "fromRoutine": true
+      },
+      "expect": {
+        "eventKind": "bot_approval",
+        "sourceKind": "routine",
+        "legacyKind": "input",
+        "itemKind": "approval"
+      }
+    },
+    {
+      "name": "workspace peer exchange awaiting review",
+      "input": {
+        "trigger": "review"
+      },
+      "expect": {
+        "eventKind": "peer_review",
+        "sourceKind": "topic",
+        "legacyKind": "input",
+        "itemKind": "review"
+      }
+    },
+    {
+      "name": "once reminder completed",
+      "input": {
+        "trigger": "routine",
+        "scheduleKind": "once",
+        "outcome": "done"
+      },
+      "expect": {
+        "eventKind": "reminder",
+        "sourceKind": "routine",
+        "legacyKind": "completed",
+        "itemKind": "routine"
+      }
+    },
+    {
+      "name": "once reminder failed reports routine_failed",
+      "input": {
+        "trigger": "routine",
+        "scheduleKind": "once",
+        "outcome": "failed"
+      },
+      "expect": {
+        "eventKind": "routine_failed",
+        "sourceKind": "routine",
+        "legacyKind": "failed",
+        "itemKind": "routine"
+      }
+    },
+    {
+      "name": "daily routine completed",
+      "input": {
+        "trigger": "routine",
+        "scheduleKind": "daily",
+        "outcome": "done"
+      },
+      "expect": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "legacyKind": "completed",
+        "itemKind": "routine"
+      }
+    },
+    {
+      "name": "interval routine completed",
+      "input": {
+        "trigger": "routine",
+        "scheduleKind": "interval",
+        "outcome": "done"
+      },
+      "expect": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "legacyKind": "completed",
+        "itemKind": "routine"
+      }
+    },
+    {
+      "name": "manual routine completed",
+      "input": {
+        "trigger": "routine",
+        "scheduleKind": "manual",
+        "outcome": "done"
+      },
+      "expect": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "legacyKind": "completed",
+        "itemKind": "routine"
+      }
+    },
+    {
+      "name": "daily routine failed",
+      "input": {
+        "trigger": "routine",
+        "scheduleKind": "daily",
+        "outcome": "failed"
+      },
+      "expect": {
+        "eventKind": "routine_failed",
+        "sourceKind": "routine",
+        "legacyKind": "failed",
+        "itemKind": "routine"
+      }
+    }
+  ],
+  "projectNameSanitization": [
+    {
+      "name": "plain project name",
+      "raw": "cypher",
+      "workspace": false,
+      "expect": "cypher"
+    },
+    {
+      "name": "trims and flattens ascii whitespace and newlines",
+      "raw": "  my\tproject\r\nname   here  ",
+      "workspace": false,
+      "expect": "my project name here"
+    },
+    {
+      "name": "flattens unicode whitespace including NEL and ideographic space",
+      "raw": "my\u00a0project\u3000repo\u0085two",
+      "workspace": false,
+      "expect": "my project repo two"
+    },
+    {
+      "name": "strips C0 and C1 control characters",
+      "raw": "a\u0000b\u0007c\u001bd\u007fe\u0080f\u009fg",
+      "workspace": false,
+      "expect": "abcdefg"
+    },
+    {
+      "name": "collapses whitespace split by stripped control character",
+      "raw": "foo \u0000 bar",
+      "workspace": false,
+      "expect": "foo bar"
+    },
+    {
+      "name": "omits null",
+      "raw": null,
+      "workspace": false,
+      "expect": null
+    },
+    {
+      "name": "omits empty string",
+      "raw": "",
+      "workspace": false,
+      "expect": null
+    },
+    {
+      "name": "omits whitespace-only string",
+      "raw": "   \t\r\n  ",
+      "workspace": false,
+      "expect": null
+    },
+    {
+      "name": "omits control-only string",
+      "raw": "\u0000\u0007\u001f\u007f\u0090",
+      "workspace": false,
+      "expect": null
+    },
+    {
+      "name": "always omits for workspace notices",
+      "raw": "Release Desk",
+      "workspace": true,
+      "expect": null
+    },
+    {
+      "name": "keeps exact 64 ASCII scalars unchanged",
+      "raw": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01",
+      "workspace": false,
+      "expect": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01"
+    },
+    {
+      "name": "caps 65 ASCII scalars at 63 plus ellipsis",
+      "raw": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012",
+      "workspace": false,
+      "expect": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0…"
+    },
+    {
+      "name": "trims trailing space before ellipsis when cap lands on whitespace",
+      "raw": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ xy",
+      "workspace": false,
+      "expect": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ…"
+    },
+    {
+      "name": "keeps exact 64 CJK scalars unchanged",
+      "raw": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十甲乙丙丁",
+      "workspace": false,
+      "expect": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十甲乙丙丁"
+    },
+    {
+      "name": "caps 65 CJK scalars at 63 plus ellipsis",
+      "raw": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十甲乙丙丁戊",
+      "workspace": false,
+      "expect": "一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十甲乙丙…"
+    },
+    {
+      "name": "counts supplementary-plane emoji as single Unicode scalars",
+      "raw": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀",
+      "workspace": false,
+      "expect": "🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀"
+    }
+  ],
+  "apnsAlert": [
+    {
+      "name": "project session high-risk permission with projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · High-risk approval needed",
+        "body": "A session is waiting for your approval.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "project session command permission with sanitized projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_command",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "  native\n\tmllm\u0007  "
+      },
+      "expect": {
+        "title": "native mllm · Command approval needed",
+        "body": "A session is waiting for your approval.",
+        "projectName": "native mllm"
+      }
+    },
+    {
+      "name": "project session file access permission without projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_access",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": null
+      },
+      "expect": {
+        "title": "File access approval needed",
+        "body": "A session is waiting for your approval.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "project session network permission with empty projectName omitted",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_network",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "  \n\u0000 "
+      },
+      "expect": {
+        "title": "Network approval needed",
+        "body": "A session is waiting for your approval.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "project session tool permission",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_tool",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Tool approval needed",
+        "body": "A session is waiting for your approval.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "project session question",
+      "input": {
+        "kind": "input",
+        "eventKind": "question",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Question waiting",
+        "body": "A session has a question for you.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "project session goal blocked",
+      "input": {
+        "kind": "input",
+        "eventKind": "goal_blocked",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Goal blocked",
+        "body": "A session goal needs your help to continue.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "project subagent command permission includes projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_command",
+        "sourceKind": "subagent",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Command approval needed",
+        "body": "A subagent is waiting for your approval.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "workspace subagent question omits projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "question",
+        "sourceKind": "subagent",
+        "workspace": true,
+        "projectName": "Sealed Workspace"
+      },
+      "expect": {
+        "title": "Question waiting",
+        "body": "A subagent has a question for you.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "subagent goal blocked",
+      "input": {
+        "kind": "input",
+        "eventKind": "goal_blocked",
+        "sourceKind": "subagent",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Goal blocked",
+        "body": "A subagent goal needs your help to continue.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "workspace topic permission omits projectName even if supplied",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_warning",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": "Secret Workspace"
+      },
+      "expect": {
+        "title": "High-risk approval needed",
+        "body": "A workspace topic is waiting for your approval.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace topic question",
+      "input": {
+        "kind": "input",
+        "eventKind": "question",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Question waiting",
+        "body": "A workspace topic has a question for you.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace topic goal blocked",
+      "input": {
+        "kind": "input",
+        "eventKind": "goal_blocked",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Goal blocked",
+        "body": "A workspace goal needs your help to continue.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace plan permission omits projectName even when workspace flag is false",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_access",
+        "sourceKind": "plan",
+        "workspace": false,
+        "projectName": "Should Not Leak"
+      },
+      "expect": {
+        "title": "File access approval needed",
+        "body": "A workspace plan is waiting for your approval.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace plan question",
+      "input": {
+        "kind": "input",
+        "eventKind": "question",
+        "sourceKind": "plan",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Question waiting",
+        "body": "A workspace plan has a question for you.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace plan goal blocked",
+      "input": {
+        "kind": "input",
+        "eventKind": "goal_blocked",
+        "sourceKind": "plan",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Goal blocked",
+        "body": "A plan goal needs your help to continue.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace routine permission",
+      "input": {
+        "kind": "input",
+        "eventKind": "permission_network",
+        "sourceKind": "routine",
+        "workspace": true,
+        "projectName": "Should Not Leak"
+      },
+      "expect": {
+        "title": "Network approval needed",
+        "body": "A workspace routine is waiting for your approval.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace routine question",
+      "input": {
+        "kind": "input",
+        "eventKind": "question",
+        "sourceKind": "routine",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Question waiting",
+        "body": "A workspace routine has a question for you.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "workspace routine goal blocked",
+      "input": {
+        "kind": "input",
+        "eventKind": "goal_blocked",
+        "sourceKind": "routine",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Goal blocked",
+        "body": "A routine goal needs your help to continue.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "plan proposed omits projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "plan_proposed",
+        "sourceKind": "plan",
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Plan awaiting approval",
+        "body": "Open Cypher to review the proposed plan.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "bot approval omits projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "bot_approval",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Workspace approval needed",
+        "body": "Open Cypher to review the approval request.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "peer review omits projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": "peer_review",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Peer reply ready for review",
+        "body": "Open Cypher to review the drafted peer reply.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "session completed with projectName",
+      "input": {
+        "kind": "completed",
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Session finished",
+        "body": "Open Cypher to view the session.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "session failed with long projectName capped",
+      "input": {
+        "kind": "failed",
+        "eventKind": "session_failed",
+        "sourceKind": "session",
+        "workspace": false,
+        "projectName": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ012"
+      },
+      "expect": {
+        "title": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0… · Session failed",
+        "body": "Open Cypher to view the session.",
+        "projectName": "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0…"
+      }
+    },
+    {
+      "name": "subagent completed with projectName",
+      "input": {
+        "kind": "completed",
+        "eventKind": "subagent_completed",
+        "sourceKind": "subagent",
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Subagent finished",
+        "body": "Open Cypher to view the subagent.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "subagent failed without projectName",
+      "input": {
+        "kind": "failed",
+        "eventKind": "subagent_failed",
+        "sourceKind": "subagent",
+        "workspace": false,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Subagent failed",
+        "body": "Open Cypher to view the subagent.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "topic replied omits projectName",
+      "input": {
+        "kind": "completed",
+        "eventKind": "topic_replied",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Workspace replied",
+        "body": "Open Cypher to view the workspace.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "topic failed omits projectName",
+      "input": {
+        "kind": "failed",
+        "eventKind": "topic_failed",
+        "sourceKind": "topic",
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Workspace reply failed",
+        "body": "Open Cypher to view the workspace.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "plan completed",
+      "input": {
+        "kind": "completed",
+        "eventKind": "plan_completed",
+        "sourceKind": "plan",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Plan completed",
+        "body": "Open Cypher to view the plan.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "plan failed",
+      "input": {
+        "kind": "failed",
+        "eventKind": "plan_failed",
+        "sourceKind": "plan",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Plan failed",
+        "body": "Open Cypher to view the plan.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "plan stopped",
+      "input": {
+        "kind": "completed",
+        "eventKind": "plan_stopped",
+        "sourceKind": "plan",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Plan stopped",
+        "body": "Open Cypher to view the plan.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "once reminder",
+      "input": {
+        "kind": "completed",
+        "eventKind": "reminder",
+        "sourceKind": "routine",
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Reminder",
+        "body": "Open Cypher to view your reminder.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "routine completed",
+      "input": {
+        "kind": "completed",
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Routine finished",
+        "body": "Open Cypher to view the routine.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "routine failed",
+      "input": {
+        "kind": "failed",
+        "eventKind": "routine_failed",
+        "sourceKind": "routine",
+        "workspace": true,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Routine failed",
+        "body": "Open Cypher to view the routine.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "legacy fallback session completed without projectName",
+      "input": {
+        "kind": "completed",
+        "eventKind": null,
+        "sourceKind": null,
+        "workspace": false,
+        "projectName": null
+      },
+      "expect": {
+        "title": "Task completed",
+        "body": "Open Cypher to view the session.",
+        "projectName": null
+      }
+    },
+    {
+      "name": "legacy fallback session input with projectName",
+      "input": {
+        "kind": "input",
+        "eventKind": null,
+        "sourceKind": null,
+        "workspace": false,
+        "projectName": "cypher"
+      },
+      "expect": {
+        "title": "cypher · Your input is needed",
+        "body": "Open Cypher to view the session.",
+        "projectName": "cypher"
+      }
+    },
+    {
+      "name": "legacy fallback workspace failed omits projectName",
+      "input": {
+        "kind": "failed",
+        "eventKind": null,
+        "sourceKind": null,
+        "workspace": true,
+        "projectName": "Secret Bot"
+      },
+      "expect": {
+        "title": "Task failed",
+        "body": "Open Cypher to view the workspace.",
+        "projectName": null
+      }
+    }
+  ],
+  "gating": [
+    {
+      "name": "once reminder exempt from SHORT_RUN_MS under defaults",
+      "input": {
+        "eventKind": "reminder",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 1500,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "once reminder notifies even when completed and standingRoutines are false",
+      "input": {
+        "eventKind": "reminder",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 800,
+        "settings": {
+          "completed": false,
+          "failed": false,
+          "input": false,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "once reminder suppressed when workspace is muted",
+      "input": {
+        "eventKind": "reminder",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 1500,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": true,
+          "standingRoutines": true,
+          "mutedProjects": [
+            "bot-1"
+          ]
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "muted"
+      }
+    },
+    {
+      "name": "standing workspace routine completion is silent by default",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "standing_routines_disabled"
+      }
+    },
+    {
+      "name": "standing workspace routine completion notifies when opted in",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "standing workspace routine opt-in works even when completed is false",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 45000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "standing workspace routine completion respects SHORT_RUN_MS when duration known",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 10000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "short_run"
+      }
+    },
+    {
+      "name": "standing workspace routine completion allowed when duration unknown",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": null,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "standing workspace routine completion suppressed when workspace muted",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": [
+            "bot-1"
+          ]
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "muted"
+      }
+    },
+    {
+      "name": "topic-scoped routine completion notifies under completed toggle",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "topic-scoped routine completion gated off when completed is false",
+      "input": {
+        "eventKind": "routine_completed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 45000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "standing routine failure notifies even when standingRoutines is false and run was short",
+      "input": {
+        "eventKind": "routine_failed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": true,
+        "durationMs": 2000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "routine failure dropped when failed is false",
+      "input": {
+        "eventKind": "routine_failed",
+        "sourceKind": "routine",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 2000,
+        "settings": {
+          "completed": true,
+          "failed": false,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "session completion under SHORT_RUN_MS is dropped",
+      "input": {
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 29999,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "short_run"
+      }
+    },
+    {
+      "name": "session completion at exact SHORT_RUN_MS boundary is allowed",
+      "input": {
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 30000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "session completion with unknown duration is allowed",
+      "input": {
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": null,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "session completion dropped when completed is false",
+      "input": {
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 60000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "session completion dropped when project muted",
+      "input": {
+        "eventKind": "session_completed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 60000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": [
+            "space-1"
+          ]
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "muted"
+      }
+    },
+    {
+      "name": "session failure ignores SHORT_RUN_MS",
+      "input": {
+        "eventKind": "session_failed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 1000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "session failure dropped when failed is false",
+      "input": {
+        "eventKind": "session_failed",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 60000,
+        "settings": {
+          "completed": true,
+          "failed": false,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "subagent completed dropped when subagents is false",
+      "input": {
+        "eventKind": "subagent_completed",
+        "sourceKind": "subagent",
+        "projectId": "space-1",
+        "child": true,
+        "standingRoutine": false,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "subagents_disabled"
+      }
+    },
+    {
+      "name": "subagent completed allowed when completed and subagents are true",
+      "input": {
+        "eventKind": "subagent_completed",
+        "sourceKind": "subagent",
+        "projectId": "space-1",
+        "child": true,
+        "standingRoutine": false,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": true,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "subagent completed dropped when completed is false even if subagents is true",
+      "input": {
+        "eventKind": "subagent_completed",
+        "sourceKind": "subagent",
+        "projectId": "space-1",
+        "child": true,
+        "standingRoutine": false,
+        "durationMs": 45000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": true,
+          "subagents": true,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "subagent failed dropped when subagents is false",
+      "input": {
+        "eventKind": "subagent_failed",
+        "sourceKind": "subagent",
+        "projectId": "space-1",
+        "child": true,
+        "standingRoutine": false,
+        "durationMs": 5000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "subagents_disabled"
+      }
+    },
+    {
+      "name": "subagent failed allowed when failed and subagents are true",
+      "input": {
+        "eventKind": "subagent_failed",
+        "sourceKind": "subagent",
+        "projectId": "space-1",
+        "child": true,
+        "standingRoutine": false,
+        "durationMs": 5000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": true,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "subagent action-required still notifies when subagents is false",
+      "input": {
+        "eventKind": "permission_command",
+        "sourceKind": "subagent",
+        "projectId": "space-1",
+        "child": true,
+        "standingRoutine": false,
+        "durationMs": 2000,
+        "settings": {
+          "completed": false,
+          "failed": false,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "action-required high-risk permission allowed when input is true",
+      "input": {
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 1000,
+        "settings": {
+          "completed": false,
+          "failed": false,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "action-required dropped when input is false",
+      "input": {
+        "eventKind": "permission_warning",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 1000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": false,
+          "subagents": true,
+          "standingRoutines": true,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "action-required dropped when project is muted",
+      "input": {
+        "eventKind": "goal_blocked",
+        "sourceKind": "session",
+        "projectId": "space-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 1000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": true,
+          "standingRoutines": true,
+          "mutedProjects": [
+            "space-1"
+          ]
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "muted"
+      }
+    },
+    {
+      "name": "plan proposed allowed when input is true",
+      "input": {
+        "eventKind": "plan_proposed",
+        "sourceKind": "plan",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": null,
+        "settings": {
+          "completed": false,
+          "failed": false,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "plan proposed dropped when workspace is muted",
+      "input": {
+        "eventKind": "plan_proposed",
+        "sourceKind": "plan",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": null,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": true,
+          "standingRoutines": true,
+          "mutedProjects": [
+            "bot-1"
+          ]
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "muted"
+      }
+    },
+    {
+      "name": "plan completed allowed under completed toggle",
+      "input": {
+        "eventKind": "plan_completed",
+        "sourceKind": "plan",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 120000,
+        "settings": {
+          "completed": true,
+          "failed": false,
+          "input": false,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "plan stopped gated by completed toggle",
+      "input": {
+        "eventKind": "plan_stopped",
+        "sourceKind": "plan",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 120000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "category_disabled"
+      }
+    },
+    {
+      "name": "plan failed allowed under failed toggle",
+      "input": {
+        "eventKind": "plan_failed",
+        "sourceKind": "plan",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 4000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": false,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "topic replied skipped when short run",
+      "input": {
+        "eventKind": "topic_replied",
+        "sourceKind": "topic",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 12000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": false,
+        "reason": "short_run"
+      }
+    },
+    {
+      "name": "topic replied allowed at or above SHORT_RUN_MS",
+      "input": {
+        "eventKind": "topic_replied",
+        "sourceKind": "topic",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 45000,
+        "settings": {
+          "completed": true,
+          "failed": true,
+          "input": true,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    },
+    {
+      "name": "topic failed allowed under failed toggle",
+      "input": {
+        "eventKind": "topic_failed",
+        "sourceKind": "topic",
+        "projectId": "bot-1",
+        "child": false,
+        "standingRoutine": false,
+        "durationMs": 2000,
+        "settings": {
+          "completed": false,
+          "failed": true,
+          "input": false,
+          "subagents": false,
+          "standingRoutines": false,
+          "mutedProjects": []
+        }
+      },
+      "expect": {
+        "allow": true,
+        "reason": null
+      }
+    }
+  ]
+}

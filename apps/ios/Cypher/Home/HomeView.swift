@@ -77,22 +77,29 @@ struct HomeView: View {
     /// Defers search focus until a slide-over sidebar drawer finishes mounting.
     @State private var pendingSearchFocus = false
 
-    /// Registry rows a pending notification may be waiting on: the chat and
-    /// its project id, and each workspace and its chat, so a late-hydrating
-    /// row re-triggers the attempt.
+    /// Registry rows a pending notification may be waiting on: chats,
+    /// workspaces, and whole-doc topic segments, so late-hydrating rows
+    /// re-trigger the navigation attempt.
     private var chatsKey: String {
-        model.allChats.map { "\($0.id):\($0.spaceId ?? "")" }.joined()
+        model.allChats.map { "\($0.id):\($0.spaceId ?? ""):\($0.archived ? 1 : 0)" }.joined()
             + model.bots.map { "|\($0.id):\($0.chatId)" }.joined()
+            + model.botRecords.segments.map { "#\($0.botId):\($0.chatId):\($0.state.rawValue)" }.joined()
     }
 
     /// The chat the top of the stack shows, reported as viewed: a session,
-    /// or a workspace's own chat (whose notices are read there too).
+    /// or a workspace's currently focused open topic chat.
     private func viewedChat(_ route: Route?) -> String? {
         switch route {
         case .chat(let id): id
-        case .bot(let id): model.bot(id: id)?.chatId
+        case .bot(let id): model.bot(id: id).map { model.focusedTopicChatId(for: $0) }
         default: nil
         }
+    }
+
+    /// The live chat currently shown on screen (follows parallel-topic switches
+    /// inside an open workspace as well as stack pushes/pops).
+    private var activeViewedChat: String? {
+        viewedChat(path.last)
     }
 
     private var botsKey: String {
@@ -594,7 +601,10 @@ struct HomeView: View {
         withSheets
             .onChange(of: path) { _, route in
                 lastPathChangeAt = Date().timeIntervalSinceReferenceDate
-                model.notifications.viewing(viewedChat(route.last))
+                let current = viewedChat(route.last)
+                if model.notifications.currentChat != current {
+                    model.notifications.viewing(current)
+                }
                 switch route.first {
                 case .bot(let id):
                     lastWorkspaceId = id
@@ -602,6 +612,11 @@ struct HomeView: View {
                     lastSessionRoute = route.first
                 default:
                     break
+                }
+            }
+            .onChange(of: activeViewedChat) { _, chatId in
+                if model.notifications.currentChat != chatId {
+                    model.notifications.viewing(chatId)
                 }
             }
             // Each list starts from its own top, unsearched; entering Workspace
@@ -939,6 +954,12 @@ struct HomeView: View {
             if let target = model.data?.notificationTarget(pending) {
                 let route = SessionNavigation.openingNotification(route: target.route, in: path, split: isTablet)
                 model.notifications.pendingNavigation = nil
+                if case .workspace(let botId, let chatId, _) = target,
+                    let bot = model.bot(id: botId),
+                    model.focusedTopicChatId(for: bot) != chatId
+                {
+                    model.selectWorkspaceTopic(botId: botId, chatId: chatId)
+                }
                 if isTablet {
                     switch target.route {
                     case .bot(let botId):

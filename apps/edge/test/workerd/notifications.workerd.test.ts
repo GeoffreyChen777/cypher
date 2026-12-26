@@ -2,7 +2,16 @@ import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
 import { Notifications } from "../../src/notifications/notifications";
 import { PushDevice } from "../../src/notifications/push-device";
-import { ACTIVITY_LEASE_MS, defaultNotificationSettings } from "../../src/notifications/notifications-model";
+import {
+  ACTIVITY_LEASE_MS,
+  NOTIFICATION_EVENT_KINDS,
+  defaultNotificationSettings,
+  formatApnsAlert,
+  type NoticeKind,
+  type NotificationEventKind,
+  type NotificationSourceKind
+} from "../../src/notifications/notifications-model";
+import type { PushMessage } from "../../src/notifications/apns";
 import type { Row } from "../../src/registry/registry-core";
 import { AUTH_USER_HEADER, type Env } from "../../src/env";
 import { RegistryRoom } from "../../src/registry/registry-room";
@@ -411,6 +420,259 @@ describe("notification outbox on real Durable Object SQLite", () => {
       }) }), "event");
       expect(done.status).toBe(200);
       expect(service.nextDue()).toBeDefined();
+    });
+  });
+
+  it("normalizes legacy settings omitting standingRoutines on both PUT and stored SQLite GET", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("notifications-settings-compat"));
+    await runInDurableObject(stub, async (_, state) => {
+      const rows = new Map<string, Row>();
+      const service = new Notifications(state, recordingPushEnv([]), (kind, id) => rows.get(`${kind}/${id}`), () => {});
+      // Pre-Phase-1 stored settings without standingRoutines.
+      state.storage.sql.exec("INSERT INTO notify_kv(key,value) VALUES('settings',?)",
+        JSON.stringify({ mode: "always", completed: true, failed: false, input: true, subagents: true, mutedProjects: ["p1"] }));
+      const getRes = await service.fetch(new Request("https://test", { method: "GET" }), "settings");
+      expect(getRes.status).toBe(200);
+      expect((await getRes.json() as { settings: Record<string, unknown> }).settings).toEqual({
+        mode: "always", completed: true, failed: false, input: true, subagents: true,
+        standingRoutines: false, mutedProjects: ["p1"]
+      });
+      // Older iOS client PUT omitting standingRoutines.
+      const putRes = await service.fetch(new Request("https://test", {
+        method: "PUT",
+        body: JSON.stringify({ completed: true, failed: true, input: true, subagents: false, mutedProjects: [] })
+      }), "settings");
+      expect(putRes.status).toBe(200);
+      expect((await putRes.json() as { settings: Record<string, unknown> }).settings).toEqual(defaultNotificationSettings());
+      // Explicit standingRoutines: true persists cleanly.
+      const optIn = await service.fetch(new Request("https://test", {
+        method: "PUT",
+        body: JSON.stringify({ ...defaultNotificationSettings(), standingRoutines: true })
+      }), "settings");
+      expect(optIn.status).toBe(200);
+      expect((await optIn.json() as { settings: { standingRoutines: boolean } }).settings.standingRoutines).toBe(true);
+    });
+  });
+
+  it("produces all 22 Phase 1 eventKinds end-to-end with sanitized projectName and PushDevice acceptance", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("notifications-all-22-semantics"));
+    await runInDurableObject(stub, async (_, state) => {
+      let now = Date.now();
+      const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+      const rows = new Map<string, Row>();
+      const put = (r: Row) => { rows.set(`${r.kind}/${r.id}`, r); return r; };
+      put(row("spaces", "project", { name: "  cypher\tcore\u0007  ", deviceId: "host" }));
+      put(row("chats", "sess", { deviceId: "host", spaceId: "project" }));
+      put(row("chats", "sub", { deviceId: "host", spaceId: "project",
+        child: { parentChatId: "sess", parentRunId: "r", agent: "scout" } }));
+      put(row("bots", "ws", { id: "ws", chatId: "wschat", hostDeviceId: "host", name: "SecretBotName" }));
+      put(row("chats", "wschat", { id: "wschat", deviceId: "host", bot: { botId: "ws", origin: "owner" } }));
+
+      // Real PushDevice check for every emitted alert message.
+      const pushDeviceStub = env.TEST_LOG.get(env.TEST_LOG.idFromName("notifications-all-22-push-device"));
+      const delivered: (PushMessage & Record<string, unknown>)[] = [];
+      const service = new Notifications(state, {
+        ...APNS_TEST_ENV,
+        PUSH_DEVICES: {
+          idFromString: (id: string) => id,
+          get: () => ({
+            fetch: async (request: Request) => {
+              const payload = await request.json() as { message: PushMessage & Record<string, unknown> };
+              if (payload.message.kind !== "badge") delivered.push(payload.message);
+              return Response.json({ sent: true });
+            }
+          })
+        }
+      } as unknown as Env, (kind, id) => rows.get(`${kind}/${id}`), () => {});
+
+      state.storage.sql.exec("INSERT INTO notify_kv(key,value) VALUES('recipients',?)",
+        JSON.stringify([{ id: "b".repeat(64), lease: "lease", installationId: "phone", epoch: 1 }]));
+      for (const chatId of ["sess", "sub"]) {
+        state.storage.sql.exec("INSERT INTO notify_kv(key,value) VALUES(?,?)", `target:${chatId}`,
+          JSON.stringify({ clientId: "phone", platform: "ios", at: now }));
+      }
+      // Enable subagents and standingRoutines so all 22 eventKinds flow out.
+      await service.fetch(new Request("https://test", {
+        method: "PUT",
+        body: JSON.stringify({ ...defaultNotificationSettings(), subagents: true, standingRoutines: true })
+      }), "settings");
+
+      const postEvent = async (chatId: string, status: string, asking?: Record<string, unknown> | null, startedAt = now - 60_000) => {
+        now += 1_000;
+        const res = await service.fetch(new Request("https://test", {
+          method: "POST",
+          body: JSON.stringify({ chatId, deviceId: "host", status, startedAt, updatedAt: now, ...(asking === undefined ? {} : { asking }) })
+        }), "event");
+        expect(res.status).toBe(200);
+      };
+      const flush = async () => { now += 12_000; await service.flush(); };
+      const record = (kind: string, id: string, fields: Row["fields"]) => {
+        const before = rows.get(`${kind}/${id}`);
+        const after = put(row(kind, id, { ...(before?.fields ?? {}), ...fields }));
+        service.observe([{ before, after }], "host");
+      };
+
+      try {
+        // 1-7: permission_warning, permission_command, permission_access, permission_network, permission_tool, question, goal_blocked
+        await postEvent("sess", "working", null);
+        for (const [reqId, asking] of [
+          ["p1", { requestId: "p1", permission: "escalate", tone: "warning" }],
+          ["p2", { requestId: "p2", permission: "escalate", tone: "neutral" }],
+          ["p3", { requestId: "p3", permission: "access" }],
+          ["p4", { requestId: "p4", permission: "network" }],
+          ["p5", { requestId: "p5", permission: "tool" }],
+          ["q1", { requestId: "q1" }],
+          ["goal:g1", { requestId: "goal:g1" }]
+        ] as [string, Record<string, unknown>][]) {
+          await postEvent("sess", "awaitingInput", asking);
+          await flush();
+          expect(delivered.at(-1)?.projectName, reqId).toBe("cypher core");
+        }
+        // 8-9: session_completed, session_failed
+        await postEvent("sess", "working", null, now - 60_000);
+        await postEvent("sess", "idle", null, now - 60_000);
+        await flush();
+        await postEvent("sess", "working", null, now - 60_000);
+        await postEvent("sess", "errored", null, now - 60_000);
+        await flush();
+
+        // 10-11: subagent_completed, subagent_failed
+        await postEvent("sub", "working", null, now - 60_000);
+        await postEvent("sub", "idle", null, now - 60_000);
+        await flush();
+        await postEvent("sub", "working", null, now - 60_000);
+        await postEvent("sub", "errored", null, now - 60_000);
+        await flush();
+
+        // 12-13: topic_replied, topic_failed
+        await postEvent("wschat", "working", null, now - 60_000);
+        await postEvent("wschat", "idle", null, now - 60_000);
+        await flush();
+        await postEvent("wschat", "working", null, now - 60_000);
+        await postEvent("wschat", "errored", null, now - 60_000);
+        await flush();
+
+        // 14-17: plan_proposed, plan_completed, plan_failed, plan_stopped
+        record("botWork", "w-done", { id: "w-done", botId: "ws", chatId: "wschat", state: "proposed", createdAt: now });
+        await flush();
+        record("botWork", "w-done", { decision: { approve: true, at: now }, state: "running" });
+        record("botWork", "w-done", { state: "done", endedAt: now });
+        await flush();
+
+        put(row("botWork", "w-fail", { id: "w-fail", botId: "ws", chatId: "wschat", state: "running", createdAt: now }));
+        record("botWork", "w-fail", { state: "failed", endedAt: now });
+        await flush();
+
+        put(row("botWork", "w-stop", { id: "w-stop", botId: "ws", chatId: "wschat", state: "running", createdAt: now }));
+        record("botWork", "w-stop", { state: "stopped", endedAt: now });
+        await flush();
+
+        // 18-19: bot_approval, peer_review
+        record("botApprovals", "a1", { id: "a1", botId: "ws", threadChatId: "wschat", state: "pending", createdAt: now });
+        await flush();
+        record("botApprovals", "a1", { decision: { approve: true, at: now } });
+
+        record("botExchanges", "x1", { id: "x1", botId: "ws", connectionId: "c", direction: "incoming", state: "awaitingReview", askedAt: now });
+        await flush();
+        record("botExchanges", "x1", { review: { send: true, at: now } });
+
+        // 20-22: reminder, routine_completed, routine_failed
+        put(row("botRoutines", "r-once", { id: "r-once", botId: "ws", schedule: { kind: "once", at: "2026-12-27T09:00" } }));
+        record("botRoutines", "r-once", { lastRun: { at: now - 500, endedAt: now, outcome: "done" } });
+        await flush();
+
+        put(row("botRoutines", "r-daily", { id: "r-daily", botId: "ws", schedule: { kind: "daily", time: "09:00" } }));
+        record("botRoutines", "r-daily", { lastRun: { at: now - 500, endedAt: now, outcome: "done" } });
+        await flush();
+        record("botRoutines", "r-daily", { lastRun: { at: now + 100, endedAt: now + 200, outcome: "failed" } });
+        await flush();
+
+        const seenKinds = new Set(delivered.map(m => m.eventKind));
+        for (const expected of NOTIFICATION_EVENT_KINDS) {
+          expect(seenKinds.has(expected), `missing emitted eventKind ${expected}`).toBe(true);
+        }
+
+        // Verify PushDevice accepts every emitted message and APNs formatting succeeds without leaking SecretBotName.
+        expect(JSON.stringify(delivered)).not.toContain("SecretBotName");
+        await runInDurableObject(pushDeviceStub, async (_, pdState) => {
+          const scope = state.id.toString();
+          const device = new PushDevice(pdState, {
+            APNS_SENDER: { fetch: async () => Response.json({ result: "sent" }) }
+          } as unknown as Env);
+          const reg = await (await device.fetch(new Request("https://test/register", {
+            method: "POST",
+            body: JSON.stringify({ scope, installationId: "phone", epoch: 1, token: "0".repeat(64), environment: "production" })
+          }))).json() as { lease: string };
+          for (const msg of delivered) {
+            const res = await device.fetch(new Request("https://test/send", {
+              method: "POST",
+              body: JSON.stringify({ scope, lease: reg.lease, message: msg })
+            }));
+            expect(res.status, `PushDevice rejected ${String(msg.eventKind)}`).toBe(200);
+            expect(await res.json()).toEqual({ sent: true });
+            const alert = formatApnsAlert(
+              msg.kind as NoticeKind,
+              msg.eventKind as NotificationEventKind,
+              msg.sourceKind as NotificationSourceKind,
+              Boolean(msg.workspaceId),
+              msg.projectName as string | undefined
+            );
+            expect(alert.title.length).toBeGreaterThan(0);
+            expect(alert.body.length).toBeGreaterThan(0);
+          }
+        });
+      } finally { clock.mockRestore(); }
+    });
+  });
+});
+
+describe("PushDevice Phase 1 alert field validation", () => {
+  it("accepts routine itemKind and Phase 1 metadata while rejecting invalid or leaky fields", async () => {
+    const stub = env.TEST_LOG.get(env.TEST_LOG.idFromName("push-device-phase1-validation"));
+    await runInDurableObject(stub, async (_, state) => {
+      const scope = "a".repeat(64);
+      const device = new PushDevice(state, {
+        APNS_SENDER: { fetch: async () => Response.json({ result: "sent" }) }
+      } as unknown as Env);
+      const post = (path: string, body: unknown) => device.fetch(new Request(`https://test${path}`, {
+        method: "POST", body: JSON.stringify(body)
+      }));
+      const reg = await (await post("/register", {
+        scope, installationId: "phone", epoch: 1, token: "0".repeat(64), environment: "production"
+      })).json() as { lease: string };
+      const base = {
+        scope, chatId: "wschat", projectId: "ws", kind: "completed", expires: Date.now() + 60_000
+      };
+      // Valid routine notice.
+      expect((await post("/send", {
+        scope, lease: reg.lease,
+        message: {
+          ...base, id: crypto.randomUUID(), workspaceId: "ws",
+          eventKind: "reminder", sourceKind: "routine", itemKind: "routine", itemId: "r1"
+        }
+      })).status).toBe(200);
+      // Valid project session notice with projectName.
+      expect((await post("/send", {
+        scope, lease: reg.lease,
+        message: {
+          ...base, id: crypto.randomUUID(), chatId: "c1", projectId: "p1",
+          kind: "input", eventKind: "permission_warning", sourceKind: "session", projectName: "cypher"
+        }
+      })).status).toBe(200);
+      // Reject malformed eventKind, sourceKind, itemKind, over-long projectName, and projectName on workspace.
+      for (const bad of [
+        { eventKind: "not_a_real_event" },
+        { sourceKind: "unknown" },
+        { itemKind: "bogus", itemId: "x" },
+        { projectName: "a".repeat(65) },
+        { projectName: "" },
+        { workspaceId: "ws", projectName: "Leaked" }
+      ]) {
+        expect((await post("/send", {
+          scope, lease: reg.lease,
+          message: { ...base, id: crypto.randomUUID(), ...bad }
+        })).status, JSON.stringify(bad)).toBe(400);
+      }
     });
   });
 });

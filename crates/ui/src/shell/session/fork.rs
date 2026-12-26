@@ -39,8 +39,8 @@ impl Shell {
     /// prefill is seeded into the fork's new tab (in the source tab's group);
     /// that tab is FOCUSED only when the user is still on the source chat —
     /// a late reply (user switched away) opens it in the background, never
-    /// yanks the focus. Engine/Unavailable failures surface as a desktop
-    /// notice AND the in-app sidebar notice strip. The transcript's in-flight
+    /// yanks the focus. Engine/Unavailable failures surface in the in-app
+    /// sidebar notice strip. The transcript's in-flight
     /// marker (spinner + double-click guard) is begun here and ended on
     /// every settle path.
     ///
@@ -80,7 +80,6 @@ impl Shell {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             tracing::warn!(%chat_id, "ForkSession skipped: engine offline");
             let notice = "Cannot fork: the engine is not connected.";
-            crate::shell::notify::post("Fork", notice);
             self.sidebar.notice = Some(notice.into());
             settle(cx);
             cx.notify();
@@ -115,10 +114,9 @@ impl Shell {
                     // `retained` is true here — nothing removes the mapping.
                     tracing::warn!(%chat_id, error = %err, "ForkSession failed");
                     let notice = Self::fork_session_error_text(&err);
-                    crate::shell::notify::post("Fork", &notice);
                     if let Some(shell) = weak.upgrade() {
                         shell.update(cx, |shell, cx| {
-                            shell.sidebar.notice = Some(notice.clone().into());
+                            shell.sidebar.notice = Some(notice.into());
                             cx.notify();
                         });
                     }
@@ -147,6 +145,7 @@ impl Shell {
                 }
                 cypher_proto::SessionForkResponse::Unavailable(unavailable) => {
                     // Definitive refusal: drop the idempotence mapping too.
+                    let notice = format!("Fork unavailable: {}", unavailable.message);
                     if let Some(shell) = weak.upgrade() {
                         shell.update(cx, |shell, cx| {
                             if !retained {
@@ -154,14 +153,7 @@ impl Shell {
                                     .fork_request_ids
                                     .remove(&(chat_id.clone(), anchor_message_id.clone()));
                             }
-                            cx.notify();
-                        });
-                    }
-                    let notice = format!("Fork unavailable: {}", unavailable.message);
-                    crate::shell::notify::post("Fork", &notice);
-                    if let Some(shell) = weak.upgrade() {
-                        shell.update(cx, |shell, cx| {
-                            shell.sidebar.notice = Some(notice.clone().into());
+                            shell.sidebar.notice = Some(notice.into());
                             cx.notify();
                         });
                     }
@@ -289,8 +281,7 @@ impl Shell {
                 }
             }
         }
-        let notice = format!("Fork created: {title}");
-        crate::shell::notify::post("Fork", &notice);
+        self.sidebar.notice = Some(format!("Fork created: {title}").into());
         self.workspace_changed(cx);
     }
 
@@ -357,7 +348,6 @@ impl Shell {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             tracing::warn!(%chat_id, "RewindSession skipped: engine offline");
             let notice = "Cannot restart the conversation: the engine is not connected.";
-            crate::shell::notify::post("Restart", notice);
             self.sidebar.notice = Some(notice.into());
             settle(cx);
             cx.notify();
@@ -421,10 +411,9 @@ impl Shell {
                     Self::rewind_session_error_text(&err)
                 }
             };
-            crate::shell::notify::post("Restart", &notice);
             if let Some(shell) = weak.upgrade() {
                 shell.update(cx, |shell, cx| {
-                    shell.sidebar.notice = Some(notice.clone().into());
+                    shell.sidebar.notice = Some(notice.into());
                     cx.notify();
                 });
             }

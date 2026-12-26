@@ -33,8 +33,8 @@ impl Shell {
     /// validates it — empty/oversized are rejected there — and injects it
     /// into the first send). Capped at [`MAX_SIDE_CHATS_PER_CHAT`] per chat
     /// as a UX guard (the ENGINE enforces the global cap authoritatively).
-    /// Start/cap/offline failures surface as a desktop notice AND the
-    /// in-app sidebar notice strip, never a silent return.
+    /// Start/cap/offline failures surface in the in-app sidebar notice strip,
+    /// never a silent return.
     pub(in crate::shell) fn open_side_chat(
         &mut self,
         sid: SlotId,
@@ -56,7 +56,6 @@ impl Shell {
         if open >= MAX_SIDE_CHATS_PER_CHAT {
             tracing::warn!(%parent_chat_id, "Side Chat tab cap reached per chat");
             let notice = "Too many side chats open for this chat (max 8).";
-            crate::shell::notify::post("Side Chat", notice);
             self.sidebar.notice = Some(notice.into());
             cx.notify();
             return;
@@ -64,7 +63,6 @@ impl Shell {
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             tracing::warn!(%parent_chat_id, "StartSideChat skipped: engine offline");
             let notice = "Cannot open a side chat: engine is not connected.";
-            crate::shell::notify::post("Side Chat", notice);
             self.sidebar.notice = Some(notice.into());
             cx.notify();
             return;
@@ -119,10 +117,9 @@ impl Shell {
                 Err(err) => {
                     tracing::warn!(%parent_chat_id, error = %err, "StartSideChat failed");
                     let notice = Self::side_chat_start_error_text(&err);
-                    crate::shell::notify::post("Side Chat", &notice);
                     if let Some(shell) = weak.upgrade() {
                         shell.update(cx, |shell, cx| {
-                            shell.sidebar.notice = Some(notice.clone().into());
+                            shell.sidebar.notice = Some(notice.into());
                             cx.notify();
                         });
                     }

@@ -66,15 +66,20 @@ pub struct UiSettings {
     /// also the new-session canvas's default target.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_space_id: Option<String>,
-    /// Session notification chimes (done / awaiting-input). `CYPHER_DISABLE_SOUND`
-    /// overrides.
+    /// Notification chimes (completions, failures, approvals/questions, plans,
+    /// and reminders). `CYPHER_DISABLE_SOUND` overrides.
     pub sound_enabled: bool,
-    /// Desktop banner notifications on the same transitions.
+    /// Desktop banner notifications on the same events.
     /// `CYPHER_DISABLE_NOTIFICATIONS` overrides.
     pub notifications_enabled: bool,
     /// Suppress the banner while a Cypher window is focused (the chime covers
     /// the foreground case).
     pub notifications_background_only: bool,
+    /// Notify when standing workspace routines (`topic_chat_id == None`)
+    /// finish. Defaults to `false`; one-time reminders and routine failures
+    /// always notify.
+    #[serde(default)]
+    pub standing_routine_notifications: bool,
     /// Unread count on the Dock icon: sessions waiting on input, errored or
     /// finished-unseen (`AppState::attention_count`).
     pub dock_badge_enabled: bool,
@@ -390,6 +395,7 @@ impl Default for UiSettings {
             sound_enabled: true,
             notifications_enabled: true,
             notifications_background_only: true,
+            standing_routine_notifications: false,
             dock_badge_enabled: true,
             right_pane_width: RIGHT_PANE_DEFAULT,
             terminal_height: TERMINAL_DEFAULT_HEIGHT,

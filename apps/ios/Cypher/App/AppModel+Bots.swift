@@ -41,7 +41,7 @@ extension AppModel {
     func focusedTopicChatId(for bot: Bot) -> String {
         if let focused = focusedTopicChatByBot[bot.id], let data {
             let openIds = Set(data.allOpenTopics(of: bot.id).map(\.chatId))
-            if openIds.contains(focused) || (openIds.isEmpty && focused == bot.chatId),
+            if openIds.contains(focused) || (openIds.isEmpty && data.isOpenWorkspaceTopic(chatId: focused, of: bot)),
                 data.chat(id: focused) != nil
             {
                 return focused

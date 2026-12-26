@@ -976,6 +976,89 @@
           "title": "Plain title"
         },
         "rowId": "chat-9"
+      },
+      {
+        "clocks": {},
+        "encrypted": true,
+        "expect": {
+          "failed": [
+            {
+              "field": "asking",
+              "reason": "unknown_key"
+            }
+          ],
+          "fields": {
+            "asking": {
+              "askedAt": 9,
+              "fromChatId": "chat-sub-1",
+              "permission": "escalate",
+              "requestId": "req-42",
+              "tone": "warning"
+            },
+            "chatId": "chat-7c1e",
+            "status": "awaitingInput"
+          },
+          "reseal": []
+        },
+        "keys": [],
+        "kind": "sessions",
+        "name": "a sessions permission ask keeps enums without the key and hides askedBy/goal",
+        "row": {
+          "asking": {
+            "askedAt": 9,
+            "fromChatId": "chat-sub-1",
+            "permission": "escalate",
+            "requestId": "req-42",
+            "tone": "warning"
+          },
+          "askingSealed": "e2e1:Q1lFMQEEAQAfICEiIyQlJmFza2luZwAAAAAAWkgLPd7sFAEGfI04mleg2mz7yDFmO_V7vm00toygMj6miH_hCH2B5XdMmOpeklucjOlzeOKbIRbo3bBbIMgmnqbpEEyfm6wsRujtf7S8GhtCjrhckHwBrPMlDmX2k6n7k4n1SSEt4kjfeaMA_DSnHfYEeOrxOCrS2ZU30dBhs1TDclyQaL5rdTss-T54svpPbnnbLG6KzPbJ9UZi-7Vr6ht0mJB5oDnQKztTPNa2i27AHSWM1Z9MegQlrEOPpBIy3tQ4BFWvYmvE3HynbuHxfN9HdpdCaBxU",
+          "chatId": "chat-7c1e",
+          "status": "awaitingInput"
+        },
+        "rowId": "chat-7c1e"
+      },
+      {
+        "clocks": {},
+        "encrypted": true,
+        "expect": {
+          "failed": [],
+          "fields": {
+            "asking": {
+              "askedAt": 9,
+              "askedBy": "scout",
+              "fromChatId": "chat-sub-1",
+              "goal": {
+                "goalId": "g2",
+                "objective": "Deploy prod",
+                "reason": "Blocked on approval"
+              },
+              "permission": "escalate",
+              "requestId": "req-42",
+              "tone": "warning"
+            },
+            "chatId": "chat-7c1e",
+            "status": "awaitingInput"
+          },
+          "reseal": []
+        },
+        "keys": [
+          "ck"
+        ],
+        "kind": "sessions",
+        "name": "a sessions permission ask unseals askedBy and goal with the key",
+        "row": {
+          "asking": {
+            "askedAt": 9,
+            "fromChatId": "chat-sub-1",
+            "permission": "escalate",
+            "requestId": "req-42",
+            "tone": "warning"
+          },
+          "askingSealed": "e2e1:Q1lFMQEEAQAfICEiIyQlJmFza2luZwAAAAAAWkgLPd7sFAEGfI04mleg2mz7yDFmO_V7vm00toygMj6miH_hCH2B5XdMmOpeklucjOlzeOKbIRbo3bBbIMgmnqbpEEyfm6wsRujtf7S8GhtCjrhckHwBrPMlDmX2k6n7k4n1SSEt4kjfeaMA_DSnHfYEeOrxOCrS2ZU30dBhs1TDclyQaL5rdTss-T54svpPbnnbLG6KzPbJ9UZi-7Vr6ht0mJB5oDnQKztTPNa2i27AHSWM1Z9MegQlrEOPpBIy3tQ4BFWvYmvE3HynbuHxfN9HdpdCaBxU",
+          "chatId": "chat-7c1e",
+          "status": "awaitingInput"
+        },
+        "rowId": "chat-7c1e"
       }
     ],
     "seal": [
@@ -1052,6 +1135,58 @@
           "id": "chat-7c1e",
           "lastMessagePreview": null,
           "title": "加密聊天"
+        }
+      },
+      {
+        "fields": {
+          "asking": {
+            "askedAt": 9,
+            "askedBy": "scout",
+            "fromChatId": "chat-sub-1",
+            "goal": {
+              "goalId": "g2",
+              "objective": "Deploy prod",
+              "reason": "Blocked on approval"
+            },
+            "permission": "escalate",
+            "requestId": "req-42",
+            "tone": "warning"
+          },
+          "chatId": "chat-7c1e",
+          "status": "awaitingInput"
+        },
+        "key": "ck",
+        "kind": "sessions",
+        "name": "a sessions row with permission ask",
+        "nonces": {
+          "asking": "61736b696e6700000000005a"
+        },
+        "row": {
+          "asking": {
+            "askedAt": 9,
+            "fromChatId": "chat-sub-1",
+            "permission": "escalate",
+            "requestId": "req-42",
+            "tone": "warning"
+          },
+          "askingSealed": "e2e1:Q1lFMQEEAQAfICEiIyQlJmFza2luZwAAAAAAWkgLPd7sFAEGfI04mleg2mz7yDFmO_V7vm00toygMj6miH_hCH2B5XdMmOpeklucjOlzeOKbIRbo3bBbIMgmnqbpEEyfm6wsRujtf7S8GhtCjrhckHwBrPMlDmX2k6n7k4n1SSEt4kjfeaMA_DSnHfYEeOrxOCrS2ZU30dBhs1TDclyQaL5rdTss-T54svpPbnnbLG6KzPbJ9UZi-7Vr6ht0mJB5oDnQKztTPNa2i27AHSWM1Z9MegQlrEOPpBIy3tQ4BFWvYmvE3HynbuHxfN9HdpdCaBxU",
+          "chatId": "chat-7c1e",
+          "status": "awaitingInput"
+        },
+        "rowId": "chat-7c1e",
+        "sealed": [
+          "askingSealed"
+        ],
+        "standIns": {
+          "asking": {
+            "askedAt": 9,
+            "fromChatId": "chat-sub-1",
+            "permission": "escalate",
+            "requestId": "req-42",
+            "tone": "warning"
+          },
+          "chatId": "chat-7c1e",
+          "status": "awaitingInput"
         }
       },
       {
@@ -1501,7 +1636,9 @@
               "keep": [
                 "requestId",
                 "askedAt",
-                "fromChatId"
+                "fromChatId",
+                "permission",
+                "tone"
               ],
               "set": {}
             }

@@ -1223,6 +1223,25 @@ fn build_rows() -> Value {
             }),
         ),
         (
+            "a sessions row with permission ask",
+            "sessions",
+            "chat-7c1e",
+            &ck,
+            json!({
+                "asking": {
+                    "askedAt": 9,
+                    "askedBy": "scout",
+                    "fromChatId": "chat-sub-1",
+                    "goal": {"goalId": "g2", "objective": "Deploy prod", "reason": "Blocked on approval"},
+                    "permission": "escalate",
+                    "requestId": "req-42",
+                    "tone": "warning",
+                },
+                "chatId": "chat-7c1e",
+                "status": "awaitingInput",
+            }),
+        ),
+        (
             "a sessions row",
             "sessions",
             "chat-7c1e",
@@ -1315,6 +1334,7 @@ fn build_rows() -> Value {
     }
     // Reading, including the §6.2 legacy-write rule.
     let (_, _, _, chat_row) = &sealed_rows[0];
+    let (_, _, _, permission_session_row) = &sealed_rows[1];
     let older = "1764400000000-000000-device-a";
     let newer = "1764400000001-000000-device-b";
     let read_case = |name: &str,
@@ -1434,6 +1454,24 @@ fn build_rows() -> Value {
             json!({}),
             vec![],
             false,
+        ),
+        read_case(
+            "a sessions permission ask keeps enums without the key and hides askedBy/goal",
+            "sessions",
+            "chat-7c1e",
+            permission_session_row.clone(),
+            json!({}),
+            vec![],
+            true,
+        ),
+        read_case(
+            "a sessions permission ask unseals askedBy and goal with the key",
+            "sessions",
+            "chat-7c1e",
+            permission_session_row.clone(),
+            json!({}),
+            vec![&ck],
+            true,
         ),
     ];
 

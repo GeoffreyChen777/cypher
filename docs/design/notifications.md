@@ -56,7 +56,18 @@ is no Smart/Always/Off policy.
   notices and makes that phone its target; the desktop doesn't, so a
   workspace chat with no target sends its alerts to every phone.
 - No output-token, tool-call or progress notifications. Completions under 30
-  seconds are skipped when run duration is known.
+  seconds (`SHORT_RUN_MS`) are skipped when run duration is known, except
+  `once` reminders (`eventKind: "reminder"`), which are exempt from
+  `SHORT_RUN_MS` and suppressed only when their workspace is muted.
+- **Routines and reminders.** Every routine failure notifies (`routine_failed`,
+  gated by `failed`). A `once` reminder (`Schedule::Once`) always notifies
+  (`reminder`, exempt from `SHORT_RUN_MS` and `completed`, suppressed only if
+  its workspace is muted). Topic-scoped routine completions
+  (`topicChatId != null`) notify (`routine_completed`, gated by `completed`).
+  Standing workspace routine completions (`topicChatId == null`) are silent by
+  default and gated by the opt-in `standingRoutines` boolean setting (default
+  `false`). Routine notices set `itemKind: "routine"` and `itemId` to the
+  routine id.
 - Independent child results default off. A child asking for input can still
   notify. Child navigation resolves against actual synchronized chat records.
   A parent's async launch acknowledgement does not announce completion while
@@ -87,9 +98,16 @@ is no Smart/Always/Off policy.
   target does not fall back; an iOS target always remains unique.
 - Same chat visible on iPhone is silent in-app; another page gets a short
   in-app banner. Background delivery uses a normal APNs alert.
-- Lock-screen content is generic, e.g. “Task completed / Open Cypher to view the
-  session.” (“…the workspace.” for a workspace's notices). No project name, prompt, transcript, tool arguments or provider keys
-  are included.
+- **Lock-screen content (Phase 1 — Scheme A).** Alerts carry structured semantic
+  labels and source context, plus an optional sanitized project name
+  (`spaces.name`, plain in E2E) for project sessions only (e.g.
+  `cypher · High-risk approval needed`). Chat titles, workspace names
+  (`bots.name`, sealed in E2E), prompts, commands, goal objectives/reasons,
+  routine/plan titles and model output NEVER leave the host for Edge/APNs. Full
+  decrypted context is rendered locally on Desktop banners and iOS foreground
+  in-app banners. Phase 2 (an iOS Notification Service Extension) stays out of
+  scope. See [Unified notification semantics (Phase 1)](#unified-notification-semantics-phase-1)
+  below and `protocol/vectors/notification-semantics-v1.json`.
 
 ### App icon badge
 
@@ -199,12 +217,224 @@ engines and ordinary registry presence are not routing signals.
 - On iOS a workspace notice (`workspaceId` set) opens that workspace, and only
   when the payload's `chatId` is its own chat. An item notice then opens the
   board page that settles it: `plan` the plan's page, `approval` the
-  approval's, `review` the exchange's and `asking` the thread's Asking page
-  (with its plan for a work thread). A decided item still opens its page; an
-  item no longer synced here (or not that workspace's), or an `itemKind` the
-  build doesn't know, leaves the tap on the workspace's chat. A malformed
-  `workspaceId` drops the payload; a malformed item only drops the item
-  (`PushPayload.parse`, `WorkspaceData.notificationTarget`).
+  approval's, `review` the exchange's, `asking` the thread's Asking page
+  (with its plan for a work thread), and `routine` the routine's page. A
+  decided item still opens its page; an item no longer synced here (or not that
+  workspace's), or an `itemKind` the build doesn't know, leaves the tap on the
+  workspace's chat. A malformed `workspaceId` drops the payload; a malformed
+  item only drops the item (`PushPayload.parse`,
+  `WorkspaceData.notificationTarget`).
+
+## Unified notification semantics (Phase 1)
+
+Every producer and consumer (Engine, Edge Worker, Desktop UI and iOS) shares
+one semantic taxonomy, wire contract, APNs copy table and settings gate,
+implemented in Rust by `crates/proto/src/notifications.rs` and pinned by
+`protocol/vectors/notification-semantics-v1.json`.
+
+### Privacy boundary (Scheme A on APNs)
+
+- **Allowed on Edge / APNs:**
+  - `kind` (`"completed" | "failed" | "input"` — plus `"badge"` for badge-only pushes)
+  - `eventKind` (closed enum of 22 semantic event kinds)
+  - `sourceKind` (closed enum of 5 source kinds)
+  - `itemKind` (`"plan" | "approval" | "review" | "asking" | "routine"`) and `itemId`
+  - `projectName`: sanitized `spaces.name` (plain/non-sealed in E2E) **for project sessions only** (never for workspaces)
+  - `SessionAsk` stand-in metadata on registry rows and host event reports: `requestId`, `askedAt`, `fromChatId`, `permission`, `tone` (pure IDs, timestamps and closed enums; `goal:` prefix on `requestId` identifies blocked goals without leaking text)
+- **NEVER sent to Edge / APNs:** chat titles (`chats.title`), workspace names
+  (`bots.name`), prompts, tool commands/arguments, `SessionAsk.askedBy`,
+  `SessionAsk.goal` (`objective`, `reason`), plan/routine titles or prompts,
+  and model output.
+- **Full decrypted context** is shown only locally where plaintext already
+  lives: Desktop system banners and iOS foreground in-app banners.
+- **Phase 2 (iOS Notification Service Extension)** is explicitly out of scope
+  in Phase 1.
+
+### Semantic taxonomy
+
+#### Source kinds (`sourceKind`)
+
+| `sourceKind` | Meaning | Workspace? |
+|---|---|---|
+| `session` | Ordinary project coding session | No |
+| `subagent` | Subagent child chat (its own outcome, or a subagent ask direct or mirrored via `fromChatId` in a session/topic) | Only if inside a workspace |
+| `topic` | Workspace's own chat / open topic, workspace-level approval, or peer exchange review | Yes |
+| `plan` | Workspace plan (`botWork`), plan work thread, plan-started session (or ask under it), or plan-linked approval | Yes |
+| `routine` | Workspace routine or `once` reminder (`botRoutines`), routine thread / project routine session, or routine-linked approval | Yes |
+
+#### Event kinds (`eventKind`) and exact APNs copy
+
+##### Action required (`kind: "input"`)
+
+| `eventKind` | Trigger | Short semantic label (`label`) |
+|---|---|---|
+| `permission_warning` | `SessionAsk` with `permission` present and `tone == "warning"` | `High-risk approval needed` |
+| `permission_command` | `SessionAsk` with `permission == "escalate"` (neutral / unset tone) | `Command approval needed` |
+| `permission_access` | `SessionAsk` with `permission == "access"` (neutral / unset tone) | `File access approval needed` |
+| `permission_network` | `SessionAsk` with `permission == "network"` (neutral / unset tone) | `Network approval needed` |
+| `permission_tool` | `SessionAsk` with `permission == "tool"` (neutral / unset tone) | `Tool approval needed` |
+| `question` | Non-permission, non-goal `SessionAsk` (or legacy `awaitingInput` with no `asking` metadata) | `Question waiting` |
+| `goal_blocked` | `SessionAsk` without `permission` where `requestId` starts with `"goal:"` or `goal` is present | `Goal blocked` |
+| `plan_proposed` | Workspace `botWork` row proposed and undecided (`itemKind: "plan"`) | `Plan awaiting approval` |
+| `bot_approval` | Workspace `botApprovals` row pending and undecided (`itemKind: "approval"`) | `Workspace approval needed` |
+| `peer_review` | Workspace incoming `botExchanges` row awaiting review (`itemKind: "review"`) | `Peer reply ready for review` |
+
+Ask-based event kinds (`permission_*`, `question`, `goal_blocked`) select their
+APNs `body` from `(eventKind, sourceKind)`:
+
+| Group | `session` | `subagent` | `topic` | `plan` | `routine` |
+|---|---|---|---|---|---|
+| `permission_*` | `A session is waiting for your approval.` | `A subagent is waiting for your approval.` | `A workspace topic is waiting for your approval.` | `A workspace plan is waiting for your approval.` | `A workspace routine is waiting for your approval.` |
+| `question` | `A session has a question for you.` | `A subagent has a question for you.` | `A workspace topic has a question for you.` | `A workspace plan has a question for you.` | `A workspace routine has a question for you.` |
+| `goal_blocked` | `A session goal needs your help to continue.` | `A subagent goal needs your help to continue.` | `A workspace goal needs your help to continue.` | `A plan goal needs your help to continue.` | `A routine goal needs your help to continue.` |
+
+Workspace Needs-You record items use fixed bodies:
+
+| `eventKind` | Default `sourceKind` | `itemKind` | APNs `body` |
+|---|---|---|---|
+| `plan_proposed` | `plan` | `plan` | `Open Cypher to review the proposed plan.` |
+| `bot_approval` | `topic` (`plan` if `workId` set, `routine` if from routine thread) | `approval` | `Open Cypher to review the approval request.` |
+| `peer_review` | `topic` | `review` | `Open Cypher to review the drafted peer reply.` |
+
+##### Outcomes (`kind: "completed" | "failed"`)
+
+| `eventKind` | `kind` | `sourceKind` | `itemKind` | Short semantic label (`label`) | APNs `body` |
+|---|---|---|---|---|---|
+| `session_completed` | `completed` | `session` | — | `Session finished` | `Open Cypher to view the session.` |
+| `session_failed` | `failed` | `session` | — | `Session failed` | `Open Cypher to view the session.` |
+| `subagent_completed` | `completed` | `subagent` | — | `Subagent finished` | `Open Cypher to view the subagent.` |
+| `subagent_failed` | `failed` | `subagent` | — | `Subagent failed` | `Open Cypher to view the subagent.` |
+| `topic_replied` | `completed` | `topic` | — | `Workspace replied` | `Open Cypher to view the workspace.` |
+| `topic_failed` | `failed` | `topic` | — | `Workspace reply failed` | `Open Cypher to view the workspace.` |
+| `plan_completed` | `completed` | `plan` | `plan` | `Plan completed` | `Open Cypher to view the plan.` |
+| `plan_failed` | `failed` | `plan` | `plan` | `Plan failed` | `Open Cypher to view the plan.` |
+| `plan_stopped` | `completed` | `plan` | `plan` | `Plan stopped` | `Open Cypher to view the plan.` |
+| `reminder` | `completed` | `routine` | `routine` | `Reminder` | `Open Cypher to view your reminder.` |
+| `routine_completed` | `completed` | `routine` | `routine` | `Routine finished` | `Open Cypher to view the routine.` |
+| `routine_failed` | `failed` | `routine` | `routine` | `Routine failed` | `Open Cypher to view the routine.` |
+
+##### Legacy fallback (when `eventKind` is absent)
+
+| `kind` | Base title | Body (session) | Body (workspace) |
+|---|---|---|---|
+| `completed` | `Task completed` | `Open Cypher to view the session.` | `Open Cypher to view the workspace.` |
+| `failed` | `Task failed` | `Open Cypher to view the session.` | `Open Cypher to view the workspace.` |
+| `input` | `Your input is needed` | `Open Cypher to view the session.` | `Open Cypher to view the workspace.` |
+
+### `projectName` sanitization & title formatting
+
+1. **Workspace omission:** If the notice belongs to a workspace (`workspace == true`,
+   `sourceKind ∈ {"topic", "plan", "routine"}`, or an inherently workspace
+   `eventKind`), `projectName` is always omitted (`None` / absent on wire).
+   `bots.name` is sealed in E2E and never appears on APNs.
+2. **Whitespace flattening & control-char stripping** (exact Unicode order,
+   identical across Rust, TypeScript and Swift):
+   - Replace every Unicode `White_Space` scalar (`\t`, `\n`, `\x0B`, `\x0C`,
+     `\r`, `' '`, `U+0085`, `U+00A0`, `U+1680`, `U+2000..=U+200A`, `U+2028`,
+     `U+2029`, `U+202F`, `U+205F`, `U+3000`) with an ASCII space `' '`.
+   - Drop every remaining Unicode `Cc` control character (`U+0000..=U+001F`,
+     `U+007F..=U+009F`).
+   - Collapse consecutive ASCII spaces into a single `' '` and trim leading and
+     trailing spaces.
+   - If empty after cleaning, omit (`None`).
+3. **Length cap:** Cap at **64 Unicode scalar values**
+   (`NOTIFICATION_PROJECT_NAME_MAX_CHARS = 64`). When longer than 64 scalars,
+   take the first 63 scalars, trim any trailing spaces, and append `'…'`
+   (`U+2026`).
+4. **APNs title formatting:**
+   - With sanitized `projectName`: `"{projectName} · {label}"` (separator is
+     `" · "`, space + `U+00B7` + space; e.g. `cypher · High-risk approval needed`).
+   - Without `projectName`: `"{label}"`.
+
+### APNs wire payload (`version: 1`)
+
+Alert payloads preserve `version: 1` and backward-compatible `kind` (`"completed" | "failed" | "input"`), adding optional Phase 1 fields to `cypher`:
+
+```json
+{
+  "aps": {
+    "alert": {
+      "title": "cypher · High-risk approval needed",
+      "body": "A session is waiting for your approval."
+    },
+    "sound": "default",
+    "thread-id": "<collapse>",
+    "badge": 2
+  },
+  "cypher": {
+    "version": 1,
+    "scope": "<64-hex>",
+    "kind": "input",
+    "eventKind": "permission_warning",
+    "sourceKind": "session",
+    "projectName": "cypher",
+    "eventId": "<uuid>",
+    "chatId": "<chat-id>",
+    "projectId": "<space-id-or-bot-id>",
+    "workspaceId": "<bot-id-when-workspace>",
+    "itemKind": "plan | approval | review | asking | routine",
+    "itemId": "<item-id>",
+    "badgeCount": 2,
+    "badgeRevision": 14
+  }
+}
+```
+
+- `eventKind`, `sourceKind`, `projectName`, `workspaceId`, `itemKind`/`itemId`,
+  and `badgeCount`/`badgeRevision` are omitted when not applicable.
+- Badge-only payloads remain unchanged (`kind: "badge"`, no `aps.alert`, no
+  `eventKind`/`sourceKind`/`projectName`).
+- Older iOS builds ignore unknown `cypher` keys (`eventKind`, `sourceKind`,
+  `projectName`) and unknown `itemKind` (`"routine"`), falling back cleanly to
+  opening the workspace chat.
+
+### Settings & routine gating contract
+
+`NotificationSettings` adds `standingRoutines: boolean` (default `false`;
+optional on wire for backward compatibility with older clients, defaulting to
+`false` when omitted):
+
+```json
+{
+  "mode": "always",
+  "completed": true,
+  "failed": true,
+  "input": true,
+  "subagents": false,
+  "standingRoutines": false,
+  "mutedProjects": []
+}
+```
+
+Gate evaluation order (independent of delivery-time expiry and foreground iOS
+viewer suppression):
+
+1. **Muted project/workspace:** If `mutedProjects` contains `projectId`
+   (the space id or workspace bot id) → **drop (`muted`)**. Suppresses
+   everything, including `reminder`.
+2. **`once` reminder (`eventKind == "reminder"`):** → **allow**. Exempt from
+   `SHORT_RUN_MS`, `completed` and `standingRoutines`; suppressed only by
+   step 1.
+3. **Category / opt-in toggle:**
+   - Standing workspace routine completion (`eventKind == "routine_completed"`
+     with `standingRoutine == true`, i.e. `topicChatId == null`): requires
+     `standingRoutines == true`, else **drop (`standing_routines_disabled`)**.
+   - All other events check their legacy category:
+     - `kind == "input"` requires `settings.input`
+     - `kind == "failed"` requires `settings.failed`
+     - `kind == "completed"` (including topic-scoped `routine_completed`,
+       `plan_completed`, `plan_stopped`, `topic_replied`, `session_completed`,
+       `subagent_completed`) requires `settings.completed`
+     - If disabled → **drop (`category_disabled`)**.
+4. **Subagent outcomes:** If `(child || sourceKind == "subagent" || eventKind ∈ {"subagent_completed", "subagent_failed"})`
+   and `kind != "input"`, requires `settings.subagents == true`, else **drop
+   (`subagents_disabled`)**. Subagent asks (`kind == "input"`) are NOT gated by
+   `subagents`.
+5. **Short-run filter (`SHORT_RUN_MS = 30_000`):** If `kind == "completed"`
+   (note `reminder` already returned in step 2) and `durationMs` is known and
+   `< 30_000` → **drop (`short_run`)**. Failures, action-required notices,
+   `reminder`, and runs with unknown duration are never dropped here.
+6. Otherwise → **allow**.
 
 Apple may already have accepted a notification when logout/muting occurs. Those
 in-flight system alerts cannot be recalled reliably; their text stays generic,

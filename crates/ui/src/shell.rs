@@ -74,6 +74,7 @@ mod dock;
 pub mod menus;
 mod nav;
 mod notification_activity;
+pub(super) mod notifications;
 pub mod notify;
 mod org_gate;
 mod overlays;
@@ -1395,12 +1396,14 @@ struct CommentUi {
     _events: Subscription,
 }
 
-/// What drives the user's attention outside the window: session chimes,
-/// the Dock badge, and the desktop activity the engine is told about.
+/// What drives the user's attention outside the window: Desktop notifications
+/// (chimes and banners), the Dock badge, and the desktop activity the engine is
+/// told about.
 #[derive(Default)]
 struct Attention {
-    /// User-facing session baselines; internal/unknown chats stay silent.
-    session_chimes: crate::kit::sound::SessionChimes,
+    /// Unified session & workspace notification baselines (baseline-seeded on
+    /// first appearance so boot never floods).
+    notifications: crate::shell::notifications::DesktopNotifications,
     /// The count last written to the Dock badge (`None` = never written), so
     /// frequent state notifies only touch AppKit when the number changes.
     dock_badge: Option<usize>,
@@ -1669,6 +1672,8 @@ impl Shell {
             Route::Chat => NavEntry::Chat(String::new()),
             Route::Settings(section) => NavEntry::Settings(section),
         });
+        let mut attention = Attention::default();
+        attention.notifications.seed(state.read(cx), Utc::now());
         Self {
             state,
             workspace: crate::workspace::Workspace::new(),
@@ -1750,7 +1755,7 @@ impl Shell {
             sidebar_pane,
             pulse_ticker,
             space_boot_applied: false,
-            attention: Attention::default(),
+            attention,
             fork_request_ids: std::collections::HashMap::new(),
             sync: SyncUi {
                 org: None,

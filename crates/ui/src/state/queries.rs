@@ -592,6 +592,7 @@ impl AppState {
         self.chats_synced = false;
         self.spaces_synced = false;
         self.bots_synced = false;
+        self.bot_records_synced = false;
         self.bot_records = Default::default();
         self.encryption = None;
         self.transcript.clear();

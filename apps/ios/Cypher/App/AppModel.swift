@@ -66,6 +66,11 @@ final class AppModel {
 
     init(backgroundKeepAlive: BackgroundKeepAlive? = nil) {
         self.backgroundKeepAlive = backgroundKeepAlive ?? BackgroundKeepAlive()
+        notifications.resolveStandingRoutine = { [weak self] botId, routineId in
+            self?.data?.botRecords.routines
+                .first { $0.id == routineId && $0.botId == botId }
+                .map { $0.scope == .workspace }
+        }
     }
 
     // Persisted connection settings.

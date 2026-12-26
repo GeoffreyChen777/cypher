@@ -37,7 +37,7 @@ struct CypherApp: App {
                 .background(Theme.bg)
                 .onAppear { pushDelegate.controller = model.notifications }
                 .overlay(alignment: .top) {
-                    InAppNotificationBanner(controller: model.notifications)
+                    InAppNotificationBanner(controller: model.notifications, data: model.data)
                 }
                 .modifier(AppAppearanceModifier())
                 .onChange(of: scenePhase) { _, phase in

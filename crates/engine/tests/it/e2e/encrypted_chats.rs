@@ -525,10 +525,10 @@ async fn an_encrypted_chats_notification_event_carries_the_stand_in_question() {
     let asking = cypher_proto::SessionAsk {
         request_id: "goal:g1".into(),
         asked_at: 5,
-        permission: None,
-        tone: None,
+        permission: Some(cypher_proto::PermissionPromptKind::Escalate),
+        tone: Some(cypher_proto::PermissionTone::Warning),
         asked_by: Some("scout".into()),
-        from_chat_id: None,
+        from_chat_id: Some("chat-child".into()),
         goal: Some(cypher_proto::GoalAsk {
             goal_id: "g1".into(),
             objective: "OBJECTIVE-CANARY".into(),
@@ -557,11 +557,17 @@ async fn an_encrypted_chats_notification_event_carries_the_stand_in_question() {
     let enc = seen[0].asking.as_ref().unwrap();
     assert_eq!(enc.request_id, "goal:g1");
     assert_eq!(enc.asked_at, 5);
+    assert_eq!(
+        enc.permission,
+        Some(cypher_proto::PermissionPromptKind::Escalate)
+    );
+    assert_eq!(enc.tone, Some(cypher_proto::PermissionTone::Warning));
+    assert_eq!(enc.from_chat_id.as_deref(), Some("chat-child"));
     assert!(enc.goal.is_none() && enc.asked_by.is_none());
     assert_eq!(
         seen[1].asking.as_ref(),
         Some(&asking),
-        "a plaintext chat's is unchanged"
+        "a plaintext chat's hook snapshot is unchanged"
     );
 }
 

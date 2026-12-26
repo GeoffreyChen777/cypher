@@ -359,6 +359,125 @@ extension NotificationNavigationTests {
         try await settle("the workspace's chat is viewed again") { controller.currentChat == "chat-atlas" }
         XCTAssertNil(controller.navigationError)
     }
+
+    /// Tapping a secondary parallel topic notification selects that exact topic,
+    /// switching topics updates `notifications.viewing(...)`, routine pushes open
+    /// the routine board page, and late-hydrating `botSegments` re-trigger pending taps.
+    func testParallelTopicNotificationFocusesTopicTracksViewedChatAndOpensRoutines() async throws {
+        let model = AppModel()
+        model.enterDemoMode()
+        let demo = try XCTUnwrap(model.demo)
+        let scope = String(repeating: "a", count: 64)
+        let controller = model.notifications
+        controller.readRegistration = { nil }
+        controller.writeRegistration = { _ in true }
+        controller.authorization = { .authorized }
+        controller.registerWithOS = {}
+        controller.clearDelivered = {}
+        controller.setBadge = { _ in }
+        controller.perform = { request in
+            let url = request.url!
+            var body: [String: Any] = ["ok": true, "scope": scope]
+            if url.path.hasSuffix("/settings") {
+                let prefs = try JSONSerialization.jsonObject(with: JSONEncoder().encode(NotificationPreferences()))
+                body = ["scope": scope, "available": true, "settings": prefs]
+            } else if url.path.hasSuffix("/register") {
+                body = ["scope": scope, "bindingId": String(repeating: "c", count: 64), "lease": "l"]
+            }
+            return (
+                try JSONSerialization.data(withJSONObject: body),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            )
+        }
+        controller.bind(
+            AppConfig(
+                edgeURL: URL(string: "http://127.0.0.1:1")!, mode: .dev,
+                userId: "u", orgId: "org", deviceId: "phone", deviceName: "Test",
+                devBearer: "u@org"))
+        defer { controller.disconnect() }
+        try await settle("scope bound") { controller.scope == scope }
+
+        let hosted = try HostedWindow(
+            HomeView().frame(maxWidth: 440).environment(model).environment(\.horizontalSizeClass, .compact))
+        defer { hosted.close() }
+        let hostVC = hosted.host
+        try await settle("home mounted") { navigationController(in: hostVC) != nil }
+        let nav = try XCTUnwrap(navigationController(in: hostVC))
+        await nextFrames()
+
+        func presented() -> UIViewController? {
+            var top = hostVC.presentedViewController
+            while let next = top?.presentedViewController { top = next }
+            return top
+        }
+        func settled(_ depth: Int) -> Bool {
+            controller.pendingNavigation == nil && nav.viewControllers.count == depth
+                && !nav.isBetweenScreens
+        }
+
+        // 1. Tapping a secondary parallel topic notification lands directly on that topic.
+        controller.receive(
+            PushPayload(
+                eventId: UUID().uuidString, scope: scope, chatId: "chat-atlas-topic-auth",
+                projectId: DemoDataset.atlasId, kind: "completed", workspaceId: DemoDataset.atlasId,
+                eventKind: .topicReplied, sourceKind: .topic),
+            tapped: true)
+        try await settle("secondary parallel topic opens") {
+            settled(2) && controller.currentChat == "chat-atlas-topic-auth"
+        }
+        let atlas = try XCTUnwrap(model.bot(id: DemoDataset.atlasId))
+        XCTAssertEqual(model.focusedTopicChatId(for: atlas), "chat-atlas-topic-auth")
+
+        // 2. Switching topics inside the workspace updates viewed chat live.
+        model.selectWorkspaceTopic(botId: DemoDataset.atlasId, chatId: "chat-atlas-topic-billing")
+        try await settle("viewed chat follows focused parallel topic") {
+            controller.currentChat == "chat-atlas-topic-billing"
+        }
+
+        // 3. Tapping a routine notification on another open topic switches topics and opens its board page.
+        controller.receive(
+            PushPayload(
+                eventId: UUID().uuidString, scope: scope, chatId: "chat-atlas",
+                projectId: DemoDataset.atlasId, kind: "completed", workspaceId: DemoDataset.atlasId,
+                item: .routine("routine-flaky-watch"), eventKind: .routineCompleted, sourceKind: .routine),
+            tapped: true)
+        try await settle("routine notice switches topic and opens board page") {
+            settled(2) && controller.currentChat == "chat-atlas" && controller.pendingBoard == nil
+                && presented() != nil
+        }
+        XCTAssertEqual(model.focusedTopicChatId(for: try XCTUnwrap(model.bot(id: DemoDataset.atlasId))), "chat-atlas")
+        presented()?.dismiss(animated: false)
+        try await settle("routine board closes") { presented() == nil }
+
+        // 4. Late-hydrating botSegments alone re-trigger pending navigation via chatsKey.
+        let lateChatId = "chat-atlas-topic-late"
+        let now = nowMs()
+        demo.chats.append(
+            Chat(
+                id: lateChatId, deviceId: "dev-mac", title: "Late hydrated topic", archived: false,
+                cwd: "/Users/dev/.cypher/bots/bot-atlas", branch: nil, checkoutId: nil, config: nil,
+                lastMessagePreview: "Hydrated", lastMessageAt: now, createdAt: now, spaceId: nil,
+                lastSeenAt: nil, bot: BotChatMarker(botId: DemoDataset.atlasId, origin: .owner, thread: .segment)))
+        await nextFrames()
+        controller.receive(
+            PushPayload(
+                eventId: UUID().uuidString, scope: scope, chatId: lateChatId,
+                projectId: DemoDataset.atlasId, kind: "completed", workspaceId: DemoDataset.atlasId,
+                eventKind: .topicReplied, sourceKind: .topic),
+            tapped: true)
+        await nextFrames()
+        XCTAssertEqual(controller.pendingNavigation?.chatId, lateChatId, "waits until BotSegment hydrates")
+
+        demo.botRecords.segments.append(
+            BotSegment(
+                id: lateChatId, botId: DemoDataset.atlasId, chatId: lateChatId, seq: 5, state: .open,
+                reason: .owner, openedAt: now, title: "Late hydrated topic"))
+        try await settle("late-hydrating botSegment resolves pending navigation") {
+            settled(2) && controller.currentChat == lateChatId
+        }
+        XCTAssertEqual(model.focusedTopicChatId(for: try XCTUnwrap(model.bot(id: DemoDataset.atlasId))), lateChatId)
+        XCTAssertNil(controller.navigationError)
+    }
 }
 
 @MainActor

@@ -350,6 +350,83 @@ async fn a_new_question_is_reported_without_a_status_change() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn ask_metadata_changes_report_while_stripped_text_edits_coalesce() {
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let record = sent.clone();
+    let hook = reporter(Arc::new(move |session| {
+        lock(&record).push(session);
+        Box::pin(async { Reply::Delivered })
+    }));
+    let mut current = session();
+    current.status = SessionStatus::AwaitingInput;
+    current.asking = Some(cypher_proto::SessionAsk {
+        request_id: "r1".into(),
+        asked_at: 1,
+        permission: Some(PermissionPromptKind::Escalate),
+        tone: Some(PermissionTone::Neutral),
+        asked_by: Some("scout".into()),
+        from_chat_id: None,
+        goal: Some(cypher_proto::GoalAsk {
+            goal_id: "g1".into(),
+            objective: "first".into(),
+            reason: None,
+        }),
+    });
+    hook(&current);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 1);
+
+    // Stripped text-only changes (`asked_by`, `goal.objective`) do not leave
+    // the host and must not produce duplicate notification events.
+    current.updated_at += chrono::Duration::seconds(5);
+    current.asking.as_mut().unwrap().asked_by = Some("other".into());
+    current
+        .asking
+        .as_mut()
+        .unwrap()
+        .goal
+        .as_mut()
+        .unwrap()
+        .objective = "second".into();
+    hook(&current);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 1);
+
+    // Tone escalation (neutral -> warning) produces a fresh notification event.
+    current.asking.as_mut().unwrap().tone = Some(PermissionTone::Warning);
+    hook(&current);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 2);
+    assert_eq!(
+        lock(&sent)[1].asking.as_ref().and_then(|a| a.tone),
+        Some(PermissionTone::Warning)
+    );
+
+    // Permission kind change produces a fresh notification event.
+    current.asking.as_mut().unwrap().permission = Some(PermissionPromptKind::Access);
+    hook(&current);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 3);
+    assert_eq!(
+        lock(&sent)[2].asking.as_ref().and_then(|a| a.permission),
+        Some(PermissionPromptKind::Access)
+    );
+
+    // `from_chat_id` change produces a fresh notification event.
+    current.asking.as_mut().unwrap().from_chat_id = Some("child-1".into());
+    hook(&current);
+    settle().await;
+    assert_eq!(lock(&sent).len(), 4);
+    assert_eq!(
+        lock(&sent)[3]
+            .asking
+            .as_ref()
+            .and_then(|a| a.from_chat_id.as_deref()),
+        Some("child-1")
+    );
+}
+
 /// N1: `reason: "hidden"` permanently suppresses that chat for the life of the
 /// process — zero retries, queued transitions dropped, and future transitions
 /// never trigger HTTP/WS calls — while other chats are unaffected.

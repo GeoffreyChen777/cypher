@@ -33,7 +33,7 @@ impl Shell {
         }
         self.follow_sync_lifecycle(state, main_window, cx);
         self.open_capture_dialogs(state, cx);
-        self.ring_session_chimes(state, cx);
+        self.dispatch_notifications(state, cx);
         self.sync_dock_badge(cx);
         self.restore_boot_space(state, cx);
         if main_window {
@@ -137,93 +137,47 @@ impl Shell {
         }
     }
 
-    /// Session chimes (herdr semantics, `sound::sound_for_transition`): a
-    /// question rings whenever a session flips to AwaitingInput, a
-    /// completion rings on the Working→Idle edge — for user-facing sessions
-    /// on any device. Child agents, memory passes, archived chats and hidden
-    /// bot threads stay silent. Unknown chat rows do not seed a baseline.
-    /// A known chat's first appearance only seeds the baseline, so boot
-    /// (restored rows) and fresh sends stay silent. Desktop banners
-    /// (`notify::post`) ride the SAME edges and gates behind their own
-    /// settings flag — one detector, two outputs, so the banner can never
-    /// fire where the chime wouldn't.
-    ///
-    /// STALENESS-GATED like the dot (`effective_indicator`): raw row
-    /// statuses include the past, and a dead turn's stale Working row must
-    /// not turn a late-synced Idle into a "done" chime. The chime judges by
-    /// the dot's clock.
-    ///
-    /// SEND-PENDING-GATED too (`AppState::send_pending`): until the host
-    /// acks a queued send, the done-chime stays quiet for that chat while
-    /// the baseline keeps tracking silently, so a phantom Working→Idle
-    /// never fires later. The question chime is NOT gated: an instant
-    /// AwaitingInput ack should still ring.
-    ///
-    /// WINDOW-SCOPED: each window rings for the sessions it lists, so a
-    /// project open in its own window rings once, from there. Rows outside
-    /// the scope still track their baseline silently — a project that
-    /// returns to the main window never replays an edge it already rang.
-    fn ring_session_chimes(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
+    /// Unified Desktop chimes and banners (`shell::notifications`): one
+    /// detector covers user-facing sessions, open workspace topics, hidden
+    /// workspace asking threads, plan-started workers, Needs-you records
+    /// (`BotWork` proposed, `BotApproval`, `BotExchange`), and plan/routine
+    /// outcomes, with baseline seeding on boot/hydration so startup never
+    /// floods.
+    fn dispatch_notifications(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
         let now = Utc::now();
-        type Ping = (
-            String,
-            Option<crate::kit::sound::Sound>,
-            bool,
-            Option<String>,
-            bool,
-        );
-        let sessions: Vec<Ping> = {
+        let settings = self.notification_settings(cx);
+        let notifications = {
             let state = state.read(cx);
-            let scope = state.project_scope();
-            state
-                .sessions
-                .iter()
-                .map(|s| {
-                    use cypher_proto::view::Indicator;
-                    let status = match cypher_proto::view::effective_indicator(Some(s), now) {
-                        Indicator::Working => cypher_proto::SessionStatus::Working,
-                        Indicator::AwaitingInput => cypher_proto::SessionStatus::AwaitingInput,
-                        Indicator::Errored => cypher_proto::SessionStatus::Errored,
-                        Indicator::None => cypher_proto::SessionStatus::Idle,
-                    };
-                    let send_pending = state.send_pending(&s.chat_id, now);
-                    let chat = state.chats.iter().find(|c| c.id == s.chat_id);
-                    let title = chat.and_then(|c| c.title.clone());
-                    // Classify before tracking transitions. In particular, a
-                    // session frame arriving before its chat metadata must
-                    // not make an internal run sound like a normal session.
-                    let sound = self
-                        .attention
-                        .session_chimes
-                        .observe(&s.chat_id, chat, status);
-                    let in_scope = chat.is_some_and(|c| scope.chat_visible(c));
-                    (s.chat_id.clone(), sound, send_pending, title, in_scope)
-                })
-                .collect()
+            self.attention
+                .notifications
+                .observe(state, now, settings.standing_routines)
         };
-        let (sound_enabled, notifications_enabled, background_only) = self.chime_settings(cx);
-        // Background-only banners: `active_window()` is app-level (any
-        // Cypher window being key), so a ping for a *background chat* in a
-        // focused app still stays a chime — you're already looking at
-        // Cypher; the sidebar dot carries the rest.
+        // Background-only banners: `active_window()` is app-level (any Cypher
+        // window being key), so a ping for a *background chat* in a focused app
+        // still stays a chime — you're already looking at Cypher; the sidebar
+        // dot carries the rest.
         let app_focused = cx.active_window().is_some();
-        for (chat_id, sound, send_pending, title, in_scope) in sessions {
-            if in_scope
-                && let Some(sound) = sound
-                && !(send_pending && sound == crate::kit::sound::Sound::Done)
-            {
-                if sound_enabled {
-                    tracing::debug!(%chat_id, ?sound, "session notification sound requested");
-                    crate::kit::sound::play(sound);
-                }
-                if notifications_enabled && !(background_only && app_focused) {
-                    let title = title.unwrap_or_else(|| "New session".into());
-                    let body = match sound {
-                        crate::kit::sound::Sound::Done => "Run finished",
-                        crate::kit::sound::Sound::Request => "Waiting on your input",
-                    };
-                    crate::shell::notify::post(&title, body);
-                }
+        for notice in notifications {
+            let delivery =
+                crate::shell::notifications::delivery_for(&notice, settings, app_focused);
+            if let Some(sound) = delivery.sound {
+                tracing::debug!(
+                    chat_id = ?notice.chat_id,
+                    event_kind = notice.event_kind.as_str(),
+                    source_kind = notice.source_kind.as_str(),
+                    ?sound,
+                    "desktop notification sound requested"
+                );
+                crate::kit::sound::play(sound);
+            }
+            if let Some((title, body)) = delivery.banner {
+                tracing::debug!(
+                    chat_id = ?notice.chat_id,
+                    event_kind = notice.event_kind.as_str(),
+                    source_kind = notice.source_kind.as_str(),
+                    "desktop notification banner requested"
+                );
+                crate::shell::notify::post(&title, &body);
             }
         }
     }
