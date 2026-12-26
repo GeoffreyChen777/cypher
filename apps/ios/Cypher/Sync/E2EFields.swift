@@ -163,7 +163,7 @@ enum E2EFields {
                         ], set: ["task": "\"\""])
                 ),
                 ("progress", .null), ("notice", .null), ("recovery", .null),
-                ("asking", .keep(["requestId", "askedAt", "fromChatId"], set: [:])),
+                ("asking", .keep(["requestId", "askedAt", "fromChatId", "permission", "tone"], set: [:])),
             ],
             plain: ["chatId", "deviceId", "status", "startedAt", "updatedAt", "contextUsage", "throughput"]),
         E2ERowRule(

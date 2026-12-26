@@ -428,9 +428,9 @@ impl WorkspaceHost {
             return;
         }
         if let Some(hook) = lock(&self.inner.notification_event).clone() {
-            // An encrypted chat's event carries only the question's ids and
-            // times (docs/design/e2e-chats.md §7): the Worker keeps the
-            // event, and a goal's objective and reason are content.
+            // An encrypted chat's event carries only the question's ids, times
+            // and pure non-text permission/tone enums (docs/design/e2e-chats.md
+            // §7): `askedBy` and `goal.objective`/`reason` stay on the host.
             if session.asking.is_some() && self.chat_encrypted(&session.chat_id) {
                 let mut sealed = session.clone();
                 sealed.asking = session.asking.as_ref().map(crate::e2e::asking_stand_in);

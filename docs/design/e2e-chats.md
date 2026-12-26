@@ -38,7 +38,7 @@ want to change are in §15):
 | AEAD | ChaCha20-Poly1305 (IETF, 96-bit random nonce), one versioned 28-byte header for every encrypted object (§4) |
 | Rooms | Same chat id; the ciphertext lives in a new room `e2e1/{chatId}`; `chat2/{chatId}` becomes a tiny read-only **stub** that shipped clients show as a placeholder (§5) |
 | Registry | Table-driven sealed fields: `<field>Sealed` holds the ciphertext, `<field>` holds a stand-in that shipped decoders accept or that hides the row from them (§6) |
-| Push | No change to alert text: it is already generic for every chat. No Notification Service Extension (§7) |
+| Push | Scheme A semantic alerts (event/source kinds + optional plain `spaces.name` for project sessions only; never `bots.name`, titles, prompts, commands, goal text or output). `asking` stand-in keeps non-text `permission` and `tone` enums only. No Notification Service Extension (§7) |
 | Default switch | Worker var `E2E_NEW_CHATS` (`off`/`manual`/`auto`) gates rollout; the account's actual default is a **signed policy record** a device writes once every active device is ready (§3.10, §8) |
 | Conversion | Host-run, resumable state machine: mint key → seed `e2e1` → switch → drain → stub (wipes the plaintext room, its R2 backup and tool-output blobs) (§9) |
 | Memory stores | Treated like chats: a store becomes encrypted when an encrypted chat or workspace can write to it (§9.5) |
@@ -90,14 +90,19 @@ a link that isn't a Noise session (§10.3 closes that for chat content only).
   in the TrustRoom `t1/{userId}`; the Edge validates appends, devices verify and only
   fast-forward. The phone only joins: it never shows codes or approves devices. The
   identity key signs only prefixed bytes (`cypher-command-v1\0`, trust entries).
-- **Notifications** ([Notifications](notifications.md)): alert text is already generic for
-  every chat (`noticeText` in `apps/edge/src/notifications/notifications-model.ts`:
-  "Task completed / Open Cypher to view the session."). The Worker reads only state:
-  `status`, `asking.requestId`, `subagents[].mode/status/updatedAt`, `lastMessageAt`,
-  `lastSeenAt`, `archived`, `child`, `bot` markers and the bot records' `state`,
-  `decision`, `direction`, `review`. The host's session event
-  (`crates/engine/src/auth.rs` `report_notification_event`) sends the full `asking`,
-  which can carry a goal's objective and reason.
+- **Notifications** ([Notifications](notifications.md)): alert copy uses Scheme A
+  semantic event/source kinds plus optional plain `spaces.name` for project
+  sessions only — never a chat title, workspace name (`bots.name`), prompt,
+  command, goal text, routine/plan title or model output. The Worker reads only
+  state and pure non-text enums: `status`, `asking.{requestId, askedAt,
+  fromChatId, permission, tone}`, `subagents[].mode/status/updatedAt`,
+  `lastMessageAt`, `lastSeenAt`, `archived`, `child`, `bot` markers,
+  `spaces.name` and the bot records' `state`, `decision`, `direction`,
+  `review`, `schedule.kind`, `topicChatId`, `lastRun.{at, endedAt, outcome}`.
+  The host's session event (`crates/engine/src/auth.rs`
+  `notification_event_body`) always strips free-text fields via
+  `asking_stand_in` so `goal.objective`/`reason` and `askedBy` never leave the
+  host.
 - **Cloud delete** ([Deleting a chat's cloud data](cloud-delete.md)): the owner's
   RegistryRoom wipes a deleted chat's ChatRoom (`/internal/wipe`), its R2 backup
   `backup/chat2/{doId}/latest.json` and the `blob/{userId}/{chatId}/` prefix 24 h after
@@ -657,7 +662,7 @@ fails CI until someone classifies it.
 | Kind (key) | Sealed fields → stand-in |
 |---|---|
 | `chats` (its CK) | `title` → `"加密聊天"`; `lastMessagePreview` → `"加密聊天，更新 Cypher 后查看"`; `child` → keep `parentChatId, parentRunId, agent, mode, toolCallId`, `task: ""`, `profile: {systemPrompt: ""}` (required: without it a shipped decoder drops the whole chat row) |
-| `sessions` (CK of `chatId`) | `subagents` → keep `runId, toolCallId, agent, mode, status, startedAt, updatedAt, endedAt, childChatId`, `task: ""`, no `progress`; `progress`, `notice`, `recovery` → `null`; `asking` → keep `requestId, askedAt, fromChatId` |
+| `sessions` (CK of `chatId`) | `subagents` → keep `runId, toolCallId, agent, mode, status, startedAt, updatedAt, endedAt, childChatId`, `task: ""`, no `progress`; `progress`, `notice`, `recovery` → `null`; `asking` → keep `requestId, askedAt, fromChatId, permission, tone` (`askedBy` and `goal` stay strictly sealed) |
 | `bots` (its WK) | `name` → `"加密工作区"`; `instructions` → `null` |
 | `botWork` (WK) | `title`, `instruction`, `summary`, `steps`, `result`, `steered`, `levelQuote` → omitted; `decision` → keep its kind and time |
 | `botApprovals` (WK) | `action`, `reason` → omitted; `decision` → keep its kind and time |
@@ -706,8 +711,9 @@ seals it: writes `fSealed` = seal(value) and `f` = stand-in in one op.
   (`bot.botId`, thread kind), `spaceId`, `cwd`, `branch`, `checkoutId`, harness and model
   config, `harnessSessionId`, `createdAt`, `lastMessageAt`, `lastSeenAt`, archived, pinned.
 - Session status and its timing (runs start, end, fail, ask), subagent counts, modes and
-  statuses, question request ids and times, whether a Needs you item exists and its kind,
-  plan/approval/exchange states, topic sequence numbers, sizes and message counts
+  statuses, question request ids, times, and non-text permission/tone enums (`permission`,
+  `tone`), whether a Needs you item exists and its kind, plan/approval/exchange states,
+  routine schedules/outcomes, topic sequence numbers, sizes and message counts
   (`botSegments.entries`, `bytes`), decision counts.
 - Every row's size, time and writing device (streaming cadence reveals roughly how long
   messages are and how fast tokens arrive), checkpoint sizes, row counts.
@@ -720,26 +726,45 @@ seals it: writes `fSealed` = seal(value) and `f` = stand-in in one op.
 
 ## 7. Push notifications
 
-Nothing in the alert changes. The Worker already sends only "Task completed / Task failed /
-Your input is needed" + "Open Cypher to view the session." (or "…the workspace.") for
-every chat, never a title, prompt or output (`noticeText`), so an encrypted chat's alert is
-identical to a plaintext one's and the lock screen doesn't even reveal that the chat is
-encrypted. The alert logic keeps working because every field it reads is plaintext state
-(§2, §6.1).
+**Phase 1 uses Scheme A** ([Notifications](notifications.md)): APNs alerts carry
+crisp, closed-enum semantic titles and bodies derived from `eventKind` and
+`sourceKind`, plus an optional sanitized `spaces.name` project name **for
+project sessions only** (e.g. `cypher · High-risk approval needed`). Because
+`spaces.name` is already plaintext (`KeyOf::None` in `SEALED_FIELDS`) and
+everything sealed stays off the wire, an encrypted chat's alert is identical to
+a plaintext chat's and never reveals private content or whether the chat is
+encrypted.
 
-One change on the host: `report_notification_event` (`crates/engine/src/auth.rs`) sends the
-`asking` stand-in (`requestId, askedAt, fromChatId`) for an encrypted chat, not the full
-`SessionAsk` (whose `goal` carries the objective and reason). The Worker keeps that event
-in `notify_kv` (`eventState:`), so today it stores that text.
+Strict privacy boundary for Edge and APNs:
 
-**Notification Service Extension: not now.** One could decrypt locally: a `mutable-content`
-alert, a Keychain access group shared by the app and the extension holding the AK ring, the
-chat's wrapped CK cached in an App Group container, and a host-sealed summary in the
-payload (APNs allows 4 KB). The memory limit (about 24 MB) is enough for HPKE and
-ChaCha20-Poly1305; Argon2id never runs there. But there is no content to decrypt: alerts
-carry none for any chat, by design. Showing titles or previews on the lock screen would be
-a new feature (with its own privacy question), and the extension a new target with its own
-signing and review. Revisit if the owner wants content in alerts (§15 Q14).
+- **Never sent to Edge/APNs:** chat titles (`chats.title`), workspace names
+  (`bots.name`, which is sealed — omitted on all workspace notices), prompts,
+  tool commands/arguments, `SessionAsk.askedBy`, `SessionAsk.goal` (`objective`
+  and `reason`), plan/routine titles or prompts, and model output.
+- **Registry `sessions.asking` stand-in (§6.1):** keeps only pure IDs,
+  timestamps and closed non-text enums — `["requestId", "askedAt",
+  "fromChatId", "permission", "tone"]`. `askedBy` and `goal` stay strictly
+  sealed; a blocked goal is identified solely by its `goal:` prefix in
+  `requestId` with zero text leak.
+- **Host notification event (`crates/engine/src/auth.rs` `notification_event_body`
+  and `crates/engine/src/e2e.rs` `asking_stand_in`):** strips `asking` down to
+  the exact same stand-in (`requestId`, `askedAt`, `fromChatId`, `permission`,
+  `tone`; `asked_by: None`, `goal: None`) before sending over HTTP or WebSocket,
+  so the Worker's `notify_kv` (`eventState:`) never stores `goal.objective`,
+  `goal.reason` or `askedBy`.
+- **Rich decrypted context** (chat titles, workspace names, command/question
+  details, goal objective/reason, routine/plan titles) is rendered only locally
+  on Desktop banners and iOS foreground in-app banners.
+
+**Phase 2 (Notification Service Extension): still out of scope.** One could
+decrypt sealed summaries on the lock screen later: a `mutable-content` alert, a
+Keychain access group shared by the app and the extension holding the AK ring,
+the chat's wrapped CK cached in an App Group container, and a host-sealed
+summary in the payload (APNs allows 4 KB; the ~24 MB extension memory limit is
+enough for HPKE and ChaCha20-Poly1305, and Argon2id never runs there). Phase 1
+deliberately stays on Scheme A with no extension target, extra signing, or
+lock-screen ciphertext decryption. Revisit if the owner asks for decrypted
+previews on the lock screen (§15 Q14).
 
 ## 8. Rollout and shipped clients
 
@@ -947,7 +972,7 @@ Every path from the engine to the Edge, and what it carries for an encrypted cha
 |---|---|---|
 | chat rows, checkpoints (`chat_client`, `host/doc_host/chat2_sync.rs`, `host/chat2_host.rs`) | Loro bytes | envelopes, `e2e1` room |
 | registry rows (`RegistryDoc` writers: `host/workspace_host/entities.rs` previews, titles, bots records, topics, memory rows) | plaintext fields | sealed fields + stand-ins (§6.1) |
-| notification event (`auth.rs`) | full `asking` | stand-in `asking` (§7) |
+| notification event (`auth.rs`) | sanitized stand-in `asking` (`requestId, askedAt, fromChatId, permission, tone`) | sanitized stand-in `asking` (§7) |
 | nudges (`POST /device/:id/nudge {chatId}`) | chat id | unchanged |
 | device relay (Noise or plaintext link) | RPC frames | chat content only over Noise (§10.3) |
 | BotRoom (cross-user network) | questions, answers | unchanged, not end-to-end (§10.4) |

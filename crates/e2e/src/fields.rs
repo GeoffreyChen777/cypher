@@ -181,7 +181,7 @@ pub const SEALED_FIELDS: &[RowRule] = &[
             s(
                 "asking",
                 Keep {
-                    keep: &["requestId", "askedAt", "fromChatId"],
+                    keep: &["requestId", "askedAt", "fromChatId", "permission", "tone"],
                     set: &[],
                 },
             ),
@@ -841,5 +841,48 @@ mod tests {
         assert!(!Json("[]").is_stand_in(Some(&json!([{"id": "h"}]))));
         assert!(Text(CHAT_TITLE).is_stand_in(Some(&json!(CHAT_TITLE))));
         assert!(!Text(CHAT_TITLE).is_stand_in(Some(&json!("Mine"))));
+    }
+
+    #[test]
+    fn session_asking_stand_in_keeps_permission_and_tone_and_seals_text() {
+        let key = ContentKey::from_parts([3; 8], [4; 32]);
+        let fields = map(json!({
+            "chatId": "c1",
+            "status": "awaitingInput",
+            "asking": {
+                "requestId": "req-1",
+                "askedAt": 42,
+                "fromChatId": "sub-1",
+                "permission": "escalate",
+                "tone": "warning",
+                "askedBy": "scout",
+                "goal": {"goalId": "g1", "objective": "SECRET", "reason": "SECRET-REASON"},
+            },
+        }));
+        let sealed = seal_fields("sessions", "c1", &fields, &key);
+        assert_eq!(
+            sealed["asking"],
+            json!({
+                "requestId": "req-1",
+                "askedAt": 42,
+                "fromChatId": "sub-1",
+                "permission": "escalate",
+                "tone": "warning",
+            })
+        );
+        assert!(
+            sealed["askingSealed"]
+                .as_str()
+                .unwrap()
+                .starts_with("e2e1:")
+        );
+        // Without the key: stand-in preserves enums, never leaks goal/askedBy.
+        let locked = unseal_fields("sessions", "c1", &sealed, &Map::new(), &[], true);
+        assert_eq!(locked.fields["asking"], sealed["asking"]);
+        assert_eq!(locked.failed.len(), 1);
+        // With the key: full ask opens cleanly.
+        let opened = unseal_fields("sessions", "c1", &sealed, &Map::new(), &[key], true);
+        assert_eq!(opened.fields, fields);
+        assert!(opened.failed.is_empty() && opened.reseal.is_empty());
     }
 }

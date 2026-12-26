@@ -5,7 +5,10 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cypher_proto::{Session, SessionStatus, SubagentRunMode, SubagentRunStatus};
+use cypher_proto::{
+    PermissionPromptKind, PermissionTone, Session, SessionStatus, SubagentRunMode,
+    SubagentRunStatus,
+};
 use futures::future::BoxFuture;
 
 use crate::util::lock;
@@ -15,14 +18,23 @@ use crate::{
 };
 
 #[derive(PartialEq)]
+struct AskingSignature {
+    request_id: String,
+    permission: Option<PermissionPromptKind>,
+    tone: Option<PermissionTone>,
+    from_chat_id: Option<String>,
+}
+
+#[derive(PartialEq)]
 struct Signature {
     device: String,
     status: SessionStatus,
     started_at: Option<chrono::DateTime<chrono::Utc>>,
     children: Vec<(String, SubagentRunMode, SubagentRunStatus)>,
-    /// The open question's request id: a new question is an event even
-    /// when the status stays awaiting input (plan-asks.md, h).
-    asking: Option<String>,
+    /// The open question's notification-relevant metadata: a new question or a
+    /// change in permission/tone/fromChatId is an event even while the status
+    /// stays awaiting input (plan-asks.md, h; docs/design/notifications.md).
+    asking: Option<AskingSignature>,
 }
 
 impl From<&Session> for Signature {
@@ -39,7 +51,12 @@ impl From<&Session> for Signature {
                 .take(32)
                 .map(|run| (run.run_id.clone(), run.mode, run.status))
                 .collect(),
-            asking: session.asking.as_ref().map(|a| a.request_id.clone()),
+            asking: session.asking.as_ref().map(|a| AskingSignature {
+                request_id: a.request_id.clone(),
+                permission: a.permission,
+                tone: a.tone,
+                from_chat_id: a.from_chat_id.clone(),
+            }),
         }
     }
 }

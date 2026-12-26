@@ -966,7 +966,14 @@ impl Auth {
 
 /// Wire JSON body shared by HTTP `POST /notifications/event` and WebSocket
 /// `t: "notify"` (`path = "event"`, N2).
+///
+/// Always projects `asking` through [`crate::e2e::asking_stand_in`] so
+/// free-text fields (`askedBy`, `goal.objective`, `goal.reason`) never leave
+/// the host for Edge/APNs, while preserving `requestId`, `askedAt`,
+/// `fromChatId`, `permission` and `tone` (docs/design/notifications.md,
+/// docs/design/e2e-chats.md §7).
 pub(crate) fn notification_event_body(session: &cypher_proto::Session) -> serde_json::Value {
+    let asking = session.asking.as_ref().map(crate::e2e::asking_stand_in);
     serde_json::json!({
         "chatId": session.chat_id,
         "deviceId": session.device_id,
@@ -979,7 +986,7 @@ pub(crate) fn notification_event_body(session: &cypher_proto::Session) -> serde_
             "updatedAt": run.updated_at,
         })).collect::<Vec<_>>(),
         // The open question (plan-asks.md §6); absent while none.
-        "asking": session.asking,
+        "asking": asking,
     })
 }
 

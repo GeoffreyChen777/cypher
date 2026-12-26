@@ -896,3 +896,50 @@ async fn unsafe_loaded_avatar_never_reemits_after_org_changing_refresh() {
         "unsafe avatar must not re-emit through an org-changing refresh"
     );
 }
+
+#[test]
+fn notification_event_body_sanitizes_asking_and_keeps_permission_and_tone() {
+    let session = cypher_proto::Session {
+        chat_id: "chat-1".into(),
+        device_id: "dev-1".into(),
+        status: cypher_proto::SessionStatus::AwaitingInput,
+        started_at: Some(chrono::Utc::now()),
+        updated_at: chrono::Utc::now(),
+        subagents: vec![],
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: Some(cypher_proto::SessionAsk {
+            request_id: "goal:g-secret".into(),
+            asked_at: 1_764_400_000_000,
+            permission: Some(cypher_proto::PermissionPromptKind::Escalate),
+            tone: Some(cypher_proto::PermissionTone::Warning),
+            asked_by: Some("SECRET-AGENT".into()),
+            from_chat_id: Some("chat-child".into()),
+            goal: Some(cypher_proto::GoalAsk {
+                goal_id: "g-secret".into(),
+                objective: "SECRET-OBJECTIVE".into(),
+                reason: Some("SECRET-REASON".into()),
+            }),
+        }),
+    };
+    let body = notification_event_body(&session);
+    assert_eq!(
+        body["asking"],
+        serde_json::json!({
+            "requestId": "goal:g-secret",
+            "askedAt": 1_764_400_000_000_i64,
+            "permission": "escalate",
+            "tone": "warning",
+            "fromChatId": "chat-child",
+        })
+    );
+    let raw = body.to_string();
+    assert!(!raw.contains("SECRET-AGENT"));
+    assert!(!raw.contains("SECRET-OBJECTIVE"));
+    assert!(!raw.contains("SECRET-REASON"));
+    assert!(body["asking"].get("askedBy").is_none());
+    assert!(body["asking"].get("goal").is_none());
+}
