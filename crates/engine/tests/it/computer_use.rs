@@ -1,0 +1,2017 @@
+//! Computer Use v1 Engine + RPC integration tests (Milestone M2a).
+//!
+//! Uses `MockDesktopBackend` and deterministic async synchronization (zero bare `sleep` calls).
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use cypher_desktop_control::{
+    AccessPolicy, ActionOutcome, AxInspectOptions, CancellationToken, DesktopAction,
+    DesktopBackend, DesktopResult, EscMonitorGuard, HitTestResult, HudState, MockDesktopBackend,
+    MockDisplay, Rect, ScreenshotOutput, ScreenshotRequest, SystemSettingsPane, TccStatus, UiNode,
+    UiRefTable, UiTreeSnapshot, WindowInfo,
+};
+use cypher_engine::{
+    DesktopController, DesktopHostConfig, EngineCore, HarnessRegistry, JournaledEvent,
+    computer_use::{COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION},
+};
+use cypher_proto::{
+    AgentEvent, ChatConfig, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
+    ComputerUseSystemSettingsPane, DesktopToolReply, DoneStatus, HarnessId, PermissionPromptKind,
+    RunRequest, SandboxLevel, SessionStatus, StopDesktopControlReply, UserInputAnswer,
+};
+use cypher_rpc::{RpcClient, RpcError, memory_client, methods};
+use serde_json::{Value, json};
+use tokio::sync::{Notify, mpsc};
+
+use crate::support::{self, TestHarness, done_with, feed_harness, session_started, wait_for};
+
+const HOST_PID: u32 = 4242;
+const SAFARI_PID: u32 = 5001;
+const NOTES_PID: u32 = 5002;
+const DEV_CYPHER_PID: u32 = 5003;
+const ONEPASS_PID: u32 = 6001;
+const EXTRA_BLOCKED_PID: u32 = 6002;
+
+const WIN_SELF: u32 = 100;
+const WIN_SAFARI: u32 = 200;
+const WIN_NOTES: u32 = 201;
+const WIN_DEV_CYPHER: u32 = 202;
+const WIN_ONEPASS: u32 = 300;
+const WIN_EXTRA_BLOCKED: u32 = 301;
+
+fn sample_windows() -> Vec<WindowInfo> {
+    vec![
+        WindowInfo {
+            window_id: WIN_SELF,
+            pid: HOST_PID,
+            app_name: "Cypher".into(),
+            bundle_id: Some("ai.mvp-lab.cypher".into()),
+            title: "Cypher — Main".into(),
+            bounds: Rect::new(0.0, 0.0, 400.0, 400.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer: 0,
+        },
+        WindowInfo {
+            window_id: WIN_ONEPASS,
+            pid: ONEPASS_PID,
+            app_name: "1Password".into(),
+            bundle_id: Some("com.1password.1password".into()),
+            title: "1Password Vault".into(),
+            bounds: Rect::new(400.0, 0.0, 300.0, 300.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer: 0,
+        },
+        WindowInfo {
+            window_id: WIN_EXTRA_BLOCKED,
+            pid: EXTRA_BLOCKED_PID,
+            app_name: "SecretWallet".into(),
+            bundle_id: Some("com.example.SecretWallet".into()),
+            title: "Vault".into(),
+            bounds: Rect::new(700.0, 0.0, 200.0, 200.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer: 0,
+        },
+        WindowInfo {
+            window_id: WIN_SAFARI,
+            pid: SAFARI_PID,
+            app_name: "Safari".into(),
+            bundle_id: Some("com.apple.Safari".into()),
+            title: "Example Docs".into(),
+            bounds: Rect::new(100.0, 420.0, 600.0, 400.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: true,
+            layer: 0,
+        },
+        WindowInfo {
+            window_id: WIN_NOTES,
+            pid: NOTES_PID,
+            app_name: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+            title: "Scratchpad".into(),
+            bounds: Rect::new(720.0, 420.0, 500.0, 400.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer: 0,
+        },
+        WindowInfo {
+            window_id: WIN_DEV_CYPHER,
+            pid: DEV_CYPHER_PID,
+            app_name: "Cypher Dev".into(),
+            bundle_id: Some("ai.mvp-lab.cypher".into()),
+            title: "Cypher Dev Instance".into(),
+            bounds: Rect::new(920.0, 0.0, 400.0, 350.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer: 0,
+        },
+    ]
+}
+
+fn sample_ui_tree() -> UiNode {
+    UiNode::new("AXWindow")
+        .with_title("Example Docs")
+        .with_bounds(Rect::new(100.0, 420.0, 600.0, 400.0))
+        .with_children(vec![
+            UiNode::new("AXButton")
+                .with_title("Submit")
+                .with_actions(["AXPress"])
+                .with_bounds(Rect::new(120.0, 460.0, 80.0, 30.0)),
+            UiNode::new("AXTextField")
+                .with_title("Search")
+                .with_bounds(Rect::new(220.0, 460.0, 200.0, 30.0)),
+        ])
+}
+
+fn build_mock_backend() -> Arc<MockDesktopBackend> {
+    Arc::new(
+        MockDesktopBackend::new()
+            .with_tcc_status(TccStatus {
+                accessibility: true,
+                screen_recording: true,
+                macos_supported: true,
+            })
+            .with_displays(vec![MockDisplay {
+                display_id: 1,
+                bounds: Rect::new(0.0, 0.0, 1440.0, 900.0),
+                backing_scale: 2.0,
+            }])
+            .with_windows(sample_windows())
+            .with_ui_tree(WIN_SAFARI, sample_ui_tree())
+            .with_ui_tree(
+                WIN_NOTES,
+                UiNode::new("AXWindow")
+                    .with_title("Scratchpad")
+                    .with_children(vec![
+                        UiNode::new("AXButton")
+                            .with_title("New Note")
+                            .with_actions(["AXPress"]),
+                    ]),
+            ),
+    )
+}
+
+fn create_chat(core: &EngineCore, chat_id: &str, title: &str, sandbox: SandboxLevel) {
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox,
+            }),
+            Some("/tmp/cu-test".into()),
+        )
+        .unwrap();
+    core.workspace.rename_chat(chat_id, title).unwrap();
+}
+
+async fn call_desktop_tool(
+    agent_client: &RpcClient,
+    chat_id: &str,
+    tool: &str,
+    args: Value,
+) -> Result<DesktopToolReply, RpcError> {
+    agent_client
+        .call_as(
+            methods::DESKTOP_TOOL,
+            json!({
+                "chatId": chat_id,
+                "tool": tool,
+                "args": args,
+                "toolCallId": format!("call-{tool}"),
+            }),
+        )
+        .await
+}
+
+/// Start a controllable live turn for `chat_id` and return the feed sender used to end it.
+async fn start_live_turn(
+    core: &EngineCore,
+    chat_id: &str,
+    sandbox: SandboxLevel,
+    feed_tx: &mpsc::UnboundedSender<AgentEvent>,
+) {
+    core.sessions
+        .dispatch(
+            chat_id,
+            HarnessId::Mock,
+            RunRequest {
+                prompt: format!("turn-{chat_id}"),
+                cwd: "/tmp/cu-test".into(),
+                sandbox,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                harness: Some(HarnessId::Mock),
+                resume: None,
+                auto_approve: false,
+                attachments: vec![],
+                pending_attachments: vec![],
+                worktree: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    feed_tx
+        .send(session_started(
+            HarnessId::Mock,
+            "mock-1",
+            "/tmp/cu-test",
+            &format!("sess-{chat_id}"),
+            &format!("msg-{chat_id}"),
+        ))
+        .unwrap();
+    wait_for(
+        || {
+            core.sessions.has_run(chat_id)
+                && core
+                    .sessions
+                    .watch_sessions()
+                    .borrow()
+                    .iter()
+                    .any(|s| s.chat_id == chat_id && s.status == SessionStatus::Working)
+        },
+        "run becomes active",
+    )
+    .await;
+}
+
+/// Helper harness serving one feed channel per chat prompt (`turn-<chat_id>`).
+fn multi_chat_feed_harness(
+    chat_ids: &[&str],
+) -> (
+    TestHarness,
+    std::collections::HashMap<String, mpsc::UnboundedSender<AgentEvent>>,
+) {
+    let mut senders = std::collections::HashMap::new();
+    let receivers = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    for &chat_id in chat_ids {
+        let (tx, rx) = mpsc::unbounded_channel();
+        senders.insert(chat_id.to_string(), tx);
+        receivers
+            .lock()
+            .unwrap()
+            .insert(format!("turn-{chat_id}"), rx);
+    }
+    let rx_map = Arc::clone(&receivers);
+    let harness = TestHarness::new(HarnessId::Mock, "MultiFeed", move |req, _controls| {
+        if let Some(rx) = rx_map.lock().unwrap().remove(&req.prompt) {
+            Ok(support::channel_stream(rx))
+        } else {
+            support::script(vec![done_with(DoneStatus::Completed, None)])
+        }
+    });
+    (harness, senders)
+}
+
+/// Wait for the next `InputRequested` event on `sub`, verify it's a Computer Use permission card,
+/// and respond with `choice` (`Allow for this session` or `Deny`).
+async fn answer_next_approval(
+    core: &EngineCore,
+    chat_id: &str,
+    sub: &mut tokio::sync::broadcast::Receiver<JournaledEvent>,
+    choice: &str,
+) -> cypher_proto::UserInputQuestion {
+    loop {
+        let je = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("timed out waiting for InputRequested")
+            .expect("broadcast closed");
+        if let AgentEvent::InputRequested {
+            request_id,
+            questions,
+        } = je.event
+        {
+            assert_eq!(questions.len(), 1);
+            let q = questions[0].clone();
+            let perm = q.permission.as_ref().expect("permission prompt metadata");
+            assert_eq!(perm.kind, PermissionPromptKind::Tool);
+            assert!(perm.card.is_some(), "permission card must be attached");
+            assert_eq!(
+                q.options,
+                vec![
+                    COMPUTER_USE_APPROVE_OPTION.to_string(),
+                    COMPUTER_USE_DENY_OPTION.to_string()
+                ]
+            );
+            let resolved = core
+                .sessions
+                .respond_input(
+                    chat_id,
+                    &request_id,
+                    vec![UserInputAnswer {
+                        question_id: q.id.clone(),
+                        labels: vec![choice.to_string()],
+                    }],
+                )
+                .unwrap();
+            assert!(resolved, "respond_input must resolve pending approval");
+            return q;
+        }
+    }
+}
+
+/// Auto-approve every Computer Use prompt on `chat_id` in the background, returning a stop handle.
+fn spawn_auto_approver(
+    core: Arc<EngineCore>,
+    chat_id: &str,
+    choice: &'static str,
+) -> tokio::task::JoinHandle<Vec<cypher_proto::UserInputQuestion>> {
+    let (_replay, mut sub) = core.sessions.subscribe(chat_id, 0).unwrap();
+    let chat_id = chat_id.to_string();
+    tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Ok(je) = sub.recv().await {
+            if let AgentEvent::InputRequested {
+                request_id,
+                questions,
+            } = je.event
+                && let Some(q) = questions.into_iter().next()
+            {
+                let _ = core.sessions.respond_input(
+                    &chat_id,
+                    &request_id,
+                    vec![UserInputAnswer {
+                        question_id: q.id.clone(),
+                        labels: vec![choice.to_string()],
+                    }],
+                );
+                seen.push(q);
+            }
+        }
+        seen
+    })
+}
+
+fn assemble_desktop_core(
+    dir: &std::path::Path,
+    harness: TestHarness,
+    backend: Arc<dyn DesktopBackend>,
+    local_desktop_mode: bool,
+    idle_timeout: Duration,
+) -> Arc<EngineCore> {
+    let reg = HarnessRegistry::new();
+    reg.register(Arc::new(harness));
+    let core = EngineCore::assemble_with_desktop(
+        dir,
+        Arc::new(reg),
+        HarnessId::Mock,
+        None,
+        DesktopHostConfig::headless()
+            .with_local_desktop_mode(local_desktop_mode)
+            .with_backend(backend)
+            .with_host_pid(HOST_PID)
+            .with_idle_timeout(idle_timeout),
+    )
+    .unwrap();
+    Arc::new(core)
+}
+
+#[tokio::test]
+async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpcs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, _senders) = multi_chat_feed_harness(&["chat-h"]);
+    // Default headless (`local_desktop_mode = false`).
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        false,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-h",
+        "Headless chat",
+        SandboxLevel::WorkspaceWrite,
+    );
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+
+    // Default settings are disabled and seeded with the default blocklist.
+    let settings = client.get_computer_use_settings().await.unwrap();
+    assert!(!settings.enabled);
+    assert_eq!(
+        settings.blocked_bundle_ids,
+        cypher_proto::default_computer_use_blocked_bundle_ids()
+    );
+
+    // Status reports headless ineligible even if settings are enabled.
+    let status = client.get_computer_use_status().await.unwrap();
+    assert!(status.platform_supported);
+    assert!(!status.desktop_host_active);
+    assert!(!status.enabled);
+    assert!(!status.eligible);
+    assert!(!status.ready);
+    assert!(status.active_lock.is_none());
+
+    // Enabling settings persists per device and retains defaults even if caller omits them.
+    let saved = client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+        })
+        .await
+        .unwrap();
+    assert!(saved.enabled);
+    assert!(
+        saved
+            .blocked_bundle_ids
+            .iter()
+            .any(|id| id == "com.1password.1password")
+    );
+    assert!(
+        saved
+            .blocked_bundle_ids
+            .iter()
+            .any(|id| id == "com.example.SecretWallet")
+    );
+
+    // Headless refuses DesktopTool on BOTH AgentRpc and EngineRpc, and refuses OpenSystemSettings.
+    let err = call_desktop_tool(&agent, "chat-h", "desktop_windows", json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("headless"), "{err}");
+
+    let err = client
+        .call(
+            methods::DESKTOP_TOOL,
+            json!({ "chatId": "chat-h", "tool": "desktop_windows", "args": {} }),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().to_lowercase().contains("headless"), "{err}");
+
+    let err = client
+        .open_computer_use_system_settings(ComputerUseSystemSettingsPane::Accessibility)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("local desktop"), "{err}");
+
+    // Flip to local desktop mode, but simulate macOS < 14 unsupported.
+    mock.set_tcc_status(TccStatus {
+        accessibility: false,
+        screen_recording: false,
+        macos_supported: false,
+    });
+    core.configure_desktop(
+        DesktopHostConfig::headless()
+            .with_local_desktop_mode(true)
+            .with_backend(mock.clone())
+            .with_host_pid(HOST_PID),
+    );
+    let status = client.get_computer_use_status().await.unwrap();
+    assert!(!status.platform_supported);
+    assert!(status.desktop_host_active);
+    assert!(!status.eligible);
+    assert_eq!(
+        status.accessibility,
+        ComputerUsePermissionState::Unsupported
+    );
+    assert_eq!(
+        status.screen_recording,
+        ComputerUsePermissionState::Unsupported
+    );
+    let err = call_desktop_tool(&agent, "chat-h", "desktop_windows", json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("macOS 14"), "{err}");
+
+    // Enable macOS 14+ TCC, then test disabled-in-settings refusal.
+    mock.set_tcc_status(TccStatus {
+        accessibility: true,
+        screen_recording: false,
+        macos_supported: true,
+    });
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: false,
+            blocked_bundle_ids: vec![],
+        })
+        .await
+        .unwrap();
+    let status = client.get_computer_use_status().await.unwrap();
+    assert!(status.platform_supported);
+    assert!(status.desktop_host_active);
+    assert!(!status.enabled);
+    assert!(!status.eligible);
+    assert_eq!(status.accessibility, ComputerUsePermissionState::Granted);
+    assert_eq!(status.screen_recording, ComputerUsePermissionState::Denied);
+    let err = call_desktop_tool(&agent, "chat-h", "desktop_windows", json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("disabled"), "{err}");
+
+    // OpenComputerUseSystemSettings works on local macOS 14+ host even while disabled so user can grant TCC.
+    client
+        .open_computer_use_system_settings(ComputerUseSystemSettingsPane::ScreenRecording)
+        .await
+        .unwrap();
+    client
+        .open_computer_use_system_settings(ComputerUseSystemSettingsPane::Accessibility)
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.opened_settings_panes(),
+        vec![
+            SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
+        ]
+    );
+
+    // Local-only RPC rejects foreign targetDeviceId.
+    let err = client
+        .call(
+            methods::GET_COMPUTER_USE_STATUS,
+            json!({ "targetDeviceId": "remote-device-xyz" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("only applies to this device"),
+        "{err}"
+    );
+
+    // AgentRpc rejects unknown / non-local chats and targetDeviceId.
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let err = call_desktop_tool(&agent, "nonexistent-chat", "desktop_windows", json!({}))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("this device"), "{err}");
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn lock_contention_hud_esc_monitor_and_turn_end_error_interrupt_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-a", "chat-b", "chat-err", "chat-int"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-a",
+        "Alpha Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-b",
+        "Beta Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-err",
+        "Error Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-int",
+        "Interrupt Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Start live turns for chat-a and chat-b; lock is lazy (NOT held before first desktop call).
+    start_live_turn(
+        &core,
+        "chat-a",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-a"],
+    )
+    .await;
+    start_live_turn(
+        &core,
+        "chat-b",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-b"],
+    )
+    .await;
+    assert!(
+        client
+            .get_computer_use_status()
+            .await
+            .unwrap()
+            .active_lock
+            .is_none()
+    );
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+
+    // First desktop call on chat-a lazily acquires lock, shows HUD, and starts Esc monitor.
+    let reply = call_desktop_tool(
+        &agent,
+        "chat-a",
+        "desktop_windows",
+        json!({ "action": "list" }),
+    )
+    .await
+    .unwrap();
+    assert!(!reply.is_error, "{reply:?}");
+    let status: ComputerUseStatus = client.get_computer_use_status().await.unwrap();
+    let holder = status.active_lock.expect("chat-a should hold lock");
+    assert_eq!(holder.chat_id, "chat-a");
+    assert_eq!(holder.session_label.as_deref(), Some("Alpha Session"));
+    assert!(mock.current_hud().is_some());
+    assert!(mock.is_esc_monitor_active());
+
+    // Concurrent session chat-b fails fast naming holder ("Alpha Session" / "chat-a").
+    let busy = call_desktop_tool(
+        &agent,
+        "chat-b",
+        "desktop_windows",
+        json!({ "action": "list" }),
+    )
+    .await
+    .unwrap();
+    assert!(busy.is_error);
+    assert!(
+        busy.text.contains("Alpha Session") && busy.text.contains("chat-a"),
+        "expected holder name/id in busy error, got: {}",
+        busy.text
+    );
+    // chat-a still owns lock & HUD.
+    assert_eq!(core.desktop.active_lock_holder().unwrap().chat_id, "chat-a");
+
+    // Completing chat-a's turn auto-releases the lock, hides HUD, and stops Esc monitor.
+    senders["chat-a"]
+        .send(done_with(DoneStatus::Completed, Some("sess-chat-a")))
+        .unwrap();
+    wait_for(
+        || core.desktop.active_lock_holder().is_none(),
+        "lock released on turn completion",
+    )
+    .await;
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+
+    // Now chat-b can acquire the lock cleanly.
+    let reply_b = call_desktop_tool(&agent, "chat-b", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!reply_b.is_error);
+    assert_eq!(core.desktop.active_lock_holder().unwrap().chat_id, "chat-b");
+
+    // StopDesktopControl RPC releases chat-b's lock cleanly.
+    let stopped: StopDesktopControlReply = client.stop_desktop_control(None).await.unwrap();
+    assert!(stopped.stopped);
+    assert_eq!(stopped.released_chat_id.as_deref(), Some("chat-b"));
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+    let second_stop = client.stop_desktop_control(None).await.unwrap();
+    assert!(!second_stop.stopped);
+    assert!(second_stop.released_chat_id.is_none());
+
+    // Turn error auto-releases the lock.
+    start_live_turn(
+        &core,
+        "chat-err",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-err"],
+    )
+    .await;
+    let r = call_desktop_tool(&agent, "chat-err", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!r.is_error);
+    assert_eq!(
+        core.desktop.active_lock_holder().unwrap().chat_id,
+        "chat-err"
+    );
+    senders["chat-err"]
+        .send(done_with(DoneStatus::Errored, None))
+        .unwrap();
+    wait_for(
+        || core.desktop.active_lock_holder().is_none(),
+        "lock released on turn error",
+    )
+    .await;
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+
+    // Turn interrupt auto-releases the lock.
+    start_live_turn(
+        &core,
+        "chat-int",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-int"],
+    )
+    .await;
+    let r = call_desktop_tool(&agent, "chat-int", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!r.is_error);
+    assert_eq!(
+        core.desktop.active_lock_holder().unwrap().chat_id,
+        "chat-int"
+    );
+    core.sessions.interrupt("chat-int").await.unwrap();
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+
+    core.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_expiry_releases_lock_after_60s_and_refreshes_on_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let controller = DesktopController::new(
+        dir.path(),
+        DesktopHostConfig::headless()
+            .with_local_desktop_mode(true)
+            .with_backend(mock.clone())
+            .with_host_pid(HOST_PID)
+            .with_idle_timeout(Duration::from_secs(60)),
+    );
+    controller
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Acquire lock for chat-1 via desktop_windows.
+    let res = controller
+        .execute_tool("chat-1", "desktop_windows", json!({}), None)
+        .await
+        .unwrap();
+    assert!(!res.is_error);
+    assert_eq!(controller.active_lock_holder().unwrap().chat_id, "chat-1");
+    assert!(mock.current_hud().is_some());
+    assert!(mock.is_esc_monitor_active());
+
+    // Advance 45s (< 60s): lock is still held.
+    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(controller.active_lock_holder().unwrap().chat_id, "chat-1");
+
+    // Activity at 45s resets the 60s idle clock.
+    let res = controller
+        .execute_tool("chat-1", "desktop_windows", json!({}), None)
+        .await
+        .unwrap();
+    assert!(!res.is_error);
+
+    // Advance another 45s (90s total, 45s since last activity): still held!
+    tokio::time::advance(Duration::from_secs(45)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(controller.active_lock_holder().unwrap().chat_id, "chat-1");
+
+    // Advance 16s more (61s since last activity): idle timeout expires and releases!
+    tokio::time::advance(Duration::from_secs(16)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(controller.active_lock_holder().is_none());
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+
+    // Another session can immediately acquire after idle release.
+    let res2 = controller
+        .execute_tool("chat-2", "desktop_windows", json!({}), None)
+        .await
+        .unwrap();
+    assert!(!res2.is_error);
+    assert_eq!(controller.active_lock_holder().unwrap().chat_id, "chat-2");
+
+    controller.shutdown();
+}
+
+#[tokio::test]
+async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_depth() {
+    /// Wrapper backend that intentionally fails to filter `list_windows` to prove
+    /// `DesktopController`'s defense-in-depth checks still strip/block self PID & blocklist.
+    struct LeakyListBackend {
+        inner: Arc<MockDesktopBackend>,
+        all_windows: Vec<WindowInfo>,
+        focus_calls: Arc<Mutex<Vec<u32>>>,
+    }
+
+    impl DesktopBackend for LeakyListBackend {
+        fn tcc_status(&self) -> DesktopResult<TccStatus> {
+            self.inner.tcc_status()
+        }
+        fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+            self.inner.open_system_settings(pane)
+        }
+        fn list_windows(&self, _policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>> {
+            // Deliberately ignores policy!
+            Ok(self.all_windows.clone())
+        }
+        fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+            self.focus_calls.lock().unwrap().push(window_id);
+            self.inner.focus_window(window_id, policy)
+        }
+        fn inspect_ui(
+            &self,
+            window_id: u32,
+            options: &AxInspectOptions,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<(UiTreeSnapshot, UiRefTable)> {
+            self.inner.inspect_ui(window_id, options, policy)
+        }
+        fn capture_screenshot(
+            &self,
+            request: &ScreenshotRequest,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<ScreenshotOutput> {
+            self.inner.capture_screenshot(request, policy)
+        }
+        fn hit_test(&self, x: f64, y: f64, policy: &AccessPolicy) -> DesktopResult<HitTestResult> {
+            self.inner.hit_test(x, y, policy)
+        }
+        fn perform_action(
+            &self,
+            action: &DesktopAction,
+            policy: &AccessPolicy,
+            cancel: &CancellationToken,
+        ) -> DesktopResult<ActionOutcome> {
+            self.inner.perform_action(action, policy, cancel)
+        }
+        fn invalidate_refs(&self) {
+            self.inner.invalidate_refs();
+        }
+        fn start_esc_monitor(
+            &self,
+            cancel: CancellationToken,
+            on_escape: Arc<dyn Fn() + Send + Sync>,
+        ) -> DesktopResult<EscMonitorGuard> {
+            self.inner.start_esc_monitor(cancel, on_escape)
+        }
+        fn show_hud(&self, state: &HudState) -> DesktopResult<()> {
+            self.inner.show_hud(state)
+        }
+        fn hide_hud(&self) -> DesktopResult<()> {
+            self.inner.hide_hud()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let focus_calls = Arc::new(Mutex::new(Vec::new()));
+    let leaky = Arc::new(LeakyListBackend {
+        inner: mock.clone(),
+        all_windows: sample_windows(),
+        focus_calls: Arc::clone(&focus_calls),
+    });
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-iso"]);
+    let core = assemble_desktop_core(dir.path(), harness, leaky, true, Duration::from_secs(60));
+    create_chat(
+        &core,
+        "chat-iso",
+        "Isolation Test",
+        SandboxLevel::WorkspaceWrite,
+    );
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-iso",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-iso"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-iso", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. desktop_windows(list) strips self PID, 1Password (default), and SecretWallet (extra),
+    //    while STILL listing the separate Cypher Dev instance (different PID, same bundle ID!).
+    let list_reply = call_desktop_tool(&agent, "chat-iso", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!list_reply.is_error);
+    let parsed: Value = serde_json::from_str(&list_reply.text).unwrap();
+    let ids: Vec<u32> = parsed["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["windowId"].as_u64().unwrap() as u32)
+        .collect();
+    assert!(!ids.contains(&WIN_SELF), "self PID window leaked: {ids:?}");
+    assert!(
+        !ids.contains(&WIN_ONEPASS),
+        "default blocked app leaked: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&WIN_EXTRA_BLOCKED),
+        "extra blocked app leaked: {ids:?}"
+    );
+    assert!(ids.contains(&WIN_SAFARI));
+    assert!(
+        ids.contains(&WIN_DEV_CYPHER),
+        "separate Cypher dev PID should be visible"
+    );
+
+    // 2. Focusing self PID, 1Password, or SecretWallet is rejected BEFORE reaching backend.focus_window!
+    for (win_id, expected_substr) in [
+        (WIN_SELF, "current Cypher process"),
+        (WIN_ONEPASS, "sensitive-app blocklist"),
+        (WIN_EXTRA_BLOCKED, "sensitive-app blocklist"),
+    ] {
+        let reply = call_desktop_tool(
+            &agent,
+            "chat-iso",
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": win_id }),
+        )
+        .await
+        .unwrap();
+        assert!(reply.is_error, "expected block for window {win_id}");
+        assert!(
+            reply.text.contains(expected_substr),
+            "window {win_id}: expected '{expected_substr}', got '{}'",
+            reply.text
+        );
+    }
+    assert!(
+        focus_calls.lock().unwrap().is_empty(),
+        "defense-in-depth must reject self/blocked windows before calling backend.focus_window"
+    );
+
+    // 3. Focusing separate dev Cypher instance (different PID) succeeds!
+    let dev_focus = call_desktop_tool(
+        &agent,
+        "chat-iso",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_DEV_CYPHER }),
+    )
+    .await
+    .unwrap();
+    assert!(!dev_focus.is_error, "{dev_focus:?}");
+    assert_eq!(*focus_calls.lock().unwrap(), vec![WIN_DEV_CYPHER]);
+
+    // 4. Inspect & window screenshot reject self PID and blocked apps.
+    let self_inspect = call_desktop_tool(
+        &agent,
+        "chat-iso",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SELF }),
+    )
+    .await
+    .unwrap();
+    assert!(self_inspect.is_error && self_inspect.text.contains("current Cypher process"));
+
+    let blocked_shot = call_desktop_tool(
+        &agent,
+        "chat-iso",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_ONEPASS }),
+    )
+    .await
+    .unwrap();
+    assert!(blocked_shot.is_error && blocked_shot.text.contains("sensitive-app blocklist"));
+
+    // 5. Clicking coordinates inside self PID window (50, 50) or 1Password (450, 50) is blocked!
+    let self_click = call_desktop_tool(
+        &agent,
+        "chat-iso",
+        "desktop_act",
+        json!({ "actions": [{ "type": "click", "x": 50.0, "y": 50.0 }] }),
+    )
+    .await
+    .unwrap();
+    assert!(self_click.is_error && self_click.text.contains("current Cypher process"));
+
+    let blocked_click = call_desktop_tool(
+        &agent,
+        "chat-iso",
+        "desktop_act",
+        json!({ "actions": [{ "type": "click", "x": 450.0, "y": 50.0 }] }),
+    )
+    .await
+    .unwrap();
+    assert!(blocked_click.is_error && blocked_click.text.contains("sensitive-app blocklist"));
+    assert!(mock.recorded_actions().is_empty());
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_app_approval_denial_caching_and_session_isolation_via_input_requested() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-1", "chat-2"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(&core, "chat-1", "Session 1", SandboxLevel::WorkspaceWrite);
+    create_chat(&core, "chat-2", "Session 2", SandboxLevel::WorkspaceWrite);
+
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-1",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-1"],
+    )
+    .await;
+    let (_replay1, mut sub1) = core.sessions.subscribe("chat-1", 0).unwrap();
+
+    // 1. First attempt to inspect Safari prompts for approval; owner clicks Deny.
+    let agent_c = Arc::clone(&agent);
+    let call_task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-1",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+    });
+    let question = answer_next_approval(&core, "chat-1", &mut sub1, COMPUTER_USE_DENY_OPTION).await;
+    assert!(question.question.contains("Safari"));
+    assert!(question.question.contains("com.apple.Safari"));
+
+    let denied_reply = call_task.await.unwrap();
+    assert!(denied_reply.is_error);
+    assert!(denied_reply.text.contains("denied"), "{denied_reply:?}");
+
+    // 2. Second attempt prompts again; owner clicks "Allow for this session".
+    let agent_c = Arc::clone(&agent);
+    let call_task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-1",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+    });
+    let _ = answer_next_approval(&core, "chat-1", &mut sub1, COMPUTER_USE_APPROVE_OPTION).await;
+    let allowed_reply = call_task.await.unwrap();
+    assert!(!allowed_reply.is_error, "{allowed_reply:?}");
+    let inspect_json: Value = serde_json::from_str(&allowed_reply.text).unwrap();
+    assert_eq!(inspect_json["appName"], "Safari");
+    assert!(
+        inspect_json["outline"]
+            .as_str()
+            .unwrap()
+            .contains("[e1] AXButton")
+    );
+
+    // 3. Subsequent Safari calls in chat-1 succeed immediately with NO second approval prompt!
+    let act_reply = call_desktop_tool(
+        &agent,
+        "chat-1",
+        "desktop_act",
+        json!({ "actions": [{ "type": "ax_press", "refId": "e1" }] }),
+    )
+    .await
+    .unwrap();
+    assert!(!act_reply.is_error, "{act_reply:?}");
+    assert_eq!(mock.recorded_actions().len(), 1);
+
+    // 4. End chat-1's turn to release the lock, then start chat-2: Safari approval MUST NOT leak to chat-2!
+    senders["chat-1"]
+        .send(done_with(DoneStatus::Completed, Some("sess-chat-1")))
+        .unwrap();
+    wait_for(
+        || core.desktop.active_lock_holder().is_none(),
+        "chat-1 lock released",
+    )
+    .await;
+
+    start_live_turn(
+        &core,
+        "chat-2",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-2"],
+    )
+    .await;
+    let (_replay2, mut sub2) = core.sessions.subscribe("chat-2", 0).unwrap();
+    let agent_c = Arc::clone(&agent);
+    let call_task2 = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-2",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+    });
+    // Must prompt chat-2 independently!
+    let q2 = answer_next_approval(&core, "chat-2", &mut sub2, COMPUTER_USE_DENY_OPTION).await;
+    assert!(q2.question.contains("com.apple.Safari"));
+    let denied2 = call_task2.await.unwrap();
+    assert!(denied2.is_error && denied2.text.contains("denied"));
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_only_session_allows_observe_tools_and_blocks_act_and_focus() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-ro"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(&core, "chat-ro", "ReadOnly Session", SandboxLevel::ReadOnly);
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-ro",
+        SandboxLevel::ReadOnly,
+        &senders["chat-ro"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-ro", COMPUTER_USE_APPROVE_OPTION);
+
+    // Mutating desktop_act is blocked BEFORE even acquiring the lock!
+    let act_blocked = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_act",
+        json!({ "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }] }),
+    )
+    .await
+    .unwrap();
+    assert!(act_blocked.is_error);
+    assert!(act_blocked.text.contains("read-only"), "{act_blocked:?}");
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.recorded_actions().is_empty());
+
+    // Mutating desktop_windows(focus) is also blocked in read-only mode.
+    let focus_blocked = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(focus_blocked.is_error);
+    assert!(
+        focus_blocked.text.contains("read-only"),
+        "{focus_blocked:?}"
+    );
+
+    // Read-only observation tools (windows list, inspect_ui, screenshot) ALL succeed!
+    let list_ok = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_windows",
+        json!({ "action": "list" }),
+    )
+    .await
+    .unwrap();
+    assert!(!list_ok.is_error, "{list_ok:?}");
+
+    let inspect_ok = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!inspect_ok.is_error, "{inspect_ok:?}");
+
+    let shot_ok = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot_ok.is_error, "{shot_ok:?}");
+    assert_eq!(shot_ok.images.len(), 1);
+    assert_eq!(shot_ok.images[0].mime_type, "image/png");
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    // Seed a leftover crash scratch file before engine startup to verify boot sweep.
+    let stale_dir = dir.path().join("desktop-scratch").join("crashed-chat-99");
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    let stale_file = stale_dir.join("screenshot-0001.png");
+    std::fs::write(&stale_file, b"stale-bytes").unwrap();
+
+    let mock = build_mock_backend();
+    let custom_png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4, 5, 6, 7, 8];
+    mock.set_screenshot_bytes(Some(custom_png.clone()));
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-shot"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    // Boot sweep removed leftover crash scratch immediately!
+    assert!(
+        !stale_dir.exists(),
+        "startup sweep must remove crashed scratch dir"
+    );
+
+    create_chat(
+        &core,
+        "chat-shot",
+        "Shot Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-shot",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-shot"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-shot", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. Inspect Safari -> gets ref e1 (Submit button).
+    let inspect = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!inspect.is_error);
+    let gen1 = serde_json::from_str::<Value>(&inspect.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+
+    // 2. Capture Safari window screenshot -> stored ONLY in local scratch dir + returned base64.
+    let shot = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot.is_error, "{shot:?}");
+    assert_eq!(shot.images.len(), 1);
+    assert_eq!(shot.images[0].mime_type, "image/png");
+    let expected_b64 = BASE64_STANDARD.encode(&custom_png);
+    assert_eq!(shot.images[0].data, expected_b64);
+
+    let meta: Value = serde_json::from_str(&shot.text).unwrap();
+    let scratch_path = PathBuf::from(meta["screenshotPath"].as_str().unwrap());
+    assert!(scratch_path.starts_with(core.desktop.scratch_root()));
+    assert!(scratch_path.is_file());
+    assert_eq!(std::fs::read(&scratch_path).unwrap(), custom_png);
+
+    // Screenshot MUST NOT exist in synced ChatRoom doc or uploads store!
+    let doc_handle = core.doc_host.open("chat-shot").unwrap();
+    let entries_json = serde_json::to_string(&doc_handle.doc().read_entries().unwrap()).unwrap();
+    assert!(
+        !entries_json.contains(&expected_b64),
+        "screenshot base64 must never enter ChatRoom CRDT"
+    );
+
+    // 3. Click using `coordinateSpace: "image"` maps image pixels -> global logical screen points.
+    // Safari window bounds = (100, 420, 600, 400), backing_scale = 2.0 => native 1200x800 <= 1280.
+    // So image pixel (200, 100) maps to screen logical point (100 + 200/2, 420 + 100/2) = (200, 470).
+    let img_click = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "image",
+            "actions": [{ "type": "click", "x": 200.0, "y": 100.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!img_click.is_error, "{img_click:?}");
+    match mock.recorded_actions().last().unwrap() {
+        DesktopAction::Click { x, y, .. } => {
+            assert!((*x - 200.0).abs() < 1e-6, "mapped x={x}");
+            assert!((*y - 470.0).abs() < 1e-6, "mapped y={y}");
+        }
+        other => panic!("expected Click, got {other:?}"),
+    }
+
+    // 3b. Re-inspecting Safari invalidates the previous generation (gen1 -> gen2).
+    let inspect2 = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!inspect2.is_error);
+    let gen2 = serde_json::from_str::<Value>(&inspect2.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    assert!(gen2 > gen1);
+    let old_gen_err = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_act",
+        json!({
+            "expectedGeneration": gen1,
+            "actions": [{ "type": "ax_press", "refId": "e1" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(old_gen_err.is_error && old_gen_err.text.contains("stale"));
+
+    // 3c. Clicking a different window (Notes at 800, 500) invalidates Safari's refs & screenshot space.
+    let click_notes = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_act",
+        json!({ "actions": [{ "type": "click", "x": 800.0, "y": 500.0 }] }),
+    )
+    .await
+    .unwrap();
+    assert!(!click_notes.is_error, "{click_notes:?}");
+    assert!(core.desktop.active_coordinate_space("chat-shot").is_none());
+
+    // Re-inspect and re-screenshot Safari before testing focus-based invalidation in step 4.
+    let inspect3 = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!inspect3.is_error);
+    let gen3 = serde_json::from_str::<Value>(&inspect3.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    let shot2 = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot2.is_error);
+    assert!(core.desktop.active_coordinate_space("chat-shot").is_some());
+
+    // 4. Focusing a different window (Notes) invalidates BOTH UiRefTable and ScreenshotCoordinateSpace!
+    let focus_notes = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_NOTES }),
+    )
+    .await
+    .unwrap();
+    assert!(!focus_notes.is_error, "{focus_notes:?}");
+    assert!(core.desktop.active_coordinate_space("chat-shot").is_none());
+
+    let stale_ref = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_act",
+        json!({
+            "expectedGeneration": gen3,
+            "actions": [{ "type": "ax_press", "refId": "e1" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(stale_ref.is_error);
+    assert!(stale_ref.text.contains("stale"), "{stale_ref:?}");
+
+    let stale_coord = call_desktop_tool(
+        &agent,
+        "chat-shot",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "image",
+            "actions": [{ "type": "click", "x": 10.0, "y": 10.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(stale_coord.is_error);
+    assert!(
+        stale_coord
+            .text
+            .contains("no active screenshot coordinate space"),
+        "{stale_coord:?}"
+    );
+
+    // 5. Releasing lock deletes scratch screenshot file cleanly!
+    client.stop_desktop_control(None).await.unwrap();
+    assert!(
+        !scratch_path.exists(),
+        "scratch screenshot must be deleted on lock release"
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn physical_esc_aborts_in_flight_batch_releases_lock_hides_hud_and_interrupts_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-esc"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-esc",
+        "Escape Test",
+        SandboxLevel::WorkspaceWrite,
+    );
+
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-esc",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-esc"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-esc", COMPUTER_USE_APPROVE_OPTION);
+
+    // Take a screenshot first so we can verify Esc also cleans up scratch files.
+    let shot = call_desktop_tool(
+        &agent,
+        "chat-esc",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot.is_error);
+    let scratch_path = PathBuf::from(
+        serde_json::from_str::<Value>(&shot.text).unwrap()["screenshotPath"]
+            .as_str()
+            .unwrap(),
+    );
+    assert!(scratch_path.is_file());
+
+    // Arm an action hook that signals once action 0 finishes, right before Wait(5000) & action 2!
+    let first_action_ran = Arc::new(Notify::new());
+    let signal = Arc::clone(&first_action_ran);
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        signal.notify_one();
+    })));
+
+    let agent_c = Arc::clone(&agent);
+    let batch_task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-esc",
+            "desktop_act",
+            json!({
+                "actions": [
+                    { "type": "click", "x": 200.0, "y": 500.0 },
+                    { "type": "wait", "durationMs": 5000 },
+                    { "type": "click", "x": 250.0, "y": 520.0 }
+                ]
+            }),
+        )
+        .await
+        .unwrap()
+    });
+
+    // Wait deterministically for action 0 to execute (now blocked in Wait(5000)), then press physical Esc!
+    tokio::time::timeout(Duration::from_secs(5), first_action_ran.notified())
+        .await
+        .expect("action 0 should run");
+    assert!(mock.trigger_escape(), "Esc monitor should be active");
+
+    let aborted = tokio::time::timeout(Duration::from_secs(3), batch_task)
+        .await
+        .expect("Esc must abort Wait(5000) immediately without waiting 5s")
+        .unwrap();
+    assert!(aborted.is_error);
+    assert!(
+        aborted.text.contains("aborted after 1 completed action"),
+        "expected abort after 1 action, got: {}",
+        aborted.text
+    );
+    // Action 2 must NEVER have executed!
+    assert_eq!(mock.recorded_actions().len(), 1);
+
+    // Lock released, HUD hidden, scratch screenshot deleted, Esc monitor stopped, and turn interrupted!
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.current_hud().is_none());
+    assert!(!scratch_path.exists());
+    wait_for(|| !mock.is_esc_monitor_active(), "Esc monitor torn down").await;
+    wait_for(
+        || !core.sessions.has_run("chat-esc"),
+        "Esc interrupted active turn",
+    )
+    .await;
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn display_screenshot_requires_per_session_display_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, feed_tx) = feed_harness("turn-display", false);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-disp",
+        "Display Shot",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    core.sessions
+        .dispatch(
+            "chat-disp",
+            HarnessId::Mock,
+            RunRequest {
+                prompt: "turn-display".into(),
+                cwd: "/tmp/cu-test".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                harness: Some(HarnessId::Mock),
+                resume: None,
+                auto_approve: false,
+                attachments: vec![],
+                pending_attachments: vec![],
+                worktree: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    feed_tx
+        .send(session_started(
+            HarnessId::Mock,
+            "mock-1",
+            "/tmp/cu-test",
+            "sess-disp",
+            "msg-disp",
+        ))
+        .unwrap();
+    wait_for(|| core.sessions.has_run("chat-disp"), "chat-disp live").await;
+
+    let (_replay, mut sub) = core.sessions.subscribe("chat-disp", 0).unwrap();
+    let agent_c = Arc::clone(&agent);
+    let shot_task = tokio::spawn(async move {
+        call_desktop_tool(&agent_c, "chat-disp", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+    });
+    let q = answer_next_approval(&core, "chat-disp", &mut sub, COMPUTER_USE_APPROVE_OPTION).await;
+    assert!(q.question.contains("main display"), "{q:?}");
+
+    let reply = shot_task.await.unwrap();
+    assert!(!reply.is_error, "{reply:?}");
+    let meta: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(meta["displayId"], 1);
+    assert!(meta["windowId"].is_null());
+    // Self PID + 1Password + (optional extras) excluded from display capture.
+    assert!(meta["excludedWindowCount"].as_u64().unwrap() >= 2);
+    assert_eq!(reply.images.len(), 1);
+
+    // Second display screenshot in same session does NOT re-prompt.
+    let reply2 = call_desktop_tool(&agent, "chat-disp", "desktop_screenshot", json!({}))
+        .await
+        .unwrap();
+    assert!(!reply2.is_error, "{reply2:?}");
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_desktop_control_aborts_in_flight_batch_and_disabling_settings_releases_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-stop"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-stop",
+        "Stop Test",
+        SandboxLevel::WorkspaceWrite,
+    );
+
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-stop",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-stop"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-stop", COMPUTER_USE_APPROVE_OPTION);
+
+    // Pre-approve Safari so the batch starts right away.
+    let init = call_desktop_tool(
+        &agent,
+        "chat-stop",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!init.is_error);
+
+    let first_action_ran = Arc::new(Notify::new());
+    let signal = Arc::clone(&first_action_ran);
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        signal.notify_one();
+    })));
+
+    let agent_c = Arc::clone(&agent);
+    let batch_task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-stop",
+            "desktop_act",
+            json!({
+                "actions": [
+                    { "type": "click", "x": 200.0, "y": 500.0 },
+                    { "type": "wait", "durationMs": 5000 },
+                    { "type": "click", "x": 250.0, "y": 520.0 }
+                ]
+            }),
+        )
+        .await
+        .unwrap()
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), first_action_ran.notified())
+        .await
+        .expect("first action should execute");
+
+    let stop_reply = client.stop_desktop_control(None).await.unwrap();
+    assert!(stop_reply.stopped);
+    assert_eq!(stop_reply.released_chat_id.as_deref(), Some("chat-stop"));
+
+    let aborted = tokio::time::timeout(Duration::from_secs(3), batch_task)
+        .await
+        .expect("StopDesktopControl must abort Wait(5000) immediately")
+        .unwrap();
+    assert!(aborted.is_error);
+    assert!(aborted.text.contains("aborted after 1 completed action"));
+    assert_eq!(mock.recorded_actions().len(), 1);
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.current_hud().is_none());
+
+    // Re-acquire lock, then disable Computer Use in Settings -> immediately releases lock & hides HUD.
+    mock.set_action_hook(None);
+    let re = call_desktop_tool(&agent, "chat-stop", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!re.is_error);
+    assert_eq!(
+        core.desktop.active_lock_holder().unwrap().chat_id,
+        "chat-stop"
+    );
+
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_esc_monitor_active());
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyboard_actions_blocked_when_self_or_blocked_app_is_frontmost_and_esc_cancels_pending_approval()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-kbd", "chat-ro-idle"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-kbd",
+        "Keyboard & Approval Test",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-ro-idle",
+        "ReadOnly Idle",
+        SandboxLevel::ReadOnly,
+    );
+
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Persisted SandboxLevel::ReadOnly blocks desktop_act even when no live run is active.
+    let ro_idle = call_desktop_tool(
+        &agent,
+        "chat-ro-idle",
+        "desktop_act",
+        json!({ "actions": [{ "type": "type_text", "text": "nope" }] }),
+    )
+    .await
+    .unwrap();
+    assert!(ro_idle.is_error && ro_idle.text.contains("read-only"));
+
+    start_live_turn(
+        &core,
+        "chat-kbd",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-kbd"],
+    )
+    .await;
+
+    // Acquire lock via windows list so Esc monitor is armed, then trigger a pending approval for Notes
+    // and abort it via physical Esc (must resolve InputResolved and fail cleanly).
+    let list = call_desktop_tool(&agent, "chat-kbd", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!list.is_error);
+
+    // 1. StopDesktopControl while an approval prompt is pending MUST cancel the tool call,
+    //    release the lock, withdraw the prompt with InputResolved, and keep the turn alive!
+    let (_replay, mut sub) = core.sessions.subscribe("chat-kbd", 0).unwrap();
+    let agent_c = Arc::clone(&agent);
+    let pending_stop = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-kbd",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_NOTES }),
+        )
+        .await
+        .unwrap()
+    });
+    let stop_req_id = loop {
+        let je = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("waiting for InputRequested (stop)")
+            .expect("broadcast open");
+        if let AgentEvent::InputRequested { request_id, .. } = je.event {
+            break request_id;
+        }
+    };
+    let stopped = client.stop_desktop_control(None).await.unwrap();
+    assert!(stopped.stopped);
+    let cancelled_by_stop = tokio::time::timeout(Duration::from_secs(3), pending_stop)
+        .await
+        .expect("StopDesktopControl must cancel pending approval")
+        .unwrap();
+    assert!(cancelled_by_stop.is_error);
+    assert!(
+        cancelled_by_stop.text.contains("cancelled"),
+        "{cancelled_by_stop:?}"
+    );
+    let mut saw_resolved = false;
+    while let Ok(Ok(je)) = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
+        if let AgentEvent::InputResolved { request_id } = je.event
+            && request_id == stop_req_id
+        {
+            saw_resolved = true;
+            break;
+        }
+    }
+    assert!(
+        saw_resolved,
+        "StopDesktopControl withdrawing a pending approval must emit InputResolved"
+    );
+    assert!(core.sessions.has_run("chat-kbd"));
+
+    // 2. Physical Esc while an approval prompt is pending cancels the call, releases the lock,
+    //    and interrupts the active turn!
+    let agent_c = Arc::clone(&agent);
+    let pending_esc = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-kbd",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_NOTES }),
+        )
+        .await
+        .unwrap()
+    });
+    loop {
+        let je = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+            .await
+            .expect("waiting for InputRequested (esc)")
+            .expect("broadcast open");
+        if matches!(je.event, AgentEvent::InputRequested { .. }) {
+            break;
+        }
+    }
+    assert!(mock.trigger_escape());
+    let cancelled_by_esc = tokio::time::timeout(Duration::from_secs(3), pending_esc)
+        .await
+        .expect("Esc must cancel pending approval")
+        .unwrap();
+    assert!(cancelled_by_esc.is_error);
+    assert!(
+        cancelled_by_esc.text.contains("cancelled"),
+        "{cancelled_by_esc:?}"
+    );
+    wait_for(
+        || !core.sessions.has_run("chat-kbd"),
+        "Esc interrupts active turn after cancelling approval",
+    )
+    .await;
+
+    // Now test keyboard type_text / hotkey blocked when self-PID or 1Password is frontmost!
+    let mut self_focused = sample_windows();
+    for w in &mut self_focused {
+        w.is_focused = w.window_id == WIN_SELF;
+    }
+    mock.set_windows(self_focused);
+    let self_type = call_desktop_tool(
+        &agent,
+        "chat-kbd",
+        "desktop_act",
+        json!({ "actions": [{ "type": "type_text", "text": "hello" }] }),
+    )
+    .await
+    .unwrap();
+    assert!(self_type.is_error && self_type.text.contains("current Cypher process"));
+
+    let mut onepass_focused = sample_windows();
+    for w in &mut onepass_focused {
+        w.is_focused = w.window_id == WIN_ONEPASS;
+    }
+    mock.set_windows(onepass_focused);
+    let blocked_hotkey = call_desktop_tool(
+        &agent,
+        "chat-kbd",
+        "desktop_act",
+        json!({ "actions": [{ "type": "hotkey", "spec": "cmd+v" }] }),
+    )
+    .await
+    .unwrap();
+    assert!(blocked_hotkey.is_error && blocked_hotkey.text.contains("sensitive-app blocklist"));
+    assert!(mock.recorded_actions().is_empty());
+
+    core.shutdown().await;
+}

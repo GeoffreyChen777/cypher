@@ -599,6 +599,10 @@ impl<'r> RunLoop<'r> {
 
     fn on_cancel(&mut self) {
         self.interrupted = true;
+        self.scope.inner.release_desktop_lock(
+            self.scope.chat_id,
+            crate::computer_use::ReleaseReason::TurnInterrupted,
+        );
         self.interrupt_deadline =
             Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
     }
@@ -739,6 +743,7 @@ impl<'r> RunLoop<'r> {
 
     fn on_quiesce(&mut self) -> Step {
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
+        inner.release_desktop_lock(chat_id, crate::computer_use::ReleaseReason::TurnCompleted);
         // The window actually applied and the silence actually measured: the
         // configured turn window alone misreported a self-turn park as a
         // full-window one.
@@ -1219,6 +1224,12 @@ impl<'r> RunLoop<'r> {
     fn on_done(&mut self, status: DoneStatus) -> DoneFlow {
         let scope = &self.scope;
         let (inner, chat_id) = (scope.inner, scope.chat_id);
+        let release_reason = match status {
+            DoneStatus::Completed => crate::computer_use::ReleaseReason::TurnCompleted,
+            DoneStatus::Interrupted => crate::computer_use::ReleaseReason::TurnInterrupted,
+            DoneStatus::Errored => crate::computer_use::ReleaseReason::TurnErrored,
+        };
+        inner.release_desktop_lock(chat_id, release_reason);
         // A question still pending at turn end can never be legitimately
         // answered (its turn is over): drain the resolvers NOW, or a late
         // `respond_input` finds one, emits InputResolved, and un-parks
@@ -1314,6 +1325,14 @@ impl<'r> RunLoop<'r> {
     /// End-of-run bookkeeping once the loop has settled on `final_status`.
     fn finish(mut self, final_status: SessionStatus) {
         let (inner, chat_id, run_id) = (self.scope.inner, self.scope.chat_id, self.scope.run_id);
+        let release_reason = if self.interrupted {
+            crate::computer_use::ReleaseReason::TurnInterrupted
+        } else if final_status == SessionStatus::Errored {
+            crate::computer_use::ReleaseReason::TurnErrored
+        } else {
+            crate::computer_use::ReleaseReason::TurnCompleted
+        };
+        inner.release_desktop_lock(chat_id, release_reason);
         // The journal ends on its turn's terminal event. A run can still end
         // with a turn open — the watchdog parked it provisionally, and the
         // reaper, a child death or the stream's end retired the run before

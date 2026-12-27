@@ -55,6 +55,10 @@ pub struct EngineCore {
     /// Owned HERE — the sessions engine's round-end listener only holds a
     /// weak handle to it.
     pub context_recovery: session::context_recovery::ContextRecoveryService,
+    /// Computer Use v1 controller: device-local settings, single-session desktop lock,
+    /// per-session approvals, HUD/Esc wiring, and scratch-only screenshots.
+    /// Defaults to headless (ineligible) until configured for a local desktop host.
+    pub desktop: crate::computer_use::DesktopController,
     pub device_id: String,
     /// Local→synced profile import (account-scoped runtimes only).
     pub local_import: Option<host::local_import::LocalImporter>,
@@ -102,6 +106,20 @@ impl EngineCore {
         let user_id = env_or("USER_ID", DEFAULT_USER_ID);
         let profile = EngineProfile::development(data_dir, &org_id, &user_id);
         Self::assemble_with_profile(profile, registry, default_harness, edge)
+    }
+
+    /// Assemble a development engine configured with an explicit [`crate::DesktopHostConfig`]
+    /// (for headed local desktop wiring or tests injecting `MockDesktopBackend`).
+    pub fn assemble_with_desktop(
+        data_dir: &Path,
+        registry: Arc<HarnessRegistry>,
+        default_harness: HarnessId,
+        edge: Option<EdgeConfig>,
+        desktop: crate::computer_use::DesktopHostConfig,
+    ) -> Result<Self, EngineError> {
+        let core = Self::assemble(data_dir, registry, default_harness, edge)?;
+        core.configure_desktop(desktop);
+        Ok(core)
     }
 
     /// Test seam: assemble a synced profile for an explicit org/user identity.
@@ -331,6 +349,11 @@ impl EngineCore {
             }
         }));
         let spaces_sync = SpacesSync::start(repos.clone(), workspace.clone(), &device_id);
+        let desktop = crate::computer_use::DesktopController::new(
+            data_dir,
+            crate::computer_use::DesktopHostConfig::headless(),
+        );
+        desktop.attach_runtime(sessions.clone(), workspace.clone());
         bots.start_indexer();
         bots.start_hosts();
         // A level changed while a run is live reaches its process at once.
@@ -356,6 +379,7 @@ impl EngineCore {
             memory,
             migrations,
             context_recovery,
+            desktop,
             device_id,
             local_import,
             workspace_scope: profile.scope(),
@@ -375,6 +399,12 @@ impl EngineCore {
 
     pub fn workspace_scope(&self) -> WorkspaceScope {
         self.workspace_scope
+    }
+
+    /// Configure Computer Use v1 host eligibility, platform backend, and excluded host PID.
+    /// Headless runtimes keep the default `DesktopHostConfig::headless()` (`local_desktop_mode = false`).
+    pub fn configure_desktop(&self, config: crate::computer_use::DesktopHostConfig) {
+        self.desktop.configure(config);
     }
 
     /// Attach the auth service (before building the RPC service / relays).
@@ -668,7 +698,8 @@ impl EngineCore {
         .with_migrations(self.migrations.clone())
         .with_github(self.github.clone())
         .with_bots(self.bots.clone())
-        .with_memory(self.memory.clone());
+        .with_memory(self.memory.clone())
+        .with_desktop(self.desktop.clone());
         if let Some(links) = self.links() {
             rpc = rpc.with_links(links);
         }
@@ -726,6 +757,7 @@ impl EngineCore {
             task.abort();
         }
         self.side_chats.shutdown().await;
+        self.desktop.shutdown();
         self.sessions.shutdown().await;
         // Store the settled runs NOW, not only at the end: the desktop app
         // gives its quit hook a fraction of a second, and a run's `Done`

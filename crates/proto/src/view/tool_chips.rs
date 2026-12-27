@@ -357,6 +357,122 @@ fn bot_chip_detail(kind: BotToolKind, input: Option<&serde_json::Value>) -> Stri
     }
 }
 
+/// Computer Use v1 desktop tools (`crate::COMPUTER_USE_TOOLS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopToolKind {
+    Windows,
+    InspectUi,
+    Screenshot,
+    Act,
+}
+
+impl DesktopToolKind {
+    /// Whether the call can mutate desktop state (or change window focus)
+    /// rather than purely observe.
+    pub fn mutates(self, input: Option<&serde_json::Value>) -> bool {
+        match self {
+            Self::Windows => input
+                .and_then(|v| v.get("action"))
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|a| a.eq_ignore_ascii_case("focus")),
+            Self::InspectUi | Self::Screenshot => false,
+            Self::Act => true,
+        }
+    }
+}
+
+/// The Computer Use v1 desktop tool a call is, when it is one.
+pub fn desktop_tool_kind(call: &crate::ToolCall) -> Option<DesktopToolKind> {
+    let crate::ToolCall::Unknown { name, .. } = call else {
+        return None;
+    };
+    let (name, _, via_mcp) = super::split_tool_name(name);
+    if via_mcp {
+        return None;
+    }
+    Some(match name {
+        "desktop_windows" => DesktopToolKind::Windows,
+        "desktop_inspect_ui" => DesktopToolKind::InspectUi,
+        "desktop_screenshot" => DesktopToolKind::Screenshot,
+        "desktop_act" => DesktopToolKind::Act,
+        _ => return None,
+    })
+}
+
+/// Privacy-safe one-line detail for Computer Use v1 tool chips (never includes
+/// typed text, raw AX values, or screenshot payloads).
+fn desktop_chip_detail(kind: DesktopToolKind, input: Option<&serde_json::Value>) -> String {
+    let num = |keys: &[&str]| -> Option<u64> {
+        let input = input?;
+        keys.iter().find_map(|key| input.get(*key)?.as_u64())
+    };
+    let text = |key: &str| -> Option<&str> {
+        input?
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    match kind {
+        DesktopToolKind::Windows => {
+            let action = text("action");
+            let window_id = num(&["windowId", "window_id"]);
+            match (action, window_id) {
+                (Some(act), Some(id)) if act.eq_ignore_ascii_case("focus") => {
+                    format!("focus #{id}")
+                }
+                (Some(act), _) if act.eq_ignore_ascii_case("focus") => "focus".to_string(),
+                (Some(act), _) if act.eq_ignore_ascii_case("list") => "list".to_string(),
+                (Some(act), _) => act.to_string(),
+                (None, Some(id)) => format!("window #{id}"),
+                (None, None) => String::new(),
+            }
+        }
+        DesktopToolKind::InspectUi => num(&["windowId", "window_id"])
+            .map(|id| format!("window #{id}"))
+            .unwrap_or_default(),
+        DesktopToolKind::Screenshot => {
+            if let Some(id) = num(&["windowId", "window_id"]) {
+                format!("window #{id}")
+            } else if let Some(id) = num(&["displayId", "display_id"]) {
+                format!("display #{id}")
+            } else {
+                String::new()
+            }
+        }
+        DesktopToolKind::Act => {
+            let Some(input) = input else {
+                return String::new();
+            };
+            if let Some(actions) = input.get("actions").and_then(serde_json::Value::as_array) {
+                if actions.is_empty() {
+                    return String::new();
+                }
+                if actions.len() == 1 {
+                    return action_kind_label(&actions[0]).unwrap_or_else(|| "1 action".into());
+                }
+                return plural(actions.len(), "action", "actions");
+            }
+            if let Some(action) = input.get("action")
+                && let Some(label) = action_kind_label(action)
+            {
+                return label;
+            }
+            String::new()
+        }
+    }
+}
+
+fn action_kind_label(value: &serde_json::Value) -> Option<String> {
+    let raw = match value {
+        serde_json::Value::String(s) => s.as_str(),
+        serde_json::Value::Object(map) => map.get("type")?.as_str()?,
+        _ => return None,
+    };
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// Per-kind chip label + one-line detail. Labels match zeron's `describeTool`
 /// (tool-chip.tsx) exactly, so the two viewports name a tool identically.
 pub fn tool_chip_content(call: &crate::ToolCall) -> (&'static str, String) {
@@ -370,6 +486,9 @@ fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
     let label = display.label;
     if let (Some(kind), ToolCall::Unknown { input, .. }) = (bot_tool_kind(call), call) {
         return (label, bot_chip_detail(kind, input.as_ref()));
+    }
+    if let (Some(kind), ToolCall::Unknown { input, .. }) = (desktop_tool_kind(call), call) {
+        return (label, desktop_chip_detail(kind, input.as_ref()));
     }
     let detail = match call {
         ToolCall::Exec { command } => command.clone(),
@@ -993,6 +1112,108 @@ mod tests {
                 input: None,
             })
             .is_none()
+        );
+    }
+
+    #[test]
+    fn desktop_tools_render_chips_and_redact_typed_text() {
+        let chip = |name, input| tool_chip_content(&bot_call(name, input));
+        assert_eq!(
+            chip("desktop_windows", serde_json::json!({ "action": "list" })),
+            ("Desktop windows", "list".to_string())
+        );
+        assert_eq!(
+            chip(
+                "desktop_windows",
+                serde_json::json!({ "action": "focus", "windowId": 42 })
+            ),
+            ("Desktop windows", "focus #42".to_string())
+        );
+        assert_eq!(
+            chip("desktop_inspect_ui", serde_json::json!({ "windowId": 7 })),
+            ("Inspect UI", "window #7".to_string())
+        );
+        assert_eq!(
+            chip(
+                "desktop_screenshot",
+                serde_json::json!({ "windowId": 9, "maxDimension": 1280 })
+            ),
+            ("Desktop screenshot", "window #9".to_string())
+        );
+        assert_eq!(
+            chip("desktop_screenshot", serde_json::json!({ "displayId": 2 })),
+            ("Desktop screenshot", "display #2".to_string())
+        );
+        assert_eq!(
+            chip(
+                "desktop_act",
+                serde_json::json!({
+                    "actions": [{ "type": "type_text", "text": "super-secret-password" }]
+                })
+            ),
+            ("Desktop action", "type_text".to_string())
+        );
+        assert_eq!(
+            chip(
+                "desktop_act",
+                serde_json::json!({
+                    "actions": [
+                        { "type": "click", "x": 10, "y": 20 },
+                        { "type": "type_text", "text": "secret" }
+                    ]
+                })
+            ),
+            ("Desktop action", "2 actions".to_string())
+        );
+        // Sanitized kept input (`actions: ["click", "type_text"]`) formats identically
+        // and never retains typed secrets.
+        let raw_act = bot_call(
+            "desktop_act",
+            serde_json::json!({
+                "actions": [
+                    { "type": "click", "x": 10, "y": 20 },
+                    { "type": "type_text", "text": "secret-token" }
+                ]
+            }),
+        );
+        let kept = super::super::kept_input(&raw_act).expect("kept");
+        assert!(!kept.to_string().contains("secret-token"));
+        let kept_call = ToolCall::Unknown {
+            name: "desktop_act".into(),
+            input: Some(kept),
+        };
+        assert_eq!(
+            tool_chip_content(&kept_call),
+            ("Desktop action", "2 actions".to_string())
+        );
+
+        // Mutating classification matches read-only gating rules.
+        let list_call = bot_call("desktop_windows", serde_json::json!({ "action": "list" }));
+        let focus_call = bot_call(
+            "desktop_windows",
+            serde_json::json!({ "action": "focus", "windowId": 1 }),
+        );
+        assert!(
+            !desktop_tool_kind(&list_call)
+                .unwrap()
+                .mutates(Some(&serde_json::json!({"action": "list"})))
+        );
+        assert!(
+            desktop_tool_kind(&focus_call)
+                .unwrap()
+                .mutates(Some(&serde_json::json!({"action": "focus"})))
+        );
+        assert!(!DesktopToolKind::InspectUi.mutates(None));
+        assert!(!DesktopToolKind::Screenshot.mutates(None));
+        assert!(DesktopToolKind::Act.mutates(None));
+
+        // Summary counts desktop calls under the desktop group.
+        assert_eq!(
+            tool_group_summary(&[
+                (list_call, false),
+                (bot_call("desktop_screenshot", serde_json::json!({})), false),
+            ]),
+            "Used desktop control 2 times"
         );
     }
 }

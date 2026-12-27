@@ -1,0 +1,594 @@
+//! Argument parsing, approval card builders, and formatting for Computer Use v1 tools.
+
+use cypher_desktop_control::{
+    AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, DEFAULT_JPEG_QUALITY,
+    DesktopAction, DesktopError, HotkeySpec, ImageFormat, MAX_AX_REFS, MAX_SCREENSHOT_DIMENSION,
+    MouseButton, Rect, ScreenshotRequest, ScreenshotTarget,
+};
+use cypher_proto::{
+    CardDetails, CardLasting, CardSegment, CardTarget, CardText, CardTexts, PermissionCard,
+    PermissionPrompt, PermissionPromptKind, UserInputQuestion,
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Primary approval button label for per-session Computer Use app/display approval.
+pub const COMPUTER_USE_APPROVE_OPTION: &str = "Allow for this session";
+/// Denial button label for per-session Computer Use approval.
+pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WindowsAction {
+    List,
+    Focus { window_id: u32 },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawWindowsArgs {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default, alias = "window_id")]
+    window_id: Option<u32>,
+}
+
+pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopError> {
+    let raw: RawWindowsArgs =
+        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
+            detail: format!("invalid desktop_windows arguments: {e}"),
+        })?;
+    let action = raw
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("list");
+    match action.to_ascii_lowercase().as_str() {
+        "list" => Ok(WindowsAction::List),
+        "focus" => {
+            let window_id = raw.window_id.ok_or_else(|| DesktopError::InvalidArgument {
+                detail: "desktop_windows action='focus' requires windowId".into(),
+            })?;
+            Ok(WindowsAction::Focus { window_id })
+        }
+        other => Err(DesktopError::InvalidArgument {
+            detail: format!(
+                "unsupported desktop_windows action '{other}' (expected 'list' or 'focus')"
+            ),
+        }),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InspectUiArgs {
+    pub window_id: Option<u32>,
+    pub options: AxInspectOptions,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawInspectUiArgs {
+    #[serde(default, alias = "window_id")]
+    window_id: Option<u32>,
+    #[serde(default, alias = "max_depth")]
+    max_depth: Option<usize>,
+    #[serde(default, alias = "max_nodes")]
+    max_nodes: Option<usize>,
+    #[serde(default, alias = "max_refs")]
+    max_refs: Option<usize>,
+    #[serde(default, alias = "include_non_interactive")]
+    include_non_interactive: Option<bool>,
+}
+
+pub(crate) fn parse_inspect_ui_args(args: Value) -> Result<InspectUiArgs, DesktopError> {
+    let raw: RawInspectUiArgs =
+        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
+            detail: format!("invalid desktop_inspect_ui arguments: {e}"),
+        })?;
+    let options = AxInspectOptions {
+        max_depth: raw.max_depth.unwrap_or(DEFAULT_AX_MAX_DEPTH),
+        max_nodes: raw.max_nodes.unwrap_or(DEFAULT_AX_MAX_NODES),
+        max_refs: raw.max_refs.unwrap_or(MAX_AX_REFS),
+        include_non_interactive: raw.include_non_interactive.unwrap_or(true),
+    }
+    .clamped();
+    Ok(InspectUiArgs {
+        window_id: raw.window_id,
+        options,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawScreenshotArgs {
+    #[serde(default, alias = "window_id")]
+    window_id: Option<u32>,
+    #[serde(default, alias = "display_id")]
+    display_id: Option<u32>,
+    #[serde(default)]
+    region: Option<Rect>,
+    #[serde(default, alias = "max_dimension")]
+    max_dimension: Option<u32>,
+    #[serde(default)]
+    format: Option<RawImageFormat>,
+    #[serde(default, alias = "jpeg_quality")]
+    jpeg_quality: Option<f32>,
+    #[serde(default, alias = "include_cursor")]
+    include_cursor: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawImageFormat {
+    String(String),
+    Tagged(ImageFormat),
+}
+
+pub(crate) fn parse_screenshot_args(args: Value) -> Result<ScreenshotRequest, DesktopError> {
+    let raw: RawScreenshotArgs =
+        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
+            detail: format!("invalid desktop_screenshot arguments: {e}"),
+        })?;
+    if raw.window_id.is_some() && raw.display_id.is_some() {
+        return Err(DesktopError::InvalidArgument {
+            detail: "desktop_screenshot accepts either windowId or displayId, not both".into(),
+        });
+    }
+    let target = match raw.window_id {
+        Some(window_id) => ScreenshotTarget::Window { window_id },
+        None => ScreenshotTarget::Display {
+            display_id: raw.display_id,
+        },
+    };
+    let format = match raw.format {
+        None => ImageFormat::Png,
+        Some(RawImageFormat::Tagged(fmt)) => fmt,
+        Some(RawImageFormat::String(name)) => match name.trim().to_ascii_lowercase().as_str() {
+            "" | "png" => ImageFormat::Png,
+            "jpg" | "jpeg" => ImageFormat::Jpeg {
+                quality: raw.jpeg_quality.unwrap_or(DEFAULT_JPEG_QUALITY),
+            },
+            other => {
+                return Err(DesktopError::InvalidArgument {
+                    detail: format!(
+                        "unsupported screenshot format '{other}' (expected 'png' or 'jpeg')"
+                    ),
+                });
+            }
+        },
+    };
+    let request = ScreenshotRequest {
+        target,
+        region: raw.region,
+        max_dimension: raw.max_dimension.unwrap_or(MAX_SCREENSHOT_DIMENSION),
+        format,
+        include_cursor: raw.include_cursor,
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CoordinateSpaceMode {
+    #[default]
+    Screen,
+    Image,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ActArgs {
+    pub actions: Vec<DesktopAction>,
+    pub coordinate_space: CoordinateSpaceMode,
+    pub expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawActArgs {
+    #[serde(default)]
+    actions: Option<Vec<RawDesktopAction>>,
+    #[serde(default)]
+    action: Option<RawDesktopAction>,
+    #[serde(default, alias = "coordinate_space")]
+    coordinate_space: Option<String>,
+    #[serde(default, alias = "expected_generation")]
+    expected_generation: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RawHotkeySpec {
+    String(String),
+    Struct(HotkeySpec),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum RawDesktopAction {
+    AxPress {
+        #[serde(alias = "refId")]
+        ref_id: String,
+    },
+    AxSetValue {
+        #[serde(alias = "refId")]
+        ref_id: String,
+        value: String,
+    },
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_clicks")]
+        clicks: u32,
+    },
+    MoveMouse {
+        x: f64,
+        y: f64,
+    },
+    Drag {
+        #[serde(alias = "fromX")]
+        from_x: f64,
+        #[serde(alias = "fromY")]
+        from_y: f64,
+        #[serde(alias = "toX")]
+        to_x: f64,
+        #[serde(alias = "toY")]
+        to_y: f64,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_drag_ms", alias = "durationMs")]
+        duration_ms: u64,
+    },
+    Scroll {
+        x: f64,
+        y: f64,
+        #[serde(alias = "deltaX")]
+        delta_x: i32,
+        #[serde(alias = "deltaY")]
+        delta_y: i32,
+    },
+    TypeText {
+        text: String,
+    },
+    Hotkey {
+        #[serde(alias = "hotkey", alias = "keys")]
+        spec: RawHotkeySpec,
+    },
+    Wait {
+        #[serde(alias = "durationMs")]
+        duration_ms: u64,
+    },
+}
+
+const fn default_clicks() -> u32 {
+    1
+}
+
+const fn default_drag_ms() -> u64 {
+    250
+}
+
+impl RawDesktopAction {
+    fn into_action(self) -> Result<DesktopAction, DesktopError> {
+        Ok(match self {
+            Self::AxPress { ref_id } => DesktopAction::AxPress { ref_id },
+            Self::AxSetValue { ref_id, value } => DesktopAction::AxSetValue { ref_id, value },
+            Self::Click {
+                x,
+                y,
+                button,
+                clicks,
+            } => DesktopAction::Click {
+                x,
+                y,
+                button,
+                clicks,
+            },
+            Self::MoveMouse { x, y } => DesktopAction::MoveMouse { x, y },
+            Self::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            } => DesktopAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                button,
+                duration_ms,
+            },
+            Self::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => DesktopAction::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            },
+            Self::TypeText { text } => DesktopAction::TypeText { text },
+            Self::Hotkey { spec } => {
+                let parsed = match spec {
+                    RawHotkeySpec::String(s) => HotkeySpec::parse(&s)?,
+                    RawHotkeySpec::Struct(s) => {
+                        s.validate()?;
+                        s
+                    }
+                };
+                DesktopAction::Hotkey { spec: parsed }
+            }
+            Self::Wait { duration_ms } => DesktopAction::Wait { duration_ms },
+        })
+    }
+}
+
+pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
+    let raw: RawActArgs =
+        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
+            detail: format!("invalid desktop_act arguments: {e}"),
+        })?;
+    let raw_actions = match (raw.actions, raw.action) {
+        (Some(list), None) => list,
+        (None, Some(single)) => vec![single],
+        (Some(_), Some(_)) => {
+            return Err(DesktopError::InvalidArgument {
+                detail: "desktop_act accepts either 'actions' or 'action', not both".into(),
+            });
+        }
+        (None, None) => {
+            return Err(DesktopError::InvalidArgument {
+                detail: "desktop_act requires 'actions' (1..=8 actions) or 'action'".into(),
+            });
+        }
+    };
+    let mut actions = Vec::with_capacity(raw_actions.len());
+    for raw_action in raw_actions {
+        actions.push(raw_action.into_action()?);
+    }
+    let coordinate_space = match raw
+        .coordinate_space
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None | Some("screen") | Some("logical") => CoordinateSpaceMode::Screen,
+        Some("image") | Some("screenshot") => CoordinateSpaceMode::Image,
+        Some(other) => {
+            return Err(DesktopError::InvalidArgument {
+                detail: format!(
+                    "unsupported coordinateSpace '{other}' (expected 'screen' or 'image')"
+                ),
+            });
+        }
+    };
+    Ok(ActArgs {
+        actions,
+        coordinate_space,
+        expected_generation: raw.expected_generation,
+    })
+}
+
+fn plain(text: impl Into<String>) -> CardSegment {
+    CardSegment {
+        text: text.into(),
+        code: false,
+        label: false,
+        mark: None,
+    }
+}
+
+fn code(text: impl Into<String>) -> CardSegment {
+    CardSegment {
+        text: text.into(),
+        code: true,
+        label: false,
+        mark: None,
+    }
+}
+
+fn label(text: impl Into<String>) -> CardSegment {
+    CardSegment {
+        text: text.into(),
+        code: false,
+        label: true,
+        mark: None,
+    }
+}
+
+/// Build the structured `UserInputQuestion` + `PermissionCard` asking the owner
+/// to approve Computer Use access to one target application for this session.
+pub(crate) fn app_approval_question(
+    question_id: String,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    capability: &str,
+    tool_name: &str,
+    tool_call_id: Option<String>,
+) -> UserInputQuestion {
+    let target_display = match bundle_id {
+        Some(bid) => format!("{app_name} ({bid})"),
+        None => app_name.to_string(),
+    };
+    let target_value = bundle_id.unwrap_or(app_name).to_string();
+
+    let mut title = vec![plain(format!("Allow Computer Use access to {app_name}"))];
+    if let Some(bid) = bundle_id {
+        title.push(plain(" ("));
+        title.push(code(bid));
+        title.push(plain(")"));
+    }
+
+    let mut relation = vec![vec![label("Application: "), plain(app_name)]];
+    if let Some(bid) = bundle_id {
+        relation.push(vec![label("Bundle ID: "), code(bid)]);
+    }
+    relation.push(vec![label("Capability: "), plain(capability)]);
+    relation.push(vec![label("Tool: "), code(tool_name)]);
+
+    let card = PermissionCard {
+        version: 1,
+        lang: "en".into(),
+        category: "desktop-control".into(),
+        floor: None,
+        review: None,
+        review_cause: None,
+        concern: None,
+        text: CardTexts {
+            en: CardText {
+                risk: "Computer Use".into(),
+                title,
+                why: vec![
+                    label("Approval required: "),
+                    plain(
+                        "Each application requires explicit per-session approval before Computer Use can inspect, screenshot, focus, or interact with it.",
+                    ),
+                ],
+                relation,
+                fold: vec![plain("Details")],
+                heading: Some("Permission request".into()),
+                body_label: Some("Scope".into()),
+                more: vec![vec![
+                    label("Duration: "),
+                    plain(
+                        "This session only (not saved after restart). Press Esc at any time to abort.",
+                    ),
+                ]],
+            },
+            zh: None,
+        },
+        targets: vec![CardTarget {
+            kind: "app".into(),
+            value: target_value.clone(),
+            mark: None,
+        }],
+        details: CardDetails {
+            body: vec![plain(format!(
+                "{capability} on {target_display} via {tool_name}"
+            ))],
+            change: None,
+        },
+        purpose: Some(capability.to_string()),
+        owner: None,
+        judge_note: None,
+        lasting: Some(CardLasting {
+            option: COMPUTER_USE_APPROVE_OPTION.into(),
+            scope: "session".into(),
+            patterns: vec![target_value],
+        }),
+    };
+
+    UserInputQuestion {
+        id: question_id,
+        header: "Computer Use".into(),
+        question: format!(
+            "Allow this session to access {target_display}?\n\nContext:\nTool: {tool_name}\nNote: Capability: {capability}. Approval applies only to this session and is not saved after restart."
+        ),
+        options: vec![
+            COMPUTER_USE_APPROVE_OPTION.into(),
+            COMPUTER_USE_DENY_OPTION.into(),
+        ],
+        multi_select: false,
+        permission: Some(PermissionPrompt {
+            kind: PermissionPromptKind::Tool,
+            tool_call_id,
+            card: Some(card),
+        }),
+        asked_by: None,
+    }
+}
+
+/// Build the structured `UserInputQuestion` + `PermissionCard` asking the owner
+/// to approve display-wide screenshots for this session.
+pub(crate) fn display_capture_approval_question(
+    question_id: String,
+    display_id: Option<u32>,
+    tool_call_id: Option<String>,
+) -> UserInputQuestion {
+    let scope_label = match display_id {
+        Some(id) => format!("display #{id}"),
+        None => "main display".to_string(),
+    };
+    let card = PermissionCard {
+        version: 1,
+        lang: "en".into(),
+        category: "desktop-control".into(),
+        floor: None,
+        review: None,
+        review_cause: None,
+        concern: None,
+        text: CardTexts {
+            en: CardText {
+                risk: "Computer Use".into(),
+                title: vec![plain(format!(
+                    "Allow display screenshot capture ({scope_label})"
+                ))],
+                why: vec![
+                    label("Approval required: "),
+                    plain(
+                        "Display-wide screenshots capture visible windows (excluding Cypher and blocked sensitive apps) and require explicit approval once per session.",
+                    ),
+                ],
+                relation: vec![
+                    vec![label("Target: "), plain(&scope_label)],
+                    vec![label("Tool: "), code("desktop_screenshot")],
+                    vec![
+                        label("Storage: "),
+                        plain("Local scratch folder only (never synced to ChatRoom or cloud)"),
+                    ],
+                ],
+                fold: vec![plain("Details")],
+                heading: Some("Permission request".into()),
+                body_label: Some("Scope".into()),
+                more: vec![vec![
+                    label("Duration: "),
+                    plain("This session only (not saved after restart)."),
+                ]],
+            },
+            zh: None,
+        },
+        targets: vec![CardTarget {
+            kind: "display".into(),
+            value: scope_label.clone(),
+            mark: None,
+        }],
+        details: CardDetails {
+            body: vec![plain(format!(
+                "Capture {scope_label} via desktop_screenshot"
+            ))],
+            change: None,
+        },
+        purpose: Some(format!("Capture {scope_label} screenshot")),
+        owner: None,
+        judge_note: None,
+        lasting: Some(CardLasting {
+            option: COMPUTER_USE_APPROVE_OPTION.into(),
+            scope: "session".into(),
+            patterns: vec!["display".into()],
+        }),
+    };
+
+    UserInputQuestion {
+        id: question_id,
+        header: "Computer Use".into(),
+        question: format!(
+            "Allow this session to capture {scope_label}?\n\nContext:\nTool: desktop_screenshot\nNote: Cypher windows and blocked sensitive apps are excluded. Screenshots stay in a local scratch folder only."
+        ),
+        options: vec![
+            COMPUTER_USE_APPROVE_OPTION.into(),
+            COMPUTER_USE_DENY_OPTION.into(),
+        ],
+        multi_select: false,
+        permission: Some(PermissionPrompt {
+            kind: PermissionPromptKind::Tool,
+            tool_call_id,
+            card: Some(card),
+        }),
+        asked_by: None,
+    }
+}

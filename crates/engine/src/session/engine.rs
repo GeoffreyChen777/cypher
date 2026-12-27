@@ -278,6 +278,9 @@ struct Inner {
     /// Hear every unattended run the engine stopped for asking for input:
     /// the bot scheduler settles the routine or task run as failed.
     unattended_listeners: Mutex<Vec<UnattendedListener>>,
+    /// Release a chat's active Computer Use desktop lock when its turn completes,
+    /// errors, or is interrupted (wired by [`crate::DesktopController::attach_runtime`]).
+    desktop_release: Mutex<Option<DesktopReleaseHook>>,
     /// Temporary Side Chat ids: in-memory status + harness-session
     /// continuity ONLY. Everything that would make a chat observable or durable
     /// — the public `sessions_tx` watch, workspace session rows, the run
@@ -524,6 +527,10 @@ pub type TurnListener = Arc<dyn Fn(&str, TurnEvent<'_>) + Send + Sync>;
 /// Unattended-stop hook: called once per run the engine stopped.
 pub type UnattendedListener = Arc<dyn Fn(&UnattendedStop) + Send + Sync>;
 
+/// Computer Use lock release hook fired on turn completion, error, or interrupt.
+pub(crate) type DesktopReleaseHook =
+    Arc<dyn Fn(&str, crate::computer_use::ReleaseReason) + Send + Sync>;
+
 /// The input bridge a run asks its questions through.
 type InputBridge =
     Box<dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync>;
@@ -580,6 +587,7 @@ impl SessionsEngine {
             turn_listener: OnceLock::new(),
             memory: OnceLock::new(),
             unattended_listeners: Mutex::new(Vec::new()),
+            desktop_release: Mutex::new(None),
             ephemeral: Mutex::new(HashSet::new()),
             ephemeral_tx: Mutex::new(HashMap::new()),
             plugin_epoch: AtomicU64::new(0),
@@ -892,6 +900,69 @@ impl SessionsEngine {
     /// Add an unattended-stop listener (engine assembly; tests add more).
     pub fn add_unattended_listener(&self, listener: UnattendedListener) {
         lock(&self.inner.unattended_listeners).push(listener);
+    }
+
+    /// Wire the Computer Use lock-release hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_release_hook(&self, hook: DesktopReleaseHook) {
+        *lock(&self.inner.desktop_release) = Some(hook);
+    }
+
+    /// Clear the Computer Use lock-release hook on shutdown.
+    pub(crate) fn clear_desktop_release_hook(&self) {
+        *lock(&self.inner.desktop_release) = None;
+    }
+
+    /// Emit an interactive `InputRequested` prompt on `chat_id`'s live run and await
+    /// the owner's `RespondInput` answer (reusing the exact same `pending_inputs` /
+    /// `InputRequested` / `InputResolved` / `forward_input` lifecycle as harness prompts).
+    ///
+    /// Unattended runs immediately deny; dropping the returned receiver automatically
+    /// withdraws the pending prompt and emits `InputResolved`.
+    pub fn request_input(
+        &self,
+        chat_id: &str,
+        questions: Vec<UserInputQuestion>,
+    ) -> Result<oneshot::Receiver<Vec<UserInputAnswer>>, EngineError> {
+        if self.inner.is_unattended(chat_id) {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Vec::new());
+            return Ok(rx);
+        }
+        let target = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| (h.pending_inputs.clone(), h.engine_tx.clone()));
+        let Some((pending, engine_tx)) = target else {
+            return Err(EngineError::Other(format!(
+                "Cannot request approval for chat {chat_id}: no active run"
+            )));
+        };
+        let (tx, rx) = oneshot::channel();
+        let (mut answer_tx, answer_rx) = oneshot::channel();
+        let request_id = new_id();
+        lock(&pending).insert(request_id.clone(), tx);
+        let _ = engine_tx.send(AgentEvent::InputRequested {
+            request_id: request_id.clone(),
+            questions: questions.clone(),
+        });
+        let forward = self.inner.forward_input(chat_id, &request_id, questions);
+        tokio::spawn(async move {
+            tokio::select! {
+                answers = rx => {
+                    if let Ok(answers) = answers {
+                        let _ = answer_tx.send(answers);
+                    }
+                }
+                () = answer_tx.closed() => {
+                    if lock(&pending).remove(&request_id).is_some() {
+                        let _ = engine_tx.send(AgentEvent::InputResolved { request_id });
+                    }
+                }
+            }
+            if let Some(forward) = forward {
+                forward.retire();
+            }
+        });
+        Ok(answer_rx)
     }
 
     // ── temporary Side Chat support ─────────────────────────────
@@ -1729,6 +1800,10 @@ impl SessionsEngine {
     /// `Done{interrupted}` and its streaming entry stamped `aborted`; this waits
     /// (bounded) for that settlement so callers observe a consistent doc.
     pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
+        // Release any active Computer Use desktop lock immediately so in-flight
+        // actions / approvals abort without blocking interrupt teardown.
+        self.inner
+            .release_desktop_lock(chat_id, crate::computer_use::ReleaseReason::TurnInterrupted);
         let target = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -2003,6 +2078,18 @@ fn unattended_input(
 }
 
 impl Inner {
+    /// Release any Computer Use desktop control lock held by `chat_id` (no-op if none).
+    pub(super) fn release_desktop_lock(
+        &self,
+        chat_id: &str,
+        reason: crate::computer_use::ReleaseReason,
+    ) {
+        let hook = lock(&self.desktop_release).clone();
+        if let Some(hook) = hook {
+            hook(chat_id, reason);
+        }
+    }
+
     /// The recycle epoch a run on `harness` watches: every recycle, plus the
     /// Pi-package ones for a Pi run. A turn parks only while it is unchanged.
     fn recycle_epoch(&self, harness: HarnessId) -> u64 {

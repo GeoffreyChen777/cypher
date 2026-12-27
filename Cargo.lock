@@ -1859,6 +1859,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "cypher-desktop-control",
  "cypher-doc",
  "cypher-e2e",
  "cypher-env",

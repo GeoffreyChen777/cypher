@@ -520,6 +520,23 @@ pub mod methods {
     /// `ChatEncryption` of `{chatId}` as its host knows it.
     pub const GET_CHAT_ENCRYPTION: &str = "GetChatEncryption";
 
+    // ── Computer Use v1 (docs/design/computer-use.md) ──
+    // Strictly local-desktop only: never forwarded over device-room relay.
+    /// One Computer Use tool call (`desktop_windows`, `desktop_inspect_ui`,
+    /// `desktop_screenshot`, `desktop_act`) from a local agent run (`agent.sock`):
+    /// `{chatId, tool, args?, toolCallId?}` → `{text, images?, isError?}`.
+    pub const DESKTOP_TOOL: &str = "DesktopTool";
+    /// Device-local Computer Use settings (`ComputerUseSettings`).
+    pub const GET_COMPUTER_USE_SETTINGS: &str = "GetComputerUseSettings";
+    /// Persist device-local Computer Use settings (`ComputerUseSettings`).
+    pub const SET_COMPUTER_USE_SETTINGS: &str = "SetComputerUseSettings";
+    /// Platform eligibility, macOS TCC states, and active lock holder (`ComputerUseStatus`).
+    pub const GET_COMPUTER_USE_STATUS: &str = "GetComputerUseStatus";
+    /// Open a macOS System Settings privacy pane (`{pane: "accessibility" | "screen_recording"}`).
+    pub const OPEN_COMPUTER_USE_SYSTEM_SETTINGS: &str = "OpenComputerUseSystemSettings";
+    /// Immediately abort and release active desktop control (`{chatId?}` → `StopDesktopControlReply`).
+    pub const STOP_DESKTOP_CONTROL: &str = "StopDesktopControl";
+
     /// How one method is answered and routed. The engine derives its routing
     /// predicates from [`SPECS`], so adding a method means adding its constant
     /// above and one entry there.
@@ -934,6 +951,13 @@ pub mod methods {
         MethodSpec::unary(GET_CHAT_ENCRYPTION)
             .forwardable()
             .noise_only(),
+        // Computer Use v1: strictly local macOS desktop host only (never relayed).
+        MethodSpec::unary(DESKTOP_TOOL).local().chat_content(),
+        MethodSpec::unary(GET_COMPUTER_USE_SETTINGS).local(),
+        MethodSpec::unary(SET_COMPUTER_USE_SETTINGS).local(),
+        MethodSpec::unary(GET_COMPUTER_USE_STATUS).local(),
+        MethodSpec::unary(OPEN_COMPUTER_USE_SYSTEM_SETTINGS).local(),
+        MethodSpec::unary(STOP_DESKTOP_CONTROL).local(),
     ];
 
     /// Methods that carry no chat content: device-local files, terminals and
@@ -1080,6 +1104,11 @@ pub mod methods {
         REMOVE_TRUSTED_DEVICE,
         SET_REQUIRE_PAIRED_DEVICES,
         SET_DEVICE_RECEIVE_ONLY,
+        GET_COMPUTER_USE_SETTINGS,
+        SET_COMPUTER_USE_SETTINGS,
+        GET_COMPUTER_USE_STATUS,
+        OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+        STOP_DESKTOP_CONTROL,
     ];
 
     /// The spec for `name`, or `None` for an unknown method.
@@ -1633,5 +1662,109 @@ mod tests {
             let spec = methods::spec(method).unwrap();
             assert!(spec.forwardable && !spec.stream && spec.chat_content && !spec.local);
         }
+    }
+
+    #[tokio::test]
+    async fn computer_use_rpc_specs_are_local_and_helpers_round_trip() {
+        for method in [
+            methods::GET_COMPUTER_USE_SETTINGS,
+            methods::SET_COMPUTER_USE_SETTINGS,
+            methods::GET_COMPUTER_USE_STATUS,
+            methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+            methods::STOP_DESKTOP_CONTROL,
+        ] {
+            let spec = methods::spec(method).unwrap();
+            assert!(spec.local && !spec.forwardable && !spec.stream && !spec.chat_content);
+        }
+        let desktop_tool = methods::spec(methods::DESKTOP_TOOL).unwrap();
+        assert!(
+            desktop_tool.local
+                && !desktop_tool.forwardable
+                && !desktop_tool.stream
+                && desktop_tool.chat_content
+        );
+
+        struct ComputerUseStub;
+
+        #[async_trait]
+        impl RpcService for ComputerUseStub {
+            async fn handle(
+                &self,
+                method: &str,
+                params: serde_json::Value,
+            ) -> Result<RpcReply, RpcError> {
+                match method {
+                    methods::GET_COMPUTER_USE_SETTINGS => {
+                        RpcReply::value(&cypher_proto::ComputerUseSettings::default())
+                    }
+                    methods::SET_COMPUTER_USE_SETTINGS => {
+                        let s: cypher_proto::ComputerUseSettings = parse_params(params)?;
+                        RpcReply::value(&s.normalized())
+                    }
+                    methods::GET_COMPUTER_USE_STATUS => {
+                        RpcReply::value(&cypher_proto::ComputerUseStatus {
+                            platform_supported: true,
+                            desktop_host_active: true,
+                            enabled: true,
+                            eligible: true,
+                            screen_recording: cypher_proto::ComputerUsePermissionState::Granted,
+                            accessibility: cypher_proto::ComputerUsePermissionState::Granted,
+                            ready: true,
+                            reason: None,
+                            active_lock: None,
+                        })
+                    }
+                    methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS => {
+                        let pane: cypher_proto::ComputerUseSystemSettingsPane =
+                            serde_json::from_value(params.get("pane").cloned().unwrap_or_default())
+                                .map_err(|e| RpcError::BadParams(e.to_string()))?;
+                        assert_eq!(
+                            pane,
+                            cypher_proto::ComputerUseSystemSettingsPane::Accessibility
+                        );
+                        RpcReply::ok()
+                    }
+                    methods::STOP_DESKTOP_CONTROL => {
+                        RpcReply::value(&cypher_proto::StopDesktopControlReply {
+                            stopped: true,
+                            released_chat_id: params
+                                .get("chatId")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
+                        })
+                    }
+                    other => Err(RpcError::UnknownMethod(other.into())),
+                }
+            }
+        }
+
+        let client = memory_client(Arc::new(ComputerUseStub));
+        let settings = client.get_computer_use_settings().await.unwrap();
+        assert!(!settings.enabled);
+        let updated = client
+            .set_computer_use_settings(&cypher_proto::ComputerUseSettings {
+                enabled: true,
+                blocked_bundle_ids: vec!["com.example.Secret".into()],
+            })
+            .await
+            .unwrap();
+        assert!(updated.enabled);
+        assert!(
+            updated
+                .blocked_bundle_ids
+                .iter()
+                .any(|id| id == "com.1password.1password")
+        );
+        let status = client.get_computer_use_status().await.unwrap();
+        assert!(status.ready);
+        client
+            .open_computer_use_system_settings(
+                cypher_proto::ComputerUseSystemSettingsPane::Accessibility,
+            )
+            .await
+            .unwrap();
+        let stopped = client.stop_desktop_control(Some("chat-1")).await.unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.released_chat_id.as_deref(), Some("chat-1"));
     }
 }

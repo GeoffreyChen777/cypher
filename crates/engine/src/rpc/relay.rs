@@ -144,6 +144,12 @@ mod tests {
             methods::JOIN_DEVICE_GROUP,
             methods::REMOVE_TRUSTED_DEVICE,
             methods::WATCH_DEVICE_TRUST,
+            methods::DESKTOP_TOOL,
+            methods::GET_COMPUTER_USE_SETTINGS,
+            methods::SET_COMPUTER_USE_SETTINGS,
+            methods::GET_COMPUTER_USE_STATUS,
+            methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+            methods::STOP_DESKTOP_CONTROL,
         ] {
             let err = call(method, serde_json::json!({})).await.err().unwrap();
             assert!(

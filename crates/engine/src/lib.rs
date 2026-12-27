@@ -11,6 +11,7 @@
 mod auth;
 pub mod bots;
 pub mod commands;
+pub mod computer_use;
 mod core;
 mod device_identity;
 pub mod device_trust;
@@ -36,6 +37,10 @@ mod util;
 pub use cypher_proto::{EngineInfo, HarnessId, WorkspaceScope};
 
 pub use auth::{Auth, AuthConfig, AuthState, AuthUser, OrgMembership};
+pub use computer_use::{
+    ComputerUseSettingsStore, DEFAULT_DESKTOP_IDLE_TIMEOUT, DesktopController, DesktopGuard,
+    DesktopHostConfig, DesktopToolError, ReleaseReason, SessionScreenshotSpace,
+};
 pub use core::EngineCore;
 pub use error::EngineError;
 pub use git::diff_sync::{
@@ -56,7 +61,8 @@ pub use registry::{
 pub use runtime::{Engine, EngineConfig, EngineRuntime, serve_ipc, shutdown_signal};
 pub use session::context_recovery::{ContextRecoveryService, ContextRecoverySettingsStore};
 pub use session::engine::{
-    FinishHook, FinishPoint, QuiesceWindows, Recycle, SessionsEngine, SteerOutcome, TurnEvent,
+    FinishHook, FinishPoint, JournaledEvent, QuiesceWindows, Recycle, SessionsEngine, SteerOutcome,
+    TurnEvent,
 };
 pub use session::memory_pool::{BackgroundActivityHook, IdleLimits, IdleTier};
 /// Log filter directives the long-running engine adds to its `info` default:

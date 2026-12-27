@@ -1,0 +1,2084 @@
+//! Core Computer Use v1 engine controller ([`DesktopController`]) and active-call
+//! RAII guard ([`DesktopGuard`]).
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use cypher_desktop_control::{
+    AccessPolicy, ActionOutcome, BatchOutcome, BlockedReason, CancellationToken, DesktopAction,
+    DesktopBackend, DesktopError, EscMonitorGuard, HitTestResult, HudState, Point,
+    ScreenshotCoordinateSpace, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus,
+    UiRefTable, WindowInfo, validate_batch,
+};
+use cypher_proto::{
+    ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
+    ComputerUseSystemSettingsPane, DesktopToolReply, SandboxLevel, StopDesktopControlReply,
+    UserInputAnswer, UserInputQuestion,
+};
+use serde_json::Value;
+use thiserror::Error;
+use tokio::sync::{Notify, oneshot};
+
+use crate::EngineError;
+use crate::host::workspace_host::WorkspaceHost;
+use crate::session::engine::SessionsEngine;
+use crate::util::{lock, now_ms};
+
+use super::settings::ComputerUseSettingsStore;
+use super::tools::{
+    COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, WindowsAction, app_approval_question,
+    display_capture_approval_question, parse_act_args, parse_inspect_ui_args,
+    parse_screenshot_args, parse_windows_args,
+};
+
+/// Default inactivity window before an idle desktop control lock is released.
+pub const DEFAULT_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Bridge used by [`DesktopController`] to emit `InputRequested` approval prompts
+/// and await the user's answer.
+pub type ApprovalBridge = Arc<
+    dyn Fn(
+            &str,
+            Vec<UserInputQuestion>,
+        ) -> Result<oneshot::Receiver<Vec<UserInputAnswer>>, EngineError>
+        + Send
+        + Sync,
+>;
+
+/// Errors produced while gating or executing a Computer Use tool call.
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
+pub enum DesktopToolError {
+    /// Hard eligibility refusal: headless mode, macOS < 14 unsupported, or feature disabled.
+    #[error("{0}")]
+    Ineligible(String),
+    /// Runtime tool refusal or execution error returned to the model with `isError: true`.
+    #[error("{0}")]
+    ToolFailed(String),
+}
+
+/// Why a desktop control lock was released.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseReason {
+    TurnCompleted,
+    TurnErrored,
+    TurnInterrupted,
+    PhysicalEscape,
+    StopRequested,
+    IdleTimeout,
+    SettingsDisabled,
+    Shutdown,
+}
+
+impl ReleaseReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::TurnCompleted => "turn completed",
+            Self::TurnErrored => "turn ended in error",
+            Self::TurnInterrupted => "turn interrupted",
+            Self::PhysicalEscape => "physical Esc pressed",
+            Self::StopRequested => "desktop control stopped by user",
+            Self::IdleTimeout => "desktop control idle timeout expired",
+            Self::SettingsDisabled => "Computer Use disabled in Settings",
+            Self::Shutdown => "engine shutting down",
+        }
+    }
+}
+
+/// Host-injected desktop control configuration (local desktop mode, backend, host PID, idle timeout).
+#[derive(Clone)]
+pub struct DesktopHostConfig {
+    /// True ONLY when running inside a headed local desktop host (`Cypher.app`).
+    /// Defaults to `false` so headless daemons stay strictly ineligible.
+    pub local_desktop_mode: bool,
+    /// Platform desktop backend (`NativeDesktopBackend` in production, `MockDesktopBackend` in tests).
+    pub backend: Arc<dyn DesktopBackend>,
+    /// Current Cypher process PID excluded by the hard self-block (defaults to `std::process::id()`).
+    pub host_pid: u32,
+    /// Idle lock expiry duration (default 60 seconds).
+    pub idle_timeout: Duration,
+}
+
+impl std::fmt::Debug for DesktopHostConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopHostConfig")
+            .field("local_desktop_mode", &self.local_desktop_mode)
+            .field("host_pid", &self.host_pid)
+            .field("idle_timeout", &self.idle_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for DesktopHostConfig {
+    fn default() -> Self {
+        Self::headless()
+    }
+}
+
+impl DesktopHostConfig {
+    /// Headless / non-desktop host configuration (default; Computer Use ineligible).
+    pub fn headless() -> Self {
+        Self {
+            local_desktop_mode: false,
+            backend: Arc::new(cypher_desktop_control::native_backend()),
+            host_pid: std::process::id(),
+            idle_timeout: DEFAULT_DESKTOP_IDLE_TIMEOUT,
+        }
+    }
+
+    /// Headed local macOS desktop host configuration with the native platform backend.
+    pub fn local_desktop() -> Self {
+        Self {
+            local_desktop_mode: true,
+            ..Self::headless()
+        }
+    }
+
+    pub fn with_local_desktop_mode(mut self, local_desktop_mode: bool) -> Self {
+        self.local_desktop_mode = local_desktop_mode;
+        self
+    }
+
+    pub fn with_backend(mut self, backend: Arc<dyn DesktopBackend>) -> Self {
+        self.backend = backend;
+        self
+    }
+
+    pub fn with_host_pid(mut self, host_pid: u32) -> Self {
+        self.host_pid = host_pid;
+        self
+    }
+
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+}
+
+/// Active screenshot coordinate metadata cached per session while its lock is held.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionScreenshotSpace {
+    pub coordinate_space: ScreenshotCoordinateSpace,
+    pub window_id: Option<u32>,
+    pub display_id: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ApprovalKey {
+    BundleId(String),
+    Process { pid: u32, app_name_lower: String },
+    DisplayCapture,
+}
+
+impl ApprovalKey {
+    fn for_window(pid: u32, app_name: &str, bundle_id: Option<&str>) -> Self {
+        if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Self::BundleId(bid.to_ascii_lowercase())
+        } else {
+            Self::Process {
+                pid,
+                app_name_lower: app_name.trim().to_ascii_lowercase(),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SessionApprovals {
+    approved: HashSet<ApprovalKey>,
+}
+
+struct ActiveDesktopLock {
+    lock_id: u64,
+    chat_id: String,
+    session_label: String,
+    acquired_at_ms: i64,
+    last_activity_at_ms: i64,
+    last_activity: tokio::time::Instant,
+    idle_timeout: Duration,
+    in_flight_calls: usize,
+    idle_reset: Arc<Notify>,
+    idle_task: Option<tokio::task::JoinHandle<()>>,
+    backend: Arc<dyn DesktopBackend>,
+    cancel: CancellationToken,
+    async_cancel: tokio_util::sync::CancellationToken,
+    esc_guard: Option<EscMonitorGuard>,
+    ui_refs: UiRefTable,
+    active_window_id: Option<u32>,
+    last_screenshot: Option<SessionScreenshotSpace>,
+    scratch_dir: PathBuf,
+    next_screenshot_seq: u64,
+    rt_handle: Option<tokio::runtime::Handle>,
+}
+
+struct RuntimeLinks {
+    sessions: SessionsEngine,
+    workspace: WorkspaceHost,
+}
+
+struct DesktopInner {
+    settings: ComputerUseSettingsStore,
+    scratch_root: PathBuf,
+    host: Mutex<DesktopHostConfig>,
+    runtime: Mutex<Option<RuntimeLinks>>,
+    approval_override: Mutex<Option<ApprovalBridge>>,
+    lock_state: Mutex<Option<ActiveDesktopLock>>,
+    next_lock_id: Mutex<u64>,
+    approvals: Mutex<HashMap<String, SessionApprovals>>,
+}
+
+/// Engine-owned controller for Computer Use v1: eligibility gating, settings,
+/// single-session lock with 60s idle expiry, per-session ephemeral AX refs and
+/// screenshot coordinate space, app approval bridge, HUD & `Esc` wiring, and
+/// local-only scratch screenshot storage.
+#[derive(Clone)]
+pub struct DesktopController {
+    inner: Arc<DesktopInner>,
+}
+
+/// Active-call RAII guard obtained while a session executes a Computer Use tool.
+///
+/// Holding a [`DesktopGuard`] keeps `in_flight_calls > 0` so the 60s idle expiry
+/// timer does not fire mid-call or while waiting for user approval. Dropping the
+/// guard decrements `in_flight_calls`, refreshes `last_activity`, and arms the
+/// idle countdown.
+pub struct DesktopGuard {
+    inner: Arc<DesktopInner>,
+    lock_id: u64,
+    chat_id: String,
+    session_label: String,
+    backend: Arc<dyn DesktopBackend>,
+    policy: AccessPolicy,
+    cancel: CancellationToken,
+    async_cancel: tokio_util::sync::CancellationToken,
+}
+
+impl std::fmt::Debug for DesktopGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopGuard")
+            .field("lock_id", &self.lock_id)
+            .field("chat_id", &self.chat_id)
+            .field("session_label", &self.session_label)
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl DesktopGuard {
+    pub fn lock_id(&self) -> u64 {
+        self.lock_id
+    }
+
+    pub fn chat_id(&self) -> &str {
+        &self.chat_id
+    }
+
+    pub fn session_label(&self) -> &str {
+        &self.session_label
+    }
+
+    pub fn backend(&self) -> &Arc<dyn DesktopBackend> {
+        &self.backend
+    }
+
+    pub fn policy(&self) -> &AccessPolicy {
+        &self.policy
+    }
+
+    pub fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    pub fn async_cancel_token(&self) -> &tokio_util::sync::CancellationToken {
+        &self.async_cancel
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled() || self.async_cancel.is_cancelled()
+    }
+
+    /// Update the floating click-through HUD while this lock is still active.
+    pub fn update_hud(&self, status: impl Into<String>, detail: Option<String>) {
+        if self.is_cancelled() {
+            return;
+        }
+        let still_owner = lock(&self.inner.lock_state)
+            .as_ref()
+            .is_some_and(|active| active.lock_id == self.lock_id);
+        if !still_owner {
+            return;
+        }
+        let mut hud = HudState::new(self.session_label.clone(), status);
+        if let Some(detail) = detail {
+            hud = hud.with_detail(detail);
+        }
+        if let Err(err) = self.backend.show_hud(&hud) {
+            tracing::debug!(error = %err, "desktop HUD update failed");
+        }
+    }
+
+    fn ensure_not_cancelled(&self) -> Result<(), DesktopToolError> {
+        if self.cancel.is_cancelled() {
+            let reason = self
+                .cancel
+                .reason()
+                .unwrap_or_else(|| "desktop control cancelled".into());
+            return Err(DesktopToolError::ToolFailed(format!(
+                "Desktop control aborted: {reason}"
+            )));
+        }
+        if self.async_cancel.is_cancelled() {
+            return Err(DesktopToolError::ToolFailed(
+                "Desktop control aborted".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DesktopGuard {
+    fn drop(&mut self) {
+        let mut slot = lock(&self.inner.lock_state);
+        if let Some(active) = slot.as_mut()
+            && active.lock_id == self.lock_id
+        {
+            active.in_flight_calls = active.in_flight_calls.saturating_sub(1);
+            active.last_activity = tokio::time::Instant::now();
+            active.last_activity_at_ms = now_ms();
+            active.idle_reset.notify_one();
+        }
+    }
+}
+
+impl DesktopController {
+    /// Construct a new controller rooted at `data_dir` and sweep any leftover
+    /// crash scratch directories under `<data_dir>/desktop-scratch`.
+    pub fn new(data_dir: &Path, host: DesktopHostConfig) -> Self {
+        let scratch_root = data_dir.join("desktop-scratch");
+        sweep_stale_scratch(&scratch_root);
+        Self {
+            inner: Arc::new(DesktopInner {
+                settings: ComputerUseSettingsStore::new(data_dir),
+                scratch_root,
+                host: Mutex::new(host),
+                runtime: Mutex::new(None),
+                approval_override: Mutex::new(None),
+                lock_state: Mutex::new(None),
+                next_lock_id: Mutex::new(1),
+                approvals: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Replace host desktop configuration (e.g., headed desktop startup or test injection).
+    /// Switching off `local_desktop_mode` immediately releases any active lock.
+    pub fn configure(&self, host: DesktopHostConfig) {
+        let local_desktop_mode = host.local_desktop_mode;
+        *lock(&self.inner.host) = host;
+        if !local_desktop_mode {
+            self.inner
+                .release_lock(None, ReleaseReason::SettingsDisabled, false);
+        }
+    }
+
+    /// Attach `SessionsEngine` and `WorkspaceHost` so the controller can query
+    /// `SandboxLevel`, emit `InputRequested` approvals, interrupt on physical `Esc`,
+    /// and auto-release on turn completion/error/interrupt.
+    pub fn attach_runtime(&self, sessions: SessionsEngine, workspace: WorkspaceHost) {
+        let weak = Arc::downgrade(&self.inner);
+        sessions.set_desktop_release_hook(Arc::new(move |chat_id, reason| {
+            if let Some(inner) = weak.upgrade() {
+                inner.release_lock(Some(chat_id), reason, false);
+            }
+        }));
+        *lock(&self.inner.runtime) = Some(RuntimeLinks {
+            sessions,
+            workspace,
+        });
+    }
+
+    /// Override the approval bridge (for standalone unit tests without a live run).
+    pub fn set_approval_bridge(&self, bridge: Option<ApprovalBridge>) {
+        *lock(&self.inner.approval_override) = bridge;
+    }
+
+    /// Read device-local Computer Use settings.
+    pub fn settings(&self) -> Result<ComputerUseSettings, EngineError> {
+        self.inner.settings.load()
+    }
+
+    /// Persist device-local Computer Use settings. Disabling Computer Use
+    /// immediately aborts and releases any active desktop lock.
+    pub fn set_settings(
+        &self,
+        settings: &ComputerUseSettings,
+    ) -> Result<ComputerUseSettings, EngineError> {
+        let saved = self.inner.settings.save(settings)?;
+        if !saved.enabled {
+            self.inner
+                .release_lock(None, ReleaseReason::SettingsDisabled, false);
+        }
+        Ok(saved)
+    }
+
+    /// Query platform eligibility, macOS TCC permission states, and active lock holder.
+    pub fn status(&self) -> ComputerUseStatus {
+        let host = lock(&self.inner.host).clone();
+        let (enabled, settings_error) = match self.inner.settings.load() {
+            Ok(s) => (s.enabled, None),
+            Err(err) => (
+                false,
+                Some(format!("Failed to load Computer Use settings: {err}")),
+            ),
+        };
+        let (platform_supported, screen_recording, accessibility, tcc_error) =
+            match host.backend.tcc_status() {
+                Ok(TccStatus {
+                    macos_supported,
+                    screen_recording,
+                    accessibility,
+                }) => {
+                    if !macos_supported {
+                        (
+                            false,
+                            ComputerUsePermissionState::Unsupported,
+                            ComputerUsePermissionState::Unsupported,
+                            None,
+                        )
+                    } else {
+                        (
+                            true,
+                            if screen_recording {
+                                ComputerUsePermissionState::Granted
+                            } else {
+                                ComputerUsePermissionState::Denied
+                            },
+                            if accessibility {
+                                ComputerUsePermissionState::Granted
+                            } else {
+                                ComputerUsePermissionState::Denied
+                            },
+                            None,
+                        )
+                    }
+                }
+                Err(DesktopError::Unsupported { .. }) => (
+                    false,
+                    ComputerUsePermissionState::Unsupported,
+                    ComputerUsePermissionState::Unsupported,
+                    None,
+                ),
+                Err(err) => (
+                    false,
+                    ComputerUsePermissionState::Unsupported,
+                    ComputerUsePermissionState::Unsupported,
+                    Some(err.to_string()),
+                ),
+            };
+
+        let desktop_host_active = host.local_desktop_mode;
+        let eligible = desktop_host_active && platform_supported && enabled;
+        let ready = eligible
+            && screen_recording == ComputerUsePermissionState::Granted
+            && accessibility == ComputerUsePermissionState::Granted;
+
+        let reason = settings_error
+            .or(tcc_error)
+            .or_else(|| {
+                if !desktop_host_active {
+                    Some(
+                        "Computer Use is unavailable in headless mode (requires local macOS desktop app)."
+                            .into(),
+                    )
+                } else if !platform_supported {
+                    Some("Computer Use requires macOS 14.0 (Sonoma) or newer.".into())
+                } else if !enabled {
+                    Some("Computer Use is turned off in Settings.".into())
+                } else if screen_recording != ComputerUsePermissionState::Granted
+                    && accessibility != ComputerUsePermissionState::Granted
+                {
+                    Some(
+                        "Grant Screen Recording and Accessibility permissions in macOS System Settings."
+                            .into(),
+                    )
+                } else if screen_recording != ComputerUsePermissionState::Granted {
+                    Some("Grant Screen Recording permission in macOS System Settings.".into())
+                } else if accessibility != ComputerUsePermissionState::Granted {
+                    Some("Grant Accessibility permission in macOS System Settings.".into())
+                } else {
+                    None
+                }
+            });
+
+        let active_lock = self.active_lock_holder();
+
+        ComputerUseStatus {
+            platform_supported,
+            desktop_host_active,
+            enabled,
+            eligible,
+            screen_recording,
+            accessibility,
+            ready,
+            reason,
+            active_lock,
+        }
+    }
+
+    /// Current lock holder summary, if any session actively holds desktop control.
+    pub fn active_lock_holder(&self) -> Option<ComputerUseLockHolder> {
+        lock(&self.inner.lock_state)
+            .as_ref()
+            .map(|active| ComputerUseLockHolder {
+                chat_id: active.chat_id.clone(),
+                session_label: Some(active.session_label.clone()),
+                acquired_at_ms: active.acquired_at_ms,
+                last_activity_at_ms: active.last_activity_at_ms,
+            })
+    }
+
+    /// Snapshot of `chat_id`'s cached screenshot coordinate space, if it holds the lock.
+    pub fn active_coordinate_space(&self, chat_id: &str) -> Option<SessionScreenshotSpace> {
+        lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|active| active.chat_id == chat_id)
+            .and_then(|active| active.last_screenshot)
+    }
+
+    /// Active AX ref table generation for `chat_id`, if it holds the lock.
+    pub fn active_ref_generation(&self, chat_id: &str) -> Option<u64> {
+        lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|active| active.chat_id == chat_id)
+            .map(|active| active.ui_refs.generation())
+    }
+
+    /// Scratch directory root used for local-only screenshots (`<data_dir>/desktop-scratch`).
+    pub fn scratch_root(&self) -> &Path {
+        &self.inner.scratch_root
+    }
+
+    /// Strict availability gate: succeeds ONLY when local desktop mode is active,
+    /// macOS 14+ is supported, and `settings.enabled` is `true`.
+    pub fn ensure_eligible(&self) -> Result<(), DesktopToolError> {
+        self.inner.resolve_eligible_context().map(|_| ())
+    }
+
+    /// Open a macOS System Settings privacy pane on the local desktop host.
+    pub fn open_system_settings(
+        &self,
+        pane: ComputerUseSystemSettingsPane,
+    ) -> Result<(), EngineError> {
+        let host = lock(&self.inner.host).clone();
+        if !host.local_desktop_mode {
+            return Err(EngineError::Other(
+                "Computer Use System Settings can only be opened on a local desktop host.".into(),
+            ));
+        }
+        let tcc = host
+            .backend
+            .tcc_status()
+            .map_err(|err| EngineError::Other(err.to_string()))?;
+        if !tcc.macos_supported {
+            return Err(EngineError::Other(
+                "Computer Use requires macOS 14.0 (Sonoma) or newer.".into(),
+            ));
+        }
+        let native_pane = match pane {
+            ComputerUseSystemSettingsPane::Accessibility => SystemSettingsPane::Accessibility,
+            ComputerUseSystemSettingsPane::ScreenRecording => SystemSettingsPane::ScreenRecording,
+        };
+        host.backend
+            .open_system_settings(native_pane)
+            .map_err(|err| EngineError::Other(err.to_string()))
+    }
+
+    /// Immediately stop and release desktop control (`StopDesktopControl` RPC).
+    pub fn stop_desktop_control(&self, chat_id: Option<&str>) -> StopDesktopControlReply {
+        let released = self
+            .inner
+            .release_lock(chat_id, ReleaseReason::StopRequested, false);
+        StopDesktopControlReply {
+            stopped: released.is_some(),
+            released_chat_id: released,
+        }
+    }
+
+    /// Release desktop control if currently held by `chat_id` (turn completion/error/interrupt).
+    pub fn release_for_chat(&self, chat_id: &str, reason: ReleaseReason) -> bool {
+        self.inner
+            .release_lock(Some(chat_id), reason, false)
+            .is_some()
+    }
+
+    /// Lazily acquire (or refresh) the single-session lock for `chat_id` and return
+    /// an active-call [`DesktopGuard`].
+    pub fn acquire_guard(&self, chat_id: &str) -> Result<DesktopGuard, DesktopToolError> {
+        let (backend, policy, idle_timeout) = self.inner.resolve_eligible_context()?;
+        let session_label = self.inner.session_label(chat_id);
+
+        // If another session holds an already idle-expired lock, reap it first outside the mutex.
+        let expired_lock_id = {
+            let slot = lock(&self.inner.lock_state);
+            slot.as_ref().and_then(|active| {
+                if active.chat_id != chat_id
+                    && active.in_flight_calls == 0
+                    && tokio::time::Instant::now() >= active.last_activity + active.idle_timeout
+                {
+                    Some(active.lock_id)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(lock_id) = expired_lock_id {
+            self.inner
+                .release_lock_by_id(lock_id, ReleaseReason::IdleTimeout, false);
+        }
+
+        let now_instant = tokio::time::Instant::now();
+        let now = now_ms();
+
+        let (lock_id, cancel, async_cancel, newly_acquired, guard_label) = {
+            let mut slot = lock(&self.inner.lock_state);
+            if let Some(active) = slot.as_mut() {
+                if active.chat_id != chat_id {
+                    return Err(DesktopToolError::ToolFailed(format!(
+                        "Desktop control is currently held by session '{}' ({}). Wait for its turn to finish or stop desktop control first.",
+                        active.session_label, active.chat_id
+                    )));
+                }
+                active.in_flight_calls += 1;
+                active.last_activity = now_instant;
+                active.last_activity_at_ms = now;
+                active.idle_reset.notify_one();
+                (
+                    active.lock_id,
+                    active.cancel.clone(),
+                    active.async_cancel.clone(),
+                    false,
+                    active.session_label.clone(),
+                )
+            } else {
+                let lock_id = {
+                    let mut seq = lock(&self.inner.next_lock_id);
+                    let id = *seq;
+                    *seq = seq.saturating_add(1);
+                    id
+                };
+                let cancel = CancellationToken::new();
+                let async_cancel = tokio_util::sync::CancellationToken::new();
+                let idle_reset = Arc::new(Notify::new());
+                let scratch_dir = self
+                    .inner
+                    .scratch_root
+                    .join(format!("{}-{lock_id}", sanitize_chat_id(chat_id)));
+
+                *slot = Some(ActiveDesktopLock {
+                    lock_id,
+                    chat_id: chat_id.to_string(),
+                    session_label: session_label.clone(),
+                    acquired_at_ms: now,
+                    last_activity_at_ms: now,
+                    last_activity: now_instant,
+                    idle_timeout,
+                    in_flight_calls: 1,
+                    idle_reset,
+                    idle_task: None,
+                    backend: Arc::clone(&backend),
+                    cancel: cancel.clone(),
+                    async_cancel: async_cancel.clone(),
+                    esc_guard: None,
+                    ui_refs: UiRefTable::new(),
+                    active_window_id: None,
+                    last_screenshot: None,
+                    scratch_dir,
+                    next_screenshot_seq: 1,
+                    rt_handle: tokio::runtime::Handle::try_current().ok(),
+                });
+                (lock_id, cancel, async_cancel, true, session_label)
+            }
+        };
+
+        if newly_acquired {
+            // Show the floating click-through HUD.
+            let hud = HudState::new(guard_label.clone(), "Desktop control active");
+            if let Err(err) = backend.show_hud(&hud) {
+                tracing::debug!(chat = %chat_id, error = %err, "initial desktop HUD show failed");
+            }
+
+            // Start physical Esc monitor if Accessibility is granted.
+            self.inner
+                .try_attach_esc_monitor(lock_id, chat_id, &backend, &cancel, &async_cancel);
+
+            // Spawn the 60s idle expiry watchdog on the active Tokio runtime.
+            self.inner.spawn_idle_watchdog(lock_id);
+        }
+
+        Ok(DesktopGuard {
+            inner: Arc::clone(&self.inner),
+            lock_id,
+            chat_id: chat_id.to_string(),
+            session_label: guard_label,
+            backend,
+            policy,
+            cancel,
+            async_cancel,
+        })
+    }
+
+    /// Execute one of the four Computer Use v1 tools (`desktop_windows`,
+    /// `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`) for `chat_id`.
+    pub async fn execute_tool(
+        &self,
+        chat_id: &str,
+        tool: &str,
+        args: Value,
+        tool_call_id: Option<String>,
+    ) -> Result<DesktopToolReply, DesktopToolError> {
+        // Hard eligibility gate first (headless / unsupported OS / disabled in Settings).
+        self.ensure_eligible()?;
+
+        let args = if args.is_null() {
+            serde_json::json!({})
+        } else {
+            args
+        };
+        let is_read_only = self.inner.is_read_only_session(chat_id);
+
+        match tool {
+            "desktop_windows" => {
+                let action = parse_windows_args(args)
+                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                if matches!(action, WindowsAction::Focus { .. }) && is_read_only {
+                    return Err(DesktopToolError::ToolFailed(
+                        "desktop_windows focus is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to interact with desktop windows.".into(),
+                    ));
+                }
+                let guard = self.acquire_guard(chat_id)?;
+                self.run_windows(&guard, action, tool_call_id).await
+            }
+            "desktop_inspect_ui" => {
+                let parsed = parse_inspect_ui_args(args)
+                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                let guard = self.acquire_guard(chat_id)?;
+                self.run_inspect_ui(&guard, parsed.window_id, parsed.options, tool_call_id)
+                    .await
+            }
+            "desktop_screenshot" => {
+                let request = parse_screenshot_args(args)
+                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                let guard = self.acquire_guard(chat_id)?;
+                self.run_screenshot(&guard, request, tool_call_id).await
+            }
+            "desktop_act" => {
+                if is_read_only {
+                    return Err(DesktopToolError::ToolFailed(
+                        "desktop_act is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to perform desktop actions.".into(),
+                    ));
+                }
+                let parsed = parse_act_args(args)
+                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                let guard = self.acquire_guard(chat_id)?;
+                self.run_act(&guard, parsed, tool_call_id).await
+            }
+            other => Err(DesktopToolError::ToolFailed(format!(
+                "unknown desktop tool '{other}'"
+            ))),
+        }
+    }
+
+    /// Graceful engine shutdown: release any active lock, hide HUD, clean scratch files,
+    /// clear session approvals, and sever runtime handles.
+    pub fn shutdown(&self) {
+        self.inner
+            .release_lock(None, ReleaseReason::Shutdown, false);
+        lock(&self.inner.approvals).clear();
+        if let Some(links) = lock(&self.inner.runtime).take() {
+            links.sessions.clear_desktop_release_hook();
+        }
+        sweep_stale_scratch(&self.inner.scratch_root);
+    }
+
+    async fn run_windows(
+        &self,
+        guard: &DesktopGuard,
+        action: WindowsAction,
+        tool_call_id: Option<String>,
+    ) -> Result<DesktopToolReply, DesktopToolError> {
+        guard.ensure_not_cancelled()?;
+        match action {
+            WindowsAction::List => {
+                guard.update_hud("Listing windows", None);
+                let windows = self.list_windows_filtered(guard).await?;
+                let payload = serde_json::json!({
+                    "count": windows.len(),
+                    "windows": windows,
+                });
+                Ok(DesktopToolReply::ok(payload.to_string()))
+            }
+            WindowsAction::Focus { window_id } => {
+                guard.update_hud("Focusing window", Some(format!("window #{window_id}")));
+                self.inner.ensure_esc_monitor_for_accessibility(guard)?;
+                let maybe_win = self.find_listed_window(guard, window_id).await?;
+                if let Some(win) = &maybe_win {
+                    guard
+                        .policy()
+                        .check_window(win)
+                        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                    self.ensure_app_approved(
+                        guard,
+                        win.pid,
+                        &win.app_name,
+                        win.bundle_id.as_deref(),
+                        "focus window",
+                        "desktop_windows",
+                        tool_call_id,
+                    )
+                    .await?;
+                }
+                guard.ensure_not_cancelled()?;
+                let backend = Arc::clone(guard.backend());
+                let policy = guard.policy().clone();
+                let focused =
+                    tokio::task::spawn_blocking(move || backend.focus_window(window_id, &policy))
+                        .await
+                        .map_err(|err| {
+                            DesktopToolError::ToolFailed(format!(
+                                "desktop focus task failed: {err}"
+                            ))
+                        })?
+                        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+                // Defense-in-depth verification on returned window.
+                guard
+                    .policy()
+                    .check_window(&focused)
+                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+                self.inner
+                    .on_window_focused(guard.lock_id(), focused.window_id, guard.backend());
+                guard.update_hud("Focused window", Some(focused.app_name.clone()));
+
+                let payload = serde_json::json!({ "focused": focused });
+                Ok(DesktopToolReply::ok(payload.to_string()))
+            }
+        }
+    }
+
+    async fn run_inspect_ui(
+        &self,
+        guard: &DesktopGuard,
+        requested_window_id: Option<u32>,
+        options: cypher_desktop_control::AxInspectOptions,
+        tool_call_id: Option<String>,
+    ) -> Result<DesktopToolReply, DesktopToolError> {
+        guard.ensure_not_cancelled()?;
+        self.inner.ensure_esc_monitor_for_accessibility(guard)?;
+
+        let listed = self.list_windows_filtered(guard).await?;
+        let window_id = match requested_window_id {
+            Some(id) => id,
+            None => listed
+                .iter()
+                .find(|w| w.is_focused)
+                .or_else(|| listed.first())
+                .map(|w| w.window_id)
+                .ok_or_else(|| {
+                    DesktopToolError::ToolFailed(
+                        "no eligible visible window found to inspect; pass windowId explicitly"
+                            .into(),
+                    )
+                })?,
+        };
+
+        let listed_win = listed.iter().find(|w| w.window_id == window_id).cloned();
+        if let Some(win) = &listed_win {
+            guard
+                .policy()
+                .check_window(win)
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            self.ensure_app_approved(
+                guard,
+                win.pid,
+                &win.app_name,
+                win.bundle_id.as_deref(),
+                "inspect UI tree",
+                "desktop_inspect_ui",
+                tool_call_id.clone(),
+            )
+            .await?;
+        }
+        guard.ensure_not_cancelled()?;
+        guard.update_hud("Inspecting UI", Some(format!("window #{window_id}")));
+
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let (snapshot, ref_table) =
+            tokio::task::spawn_blocking(move || backend.inspect_ui(window_id, &options, &policy))
+                .await
+                .map_err(|err| {
+                    DesktopToolError::ToolFailed(format!("desktop inspect_ui task failed: {err}"))
+                })?
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        // Defense-in-depth policy & approval checks on the snapshot target.
+        guard
+            .policy()
+            .check_target(snapshot.pid, snapshot.bundle_id.as_deref())
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        if listed_win.is_none() {
+            self.ensure_app_approved(
+                guard,
+                snapshot.pid,
+                &snapshot.app_name,
+                snapshot.bundle_id.as_deref(),
+                "inspect UI tree",
+                "desktop_inspect_ui",
+                tool_call_id,
+            )
+            .await?;
+        }
+
+        // Update session ephemeral UiRefTable and invalidate screenshot space if window changed.
+        {
+            let mut slot = lock(&self.inner.lock_state);
+            if let Some(active) = slot.as_mut()
+                && active.lock_id == guard.lock_id()
+            {
+                let entries: Vec<_> = ref_table.entries().cloned().collect();
+                active.ui_refs.replace(
+                    snapshot.generation,
+                    snapshot.pid,
+                    snapshot.window_id,
+                    entries,
+                );
+                if active.active_window_id != Some(window_id) {
+                    active.last_screenshot = None;
+                    active.active_window_id = Some(window_id);
+                }
+            }
+        }
+
+        let payload = serde_json::json!({
+            "generation": snapshot.generation,
+            "pid": snapshot.pid,
+            "windowId": snapshot.window_id,
+            "bundleId": snapshot.bundle_id,
+            "appName": snapshot.app_name,
+            "nodeCount": snapshot.node_count,
+            "refCount": snapshot.ref_count,
+            "truncated": snapshot.truncated,
+            "outline": snapshot.format_compact(),
+            "tree": snapshot.root,
+        });
+        Ok(DesktopToolReply::ok(payload.to_string()))
+    }
+
+    async fn run_screenshot(
+        &self,
+        guard: &DesktopGuard,
+        request: cypher_desktop_control::ScreenshotRequest,
+        tool_call_id: Option<String>,
+    ) -> Result<DesktopToolReply, DesktopToolError> {
+        guard.ensure_not_cancelled()?;
+        match request.target {
+            ScreenshotTarget::Window { window_id } => {
+                if let Some(win) = self.find_listed_window(guard, window_id).await? {
+                    guard
+                        .policy()
+                        .check_window(&win)
+                        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                    self.ensure_app_approved(
+                        guard,
+                        win.pid,
+                        &win.app_name,
+                        win.bundle_id.as_deref(),
+                        "capture window screenshot",
+                        "desktop_screenshot",
+                        tool_call_id,
+                    )
+                    .await?;
+                }
+                guard.update_hud("Capturing screenshot", Some(format!("window #{window_id}")));
+            }
+            ScreenshotTarget::Display { display_id } => {
+                self.ensure_display_capture_approved(guard, display_id, tool_call_id)
+                    .await?;
+                guard.update_hud("Capturing screenshot", Some("display".into()));
+            }
+        }
+        guard.ensure_not_cancelled()?;
+
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let req_clone = request.clone();
+        let output =
+            tokio::task::spawn_blocking(move || backend.capture_screenshot(&req_clone, &policy))
+                .await
+                .map_err(|err| {
+                    DesktopToolError::ToolFailed(format!("desktop screenshot task failed: {err}"))
+                })?
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        // Store screenshot coordinate space and allocate local-only scratch path.
+        let (scratch_dir, file_name) = {
+            let mut slot = lock(&self.inner.lock_state);
+            let Some(active) = slot.as_mut().filter(|a| a.lock_id == guard.lock_id()) else {
+                return Err(DesktopToolError::ToolFailed(
+                    "Desktop control lock was released before screenshot could be saved.".into(),
+                ));
+            };
+            if let Some(win_id) = output.window_id
+                && active.active_window_id.is_some_and(|prev| prev != win_id)
+            {
+                active.ui_refs.invalidate();
+                guard.backend().invalidate_refs();
+                active.active_window_id = Some(win_id);
+            } else if active.active_window_id.is_none() {
+                active.active_window_id = output.window_id;
+            }
+            active.last_screenshot = Some(SessionScreenshotSpace {
+                coordinate_space: output.coordinate_space,
+                window_id: output.window_id,
+                display_id: output.display_id,
+            });
+            let seq = active.next_screenshot_seq;
+            active.next_screenshot_seq = active.next_screenshot_seq.saturating_add(1);
+            (
+                active.scratch_dir.clone(),
+                format!("screenshot-{seq:04}.{}", output.format.extension()),
+            )
+        };
+
+        let screenshot_path = save_scratch_screenshot(&scratch_dir, &file_name, &output.bytes)
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let mime_type = output.format.mime_type().to_string();
+        let encoded = BASE64_STANDARD.encode(&output.bytes);
+
+        let metadata = serde_json::json!({
+            "screenshotPath": screenshot_path.to_string_lossy(),
+            "mimeType": mime_type,
+            "bytesLen": output.bytes.len(),
+            "displayId": output.display_id,
+            "windowId": output.window_id,
+            "excludedWindowCount": output.excluded_window_count,
+            "coordinateSpace": output.coordinate_space,
+        });
+
+        Ok(DesktopToolReply::with_image(
+            metadata.to_string(),
+            encoded,
+            mime_type,
+        ))
+    }
+
+    async fn run_act(
+        &self,
+        guard: &DesktopGuard,
+        parsed: super::tools::ActArgs,
+        tool_call_id: Option<String>,
+    ) -> Result<DesktopToolReply, DesktopToolError> {
+        guard.ensure_not_cancelled()?;
+        self.inner.ensure_esc_monitor_for_accessibility(guard)?;
+
+        // Resolve image-space coordinates via session ScreenshotCoordinateSpace if requested.
+        let actions =
+            self.resolve_action_coordinates(guard, parsed.actions, parsed.coordinate_space)?;
+
+        // Validate the entire batch upfront before running any action.
+        validate_batch(&actions).map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        // Pre-flight defense-in-depth policy & per-session app approval checks for all actions.
+        self.preflight_actions(
+            guard,
+            &actions,
+            parsed.expected_generation,
+            tool_call_id.clone(),
+        )
+        .await?;
+        guard.ensure_not_cancelled()?;
+
+        guard.update_hud(
+            "Executing desktop actions",
+            Some(format!("{} action(s)", actions.len())),
+        );
+
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let cancel = guard.cancel_token().clone();
+        let chat_id = guard.chat_id().to_string();
+        let inner = Arc::clone(&self.inner);
+
+        let outcome: BatchOutcome = tokio::task::spawn_blocking(move || {
+            let mut completed = Vec::with_capacity(actions.len());
+            for (index, action) in actions.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    return Err(DesktopError::Aborted {
+                        completed_actions: completed.len(),
+                        reason: cancel
+                            .reason()
+                            .unwrap_or_else(|| "cancelled before action".into()),
+                    });
+                }
+
+                // Re-verify focused window before mid-batch keyboard input in case an
+                // earlier click/press shifted focus into a blocked or unapproved app.
+                if matches!(action, DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }) {
+                    let listed = backend.list_windows(&policy)?;
+                    if let Some(focused) = listed.iter().find(|w| w.is_focused) {
+                        policy.check_window(focused)?;
+                        let key = ApprovalKey::for_window(
+                            focused.pid,
+                            &focused.app_name,
+                            focused.bundle_id.as_deref(),
+                        );
+                        if !inner.is_approved(&chat_id, &key) {
+                            return Err(DesktopError::InvalidArgument {
+                                detail: format!(
+                                    "focused application '{}' is not approved for this session; focus or approve it before sending keyboard input",
+                                    focused.app_name
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                let step_outcome = match action {
+                    DesktopAction::Wait { duration_ms } => {
+                        if cancel.wait_timeout(Duration::from_millis(*duration_ms)) {
+                            return Err(DesktopError::Aborted {
+                                completed_actions: completed.len(),
+                                reason: cancel
+                                    .reason()
+                                    .unwrap_or_else(|| "cancelled during wait".into()),
+                            });
+                        }
+                        ActionOutcome {
+                            index,
+                            action_kind: action.kind_name().to_string(),
+                            hit_test: None,
+                        }
+                    }
+                    _ => {
+                        let mut out = match backend.perform_action(action, &policy, &cancel) {
+                            Ok(out) => out,
+                            Err(DesktopError::Aborted { reason, .. }) => {
+                                return Err(DesktopError::Aborted {
+                                    completed_actions: completed.len(),
+                                    reason,
+                                });
+                            }
+                            Err(other) => return Err(other),
+                        };
+                        out.index = index;
+                        out
+                    }
+                };
+                completed.push(step_outcome);
+            }
+            Ok(BatchOutcome { completed })
+        })
+        .await
+        .map_err(|err| DesktopToolError::ToolFailed(format!("desktop_act task failed: {err}")))?
+        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        let payload = serde_json::to_string(&outcome)
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        // If a focus-changing pointer action targeted a different window than the
+        // currently tracked active window, invalidate cached AX refs and screenshot
+        // coordinate space so subsequent calls re-acquire fresh state.
+        let clicked_window = outcome.completed.iter().rev().find_map(|step| {
+            if matches!(step.action_kind.as_str(), "click" | "drag") {
+                step.hit_test.as_ref().and_then(|hit| hit.window_id)
+            } else {
+                None
+            }
+        });
+        if let Some(target_window_id) = clicked_window {
+            self.inner.on_window_targeted_by_act(
+                guard.lock_id(),
+                target_window_id,
+                guard.backend(),
+            );
+        }
+
+        Ok(DesktopToolReply::ok(payload))
+    }
+
+    fn resolve_action_coordinates(
+        &self,
+        guard: &DesktopGuard,
+        actions: Vec<DesktopAction>,
+        mode: CoordinateSpaceMode,
+    ) -> Result<Vec<DesktopAction>, DesktopToolError> {
+        if mode == CoordinateSpaceMode::Screen {
+            return Ok(actions);
+        }
+        let space = self
+            .active_coordinate_space(guard.chat_id())
+            .ok_or_else(|| {
+                DesktopToolError::ToolFailed(
+                    "no active screenshot coordinate space for this session (capture a fresh desktop_screenshot first)".into(),
+                )
+            })?
+            .coordinate_space;
+
+        let map_pt = |x: f64, y: f64| -> Result<Point, DesktopToolError> {
+            if !x.is_finite() || !y.is_finite() {
+                return Err(DesktopToolError::ToolFailed(format!(
+                    "image coordinates must be finite: ({x}, {y})"
+                )));
+            }
+            Ok(space.image_to_screen(x, y))
+        };
+
+        let mut out = Vec::with_capacity(actions.len());
+        for action in actions {
+            let mapped = match action {
+                DesktopAction::Click {
+                    x,
+                    y,
+                    button,
+                    clicks,
+                } => {
+                    let pt = map_pt(x, y)?;
+                    DesktopAction::Click {
+                        x: pt.x,
+                        y: pt.y,
+                        button,
+                        clicks,
+                    }
+                }
+                DesktopAction::MoveMouse { x, y } => {
+                    let pt = map_pt(x, y)?;
+                    DesktopAction::MoveMouse { x: pt.x, y: pt.y }
+                }
+                DesktopAction::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    button,
+                    duration_ms,
+                } => {
+                    let from = map_pt(from_x, from_y)?;
+                    let to = map_pt(to_x, to_y)?;
+                    DesktopAction::Drag {
+                        from_x: from.x,
+                        from_y: from.y,
+                        to_x: to.x,
+                        to_y: to.y,
+                        button,
+                        duration_ms,
+                    }
+                }
+                DesktopAction::Scroll {
+                    x,
+                    y,
+                    delta_x,
+                    delta_y,
+                } => {
+                    let pt = map_pt(x, y)?;
+                    DesktopAction::Scroll {
+                        x: pt.x,
+                        y: pt.y,
+                        delta_x,
+                        delta_y,
+                    }
+                }
+                other => other,
+            };
+            out.push(mapped);
+        }
+        Ok(out)
+    }
+
+    async fn preflight_actions(
+        &self,
+        guard: &DesktopGuard,
+        actions: &[DesktopAction],
+        expected_generation: Option<u64>,
+        tool_call_id: Option<String>,
+    ) -> Result<(), DesktopToolError> {
+        let mut keyboard_seen_without_prior_focus_target = false;
+        let mut saw_pointer_or_ax = false;
+
+        for action in actions {
+            guard.ensure_not_cancelled()?;
+            match action {
+                DesktopAction::AxPress { ref_id } | DesktopAction::AxSetValue { ref_id, .. } => {
+                    saw_pointer_or_ax = true;
+                    let entry = {
+                        let slot = lock(&self.inner.lock_state);
+                        let active = slot
+                            .as_ref()
+                            .filter(|a| a.lock_id == guard.lock_id())
+                            .ok_or_else(|| {
+                                DesktopToolError::ToolFailed(
+                                    "desktop lock is no longer active".into(),
+                                )
+                            })?;
+                        active
+                            .ui_refs
+                            .resolve_with_generation(ref_id, expected_generation)
+                            .cloned()
+                            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?
+                    };
+                    // Defense-in-depth PID & blocklist check before touching backend.
+                    guard
+                        .policy()
+                        .check_target(entry.pid, entry.bundle_id.as_deref())
+                        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                    let app_name = entry
+                        .bundle_id
+                        .clone()
+                        .unwrap_or_else(|| format!("PID {}", entry.pid));
+                    self.ensure_app_approved(
+                        guard,
+                        entry.pid,
+                        &app_name,
+                        entry.bundle_id.as_deref(),
+                        "interact with UI element",
+                        "desktop_act",
+                        tool_call_id.clone(),
+                    )
+                    .await?;
+                }
+                DesktopAction::Click { x, y, .. }
+                | DesktopAction::MoveMouse { x, y }
+                | DesktopAction::Scroll { x, y, .. } => {
+                    saw_pointer_or_ax = true;
+                    self.preflight_point(guard, *x, *y, tool_call_id.clone())
+                        .await?;
+                }
+                DesktopAction::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    ..
+                } => {
+                    saw_pointer_or_ax = true;
+                    self.preflight_point(guard, *from_x, *from_y, tool_call_id.clone())
+                        .await?;
+                    self.preflight_point(guard, *to_x, *to_y, tool_call_id.clone())
+                        .await?;
+                }
+                DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. } => {
+                    if !saw_pointer_or_ax {
+                        keyboard_seen_without_prior_focus_target = true;
+                    }
+                }
+                DesktopAction::Wait { .. } => {}
+            }
+        }
+
+        if keyboard_seen_without_prior_focus_target {
+            let backend = Arc::clone(guard.backend());
+            let policy = guard.policy().clone();
+            let raw_windows = tokio::task::spawn_blocking(move || backend.list_windows(&policy))
+                .await
+                .map_err(|err| {
+                    DesktopToolError::ToolFailed(format!("desktop list_windows task failed: {err}"))
+                })?
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            if let Some(focused) = raw_windows.iter().find(|w| w.is_focused) {
+                guard
+                    .policy()
+                    .check_window(focused)
+                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                self.ensure_app_approved(
+                    guard,
+                    focused.pid,
+                    &focused.app_name,
+                    focused.bundle_id.as_deref(),
+                    "send keyboard input",
+                    "desktop_act",
+                    tool_call_id,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn preflight_point(
+        &self,
+        guard: &DesktopGuard,
+        x: f64,
+        y: f64,
+        tool_call_id: Option<String>,
+    ) -> Result<(), DesktopToolError> {
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let hit: HitTestResult =
+            tokio::task::spawn_blocking(move || backend.hit_test(x, y, &policy))
+                .await
+                .map_err(|err| {
+                    DesktopToolError::ToolFailed(format!("hit_test task failed: {err}"))
+                })?
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        // Enforce hit_test result + defense-in-depth policy check.
+        if !hit.allowed {
+            let err = match hit.blocked_reason {
+                Some(BlockedReason::SelfPid { pid }) => DesktopError::SelfBlocked { pid },
+                Some(BlockedReason::BlockedApp { bundle_id }) => {
+                    DesktopError::AppBlocked { bundle_id }
+                }
+                None => DesktopError::Platform {
+                    detail: "hit-test rejected target".into(),
+                },
+            };
+            return Err(DesktopToolError::ToolFailed(err.to_string()));
+        }
+        if let Some(pid) = hit.pid {
+            guard
+                .policy()
+                .check_target(pid, hit.bundle_id.as_deref())
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            let app_name = hit
+                .app_name
+                .as_deref()
+                .unwrap_or_else(|| hit.bundle_id.as_deref().unwrap_or("Application"));
+            self.ensure_app_approved(
+                guard,
+                pid,
+                app_name,
+                hit.bundle_id.as_deref(),
+                "send pointer input",
+                "desktop_act",
+                tool_call_id,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn list_windows_filtered(
+        &self,
+        guard: &DesktopGuard,
+    ) -> Result<Vec<WindowInfo>, DesktopToolError> {
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let windows = tokio::task::spawn_blocking(move || backend.list_windows(&policy))
+            .await
+            .map_err(|err| {
+                DesktopToolError::ToolFailed(format!("desktop list_windows task failed: {err}"))
+            })?
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        // Defense-in-depth filter even if a backend returned self-PID or blocked windows.
+        Ok(guard.policy().filter_windows(windows))
+    }
+
+    async fn find_listed_window(
+        &self,
+        guard: &DesktopGuard,
+        window_id: u32,
+    ) -> Result<Option<WindowInfo>, DesktopToolError> {
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let windows = tokio::task::spawn_blocking(move || backend.list_windows(&policy))
+            .await
+            .map_err(|err| {
+                DesktopToolError::ToolFailed(format!("desktop list_windows task failed: {err}"))
+            })?
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        if let Some(win) = windows.into_iter().find(|w| w.window_id == window_id) {
+            // Defense-in-depth: reject self-PID or blocked bundle IDs even if the
+            // backend failed to strip them from `list_windows`.
+            guard
+                .policy()
+                .check_window(&win)
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            Ok(Some(win))
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn ensure_app_approved(
+        &self,
+        guard: &DesktopGuard,
+        pid: u32,
+        app_name: &str,
+        bundle_id: Option<&str>,
+        capability: &str,
+        tool_name: &str,
+        tool_call_id: Option<String>,
+    ) -> Result<(), DesktopToolError> {
+        // Defense-in-depth: never ask to approve a self-PID or blocked app.
+        guard
+            .policy()
+            .check_target(pid, bundle_id)
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        let key = ApprovalKey::for_window(pid, app_name, bundle_id);
+        if self.inner.is_approved(guard.chat_id(), &key) {
+            return Ok(());
+        }
+
+        let question_id = format!("computer-use-app-{}", uuid::Uuid::new_v4());
+        let question = app_approval_question(
+            question_id.clone(),
+            app_name,
+            bundle_id,
+            capability,
+            tool_name,
+            tool_call_id,
+        );
+        let label = bundle_id.unwrap_or(app_name);
+        self.request_approval(guard, key, question_id, question, label)
+            .await
+    }
+
+    async fn ensure_display_capture_approved(
+        &self,
+        guard: &DesktopGuard,
+        display_id: Option<u32>,
+        tool_call_id: Option<String>,
+    ) -> Result<(), DesktopToolError> {
+        if self
+            .inner
+            .is_approved(guard.chat_id(), &ApprovalKey::DisplayCapture)
+        {
+            return Ok(());
+        }
+        let question_id = format!("computer-use-display-{}", uuid::Uuid::new_v4());
+        let question =
+            display_capture_approval_question(question_id.clone(), display_id, tool_call_id);
+        self.request_approval(
+            guard,
+            ApprovalKey::DisplayCapture,
+            question_id,
+            question,
+            "display capture",
+        )
+        .await
+    }
+
+    async fn request_approval(
+        &self,
+        guard: &DesktopGuard,
+        key: ApprovalKey,
+        question_id: String,
+        question: UserInputQuestion,
+        target_label: &str,
+    ) -> Result<(), DesktopToolError> {
+        guard.ensure_not_cancelled()?;
+        guard.update_hud("Awaiting approval", Some(target_label.to_string()));
+
+        let rx = self
+            .inner
+            .dispatch_approval(guard.chat_id(), vec![question])
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        let answers = tokio::select! {
+            biased;
+            _ = guard.async_cancel_token().cancelled() => {
+                // Dropping `rx` automatically withdraws the pending prompt in `SessionsEngine`.
+                return Err(DesktopToolError::ToolFailed(
+                    "Desktop control approval cancelled.".into(),
+                ));
+            }
+            res = rx => {
+                res.unwrap_or_default()
+            }
+        };
+
+        let approved = answers.iter().any(|ans| {
+            (ans.question_id == question_id || ans.question_id.is_empty())
+                && ans
+                    .labels
+                    .iter()
+                    .any(|label| label.trim() == COMPUTER_USE_APPROVE_OPTION)
+        });
+
+        if approved {
+            self.inner.record_approval(guard.chat_id(), key);
+            Ok(())
+        } else {
+            Err(DesktopToolError::ToolFailed(format!(
+                "User denied Computer Use access to {target_label} for this session."
+            )))
+        }
+    }
+}
+
+impl DesktopInner {
+    fn resolve_eligible_context(
+        &self,
+    ) -> Result<(Arc<dyn DesktopBackend>, AccessPolicy, Duration), DesktopToolError> {
+        let host = lock(&self.host).clone();
+        if !host.local_desktop_mode {
+            return Err(DesktopToolError::Ineligible(
+                "Computer Use is unavailable in headless mode (requires local macOS desktop app)."
+                    .into(),
+            ));
+        }
+        let tcc = host
+            .backend
+            .tcc_status()
+            .map_err(|err| DesktopToolError::Ineligible(err.to_string()))?;
+        if !tcc.macos_supported {
+            return Err(DesktopToolError::Ineligible(
+                "Computer Use requires macOS 14.0 (Sonoma) or newer.".into(),
+            ));
+        }
+        let settings = self
+            .settings
+            .load()
+            .map_err(|err| DesktopToolError::Ineligible(err.to_string()))?;
+        if !settings.enabled {
+            return Err(DesktopToolError::Ineligible(
+                "Computer Use is disabled in Settings.".into(),
+            ));
+        }
+        let policy = AccessPolicy::with_exclude_pid(host.host_pid)
+            .with_extra_blocked_bundle_ids(&settings.blocked_bundle_ids);
+        Ok((host.backend, policy, host.idle_timeout))
+    }
+
+    fn session_label(&self, chat_id: &str) -> String {
+        if let Some(links) = lock(&self.runtime).as_ref()
+            && let Ok(Some(chat)) = links.workspace.chat(chat_id)
+            && let Some(title) = chat
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return title.to_string();
+        }
+        chat_id.to_string()
+    }
+
+    fn is_read_only_session(&self, chat_id: &str) -> bool {
+        let runtime = lock(&self.runtime);
+        let Some(links) = runtime.as_ref() else {
+            return false;
+        };
+        if let Some(level) = links.sessions.live_level(chat_id) {
+            if level == SandboxLevel::ReadOnly {
+                return true;
+            }
+            return links
+                .workspace
+                .chat(chat_id)
+                .ok()
+                .flatten()
+                .and_then(|chat| chat.child)
+                .is_some_and(|child| child.profile.read_only);
+        }
+        // No live run active: fall back to persisted chat sandbox config and child profile.
+        links
+            .workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|chat| {
+                chat.child
+                    .as_ref()
+                    .is_some_and(|child| child.profile.read_only)
+                    || chat
+                        .config
+                        .as_ref()
+                        .is_some_and(|cfg| cfg.sandbox == SandboxLevel::ReadOnly)
+            })
+    }
+
+    fn is_approved(&self, chat_id: &str, key: &ApprovalKey) -> bool {
+        lock(&self.approvals)
+            .get(chat_id)
+            .is_some_and(|set| set.approved.contains(key))
+    }
+
+    fn record_approval(&self, chat_id: &str, key: ApprovalKey) {
+        lock(&self.approvals)
+            .entry(chat_id.to_string())
+            .or_default()
+            .approved
+            .insert(key);
+    }
+
+    fn dispatch_approval(
+        &self,
+        chat_id: &str,
+        questions: Vec<UserInputQuestion>,
+    ) -> Result<oneshot::Receiver<Vec<UserInputAnswer>>, EngineError> {
+        if let Some(override_bridge) = lock(&self.approval_override).clone() {
+            return override_bridge(chat_id, questions);
+        }
+        let sessions = lock(&self.runtime)
+            .as_ref()
+            .map(|r| r.sessions.clone())
+            .ok_or_else(|| {
+                EngineError::Other(
+                    "Computer Use approval unavailable: engine sessions runtime not attached."
+                        .into(),
+                )
+            })?;
+        sessions.request_input(chat_id, questions)
+    }
+
+    fn try_attach_esc_monitor(
+        self: &Arc<Self>,
+        lock_id: u64,
+        chat_id: &str,
+        backend: &Arc<dyn DesktopBackend>,
+        cancel: &CancellationToken,
+        async_cancel: &tokio_util::sync::CancellationToken,
+    ) {
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+        let weak = Arc::downgrade(self);
+        let chat_owned = chat_id.to_string();
+        let async_cancel_for_cb = async_cancel.clone();
+        let on_escape: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            async_cancel_for_cb.cancel();
+            let Some(inner) = weak.upgrade() else {
+                return;
+            };
+            let released_chat =
+                inner.release_lock_by_id(lock_id, ReleaseReason::PhysicalEscape, true);
+            if released_chat.is_some()
+                && let Some(sessions) = lock(&inner.runtime).as_ref().map(|r| r.sessions.clone())
+                && let Some(handle) = rt_handle.as_ref()
+            {
+                let chat = chat_owned.clone();
+                handle.spawn(async move {
+                    if let Err(err) = sessions.interrupt(&chat).await {
+                        tracing::warn!(chat = %chat, error = %err, "Esc interrupt failed");
+                    }
+                });
+            }
+        });
+
+        match backend.start_esc_monitor(cancel.clone(), on_escape) {
+            Ok(esc_guard) => {
+                let mut slot = lock(&self.lock_state);
+                if let Some(active) = slot.as_mut()
+                    && active.lock_id == lock_id
+                {
+                    active.esc_guard = Some(esc_guard);
+                } else {
+                    drop(slot);
+                    drop(esc_guard);
+                }
+            }
+            Err(DesktopError::PermissionDenied {
+                permission: TccPermission::Accessibility,
+                ..
+            })
+            | Err(DesktopError::Unsupported { .. }) => {
+                // Observation-only calls (e.g. list_windows / Screen Recording screenshot)
+                // can still proceed; Accessibility-requiring operations re-check below.
+            }
+            Err(err) => {
+                tracing::warn!(chat = %chat_id, error = %err, "failed to start Esc monitor");
+            }
+        }
+    }
+
+    fn ensure_esc_monitor_for_accessibility(
+        self: &Arc<Self>,
+        guard: &DesktopGuard,
+    ) -> Result<(), DesktopToolError> {
+        let already_active = lock(&self.lock_state)
+            .as_ref()
+            .filter(|a| a.lock_id == guard.lock_id())
+            .is_some_and(|a| a.esc_guard.is_some());
+        if already_active {
+            return Ok(());
+        }
+        let tcc = guard
+            .backend()
+            .tcc_status()
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        if !tcc.accessibility {
+            return Err(DesktopToolError::ToolFailed(
+                DesktopError::PermissionDenied {
+                    permission: TccPermission::Accessibility,
+                    detail: "Accessibility permission not granted".into(),
+                }
+                .to_string(),
+            ));
+        }
+        self.try_attach_esc_monitor(
+            guard.lock_id(),
+            guard.chat_id(),
+            guard.backend(),
+            guard.cancel_token(),
+            guard.async_cancel_token(),
+        );
+        Ok(())
+    }
+
+    fn spawn_idle_watchdog(self: &Arc<Self>, lock_id: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let idle_reset = {
+            let slot = lock(&self.lock_state);
+            let Some(active) = slot.as_ref().filter(|a| a.lock_id == lock_id) else {
+                return;
+            };
+            Arc::clone(&active.idle_reset)
+        };
+        let weak = Arc::downgrade(self);
+        let task = handle.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    return;
+                };
+                let wait_until = {
+                    let slot = lock(&inner.lock_state);
+                    let Some(active) = slot.as_ref().filter(|a| a.lock_id == lock_id) else {
+                        return;
+                    };
+                    if active.in_flight_calls > 0 {
+                        None
+                    } else {
+                        let deadline = active.last_activity + active.idle_timeout;
+                        if tokio::time::Instant::now() >= deadline {
+                            drop(slot);
+                            inner.release_lock_by_id(lock_id, ReleaseReason::IdleTimeout, false);
+                            return;
+                        }
+                        Some(deadline)
+                    }
+                };
+                match wait_until {
+                    None => idle_reset.notified().await,
+                    Some(deadline) => {
+                        tokio::select! {
+                            _ = tokio::time::sleep_until(deadline) => {}
+                            _ = idle_reset.notified() => {}
+                        }
+                    }
+                }
+            }
+        });
+        let mut slot = lock(&self.lock_state);
+        if let Some(active) = slot.as_mut()
+            && active.lock_id == lock_id
+        {
+            active.idle_task = Some(task);
+        } else {
+            task.abort();
+        }
+    }
+
+    fn on_window_focused(
+        &self,
+        lock_id: u64,
+        focused_window_id: u32,
+        backend: &Arc<dyn DesktopBackend>,
+    ) {
+        let mut invalidate_backend = false;
+        {
+            let mut slot = lock(&self.lock_state);
+            if let Some(active) = slot.as_mut()
+                && active.lock_id == lock_id
+                && active.active_window_id != Some(focused_window_id)
+            {
+                active.ui_refs.invalidate();
+                active.last_screenshot = None;
+                active.active_window_id = Some(focused_window_id);
+                invalidate_backend = true;
+            }
+        }
+        if invalidate_backend {
+            backend.invalidate_refs();
+        }
+    }
+
+    fn on_window_targeted_by_act(
+        &self,
+        lock_id: u64,
+        target_window_id: u32,
+        backend: &Arc<dyn DesktopBackend>,
+    ) {
+        let mut invalidate_backend = false;
+        {
+            let mut slot = lock(&self.lock_state);
+            if let Some(active) = slot.as_mut()
+                && active.lock_id == lock_id
+            {
+                match active.active_window_id {
+                    Some(prev) if prev != target_window_id => {
+                        active.ui_refs.invalidate();
+                        active.last_screenshot = None;
+                        active.active_window_id = Some(target_window_id);
+                        invalidate_backend = true;
+                    }
+                    None => {
+                        active.active_window_id = Some(target_window_id);
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        if invalidate_backend {
+            backend.invalidate_refs();
+        }
+    }
+
+    fn release_lock(
+        &self,
+        only_chat_id: Option<&str>,
+        reason: ReleaseReason,
+        from_escape_callback: bool,
+    ) -> Option<String> {
+        let removed = {
+            let mut slot = lock(&self.lock_state);
+            let matches = match (slot.as_ref(), only_chat_id) {
+                (Some(_), None) => true,
+                (Some(active), Some(target)) => active.chat_id == target,
+                (None, _) => false,
+            };
+            if matches { slot.take() } else { None }
+        }?;
+        let chat_id = removed.chat_id.clone();
+        teardown_lock(removed, reason, from_escape_callback);
+        Some(chat_id)
+    }
+
+    fn release_lock_by_id(
+        &self,
+        lock_id: u64,
+        reason: ReleaseReason,
+        from_escape_callback: bool,
+    ) -> Option<String> {
+        let removed = {
+            let mut slot = lock(&self.lock_state);
+            if slot.as_ref().is_some_and(|a| a.lock_id == lock_id) {
+                slot.take()
+            } else {
+                None
+            }
+        }?;
+        let chat_id = removed.chat_id.clone();
+        teardown_lock(removed, reason, from_escape_callback);
+        Some(chat_id)
+    }
+}
+
+fn teardown_lock(mut active: ActiveDesktopLock, reason: ReleaseReason, from_escape_callback: bool) {
+    tracing::info!(
+        chat = %active.chat_id,
+        lock_id = active.lock_id,
+        reason = ?reason,
+        "releasing desktop control lock"
+    );
+    active.cancel.cancel(reason.message());
+    active.async_cancel.cancel();
+    if let Some(task) = active.idle_task.take() {
+        task.abort();
+    }
+    active.ui_refs.invalidate();
+    active.last_screenshot = None;
+    active.backend.invalidate_refs();
+    if let Err(err) = active.backend.hide_hud() {
+        tracing::debug!(error = %err, "desktop HUD hide failed on lock release");
+    }
+    if active.scratch_dir.exists()
+        && let Err(err) = std::fs::remove_dir_all(&active.scratch_dir)
+    {
+        tracing::warn!(
+            path = %active.scratch_dir.display(),
+            error = %err,
+            "failed to remove desktop scratch directory"
+        );
+    }
+    if let Some(esc_guard) = active.esc_guard.take() {
+        if from_escape_callback {
+            // Avoid joining the native CFRunLoop monitor thread from inside its own callback.
+            let handle = active
+                .rt_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            if let Some(handle) = handle {
+                handle.spawn_blocking(move || drop(esc_guard));
+            } else {
+                let _ = std::thread::Builder::new()
+                    .name("desktop-esc-teardown".into())
+                    .spawn(move || drop(esc_guard));
+            }
+        } else {
+            drop(esc_guard);
+        }
+    }
+}
+
+fn sanitize_chat_id(chat_id: &str) -> String {
+    let cleaned: String = chat_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "session".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn save_scratch_screenshot(
+    scratch_dir: &Path,
+    file_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, EngineError> {
+    std::fs::create_dir_all(scratch_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = scratch_dir.parent() {
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::set_permissions(scratch_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = scratch_dir.join(file_name);
+    std::fs::write(&path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(path)
+}
+
+fn sweep_stale_scratch(scratch_root: &Path) {
+    let Ok(entries) = std::fs::read_dir(scratch_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let res = if meta.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        if let Err(err) = res {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "failed to sweep stale desktop scratch entry"
+            );
+        }
+    }
+}

@@ -62,6 +62,12 @@ impl AgentRpc {
         }
     }
 
+    /// `DesktopTool` is strictly restricted to a local headed macOS 14+ desktop
+    /// host with Computer Use enabled in Settings (never headless or remote).
+    fn require_local_desktop(&self) -> Result<(), RpcError> {
+        self.inner.desktop()?.ensure_eligible().map_err(failed)
+    }
+
     /// `BotTool` speaks for a workspace's chat hosted on this device, or for
     /// a topic's close pass there (its `record_decision` and `finish_topic`;
     /// docs/design/workspace-segments.md §7.4). The handler resolves the
@@ -104,6 +110,10 @@ impl RpcService for AgentRpc {
             | methods::OWNER_WORDS
             | methods::PERMISSION_LEVEL
             | methods::GOAL_TOOL => self.require_local_chat(&params)?,
+            methods::DESKTOP_TOOL => {
+                self.require_local_chat(&params)?;
+                self.require_local_desktop()?;
+            }
             other => return Err(RpcError::UnknownMethod(other.to_string())),
         }
         self.inner.handle(method, params).await

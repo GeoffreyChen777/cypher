@@ -346,6 +346,66 @@ impl RpcClient {
             .await
     }
 
+    /// Read device-local Computer Use v1 settings.
+    pub async fn get_computer_use_settings(
+        &self,
+    ) -> Result<cypher_proto::ComputerUseSettings, RpcError> {
+        self.call_as(
+            crate::methods::GET_COMPUTER_USE_SETTINGS,
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Persist device-local Computer Use v1 settings (defaults are always preserved).
+    pub async fn set_computer_use_settings(
+        &self,
+        settings: &cypher_proto::ComputerUseSettings,
+    ) -> Result<cypher_proto::ComputerUseSettings, RpcError> {
+        let params = serde_json::to_value(settings)
+            .map_err(|e| RpcError::BadParams(format!("serialize params: {e}")))?;
+        self.call_as(crate::methods::SET_COMPUTER_USE_SETTINGS, params)
+            .await
+    }
+
+    /// Read Computer Use v1 platform eligibility, macOS TCC state, and active lock holder.
+    pub async fn get_computer_use_status(
+        &self,
+    ) -> Result<cypher_proto::ComputerUseStatus, RpcError> {
+        self.call_as(
+            crate::methods::GET_COMPUTER_USE_STATUS,
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Open a macOS System Settings privacy pane for Computer Use permissions.
+    pub async fn open_computer_use_system_settings(
+        &self,
+        pane: cypher_proto::ComputerUseSystemSettingsPane,
+    ) -> Result<(), RpcError> {
+        let _ = self
+            .call(
+                crate::methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+                serde_json::json!({ "pane": pane }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Immediately abort and release active desktop control (optionally scoped to `chat_id`).
+    pub async fn stop_desktop_control(
+        &self,
+        chat_id: Option<&str>,
+    ) -> Result<cypher_proto::StopDesktopControlReply, RpcError> {
+        let params = match chat_id {
+            Some(chat_id) => serde_json::json!({ "chatId": chat_id }),
+            None => serde_json::json!({}),
+        };
+        self.call_as(crate::methods::STOP_DESKTOP_CONTROL, params)
+            .await
+    }
+
     /// Streaming request: items arrive on the receiver; it closes when the server sends
     /// `{done}` or `{err}`, or the connection drops. Dropping the receiver cancels the
     /// stream server-side (the reader notices the dead channel and sends `{id, cancel}`).

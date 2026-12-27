@@ -12,6 +12,9 @@
 
 mod support;
 
+/// Computer Use v1: desktop controller, lock lifecycle, approvals, isolation, and RPCs.
+mod computer_use;
+
 /// Agent bots: creation, coordination, routines, the bot network, memory.
 mod bots {
     mod agents;

@@ -47,6 +47,7 @@ mod antigravity;
 mod bots;
 mod chats;
 mod commands;
+mod computer_use;
 mod diffs;
 mod docs;
 mod e2e;
@@ -109,6 +110,7 @@ pub struct EngineRpc {
     github: Option<crate::git::github::Github>,
     bots: Option<crate::bots::Bots>,
     memory: Option<crate::memory::Memory>,
+    desktop: Option<crate::computer_use::DesktopController>,
     trust: Option<crate::device_trust::DeviceTrust>,
     e2e: Option<crate::e2e::E2e>,
     engine_info: EngineInfo,
@@ -172,6 +174,7 @@ impl EngineRpc {
             github: None,
             bots: None,
             memory: None,
+            desktop: None,
             trust: None,
             e2e: None,
             engine_info,
@@ -229,6 +232,18 @@ impl EngineRpc {
     pub fn with_memory(mut self, memory: crate::memory::Memory) -> Self {
         self.memory = Some(memory);
         self
+    }
+
+    /// Computer Use v1 desktop controller (docs/design/computer-use.md).
+    pub fn with_desktop(mut self, desktop: crate::computer_use::DesktopController) -> Self {
+        self.desktop = Some(desktop);
+        self
+    }
+
+    pub(super) fn desktop(&self) -> Result<&crate::computer_use::DesktopController, RpcError> {
+        self.desktop
+            .as_ref()
+            .ok_or_else(|| RpcError::Failed("Computer Use is not available on this engine".into()))
     }
 
     fn memory(&self) -> Result<&crate::memory::Memory, RpcError> {
@@ -1073,6 +1088,16 @@ impl RpcService for EngineRpc {
             methods::FOCUS_WORKSPACE_TOPIC => bots::focus_workspace_topic(self, params),
             methods::STEER_BOT_WORK => Box::pin(bots::steer_bot_work(self, params)).await,
             methods::MEMORY_TOOL => Box::pin(memory::memory_tool(self, params)).await,
+            methods::DESKTOP_TOOL => Box::pin(computer_use::desktop_tool(self, params)).await,
+            methods::GET_COMPUTER_USE_SETTINGS => computer_use::get_computer_use_settings(self),
+            methods::SET_COMPUTER_USE_SETTINGS => {
+                computer_use::set_computer_use_settings(self, params)
+            }
+            methods::GET_COMPUTER_USE_STATUS => computer_use::get_computer_use_status(self),
+            methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS => {
+                computer_use::open_computer_use_system_settings(self, params)
+            }
+            methods::STOP_DESKTOP_CONTROL => computer_use::stop_desktop_control(self, params),
             methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),
             methods::EDIT_MEMORY => Box::pin(memory::edit_memory(self, params)).await,

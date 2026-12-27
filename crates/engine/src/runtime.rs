@@ -267,7 +267,14 @@ impl Engine {
         auth: Auth,
         profile: EngineProfile,
     ) -> Result<EngineRuntime, EngineError> {
-        Self::assemble_runtime_inner(config, auth, profile, None).await
+        Self::assemble_runtime_inner(
+            config,
+            auth,
+            profile,
+            None,
+            crate::computer_use::DesktopHostConfig::headless(),
+        )
+        .await
     }
 
     /// Like [`Self::assemble_runtime`], but against an [`InstanceLock`] the
@@ -279,7 +286,27 @@ impl Engine {
         profile: EngineProfile,
         lock: InstanceLock,
     ) -> Result<EngineRuntime, EngineError> {
-        Self::assemble_runtime_inner(config, auth, profile, Some(lock)).await
+        Self::assemble_runtime_inner(
+            config,
+            auth,
+            profile,
+            Some(lock),
+            crate::computer_use::DesktopHostConfig::headless(),
+        )
+        .await
+    }
+
+    /// Assemble a runtime with an explicit [`crate::DesktopHostConfig`] (used by
+    /// the local headed macOS desktop host to enable local desktop mode while
+    /// keeping headless daemons strictly ineligible).
+    pub async fn assemble_runtime_with_desktop(
+        config: &EngineConfig,
+        auth: Auth,
+        profile: EngineProfile,
+        lock: Option<InstanceLock>,
+        desktop: crate::computer_use::DesktopHostConfig,
+    ) -> Result<EngineRuntime, EngineError> {
+        Self::assemble_runtime_inner(config, auth, profile, lock, desktop).await
     }
 
     async fn assemble_runtime_inner(
@@ -287,6 +314,7 @@ impl Engine {
         auth: Auth,
         profile: EngineProfile,
         lock: Option<InstanceLock>,
+        desktop: crate::computer_use::DesktopHostConfig,
     ) -> Result<EngineRuntime, EngineError> {
         let edge_enabled = match profile.scope() {
             WorkspaceScope::Local => false,
@@ -387,6 +415,7 @@ impl Engine {
                 edge.clone(),
             )?,
         };
+        core.configure_desktop(desktop);
         core.set_auth(auth.clone());
         // Bots' shell and file tools run only under permission control.
         core.memory.set_pi_runtime(Some(pi_runtime_paths.clone()));
