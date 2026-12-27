@@ -17,7 +17,7 @@ use gpui::SharedString;
 use crate::kit::icons;
 
 /// The card's edition. Bump it with new [`SLIDES`] to show the card again.
-pub const UPDATE_INTRO_VERSION: u32 = 1;
+pub const UPDATE_INTRO_VERSION: u32 = 2;
 
 /// The asset path prefix [`asset`] serves (through `kit::icons::Assets`).
 const ASSET_PREFIX: &str = "whats-new/";
@@ -33,46 +33,39 @@ pub struct Slide {
 
 pub const SLIDES: &[Slide] = &[
     Slide {
-        title: "Workspaces",
-        body: "Give a workspace a goal: its agent plans the work, runs it in sessions and \
-               reports back. Switch to Workspaces from the logo at the top of the sidebar.",
-        icon: icons::BOT,
-        image: Some(include_bytes!("../assets/whats-new/workspaces.png")),
+        title: "Parallel topics",
+        body: "Keep several topics open at once in one workspace. Each tracks its own draft, \
+               work and reminders — open another beside it or start a new one while the agent is busy.",
+        icon: icons::CHAT_ROUND_LINE,
+        image: Some(include_bytes!("../assets/whats-new/parallel-topics.png")),
     },
     Slide {
-        title: "Needs you",
-        body: "One inbox for the decisions waiting on you: plans to approve, questions to \
-               answer and notes held for review.",
-        icon: icons::BELL,
-        image: Some(include_bytes!("../assets/whats-new/needs-you.png")),
+        title: "Delegate & steer work",
+        body: "Scoped single-project tasks launch straight into an isolated worktree without a \
+               separate approval card, while larger plans still ask first. Steer running work live.",
+        icon: icons::GIT_WORKTREE,
+        image: Some(include_bytes!("../assets/whats-new/delegate-steer.png")),
     },
     Slide {
-        title: "Routines",
-        body: "Prompts that run on a schedule, with the model you choose. Each result \
-               arrives in the workspace chat as a card.",
-        icon: icons::CLOCK,
-        image: Some(include_bytes!("../assets/whats-new/routines.png")),
-    },
-    Slide {
-        title: "Memory",
-        body: "Agents keep what they learn about you, each project and each workspace as \
-               files you can read and edit in Settings → Memory. A nightly pass tidies them.",
+        title: "Topic-anchored history",
+        body: "History, Decisions, Activity, Connections and Memory live in one sheet at the top \
+               of the sidebar. History groups each topic with the work it ran, plus All Work.",
         icon: icons::BOOK,
-        image: Some(include_bytes!("../assets/whats-new/memory.png")),
+        image: Some(include_bytes!("../assets/whats-new/topic-history.png")),
     },
     Slide {
-        title: "Connections",
-        body: "Invite a teammate with a code, or paste theirs. Their workspace can then ask \
-               yours questions, read-only and within what you allow.",
-        icon: icons::USERS,
-        image: Some(include_bytes!("../assets/whats-new/connections.png")),
+        title: "Clearer notifications",
+        body: "Chimes and alerts now tell apart approvals, questions, failures, completions, \
+               plans and reminders — routing to the right topic, with standing routines quiet by default.",
+        icon: icons::BELL,
+        image: Some(include_bytes!("../assets/whats-new/notifications.png")),
     },
     Slide {
-        title: "Shortcuts",
-        body: "Ask a workspace's agent to turn a workflow into a button at the bottom of \
-               the sidebar. One click runs it again.",
-        icon: icons::BOLT,
-        image: Some(include_bytes!("../assets/whats-new/shortcuts.png")),
+        title: "Cleaner transcripts",
+        body: "Long tool runs fold into a compact summary pill, and expanded history rows drop \
+               their outer borders so replies stay easy to scan while every step stays a click away.",
+        icon: icons::DOCUMENT,
+        image: Some(include_bytes!("../assets/whats-new/transcript-history.png")),
     },
 ];
 
@@ -101,6 +94,7 @@ mod tests {
     #[test]
     fn shows_once_per_edition_and_never_before_setup() {
         assert!(should_show(0, true, false));
+        assert!(should_show(UPDATE_INTRO_VERSION - 1, true, false));
         assert!(!should_show(UPDATE_INTRO_VERSION, true, false));
         assert!(!should_show(0, false, false));
         assert!(should_show(UPDATE_INTRO_VERSION, true, true));
@@ -112,7 +106,8 @@ mod tests {
             let path = image_path(index);
             assert_eq!(path.is_some(), slide.image.is_some());
             if let Some(path) = path {
-                assert!(asset(&path).is_some());
+                let bytes = asset(&path).expect("slide image bytes");
+                assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
             }
         }
         assert!(asset("whats-new/99").is_none());
