@@ -62,6 +62,9 @@ enum RowKind {
     /// plan's record (transcript/bot_plan.rs). `resolved`: the call ended,
     /// so a missing record is gone rather than still being written.
     case botPlan(callId: String, resolved: Bool)
+    /// A workspace's `delegate_work` call: the single-session delegated work
+    /// card, drawn from its `BotWork` record (transcript/bot_plan.rs).
+    case botDelegate(callId: String, title: String, project: String, resolved: Bool)
     /// A workspace's `save_routine` call that went through: a compact card
     /// naming the routine, which opens it on the board (transcript.rs
     /// `BotRoutine`), by the name and id its answer gives.
@@ -426,6 +429,10 @@ enum TranscriptRowBuilder {
     /// call by its answer: anything else (bot_plan.rs `PLAN_MADE_PREFIX`).
     static let planMadePrefix = "The plan \""
 
+    /// How the engine answers a `delegate_work` call it accepted (`Delegated work
+    /// "<title>" (work <id>) in <project> is …`; bot_plan.rs `DELEGATE_MADE_PREFIX`).
+    static let delegateMadePrefix = "Delegated work \""
+
     /// Whether a `propose_plan` call is drawn as a plan card: one with a
     /// plan record, else one that did not fail. A refused call stays an
     /// ordinary chip: flagged an error, or (from builds before that)
@@ -436,6 +443,18 @@ enum TranscriptRowBuilder {
     ) -> Bool {
         if planCalls.contains(callId) { return true }
         let made = !resolved || (output.map { $0.drop(while: \.isWhitespace).hasPrefix(planMadePrefix) } ?? false)
+        return !isError && made
+    }
+
+    /// Whether a `delegate_work` call is drawn as an inline delegated Work card:
+    /// one with a `BotWork` record, else one that did not fail. A refused
+    /// `delegate_work` call stays an ordinary failed chip (bot_plan.rs
+    /// `is_delegate_call`).
+    static func isDelegateCard(
+        callId: String, isError: Bool, resolved: Bool, output: String?, planCalls: Set<String>
+    ) -> Bool {
+        if planCalls.contains(callId) { return true }
+        let made = !resolved || (output.map { $0.drop(while: \.isWhitespace).hasPrefix(delegateMadePrefix) } ?? false)
         return !isError && made
     }
 
@@ -637,6 +656,22 @@ enum TranscriptRowBuilder {
                             kind: .botPlan(callId: partId, resolved: resolved), before: ix)
                         continue
                     }
+                    if kind == .delegateWork,
+                        isDelegateCard(
+                            callId: partId, isError: isError, resolved: resolved,
+                            output: call.string(SavedRoutine.outputField), planCalls: planCalls)
+                    {
+                        let title = (call.inputString("title") ?? call.string("title") ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        let project = (call.inputString("project") ?? call.string("project") ?? "")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        appendCard(
+                            id: "\(entry.id)#\(partId)",
+                            version: fnv1a("\(partId)\u{0}\(title)\u{0}\(project)") | (resolved ? 1 : 0),
+                            kind: .botDelegate(callId: partId, title: title, project: project, resolved: resolved),
+                            before: ix)
+                        continue
+                    }
                     // A routine it saved, named by the call's answer (a
                     // refused or unreadable one stays a chip).
                     if kind == .saveRoutine, !isError, resolved,
@@ -654,9 +689,9 @@ enum TranscriptRowBuilder {
                         continue
                     }
                 }
-                // A plan call that is a chip was refused, flagged or not (an
-                // older build's refusal reads as one too; rows.rs `tool_item`).
-                let failed = isError || call.botToolKind == .proposePlan
+                // A plan or delegate call that stays a chip was refused, flagged or
+                // not (an older build's refusal reads as one too; rows.rs `tool_item`).
+                let failed = isError || call.botToolKind == .proposePlan || call.botToolKind == .delegateWork
                 // Nothing is appended until the group flushes, so the run's
                 // rows start here.
                 openRun(partId)

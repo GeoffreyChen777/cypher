@@ -1291,6 +1291,11 @@ struct TranscriptView: View {
             case .botPlan(let callId, let resolved):
                 BotPlanCard(callId: callId, chatId: chatId, resolved: resolved)
 
+            case .botDelegate(let callId, let title, let project, let resolved):
+                BotDelegateCard(
+                    callId: callId, chatId: chatId, fallbackTitle: title, fallbackProject: project,
+                    resolved: resolved)
+
             case .memoryWrite(let callId):
                 MemoryWriteCard(callId: callId)
 

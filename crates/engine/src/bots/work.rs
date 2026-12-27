@@ -14,6 +14,7 @@
 //! orchestration brief in [`text`], and a long plan's full text in the
 //! workspace chat doc in [`bodies`].
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -40,9 +41,37 @@ mod text;
 pub(super) const DIRECT_GATE: &str = "direct_tool";
 const ALLOW: &str = "allow";
 
+/// Answer of a bot tool call, with an optional non-blocking side-band hint
+/// (delivered on `BotTool` replies alongside `text: "allow"` so `direct_tool`'s
+/// exact `"allow"` contract never breaks backward compatibility).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotToolOutput {
+    pub text: String,
+    pub hint: Option<String>,
+}
+
+impl BotToolOutput {
+    pub(super) fn plain(text: String) -> Self {
+        Self { text, hint: None }
+    }
+}
+
 /// The coordination tools of the bot chat (the rest need an orchestration
 /// thread).
-const MAIN_TOOLS: [&str; 4] = ["propose_plan", "list_work", "get_work", "stop_work"];
+const MAIN_TOOLS: [&str; 5] = [
+    "propose_plan",
+    "delegate_work",
+    "list_work",
+    "get_work",
+    "stop_work",
+];
+
+/// Thresholds for the once-per-turn non-blocking escalation hint on direct work
+/// (docs/design/work-v2.md §5).
+pub(super) const ESCALATE_EDITED_FILES: usize = 6;
+pub(super) const ESCALATE_DIRECT_CALLS: u32 = 20;
+pub(super) const ESCALATE_ELAPSED: Duration = Duration::from_secs(4 * 60);
+pub(super) const ESCALATE_TOPIC_CONTEXT_PCT: u8 = 65;
 
 /// How long an action waits for the owner's approval (§4.3).
 const APPROVAL_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -94,6 +123,95 @@ enum DirectTarget {
     },
 }
 
+/// Per-turn lightweight direct-work tracker for an open owner topic
+/// (`Role::Main`). Cleared when the topic's turn settles or the topic closes.
+#[derive(Debug, Clone)]
+pub(super) struct DirectTurnTracker {
+    started_at: Instant,
+    started_at_ms: i64,
+    direct_calls: u32,
+    edited_files: HashSet<String>,
+    hint_emitted: bool,
+}
+
+impl DirectTurnTracker {
+    fn new(now: Instant, now_ms: i64) -> Self {
+        Self {
+            started_at: now,
+            started_at_ms: now_ms,
+            direct_calls: 0,
+            edited_files: HashSet::new(),
+            hint_emitted: false,
+        }
+    }
+
+    /// Record one allowed direct tool call and return a gentle non-blocking
+    /// escalation hint at most once per turn once heavy thresholds are crossed.
+    fn record_and_maybe_hint(
+        &mut self,
+        call: &DirectCall,
+        now: Instant,
+        topic_context_pct: u8,
+        can_delegate: bool,
+    ) -> Option<String> {
+        self.direct_calls = self.direct_calls.saturating_add(1);
+        if matches!(call.tool.as_str(), "write" | "edit")
+            && let Some(raw) = call
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+        {
+            let key = canonicalize_or_ancestor(&expand_tilde(raw))
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.to_string());
+            self.edited_files.insert(key);
+        }
+        if !can_delegate || self.hint_emitted {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let reason = if self.edited_files.len() >= ESCALATE_EDITED_FILES {
+            Some(format!(
+                "this turn has edited {} distinct files directly",
+                self.edited_files.len()
+            ))
+        } else if self.direct_calls >= ESCALATE_DIRECT_CALLS && elapsed >= ESCALATE_ELAPSED {
+            Some(format!(
+                "this turn has run {} direct tool calls over {}+ minutes",
+                self.direct_calls,
+                elapsed.as_secs() / 60
+            ))
+        } else if call.is_mutating() && topic_context_pct >= ESCALATE_TOPIC_CONTEXT_PCT {
+            Some(format!(
+                "this topic's context is already ~{topic_context_pct}% full before a mutating direct call"
+            ))
+        } else {
+            None
+        }?;
+        self.hint_emitted = true;
+        Some(format!(
+            "[Cypher routing hint: {reason}. Finish any clean checkpoint for the current edit, \
+             then prefer handing remaining heavy single-repo implementation or verification to \
+             delegate_work (isolated worktree, fresh context) or multi-step/design work to \
+             propose_plan so this topic stays responsive.]"
+        ))
+    }
+}
+
+/// Approximate topic context fullness (0..=100), combining doc snapshot bytes
+/// against [`p::SOFT_BYTES`] (the topic rollover threshold) and live token
+/// context window usage when reported.
+pub(super) fn topic_context_percent(bytes: u64, usage: Option<p::ContextUsage>) -> u8 {
+    let bytes_pct = ((bytes as f64 / p::SOFT_BYTES as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    let token_pct = usage
+        .map(|u| (u.fraction() * 100.0).round().clamp(0.0, 100.0) as u8)
+        .unwrap_or(0);
+    bytes_pct.max(token_pct)
+}
+
 /// This track's state shared by the tools and the host loop.
 pub(super) struct WorkShared {
     /// The Pi runtime, for permission control's settings and status.
@@ -116,6 +234,11 @@ pub(super) struct WorkShared {
     write_leases: Mutex<std::collections::HashMap<PathBuf, WriteLease>>,
     /// Serializes isolated worktree provisioning on sibling checkout conflicts.
     lease_provision: tokio::sync::Mutex<()>,
+    /// Per-turn direct-work metrics keyed by open topic chat id.
+    direct_turns: Mutex<HashMap<String, DirectTurnTracker>>,
+    /// Wakes `wait_for_session` immediately when `SteerBotWork` delivers an
+    /// owner steer onto a running orchestration thread.
+    steer_wake: tokio::sync::Notify,
     /// Test seam: awaited by `wait_for_session` after its first read of a
     /// pass, so a test can settle the session between its reads.
     pub(super) wait_read_hook: Mutex<Option<WaitReadHook>>,
@@ -140,6 +263,8 @@ impl Default for WorkShared {
             marked: Default::default(),
             write_leases: Default::default(),
             lease_provision: Default::default(),
+            direct_turns: Default::default(),
+            steer_wake: tokio::sync::Notify::new(),
             wait_read_hook: Default::default(),
             passes: Default::default(),
         }
@@ -168,11 +293,11 @@ pub(super) fn work_tools(marker: &BotChat, bot: Option<&Bot>) -> Vec<&'static st
             Role::Main => tools.extend(MAIN_TOOLS),
             // Proposing and stopping work are the workspace chat's; a
             // work thread ends its own work with finish_work.
-            Role::Work(_) => tools.extend(
-                p::BOT_WORK_TOOLS
-                    .into_iter()
-                    .filter(|tool| !matches!(*tool, "propose_plan" | "stop_work")),
-            ),
+            Role::Work(_) => {
+                tools.extend(p::BOT_WORK_TOOLS.into_iter().filter(|tool| {
+                    !matches!(*tool, "propose_plan" | "delegate_work" | "stop_work")
+                }))
+            }
             Role::Other => {}
         }
     }
@@ -539,14 +664,16 @@ impl Bots {
         self.inner.taint.mark(chat_id, reason);
     }
 
-    /// Release every direct-work checkout write lease currently held by
-    /// `chat_id` (called when a turn finishes or a topic is archived/closed).
+    /// Release every direct-work checkout write lease and per-turn direct-work
+    /// tracker currently held by `chat_id` (called when a turn finishes or a
+    /// topic is archived/closed).
     pub fn release_write_leases(&self, chat_id: &str) {
         lock(&self.inner.work.write_leases).retain(|_, lease| lease.topic_chat_id != chat_id);
+        lock(&self.inner.work.direct_turns).remove(chat_id);
     }
 
-    /// Drop write leases whose holding topic is no longer open or whose session
-    /// settled at or after the lease was acquired.
+    /// Drop write leases and per-turn direct-work trackers whose holding topic
+    /// is no longer open or whose session settled at or after it began.
     pub(super) fn clear_settled_write_leases(
         &self,
         settled_at: impl Fn(&str) -> Option<i64>,
@@ -558,6 +685,76 @@ impl Bots {
             }
             !settled_at(&lease.topic_chat_id).is_some_and(|at| at >= lease.acquired_at)
         });
+        lock(&self.inner.work.direct_turns).retain(|chat_id, tracker| {
+            !settled_at(chat_id).is_some_and(|at| at >= tracker.started_at_ms)
+        });
+    }
+
+    /// Active local checkout write-leases held by sibling open topics of
+    /// `bot_id` (excluding `current_chat_id`), returned as sorted
+    /// `(checkout_label, holder_topic_title)` pairs for `[Workspace now]`.
+    pub(super) fn sibling_write_leases(
+        &self,
+        bot_id: &str,
+        current_chat_id: &str,
+        rows: &[BotSegment],
+        spaces: &[p::Space],
+    ) -> Vec<(String, String)> {
+        let open_titles: HashMap<&str, String> = p::all_open_topics(rows, bot_id)
+            .into_iter()
+            .filter(|seg| seg.chat_id != current_chat_id)
+            .map(|seg| (seg.chat_id.as_str(), p::card_title(seg)))
+            .collect();
+        if open_titles.is_empty() {
+            return Vec::new();
+        }
+        let local_spaces: Vec<(PathBuf, String)> = spaces
+            .iter()
+            .filter(|s| s.device_id == self.device_id())
+            .map(|s| {
+                let path = PathBuf::from(&s.path);
+                let canon = std::fs::canonicalize(&path).unwrap_or(path);
+                (canon, super::prompt::space_name(s))
+            })
+            .collect();
+        let leases = lock(&self.inner.work.write_leases);
+        let mut out: Vec<(String, String)> = leases
+            .iter()
+            .filter(|(_, lease)| lease.bot_id == bot_id && lease.topic_chat_id != current_chat_id)
+            .filter_map(|(path, lease)| {
+                let holder = open_titles.get(lease.topic_chat_id.as_str())?;
+                // Only report leases on shared project checkouts (private topic
+                // worktrees do not contend with sibling topics).
+                let checkout = local_spaces
+                    .iter()
+                    .find(|(canon, _)| canon == path)
+                    .map(|(_, name)| name.clone())?;
+                Some((checkout, holder.clone()))
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Approximate topic context fullness (0..=100) for `chat_id`.
+    pub(super) fn topic_context_percent_of(&self, chat_id: &str) -> u8 {
+        let bytes = self.facts(chat_id, None).map(|f| f.bytes).unwrap_or(0);
+        let usage = self
+            .inner
+            .doc_host
+            .sessions()
+            .and_then(|s| s.session_status(chat_id))
+            .and_then(|s| s.context_usage)
+            .or_else(|| {
+                self.inner
+                    .workspace
+                    .read_sessions()
+                    .ok()
+                    .and_then(|rows| rows.into_iter().find(|s| s.chat_id == chat_id))
+                    .and_then(|s| s.context_usage)
+            });
+        topic_context_percent(bytes, usage)
     }
 
     fn is_topic_still_open(&self, bot_id: &str, chat_id: &str) -> bool {
@@ -578,19 +775,29 @@ impl Bots {
         marker: &BotChat,
         tool: &str,
         args: &serde_json::Value,
-    ) -> Option<Result<String, EngineError>> {
+    ) -> Option<Result<BotToolOutput, EngineError>> {
         if tool == DIRECT_GATE {
             return Some(Ok(self.direct_tool(chat, marker, args).await));
         }
         if !p::BOT_WORK_TOOLS.contains(&tool) {
             return None;
         }
-        Some(self.coordination_tool(chat, marker, tool, args).await)
+        Some(
+            self.coordination_tool(chat, marker, tool, args)
+                .await
+                .map(BotToolOutput::plain),
+        )
     }
 
-    /// Whether one of Pi's own tools may run now: `allow`, or why not in
-    /// words the model reads as the tool's result.
-    async fn direct_tool(&self, chat: &Chat, marker: &BotChat, args: &serde_json::Value) -> String {
+    /// Whether one of Pi's own tools may run now: `allow` (with an optional
+    /// non-blocking routing hint side-band when heavy direct-work thresholds
+    /// are crossed), or why not in words the model reads as the tool's result.
+    async fn direct_tool(
+        &self,
+        chat: &Chat,
+        marker: &BotChat,
+        args: &serde_json::Value,
+    ) -> BotToolOutput {
         let call: DirectCall = serde_json::from_value(args.clone()).unwrap_or_default();
         let tool = if call.tool.is_empty() {
             "this tool"
@@ -599,24 +806,28 @@ impl Bots {
         };
         let bot = match self.inner.workspace.bot(&marker.bot_id) {
             Ok(Some(bot)) => bot,
-            _ => return "This workspace has been deleted, so it can't use any tools.".into(),
+            _ => {
+                return BotToolOutput::plain(
+                    "This workspace has been deleted, so it can't use any tools.".into(),
+                );
+            }
         };
         if role(marker) == Role::Other && !routine_works_directly(&self.inner.workspace, marker) {
-            return format!("{tool} isn't available in this session.");
+            return BotToolOutput::plain(format!("{tool} isn't available in this session."));
         }
         if role(marker) == Role::Main
             && !super::topics::is_open_workspace_topic_chat(&self.inner.workspace, &bot, &chat.id)
         {
-            return format!("{tool} isn't available in an archived topic.");
+            return BotToolOutput::plain(format!("{tool} isn't available in an archived topic."));
         }
         if !bot.capabilities.work_directly {
-            return format!(
+            return BotToolOutput::plain(format!(
                 "Your owner turned off Work directly, so you can't use {tool} any more. Say \
                  what you would have done instead."
-            );
+            ));
         }
         if let Err(why) = self.permission_control().await {
-            return why;
+            return BotToolOutput::plain(why);
         }
         if call.acts()
             && let Some(reason) = self.inner.taint.reason(&chat.id)
@@ -629,16 +840,36 @@ impl Bots {
                 .ask_owner(&bot, chat, work_id.as_deref(), call.describe(), reason)
                 .await
             {
-                return err.to_string();
+                return BotToolOutput::plain(err.to_string());
             }
         }
         if role(marker) == Role::Main
             && call.is_mutating()
             && let Some(redirect) = self.guard_checkout_write(&bot, chat, &call).await
         {
-            return redirect;
+            return BotToolOutput::plain(redirect);
         }
-        ALLOW.into()
+        let hint = if role(marker) == Role::Main {
+            let can_delegate = bot.capabilities.coordinate && !bot.paused;
+            let context_pct = if can_delegate && call.is_mutating() {
+                self.topic_context_percent_of(&chat.id)
+            } else {
+                0
+            };
+            let now = Instant::now();
+            let now_ms = p::now_ms();
+            let mut turns = lock(&self.inner.work.direct_turns);
+            let tracker = turns
+                .entry(chat.id.clone())
+                .or_insert_with(|| DirectTurnTracker::new(now, now_ms));
+            tracker.record_and_maybe_hint(&call, now, context_pct, can_delegate)
+        } else {
+            None
+        };
+        BotToolOutput {
+            text: ALLOW.into(),
+            hint,
+        }
     }
 
     /// Resolve which local granted checkout (or this topic's own isolated
@@ -1245,11 +1476,21 @@ mod tests {
         );
         assert_eq!(
             work_tools(&main, Some(&bot(caps(false, true)))),
-            ["propose_plan", "list_work", "get_work", "stop_work"]
+            [
+                "propose_plan",
+                "delegate_work",
+                "list_work",
+                "get_work",
+                "stop_work"
+            ]
         );
         let worker_tools = work_tools(&thread, Some(&bot(caps(false, true))));
-        assert!(!worker_tools.contains(&"propose_plan") && !worker_tools.contains(&"stop_work"));
-        assert_eq!(worker_tools.len(), p::BOT_WORK_TOOLS.len() - 2);
+        assert!(
+            !worker_tools.contains(&"propose_plan")
+                && !worker_tools.contains(&"delegate_work")
+                && !worker_tools.contains(&"stop_work")
+        );
+        assert_eq!(worker_tools.len(), p::BOT_WORK_TOOLS.len() - 3);
         let both = work_tools(&thread, Some(&bot(caps(true, true))));
         assert!(both.contains(&"bash") && both.contains(&"start_session"));
         for origin in [BotOrigin::Routine, BotOrigin::Peer] {
@@ -1308,5 +1549,131 @@ mod tests {
         assert!(is_within("/w/billing", "/w/billing"));
         assert!(is_within("/w/billing/src", "/w/billing"));
         assert!(!is_within("/w/billing-old", "/w/billing"));
+    }
+
+    #[test]
+    fn direct_turn_tracker_emits_at_most_one_hint_per_turn_across_thresholds() {
+        let edit = |path: &str| DirectCall {
+            tool: "edit".into(),
+            command: None,
+            path: Some(path.into()),
+        };
+        let read = DirectCall {
+            tool: "read".into(),
+            command: None,
+            path: Some("/repo/a.rs".into()),
+        };
+        let mutate_bash = DirectCall {
+            tool: "bash".into(),
+            command: Some("cargo test".into()),
+            path: None,
+        };
+
+        // Trigger 1: >= 6 distinct edited files (duplicate edits to same path count once).
+        let t0 = Instant::now();
+        let mut tracker = DirectTurnTracker::new(t0, 1_000);
+        for f in [
+            "/repo/f1.rs",
+            "/repo/f2.rs",
+            "/repo/f2.rs",
+            "/repo/f3.rs",
+            "/repo/f4.rs",
+            "/repo/f5.rs",
+        ] {
+            assert!(
+                tracker
+                    .record_and_maybe_hint(&edit(f), t0, 20, true)
+                    .is_none(),
+                "under 6 distinct files: {f}"
+            );
+        }
+        let hint = tracker
+            .record_and_maybe_hint(&edit("/repo/f6.rs"), t0, 20, true)
+            .expect("6th distinct file triggers hint");
+        assert!(
+            hint.contains("6 distinct files") && hint.contains("delegate_work"),
+            "{hint}"
+        );
+        // Once-per-turn cap: 7th file emits no second hint.
+        assert!(
+            tracker
+                .record_and_maybe_hint(&edit("/repo/f7.rs"), t0, 80, true)
+                .is_none()
+        );
+
+        // Trigger 2: >= 20 direct calls AND >= 4 minutes elapsed.
+        let mut tracker = DirectTurnTracker::new(t0, 1_000);
+        for _ in 0..20 {
+            assert!(
+                tracker
+                    .record_and_maybe_hint(&read, t0 + Duration::from_secs(60), 10, true)
+                    .is_none(),
+                "20 calls under 4 min does not trigger"
+            );
+        }
+        let hint = tracker
+            .record_and_maybe_hint(&read, t0 + Duration::from_secs(4 * 60), 10, true)
+            .expect(">= 20 calls and >= 4 min triggers hint");
+        assert!(
+            hint.contains("21 direct tool calls") && hint.contains("4+ minutes"),
+            "{hint}"
+        );
+        assert!(
+            tracker
+                .record_and_maybe_hint(&read, t0 + Duration::from_secs(5 * 60), 10, true)
+                .is_none(),
+            "at most once per turn"
+        );
+        // Under 20 calls even past 4 min does not trigger.
+        let mut few = DirectTurnTracker::new(t0, 1_000);
+        assert!(
+            few.record_and_maybe_hint(&read, t0 + Duration::from_secs(10 * 60), 10, true)
+                .is_none()
+        );
+
+        // Trigger 3: mutating call at >= 65% topic context (read-only at 70% does not).
+        let mut ctx_tracker = DirectTurnTracker::new(t0, 1_000);
+        assert!(
+            ctx_tracker
+                .record_and_maybe_hint(&read, t0, 75, true)
+                .is_none(),
+            "read-only call at high context never triggers"
+        );
+        assert!(
+            ctx_tracker
+                .record_and_maybe_hint(&mutate_bash, t0, 64, true)
+                .is_none(),
+            "mutating call at 64% stays below 65% threshold"
+        );
+        let hint = ctx_tracker
+            .record_and_maybe_hint(&mutate_bash, t0, 65, true)
+            .expect("mutating call at 65% triggers hint");
+        assert!(hint.contains("~65% full"), "{hint}");
+        assert!(
+            ctx_tracker
+                .record_and_maybe_hint(&mutate_bash, t0, 90, true)
+                .is_none()
+        );
+
+        // Never emits when delegation is unavailable (Coordinate off or paused).
+        let mut disabled = DirectTurnTracker::new(t0, 1_000);
+        assert!(
+            disabled
+                .record_and_maybe_hint(&mutate_bash, t0, 90, false)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn topic_context_percent_combines_doc_bytes_and_token_usage() {
+        assert_eq!(topic_context_percent(0, None), 0);
+        assert_eq!(topic_context_percent(p::SOFT_BYTES / 2, None), 50);
+        assert_eq!(topic_context_percent((p::SOFT_BYTES * 68) / 100, None), 68);
+        assert_eq!(topic_context_percent(p::SOFT_BYTES * 2, None), 100);
+        let usage = p::ContextUsage {
+            used: 72_000,
+            size: 100_000,
+        };
+        assert_eq!(topic_context_percent(1024, Some(usage)), 72);
     }
 }

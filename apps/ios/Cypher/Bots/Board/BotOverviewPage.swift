@@ -368,19 +368,8 @@ struct BotOverviewPage: View {
         let note: String? =
             switch child.kind {
             case .work:
-                if let work {
-                    switch child.status {
-                    case .running:
-                        BotTime.span(now - (work.startedAt ?? work.createdAt))
-                    case .awaitingInput:
-                        BotTime.ago(work.createdAt)
-                    case .unread:
-                        BotTime.ago(work.endedAt ?? work.createdAt)
-                    case .waiting, .idle:
-                        nil
-                    }
-                } else {
-                    nil
+                work.flatMap {
+                    spineWorkCorner(work: $0, status: child.status, now: now) { BotTime.ago($0, now: $1) }
                 }
             case .routine:
                 if let routine {

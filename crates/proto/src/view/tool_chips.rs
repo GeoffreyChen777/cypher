@@ -118,6 +118,7 @@ pub enum BotToolKind {
     ReadSession,
     ProjectGit,
     ProposePlan,
+    DelegateWork,
     ListWork,
     GetWork,
     StopWork,
@@ -205,6 +206,7 @@ pub fn bot_tool_kind(call: &crate::ToolCall) -> Option<BotToolKind> {
         "read_session" => BotToolKind::ReadSession,
         "project_git" => BotToolKind::ProjectGit,
         "propose_plan" => BotToolKind::ProposePlan,
+        "delegate_work" => BotToolKind::DelegateWork,
         "list_work" => BotToolKind::ListWork,
         "get_work" => BotToolKind::GetWork,
         "stop_work" => BotToolKind::StopWork,
@@ -314,6 +316,7 @@ fn bot_chip_detail(kind: BotToolKind, input: Option<&serde_json::Value>) -> Stri
         BotToolKind::ReadSession => arg("session_id").unwrap_or_default(),
         BotToolKind::ProjectGit => arg("project").unwrap_or_default(),
         BotToolKind::ProposePlan => arg("title").unwrap_or_default(),
+        BotToolKind::DelegateWork => in_project(arg("title").unwrap_or_default()),
         BotToolKind::ListWork => String::new(),
         BotToolKind::GetWork => arg("work_id").unwrap_or_default(),
         BotToolKind::StopWork => String::new(),
@@ -529,6 +532,21 @@ mod tests {
         assert_eq!(
             work_summary(&[call("propose_plan"), call("read_session")], 0),
             "Proposed a plan · read 1 session"
+        );
+        assert_eq!(
+            work_summary(&[call("delegate_work"), call("read_session")], 0),
+            "Delegated work · read 1 session"
+        );
+        assert_eq!(
+            tool_chip_content(&bot_call(
+                "delegate_work",
+                serde_json::json!({"title": "Fix auth tests", "project": "billing"})
+            )),
+            ("Delegated work", "Fix auth tests in billing".to_string())
+        );
+        assert!(
+            bot_tool_kind(&bot_call("delegate_work", serde_json::json!({})))
+                .is_some_and(BotToolKind::acts)
         );
         let memory = |command: &str| {
             (

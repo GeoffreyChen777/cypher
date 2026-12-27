@@ -123,6 +123,16 @@ pub enum RowKind {
         title: SharedString,
         resolved: bool,
     },
+    /// A bot's `delegate_work` call: the inline Work card, drawn from its
+    /// `BotWork` record ([`super::bot_plan`]). Auto-dispatched with live
+    /// phase and quick actions (Details + worker session jump), no approval
+    /// chrome.
+    BotDelegate {
+        call_id: SharedString,
+        title: SharedString,
+        project: SharedString,
+        resolved: bool,
+    },
     /// A workspace agent's `save_routine` call that went through: a compact
     /// card naming the routine, which opens it in the detail panel
     /// ([`super::bot_plan`]), by the name and id its answer gives.
@@ -428,6 +438,7 @@ pub(super) fn row_match_count(row: &Row, query: &str) -> u32 {
         | RowKind::InputChip { .. }
         | RowKind::ErrorChip { .. }
         | RowKind::BotPlan { .. }
+        | RowKind::BotDelegate { .. }
         | RowKind::BotRoutine { .. }
         | RowKind::MemoryWrite { .. }
         | RowKind::BotPost { .. }
@@ -495,8 +506,12 @@ pub enum TranscriptEvent {
         changes: Arc<cypher_proto::TurnChanges>,
         path: Option<String>,
     },
-    /// A plan card's Details: open the plan in the detail panel.
+    /// A plan or delegated work card's Details: open the work item in the
+    /// detail panel.
     OpenBotWork { work_id: String },
+    /// A delegated work card's Session action: jump straight to its worker
+    /// session.
+    OpenBotSession { chat_id: String },
     /// A result notice's card: open what it names in the detail panel (the
     /// post's entry id).
     OpenBotPost { entry_id: String },
@@ -870,9 +885,10 @@ pub(super) fn entry_rows(
             MessagePart::Input { request_id, .. } if fold.filed.contains(request_id) => continue,
             _ => {}
         }
-        // A plan is a card of its own, not a chip in a group, and so is a
-        // held memory write.
+        // A plan or delegated work call is a card of its own, not a chip in a
+        // group, and so is a held memory write.
         let card = super::bot_plan::is_plan_call(part, plan_calls)
+            || super::bot_plan::is_delegate_call(part, plan_calls)
             || super::bot_plan::saved_routine(part).is_some()
             || super::memory_card::is_card_call(part, memory_cards);
         if !card && let Some((part_id, item)) = tool_item(part, &fold) {
@@ -972,6 +988,28 @@ pub(super) fn entry_rows(
                     RowKind::BotRoutine {
                         name: saved.name.into(),
                         routine_id: saved.id.into(),
+                    },
+                ))
+            }
+            MessagePart::Tool {
+                id: part_id,
+                call,
+                resolved,
+                ..
+            } if super::bot_plan::is_delegate_call(part, plan_calls) => {
+                let title = super::bot_plan::call_title(call);
+                let project = super::bot_plan::call_project(call);
+                rows.push(cx.row(
+                    format!("{}#{}", entry.id, part_id),
+                    fnv1a(part_id.as_bytes())
+                        ^ fnv1a(title.as_bytes()).rotate_left(3)
+                        ^ fnv1a(project.as_bytes()).rotate_left(7)
+                        ^ u64::from(*resolved),
+                    RowKind::BotDelegate {
+                        call_id: part_id.clone().into(),
+                        title: title.into(),
+                        project: project.into(),
+                        resolved: *resolved,
                     },
                 ))
             }
@@ -1285,11 +1323,16 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
         part_id.clone(),
         ToolItem {
             call: call.clone(),
-            // A plan call that is a chip was refused, flagged or not (an
-            // older build's refusal reads as one too).
+            // A plan or delegated work call that stayed a chip was refused,
+            // flagged or not (an older build's refusal reads as one too).
             is_error: *is_error
-                || cypher_proto::view::bot_tool_kind(call)
-                    == Some(cypher_proto::view::BotToolKind::ProposePlan),
+                || matches!(
+                    cypher_proto::view::bot_tool_kind(call),
+                    Some(
+                        cypher_proto::view::BotToolKind::ProposePlan
+                            | cypher_proto::view::BotToolKind::DelegateWork
+                    )
+                ),
             resolved: *resolved,
             detail: tool_detail(output.as_deref(), diff.as_ref(), diff_stats.as_deref())
                 .map(Arc::new),

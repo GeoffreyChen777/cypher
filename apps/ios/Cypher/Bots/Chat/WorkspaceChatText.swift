@@ -126,13 +126,15 @@ struct ThreadOrigin: Equatable {
                 symbol: "book.closed", text: "Memory · \(memoryWords(pass.scope, data))",
                 botId: botId, page: botId != nil ? .memory(pass.scope) : nil, memory: pass.scope)
         }
-        // A session one of the workspace's plans started: its plan.
+        // A session one of the workspace's plans/delegated works started.
         if let startedBy = chat.startedBy {
             let work = startedBy.workId.flatMap { data.work(id: $0) }
             let name = data.bot(id: startedBy.botId)?.name
+            let symbol = work?.isDelegate == true ? "play" : "checklist"
+            let label = work.map { ($0.isDelegate ? "Work" : "Plan") + " · \(oneLine($0.title))" }
             return ThreadOrigin(
-                symbol: "checklist",
-                text: work.map { "Plan · \(oneLine($0.title))" } ?? name.map { "Workspace · \($0)" } ?? "Workspace",
+                symbol: symbol,
+                text: label ?? name.map { "Workspace · \($0)" } ?? "Workspace",
                 botId: startedBy.botId, page: work.map { .workItem($0.id) } ?? .overview)
         }
         guard let marker = chat.bot else { return nil }

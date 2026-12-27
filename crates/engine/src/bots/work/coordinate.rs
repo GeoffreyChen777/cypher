@@ -44,7 +44,12 @@ const MESSAGE_MAX: usize = 8_000;
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A settled status row older than the command that should have started a
 /// run is trusted after this long anyway (another device's clock may lag).
-const SETTLE_SKEW_MS: i64 = 20_000;
+pub(super) const SETTLE_SKEW_MS: i64 = 20_000;
+/// Longest read-only topic context excerpt attached to a background brief.
+const TOPIC_CONTEXT_MAX: usize = 6_000;
+const TOPIC_CONTEXT_ENTRY_MAX: usize = 1_200;
+const STEER_PROMPT_MAX: usize = p::INSTRUCTION_BODY_MAX;
+
 const LIST_WORK_MAX: usize = 30;
 
 fn refuse(text: impl Into<String>) -> EngineError {
@@ -106,6 +111,33 @@ struct PlanStep {
     /// The model, thinking and Fast mode of the sessions it starts.
     #[serde(default)]
     session: Option<ChoiceArgs>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DelegateWork {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    project: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    worktree: Option<bool>,
+    #[serde(default)]
+    session: Option<ChoiceArgs>,
+    #[serde(default)]
+    time_limit_minutes: Option<f64>,
+    /// Not offered in the schema: caught here so callers trying to elevate or
+    /// override permission levels get a clear refusal pointing to `propose_plan`.
+    #[serde(default)]
+    level: Option<String>,
+    #[serde(default)]
+    level_quote: Option<String>,
+    /// Set by the `BotTool` RPC from the Pi tool call.
+    #[serde(default, rename = "_toolCallId")]
+    tool_call_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -581,10 +613,22 @@ pub(super) fn render_wait(
     out.join("\n")
 }
 
+fn session_state_brief(state: &SessionState) -> &'static str {
+    match state {
+        SessionState::Working => "working",
+        SessionState::Asking { .. } => "asking a question",
+        SessionState::GoalBlocked { .. } => "goal blocked",
+        SessionState::Finished => "finished",
+        SessionState::Failed(_) => "failed",
+        SessionState::NotStarted(_) => "not started",
+    }
+}
+
 fn state_word(work: &BotWork) -> &'static str {
     match work.state {
         WorkState::Proposed => match &work.decision {
             None => "awaiting approval",
+            Some(d) if d.approve && work.is_delegate() => "queued to start",
             Some(d) if d.approve => "approved, waiting to start",
             Some(_) => "cancelled",
         },
@@ -634,6 +678,7 @@ impl Bots {
         }
         match (&role, tool) {
             (Role::Main, "propose_plan") => self.propose_plan(chat, &view, parse(args)?).await,
+            (Role::Main, "delegate_work") => self.delegate_work(chat, &view, parse(args)?).await,
             (_, "list_work") => Ok(self.list_work(&view)),
             (_, "get_work") => self.get_work(&view, parse(args)?),
             (Role::Main, "stop_work") => self.request_stop(chat, &view, parse(args)?).await,
@@ -644,6 +689,10 @@ impl Bots {
             (Role::Work(_), "propose_plan") => Err(refuse(
                 "propose_plan only works in the workspace chat; you are already carrying out an \
                  approved plan.",
+            )),
+            (Role::Work(_), "delegate_work") => Err(refuse(
+                "delegate_work only works in a workspace topic chat; use start_session to run \
+                 worker sessions inside this orchestration.",
             )),
             (Role::Main, _) => Err(refuse(format!(
                 "{tool} only works in a plan's background session. Propose a plan with \
@@ -880,13 +929,16 @@ impl Bots {
                 session_choice,
             });
         }
-        let instruction = self.latest_owner_message(&chat.id).await;
+        let (instruction, context_entry_id) = self.latest_topic_context(&chat.id).await;
         let instruction_len = instruction.trim().chars().count();
         let now = p::now_ms();
         let mut work = BotWork {
             steered: Vec::new(),
             id: new_id(),
             bot_id: view.bot.id.clone(),
+            kind: p::WorkKind::Orchestrate,
+            context_entry_id,
+            worktree: None,
             title: title.to_string(),
             instruction,
             summary: args
@@ -987,6 +1039,378 @@ impl Bots {
         ))
     }
 
+    /// Lightweight single-session background work (`WorkKind::Delegate`,
+    /// docs/design/work-v2.md §3): auto-dispatches immediately without an
+    /// Approve card within strict workspace guardrails.
+    async fn delegate_work(
+        &self,
+        chat: &Chat,
+        view: &View,
+        args: DelegateWork,
+    ) -> Result<String, EngineError> {
+        if !crate::bots::topics::is_open_workspace_topic_chat(
+            &self.inner.workspace,
+            &view.bot,
+            &chat.id,
+        ) {
+            return Err(refuse(
+                "delegate_work is only available in an open workspace topic.",
+            ));
+        }
+        self.refuse_if_paused(view)?;
+
+        // Guardrail: delegate_work ALWAYS runs at bot.plans.level() and NEVER
+        // elevates permissions (docs/design/work-v2.md §3.1).
+        let default_level = view.bot.plans.level();
+        if args
+            .level_quote
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|q| !q.is_empty())
+        {
+            return Err(refuse(format!(
+                "delegate_work always runs at the workspace default permission level ({}) and \
+                 cannot elevate permissions. Use propose_plan with level and verbatim level_quote \
+                 so your owner can approve the elevated level.",
+                default_level.label()
+            )));
+        }
+        if let Some(asked) = args
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            let requested = SandboxLevel::parse(asked).ok_or_else(|| {
+                refuse(format!(
+                    "level is read-only, workspace-write or danger-full-access, not \"{asked}\". \
+                     delegate_work always runs at the workspace default ({}).",
+                    default_level.label()
+                ))
+            })?;
+            if requested.above(default_level) {
+                return Err(refuse(format!(
+                    "delegate_work always runs at the workspace default permission level ({}) and \
+                     cannot elevate to {}. Use propose_plan with level and verbatim level_quote \
+                     from your owner's words so they can approve it.",
+                    default_level.label(),
+                    requested.label()
+                )));
+            }
+            if requested != default_level {
+                return Err(refuse(format!(
+                    "delegate_work always runs at the workspace default permission level ({}); \
+                     use propose_plan with level_quote when proposing a different permission level.",
+                    default_level.label()
+                )));
+            }
+        }
+
+        let title = args.title.trim();
+        if title.is_empty() {
+            return Err(refuse("Give the delegated work a title."));
+        }
+        let count = |text: &str| text.trim().chars().count();
+        if count(title) > p::TITLE_MAX {
+            return Err(refuse(format!(
+                "The title has {} characters; keep it under {}.",
+                count(title),
+                p::TITLE_MAX
+            )));
+        }
+        if let Some(summary) = args.summary.as_deref().filter(|s| count(s) > p::DETAIL_MAX) {
+            return Err(refuse(format!(
+                "The summary has {} characters; keep it under {}.",
+                count(summary),
+                p::DETAIL_MAX
+            )));
+        }
+        let prompt = args.prompt.trim();
+        if prompt.is_empty() {
+            return Err(refuse(
+                "Give delegate_work a prompt: what the worker session should change and verify.",
+            ));
+        }
+        if count(prompt) > p::PLAN_BODY_MAX {
+            return Err(refuse(format!(
+                "The prompt has {} characters, {} over the {} limit. Shorten it and try again.",
+                count(prompt),
+                count(prompt).saturating_sub(p::PLAN_BODY_MAX),
+                p::PLAN_BODY_MAX
+            )));
+        }
+        if args.project.trim().is_empty() {
+            return Err(refuse(
+                "Name a single project (its id or name) for delegate_work. Use list_projects.",
+            ));
+        }
+        let space = resolve_space(view, &args.project)?.clone();
+
+        // Guardrail: remote-device projects require explicit Plan Card approval
+        // via propose_plan (docs/design/work-v2.md §1.4, §4).
+        if space.device_id != self.device_id() {
+            return Err(refuse(format!(
+                "{} is on {}, not this workspace's host device. Remote-device work requires \
+                 propose_plan so your owner can review and approve it before starting.",
+                space_name(&space),
+                view.device(&space.device_id)
+            )));
+        }
+
+        let session_choice = args
+            .session
+            .as_ref()
+            .map(ChoiceArgs::choice)
+            .transpose()
+            .map_err(|err| refuse(format!("The worker session's choice: {err}")))?
+            .unwrap_or_default();
+
+        let workspace_limit = view.bot.plans.time_limit_minutes();
+        let time_limit = match args.time_limit_minutes {
+            None => workspace_limit.min(60),
+            Some(minutes)
+                if minutes.is_finite()
+                    && (f64::from(p::PLAN_TIME_LIMIT_MIN_MINUTES)
+                        ..=f64::from(p::PLAN_TIME_LIMIT_MAX_MINUTES))
+                        .contains(&minutes) =>
+            {
+                (minutes.round() as u32).clamp(p::PLAN_TIME_LIMIT_MIN_MINUTES, workspace_limit)
+            }
+            Some(minutes) => {
+                return Err(refuse(format!(
+                    "A time limit of {minutes} minutes is out of range: give {} to {} minutes \
+                     (clamped to the workspace limit of {}), or leave it out for {}.",
+                    p::PLAN_TIME_LIMIT_MIN_MINUTES,
+                    p::PLAN_TIME_LIMIT_MAX_MINUTES,
+                    p::describe_minutes(workspace_limit),
+                    p::describe_minutes(workspace_limit.min(60))
+                )));
+            }
+        };
+
+        // Guardrail: preserve the taint rule (§3.1 item 4) when the topic read
+        // an external peer answer.
+        self.gate_owner(
+            &view.bot,
+            chat,
+            format!("Delegate \"{title}\" in {}", space_name(&space)),
+        )
+        .await?;
+
+        let (instruction, context_entry_id) = self.latest_topic_context(&chat.id).await;
+        let now = p::now_ms();
+        let wants_worktree = args.worktree.unwrap_or(true);
+        let mut work = BotWork {
+            steered: Vec::new(),
+            id: new_id(),
+            bot_id: view.bot.id.clone(),
+            kind: p::WorkKind::Delegate,
+            context_entry_id,
+            worktree: Some(wants_worktree),
+            title: title.to_string(),
+            instruction,
+            summary: args
+                .summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            steps: vec![WorkStep {
+                id: "1".into(),
+                title: title.to_string(),
+                project: Some(space.id.clone()),
+                detail: Some(prompt.to_string()),
+                state: StepState::Pending,
+                sessions: Vec::new(),
+                note: None,
+                started_at: None,
+                ended_at: None,
+                session_choice,
+            }],
+            state: WorkState::Proposed,
+            chat_id: chat.id.clone(),
+            tool_call_id: args.tool_call_id.filter(|id| !id.is_empty()),
+            thread_chat_id: None,
+            created_at: now,
+            started_at: None,
+            ended_at: None,
+            result: None,
+            // Auto-approved within workspace guardrails so reconcile_work
+            // dispatches it through the slot-controlled, crash-resilient loop.
+            decision: Some(p::PlanDecision {
+                approve: true,
+                at: now,
+            }),
+            stop_requested_at: None,
+            notify: false,
+            time_limit_minutes: Some(time_limit),
+            time_added_minutes: None,
+            warned_at: None,
+            coordinator_choice: Default::default(),
+            body_rev: None,
+            result_rev: None,
+            level: None,
+            proposed_level: Some(default_level),
+            level_quote: None,
+            applied_level: None,
+            last_seen_at: None,
+        };
+        let body = work
+            .cut_plan(now)
+            .map_err(|over| refuse(plan_too_long(over.len)))?;
+        if let Some(body) = &body
+            && let Err(err) = self.write_plan_body(&chat.id, &work.id, body)
+        {
+            tracing::warn!(work = %work.id, error = %err, "could not write delegated work body");
+            return Err(refuse(format!(
+                "The delegated work couldn't be saved on this device ({err}), so nothing was \
+                 started. Try again."
+            )));
+        }
+        // Write Fields::All on initial creation so the auto-approval `decision`
+        // (normally an owner field) is persisted for reconcile_work.
+        self.inner
+            .workspace
+            .put_record(p::KIND_BOT_WORK, &work.id, &work, Fields::All)?;
+        self.log(
+            &view.bot.id,
+            ActivityKind::PlanApproved,
+            format!(
+                "Delegated work at {} in {}: {}",
+                default_level.label(),
+                space_name(&space),
+                work.title
+            ),
+            Some(&chat.id),
+            Some(&work.id),
+            Some(&space.id),
+        );
+        let running = self
+            .inner
+            .workspace
+            .read_bot_records()
+            .work_of(&view.bot.id)
+            .filter(|w| w.state == WorkState::Running)
+            .count();
+        let max_slots = view.bot.plans.running_max();
+        let wt_note = if wants_worktree {
+            " in a new isolated git worktree"
+        } else {
+            " directly in the project checkout"
+        };
+        if running >= max_slots {
+            Ok(format!(
+                "Delegated work \"{}\" (work {}) in {} is queued ({running} work item(s) are \
+                 already running, the workspace limit of {max_slots}; it will start automatically \
+                 when a slot frees){wt_note}, up to {}, at {}. You can keep chatting here; Cypher \
+                 will report back when it ends, and list_work / get_work show its status.",
+                work.title,
+                work.id,
+                space_name(&space),
+                p::describe_minutes(time_limit),
+                default_level.label()
+            ))
+        } else {
+            Ok(format!(
+                "Delegated work \"{}\" (work {}) in {} is starting now{wt_note} (up to {}, at {}). \
+                 You can keep chatting here; Cypher will report back when it finishes, and \
+                 list_work / get_work show its status.",
+                work.title,
+                work.id,
+                space_name(&space),
+                p::describe_minutes(time_limit),
+                default_level.label()
+            ))
+        }
+    }
+
+    /// Live `SteerBotWork` RPC handler (docs/design/work-v2.md §7): delivers an
+    /// owner steer onto `work.steer_target_chat_id()` exclusively via the
+    /// E2E-encrypted `SessionCommandPayload::Steer` channel, never persisting
+    /// steer prose on `BotWork` or `BotActivity`.
+    pub async fn steer_work(
+        &self,
+        req: p::SteerBotWorkRequest,
+    ) -> Result<p::SteerBotWorkReply, EngineError> {
+        let work_id = req.work_id.trim();
+        let prompt = req.prompt.trim();
+        if work_id.is_empty() {
+            return Err(refuse("workId must not be empty."));
+        }
+        if prompt.is_empty() {
+            return Err(refuse("prompt must not be empty."));
+        }
+        if prompt.chars().count() > STEER_PROMPT_MAX {
+            return Err(refuse(format!(
+                "Keep a steer message under {STEER_PROMPT_MAX} characters."
+            )));
+        }
+        let ws = &self.inner.workspace;
+        let work = ws
+            .record::<BotWork>(p::KIND_BOT_WORK, work_id)
+            .ok_or_else(|| refuse(format!("No such work item \"{work_id}\".")))?;
+        let bot = ws
+            .bot(&work.bot_id)?
+            .ok_or_else(|| refuse("The workspace for this work item no longer exists."))?;
+        if bot.host_device_id != self.device_id() {
+            return Err(refuse(
+                "Work can only be steered on its workspace's host device.",
+            ));
+        }
+        if work.state != WorkState::Running {
+            return Err(refuse(format!(
+                "Only running work can be steered (this work is {}).",
+                state_word(&work)
+            )));
+        }
+        if work.stop_requested_at.is_some() {
+            return Err(refuse("This work is already stopping."));
+        }
+        let target_chat_id = work
+            .steer_target_chat_id()
+            .ok_or_else(|| {
+                refuse("This work has not started its target session yet; try again in a moment.")
+            })?
+            .to_string();
+        let message_id = req
+            .message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(new_id);
+        let command_id = self.inner.doc_host.queue_command(
+            &target_chat_id,
+            SessionCommandPayload::Steer {
+                prompt: prompt.to_string(),
+                message_id: Some(message_id),
+                agent_prompt: None,
+            },
+        )?;
+        // Wake any `wait_for_session` waiting inside an Orchestrate coordinator
+        // thread so it returns `owner_steered` immediately.
+        self.inner.work.steer_wake.notify_waiters();
+        // E2E invariant: NEVER log or persist steer prose on BotActivity or BotWork.
+        let label = if work.is_delegate() {
+            "Owner steered delegated work"
+        } else {
+            "Owner steered plan"
+        };
+        self.log(
+            &bot.id,
+            ActivityKind::SessionSteered,
+            format!("{label}: {}", work.title),
+            Some(&target_chat_id),
+            Some(&work.id),
+            work.steps.first().and_then(|s| s.project.as_deref()),
+        );
+        Ok(p::SteerBotWorkReply {
+            work_id: work.id,
+            target_chat_id,
+            command_id,
+        })
+    }
+
     /// The level a proposal offers ([`BotWork::proposed_level`]): the
     /// workspace's, or the one asked for. Only the owner chooses a level: one
     /// above the workspace's needs their own words asking for it, quoted from
@@ -1047,26 +1471,46 @@ impl Bots {
         Ok((level, Some(quote.to_string())))
     }
 
-    /// The owner's newest message in the bot chat: the instruction a plan
-    /// carries out, verbatim. Messages the engine wrote there itself (a
-    /// result notice's turn, another workspace's late answer) are nobody's
-    /// instruction.
-    async fn latest_owner_message(&self, chat_id: &str) -> String {
+    /// The owner's newest message in the bot chat AND the latest entry id in
+    /// that chat (the topic context anchor `contextEntryId`, docs/design/work-v2.md §6).
+    async fn latest_topic_context(&self, chat_id: &str) -> (String, Option<String>) {
         let docs = self.inner.doc_host.clone();
         let id = chat_id.to_string();
         off_runtime(move || {
-            let entries = docs.read_transcript(&id).ok().flatten()?;
+            let entries = docs.read_transcript(&id).ok().flatten().unwrap_or_default();
+            let anchor = entries.last().map(|e| e.id.clone());
             let commands = docs
                 .open(&id)
                 .ok()
                 .and_then(|handle| handle.doc().read_commands().ok())
                 .unwrap_or_default();
-            newest_owner_message(&entries, &commands)
+            let instruction = newest_owner_message(&entries, &commands).unwrap_or_default();
+            (instruction, anchor)
         })
         .await
-        .ok()
-        .flatten()
         .unwrap_or_default()
+    }
+
+    /// Clean bounded read-only context excerpt of `chat_id` up to
+    /// `context_entry_id` (docs/design/work-v2.md §6): keeps recent owner
+    /// messages and assistant prose conclusions, skipping engine-generated
+    /// event/post wrappers and verbose raw tool outputs.
+    pub(super) fn topic_context_excerpt(
+        &self,
+        chat_id: &str,
+        context_entry_id: Option<&str>,
+    ) -> Option<String> {
+        let (commands, entries) = self
+            .inner
+            .doc_host
+            .read_local_readonly(chat_id, |doc| {
+                let commands = doc.read_commands().unwrap_or_default();
+                let entries =
+                    cypher_doc::join_continuation_entries(doc.read_entries().unwrap_or_default());
+                (commands, entries)
+            })
+            .ok()??;
+        build_topic_context_excerpt(&entries, &commands, context_entry_id)
     }
 
     fn list_work(&self, view: &View) -> String {
@@ -1086,14 +1530,24 @@ impl Bots {
             }
         )];
         for w in work.into_iter().take(LIST_WORK_MAX) {
-            let (done, total) = w.progress();
-            let mut line = format!(
-                "- {} · \"{}\" · {} · {done}/{total} steps done · proposed {}",
-                w.id,
-                w.title,
-                state_word(w),
-                when(at(w.created_at), view.now)
-            );
+            let mut line = if w.is_delegate() {
+                format!(
+                    "- {} · \"{}\" · {} · delegated {}",
+                    w.id,
+                    w.title,
+                    state_word(w),
+                    when(at(w.created_at), view.now)
+                )
+            } else {
+                let (done, total) = w.progress();
+                format!(
+                    "- {} · \"{}\" · {} · {done}/{total} steps done · proposed {}",
+                    w.id,
+                    w.title,
+                    state_word(w),
+                    when(at(w.created_at), view.now)
+                )
+            };
             if let Some(result) = &w.result {
                 line.push_str(&format!(
                     " · result: {}",
@@ -1161,13 +1615,23 @@ impl Bots {
             .ok_or_else(|| refuse(format!("No plan \"{id}\". Use list_work.")))?;
         // The full text, from the chat doc when the row holds previews.
         let text = self.plan_text(&work)?;
-        let mut out = vec![format!(
-            "Plan {} · \"{}\" · {} · proposed {}",
-            work.id,
-            work.title,
-            state_word(&work),
-            when(at(work.created_at), view.now)
-        )];
+        let mut out = vec![if work.is_delegate() {
+            format!(
+                "Work {} · \"{}\" · {} · delegated {}",
+                work.id,
+                work.title,
+                state_word(&work),
+                when(at(work.created_at), view.now)
+            )
+        } else {
+            format!(
+                "Plan {} · \"{}\" · {} · proposed {}",
+                work.id,
+                work.title,
+                state_word(&work),
+                when(at(work.created_at), view.now)
+            )
+        }];
         if let Some(started) = work.started_at {
             out.push(format!("Started {}", when(at(started), view.now)));
         }
@@ -1804,11 +2268,25 @@ impl Bots {
             .map_or(WAIT_DEFAULT_S, |s| s as u64)
             .min(WAIT_MAX_S);
         let handle = self.inner.doc_host.open(&session.id)?;
+        let coord_handle = self.inner.doc_host.open(&chat.id).ok();
+        let (seen_steer_cmds, seen_user_entries) = coord_handle
+            .as_ref()
+            .map(|h| {
+                let cmds = h.doc().read_commands().unwrap_or_default();
+                let entries = h.doc().read_entries().unwrap_or_default();
+                owner_steer_watermark(&cmds, &entries)
+            })
+            .unwrap_or_default();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout);
         let cancelled = self.hosts_cancelled();
         let key = (chat.id.clone(), session.id.clone());
         let was_running = work.state == WorkState::Running;
         loop {
+            // Register the steer wakeup before reading the coordinator doc so a
+            // steer arriving between the read and `select!` cannot be missed.
+            let steer_notified = self.inner.work.steer_wake.notified();
+            tokio::pin!(steer_notified);
+            steer_notified.as_mut().enable();
             // The status row first, then the doc: the session's run writes
             // its final entry before its final status, so a row that says
             // the run is over comes with every entry it wrote. Read the other
@@ -1834,6 +2312,26 @@ impl Bots {
                 }
                 _ => false,
             };
+            // Check the Coordinator's own chat for a new owner steer arriving
+            // after wait_for_session started (docs/design/work-v2.md §7): wake
+            // immediately instead of blocking until timeout.
+            let owner_steered = coord_handle.as_ref().is_some_and(|h| {
+                let cmds = h.doc().read_commands().unwrap_or_default();
+                let entries = h.doc().read_entries().unwrap_or_default();
+                has_new_owner_steer(&cmds, &entries, &seen_steer_cmds, &seen_user_entries)
+            });
+            if owner_steered {
+                return Ok(format!(
+                    "Status: owner_steered\n\
+                     Your owner sent a steer message to this orchestration while you were \
+                     waiting on session {} (\"{}\", currently {}). Handle their updated \
+                     direction now, then call wait_for_session again if you still need to wait \
+                     on that session.",
+                    session.id,
+                    title(&session),
+                    session_state_brief(&state),
+                ));
+            }
             // Stopped (or gone) work has nothing left to wait for.
             let stopped = was_running
                 && self
@@ -1877,6 +2375,7 @@ impl Bots {
             }
             tokio::select! {
                 () = cancelled.cancelled() => {}
+                () = &mut steer_notified => {}
                 () = tokio::time::sleep(WAIT_POLL) => {}
             }
         }
@@ -2114,9 +2613,155 @@ pub(super) fn newest_owner_message(
         .find(|text| !text.trim().is_empty())
 }
 
+/// Snapshot the Coordinator chat's already-settled owner steer commands and
+/// existing user entries when `wait_for_session` begins. Any still-pending
+/// owner steer command is intentionally NOT added to `seen_cmds`, so even a
+/// steer queued moments before `wait_for_session` started wakes it immediately.
+pub(super) fn owner_steer_watermark(
+    commands: &[cypher_doc::SessionCommandEntry],
+    entries: &[SessionMessageEntry],
+) -> (
+    std::collections::HashSet<String>,
+    std::collections::HashSet<String>,
+) {
+    let seen_cmds = commands
+        .iter()
+        .filter(|c| {
+            c.author.is_none()
+                && matches!(c.payload, SessionCommandPayload::Steer { .. })
+                && c.status != SessionCommandStatus::Pending
+        })
+        .map(|c| c.id.clone())
+        .collect();
+    let seen_entries = entries
+        .iter()
+        .filter(|e| e.role == MessageRole::User)
+        .map(|e| e.id.clone())
+        .collect();
+    (seen_cmds, seen_entries)
+}
+
+/// Whether a new owner steer command or user message has arrived in the
+/// Coordinator chat since `owner_steer_watermark` was captured.
+pub(super) fn has_new_owner_steer(
+    commands: &[cypher_doc::SessionCommandEntry],
+    entries: &[SessionMessageEntry],
+    seen_cmds: &std::collections::HashSet<String>,
+    seen_entries: &std::collections::HashSet<String>,
+) -> bool {
+    let new_cmd = commands.iter().any(|c| {
+        c.author.is_none()
+            && matches!(c.payload, SessionCommandPayload::Steer { .. })
+            && !matches!(
+                c.status,
+                SessionCommandStatus::Rejected | SessionCommandStatus::Expired
+            )
+            && !seen_cmds.contains(&c.id)
+    });
+    if new_cmd {
+        return true;
+    }
+    let authored: std::collections::HashSet<&str> = commands
+        .iter()
+        .filter(|c| c.author.is_some())
+        .filter_map(|c| match &c.payload {
+            SessionCommandPayload::Run { message_id, .. } => Some(message_id.as_str()),
+            SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+            _ => None,
+        })
+        .collect();
+    entries.iter().any(|e| {
+        e.role == MessageRole::User
+            && !seen_entries.contains(&e.id)
+            && !authored.contains(e.id.as_str())
+            && !e.id.starts_with(p::BOT_EVENT_PREFIX)
+            && !e.id.starts_with("bot-answer-")
+            && !e.id.ends_with("-brief")
+    })
+}
+
+/// Build a clean, bounded read-only conversation excerpt up to
+/// `context_entry_id` (prioritizing newest turns within `TOPIC_CONTEXT_MAX`,
+/// skipping engine wrappers and verbose tool outputs).
+pub(super) fn build_topic_context_excerpt(
+    entries: &[SessionMessageEntry],
+    commands: &[cypher_doc::SessionCommandEntry],
+    context_entry_id: Option<&str>,
+) -> Option<String> {
+    let slice = match context_entry_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(anchor) => match entries.iter().position(|e| e.id == anchor) {
+            Some(pos) => &entries[..=pos],
+            None => entries,
+        },
+        None => entries,
+    };
+    let authored: std::collections::HashSet<&str> = commands
+        .iter()
+        .filter(|c| c.author.is_some())
+        .filter_map(|c| match &c.payload {
+            SessionCommandPayload::Run { message_id, .. } => Some(message_id.as_str()),
+            SessionCommandPayload::Steer { message_id, .. } => message_id.as_deref(),
+            _ => None,
+        })
+        .collect();
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for entry in slice.iter().rev() {
+        if entry.id.starts_with(p::BOT_EVENT_PREFIX)
+            || entry.id.starts_with("bot-answer-")
+            || entry.id.starts_with("peer-")
+            || entry.id.starts_with("worktree-conflict-")
+            || entry.id.ends_with("-brief")
+            || authored.contains(entry.id.as_str())
+        {
+            continue;
+        }
+        if entry
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Post { .. }))
+        {
+            continue;
+        }
+        let who = match entry.role {
+            MessageRole::User => "Owner",
+            MessageRole::Assistant => "Assistant",
+            MessageRole::System => continue,
+        };
+        let prose: String = entry
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Text { text, .. } if !text.trim().is_empty() => Some(text.trim()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prose = prose.trim();
+        if prose.is_empty() {
+            continue;
+        }
+        let line = format!("{who}: {}", p::clip(prose, TOPIC_CONTEXT_ENTRY_MAX));
+        let cost = line.chars().count() + usize::from(!kept.is_empty()) * 2;
+        if used + cost > TOPIC_CONTEXT_MAX {
+            if kept.is_empty() {
+                kept.push(p::clip(&line, TOPIC_CONTEXT_MAX));
+            }
+            break;
+        }
+        used += cost;
+        kept.push(line);
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    kept.reverse();
+    Some(kept.join("\n\n"))
+}
+
 /// The activity line of a created worktree; [`worktree_path_of`] reads the
 /// path back.
-fn worktree_line(path: &str, branch: &str, project: &str) -> String {
+pub(super) fn worktree_line(path: &str, branch: &str, project: &str) -> String {
     format!("Created worktree {path} ({branch}) in {project}")
 }
 
@@ -2729,5 +3374,176 @@ mod state_tests {
             }),
             "reach a domain the network filter blocks"
         );
+    }
+
+    #[test]
+    fn topic_context_excerpt_anchors_bounds_and_skips_engine_wrappers() {
+        let msg = |id: &str, role: MessageRole, parts: Vec<MessagePart>| SessionMessageEntry {
+            id: id.into(),
+            ..entry(role, parts)
+        };
+        let entries = vec![
+            msg(
+                "e1",
+                MessageRole::User,
+                vec![text("Investigate auth flake")],
+            ),
+            msg(
+                "e2",
+                MessageRole::Assistant,
+                vec![
+                    MessagePart::Tool {
+                        id: "tc1".into(),
+                        call: p::ToolCall::Unknown {
+                            name: "read".into(),
+                            input: Some(serde_json::json!({"path": "auth.rs"})),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some("RAW TOOL NOISE SHOULD NOT APPEAR".into()),
+                        progress: None,
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                    },
+                    text("Root cause is non-deterministic clock in auth.rs."),
+                ],
+            ),
+            msg(
+                "bot-event-work-w0",
+                MessageRole::User,
+                vec![text("[Plan \"Old\" finished]")],
+            ),
+            msg(
+                "post-1",
+                MessageRole::Assistant,
+                vec![MessagePart::Post {
+                    id: "p0".into(),
+                    text: "Old card post".into(),
+                    from: p::BotPost::Work {
+                        work_id: "w0".into(),
+                        title: "Old".into(),
+                        outcome: WorkState::Done,
+                        started_at: Some(1),
+                        ended_at: 2,
+                    },
+                }],
+            ),
+            msg("e3", MessageRole::User, vec![text("Please fix it now")]),
+            msg(
+                "e4",
+                MessageRole::User,
+                vec![text("AFTER ANCHOR MUST NOT APPEAR")],
+            ),
+        ];
+        let excerpt = build_topic_context_excerpt(&entries, &[], Some("e3")).unwrap();
+        assert!(
+            excerpt.contains("Owner: Investigate auth flake"),
+            "{excerpt}"
+        );
+        assert!(
+            excerpt.contains("Assistant: Root cause is non-deterministic clock in auth.rs."),
+            "{excerpt}"
+        );
+        assert!(excerpt.contains("Owner: Please fix it now"), "{excerpt}");
+        assert!(!excerpt.contains("RAW TOOL NOISE"), "{excerpt}");
+        assert!(!excerpt.contains("Old card post"), "{excerpt}");
+        assert!(!excerpt.contains("Plan \"Old\" finished"), "{excerpt}");
+        assert!(!excerpt.contains("AFTER ANCHOR"), "{excerpt}");
+        assert!(
+            excerpt.find("Investigate auth flake").unwrap()
+                < excerpt.find("Please fix it now").unwrap(),
+            "ordered oldest to newest"
+        );
+    }
+
+    #[test]
+    fn owner_steer_detection_wakes_only_on_owner_steers() {
+        let cmd = |id: &str, status: SessionCommandStatus, author: Option<&str>, prompt: &str| {
+            cypher_doc::SessionCommandEntry {
+                id: id.into(),
+                payload: SessionCommandPayload::Steer {
+                    prompt: prompt.into(),
+                    message_id: Some(format!("m-{id}")),
+                    agent_prompt: None,
+                },
+                issued_by: "dev".into(),
+                issued_at: 10,
+                based_on: None,
+                expires_at: None,
+                status,
+                resolution: None,
+                sent_at: None,
+                dismissed: false,
+                author: author.map(str::to_string),
+                forwarded_from: None,
+            }
+        };
+        let settled_before = vec![cmd("c1", SessionCommandStatus::Applied, None, "old steer")];
+        let entries_before = vec![SessionMessageEntry {
+            id: "m-c1".into(),
+            ..entry(MessageRole::User, vec![text("old steer")])
+        }];
+        let (seen_cmds, seen_entries) = owner_steer_watermark(&settled_before, &entries_before);
+        assert!(!has_new_owner_steer(
+            &settled_before,
+            &entries_before,
+            &seen_cmds,
+            &seen_entries
+        ));
+
+        // Automated deadline warning (author = Some("plan")) does NOT wake as owner_steered.
+        let with_warn = vec![
+            settled_before[0].clone(),
+            cmd(
+                "c-warn",
+                SessionCommandStatus::Pending,
+                Some(command_author::PLAN),
+                "15 min left",
+            ),
+        ];
+        assert!(!has_new_owner_steer(
+            &with_warn,
+            &entries_before,
+            &seen_cmds,
+            &seen_entries
+        ));
+
+        // Rejected steer does NOT wake.
+        let with_rejected = vec![
+            settled_before[0].clone(),
+            cmd("c-rej", SessionCommandStatus::Rejected, None, "rejected"),
+        ];
+        assert!(!has_new_owner_steer(
+            &with_rejected,
+            &entries_before,
+            &seen_cmds,
+            &seen_entries
+        ));
+
+        // New pending owner steer wakes immediately.
+        let with_new_steer = vec![
+            settled_before[0].clone(),
+            cmd("c2", SessionCommandStatus::Pending, None, "skip ios check"),
+        ];
+        assert!(has_new_owner_steer(
+            &with_new_steer,
+            &entries_before,
+            &seen_cmds,
+            &seen_entries
+        ));
+
+        // Already-pending owner steer queued just before wait_for_session started also wakes.
+        let (seen_cmds_pending, seen_entries_pending) =
+            owner_steer_watermark(&with_new_steer, &entries_before);
+        assert!(has_new_owner_steer(
+            &with_new_steer,
+            &entries_before,
+            &seen_cmds_pending,
+            &seen_entries_pending
+        ));
     }
 }

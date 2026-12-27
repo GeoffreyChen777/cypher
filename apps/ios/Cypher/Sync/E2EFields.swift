@@ -179,9 +179,10 @@ enum E2EFields {
                 ("steered", .omit), ("levelQuote", .omit), ("decision", decision),
             ],
             plain: [
-                "id", "botId", "state", "chatId", "toolCallId", "threadChatId", "createdAt", "startedAt", "endedAt",
-                "stopRequestedAt", "notify", "timeLimitMinutes", "timeAddedMinutes", "warnedAt", "coordinatorChoice",
-                "bodyRev", "resultRev", "level", "proposedLevel", "appliedLevel", "lastSeenAt",
+                "id", "botId", "kind", "contextEntryId", "worktree", "state", "chatId", "toolCallId", "threadChatId",
+                "createdAt", "startedAt", "endedAt", "stopRequestedAt", "notify", "timeLimitMinutes",
+                "timeAddedMinutes", "warnedAt", "coordinatorChoice", "bodyRev", "resultRev", "level", "proposedLevel",
+                "appliedLevel", "lastSeenAt",
             ]),
         E2ERowRule(
             kind: "botNotes", key: .bot,

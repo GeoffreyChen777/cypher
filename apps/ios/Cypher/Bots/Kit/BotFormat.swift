@@ -226,28 +226,12 @@ extension BotWork {
         }
     }
 
-    /// The plan's state in one line: "Running · step 2 of 4 · 12m", "Done ·
-    /// took 25m", "Awaiting your approval · 3 steps" (bot_plan.rs
-    /// `phase_line`).
+    /// The work item's state in one line, delegating to the single-task-aware
+    /// `phaseSummary(now:)` (bot_plan.rs `phase_line`):
+    /// - `Delegate`: `"Running · 12m"`, `"Done · took 25m"` (omits `"step 1 of 1"`).
+    /// - `Orchestrate`: `"Running · step 2 of 4 · 12m"`, `"Awaiting your approval · 3 steps"`.
     func phaseLine(now: Int64 = nowMs()) -> String {
-        let (done, total) = progress
-        let steps = "\(total) step\(total == 1 ? "" : "s")"
-        let took = startedAt.flatMap { start in endedAt.map { BotTime.span($0 - start) } }
-        switch phase {
-        case .awaiting: return "Awaiting your approval · \(steps)"
-        case .starting: return "Approved · starting…"
-        case .cancelling: return "Cancelling…"
-        case .running:
-            let step = currentStep.map { $0.index + 1 } ?? min(done, total)
-            var line = "Running · step \(step) of \(total)"
-            if let startedAt { line += " · \(BotTime.span(now - startedAt))" }
-            return line
-        case .stopping: return "Stopping…"
-        case .done: return took.map { "Done · took \($0)" } ?? "Done"
-        case .failed: return took.map { "Failed after \($0)" } ?? "Failed"
-        case .stopped: return took.map { "Stopped after \($0)" } ?? "Stopped"
-        case .cancelled: return "Cancelled"
-        }
+        phaseSummary(now: now)
     }
 
     /// The status fact: the phase's line in its tone.
@@ -255,14 +239,10 @@ extension BotWork {
         BotStatusLabel(phaseLine(now: now), phase.tone)
     }
 
-    /// A running item's second line: "Step 2 of 4 · Run the tests in web"
-    /// (work.rs `current_step_line`).
+    /// A running item's second line, delegating to the single-task-aware
+    /// `runningStepSummary` (work.rs `current_step_line`).
     var currentStepLine: String {
-        let total = steps.count
-        if let (index, step) = currentStep {
-            return "Step \(index + 1) of \(total) · \(step.title.replacingOccurrences(of: "\n", with: " "))"
-        }
-        return total > 0 ? "Finishing · \(total) of \(total) steps done" : "Starting…"
+        runningStepSummary
     }
 }
 

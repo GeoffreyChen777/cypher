@@ -204,6 +204,10 @@ pub(super) struct BoardUi {
     /// workspace chat's `planBodies` entry. Dropped when the panel shows
     /// another item.
     plan_body: Option<work::PlanBodyWatch>,
+    /// Live steer input bar state at the foot of the Work Detail panel while
+    /// a running `BotWork` item is open (docs/design/work-v2.md §7). Dropped
+    /// when the panel switches away or closes.
+    work_steer: Option<work::WorkSteerUi>,
     /// The Copy button just pressed (its key), and the task that turns its
     /// check back into Copy.
     copied: Option<String>,

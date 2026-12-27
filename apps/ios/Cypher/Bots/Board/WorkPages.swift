@@ -64,6 +64,88 @@ struct WorkListPage: View {
     }
 }
 
+// MARK: - Work Detail pure models (Delegate vs Orchestrate)
+
+/// Which Work Detail layout a `BotWork` renders (single-task `Delegate` vs
+/// multi-step `Orchestrate`; mirrors desktop `work.rs WorkDetailLayout`).
+enum WorkDetailLayout: Equatable, Sendable {
+    case delegate
+    case orchestrate
+
+    static func of(_ work: BotWork) -> WorkDetailLayout {
+        work.isDelegate ? .delegate : .orchestrate
+    }
+}
+
+/// Concise elapsed / limit summary for single-task `Delegate` Work Detail
+/// (mirrors desktop `work.rs delegate_time_summary`):
+/// - Running with `startedAt`: `"12m / 1h"`
+/// - Running/Starting before `startedAt`: `"up to 1h"`
+/// - Ended with `startedAt` and `endedAt`: `"Took 14m"`
+func delegateTimeSummary(work: BotWork, workspaceMinutes: Int, now: Int64) -> String? {
+    let fallback = work.timeFallback(workspace: workspaceMinutes)
+    let limit = formatWorkLimit(work.limitMinutes(fallback: fallback))
+    switch work.phase {
+    case .running, .stopping:
+        if let start = work.startedAt {
+            return "\(formatWorkSpan(now - start)) / \(limit)"
+        }
+        return "up to \(limit)"
+    case .awaiting, .starting:
+        return "up to \(limit)"
+    case .done, .failed, .stopped:
+        guard let start = work.startedAt, let end = work.endedAt else { return nil }
+        return "Took \(formatWorkSpan(end - start))"
+    case .cancelling, .cancelled:
+        return nil
+    }
+}
+
+/// Pure single-task model for `WorkKind.delegate` detail view: omits multi-step
+/// rail & coordinator chrome and projects session, brief, and live steer gating
+/// cleanly (mirrors desktop `work.rs DelegateDetailView`).
+struct DelegateDetailView: Equatable, Sendable {
+    var workerChatId: String?
+    var liveNote: String?
+    var summary: String?
+    var brief: String?
+    var briefLoading: Bool
+    var showsStepRail: Bool
+    var showsCoordinatorLink: Bool
+    var showsSteerBar: Bool
+}
+
+func delegateDetailView(work: BotWork, text: PlanText) -> DelegateDetailView {
+    let trimNonEmpty: (String?) -> String? = { raw in
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+    let workerChatId = trimNonEmpty(work.steps.first?.sessions.first)
+    let liveNote = trimNonEmpty(work.steps.first?.note)
+    let stepPrompt = trimNonEmpty(text.detail(0))
+    let requestFallback = work.showsRequest ? trimNonEmpty(text.instruction) : nil
+    let brief = stepPrompt ?? requestFallback
+    let summary: String? = trimNonEmpty(work.summary).flatMap { s in
+        if let brief, brief.caseInsensitiveCompare(s) == .orderedSame { return nil }
+        if s.caseInsensitiveCompare(work.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
+            return nil
+        }
+        return s
+    }
+    let briefLoading = text.plan.isPreview && (brief?.hasSuffix("…") ?? false)
+    return DelegateDetailView(
+        workerChatId: workerChatId,
+        liveNote: liveNote,
+        summary: summary,
+        brief: brief,
+        briefLoading: briefLoading,
+        showsStepRail: false,
+        showsCoordinatorLink: false,
+        showsSteerBar: work.canSteer)
+}
+
 // MARK: - One item
 
 struct WorkItemPage: View {
@@ -78,6 +160,7 @@ struct WorkItemPage: View {
     @State private var confirmStop = false
     @State private var confirmDelete = false
     @State private var copied = false
+    @State private var diffChat: Chat?
     /// The workspace chat's store, while the page reads its plan bodies.
     @State private var bodyStore: SessionStore?
 
@@ -117,7 +200,7 @@ struct WorkItemPage: View {
         init(_ work: BotWork) {
             chatId = work.chatId
             wanted =
-                (work.bodyRev != nil && WorkFlow.showsPlan(work.phase))
+                (work.bodyRev != nil && (work.isDelegate || WorkFlow.showsPlan(work.phase)))
                 || (work.resultRev != nil && work.phase.ended)
         }
     }
@@ -141,19 +224,25 @@ struct WorkItemPage: View {
 
     private func page(_ work: BotWork) -> some View {
         let phase = work.phase
+        let layout = WorkDetailLayout.of(work)
         let bot = model.bot(id: work.botId)
-        let threadListed = work.threadChatId.flatMap { model.chat(id: $0) } != nil
+        let workspaceLimit = bot?.plans.timeLimit ?? PlanSettings.defaultTimeLimit
+        let threadListed = !work.isDelegate && work.threadChatId.flatMap { model.chat(id: $0) } != nil
         let shared = work.commonProject.flatMap(spaceRow)
         let text = PlanText.of(work, bodyStore?.planBodies[work.id])
         let result = phase.ended ? nonEmpty(text.result) : nil
-        let showsRequest = phase.awaiting && work.showsRequest
+        let showsRequest = !work.isDelegate && phase.awaiting && work.showsRequest
         // "Loading the full plan…" goes under each text shown cut: they can
         // be screens apart.
         let requestCut = showsRequest && text.plan.isPreview && Self.isCut(text.instruction)
         let stepsCut =
             text.plan.isPreview && WorkFlow.showsPlan(phase)
             ? Set(text.details.indices.filter { Self.isCut(text.details[$0]) }) : []
-        return BotPageList(title: "Work", symbol: "list.bullet.indent") {
+        let headerTimeNote: String? =
+            work.isDelegate && !phase.running
+            ? delegateTimeSummary(work: work, workspaceMinutes: workspaceLimit, now: nowMs())
+            : nil
+        return BotPageList(title: "Work", symbol: work.isDelegate ? "play" : "list.bullet.indent") {
             if threadListed, let thread = work.threadChatId {
                 RightPanelNavIconLink(
                     value: BotThreadLink(chatId: thread),
@@ -175,7 +264,7 @@ struct WorkItemPage: View {
         } content: {
             // How it stands (its times on a tap), its title, and the one
             // project every step works in. Counts and times are not
-            // repeated here: the steps show how far it is.
+            // repeated here: the steps (or running footer) show how far it is.
             Section {
                 let topicContext = model.data?.topicContext(chatId: work.chatId, botId: work.botId)
                 BotItemHeader(
@@ -184,9 +273,26 @@ struct WorkItemPage: View {
                     WorkMark(work: work)
                 } line: {
                     VStack(alignment: .leading, spacing: 6) {
-                        if let topicContext, topicContext.topicTitle?.isEmpty == false {
-                            TopicSourceTag(context: topicContext, fontSize: 12.5)
-                                .accessibilityIdentifier("work-source-topic")
+                        let hasTopicTitle = topicContext?.topicTitle?.isEmpty == false
+                        if hasTopicTitle || headerTimeNote != nil {
+                            HStack(spacing: 6) {
+                                if let topicContext, hasTopicTitle {
+                                    TopicSourceTag(context: topicContext, fontSize: 12.5)
+                                        .accessibilityIdentifier("work-source-topic")
+                                }
+                                if hasTopicTitle, headerTimeNote != nil {
+                                    Text("·")
+                                        .font(Theme.sans(12, relativeTo: .caption))
+                                        .foregroundStyle(Theme.textFaint)
+                                }
+                                if let headerTimeNote {
+                                    Text(headerTimeNote)
+                                        .font(Theme.sans(12.5, relativeTo: .footnote))
+                                        .foregroundStyle(Theme.textMuted)
+                                        .monospacedDigit()
+                                        .accessibilityIdentifier("work-delegate-time")
+                                }
+                            }
                         }
                         // The level it runs at, while it may still change: a
                         // change reaches its running sessions at once.
@@ -224,7 +330,7 @@ struct WorkItemPage: View {
                 }
             }
             .groupedRowStyle()
-            // What was asked, while the plan is still to judge against it;
+            // What was asked, while an orchestrated plan is still to judge against it;
             // after that the title stands for it.
             if showsRequest {
                 Section {
@@ -263,31 +369,37 @@ struct WorkItemPage: View {
                 }
                 .groupedRowStyle()
             }
-            if !work.steps.isEmpty {
-                Section {
-                    // The approach in a sentence, for the decision; once it
-                    // runs the steps say it.
-                    if phase.awaiting, let summary = nonEmpty(work.summary) {
-                        BotMarkdown(text: summary, cacheKey: "work-summary-\(work.id)")
-                            .foregroundStyle(Theme.textMuted)
-                            .padding(.vertical, 4)
+            switch layout {
+            case .delegate:
+                delegateSections(work: work, text: text)
+            case .orchestrate:
+                if !work.steps.isEmpty {
+                    Section {
+                        // The approach in a sentence, for the decision; once it
+                        // runs the steps say it.
+                        if phase.awaiting, let summary = nonEmpty(work.summary) {
+                            BotMarkdown(text: summary, cacheKey: "work-summary-\(work.id)")
+                                .foregroundStyle(Theme.textMuted)
+                                .padding(.vertical, 4)
+                        }
+                        WorkFlow(work: work, shared: shared != nil, details: text.details, loadingSteps: stepsCut)
+                            .padding(.vertical, hostedInGlassPanel ? 2 : 6)
+                    } header: {
+                        // A heading only where a result stands above the steps.
+                        if result != nil {
+                            ListSectionHeader(title: "Steps")
+                        } else if hostedInGlassPanel {
+                            Rectangle()
+                                .fill(Theme.border)
+                                .frame(height: 0.5)
+                                .padding(.bottom, 6)
+                        }
                     }
-                    WorkFlow(work: work, shared: shared != nil, details: text.details, loadingSteps: stepsCut)
-                        .padding(.vertical, hostedInGlassPanel ? 2 : 6)
-                } header: {
-                    // A heading only where a result stands above the steps.
-                    if result != nil {
-                        ListSectionHeader(title: "Steps")
-                    } else if hostedInGlassPanel {
-                        Rectangle()
-                            .fill(Theme.border)
-                            .frame(height: 0.5)
-                            .padding(.bottom, 6)
-                    }
+                    .groupedRowStyle()
                 }
-                .groupedRowStyle()
             }
         }
+        .scrollDismissesKeyboard(.interactively)
         .toolbar {
             if !hostedInGlassPanel {
                 if threadListed, let thread = work.threadChatId {
@@ -324,23 +436,39 @@ struct WorkItemPage: View {
                         },
                     ], busy: actions.busy)
             } else if phase.running {
-                // Its time: how long is left, and an hour more while the
-                // owner may still add one (work.rs `time_button`).
-                let fallback = bot?.plans.timeLimit ?? PlanSettings.defaultTimeLimit
-                let left = work.deadlineMs(fallback: fallback).map { max(0, $0 - nowMs()) }
+                let fallback = work.timeFallback(workspace: workspaceLimit)
+                let runningNote: String? =
+                    if work.isDelegate {
+                        delegateTimeSummary(work: work, workspaceMinutes: workspaceLimit, now: nowMs())
+                    } else {
+                        work.deadlineMs(fallback: fallback).map {
+                            let left = max(0, $0 - nowMs())
+                            let limitText = PlanSettings.limitWords(work.limitMinutes(fallback: fallback))
+                            return "\(BotTime.span(left)) left of \(limitText)"
+                        }
+                    }
                 let canAdd = (work.timeAddedMinutes ?? 0) + 60 <= PlanSettings.maxAddedMinutes
-                BotDecisionBar(
-                    note: left.map {
-                        "\(BotTime.span($0)) left of \(PlanSettings.limitWords(work.limitMinutes(fallback: fallback)))"
-                    },
-                    decisions: [
-                        BotDecision(title: "+1 hour", enabled: canAdd) {
-                            actions.run { try await model.workspaceData().addWorkTime(workId: work.id, minutes: 60) }
-                        },
-                        BotDecision(title: "Stop", role: .destructive) { confirmStop = true },
-                    ],
-                    busy: actions.busy)
+                VStack(spacing: 0) {
+                    if work.canSteer {
+                        WorkSteerBar(workId: work.id)
+                            .id(work.id)
+                    }
+                    BotDecisionBar(
+                        note: runningNote,
+                        decisions: [
+                            BotDecision(title: "+1 hour", enabled: canAdd) {
+                                actions.run {
+                                    try await model.workspaceData().addWorkTime(workId: work.id, minutes: 60)
+                                }
+                            },
+                            BotDecision(title: "Stop", role: .destructive) { confirmStop = true },
+                        ],
+                        busy: actions.busy)
+                }
             }
+        }
+        .sheet(item: $diffChat) { workerChat in
+            WorkspaceBrowserView(model: model, chat: workerChat, destination: .changes)
         }
         .confirmationDialog("Stop this work?", isPresented: $confirmStop, titleVisibility: .visible) {
             Button("Stop", role: .destructive) {
@@ -360,6 +488,142 @@ struct WorkItemPage: View {
             Text("Its background session goes too; the sessions it started in projects stay.")
         }
         .botActionAlert(actions)
+    }
+
+    /// Clean single-task body for `WorkKind.delegate`: worker session row (with
+    /// branch/worktree cue & diff/session jump), live note, and concise brief —
+    /// omitting any redundant "Step 1 of 1" rail chrome.
+    @ViewBuilder
+    private func delegateSections(work: BotWork, text: PlanText) -> some View {
+        let detail = delegateDetailView(work: work, text: text)
+        Section {
+            if let workerChatId = detail.workerChatId {
+                delegateWorkerRow(work: work, chatId: workerChatId)
+            } else {
+                let waitingCopy: String =
+                    switch work.phase {
+                    case .starting: "Queued for an available slot…"
+                    case .running, .stopping: "Starting worker session…"
+                    default: "No worker session started."
+                    }
+                Text(waitingCopy)
+                    .font(Theme.sans(14, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.textMuted)
+                    .padding(.vertical, 2)
+                    .accessibilityIdentifier("work-delegate-waiting")
+            }
+            if let liveNote = detail.liveNote {
+                BotMarkdown(text: liveNote, cacheKey: "work-delegate-note-\(work.id)")
+                    .foregroundStyle(work.asking ? Theme.warning : Theme.textMuted)
+                    .padding(.vertical, 2)
+            }
+        } header: {
+            ListSectionHeader(title: "Session")
+        }
+        .groupedRowStyle()
+
+        if detail.summary != nil || detail.brief != nil {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    if let summary = detail.summary {
+                        BotMarkdown(text: summary, cacheKey: "work-delegate-summary-\(work.id)")
+                            .foregroundStyle(Theme.text)
+                    }
+                    if let brief = detail.brief {
+                        BotMarkdown(text: brief, cacheKey: "work-delegate-brief-\(work.id)")
+                            .foregroundStyle(Theme.textMuted)
+                        if detail.briefLoading {
+                            PlanLoadingLine(part: .plan)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            } header: {
+                ListSectionHeader(title: "Brief")
+            }
+            .groupedRowStyle()
+        }
+    }
+
+    @ViewBuilder
+    private func delegateWorkerRow(work: BotWork, chatId: String) -> some View {
+        if let workerChat = model.chat(id: chatId) {
+            let branch = nonEmpty(workerChat.branch)
+            let worktreeCue: String? =
+                if let branch {
+                    branch
+                } else if work.worktree == true {
+                    worktreeChipLabel(workerChat.cwd) ?? "Isolated worktree"
+                } else {
+                    nil
+                }
+            HStack(spacing: 8) {
+                Button {
+                    openChat(chatId)
+                } label: {
+                    HStack(spacing: 10) {
+                        WorkspaceSessionMark(indicator: model.indicator(for: workerChat))
+                            .frame(width: 16)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(singleLine(plainMarkdown(workerChat.displayTitle)))
+                                .font(Theme.sans(15, weight: .medium, relativeTo: .body))
+                                .foregroundStyle(Theme.text)
+                                .lineLimit(1)
+                            if let worktreeCue {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.triangle.branch")
+                                        .font(.system(size: 10, weight: .medium))
+                                    Text(worktreeCue)
+                                        .font(Theme.sans(12.5, relativeTo: .footnote))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(Theme.textMuted)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "arrow.up.forward")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Theme.textFaint)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Open worker session \(workerChat.displayTitle)")
+                .accessibilityIdentifier("work-delegate-session")
+
+                if nonEmpty(workerChat.cwd) != nil {
+                    Button {
+                        diffChat = workerChat
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Text("Diff")
+                                .font(Theme.sans(12.5, weight: .medium, relativeTo: .footnote))
+                        }
+                        .foregroundStyle(Theme.textMuted)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Theme.text.opacity(0.06), in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Inspect worker diff")
+                    .accessibilityIdentifier("work-delegate-diff")
+                }
+            }
+            .padding(.vertical, 2)
+        } else {
+            HStack(spacing: 10) {
+                WorkspaceSessionMark(indicator: .idle)
+                    .frame(width: 16)
+                Text("Worker session syncing…")
+                    .font(Theme.sans(14, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.textFaint)
+            }
+            .padding(.vertical, 2)
+            .accessibilityIdentifier("work-delegate-session-syncing")
+        }
     }
 
     /// A preview the host cut ends in an ellipsis (bot_records.rs `clip`).
@@ -597,5 +861,138 @@ struct PlanLoadingLine: View {
             .font(Theme.sans(13, relativeTo: .subheadline))
             .foregroundStyle(Theme.textFaint)
             .accessibilityIdentifier(part == .plan ? "work-plan-loading" : "work-result-loading")
+    }
+}
+
+// MARK: - Live Steer bar
+
+/// Compact bottom Steer input docked above the running Work controls when
+/// `work.canSteer` is true (docs/design/work-v2.md §7).
+///
+/// **E2E invariant:** Steer prose is sent strictly over `SteerBotWork` RPC and
+/// NEVER persisted on `BotWork`.
+struct WorkSteerBar: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.displayScale) private var displayScale
+    let workId: String
+
+    @State private var draft = ""
+    @State private var busy = false
+    @State private var error: String?
+    @State private var sent = false
+    @State private var clearSentTask: Task<Void, Never>?
+
+    private var canSend: Bool {
+        !busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let error {
+                Text(error)
+                    .font(Theme.sans(12, relativeTo: .caption))
+                    .foregroundStyle(Theme.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("work-steer-error")
+            } else if sent {
+                Text("Steer sent")
+                    .font(Theme.sans(12, weight: .medium, relativeTo: .caption))
+                    .foregroundStyle(Theme.textMuted)
+                    .accessibilityIdentifier("work-steer-sent")
+            }
+
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("Steer this work…", text: $draft, axis: .vertical)
+                    .font(Theme.sans(hostedInGlassPanel ? 13.5 : 14.5, relativeTo: .subheadline))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1...3)
+                    .submitLabel(.send)
+                    .disabled(busy)
+                    .onSubmit { submit() }
+                    .onChange(of: draft) { _, newValue in
+                        if !newValue.isEmpty {
+                            error = nil
+                            sent = false
+                            clearSentTask?.cancel()
+                            clearSentTask = nil
+                        }
+                    }
+                    .accessibilityIdentifier("work-steer-input")
+
+                Button(action: submit) {
+                    Group {
+                        if busy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: hostedInGlassPanel ? 22 : 24, weight: .medium))
+                                .foregroundStyle(canSend ? Theme.text : Theme.textFaint.opacity(0.6))
+                        }
+                    }
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .accessibilityLabel("Send steer")
+                .accessibilityIdentifier("work-steer-send")
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 6)
+            .padding(.vertical, 6)
+            .background(Theme.text.opacity(0.055), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Theme.border, lineWidth: 1 / displayScale)
+            )
+        }
+        .padding(.horizontal, hostedInGlassPanel ? 12 : 16)
+        .padding(.top, 10)
+        .padding(.bottom, hostedInGlassPanel ? 4 : 8)
+        .background {
+            if !hostedInGlassPanel {
+                Rectangle().fill(.bar)
+            }
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(Theme.border)
+                .frame(height: 1 / displayScale)
+                .padding(.horizontal, hostedInGlassPanel ? 16 : 0)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("work-steer-bar")
+        .onDisappear {
+            clearSentTask?.cancel()
+            clearSentTask = nil
+        }
+    }
+
+    private func submit() {
+        let prompt = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !busy, !prompt.isEmpty else { return }
+        busy = true
+        error = nil
+        sent = false
+        clearSentTask?.cancel()
+        clearSentTask = nil
+        Task { @MainActor in
+            defer { busy = false }
+            do {
+                _ = try await model.steerBotWork(workId: workId, prompt: prompt)
+                draft = ""
+                sent = true
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                clearSentTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(2500))
+                    guard !Task.isCancelled else { return }
+                    sent = false
+                }
+            } catch {
+                self.error = (error as? BotActionError)?.message ?? error.localizedDescription
+            }
+        }
     }
 }

@@ -33,10 +33,12 @@ pub const BOT_TOOLS: [&str; 6] = [
     "project_git",
 ];
 
-/// Coordination tools (P2, *Coordinate*): `propose_plan` in the bot chat,
-/// the rest in orchestration threads (`list_work` and `get_work` in both).
-pub const BOT_WORK_TOOLS: [&str; 12] = [
+/// Coordination tools (P2, *Coordinate*): `propose_plan` and `delegate_work` in
+/// the bot chat, the rest in orchestration threads (`list_work` and `get_work`
+/// in both).
+pub const BOT_WORK_TOOLS: [&str; 13] = [
     "propose_plan",
+    "delegate_work",
     "list_work",
     "get_work",
     "stop_work",

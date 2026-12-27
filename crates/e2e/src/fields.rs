@@ -240,6 +240,9 @@ pub const SEALED_FIELDS: &[RowRule] = &[
         plain: &[
             "id",
             "botId",
+            "kind",
+            "contextEntryId",
+            "worktree",
             "state",
             "chatId",
             "toolCallId",

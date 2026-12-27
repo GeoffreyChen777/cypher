@@ -1686,6 +1686,9 @@
         "plain": [
           "id",
           "botId",
+          "kind",
+          "contextEntryId",
+          "worktree",
           "state",
           "chatId",
           "toolCallId",

@@ -266,15 +266,28 @@ impl Bots {
         &self,
         chat_id: &str,
         tool: &str,
-        mut arguments: serde_json::Value,
+        arguments: serde_json::Value,
     ) -> Result<String, EngineError> {
+        self.tool_with_hint(chat_id, tool, arguments)
+            .await
+            .map(|out| out.text)
+    }
+
+    /// Answer one bot tool call, preserving any optional non-blocking hint
+    /// side-band emitted alongside an `"allow"` `direct_tool` verdict.
+    pub async fn tool_with_hint(
+        &self,
+        chat_id: &str,
+        tool: &str,
+        mut arguments: serde_json::Value,
+    ) -> Result<super::work::BotToolOutput, EngineError> {
         // A workspace chat's topics tools (decisions, a close pass's
         // finish_topic): the current topic or a close pass may call them.
         {
             let mut plain = arguments.clone();
             without_call_id(&mut plain);
             if let Some(answer) = self.topics_tool(chat_id, tool, &plain).await {
-                return answer;
+                return answer.map(super::work::BotToolOutput::plain);
             }
         }
         // The tracks' own tools first (coordination, memory, network); each
@@ -289,21 +302,21 @@ impl Bots {
             // (`ask_bot`) never sees it.
             without_call_id(&mut arguments);
             if let Some(answer) = self.memory_tool(&chat, &marker, tool, &arguments).await {
-                return answer;
+                return answer.map(super::work::BotToolOutput::plain);
             }
             if let Some(answer) = self.network_tool(&chat, &marker, tool, &arguments).await {
-                return answer;
+                return answer.map(super::work::BotToolOutput::plain);
             }
             if let Some(answer) = self.shortcut_tool(&chat, &marker, tool, &arguments) {
-                return answer;
+                return answer.map(super::work::BotToolOutput::plain);
             }
             if let Some(answer) = self.activity_tool(&chat, &marker, tool, &arguments) {
-                return answer;
+                return answer.map(super::work::BotToolOutput::plain);
             }
         }
         without_call_id(&mut arguments);
         let view = self.view(chat_id)?;
-        match tool {
+        let text = match tool {
             "list_projects" => Ok(list_projects(&view)),
             "list_sessions" => list_sessions(&view, args(arguments)?),
             "session_activity" => session_activity(&view, args(arguments)?),
@@ -313,7 +326,8 @@ impl Bots {
             other => Err(EngineError::Other(format!(
                 "Unknown workspace tool: {other}"
             ))),
-        }
+        }?;
+        Ok(super::work::BotToolOutput::plain(text))
     }
 
     /// The calling thread's chat row and marker: a bot thread hosted here,

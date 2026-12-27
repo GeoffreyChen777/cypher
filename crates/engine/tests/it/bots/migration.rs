@@ -339,6 +339,9 @@ async fn online_idle_migration_preserves_assets_updates_memory_store_and_rolls_t
     let proposed = BotWork {
         id: "work-proposed".into(),
         bot_id: bot.id.clone(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: "Ship 0.4.17".into(),
         instruction: "Tag and monitor release.".into(),
         summary: None,
@@ -677,6 +680,9 @@ async fn busy_gate_rejects_active_turn_running_plan_and_running_workspace_routin
     let mut running_work = BotWork {
         id: "work-run".into(),
         bot_id: bot.id.clone(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: "Running plan".into(),
         instruction: "Do work".into(),
         summary: None,
@@ -929,6 +935,9 @@ async fn notice_watermark_suppresses_pre_migration_jobs_and_announces_post_migra
     let mk_work = |id: &str, ended_at: i64| BotWork {
         id: id.into(),
         bot_id: bot.id.clone(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: format!("Plan {id}"),
         instruction: "Run".into(),
         summary: None,

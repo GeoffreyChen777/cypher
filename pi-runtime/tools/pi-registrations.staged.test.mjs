@@ -61,6 +61,13 @@ const CHANGED_SINCE = {
       to: '. Topic-scoped routines (such as one-off `once` reminders by default, or when `scope` is "topic") post their results back into their topic; standing workspace routines (`scope: "workspace"`, the default for recurring/manual routines) update quietly in Routines without interrupting open topics',
     },
   },
+  // Work v2 (docs/design/work-v2.md): topic context anchoring and delegate_work boundary.
+  "bot-tools propose_plan": {
+    description: {
+      from: "Propose a plan for work that takes more than a couple of steps or touches another device. It shows your owner a plan card to approve; once approved, a background session carries it out and reports back here. That session reads only the plan and your owner's last message, not this conversation, so the steps' details must carry whatever else it needs.",
+      to: "Propose a plan for multi-step or cross-project/remote-device work, per-step model choices, unapproved/ambiguous designs, or permission elevation above the workspace default (for straightforward single-repo implementation the owner already directed, use delegate_work instead). It shows your owner a plan card to approve; once approved, a background orchestration session carries it out and reports back here. The host automatically attaches a bounded context brief anchored to this topic, so focus the steps' details on the execution plan, constraints, and cross-step handoffs rather than hand-copying the full chat.",
+    },
+  },
 };
 
 /**
@@ -68,6 +75,12 @@ const CHANGED_SINCE = {
  * and its parameters), then left out so the rest still compares with the snapshot in order.
  */
 const TOOLS_ADDED_SINCE = {
+  // Work v2 (docs/design/work-v2.md): single-session delegated background work.
+  "bot-tools delegate_work": {
+    label: "Delegated work",
+    exposure: "model-only",
+    parameters: ["title", "project", "prompt", "summary", "worktree", "session", "time_limit_minutes"],
+  },
   // A workspace chat in topics (docs/design/workspace-segments.md §6, §7.4); the labels are the
   // chips' (cypher_proto::view::bot_chip_content).
   "bot-tools record_decision": { label: "Decision recorded", parameters: ["decision", "quote", "supersedes"] },
@@ -119,6 +132,9 @@ function notAddedSince(extension, tools) {
     const added = TOOLS_ADDED_SINCE[`${extension} ${tool.name}`];
     if (!added) return true;
     assert.equal(tool.label, added.label, `${extension} ${tool.name}: label`);
+    if (added.exposure !== undefined) {
+      assert.equal(tool.exposure, added.exposure, `${extension} ${tool.name}: exposure`);
+    }
     assert.deepEqual(Object.keys(JSON.parse(tool["parameters#json"]).properties), added.parameters, `${extension} ${tool.name}: parameters`);
     return false;
   });

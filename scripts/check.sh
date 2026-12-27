@@ -170,6 +170,13 @@ stage_macos_test() {
     apps/ios/Cypher/Sync/E2EFields.swift apps/ios/Cypher/Sync/E2EPolicy.swift \
     scripts/tests/e2e-vectors.swift "$out"/argon2/*.o -o "$out/e2e-vectors"
   run "$out/e2e-vectors" protocol/vectors/e2e-keys-v1.json protocol/vectors/e2e-rows-v1.json
+  run xcrun swiftc -module-cache-path "$out/module-cache" \
+    apps/ios/Cypher/Bots/BotModels.swift apps/ios/Cypher/Bots/BotRecords.swift \
+    apps/ios/Cypher/Bots/BotRecordSet.swift apps/ios/Cypher/Bots/BotTopics.swift \
+    apps/ios/Cypher/Bots/TopicPlain.swift apps/ios/Cypher/Bots/BotNetwork.swift \
+    apps/ios/Cypher/Bots/MemoryModels.swift apps/ios/Cypher/Bots/ParallelTopics.swift \
+    scripts/tests/work-v2-vectors.swift -o "$out/work-v2-vectors"
+  run "$out/work-v2-vectors" protocol/vectors/work-v2-v1.json
   rm -rf "$out"
 }
 

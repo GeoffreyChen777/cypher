@@ -239,4 +239,46 @@ mod tests {
         assert_eq!(rewrite_with(&rules, "Something else"), None);
         assert_eq!(rewrite_with(&json!({}), "Morning brief"), None);
     }
+
+    #[test]
+    fn a_script_handles_delegate_work_tool_calls() {
+        let script = json!([
+            {
+                "tool": {
+                    "id": "t-del",
+                    "call": {
+                        "kind": "unknown",
+                        "name": "delegate_work",
+                        "input": {
+                            "title": "Fix auth tests",
+                            "project": "billing",
+                            "prompt": "Fix the failing auth tests and verify cargo test.",
+                            "worktree": true
+                        }
+                    },
+                    "output": "Delegated work \"Fix auth tests\" (work w1) started."
+                }
+            },
+            { "text": "Dispatched background work." }
+        ]);
+        let prompt = format!("{MARKER}{script}{END}");
+        let parsed = steps(&prompt).expect("script parses");
+        assert_eq!(parsed.len(), 3);
+        assert!(matches!(
+            &parsed[0],
+            ScriptStep::Event(AgentEvent::ToolCall {
+                id,
+                call: ToolCall::Unknown { name, input: Some(input) },
+            }) if id == "t-del" && name == "delegate_work" && input["worktree"] == true
+        ));
+        assert!(matches!(
+            &parsed[1],
+            ScriptStep::Event(AgentEvent::ToolResult {
+                id,
+                is_error: false,
+                output: Some(output),
+                ..
+            }) if id == "t-del" && output.contains("work w1")
+        ));
+    }
 }

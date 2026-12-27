@@ -2414,6 +2414,9 @@ fn a_cut_plans_page_shows_the_preview_until_its_body_arrives(cx: &mut gpui::Test
         steered: Vec::new(),
         id: id.into(),
         bot_id: "bob".into(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: "Billing exports".into(),
         instruction: "Rewrite the billing exports, every…".into(),
         summary: None,
@@ -2632,6 +2635,9 @@ fn needs_you_counts_records_and_worker_questions_across_bots() {
         steered: Vec::new(),
         id: id.into(),
         bot_id: bot.into(),
+        kind: cypher_proto::WorkKind::Orchestrate,
+        context_entry_id: None,
+        worktree: None,
         title: id.into(),
         instruction: String::new(),
         summary: None,
@@ -6572,4 +6578,548 @@ fn topic_hover_actions_never_overlap_long_titles_or_change_row_height(
         row_t3_rest.size.height
     );
     crate::kit::motion::set_hover("bot-topic-t3", false, true);
+}
+
+/// Work v2 Step 3: inline `delegate_work` cards render with live phase,
+/// Work detail jump, and direct worker session jump (no approval chrome),
+/// while `propose_plan` cards retain `Work · Awaiting approval` chrome.
+#[gpui::test]
+fn work_v2_inline_delegate_and_plan_cards_render_and_navigate(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use cypher_doc::{MessagePart, MessageRole, SessionMessageEntry};
+    use cypher_proto::{StepState, ToolCall, WorkKind, WorkState, WorkStep};
+
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    let slot_state = shell.read_with(vcx, |shell, _| {
+        shell.tiles.slots[&shell.board.slot.unwrap()].state.clone()
+    });
+
+    let mut del = parallel_work(
+        "w-del",
+        "bob-chat",
+        "Add webhook retry backoff",
+        WorkState::Running,
+        None,
+        None,
+    );
+    del.kind = WorkKind::Delegate;
+    del.tool_call_id = Some("call-del".into());
+    del.summary = Some("Add exponential backoff with jitter.".into());
+    del.decision = Some(cypher_proto::PlanDecision {
+        approve: true,
+        at: 100,
+    });
+    del.steps = vec![WorkStep {
+        id: "s1".into(),
+        title: "Add webhook retry backoff".into(),
+        project: Some("sp-1".into()),
+        detail: None,
+        state: StepState::Running,
+        sessions: vec!["sess-w1".into()],
+        note: None,
+        started_at: Some(100),
+        ended_at: None,
+        session_choice: Default::default(),
+    }];
+
+    let mut plan = parallel_work(
+        "w-plan",
+        "bob-chat",
+        "Refactor checkout service",
+        WorkState::Proposed,
+        None,
+        None,
+    );
+    plan.kind = WorkKind::Orchestrate;
+    plan.tool_call_id = Some("call-plan".into());
+    plan.steps = vec![
+        WorkStep {
+            id: "p1".into(),
+            title: "Extract pricing".into(),
+            project: Some("sp-1".into()),
+            detail: None,
+            state: StepState::Pending,
+            sessions: vec![],
+            note: None,
+            started_at: None,
+            ended_at: None,
+            session_choice: Default::default(),
+        },
+        WorkStep {
+            id: "p2".into(),
+            title: "Update tests".into(),
+            project: Some("sp-1".into()),
+            detail: None,
+            state: StepState::Pending,
+            sessions: vec![],
+            note: None,
+            started_at: None,
+            ended_at: None,
+            session_choice: Default::default(),
+        },
+    ];
+
+    let mut worker_chat = test_chat("sess-w1", false);
+    worker_chat.title = Some("Webhook retry worker".into());
+    worker_chat.branch = Some("cypher/webhook-retry".into());
+    worker_chat.started_by = Some(cypher_proto::ChatStartedBy {
+        bot_id: "bob".into(),
+        work_id: Some("w-del".into()),
+    });
+
+    state.update(vcx, |s, cx| {
+        s.apply_spaces(vec![cypher_proto::Space {
+            id: "sp-1".into(),
+            name: Some("web-api".into()),
+            ..crate::test_fixtures::space()
+        }]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            test_bot_chat("bob"),
+            worker_chat,
+            test_chat("coord-1", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![del, plan],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+
+    let tool_part = |id: &str, name: &str, title: &str, resolved: bool, output: Option<&str>| {
+        MessagePart::Tool {
+            id: id.into(),
+            call: ToolCall::Unknown {
+                name: name.into(),
+                input: Some(serde_json::json!({ "title": title, "project": "web-api" })),
+            },
+            is_error: false,
+            resolved,
+            output: output.map(String::from),
+            progress: None,
+            diff: None,
+            output_ref: None,
+            output_bytes: None,
+            diff_ref: None,
+            diff_stats: None,
+            permission: None,
+        }
+    };
+    slot_state.update(vcx, |s, cx| {
+        s.apply_transcript(vec![SessionMessageEntry {
+            id: "m-work-v2".into(),
+            role: MessageRole::Assistant,
+            parts: vec![
+                tool_part(
+                    "call-stream",
+                    "delegate_work",
+                    "Streaming check",
+                    false,
+                    None,
+                ),
+                tool_part(
+                    "call-del",
+                    "delegate_work",
+                    "Add webhook retry backoff",
+                    true,
+                    Some("Delegated work \"Add webhook retry backoff\" (work w-del) in web-api is starting now."),
+                ),
+                tool_part(
+                    "call-plan",
+                    "propose_plan",
+                    "Refactor checkout service",
+                    true,
+                    Some("The plan \"Refactor checkout service\" (work w-plan) is waiting for your owner's approval."),
+                ),
+            ],
+            ..crate::test_fixtures::entry()
+        }]);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(
+        vcx.debug_bounds("bot-delegate-pending-call-stream")
+            .is_some(),
+        "streaming delegate_work call renders pending inline card before BotWork lands"
+    );
+    assert!(
+        vcx.debug_bounds("bot-delegate-card-w-del").is_some(),
+        "matched delegate_work renders inline Work card"
+    );
+    assert!(
+        vcx.debug_bounds("bot-plan-awaiting-w-del").is_none(),
+        "auto-dispatched Delegate card must never show awaiting-approval chrome"
+    );
+    assert!(
+        vcx.debug_bounds("bot-plan-card-w-plan").is_some(),
+        "propose_plan renders Plan card"
+    );
+    assert!(
+        vcx.debug_bounds("bot-plan-awaiting-w-plan").is_some(),
+        "awaiting propose_plan shows Work · Awaiting approval status"
+    );
+
+    let details = vcx
+        .debug_bounds("bot-delegate-details-w-del")
+        .expect("Details link on inline Delegate card");
+    vcx.simulate_click(details.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-del".into())));
+    });
+
+    let sess = vcx
+        .debug_bounds("bot-delegate-session-w-del")
+        .expect("Session jump button on inline Delegate card");
+    vcx.simulate_click(sess.center(), Default::default());
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::Session("sess-w1".into())));
+    });
+}
+
+/// Work v2 Step 3: Work Detail renders single-task Delegate layout (no step
+/// rail / coordinator link), multi-step Orchestrate layout (with rail +
+/// Coordinator link), and gates + dispatches the bottom Live Steer bar via
+/// `SteerBotWork` RPC without mutating `BotWork`.
+#[gpui::test]
+fn work_v2_detail_layouts_and_live_steer_rpc(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use cypher_proto::{StepState, WorkKind, WorkState, WorkStep};
+
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    let mut del = parallel_work(
+        "w-del",
+        "bob-chat",
+        "Add webhook retry backoff",
+        WorkState::Running,
+        None,
+        None,
+    );
+    del.kind = WorkKind::Delegate;
+    del.summary = Some("Add capped backoff and unit tests.".into());
+    del.instruction = "Update dispatch.ts and verify webhook retry tests.".into();
+    del.started_at = Some(100);
+    del.worktree = Some(true);
+    del.steps = vec![WorkStep {
+        id: "s1".into(),
+        title: "Add webhook retry backoff".into(),
+        project: Some("sp-1".into()),
+        detail: None,
+        state: StepState::Running,
+        sessions: vec!["sess-w1".into()],
+        note: Some("Running unit suite".into()),
+        started_at: Some(100),
+        ended_at: None,
+        session_choice: Default::default(),
+    }];
+
+    let mut del_done = del.clone();
+    del_done.id = "w-del-done".into();
+    del_done.state = WorkState::Done;
+    del_done.ended_at = Some(61_000);
+    del_done.result = Some("All 18 webhook tests pass.".into());
+
+    let mut del_stopping = del.clone();
+    del_stopping.id = "w-del-stop".into();
+    del_stopping.stop_requested_at = Some(200);
+
+    let mut orch = parallel_work(
+        "w-orch",
+        "bob-chat",
+        "Migrate auth tokens",
+        WorkState::Running,
+        None,
+        None,
+    );
+    orch.kind = WorkKind::Orchestrate;
+    orch.thread_chat_id = Some("coord-1".into());
+    orch.steps = vec![
+        WorkStep {
+            id: "o1".into(),
+            title: "Inventory".into(),
+            project: Some("sp-1".into()),
+            detail: None,
+            state: StepState::Done,
+            sessions: vec![],
+            note: None,
+            started_at: Some(100),
+            ended_at: Some(200),
+            session_choice: Default::default(),
+        },
+        WorkStep {
+            id: "o2".into(),
+            title: "Add exchange endpoint".into(),
+            project: Some("sp-1".into()),
+            detail: None,
+            state: StepState::Running,
+            sessions: vec![],
+            note: None,
+            started_at: Some(200),
+            ended_at: None,
+            session_choice: Default::default(),
+        },
+    ];
+
+    let mut worker_chat = test_chat("sess-w1", false);
+    worker_chat.title = Some("Webhook retry worker".into());
+    worker_chat.branch = Some("cypher/webhook-retry".into());
+    worker_chat.started_by = Some(cypher_proto::ChatStartedBy {
+        bot_id: "bob".into(),
+        work_id: Some("w-del".into()),
+    });
+
+    state.update(vcx, |s, cx| {
+        s.apply_spaces(vec![cypher_proto::Space {
+            id: "sp-1".into(),
+            name: Some("web-api".into()),
+            ..crate::test_fixtures::space()
+        }]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            test_bot_chat("bob"),
+            worker_chat,
+            test_chat("coord-1", false),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![del.clone(), del_done, del_stopping, orch],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+
+    // 1. Running Delegate: single-task layout + live steer bar, no step rail / coordinator link.
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w-del".into()), cx);
+        shell.settle_panel_for_test();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-work-delegate-body").is_some());
+    assert!(vcx.debug_bounds("bot-work-delegate-session").is_some());
+    assert!(vcx.debug_bounds("bot-work-delegate-diff").is_some());
+    assert!(vcx.debug_bounds("bot-work-delegate-time").is_some());
+    assert!(vcx.debug_bounds("bot-work-level").is_some());
+    assert!(vcx.debug_bounds("bot-work-steer-bar").is_some());
+    assert!(vcx.debug_bounds("bot-work-orchestrate-flow").is_none());
+    assert!(vcx.debug_bounds("bot-work-thread").is_none());
+    assert!(vcx.debug_bounds("bot-plan-approve").is_none());
+
+    // 2. Typing and pressing Enter submits SteerBotWork RPC with fresh UUID messageId,
+    //    clears input, shows "Steer sent", and NEVER writes steer prose onto BotWork.
+    let steer_input = shell
+        .read_with(vcx, |s, _| s.work_steer_input_for_test())
+        .expect("steer input entity");
+    shell.update(vcx, |s, _| {
+        s.board_calls_for_test();
+        s.board.call_replies.push_back(Ok(serde_json::json!({
+            "workId": "w-del",
+            "chatId": "sess-w1",
+            "messageId": "ack",
+            "queued": true
+        })));
+    });
+    steer_input.update(vcx, |field, cx| {
+        field.set_text("Cap retries at 3 attempts", cx);
+    });
+    vcx.update(|window, cx| {
+        steer_input.focus_handle(cx).focus(window, cx);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let calls = shell.update(vcx, |s, _| s.board_calls_for_test());
+    let steer_call = calls
+        .iter()
+        .find(|(m, _)| m == methods::STEER_BOT_WORK)
+        .expect("SteerBotWork RPC emitted on Enter");
+    assert_eq!(steer_call.1["workId"], "w-del");
+    assert_eq!(steer_call.1["prompt"], "Cap retries at 3 attempts");
+    let msg_id = steer_call.1["messageId"]
+        .as_str()
+        .expect("messageId string");
+    assert!(
+        uuid::Uuid::parse_str(msg_id).is_ok(),
+        "fresh UUID messageId"
+    );
+    assert_eq!(steer_input.read_with(vcx, |f, _| f.text().to_string()), "");
+    assert!(
+        vcx.debug_bounds("bot-work-steer-sent").is_some(),
+        "quiet confirmation after successful steer"
+    );
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.work_steer_state_for_test()),
+        Some(("w-del".into(), false, None, Some("Steer sent".into())))
+    );
+    // Verify BotWork row was untouched.
+    state.read_with(vcx, |s, _| {
+        let row = s.bot_records.work.iter().find(|w| w.id == "w-del").unwrap();
+        assert_eq!(row.instruction, del.instruction);
+        assert_eq!(row.summary, del.summary);
+        assert!(row.steered.is_empty());
+    });
+
+    // 3. Error reply preserves typed prompt and displays inline error.
+    shell.update(vcx, |s, _| {
+        s.board
+            .call_replies
+            .push_back(Err("worker host offline".into()));
+    });
+    steer_input.update(vcx, |field, cx| {
+        field.set_text("Also test jitter seed", cx);
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let send_btn = vcx
+        .debug_bounds("bot-work-steer-send")
+        .expect("steer send button");
+    vcx.simulate_click(send_btn.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        steer_input.read_with(vcx, |f, _| f.text().to_string()),
+        "Also test jitter seed",
+        "failed steer preserves prompt for retry"
+    );
+    assert!(vcx.debug_bounds("bot-work-steer-error").is_some());
+    assert_eq!(
+        shell.read_with(vcx, |s, _| s.work_steer_state_for_test()),
+        Some((
+            "w-del".into(),
+            false,
+            Some("worker host offline".into()),
+            None
+        ))
+    );
+
+    // 4. Stopping and Done work hide the steer bar.
+    for hidden_id in ["w-del-stop", "w-del-done"] {
+        shell.update(vcx, |shell, cx| {
+            shell.open_panel(PanelItem::WorkItem(hidden_id.into()), cx);
+            shell.settle_panel_for_test();
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("bot-work-steer-bar").is_none(),
+            "{hidden_id} must hide steer bar"
+        );
+    }
+
+    // 5. Running Orchestrate preserves multi-step rail, Coordinator thread link, and steer bar.
+    shell.update(vcx, |shell, cx| {
+        shell.open_panel(PanelItem::WorkItem("w-orch".into()), cx);
+        shell.settle_panel_for_test();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("bot-work-orchestrate-flow").is_some());
+    assert!(vcx.debug_bounds("bot-work-thread").is_some());
+    assert!(vcx.debug_bounds("bot-work-steer-bar").is_some());
+    assert!(vcx.debug_bounds("bot-work-delegate-body").is_none());
+}
+
+/// Work v2 Step 3: History panel defaults to Topic-grouped `Topics` tab with
+/// spawned Work nested under each Topic (open and archived), and switches to
+/// `All Work` with parent Topic context and direct click into Work detail.
+#[gpui::test]
+fn work_v2_history_topic_grouped_and_all_work_tabs(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use cypher_proto::{WorkKind, WorkState};
+
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+
+    let mut w_del = parallel_work(
+        "w-del",
+        "t-open",
+        "Add webhook retry backoff",
+        WorkState::Done,
+        Some(5_000),
+        Some(5_000),
+    );
+    w_del.kind = WorkKind::Delegate;
+
+    let mut w_orch = parallel_work(
+        "w-orch",
+        "t-arch",
+        "Fix invoice rounding",
+        WorkState::Done,
+        Some(4_000),
+        Some(4_000),
+    );
+    w_orch.kind = WorkKind::Orchestrate;
+
+    state.update(vcx, |s, cx| {
+        let mut bob = test_bot("bob");
+        bob.chat_id = "t-open".into();
+        s.apply_bots(vec![bob]);
+        s.apply_chats(vec![
+            test_chat("a", false),
+            topic_chat("t-open", false),
+            topic_chat("t-arch", true),
+        ]);
+        s.apply_bot_records(cypher_proto::BotRecords {
+            segments: vec![
+                parallel_segment("t-arch", 1, "closed", "Billing fixes", None),
+                parallel_segment("t-open", 2, "open", "Webhook reliability", None),
+            ],
+            work: vec![w_del, w_orch],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+
+    shell.update(vcx, |shell, cx| {
+        shell.open_history(cx);
+        shell.settle_panel_for_test();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("history-topics-list").is_some());
+    assert!(vcx.debug_bounds("history-topic-t-open").is_some());
+    assert!(vcx.debug_bounds("history-topic-work-w-del").is_some());
+    assert!(vcx.debug_bounds("history-topic-t-arch").is_some());
+    assert!(vcx.debug_bounds("history-topic-work-w-orch").is_some());
+
+    // Switch to All Work tab (`history-tab-1`) and click into Work detail.
+    let all_work_tab = vcx
+        .debug_bounds("history-tab-1")
+        .expect("All Work tab button");
+    vcx.simulate_click(all_work_tab.center(), Default::default());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("history-all-work-list").is_some());
+    let row = vcx
+        .debug_bounds("history-work-w-del")
+        .expect("Delegate work row in All Work tab");
+    vcx.simulate_click(row.center(), Default::default());
+    vcx.run_until_parked();
+
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-del".into())));
+    });
 }

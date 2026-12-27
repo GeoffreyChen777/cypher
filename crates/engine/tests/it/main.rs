@@ -25,6 +25,7 @@ mod bots {
     mod thread_tools;
     mod topics;
     mod work;
+    mod work_v2;
 }
 
 /// The mock harness's scripted demos, run through a real engine.

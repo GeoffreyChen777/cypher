@@ -898,6 +898,26 @@ impl Shell {
         self.register_diff_surface(sid, changes, cx);
     }
 
+    /// Open a live Git diff surface for a worker session (`chat_id`) in the
+    /// workspace's right dock so owners can inspect a Delegate/Orchestrate
+    /// worker's worktree branch changes directly from Work Detail.
+    pub(in crate::shell) fn open_worker_session_diff(
+        &mut self,
+        chat_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sid) = self.board.slot else {
+            self.open_chat(chat_id, cx);
+            return;
+        };
+        let worker_state =
+            crate::state::AppState::new_session_context(&self.state, Some(chat_id), cx);
+        let popup = self.comments.popup.clone().downgrade();
+        let changes = cx.new(|cx| Changes::new(worker_state, popup, cx));
+        self.ensure_dock_open(sid, cx);
+        self.register_diff_surface(sid, changes, cx);
+    }
+
     /// A transcript changed-files card: the round's diff opens as its own
     /// pinned tab — or the tab already showing that round comes forward —
     /// brought to the clicked file.

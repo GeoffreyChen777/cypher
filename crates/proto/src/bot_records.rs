@@ -437,12 +437,49 @@ pub enum BotThread {
 
 // ── plans and orchestrations (§6) ───────────────────────────────────────────
 
-/// One plan, from proposal through its orchestration to the result.
+/// How a workspace `BotWork` item executes (docs/design/work-v2.md §3).
+/// Legacy rows omit `kind` and decode as `Orchestrate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkKind {
+    /// Multi-step orchestration with a hidden coordination thread (`propose_plan`).
+    #[default]
+    Orchestrate,
+    /// Single-session delegated background work (`delegate_work`), auto-dispatched
+    /// directly to a worker session with no orchestration thread.
+    Delegate,
+}
+
+impl WorkKind {
+    pub fn is_orchestrate(&self) -> bool {
+        *self == Self::Orchestrate
+    }
+
+    pub fn is_delegate(&self) -> bool {
+        *self == Self::Delegate
+    }
+}
+
+/// One plan or delegated work item, from proposal/dispatch through execution
+/// to the result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotWork {
     pub id: String,
     pub bot_id: String,
+    /// Execution mode (docs/design/work-v2.md §3): `Orchestrate` (default,
+    /// omitted on the wire) or `Delegate` (`"delegate"`).
+    #[serde(default, skip_serializing_if = "WorkKind::is_orchestrate")]
+    pub kind: WorkKind,
+    /// Originating Topic transcript entry id at the moment the work was
+    /// created (docs/design/work-v2.md §6): lets the host build a bounded
+    /// anchored context brief without hand-copying the chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_entry_id: Option<String>,
+    /// Whether delegated work runs in an isolated git worktree (`None` on
+    /// legacy or orchestrated rows; `Some(true)` default for `Delegate`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<bool>,
     pub title: String,
     /// The owner's instruction, verbatim: the orchestration's brief.
     #[serde(default)]
@@ -587,6 +624,7 @@ impl BotWork {
     /// body when that happens.
     pub fn clamp(&mut self) {
         self.coordinator_choice.clamp();
+        self.context_entry_id = clip_opt(&self.context_entry_id, TITLE_MAX);
         self.level_quote = clip_opt(&self.level_quote, LEVEL_QUOTE_MAX);
         self.body_rev = clip_opt(&self.body_rev, REV_MAX);
         self.result_rev = clip_opt(&self.result_rev, REV_MAX);
@@ -804,6 +842,228 @@ impl BotWork {
                     .find(|(_, s)| s.state == StepState::Pending)
             })
     }
+
+    /// Whether this work item is single-session delegated work (`WorkKind::Delegate`).
+    pub fn is_delegate(&self) -> bool {
+        self.kind.is_delegate()
+    }
+
+    /// Most recent lifecycle timestamp for ordering (ended, else started, else created).
+    pub fn activity_at(&self) -> i64 {
+        self.ended_at.or(self.started_at).unwrap_or(self.created_at)
+    }
+
+    /// The E2E-encrypted chat doc that receives live owner steer commands
+    /// (`SteerBotWork` → `SessionCommandPayload::Steer`, docs/design/work-v2.md §7.2):
+    /// - `Delegate`: the single worker session (`steps[0].sessions[0]`).
+    /// - `Orchestrate`: the hidden orchestration thread (`thread_chat_id`).
+    pub fn steer_target_chat_id(&self) -> Option<&str> {
+        let raw = match self.kind {
+            WorkKind::Delegate => self
+                .steps
+                .first()
+                .and_then(|step| step.sessions.first())
+                .map(String::as_str),
+            WorkKind::Orchestrate => self.thread_chat_id.as_deref(),
+        };
+        raw.map(str::trim).filter(|id| !id.is_empty())
+    }
+
+    /// Compact progress counter (`"2/4"`) for multi-step `Orchestrate` work.
+    /// Returns `None` for single-session `Delegate` work (omits redundant `"0/1"` / `"1/1"`).
+    pub fn progress_badge(&self) -> Option<String> {
+        if self.is_delegate() || self.steps.is_empty() {
+            return None;
+        }
+        let (done, total) = self.progress();
+        Some(format!("{done}/{total}"))
+    }
+
+    /// Human-readable step count (`"1 step"`, `"3 steps"`) for `Orchestrate` work.
+    /// Returns `None` for single-session `Delegate` work (omits redundant `"1 step"`).
+    pub fn step_count_label(&self) -> Option<String> {
+        if self.is_delegate() || self.steps.is_empty() {
+            return None;
+        }
+        let n = self.steps.len();
+        Some(format!("{n} step{}", if n == 1 { "" } else { "s" }))
+    }
+
+    /// Quiet subtitle line for an inline Work/Plan card:
+    /// - `Delegate`: `"Work[ · place][ · up to limit]"` (omits `"1 step"`).
+    /// - `Orchestrate`: `"Plan[ · N step(s)][ · place][ · up to limit]"`.
+    pub fn card_subtitle(&self, place: Option<&str>, limit_minutes: Option<u32>) -> String {
+        let mut sub = if self.is_delegate() {
+            "Work".to_string()
+        } else if let Some(steps) = self.step_count_label() {
+            format!("Plan · {steps}")
+        } else {
+            "Plan".to_string()
+        };
+        if let Some(place) = place.map(str::trim).filter(|p| !p.is_empty()) {
+            sub.push_str(&format!(" · {place}"));
+        }
+        if let Some(minutes) = limit_minutes {
+            sub.push_str(&format!(" · up to {}", format_work_limit(minutes)));
+        }
+        sub
+    }
+
+    /// Single-line lifecycle phase summary shared across Desktop and iOS
+    /// (docs/design/work-v2.md §2.1):
+    /// - `Delegate` omits redundant `"1 step"` / `"step 1 of 1"` copy.
+    /// - `Orchestrate` preserves multi-step counts (`"Running · step 2 of 4 · 12m"`).
+    pub fn phase_summary(&self, now_ms: i64) -> String {
+        let took = self
+            .started_at
+            .zip(self.ended_at)
+            .map(|(start, end)| format_work_span(end - start));
+        match self.state {
+            WorkState::Proposed => match &self.decision {
+                None => match self.step_count_label() {
+                    Some(steps) => format!("Awaiting your approval · {steps}"),
+                    None => "Awaiting your approval".into(),
+                },
+                Some(decision) if decision.approve => {
+                    if self.is_delegate() {
+                        "Starting…".into()
+                    } else {
+                        "Approved · starting…".into()
+                    }
+                }
+                Some(_) => "Cancelling…".into(),
+            },
+            WorkState::Running if self.stop_requested_at.is_some() => "Stopping…".into(),
+            WorkState::Running => {
+                let mut line = if self.is_delegate() {
+                    "Running".to_string()
+                } else {
+                    let (done, total) = self.progress();
+                    if total > 0 {
+                        let step = self
+                            .current_step()
+                            .map_or(done.min(total), |(ix, _)| ix + 1);
+                        format!("Running · step {step} of {total}")
+                    } else {
+                        "Running".to_string()
+                    }
+                };
+                if let Some(start) = self.started_at {
+                    line.push_str(&format!(" · {}", format_work_span(now_ms - start)));
+                }
+                line
+            }
+            WorkState::Done => took.map_or("Done".into(), |t| format!("Done · took {t}")),
+            WorkState::Failed => took.map_or("Failed".into(), |t| format!("Failed after {t}")),
+            WorkState::Stopped => took.map_or("Stopped".into(), |t| format!("Stopped after {t}")),
+            WorkState::Cancelled => "Cancelled".into(),
+        }
+    }
+
+    /// Secondary status line for a running Work row:
+    /// - `Delegate` omits `"Step 1 of 1 · "` and `"1 of 1 steps done"`, showing
+    ///   asking state, step note, distinct step title, summary, or `"Starting…"` / `"Running"`.
+    /// - `Orchestrate` shows `"Step {ix+1} of {total} · {title}"` or `"Finishing · {total} of {total} steps done"`.
+    pub fn running_step_summary(&self) -> String {
+        let total = self.steps.len();
+        if self.is_delegate() {
+            return match self.current_step() {
+                Some((_, step)) => {
+                    let note = step
+                        .note
+                        .as_deref()
+                        .map(crate::view::single_line)
+                        .filter(|s| !s.is_empty());
+                    if step.state == StepState::Asking {
+                        return match note {
+                            Some(note) => format!("Waiting on you · {note}"),
+                            None => "Waiting on you".into(),
+                        };
+                    }
+                    if let Some(note) = note {
+                        return note;
+                    }
+                    let step_title = crate::view::single_line(&step.title);
+                    let work_title = crate::view::single_line(&self.title);
+                    if !step_title.is_empty() && !step_title.eq_ignore_ascii_case(&work_title) {
+                        return step_title;
+                    }
+                    if let Some(summary) = self
+                        .summary
+                        .as_deref()
+                        .map(crate::view::single_line)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return summary;
+                    }
+                    if step.sessions.is_empty() {
+                        "Starting…".into()
+                    } else {
+                        "Running".into()
+                    }
+                }
+                None if total > 0 => "Finishing…".into(),
+                None => "Starting…".into(),
+            };
+        }
+        match self.current_step() {
+            Some((ix, step)) => format!(
+                "Step {} of {total} · {}",
+                ix + 1,
+                crate::view::single_line(&step.title)
+            ),
+            None if total > 0 => format!("Finishing · {total} of {total} steps done"),
+            None => "Starting…".into(),
+        }
+    }
+}
+
+/// Compact elapsed duration in its largest units: `"40s"`, `"12m"`, `"1h 5m"`, `"3d"`.
+pub fn format_work_span(ms: i64) -> String {
+    let s = (ms / 1000).max(0);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3_600 => format!("{}m", s / 60),
+        3_600..86_400 if (s / 60) % 60 == 0 => format!("{}h", s / 3_600),
+        3_600..86_400 => format!("{}h {}m", s / 3_600, (s / 60) % 60),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
+/// Compact time limit in hours and minutes: `"45m"`, `"1h"`, `"1h 30m"`, `"8h"`.
+pub fn format_work_limit(minutes: u32) -> String {
+    match (minutes / 60, minutes % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// `SteerBotWork` request parameters (forwardable via `targetDeviceId` to the
+/// workspace's host device; docs/design/work-v2.md §7).
+///
+/// **E2E invariant:** `prompt` is delivered ONLY over the E2E-encrypted
+/// `SessionCommandPayload::Steer` channel on [`BotWork::steer_target_chat_id`];
+/// it is NEVER stored in plaintext on `BotWork` registry rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SteerBotWorkRequest {
+    pub work_id: String,
+    pub prompt: String,
+    /// Optional client-minted message id for durable deduplication on the
+    /// target session doc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+}
+
+/// `SteerBotWork` reply returned by the workspace's host once the durable
+/// `SessionCommandPayload::Steer` command is queued on the target session doc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteerBotWorkReply {
+    pub work_id: String,
+    pub target_chat_id: String,
+    pub command_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -2206,6 +2466,9 @@ mod tests {
             steered: Vec::new(),
             id: "w".into(),
             bot_id: "b".into(),
+            kind: WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: "t".repeat(500),
             instruction: "i".repeat(10_000),
             summary: Some("s".repeat(5_000)),
@@ -2479,6 +2742,9 @@ mod tests {
             steered: Vec::new(),
             id: id.clone(),
             bot_id: id.clone(),
+            kind: WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: q(TITLE_MAX),
             instruction: q(INSTRUCTION_MAX),
             summary: Some(q(DETAIL_MAX)),
@@ -2599,6 +2865,9 @@ mod tests {
             steered: Vec::new(),
             id: "w".into(),
             bot_id: "b".into(),
+            kind: WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: "t".repeat(TITLE_MAX),
             instruction: "指".repeat(INSTRUCTION_MAX),
             summary: Some("s".repeat(DETAIL_MAX)),
@@ -2653,6 +2922,9 @@ mod tests {
             steered: Vec::new(),
             id: "w".into(),
             bot_id: "b".into(),
+            kind: WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: "w".into(),
             instruction: String::new(),
             summary: None,
@@ -2731,6 +3003,9 @@ mod tests {
             steered: Vec::new(),
             id: id.into(),
             bot_id: "b".into(),
+            kind: WorkKind::Orchestrate,
+            context_entry_id: None,
+            worktree: None,
             title: id.into(),
             instruction: String::new(),
             summary: None,

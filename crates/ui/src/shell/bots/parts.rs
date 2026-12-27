@@ -243,8 +243,11 @@ pub(super) fn segmented<T: Copy + PartialEq + 'static>(
         .gap(px(2.0))
         .children(options.iter().enumerate().map(|(ix, &(value, label))| {
             let on = value == current;
+            let item_id = format!("{key}-{ix}");
+            let selector = item_id.clone();
             div()
-                .id(SharedString::from(format!("{key}-{ix}")))
+                .id(SharedString::from(item_id))
+                .debug_selector(move || selector.clone())
                 .flex_1()
                 .px(px(10.0))
                 .py(px(3.0))

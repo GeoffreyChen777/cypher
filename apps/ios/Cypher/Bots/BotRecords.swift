@@ -31,6 +31,57 @@ func clip(_ text: String, max limit: Int) -> String {
 
 // MARK: - Plans and orchestrations
 
+/// How a workspace `BotWork` item executes (docs/design/work-v2.md §3).
+/// Legacy rows omit `kind` and decode as `.orchestrate`.
+enum WorkKind: String, Codable, Hashable, Sendable {
+    /// Multi-step orchestration with a hidden coordination thread (`propose_plan`).
+    case orchestrate
+    /// Single-session delegated background work (`delegate_work`), auto-dispatched
+    /// directly to a worker session with no orchestration thread.
+    case delegate
+
+    var isOrchestrate: Bool { self == .orchestrate }
+    var isDelegate: Bool { self == .delegate }
+}
+
+/// Compact elapsed duration in its largest units: `"40s"`, `"12m"`, `"1h 5m"`, `"3d"`
+/// (bot_records.rs `format_work_span`).
+func formatWorkSpan(_ ms: Int64) -> String {
+    let s = max(ms / 1000, 0)
+    switch s {
+    case ..<60: return "\(s)s"
+    case ..<3_600: return "\(s / 60)m"
+    case ..<86_400 where (s / 60) % 60 == 0: return "\(s / 3_600)h"
+    case ..<86_400: return "\(s / 3_600)h \((s / 60) % 60)m"
+    default: return "\(s / 86_400)d"
+    }
+}
+
+/// Compact time limit in hours and minutes: `"45m"`, `"1h"`, `"1h 30m"`, `"8h"`
+/// (bot_records.rs `format_work_limit`).
+func formatWorkLimit(_ minutes: Int) -> String {
+    let m = max(minutes, 0)
+    switch (m / 60, m % 60) {
+    case (0, let rem): return "\(rem)m"
+    case (let hours, 0): return "\(hours)h"
+    case (let hours, let rem): return "\(hours)h \(rem)m"
+    }
+}
+
+private func workSingleLine(_ text: String) -> String {
+    text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+}
+
+private func workAsciiEquals(_ lhs: String, _ rhs: String) -> Bool {
+    guard lhs.unicodeScalars.count == rhs.unicodeScalars.count else { return false }
+    for (a, b) in zip(lhs.unicodeScalars, rhs.unicodeScalars) {
+        let la = (a.value >= 0x41 && a.value <= 0x5A) ? a.value + 32 : a.value
+        let lb = (b.value >= 0x41 && b.value <= 0x5A) ? b.value + 32 : b.value
+        if la != lb { return false }
+    }
+    return true
+}
+
 enum WorkState: String, Codable, Hashable, Sendable {
     case proposed, running, done, failed, stopped, cancelled
 }
@@ -158,8 +209,46 @@ struct BotWork: Codable, Hashable, Identifiable, Sendable {
     /// work item (epoch ms). Compared against `finishedAt` so just-finished
     /// unread work stays on its topic's child spine until seen on any device.
     var lastSeenAt: Int64?
+    /// Execution mode (docs/design/work-v2.md §3): `.orchestrate` (default,
+    /// omitted on the wire) or `.delegate` (`"delegate"`).
+    var kind: WorkKind = .orchestrate
+    /// Originating Topic transcript entry id at the moment the work was
+    /// created (docs/design/work-v2.md §6).
+    var contextEntryId: String?
+    /// Whether delegated work runs in an isolated git worktree (`nil` on
+    /// legacy or orchestrated rows; `true` default for `.delegate`).
+    var worktree: Bool?
 
     var isLive: Bool { state == .proposed || state == .running }
+
+    /// Whether this work item is single-session delegated work (`WorkKind.delegate`).
+    var isDelegate: Bool { kind.isDelegate }
+
+    /// Most recent lifecycle timestamp for ordering (ended, else started, else created).
+    var activityAt: Int64 { endedAt ?? startedAt ?? createdAt }
+
+    /// The E2E-encrypted chat doc that receives live owner steer commands
+    /// (`SteerBotWork` -> `SessionCommandPayload::Steer`, docs/design/work-v2.md §7.2):
+    /// - `.delegate`: the single worker session (`steps[0].sessions[0]`).
+    /// - `.orchestrate`: the hidden orchestration thread (`threadChatId`).
+    var steerTargetChatId: String? {
+        let raw: String? =
+            switch kind {
+            case .delegate: steps.first?.sessions.first
+            case .orchestrate: threadChatId
+            }
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Whether the live Steer bar should appear for this work item
+    /// (docs/design/work-v2.md §7): ONLY while actively running, not stopping,
+    /// and a live `steerTargetChatId` exists.
+    var canSteer: Bool {
+        state == .running && stopRequestedAt == nil && steerTargetChatId != nil
+    }
 
     /// When a finished work item ended, falling back to `createdAt` for older
     /// rows that lack `endedAt` (bot_records.rs `finished_at`).
@@ -174,6 +263,12 @@ struct BotWork: Codable, Hashable, Identifiable, Sendable {
         return finishedAt > seen
     }
 
+    /// Fallback time limit in minutes when a row omits `timeLimitMinutes`
+    /// (`min(workspace, 60)` for `.delegate`, `workspace` for `.orchestrate`).
+    func timeFallback(workspace: Int) -> Int {
+        isDelegate ? min(workspace, 60) : workspace
+    }
+
     /// Its whole limit: its own (else `fallback`, the workspace's) plus
     /// what the owner added (bot_records.rs `limit_minutes`).
     func limitMinutes(fallback: Int) -> Int {
@@ -186,11 +281,132 @@ struct BotWork: Codable, Hashable, Identifiable, Sendable {
         startedAt.map { $0 + Int64(limitMinutes(fallback: fallback)) * 60_000 }
     }
 
-    /// Its own limit, when it differs from the workspace's.
+    /// Its own limit, when it differs from the default for its mode
+    /// (`min(workspace, 60)` for `.delegate`, `workspace` for `.orchestrate`).
     func ownLimit(workspace: Int) -> Int? {
-        timeLimitMinutes.map { PlanSettings.clamp($0, PlanSettings.timeLimitRange) }.flatMap {
-            $0 == workspace ? nil : $0
+        let defaultLimit = timeFallback(workspace: workspace)
+        return timeLimitMinutes.map { PlanSettings.clamp($0, PlanSettings.timeLimitRange) }.flatMap {
+            $0 == defaultLimit ? nil : $0
         }
+    }
+
+    /// Compact progress counter (`"2/4"`) for multi-step `.orchestrate` work.
+    /// Returns `nil` for single-session `.delegate` work (omits redundant `"0/1"` / `"1/1"`).
+    var progressBadge: String? {
+        guard !isDelegate, !steps.isEmpty else { return nil }
+        let (done, total) = progress
+        return "\(done)/\(total)"
+    }
+
+    /// Human-readable step count (`"1 step"`, `"3 steps"`) for `.orchestrate` work.
+    /// Returns `nil` for single-session `.delegate` work (omits redundant `"1 step"`).
+    var stepCountLabel: String? {
+        guard !isDelegate, !steps.isEmpty else { return nil }
+        let n = steps.count
+        return "\(n) step\(n == 1 ? "" : "s")"
+    }
+
+    /// Quiet subtitle line for an inline Work/Plan card (bot_records.rs `card_subtitle`):
+    /// - `.delegate`: `"Work[ · place][ · up to limit]"` (omits `"1 step"`).
+    /// - `.orchestrate`: `"Plan[ · N step(s)][ · place][ · up to limit]"`.
+    func cardSubtitle(place: String?, limitMinutes: Int? = nil) -> String {
+        var sub: String =
+            if isDelegate {
+                "Work"
+            } else if let steps = stepCountLabel {
+                "Plan · \(steps)"
+            } else {
+                "Plan"
+            }
+        if let trimmed = place?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            sub += " · \(trimmed)"
+        }
+        if let minutes = limitMinutes {
+            sub += " · up to \(formatWorkLimit(minutes))"
+        }
+        return sub
+    }
+
+    /// Single-line lifecycle phase summary shared across Desktop and iOS
+    /// (bot_records.rs `phase_summary`, docs/design/work-v2.md §2.1):
+    /// - `.delegate` omits redundant `"1 step"` / `"step 1 of 1"` copy.
+    /// - `.orchestrate` preserves multi-step counts (`"Running · step 2 of 4 · 12m"`).
+    func phaseSummary(now: Int64) -> String {
+        let took = startedAt.flatMap { start in endedAt.map { formatWorkSpan($0 - start) } }
+        switch state {
+        case .proposed:
+            switch decision {
+            case nil:
+                if let steps = stepCountLabel {
+                    return "Awaiting your approval · \(steps)"
+                }
+                return "Awaiting your approval"
+            case .some(let decision) where decision.approve:
+                return isDelegate ? "Starting…" : "Approved · starting…"
+            case .some:
+                return "Cancelling…"
+            }
+        case .running where stopRequestedAt != nil:
+            return "Stopping…"
+        case .running:
+            var line: String
+            if isDelegate {
+                line = "Running"
+            } else {
+                let (done, total) = progress
+                if total > 0 {
+                    let step = currentStep.map { $0.index + 1 } ?? min(done, total)
+                    line = "Running · step \(step) of \(total)"
+                } else {
+                    line = "Running"
+                }
+            }
+            if let startedAt {
+                line += " · \(formatWorkSpan(now - startedAt))"
+            }
+            return line
+        case .done:
+            return took.map { "Done · took \($0)" } ?? "Done"
+        case .failed:
+            return took.map { "Failed after \($0)" } ?? "Failed"
+        case .stopped:
+            return took.map { "Stopped after \($0)" } ?? "Stopped"
+        case .cancelled:
+            return "Cancelled"
+        }
+    }
+
+    /// Secondary status line for a running Work row (bot_records.rs `running_step_summary`):
+    /// - `.delegate` omits `"Step 1 of 1 · "` and `"1 of 1 steps done"`, showing
+    ///   asking state, step note, distinct step title, summary, or `"Starting…"` / `"Running"`.
+    /// - `.orchestrate` shows `"Step {ix+1} of {total} · {title}"` or `"Finishing · {total} of {total} steps done"`.
+    var runningStepSummary: String {
+        let total = steps.count
+        if isDelegate {
+            if let (_, step) = currentStep {
+                let note = step.note.map(workSingleLine).flatMap { $0.isEmpty ? nil : $0 }
+                if step.state == .asking {
+                    return note.map { "Waiting on you · \($0)" } ?? "Waiting on you"
+                }
+                if let note {
+                    return note
+                }
+                let stepTitle = workSingleLine(step.title)
+                let workTitle = workSingleLine(title)
+                if !stepTitle.isEmpty, !workAsciiEquals(stepTitle, workTitle) {
+                    return stepTitle
+                }
+                if let summary = summary.map(workSingleLine), !summary.isEmpty {
+                    return summary
+                }
+                return step.sessions.isEmpty ? "Starting…" : "Running"
+            }
+            return total > 0 ? "Finishing…" : "Starting…"
+        }
+        if let (index, step) = currentStep {
+            return "Step \(index + 1) of \(total) · \(workSingleLine(step.title))"
+        }
+        return total > 0 ? "Finishing · \(total) of \(total) steps done" : "Starting…"
     }
 
     /// The level it runs at (bot_records.rs `effective_level`): the
@@ -283,8 +499,8 @@ struct BotWork: Codable, Hashable, Identifiable, Sendable {
 
 extension BotWork {
     private enum CodingKeys: String, CodingKey {
-        case id, botId, title, instruction, summary, steps, state, chatId, toolCallId, threadChatId
-        case createdAt, startedAt, endedAt, result, decision, stopRequestedAt
+        case id, botId, kind, contextEntryId, worktree, title, instruction, summary, steps, state, chatId, toolCallId
+        case threadChatId, createdAt, startedAt, endedAt, result, decision, stopRequestedAt
         case timeLimitMinutes, timeAddedMinutes, coordinatorChoice, bodyRev, resultRev, steered
         case level, proposedLevel, levelQuote, appliedLevel, lastSeenAt
     }
@@ -293,6 +509,13 @@ extension BotWork {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(String.self, forKey: .id)
         botId = try c.decode(String.self, forKey: .botId)
+        if let rawKind = (try? c.decodeIfPresent(String.self, forKey: .kind)) ?? nil {
+            kind = WorkKind(rawValue: rawKind) ?? .orchestrate
+        } else {
+            kind = .orchestrate
+        }
+        contextEntryId = (try? c.decodeIfPresent(String.self, forKey: .contextEntryId)) ?? nil
+        worktree = (try? c.decodeIfPresent(Bool.self, forKey: .worktree)) ?? nil
         title = try c.decode(String.self, forKey: .title)
         instruction = try c.decode(.instruction, or: "")
         summary = try c.decodeIfPresent(String.self, forKey: .summary)
@@ -323,6 +546,70 @@ extension BotWork {
         lastSeenAt = (try? c.decodeIfPresent(Int64.self, forKey: .lastSeenAt)) ?? nil
         closeSteps()
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(botId, forKey: .botId)
+        if !kind.isOrchestrate { try c.encode(kind, forKey: .kind) }
+        try c.encodeIfPresent(contextEntryId, forKey: .contextEntryId)
+        try c.encodeIfPresent(worktree, forKey: .worktree)
+        try c.encode(title, forKey: .title)
+        try c.encode(instruction, forKey: .instruction)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encode(steps, forKey: .steps)
+        try c.encode(state, forKey: .state)
+        try c.encode(chatId, forKey: .chatId)
+        try c.encodeIfPresent(toolCallId, forKey: .toolCallId)
+        try c.encodeIfPresent(threadChatId, forKey: .threadChatId)
+        try c.encode(createdAt, forKey: .createdAt)
+        try c.encodeIfPresent(startedAt, forKey: .startedAt)
+        try c.encodeIfPresent(endedAt, forKey: .endedAt)
+        try c.encodeIfPresent(result, forKey: .result)
+        try c.encodeIfPresent(decision, forKey: .decision)
+        try c.encodeIfPresent(stopRequestedAt, forKey: .stopRequestedAt)
+        try c.encodeIfPresent(timeLimitMinutes, forKey: .timeLimitMinutes)
+        try c.encodeIfPresent(timeAddedMinutes, forKey: .timeAddedMinutes)
+        if !coordinatorChoice.isEmpty { try c.encode(coordinatorChoice, forKey: .coordinatorChoice) }
+        try c.encodeIfPresent(bodyRev, forKey: .bodyRev)
+        try c.encodeIfPresent(resultRev, forKey: .resultRev)
+        if !steered.isEmpty { try c.encode(steered, forKey: .steered) }
+        try c.encodeIfPresent(level, forKey: .level)
+        try c.encodeIfPresent(proposedLevel, forKey: .proposedLevel)
+        try c.encodeIfPresent(levelQuote, forKey: .levelQuote)
+        try c.encodeIfPresent(appliedLevel, forKey: .appliedLevel)
+        try c.encodeIfPresent(lastSeenAt, forKey: .lastSeenAt)
+    }
+}
+
+/// `SteerBotWork` request parameters (docs/design/work-v2.md §7).
+///
+/// **E2E invariant:** `prompt` is delivered ONLY over the E2E-encrypted
+/// `SessionCommandPayload::Steer` channel on `BotWork.steerTargetChatId`;
+/// it is NEVER stored on `BotWork` registry rows.
+struct SteerBotWorkRequest: Codable, Hashable, Sendable {
+    var workId: String
+    var prompt: String
+    var messageId: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case workId, prompt, messageId
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(workId, forKey: .workId)
+        try c.encode(prompt, forKey: .prompt)
+        try c.encodeIfPresent(messageId, forKey: .messageId)
+    }
+}
+
+/// `SteerBotWork` reply returned by the workspace's host once the durable
+/// `SessionCommandPayload::Steer` command is queued on the target session doc.
+struct SteerBotWorkReply: Codable, Hashable, Sendable {
+    var workId: String
+    var targetChatId: String
+    var commandId: String
 }
 
 // MARK: - Schedules and routines

@@ -485,12 +485,21 @@ fn run_profiles_spawn_exact_args() {
         .map(|pair| pair[1].clone())
         .unwrap();
     let source = std::fs::read_to_string(&extension).unwrap();
+    assert!(cypher_proto::BOT_WORK_TOOLS.contains(&"delegate_work"));
     for tool in cypher_proto::BOT_WORK_TOOLS {
         assert!(
             source.contains(&format!("name: \"{tool}\"")),
             "the extension registers {tool}"
         );
     }
+    let delegate_idx = source
+        .find("name: \"delegate_work\"")
+        .expect("delegate_work in bot-tools.ts");
+    let delegate_slice = &source[delegate_idx..source.len().min(delegate_idx + 400)];
+    assert!(
+        delegate_slice.contains("exposure: \"model-only\""),
+        "delegate_work must be model-only so it draws an inline card"
+    );
 
     // A thread offered codemode or tool_search keeps Pi's MCP support: its
     // MCP tools are reached through them.

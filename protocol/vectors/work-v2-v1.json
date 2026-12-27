@@ -1,0 +1,998 @@
+{
+  "about": "Work v2 cross-client contract (docs/design/work-v2.md): BotWork additive fields and legacy wire compatibility (`wireCompat`), live steer target resolution (`steerTarget`), Topic child spine projection for mixed Delegate + Orchestrate rows (`spineProjection`), single-task-aware display labels (`displayLabels`), and Topic-grouped Work history + global All Work projection (`historyProjection`). Pinned by Rust `crates/proto/tests/work_v2_vectors.rs` and mirrored on iOS.",
+  "wireCompat": [
+    {
+      "name": "legacy_orchestrate_omits_work_v2_fields",
+      "input": {
+        "id": "w-legacy",
+        "botId": "b1",
+        "title": "Ship release",
+        "state": "running",
+        "chatId": "topic-1",
+        "createdAt": 1764400000000
+      },
+      "expectKind": "orchestrate",
+      "expectIsDelegate": false,
+      "expectContextEntryId": null,
+      "expectWorktree": null,
+      "expectEmittedKeys": [],
+      "expectOmittedKeys": ["kind", "contextEntryId", "worktree"]
+    },
+    {
+      "name": "explicit_orchestrate_omits_kind_on_reserialize",
+      "input": {
+        "id": "w-orch-anchor",
+        "botId": "b1",
+        "kind": "orchestrate",
+        "contextEntryId": "entry-10",
+        "title": "Migrate billing",
+        "state": "proposed",
+        "chatId": "topic-1",
+        "createdAt": 1764400001000
+      },
+      "expectKind": "orchestrate",
+      "expectIsDelegate": false,
+      "expectContextEntryId": "entry-10",
+      "expectWorktree": null,
+      "expectEmittedKeys": ["contextEntryId"],
+      "expectOmittedKeys": ["kind", "worktree"]
+    },
+    {
+      "name": "delegate_work_emits_kind_anchor_and_worktree",
+      "input": {
+        "id": "w-del-1",
+        "botId": "b1",
+        "kind": "delegate",
+        "contextEntryId": "entry-42",
+        "worktree": true,
+        "title": "Fix auth tests",
+        "state": "running",
+        "chatId": "topic-1",
+        "createdAt": 1764400002000
+      },
+      "expectKind": "delegate",
+      "expectIsDelegate": true,
+      "expectContextEntryId": "entry-42",
+      "expectWorktree": true,
+      "expectEmittedKeys": ["kind", "contextEntryId", "worktree"],
+      "expectOmittedKeys": []
+    },
+    {
+      "name": "delegate_work_opt_out_worktree_false",
+      "input": {
+        "id": "w-del-2",
+        "botId": "b1",
+        "kind": "delegate",
+        "worktree": false,
+        "title": "Run local benchmark",
+        "state": "running",
+        "chatId": "topic-1",
+        "createdAt": 1764400003000
+      },
+      "expectKind": "delegate",
+      "expectIsDelegate": true,
+      "expectContextEntryId": null,
+      "expectWorktree": false,
+      "expectEmittedKeys": ["kind", "worktree"],
+      "expectOmittedKeys": ["contextEntryId"]
+    }
+  ],
+  "steerTarget": [
+    {
+      "name": "delegate_with_worker_session",
+      "work": {
+        "id": "w1",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "threadChatId": "ignored-thread",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "running",
+            "sessions": ["sess-worker-1", "sess-extra"]
+          }
+        ],
+        "createdAt": 1000
+      },
+      "expect": "sess-worker-1"
+    },
+    {
+      "name": "delegate_empty_steps",
+      "work": {
+        "id": "w2",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "threadChatId": "ignored-thread",
+        "state": "running",
+        "steps": [],
+        "createdAt": 1000
+      },
+      "expect": null
+    },
+    {
+      "name": "delegate_step_without_sessions",
+      "work": {
+        "id": "w3",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "running",
+            "sessions": []
+          }
+        ],
+        "createdAt": 1000
+      },
+      "expect": null
+    },
+    {
+      "name": "delegate_blank_session_id",
+      "work": {
+        "id": "w4",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "running",
+            "sessions": ["   "]
+          }
+        ],
+        "createdAt": 1000
+      },
+      "expect": null
+    },
+    {
+      "name": "orchestrate_with_thread",
+      "work": {
+        "id": "w5",
+        "botId": "b1",
+        "kind": "orchestrate",
+        "title": "Release pipeline",
+        "chatId": "topic-1",
+        "threadChatId": "thread-orch-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Build",
+            "state": "running",
+            "sessions": ["sess-worker-1"]
+          }
+        ],
+        "createdAt": 1000
+      },
+      "expect": "thread-orch-1"
+    },
+    {
+      "name": "orchestrate_missing_thread",
+      "work": {
+        "id": "w6",
+        "botId": "b1",
+        "title": "Release pipeline",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Build",
+            "state": "running",
+            "sessions": ["sess-worker-1"]
+          }
+        ],
+        "createdAt": 1000
+      },
+      "expect": null
+    },
+    {
+      "name": "orchestrate_blank_thread",
+      "work": {
+        "id": "w7",
+        "botId": "b1",
+        "title": "Release pipeline",
+        "chatId": "topic-1",
+        "threadChatId": "  ",
+        "state": "running",
+        "steps": [],
+        "createdAt": 1000
+      },
+      "expect": null
+    }
+  ],
+  "spineProjection": [
+    {
+      "name": "mixed_delegate_and_orchestrate_under_topic",
+      "topicChatId": "topic-1",
+      "asking": ["sess-ask"],
+      "routines": [],
+      "works": [
+        {
+          "id": "w-orch-plan",
+          "botId": "b1",
+          "title": "Cross-repo rollout",
+          "chatId": "topic-1",
+          "state": "proposed",
+          "createdAt": 1000
+        },
+        {
+          "id": "w-del-asking",
+          "botId": "b1",
+          "kind": "delegate",
+          "worktree": true,
+          "title": "Fix auth tests",
+          "chatId": "topic-1",
+          "state": "running",
+          "steps": [
+            {
+              "id": "1",
+              "title": "Fix auth tests",
+              "state": "running",
+              "sessions": ["sess-ask"]
+            }
+          ],
+          "createdAt": 1500,
+          "startedAt": 2000
+        },
+        {
+          "id": "w-del-run",
+          "botId": "b1",
+          "kind": "delegate",
+          "worktree": true,
+          "title": "Run full cargo test",
+          "chatId": "topic-1",
+          "state": "running",
+          "steps": [
+            {
+              "id": "1",
+              "title": "Run full cargo test",
+              "state": "running",
+              "sessions": ["sess-run"]
+            }
+          ],
+          "createdAt": 2500,
+          "startedAt": 3000
+        },
+        {
+          "id": "w-orch-wait",
+          "botId": "b1",
+          "title": "Queued migration",
+          "chatId": "topic-1",
+          "state": "proposed",
+          "decision": { "approve": true, "at": 1500 },
+          "createdAt": 1500
+        },
+        {
+          "id": "w-del-unread",
+          "botId": "b1",
+          "kind": "delegate",
+          "title": "Update fixtures",
+          "chatId": "topic-1",
+          "state": "done",
+          "createdAt": 3100,
+          "startedAt": 3200,
+          "endedAt": 4000
+        },
+        {
+          "id": "w-del-seen",
+          "botId": "b1",
+          "kind": "delegate",
+          "title": "Old lint fix",
+          "chatId": "topic-1",
+          "state": "done",
+          "createdAt": 3000,
+          "startedAt": 3100,
+          "endedAt": 4000,
+          "lastSeenAt": 4000
+        },
+        {
+          "id": "w-other-topic",
+          "botId": "b1",
+          "kind": "delegate",
+          "title": "Unrelated topic work",
+          "chatId": "topic-2",
+          "state": "running",
+          "createdAt": 5000,
+          "startedAt": 5000
+        }
+      ],
+      "expect": [
+        { "kind": "work", "id": "w-del-asking", "title": "Fix auth tests", "status": "awaitingInput" },
+        { "kind": "work", "id": "w-orch-plan", "title": "Cross-repo rollout", "status": "awaitingInput" },
+        { "kind": "work", "id": "w-del-run", "title": "Run full cargo test", "status": "running" },
+        { "kind": "work", "id": "w-orch-wait", "title": "Queued migration", "status": "waiting" },
+        { "kind": "work", "id": "w-del-unread", "title": "Update fixtures", "status": "unread" }
+      ]
+    },
+    {
+      "name": "delegate_failed_and_stopped_unread_stay_until_seen",
+      "topicChatId": "topic-1",
+      "asking": [],
+      "routines": [],
+      "works": [
+        {
+          "id": "w-del-fail",
+          "botId": "b1",
+          "kind": "delegate",
+          "title": "Build iOS archive",
+          "chatId": "topic-1",
+          "state": "failed",
+          "createdAt": 4000,
+          "startedAt": 4100,
+          "endedAt": 5000
+        },
+        {
+          "id": "w-del-stop",
+          "botId": "b1",
+          "kind": "delegate",
+          "title": "Benchmark suite",
+          "chatId": "topic-1",
+          "state": "stopped",
+          "createdAt": 3500,
+          "startedAt": 3600,
+          "endedAt": 4500,
+          "lastSeenAt": 4000
+        },
+        {
+          "id": "w-del-cancel",
+          "botId": "b1",
+          "kind": "delegate",
+          "title": "Rejected work",
+          "chatId": "topic-1",
+          "state": "cancelled",
+          "createdAt": 5500,
+          "endedAt": 6000
+        }
+      ],
+      "expect": [
+        { "kind": "work", "id": "w-del-fail", "title": "Build iOS archive", "status": "unread" },
+        { "kind": "work", "id": "w-del-stop", "title": "Benchmark suite", "status": "unread" }
+      ]
+    }
+  ],
+  "displayLabels": [
+    {
+      "name": "delegate_running_same_step_title_falls_back_to_summary",
+      "work": {
+        "id": "w1",
+        "botId": "b1",
+        "kind": "delegate",
+        "worktree": true,
+        "title": "Fix auth tests",
+        "summary": "Run full auth suite",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "running",
+            "sessions": ["sess-1"]
+          }
+        ],
+        "createdAt": 90000,
+        "startedAt": 100000
+      },
+      "place": "billing · Studio",
+      "limitMinutes": 60,
+      "nowMs": 820000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work · billing · Studio · up to 1h",
+        "phaseSummary": "Running · 12m",
+        "runningStepSummary": "Run full auth suite"
+      }
+    },
+    {
+      "name": "delegate_running_prefers_step_note",
+      "work": {
+        "id": "w2",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "summary": "Run full auth suite",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "running",
+            "note": "Running cargo test -p auth",
+            "sessions": ["sess-1"]
+          }
+        ],
+        "createdAt": 90000,
+        "startedAt": 100000
+      },
+      "place": "billing",
+      "limitMinutes": null,
+      "nowMs": 820000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work · billing",
+        "phaseSummary": "Running · 12m",
+        "runningStepSummary": "Running cargo test -p auth"
+      }
+    },
+    {
+      "name": "delegate_asking_owner_with_note",
+      "work": {
+        "id": "w3",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "asking",
+            "note": "Approve git push?",
+            "sessions": ["sess-1"]
+          }
+        ],
+        "createdAt": 90000,
+        "startedAt": 100000
+      },
+      "place": null,
+      "limitMinutes": null,
+      "nowMs": 140000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work",
+        "phaseSummary": "Running · 40s",
+        "runningStepSummary": "Waiting on you · Approve git push?"
+      }
+    },
+    {
+      "name": "delegate_starting_without_session_or_summary",
+      "work": {
+        "id": "w4",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "running",
+            "sessions": []
+          }
+        ],
+        "createdAt": 90000
+      },
+      "place": null,
+      "limitMinutes": 45,
+      "nowMs": 95000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work · up to 45m",
+        "phaseSummary": "Running",
+        "runningStepSummary": "Starting…"
+      }
+    },
+    {
+      "name": "delegate_tainted_proposed_and_done_finishing",
+      "work": {
+        "id": "w5",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Apply peer fix",
+        "chatId": "topic-1",
+        "state": "proposed",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Apply peer fix",
+            "state": "pending"
+          }
+        ],
+        "createdAt": 90000
+      },
+      "place": null,
+      "limitMinutes": null,
+      "nowMs": 95000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work",
+        "phaseSummary": "Awaiting your approval",
+        "runningStepSummary": "Starting…"
+      }
+    },
+    {
+      "name": "delegate_approved_starting",
+      "work": {
+        "id": "w6",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Apply peer fix",
+        "chatId": "topic-1",
+        "state": "proposed",
+        "decision": { "approve": true, "at": 92000 },
+        "steps": [
+          {
+            "id": "1",
+            "title": "Apply peer fix",
+            "state": "pending"
+          }
+        ],
+        "createdAt": 90000
+      },
+      "place": null,
+      "limitMinutes": null,
+      "nowMs": 95000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work",
+        "phaseSummary": "Starting…",
+        "runningStepSummary": "Starting…"
+      }
+    },
+    {
+      "name": "delegate_finishing_and_done",
+      "work": {
+        "id": "w7",
+        "botId": "b1",
+        "kind": "delegate",
+        "title": "Fix auth tests",
+        "chatId": "topic-1",
+        "state": "done",
+        "steps": [
+          {
+            "id": "1",
+            "title": "Fix auth tests",
+            "state": "done",
+            "sessions": ["sess-1"]
+          }
+        ],
+        "createdAt": 90000,
+        "startedAt": 100000,
+        "endedAt": 1600000
+      },
+      "place": "billing",
+      "limitMinutes": null,
+      "nowMs": 2000000,
+      "expect": {
+        "progressBadge": null,
+        "stepCountLabel": null,
+        "cardSubtitle": "Work · billing",
+        "phaseSummary": "Done · took 25m",
+        "runningStepSummary": "Finishing…"
+      }
+    },
+    {
+      "name": "orchestrate_multi_step_running",
+      "work": {
+        "id": "w8",
+        "botId": "b1",
+        "title": "Auth rollout",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          { "id": "1", "title": "Update proto", "state": "done" },
+          { "id": "2", "title": "Run web tests", "state": "running" },
+          { "id": "3", "title": "Update iOS", "state": "pending" },
+          { "id": "4", "title": "Verify sync", "state": "pending" }
+        ],
+        "createdAt": 90000,
+        "startedAt": 100000
+      },
+      "place": "billing · Studio",
+      "limitMinutes": 480,
+      "nowMs": 820000,
+      "expect": {
+        "progressBadge": "1/4",
+        "stepCountLabel": "4 steps",
+        "cardSubtitle": "Plan · 4 steps · billing · Studio · up to 8h",
+        "phaseSummary": "Running · step 2 of 4 · 12m",
+        "runningStepSummary": "Step 2 of 4 · Run web tests"
+      }
+    },
+    {
+      "name": "orchestrate_single_step_proposed",
+      "work": {
+        "id": "w9",
+        "botId": "b1",
+        "title": "Deploy service",
+        "chatId": "topic-1",
+        "state": "proposed",
+        "steps": [
+          { "id": "1", "title": "Deploy", "state": "pending" }
+        ],
+        "createdAt": 90000
+      },
+      "place": null,
+      "limitMinutes": null,
+      "nowMs": 95000,
+      "expect": {
+        "progressBadge": "0/1",
+        "stepCountLabel": "1 step",
+        "cardSubtitle": "Plan · 1 step",
+        "phaseSummary": "Awaiting your approval · 1 step",
+        "runningStepSummary": "Step 1 of 1 · Deploy"
+      }
+    },
+    {
+      "name": "orchestrate_finishing_all_steps_done",
+      "work": {
+        "id": "w10",
+        "botId": "b1",
+        "title": "Two-step check",
+        "chatId": "topic-1",
+        "state": "running",
+        "steps": [
+          { "id": "1", "title": "Lint", "state": "done" },
+          { "id": "2", "title": "Test", "state": "done" }
+        ],
+        "createdAt": 0,
+        "startedAt": 0
+      },
+      "place": null,
+      "limitMinutes": 90,
+      "nowMs": 45000,
+      "expect": {
+        "progressBadge": "2/2",
+        "stepCountLabel": "2 steps",
+        "cardSubtitle": "Plan · 2 steps · up to 1h 30m",
+        "phaseSummary": "Running · step 2 of 2 · 45s",
+        "runningStepSummary": "Finishing · 2 of 2 steps done"
+      }
+    }
+  ],
+  "historyProjection": {
+    "botId": "b1",
+    "segments": [
+      {
+        "id": "topic-1",
+        "botId": "b1",
+        "chatId": "topic-1",
+        "seq": 1,
+        "state": "open",
+        "openedAt": 1000,
+        "title": "Auth migration"
+      },
+      {
+        "id": "topic-2",
+        "botId": "b1",
+        "chatId": "topic-2",
+        "seq": 2,
+        "state": "closed",
+        "openedAt": 2000,
+        "closedAt": 8000,
+        "title": "Billing fixes"
+      }
+    ],
+    "works": [
+      {
+        "id": "w1",
+        "botId": "b1",
+        "kind": "delegate",
+        "worktree": true,
+        "title": "Fix OAuth callback",
+        "chatId": "topic-1",
+        "state": "done",
+        "createdAt": 4000,
+        "startedAt": 4100,
+        "endedAt": 5000
+      },
+      {
+        "id": "w2",
+        "botId": "b1",
+        "title": "Roll out session tokens",
+        "chatId": "topic-1",
+        "state": "running",
+        "createdAt": 6000,
+        "startedAt": 7000
+      },
+      {
+        "id": "w3",
+        "botId": "b1",
+        "title": "Abandoned OAuth rewrite",
+        "chatId": "topic-1",
+        "state": "cancelled",
+        "createdAt": 8500,
+        "endedAt": 9000
+      },
+      {
+        "id": "w4",
+        "botId": "b1",
+        "kind": "delegate",
+        "worktree": true,
+        "title": "Rounding regression test",
+        "chatId": "topic-2",
+        "state": "failed",
+        "createdAt": 6500,
+        "startedAt": 6600,
+        "endedAt": 7000
+      },
+      {
+        "id": "w5",
+        "botId": "b1",
+        "title": "Legacy OAuth cleanup",
+        "chatId": "topic-legacy",
+        "state": "done",
+        "createdAt": 2500,
+        "startedAt": 2600,
+        "endedAt": 3000
+      },
+      {
+        "id": "w-other",
+        "botId": "b2",
+        "kind": "delegate",
+        "title": "Other workspace work",
+        "chatId": "topic-1",
+        "state": "done",
+        "createdAt": 9500,
+        "endedAt": 9600
+      }
+    ],
+    "topicWorksCases": [
+      {
+        "name": "topic_1_excludes_cancelled_and_orders_newest_first",
+        "topicChatId": "topic-1",
+        "expectWorkIds": ["w2", "w1"]
+      },
+      {
+        "name": "topic_2_returns_its_deliverable",
+        "topicChatId": "topic-2",
+        "expectWorkIds": ["w4"]
+      },
+      {
+        "name": "blank_topic_returns_empty",
+        "topicChatId": "   ",
+        "expectWorkIds": []
+      }
+    ],
+    "cases": [
+      {
+        "name": "default_excludes_cancelled_and_groups_under_topics",
+        "query": "",
+        "includeCancelled": false,
+        "expectGroups": [
+          {
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "workIds": ["w2", "w1"],
+            "latestWorkAt": 7000
+          },
+          {
+            "topicChatId": "topic-2",
+            "segmentId": "topic-2",
+            "topicTitle": "Billing fixes",
+            "topicOpen": false,
+            "workIds": ["w4"],
+            "latestWorkAt": 7000
+          },
+          {
+            "topicChatId": "topic-legacy",
+            "topicOpen": false,
+            "workIds": ["w5"],
+            "latestWorkAt": 3000
+          }
+        ],
+        "expectAllWork": [
+          {
+            "workId": "w2",
+            "kind": "orchestrate",
+            "state": "running",
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "activityAt": 7000
+          },
+          {
+            "workId": "w4",
+            "kind": "delegate",
+            "state": "failed",
+            "topicChatId": "topic-2",
+            "segmentId": "topic-2",
+            "topicTitle": "Billing fixes",
+            "topicOpen": false,
+            "activityAt": 7000
+          },
+          {
+            "workId": "w1",
+            "kind": "delegate",
+            "state": "done",
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "activityAt": 5000
+          },
+          {
+            "workId": "w5",
+            "kind": "orchestrate",
+            "state": "done",
+            "topicChatId": "topic-legacy",
+            "topicOpen": false,
+            "activityAt": 3000
+          }
+        ]
+      },
+      {
+        "name": "include_cancelled_surfaces_rejected_plan",
+        "query": "",
+        "includeCancelled": true,
+        "expectGroups": [
+          {
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "workIds": ["w3", "w2", "w1"],
+            "latestWorkAt": 9000
+          },
+          {
+            "topicChatId": "topic-2",
+            "segmentId": "topic-2",
+            "topicTitle": "Billing fixes",
+            "topicOpen": false,
+            "workIds": ["w4"],
+            "latestWorkAt": 7000
+          },
+          {
+            "topicChatId": "topic-legacy",
+            "topicOpen": false,
+            "workIds": ["w5"],
+            "latestWorkAt": 3000
+          }
+        ],
+        "expectAllWork": [
+          {
+            "workId": "w3",
+            "kind": "orchestrate",
+            "state": "cancelled",
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "activityAt": 9000
+          },
+          {
+            "workId": "w2",
+            "kind": "orchestrate",
+            "state": "running",
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "activityAt": 7000
+          },
+          {
+            "workId": "w4",
+            "kind": "delegate",
+            "state": "failed",
+            "topicChatId": "topic-2",
+            "segmentId": "topic-2",
+            "topicTitle": "Billing fixes",
+            "topicOpen": false,
+            "activityAt": 7000
+          },
+          {
+            "workId": "w1",
+            "kind": "delegate",
+            "state": "done",
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "activityAt": 5000
+          },
+          {
+            "workId": "w5",
+            "kind": "orchestrate",
+            "state": "done",
+            "topicChatId": "topic-legacy",
+            "topicOpen": false,
+            "activityAt": 3000
+          }
+        ]
+      },
+      {
+        "name": "query_matches_parent_topic_title",
+        "query": "billing",
+        "includeCancelled": false,
+        "expectGroups": [
+          {
+            "topicChatId": "topic-2",
+            "segmentId": "topic-2",
+            "topicTitle": "Billing fixes",
+            "topicOpen": false,
+            "workIds": ["w4"],
+            "latestWorkAt": 7000
+          }
+        ],
+        "expectAllWork": [
+          {
+            "workId": "w4",
+            "kind": "delegate",
+            "state": "failed",
+            "topicChatId": "topic-2",
+            "segmentId": "topic-2",
+            "topicTitle": "Billing fixes",
+            "topicOpen": false,
+            "activityAt": 7000
+          }
+        ]
+      },
+      {
+        "name": "query_matches_work_title_across_topics",
+        "query": "oauth",
+        "includeCancelled": false,
+        "expectGroups": [
+          {
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "workIds": ["w1"],
+            "latestWorkAt": 5000
+          },
+          {
+            "topicChatId": "topic-legacy",
+            "topicOpen": false,
+            "workIds": ["w5"],
+            "latestWorkAt": 3000
+          }
+        ],
+        "expectAllWork": [
+          {
+            "workId": "w1",
+            "kind": "delegate",
+            "state": "done",
+            "topicChatId": "topic-1",
+            "segmentId": "topic-1",
+            "topicTitle": "Auth migration",
+            "topicColourIndex": 0,
+            "topicOpen": true,
+            "activityAt": 5000
+          },
+          {
+            "workId": "w5",
+            "kind": "orchestrate",
+            "state": "done",
+            "topicChatId": "topic-legacy",
+            "topicOpen": false,
+            "activityAt": 3000
+          }
+        ]
+      }
+    ]
+  }
+}

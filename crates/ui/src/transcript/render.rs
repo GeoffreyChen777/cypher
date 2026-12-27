@@ -659,6 +659,7 @@ impl Transcript {
             } => input_chip(header.clone(), *resolved, *permission, theme),
             RowKind::ErrorChip { message } => error_chip(message.clone(), theme),
             RowKind::BotPlan { .. } => self.render_bot_plan(&row.id, &row.kind, theme, cx),
+            RowKind::BotDelegate { .. } => self.render_bot_delegate(&row.id, &row.kind, theme, cx),
             RowKind::MemoryWrite { .. } => self.render_memory_card(&row.id, &row.kind, theme, cx),
             RowKind::BotPost { .. } => self.render_bot_post(&row.id, &row.kind, theme, cx),
             RowKind::BotRoutine { .. } => self.render_bot_routine(&row.id, &row.kind, theme, cx),
