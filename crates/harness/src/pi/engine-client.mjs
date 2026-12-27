@@ -34,7 +34,7 @@ export async function connectEngine({ socketPath, timeoutMs = 5000 } = {}) {
   const require = createRequire(join(realpathSync(packageDir), "package.json"));
   const WebSocket = require("ws");
   const socket = new WebSocket(`ws+unix://${resolvedSocket}:/ipc`, "cypher.rpc.v1", {
-    handshakeTimeout: timeoutMs, maxPayload: 1024 * 1024, perMessageDeflate: false,
+    handshakeTimeout: timeoutMs, maxPayload: 16 * 1024 * 1024, perMessageDeflate: false,
   });
   await new Promise((resolve, reject) => {
     socket.once("open", resolve);
@@ -61,17 +61,28 @@ export async function connectEngine({ socketPath, timeoutMs = 5000 } = {}) {
     socket.send(JSON.stringify(frame));
   }
   return {
-    call(method, params = {}, { timeoutMs: requestTimeout = 10000 } = {}) {
+    call(method, params = {}, { timeoutMs: requestTimeout = 10000, signal } = {}) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error("Engine IPC request canceled"));
+          return;
+        }
+        const onAbort = () => {
+          try { send({ id, cancel: true }); } catch {}
+          finish(new Error("Engine IPC request canceled"));
+        };
         const finish = (error, value) => {
-          clearTimeout(timer); pending.delete(id);
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+          pending.delete(id);
           if (error) reject(error); else resolve(value);
         };
         const timer = setTimeout(() => {
           try { send({ id, cancel: true }); } catch {}
           finish(new Error("Engine IPC request timed out"));
         }, requestTimeout);
+        signal?.addEventListener("abort", onAbort, { once: true });
         pending.set(id, { fail: finish, frame(frame) {
           if (frame.err !== undefined) finish(new Error(frame.err));
           else if ("ok" in frame) finish(null, frame.ok);

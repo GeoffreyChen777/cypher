@@ -479,4 +479,65 @@ test("minimal/locked extension filter: skips unneeded extensions while preservin
   const toollessFilter = { lockedTools: [], memoryEnabled: false };
   assert.equal(shouldLoadExtensionPath("/rt/extensions/cypher-permissions.ts", toollessFilter), false);
   assert.equal(shouldLoadExtensionPath("/support/memory.ts", toollessFilter), false);
+
+  // Computer Use desktop tools (`desktop-tools.ts` / `cypher-desktop-tools.ts`):
+  // normal local desktop runs load it; desktop-off, routine-restricted, and toolless runs exclude it.
+  for (const extPath of ["/support/cypher-desktop-tools.ts", "/support/desktop-tools.ts"]) {
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: undefined, desktopControlEnabled: true }),
+      true,
+      `normal local desktop run loads ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: undefined, desktopControlEnabled: false }),
+      false,
+      `desktop-off run excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["list_projects", "memory"], desktopControlEnabled: true }),
+      false,
+      `routine-restricted run excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: [], desktopControlEnabled: true }),
+      false,
+      `toolless run excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["read", "desktop_screenshot"], desktopControlEnabled: true }),
+      true,
+      `explicit allowlist with desktop tool + enabled loads ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["read", "desktop_screenshot"], desktopControlEnabled: false }),
+      false,
+      `explicit allowlist with desktop tool but disabled excludes ${extPath}`,
+    );
+  }
+});
+
+test("session-context: isolates CYPHER_DESKTOP_CONTROL per session and never inherits ambient env", () => {
+  const prev = process.env.CYPHER_DESKTOP_CONTROL;
+  process.env.CYPHER_DESKTOP_CONTROL = "1";
+  try {
+    const localDesktop = createSessionContext({
+      sessionKey: "desktop-on",
+      cwd: "/tmp/a",
+      agentDir: "/tmp/agent",
+      env: { CYPHER_CHAT_ID: "chat-local", CYPHER_DESKTOP_CONTROL: "1" },
+    });
+    const remoteOrOff = createSessionContext({
+      sessionKey: "desktop-off",
+      cwd: "/tmp/b",
+      agentDir: "/tmp/agent",
+      env: { CYPHER_CHAT_ID: "chat-remote" },
+    });
+    assert.equal(localDesktop.desktopControlEnabled, true);
+    assert.equal(localDesktop.env.CYPHER_DESKTOP_CONTROL, "1");
+    assert.equal(remoteOrOff.desktopControlEnabled, false);
+    assert.equal(remoteOrOff.env.CYPHER_DESKTOP_CONTROL, undefined);
+  } finally {
+    if (prev === undefined) delete process.env.CYPHER_DESKTOP_CONTROL;
+    else process.env.CYPHER_DESKTOP_CONTROL = prev;
+  }
 });

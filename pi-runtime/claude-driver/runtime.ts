@@ -4,7 +4,6 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { createSdkMcpServer, getSessionMessages, query, tool } from "@anthropic-ai/claude-agent-sdk";
 import { CodemodeSandbox, parseCodemodeSource, renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
 import { getAgentDir, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
@@ -13,8 +12,8 @@ import { z } from "zod";
 import { permissionControlEnabled } from "../policy/config.ts";
 import { askUserTool } from "../tools/ask-user.ts";
 import { offeredCheckedTools } from "../tools/checked-tools.ts";
+import { loadAppToolDescriptors } from "../tools/descriptors.ts";
 import { goalTools } from "../tools/goal.ts";
-import type { CypherTool } from "../tools/tool.ts";
 import { bundledAgentsDir } from "../tools/subagent.ts";
 import { chatModes } from "./chat-modes.ts";
 import { chatPermissions } from "./claude-host.ts";
@@ -33,15 +32,6 @@ function sdkVersions(runtime: string): { sdk: string; cli: string } {
     return { sdk: String(manifest.version ?? ""), cli: String(manifest.claudeCodeVersion ?? "") };
   }
   return { sdk: "", cli: "" };
-}
-
-/** Descriptors an app-shipped file exports (`BOT_TOOL_DESCRIPTORS`, `MEMORY_TOOL_DESCRIPTORS`, §6.1). */
-async function descriptorsFrom(module: string | null | undefined, name: string): Promise<CypherTool<any, any>[]> {
-  if (!module) return [];
-  const loaded = await import(pathToFileURL(module).href);
-  const list = loaded[name];
-  if (!Array.isArray(list)) throw new Error(`${module} exports no ${name}`);
-  return list;
 }
 
 /** How long a start waits for Pi's model runtime (translation through a Pi provider). */
@@ -112,8 +102,7 @@ export async function runDriver({ runtime }: { runtime: string }): Promise<void>
         // The goal tools of Cypher's `/goal` (commands.md §3.4); MCP cannot end the turn.
         ...goalTools({ terminate: false }),
         ...subagents.tools(config, self),
-        ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
-        ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),
+        ...(await loadAppToolDescriptors(config)),
       ];
     },
     permissions(config: StartConfig) {

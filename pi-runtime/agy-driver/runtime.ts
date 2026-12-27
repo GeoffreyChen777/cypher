@@ -10,12 +10,12 @@
  * chats or peer runs, antigravity.md §0).
  */
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { CodemodeSandbox, parseCodemodeSource, renderToolSample, toCodemodeIdentifier } from "@earendil-works/pi-codemode";
 import { getAgentDir, loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 
 import { permissionControlEnabled } from "../policy/config.ts";
 import { offeredCheckedTools } from "../tools/checked-tools.ts";
+import { loadAppToolDescriptors } from "../tools/descriptors.ts";
 import { goalTools } from "../tools/goal.ts";
 import type { CypherTool } from "../tools/tool.ts";
 import { chatModes } from "../claude-driver/chat-modes.ts";
@@ -37,15 +37,6 @@ import { AGY_CYPHER_PREFIX } from "./tool-kinds.ts";
 const REGISTRY_WAIT_MS = 10_000;
 const AGY_PRINT_API = "antigravity-print";
 
-/** Descriptors an app-shipped file exports (`BOT_TOOL_DESCRIPTORS`, `MEMORY_TOOL_DESCRIPTORS`, runtimes.md §6.1). */
-async function descriptorsFrom(module: string | null | undefined, name: string): Promise<CypherTool<any, any>[]> {
-  if (!module) return [];
-  const loaded = await import(pathToFileURL(module).href);
-  const list = loaded[name];
-  if (!Array.isArray(list)) throw new Error(`${module} exports no ${name}`);
-  return list;
-}
-
 /**
  * Cypher's tools on agy (the tool split, docs/development/agy-tool-split.md): runtimes.md §6 minus
  * the file tools (agy's own read_file, write_file, edit_file, decided by the hook as Pi's), minus
@@ -64,8 +55,7 @@ export async function agyTools(config: StartConfig, driver?: Driver, subagents?:
     ...goalTools({ terminate: false }),
     // Cypher's subagent tool (N5): the shared definition, child chats on the engine (agy-driver/subagents.ts).
     ...(subagents && driver ? subagents.tools(config, driver) : []),
-    ...(await descriptorsFrom(config.botToolsModule, "BOT_TOOL_DESCRIPTORS")),
-    ...(await descriptorsFrom(config.memoryToolsModule, "MEMORY_TOOL_DESCRIPTORS")),
+    ...(await loadAppToolDescriptors(config)),
   ];
 }
 

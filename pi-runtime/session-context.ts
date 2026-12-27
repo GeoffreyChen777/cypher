@@ -41,6 +41,7 @@ export const PER_SESSION_ENV_KEYS = [
   "CYPHER_BOT_NAME",
   "CYPHER_BOT_WORKSPACE_ROOTS",
   "CYPHER_MEMORY",
+  "CYPHER_DESKTOP_CONTROL",
   "PI_SUBAGENT_ROLE",
   "PI_SUBAGENT_CHANNEL_ROOT",
   "PI_SUBAGENT_RUN_ID",
@@ -108,6 +109,7 @@ export interface PiSessionContext {
   readonly botName: string | undefined;
   readonly botWorkspaceRoots: string | undefined;
   readonly memoryEnabled: boolean;
+  readonly desktopControlEnabled: boolean;
   readonly mcpEnabled: boolean;
   readonly lockedTools: readonly string[] | undefined;
   readonly hasToolAllowlist: boolean;
@@ -231,6 +233,7 @@ export function createSessionContext(init: SessionContextInit): PiSessionContext
     botName: nonEmpty(overlay.CYPHER_BOT_NAME),
     botWorkspaceRoots: overlay.CYPHER_BOT_WORKSPACE_ROOTS,
     memoryEnabled: Boolean(nonEmpty(overlay.CYPHER_MEMORY)),
+    desktopControlEnabled: Boolean(nonEmpty(overlay.CYPHER_DESKTOP_CONTROL)),
     mcpEnabled: init.mcpEnabled ?? true,
     lockedTools: init.lockedTools ? [...init.lockedTools] : undefined,
     hasToolAllowlist: Boolean(init.hasToolAllowlist),

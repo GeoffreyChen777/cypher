@@ -1038,6 +1038,7 @@ pub fn runtime_worker_launcher(
             "CYPHER_BOT_NAME",
             "CYPHER_BOT_WORKSPACE_ROOTS",
             "CYPHER_MEMORY",
+            "CYPHER_DESKTOP_CONTROL",
             "PI_SUBAGENT_ROLE",
             "PI_SUBAGENT_CHANNEL_ROOT",
             "PI_SUBAGENT_RUN_ID",

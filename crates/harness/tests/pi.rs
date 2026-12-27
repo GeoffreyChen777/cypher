@@ -223,6 +223,7 @@ fn run_profiles_spawn_exact_args() {
         "CYPHER_BOT_NAME",
         "CYPHER_BOT_WORKSPACE_ROOTS",
         "CYPHER_MEMORY",
+        "CYPHER_DESKTOP_CONTROL",
     ];
 
     let root = harness
@@ -271,6 +272,7 @@ fn run_profiles_spawn_exact_args() {
     let remembering_child = RunHostContext {
         chat_id: Some("child-chat".into()),
         memory_prompt: Some("<memory>…</memory>".into()),
+        desktop_prompt: None,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -341,6 +343,7 @@ fn run_profiles_spawn_exact_args() {
     let child = RunHostContext {
         chat_id: Some("child-chat".into()),
         memory_prompt: None,
+        desktop_prompt: None,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -396,6 +399,7 @@ fn run_profiles_spawn_exact_args() {
         let bot = RunHostContext {
             chat_id: Some("bot-chat".into()),
             memory_prompt: None,
+            desktop_prompt: None,
             owner_words: None,
             task_id: None,
             native_fork: None,
@@ -460,6 +464,7 @@ fn run_profiles_spawn_exact_args() {
                 &RunHostContext {
                     chat_id: Some("bot-chat".into()),
                     memory_prompt: None,
+                    desktop_prompt: None,
                     owner_words: None,
                     task_id: None,
                     native_fork: None,
@@ -511,6 +516,7 @@ fn run_profiles_spawn_exact_args() {
                     &RunHostContext {
                         chat_id: Some("bot-chat".into()),
                         memory_prompt: None,
+                        desktop_prompt: None,
                         owner_words: None,
                         task_id: None,
                         native_fork: None,
@@ -543,6 +549,7 @@ fn run_profiles_spawn_exact_args() {
     let empty = RunHostContext {
         chat_id: Some("bot-chat".into()),
         memory_prompt: None,
+        desktop_prompt: None,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -771,6 +778,7 @@ fn subagents_with_file_tools_can_request_permission() {
         let host = RunHostContext {
             chat_id: Some("child-chat".into()),
             memory_prompt: None,
+            desktop_prompt: None,
             owner_words: None,
             task_id: None,
             native_fork: None,
@@ -889,7 +897,7 @@ async fn a_run_starts_after_its_support_files_were_deleted() {
         .map(|e| e.unwrap().path())
         .collect();
     staged.sort();
-    assert_eq!(staged.len(), 5, "{staged:?}");
+    assert_eq!(staged.len(), 6, "{staged:?}");
     // Emptied as dirhelper does: the folder stays, the files go.
     for file in &staged {
         std::fs::remove_file(file).unwrap();
@@ -2988,6 +2996,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
     let host = RunHostContext {
         chat_id: Some("bot-chat".into()),
         memory_prompt: None,
+        desktop_prompt: None,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -3162,4 +3171,187 @@ fn starts(dir: &std::path::Path) -> usize {
         .unwrap_or_default()
         .lines()
         .count()
+}
+
+/// Computer Use v1 (Milestone M2b): `cypher-desktop-tools.ts`, `CYPHER_DESKTOP_CONTROL`,
+/// and `<computer_use>` system prompt guidance are injected ONLY for normal interactive
+/// local Root runs with a chat_id and `desktop_prompt` — NEVER for disabled, one-shot,
+/// chat-less, bot, child subagent, or memory-pass runs.
+#[test]
+fn desktop_control_injection_gating_on_pi_harness() {
+    use cypher_harness::{
+        BotRunEnv, ChildRunEnv, DESKTOP_CONTROL_PROMPT, MemoryRunEnv, RunProfile,
+    };
+    use cypher_proto::BotOrigin;
+
+    let harness = harness();
+    let prompt = std::env::temp_dir().join("cypher-cu-prompt.md");
+
+    let has_desktop_ext = |cmd: &tokio::process::Command| {
+        args_of(cmd)
+            .windows(2)
+            .any(|pair| pair[0] == "-e" && pair[1].ends_with("cypher-desktop-tools.ts"))
+    };
+
+    // 1. Normal local interactive root run with desktop_prompt enabled -> injects extension, env, prompt.
+    let local_desktop = RunHostContext {
+        chat_id: Some("chat-local".into()),
+        desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+        ..Default::default()
+    };
+    assert!(local_desktop.desktop_control_enabled());
+    assert_eq!(
+        local_desktop.appended_prompt(),
+        Some(("computer-use".into(), DESKTOP_CONTROL_PROMPT.into()))
+    );
+    let with_mem_and_owner = RunHostContext {
+        chat_id: Some("chat-local".into()),
+        memory_prompt: Some("<memory>…</memory>".into()),
+        desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+        ..Default::default()
+    };
+    let (name, combined) = with_mem_and_owner
+        .appended_prompt_with_owner(Some("Be concise."))
+        .expect("combined prompt");
+    assert_eq!(name, "memory");
+    assert_eq!(
+        combined,
+        format!("Be concise.\n\n<memory>…</memory>\n\n{DESKTOP_CONTROL_PROMPT}")
+    );
+
+    let cmd = harness
+        .spawn_command(None, &local_desktop, Some(&prompt))
+        .expect("command builds");
+    assert!(has_desktop_ext(&cmd), "{:?}", args_of(&cmd));
+    assert_eq!(
+        env_of(&cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("1".into()))
+    );
+    assert!(args_of(&cmd).iter().any(|a| a == "--append-system-prompt"));
+    let ext_path = args_of(&cmd)
+        .windows(2)
+        .find(|pair| pair[0] == "-e" && pair[1].ends_with("cypher-desktop-tools.ts"))
+        .map(|pair| pair[1].clone())
+        .unwrap();
+    let source = std::fs::read_to_string(&ext_path).expect("desktop-tools staged");
+    for tool in [
+        "desktop_windows",
+        "desktop_inspect_ui",
+        "desktop_screenshot",
+        "desktop_act",
+    ] {
+        assert!(
+            source.contains(&format!("name: \"{tool}\"")),
+            "staged cypher-desktop-tools.ts registers {tool}"
+        );
+    }
+
+    // 2. Every ineligible context must omit the extension, clear the env var, and omit `<computer_use>`.
+    let blocked_cases: Vec<(&str, RunHostContext)> = vec![
+        (
+            "setting off",
+            RunHostContext {
+                chat_id: Some("chat-off".into()),
+                desktop_prompt: None,
+                ..Default::default()
+            },
+        ),
+        (
+            "one_shot",
+            RunHostContext {
+                chat_id: Some("chat-oneshot".into()),
+                one_shot: true,
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "no chat_id",
+            RunHostContext {
+                chat_id: None,
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "empty chat_id",
+            RunHostContext {
+                chat_id: Some("  ".into()),
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "bot routine",
+            RunHostContext {
+                chat_id: Some("chat-bot".into()),
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Bot(BotRunEnv {
+                    bot_id: "bot-1".into(),
+                    bot_name: None,
+                    origin: BotOrigin::Routine,
+                    tools: vec!["list_projects".into()],
+                    system_prompt: "Routine.".into(),
+                    workspace_roots: Vec::new(),
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            "child subagent",
+            RunHostContext {
+                chat_id: Some("chat-child".into()),
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Child(ChildRunEnv {
+                    system_prompt: "Subagent.".into(),
+                    tools: vec!["read".into()],
+                    model: None,
+                    thinking: None,
+                    channel_root: None,
+                    run_id: "run-1".into(),
+                    agent: "reviewer".into(),
+                    child_index: 0,
+                    read_only: false,
+                }),
+                ..Default::default()
+            },
+        ),
+        (
+            "memory pass",
+            RunHostContext {
+                chat_id: Some("chat-mem".into()),
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Memory(MemoryRunEnv {
+                    tools: vec!["memory".into()],
+                    system_prompt: "Consolidate.".into(),
+                }),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    for (label, ctx) in &blocked_cases {
+        assert!(
+            !ctx.desktop_control_enabled(),
+            "{label}: desktop_control_enabled must be false"
+        );
+        if let Some((_, text)) = ctx.appended_prompt() {
+            assert!(
+                !text.contains("<computer_use>"),
+                "{label}: appended_prompt must not leak <computer_use>"
+            );
+        }
+        let cmd = harness
+            .spawn_command(None, ctx, Some(&prompt))
+            .expect("command builds");
+        assert!(
+            !has_desktop_ext(&cmd),
+            "{label}: must not load cypher-desktop-tools.ts"
+        );
+        assert_eq!(
+            env_of(&cmd, "CYPHER_DESKTOP_CONTROL"),
+            Some(None),
+            "{label}: must clear CYPHER_DESKTOP_CONTROL"
+        );
+    }
 }

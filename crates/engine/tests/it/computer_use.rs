@@ -2015,3 +2015,728 @@ async fn keyboard_actions_blocked_when_self_or_blocked_app_is_frontmost_and_esc_
 
     core.shutdown().await;
 }
+
+/// Milestone M2b: `DesktopController::is_active()` and `RunHostContext` injection gating
+/// across `Pi`, `ClaudeCode`, and `Antigravity` harnesses and every run kind.
+#[tokio::test]
+async fn desktop_controller_is_active_and_injection_gating_across_all_three_harnesses() {
+    use cypher_harness::{DESKTOP_CONTROL_PROMPT, Harness, RunHostContext};
+    use cypher_proto::{
+        BotChat, BotOrigin, BotThread, ChatStartedBy, ChildAgentProfile, MemoryChat, MemoryScope,
+        SubagentRunMode,
+    };
+
+    type Captured = Arc<Mutex<Vec<(HarnessId, String, RunHostContext)>>>;
+
+    let build_core = |dir: &std::path::Path,
+                      mock: Arc<MockDesktopBackend>,
+                      local_desktop_mode: bool|
+     -> (Arc<EngineCore>, Captured) {
+        let captured: Captured = Arc::default();
+        let reg = HarnessRegistry::new();
+        for (id, label) in [
+            (HarnessId::Pi, "Pi"),
+            (HarnessId::ClaudeCode, "Claude"),
+            (HarnessId::Antigravity, "Antigravity"),
+        ] {
+            let sink = Arc::clone(&captured);
+            let h = TestHarness::new(id, label, move |req, controls| {
+                let chat_id = controls.host.chat_id.clone().unwrap_or_default();
+                sink.lock().unwrap().push((id, chat_id, controls.host));
+                support::reply(id, &req, "sess-cu", "ok")
+            });
+            reg.register(Arc::new(h) as Arc<dyn Harness>);
+        }
+        let core = EngineCore::assemble_with_desktop(
+            dir,
+            Arc::new(reg),
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::headless()
+                .with_local_desktop_mode(local_desktop_mode)
+                .with_backend(mock)
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap();
+        (Arc::new(core), captured)
+    };
+
+    let run_once = |core: Arc<EngineCore>,
+                    captured: Captured,
+                    chat_id: &'static str,
+                    harness: HarnessId| async move {
+        let before = captured.lock().unwrap().len();
+        core.sessions
+            .dispatch(
+                chat_id,
+                harness,
+                RunRequest {
+                    prompt: format!("hi-{chat_id}"),
+                    cwd: "/tmp/cu-m2b".into(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    model: Some("test-model".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    harness: Some(harness),
+                    resume: None,
+                    auto_approve: false,
+                    attachments: vec![],
+                    pending_attachments: vec![],
+                    worktree: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        wait_for(
+            || captured.lock().unwrap().len() > before && !core.sessions.has_run(chat_id),
+            "dispatched test turn completes",
+        )
+        .await;
+        captured.lock().unwrap().last().cloned().unwrap()
+    };
+
+    // 1. Headless host (`local_desktop_mode = false`): NEVER active even with setting ON.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = build_mock_backend();
+        let (core, captured) = build_core(dir.path(), mock, false);
+        let client = memory_client(core.rpc_service());
+        client
+            .set_computer_use_settings(&ComputerUseSettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!core.desktop.is_active());
+        for (chat_id, h) in [
+            ("headless-pi", HarnessId::Pi),
+            ("headless-claude", HarnessId::ClaudeCode),
+            ("headless-agy", HarnessId::Antigravity),
+        ] {
+            create_chat(&core, chat_id, chat_id, SandboxLevel::WorkspaceWrite);
+            if h == HarnessId::ClaudeCode {
+                core.workspace
+                    .set_chat_runtime(chat_id, "claude-sdk")
+                    .unwrap();
+            }
+            let (_, _, host) = run_once(Arc::clone(&core), Arc::clone(&captured), chat_id, h).await;
+            assert!(!host.desktop_control_enabled(), "headless {h:?}");
+            assert!(host.desktop_prompt.is_none(), "headless {h:?}");
+        }
+        core.shutdown().await;
+    }
+
+    // 2. Local desktop host with macOS unsupported -> NOT active.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = build_mock_backend();
+        mock.set_tcc_status(TccStatus {
+            accessibility: true,
+            screen_recording: true,
+            macos_supported: false,
+        });
+        let (core, captured) = build_core(dir.path(), mock, true);
+        let client = memory_client(core.rpc_service());
+        client
+            .set_computer_use_settings(&ComputerUseSettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(!core.desktop.is_active());
+        create_chat(
+            &core,
+            "old-macos",
+            "Old macOS",
+            SandboxLevel::WorkspaceWrite,
+        );
+        let (_, _, host) = run_once(
+            Arc::clone(&core),
+            Arc::clone(&captured),
+            "old-macos",
+            HarnessId::Pi,
+        )
+        .await;
+        assert!(host.desktop_prompt.is_none());
+        core.shutdown().await;
+    }
+
+    // 3. Local desktop host: setting OFF -> inactive; setting ON -> active ONLY for normal
+    //    local interactive chats across Pi, ClaudeCode, and Antigravity.
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (core, captured) = build_core(dir.path(), mock, true);
+    let client = memory_client(core.rpc_service());
+    assert!(!core.desktop.is_active(), "default setting is off");
+
+    create_chat(
+        &core,
+        "local-off",
+        "Local Off",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let (_, _, off_host) = run_once(
+        Arc::clone(&core),
+        Arc::clone(&captured),
+        "local-off",
+        HarnessId::Pi,
+    )
+    .await;
+    assert!(off_host.desktop_prompt.is_none());
+
+    // Turn Computer Use ON in Settings.
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(core.desktop.is_active());
+
+    // Normal local interactive chats on ALL 3 harnesses get desktop_prompt & enabled=true.
+    for (chat_id, h) in [
+        ("local-pi", HarnessId::Pi),
+        ("local-claude", HarnessId::ClaudeCode),
+        ("local-agy", HarnessId::Antigravity),
+    ] {
+        create_chat(&core, chat_id, chat_id, SandboxLevel::WorkspaceWrite);
+        if h == HarnessId::ClaudeCode {
+            core.workspace
+                .set_chat_runtime(chat_id, "claude-sdk")
+                .unwrap();
+        }
+        let (got_h, got_chat, host) =
+            run_once(Arc::clone(&core), Arc::clone(&captured), chat_id, h).await;
+        assert_eq!(got_h, h);
+        assert_eq!(got_chat, chat_id);
+        assert!(
+            host.desktop_control_enabled(),
+            "normal local interactive chat on {h:?} must enable desktop control"
+        );
+        assert_eq!(
+            host.desktop_prompt.as_deref(),
+            Some(DESKTOP_CONTROL_PROMPT),
+            "normal local interactive chat on {h:?} must receive DESKTOP_CONTROL_PROMPT"
+        );
+    }
+
+    // Remote-hosted chat row (`device_id != core.device_id`) -> NO desktop tools.
+    core.workspace
+        .create_chat(
+            "remote-hosted",
+            None,
+            Some("other-mac"),
+            Some(ChatConfig {
+                harness: HarnessId::Pi,
+                model: Some("test-model".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+            }),
+            Some("/tmp/cu-m2b".into()),
+        )
+        .unwrap();
+    let (_, _, remote_host) = run_once(
+        Arc::clone(&core),
+        Arc::clone(&captured),
+        "remote-hosted",
+        HarnessId::Pi,
+    )
+    .await;
+    assert!(remote_host.desktop_prompt.is_none());
+
+    // Workspace bot chats: main owner thread, routine thread, project routine session
+    // (`BotThread::RoutineSession`, which runs with `RunProfile::Root`), and peer thread -> ALL excluded.
+    let base_chat = core.workspace.chat("local-pi").unwrap().unwrap();
+    for (chat_id, bot_chat) in [
+        (
+            "bot-owner",
+            BotChat {
+                bot_id: "bot-1".into(),
+                origin: BotOrigin::Owner,
+                thread: BotThread::Main,
+            },
+        ),
+        (
+            "bot-routine",
+            BotChat {
+                bot_id: "bot-1".into(),
+                origin: BotOrigin::Routine,
+                thread: BotThread::Main,
+            },
+        ),
+        (
+            "bot-project-routine",
+            BotChat {
+                bot_id: "bot-1".into(),
+                origin: BotOrigin::Routine,
+                thread: BotThread::RoutineSession {
+                    routine_id: "r1".into(),
+                },
+            },
+        ),
+        (
+            "bot-peer",
+            BotChat {
+                bot_id: "bot-1".into(),
+                origin: BotOrigin::Peer,
+                thread: BotThread::Main,
+            },
+        ),
+    ] {
+        let mut row = base_chat.clone();
+        row.id = chat_id.into();
+        row.bot = Some(bot_chat);
+        row.runtime = Some("claude-sdk".into());
+        core.workspace.import_chat_row(&row).unwrap();
+        let (_, _, host) = run_once(
+            Arc::clone(&core),
+            Arc::clone(&captured),
+            chat_id,
+            HarnessId::ClaudeCode,
+        )
+        .await;
+        assert!(
+            host.desktop_prompt.is_none(),
+            "{chat_id} must not receive desktop tools"
+        );
+    }
+
+    // Child subagent chat -> excluded.
+    let child_outcome = core
+        .workspace
+        .create_child_chat(
+            &base_chat,
+            "parent-run-1",
+            "reviewer",
+            "audit",
+            SubagentRunMode::Async,
+            None,
+            ChildAgentProfile {
+                system_prompt: "Review.".into(),
+                tools: vec!["read".into()],
+                model: None,
+                thinking: None,
+                read_only: true,
+            },
+            "Child",
+            Some("/tmp/cu-m2b".into()),
+        )
+        .unwrap();
+    let child_id = match child_outcome {
+        cypher_engine::ChildChatOutcome::Created(id)
+        | cypher_engine::ChildChatOutcome::Existing(id) => id,
+    };
+    let child_id_leaked: &'static str = Box::leak(child_id.into_boxed_str());
+    let (_, _, child_host) = run_once(
+        Arc::clone(&core),
+        Arc::clone(&captured),
+        child_id_leaked,
+        HarnessId::Antigravity,
+    )
+    .await;
+    assert!(child_host.desktop_prompt.is_none());
+
+    // Memory consolidation pass chat -> excluded.
+    {
+        let mut mem_row = base_chat.clone();
+        mem_row.id = "memory-pass-chat".into();
+        mem_row.memory = Some(MemoryChat {
+            store_id: "store-1".into(),
+            scope: MemoryScope::You,
+            pass_id: "pass-1".into(),
+            topic: None,
+        });
+        core.workspace.import_chat_row(&mem_row).unwrap();
+        let (_, _, mem_host) = run_once(
+            Arc::clone(&core),
+            Arc::clone(&captured),
+            "memory-pass-chat",
+            HarnessId::Pi,
+        )
+        .await;
+        assert!(mem_host.desktop_prompt.is_none());
+    }
+
+    // Workspace-started session (`started_by.is_some()`) -> excluded.
+    create_chat(
+        &core,
+        "ws-started",
+        "Workspace Started",
+        SandboxLevel::WorkspaceWrite,
+    );
+    core.workspace
+        .set_chat_started_by(
+            "ws-started",
+            &ChatStartedBy {
+                bot_id: "bot-1".into(),
+                work_id: Some("work-1".into()),
+            },
+        )
+        .unwrap();
+    let (_, _, ws_host) = run_once(
+        Arc::clone(&core),
+        Arc::clone(&captured),
+        "ws-started",
+        HarnessId::Pi,
+    )
+    .await;
+    assert!(ws_host.desktop_prompt.is_none());
+
+    // Ephemeral side chat -> excluded.
+    create_chat(
+        &core,
+        "ephemeral-side",
+        "Side Chat",
+        SandboxLevel::WorkspaceWrite,
+    );
+    core.sessions.register_ephemeral("ephemeral-side");
+    let (_, _, eph_host) = run_once(
+        Arc::clone(&core),
+        Arc::clone(&captured),
+        "ephemeral-side",
+        HarnessId::Pi,
+    )
+    .await;
+    assert!(eph_host.desktop_prompt.is_none());
+
+    // Chat with no workspace row -> excluded.
+    let (_, _, unreg_host) = run_once(
+        Arc::clone(&core),
+        Arc::clone(&captured),
+        "unregistered-chat",
+        HarnessId::Pi,
+    )
+    .await;
+    assert!(unreg_host.desktop_prompt.is_none());
+
+    core.shutdown().await;
+}
+
+/// Milestone M2b: remote-origin commands (`issued_by != local`, relayed `QueueCommand`)
+/// never receive desktop tools, and a remote steer retires a parked local desktop session
+/// so the remote turn respawns cleanly without desktop tools.
+#[tokio::test]
+async fn remote_commands_relayed_rpcs_and_parked_retirement_exclude_desktop_tools() {
+    use async_trait::async_trait;
+    use cypher_doc::{
+        CommandAuth, SessionCommandEntry, SessionCommandPayload, SessionCommandStatus,
+    };
+    use cypher_engine::CommandTrust;
+    use cypher_engine::rpc::RelayRpc;
+    use cypher_harness::{Harness, RunHostContext};
+
+    struct PairedTestTrust;
+    #[async_trait]
+    impl CommandTrust for PairedTestTrust {
+        fn sign(&self, _bytes: &[u8]) -> Option<[u8; 64]> {
+            None
+        }
+        fn is_own_signature(&self, _auth: &CommandAuth) -> bool {
+            false
+        }
+        fn is_receive_only(&self, _device_id: &str) -> bool {
+            false
+        }
+        async fn check(&self, _issued_by: &str, _auth: &CommandAuth) -> Result<(), String> {
+            Ok(())
+        }
+        fn strict(&self) -> bool {
+            false
+        }
+        fn trusts_record(&self, _signer: &str, _auth: &CommandAuth) -> bool {
+            true
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let captured: Arc<Mutex<Vec<(String, RunHostContext)>>> = Arc::default();
+    let park_tx_slot: Arc<Mutex<Option<mpsc::UnboundedSender<AgentEvent>>>> = Arc::default();
+
+    let sink = Arc::clone(&captured);
+    let slot = Arc::clone(&park_tx_slot);
+    let pi = TestHarness::new(HarnessId::Pi, "Pi", move |req, controls| {
+        let chat_id = controls.host.chat_id.clone().unwrap_or_default();
+        sink.lock().unwrap().push((chat_id.clone(), controls.host));
+        if req.prompt == "park-local-turn" {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tx.send(session_started(
+                HarnessId::Pi,
+                "test-model",
+                "/tmp/cu-m2b",
+                "sess-parked",
+                "msg-parked",
+            ))
+            .unwrap();
+            tx.send(done_with(DoneStatus::Completed, None)).unwrap();
+            // Keep `tx` alive in `slot` while watching `controls.interrupt` so the session parks Idle
+            // and exits cleanly when retired by `retire_stale_run_with_desktop`.
+            let cancel = controls.interrupt.clone();
+            let hold = tx.clone();
+            tokio::spawn(async move {
+                cancel.cancelled().await;
+                drop(hold);
+            });
+            *slot.lock().unwrap() = Some(tx);
+            Ok(support::channel_stream(rx))
+        } else {
+            support::reply(HarnessId::Pi, &req, "sess-fresh", "ok")
+        }
+    })
+    .steering();
+
+    let reg = HarnessRegistry::new();
+    reg.register(Arc::new(pi) as Arc<dyn Harness>);
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            Arc::new(reg),
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::headless()
+                .with_local_desktop_mode(true)
+                .with_backend(mock)
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    core.doc_host.set_command_trust(Arc::new(PairedTestTrust));
+    let client = memory_client(core.rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(core.desktop.is_active());
+
+    let make_req = |prompt: &str| RunRequest {
+        prompt: prompt.into(),
+        cwd: "/tmp/cu-m2b".into(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        model: Some("test-model".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        harness: Some(HarnessId::Pi),
+        resume: None,
+        auto_approve: false,
+        attachments: vec![],
+        pending_attachments: vec![],
+        worktree: None,
+    };
+
+    let create_pi_chat = |chat_id: &str, title: &str| {
+        core.workspace
+            .create_chat(
+                chat_id,
+                None,
+                Some(&core.device_id),
+                Some(ChatConfig {
+                    harness: HarnessId::Pi,
+                    model: Some("test-model".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                }),
+                Some("/tmp/cu-m2b".into()),
+            )
+            .unwrap();
+        core.workspace.rename_chat(chat_id, title).unwrap();
+    };
+
+    // 1. Relayed `QueueCommand` over `RelayRpc` on a locally hosted chat -> NO desktop tools!
+    create_pi_chat("chat-relayed", "Relayed Chat");
+    let relay_service = Arc::new(RelayRpc::new(core.rpc_service(), core.device_id.clone()));
+    let relay_client = memory_client(relay_service);
+    let _: Value = relay_client
+        .call(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-relayed",
+                "command": SessionCommandPayload::Run {
+                    request: make_req("from-relay"),
+                    message_id: "msg-relay-1".into(),
+                    agent_prompt: None,
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || {
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(c, _)| c == "chat-relayed")
+        },
+        "relayed QueueCommand drains and dispatches",
+    )
+    .await;
+    let relayed_host = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(c, _)| c == "chat-relayed")
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        !relayed_host.desktop_control_enabled() && relayed_host.desktop_prompt.is_none(),
+        "relayed QueueCommand must not inject desktop tools"
+    );
+
+    // 2. Remote-device CRDT command (`issued_by != core.device_id`) -> NO desktop tools!
+    create_pi_chat("chat-remote-cmd", "Remote Cmd");
+    let handle = core.doc_host.open("chat-remote-cmd").unwrap();
+    handle
+        .doc()
+        .queue_command(&SessionCommandEntry {
+            id: "cmd-remote-1".into(),
+            payload: SessionCommandPayload::Run {
+                request: make_req("from-ios"),
+                message_id: "msg-ios-1".into(),
+                agent_prompt: None,
+            },
+            issued_by: "remote-ios-device".into(),
+            issued_at: chrono::Utc::now().timestamp_millis(),
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            sent_at: Some(chrono::Utc::now().timestamp_millis()),
+            dismissed: false,
+            author: None,
+            forwarded_from: None,
+        })
+        .unwrap();
+    core.doc_host.drain_commands(&handle).await;
+    wait_for(
+        || {
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(c, _)| c == "chat-remote-cmd")
+        },
+        "remote CRDT command dispatches",
+    )
+    .await;
+    let remote_cmd_host = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(c, _)| c == "chat-remote-cmd")
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        remote_cmd_host.desktop_prompt.is_none(),
+        "remote-issued CRDT command must not inject desktop tools"
+    );
+
+    // 3. Local parked desktop-enabled session is retired when a remote Steer arrives,
+    //    so the remote turn respawns fresh WITHOUT desktop tools!
+    create_pi_chat("chat-park-retire", "Park Retire");
+    let _: Value = client
+        .call(
+            methods::QUEUE_COMMAND,
+            json!({
+                "chatId": "chat-park-retire",
+                "command": SessionCommandPayload::Run {
+                    request: make_req("park-local-turn"),
+                    message_id: "msg-local-park".into(),
+                    agent_prompt: None,
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || {
+            core.sessions.has_run("chat-park-retire")
+                && core
+                    .sessions
+                    .watch_sessions()
+                    .borrow()
+                    .iter()
+                    .any(|s| s.chat_id == "chat-park-retire" && s.status == SessionStatus::Idle)
+        },
+        "local turn parks Idle",
+    )
+    .await;
+    // Drop our test clone of the feed sender so only the interrupt-watching task holds it.
+    let _ = park_tx_slot.lock().unwrap().take();
+
+    let first_park_host = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(c, _)| c == "chat-park-retire")
+        .unwrap()
+        .1
+        .clone();
+    assert!(
+        first_park_host.desktop_control_enabled(),
+        "initial local turn must have desktop control enabled"
+    );
+
+    // Now send a remote Steer (`issued_by: "remote-ios-device"`) to the parked local chat.
+    let park_handle = core.doc_host.open("chat-park-retire").unwrap();
+    park_handle
+        .doc()
+        .queue_command(&SessionCommandEntry {
+            id: "cmd-remote-steer-1".into(),
+            payload: SessionCommandPayload::Steer {
+                prompt: "remote-followup".into(),
+                message_id: Some("msg-remote-steer".into()),
+                agent_prompt: None,
+            },
+            issued_by: "remote-ios-device".into(),
+            issued_at: chrono::Utc::now().timestamp_millis(),
+            based_on: None,
+            expires_at: None,
+            status: SessionCommandStatus::Pending,
+            resolution: None,
+            sent_at: Some(chrono::Utc::now().timestamp_millis()),
+            dismissed: false,
+            author: None,
+            forwarded_from: None,
+        })
+        .unwrap();
+    core.doc_host.drain_commands(&park_handle).await;
+    wait_for(
+        || {
+            captured
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(c, _)| c == "chat-park-retire")
+                .count()
+                >= 2
+        },
+        "remote steer retires parked desktop session and respawns without desktop tools",
+    )
+    .await;
+    let park_hosts: Vec<_> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(c, _)| c == "chat-park-retire")
+        .map(|(_, h)| h.clone())
+        .collect();
+    assert_eq!(park_hosts.len(), 2);
+    assert!(park_hosts[0].desktop_control_enabled());
+    assert!(
+        !park_hosts[1].desktop_control_enabled() && park_hosts[1].desktop_prompt.is_none(),
+        "respawned remote turn must NOT inherit parked local desktop tools"
+    );
+
+    core.shutdown().await;
+}

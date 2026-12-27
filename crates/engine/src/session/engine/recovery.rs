@@ -125,8 +125,21 @@ impl SessionsEngine {
         chat_id: &str,
         wanted: &LaunchConfig,
     ) -> Result<(), EngineError> {
+        self.retire_stale_run_with_desktop(chat_id, wanted, None)
+            .await
+    }
+
+    /// Retire a parked run when its launch settings OR Computer Use desktop
+    /// eligibility (`want_desktop`) no longer match the incoming turn.
+    pub(crate) async fn retire_stale_run_with_desktop(
+        &self,
+        chat_id: &str,
+        wanted: &LaunchConfig,
+        want_desktop: Option<bool>,
+    ) -> Result<(), EngineError> {
         let target = lock(&self.inner.runs).get(chat_id).and_then(|h| {
-            (h.launch != *wanted).then(|| {
+            let desktop_changed = want_desktop.is_some_and(|desired| h.desktop_control != desired);
+            (h.launch != *wanted || desktop_changed).then(|| {
                 (
                     h.run_id.clone(),
                     h.interrupt_token.clone(),
@@ -152,6 +165,7 @@ impl SessionsEngine {
             to = ?wanted.model,
             from_level = ?launched.sandbox,
             to_level = ?wanted.sandbox,
+            want_desktop = ?want_desktop,
             "launch settings changed; ending parked session so the next turn respawns"
         );
         // Harness token only: flipping the engine cancel watch would stamp
@@ -173,6 +187,25 @@ impl SessionsEngine {
         }
         tracing::warn!(chat = %chat_id, "parked session ignored clean end; interrupting");
         self.interrupt(chat_id).await.map(drop)
+    }
+
+    /// Retire a parked run when ONLY its Computer Use desktop eligibility changed
+    /// (e.g. a remote steer arriving for a locally parked desktop-enabled session
+    /// with no workspace `LaunchConfig` change).
+    pub(crate) async fn retire_stale_desktop_run(
+        &self,
+        chat_id: &str,
+        want_desktop: bool,
+    ) -> Result<(), EngineError> {
+        let launch = lock(&self.inner.runs)
+            .get(chat_id)
+            .filter(|h| h.desktop_control != want_desktop)
+            .map(|h| h.launch.clone());
+        if let Some(launch) = launch {
+            self.retire_stale_run_with_desktop(chat_id, &launch, Some(want_desktop))
+                .await?;
+        }
+        Ok(())
     }
 }
 

@@ -229,6 +229,9 @@ impl ClaudeHarness {
             .memory_prompt
             .as_ref()
             .map(|_| crate::pi::memory_tools_module(&support));
+        let desktop_tools_module = host
+            .desktop_control_enabled()
+            .then(|| crate::pi::desktop_tools_module(&support));
         let resume = request.resume.clone().filter(|id| !id.is_empty());
         // A fork needs the parent's session; without one it is a fresh start.
         let fork = host.native_fork.as_ref().filter(|_| resume.is_some());
@@ -272,6 +275,7 @@ impl ClaudeHarness {
             },
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),
+            desktop_tools_module: desktop_tools_module.map(|p| p.display().to_string()),
             // Every chat, as every Pi loads them (docs/design/commands.md §1.2).
             chat_rendering_module: Some(
                 crate::pi::chat_rendering_module(&support)

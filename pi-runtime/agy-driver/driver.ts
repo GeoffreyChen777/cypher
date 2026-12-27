@@ -32,7 +32,7 @@ import { CODEMODE_TOOL, codemodeTool } from "../tools/codemode.ts";
 import type { CodemodeApi } from "../tools/codemode.ts";
 import type { CommandReply } from "../tools/subagent.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
-import { promptAddendum } from "../tools/sdk.ts";
+import { callToolResult, promptAddendum } from "../tools/sdk.ts";
 import type { ChatModes, ModeReply } from "../claude-driver/chat-modes.ts";
 import { ClaudeChatHost, dialogUi } from "../claude-driver/claude-host.ts";
 import { ProcessGroups } from "../claude-driver/pgroups.ts";
@@ -88,6 +88,7 @@ export type StartConfig = {
   mcpServers?: Record<string, any> | null;
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
+  desktopToolsModule?: string | null;
   chatRenderingModule?: string | null;
   explainModule?: string | null;
   judgeModel?: string | null;
@@ -969,8 +970,7 @@ export class Driver {
     }
     this.trace(`tools/call ${name} handler done (isError: ${Boolean(result.isError)})`);
     this.policy!.recordResult(toolUseId, (result.details as { cypherPermissions?: any } | undefined)?.cypherPermissions);
-    const content = (result.content ?? []).filter((part) => part.type === "text" || part.type === "image");
-    return { content: content.length ? content : [{ type: "text", text: "" }], ...(result.isError ? { isError: true } : {}) };
+    return callToolResult(result);
   }
 
   /** A running Cypher call agy no longer waits for: its handler is aborted (`runningCalls`). */

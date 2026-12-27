@@ -1136,3 +1136,134 @@ fn a_one_shot_run_starts_without_persisting_its_session() {
         .unwrap();
     assert_eq!(frame["config"]["persistSession"], true);
 }
+
+/// Computer Use v1 (Milestone M2b): `ClaudeHarness` injects `desktopToolsModule`,
+/// `CYPHER_DESKTOP_CONTROL`, and `<computer_use>` prompt guidance ONLY for normal
+/// local interactive Root runs with `desktop_prompt` set.
+#[test]
+fn desktop_control_injection_gating_on_claude_harness() {
+    use cypher_harness::{
+        BotRunEnv, ChildRunEnv, DESKTOP_CONTROL_PROMPT, MemoryRunEnv, RunProfile,
+    };
+    use cypher_proto::BotOrigin;
+
+    let rig = Rig::new();
+    let req = request("hi", None);
+    let env_of = |cmd: &tokio::process::Command, key: &str| {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+    };
+
+    // Enabled local interactive root run.
+    let enabled = RunHostContext {
+        desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+        ..host("chat-local")
+    };
+    let frame = rig.harness.start_frame(&req, &enabled).unwrap();
+    let module = frame["config"]["desktopToolsModule"]
+        .as_str()
+        .expect("desktopToolsModule string");
+    assert!(module.ends_with("cypher-desktop-tools.ts"), "{module}");
+    assert!(std::path::Path::new(module).is_file(), "{module} staged");
+    assert!(
+        frame["config"]["appendSystemPrompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("<computer_use>")),
+        "{frame}"
+    );
+    let cmd = rig.harness.spawn_command(&req, &enabled).unwrap();
+    assert_eq!(
+        env_of(&cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("1".into()))
+    );
+
+    // Every ineligible run keeps `desktopToolsModule: null`, omits `<computer_use>`,
+    // and clears `CYPHER_DESKTOP_CONTROL`.
+    let blocked: Vec<(&str, RunHostContext)> = vec![
+        ("disabled", host("chat-off")),
+        (
+            "one_shot",
+            RunHostContext {
+                one_shot: true,
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..host("chat-oneshot")
+            },
+        ),
+        (
+            "no chat_id",
+            RunHostContext {
+                chat_id: None,
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "bot",
+            RunHostContext {
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Bot(BotRunEnv {
+                    bot_id: "b1".into(),
+                    bot_name: None,
+                    origin: BotOrigin::Routine,
+                    tools: vec!["list_projects".into()],
+                    system_prompt: "Routine.".into(),
+                    workspace_roots: Vec::new(),
+                }),
+                ..host("chat-bot")
+            },
+        ),
+        (
+            "child",
+            RunHostContext {
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Child(ChildRunEnv {
+                    system_prompt: "Child.".into(),
+                    tools: vec!["read".into()],
+                    model: None,
+                    thinking: None,
+                    channel_root: None,
+                    run_id: "r1".into(),
+                    agent: "reviewer".into(),
+                    child_index: 0,
+                    read_only: true,
+                }),
+                ..host("chat-child")
+            },
+        ),
+        (
+            "memory pass",
+            RunHostContext {
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Memory(MemoryRunEnv {
+                    tools: vec!["memory".into()],
+                    system_prompt: "Consolidate.".into(),
+                }),
+                ..host("chat-mem")
+            },
+        ),
+    ];
+
+    for (label, ctx) in &blocked {
+        let frame = rig.harness.start_frame(&req, ctx).unwrap();
+        assert_eq!(
+            frame["config"]["desktopToolsModule"],
+            Value::Null,
+            "{label}: desktopToolsModule must be null"
+        );
+        assert!(
+            !frame["config"]["appendSystemPrompt"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("<computer_use>"),
+            "{label}: appendSystemPrompt must not include <computer_use>"
+        );
+        let cmd = rig.harness.spawn_command(&req, ctx).unwrap();
+        assert_eq!(
+            env_of(&cmd, "CYPHER_DESKTOP_CONTROL"),
+            Some(None),
+            "{label}: must clear CYPHER_DESKTOP_CONTROL"
+        );
+    }
+}

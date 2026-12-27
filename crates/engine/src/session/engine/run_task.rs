@@ -175,6 +175,7 @@ pub(super) struct RunResumeState {
     pub(super) resume_injected: bool,
     pub(super) startup_retry: bool,
     pub(super) agent_prompt: Option<String>,
+    pub(super) remote_origin: bool,
 }
 
 /// What one run task knows about itself for the length of the run.
@@ -1605,6 +1606,7 @@ fn spawn_startup_retry(scope: &RunScope<'_>, retry: RunRequest, resume_state: Ru
                 resume_state.agent_prompt.clone(),
                 Some(message_id),
                 true,
+                resume_state.remote_origin,
             )
             .await
         {

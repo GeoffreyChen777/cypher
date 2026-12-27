@@ -48,20 +48,35 @@ export const LIMITS = Object.freeze({
 const SUBAGENT_TOOLS = new Set(["subagent", "send_message", "read_inbox", "reply_message"]);
 const GOAL_TOOLS = new Set(["goal_complete", "goal_blocked", "goal_wait"]);
 const MEMORY_TOOLS = new Set(["memory", "search_history", "read_history"]);
+const DESKTOP_TOOLS = new Set(["desktop_windows", "desktop_inspect_ui", "desktop_screenshot", "desktop_act"]);
 const WEB_SEARCH_TOOLS = new Set(["web_search", "fetch_url", "search_web", "web_fetch"]);
 const CODEMODE_TOOLS = new Set(["codemode", "tool_search"]);
 
 /**
  * Decide whether a discovered extension path should load for a session.
- * Unconstrained runs (`lockedTools === undefined`) load every extension (100% parity).
+ * Unconstrained runs (`lockedTools === undefined`) load every extension (100% parity),
+ * except `desktop-tools.ts` / `cypher-desktop-tools.ts` which is excluded when
+ * `desktopControlEnabled === false`.
  * Locked/minimal runs skip extensions whose tools cannot be offered by `lockedTools`,
  * while keeping `cypher-permissions.ts` whenever `lockedTools` is non-empty so `tool_call`
  * denials/floor enforcement stays intact.
  */
 export function shouldLoadExtensionPath(extPath, filter) {
-  if (!filter || filter.lockedTools === undefined) return true;
-  const allowed = new Set(filter.lockedTools);
+  if (!filter) return true;
   const name = basename(extPath);
+  if (
+    name === "desktop-tools.ts" ||
+    name === "desktop-tools.js" ||
+    name === "cypher-desktop-tools.ts" ||
+    name === "cypher-desktop-tools.js"
+  ) {
+    if (filter.desktopControlEnabled === false) return false;
+    if (filter.lockedTools === undefined) return true;
+    const allowed = new Set(filter.lockedTools);
+    return filter.desktopControlEnabled === true && [...DESKTOP_TOOLS].some((tool) => allowed.has(tool));
+  }
+  if (filter.lockedTools === undefined) return true;
+  const allowed = new Set(filter.lockedTools);
   const normalized = extPath.replace(/\\/g, "/");
 
   if (name === "cypher-subagents.ts" || name === "cypher-subagents.js") {
@@ -824,17 +839,30 @@ export async function createRealSessionOpener(runtimeDir) {
     const lockedTools = Array.isArray(frame.tools) ? frame.tools.map(String) : undefined;
     const noMcp = Boolean(frame.noMcp);
     const additionalExtensionPaths = Array.isArray(frame.extensions) ? frame.extensions.map(String) : [];
+    const desktopToolsModule =
+      typeof frame.desktopToolsModule === "string" && frame.desktopToolsModule.length > 0
+        ? frame.desktopToolsModule
+        : undefined;
+    if (desktopToolsModule && !additionalExtensionPaths.includes(desktopToolsModule)) {
+      additionalExtensionPaths.push(desktopToolsModule);
+    }
 
     const pgroups = new SessionProcessGroups({
       onBackgroundActivity: (active) => sessionCtx.setBackgroundActivity("bash", active),
     });
+
+    const rawEnv = frame.env && typeof frame.env === "object" ? { ...frame.env } : undefined;
+    const envWithDesktop =
+      desktopToolsModule && lockedTools === undefined
+        ? { ...(rawEnv ?? {}), ...(rawEnv?.CYPHER_DESKTOP_CONTROL === undefined ? { CYPHER_DESKTOP_CONTROL: "1" } : {}) }
+        : rawEnv;
 
     const sessionCtx = createSessionContext({
       sessionKey: frame.sessionKey,
       cwd,
       agentDir,
       packageDir,
-      env: frame.env && typeof frame.env === "object" ? frame.env : undefined,
+      env: envWithDesktop,
       hasToolAllowlist: lockedTools !== undefined,
       lockedTools,
       mcpEnabled: !noMcp,
@@ -846,6 +874,7 @@ export async function createRealSessionOpener(runtimeDir) {
     const extensionFilter = {
       lockedTools,
       memoryEnabled: sessionCtx.memoryEnabled,
+      desktopControlEnabled: sessionCtx.desktopControlEnabled,
     };
     const disabledBuiltinExtensions = disabledBuiltinsForSession(noMcp, lockedTools);
     const appendSystemPromptPaths = Array.isArray(frame.appendSystemPrompt) ? frame.appendSystemPrompt.map(String) : undefined;

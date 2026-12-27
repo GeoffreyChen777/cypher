@@ -123,6 +123,7 @@ stage_runtime() {
   # The workspace tools the engine embeds (crates/harness/src/pi).
   run "$NODE" --test crates/harness/src/pi/bot-tools.test.mjs
   run "$NODE" --test crates/harness/src/pi/memory.test.mjs
+  run "$NODE" --test crates/harness/src/pi/desktop-tools.test.mjs
 }
 
 stage_workflows() {

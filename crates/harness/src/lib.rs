@@ -106,7 +106,27 @@ pub struct RunHostContext {
     /// in `claude --resume`; docs/design/runtimes.md §15.12). Other harnesses
     /// ignore it.
     pub one_shot: bool,
+    /// Computer Use v1 system prompt guidance (`<computer_use>…</computer_use>`),
+    /// set ONLY when the host Engine has local macOS desktop control active
+    /// (`DesktopController::is_active()`) and the run is a normal local
+    /// interactive session (NEVER for remote/headless/one-shot/title/toolless/
+    /// routine-restricted runs or when Computer Use is off in Settings).
+    /// `Some` also enables `desktopToolsModule` / `CYPHER_DESKTOP_CONTROL` on
+    /// Pi, Claude, and Antigravity (additionally guarded by
+    /// [`Self::desktop_control_enabled`]).
+    pub desktop_prompt: Option<String>,
 }
+
+/// Concise system prompt guidance appended ONLY when local desktop control is
+/// active for a normal interactive session (mirrors `desktop-tools.ts`).
+pub const DESKTOP_CONTROL_PROMPT: &str = "<computer_use>
+Local macOS desktop control is active for this session (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
+- Start by inspecting state: call `desktop_windows` and `desktop_inspect_ui` to discover visible windows and ephemeral AX element refs (`e1..e150`) before resorting to blind coordinate clicks.
+- Prefer semantic AX actions (`ax_press`, `ax_set_value`) over raw pointer coordinates whenever an element has an AX ref; re-inspect if a ref becomes stale after UI changes or focus switches.
+- Use `desktop_screenshot` when visual context is needed, and pass `region` (global logical screen points) to zoom into dense or small UI areas at native Retina clarity before the 1280px cap.
+- Batch related sequential steps in one `desktop_act` call (up to 8 actions per call) when predictable; pass `coordinateSpace: \"image\"` when supplying pixel coordinates read directly from the latest screenshot.
+- Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+</computer_use>";
 
 /// Where a native Claude fork starts (§9): `resume_session_at` is the CC
 /// uuid of the last assistant entry kept (`None`: the whole session).
@@ -116,8 +136,23 @@ pub struct NativeFork {
 }
 
 impl RunHostContext {
+    /// Whether this run is eligible to receive Computer Use v1 desktop tools
+    /// and system prompt guidance: requires `desktop_prompt` set by the host
+    /// Engine, a non-empty `chat_id`, a normal interactive root profile
+    /// (`RunProfile::Root`), and `!one_shot`.
+    pub fn desktop_control_enabled(&self) -> bool {
+        self.desktop_prompt.is_some()
+            && !self.one_shot
+            && matches!(self.profile, RunProfile::Root)
+            && self
+                .chat_id
+                .as_deref()
+                .is_some_and(|id| !id.trim().is_empty())
+    }
+
     /// Everything the run appends to its system prompt, with a name for the
-    /// temp file: the profile's prompt, then the memory section.
+    /// temp file: the profile's prompt, then the memory section, then Computer
+    /// Use guidance when active.
     pub fn appended_prompt(&self) -> Option<(String, String)> {
         self.appended_prompt_with_owner(None)
     }
@@ -135,18 +170,27 @@ impl RunHostContext {
             .memory_prompt
             .as_deref()
             .filter(|prompt| !prompt.trim().is_empty());
+        let desktop = self
+            .desktop_control_enabled()
+            .then_some(self.desktop_prompt.as_deref())
+            .flatten()
+            .filter(|prompt| !prompt.trim().is_empty());
         let own = match profile {
             Some((_, prompt)) => Some(prompt),
             None => owner.filter(|prompt| !prompt.trim().is_empty()),
         };
-        let name = profile.map_or("memory", |(name, _)| name).to_string();
-        let prompt = match (own, memory) {
-            (None, None) => return None,
-            (Some(profile), None) => profile.to_string(),
-            (None, Some(memory)) => memory.to_string(),
-            (Some(profile), Some(memory)) => format!("{profile}\n\n{memory}"),
-        };
-        Some((name, prompt))
+        let name = match profile {
+            Some((name, _)) => name,
+            None if memory.is_some() => "memory",
+            None if desktop.is_some() => "computer-use",
+            None => "memory",
+        }
+        .to_string();
+        let parts: Vec<&str> = [own, memory, desktop].into_iter().flatten().collect();
+        if parts.is_empty() {
+            return None;
+        }
+        Some((name, parts.join("\n\n")))
     }
 }
 

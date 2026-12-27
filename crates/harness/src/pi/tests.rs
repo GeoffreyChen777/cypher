@@ -1037,3 +1037,86 @@ fn a_child_profile_with_no_tools_runs_the_whole_set_on_every_runtime() {
         )
     );
 }
+
+#[test]
+fn worker_open_spec_gates_desktop_tools_extension_and_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = PiHarness::new(dir.path().join("sessions"))
+        .with_support_dir(dir.path().join("support"))
+        .with_runtime_environment(dir.path().join("agent"), dir.path().join("pkg"));
+    let cwd = dir.path().display().to_string();
+
+    // Enabled local interactive Root run includes cypher-desktop-tools.ts + CYPHER_DESKTOP_CONTROL=1.
+    let enabled = crate::RunHostContext {
+        chat_id: Some("chat-local".into()),
+        desktop_prompt: Some(crate::DESKTOP_CONTROL_PROMPT.into()),
+        ..Default::default()
+    };
+    let spec = harness
+        .worker_open_spec(
+            &cwd,
+            &enabled,
+            Some(crate::DESKTOP_CONTROL_PROMPT.into()),
+            spawn::Launch::default(),
+        )
+        .expect("worker_open_spec");
+    assert!(
+        spec.extensions
+            .iter()
+            .any(|p| p.ends_with("cypher-desktop-tools.ts")),
+        "{:?}",
+        spec.extensions
+    );
+    assert_eq!(
+        spec.env.get("CYPHER_DESKTOP_CONTROL").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        spec.append_system_prompt_text.as_deref(),
+        Some(crate::DESKTOP_CONTROL_PROMPT)
+    );
+
+    // Disabled / one-shot / bot / child runs exclude cypher-desktop-tools.ts and omit the env key.
+    for host in [
+        crate::RunHostContext {
+            chat_id: Some("chat-off".into()),
+            ..Default::default()
+        },
+        crate::RunHostContext {
+            chat_id: Some("chat-oneshot".into()),
+            one_shot: true,
+            desktop_prompt: Some(crate::DESKTOP_CONTROL_PROMPT.into()),
+            ..Default::default()
+        },
+        crate::RunHostContext {
+            chat_id: Some("chat-bot".into()),
+            desktop_prompt: Some(crate::DESKTOP_CONTROL_PROMPT.into()),
+            profile: RunProfile::Bot(crate::BotRunEnv {
+                bot_id: "b1".into(),
+                bot_name: None,
+                origin: cypher_proto::BotOrigin::Routine,
+                tools: vec!["list_projects".into()],
+                system_prompt: "Routine.".into(),
+                workspace_roots: Vec::new(),
+            }),
+            ..Default::default()
+        },
+    ] {
+        let spec = harness
+            .worker_open_spec(&cwd, &host, None, spawn::Launch::default())
+            .expect("worker_open_spec");
+        assert!(
+            !spec
+                .extensions
+                .iter()
+                .any(|p| p.ends_with("cypher-desktop-tools.ts")),
+            "{:?}",
+            spec.extensions
+        );
+        assert!(
+            !spec.env.contains_key("CYPHER_DESKTOP_CONTROL"),
+            "{:?}",
+            spec.env
+        );
+    }
+}

@@ -74,6 +74,7 @@ export type StartConfig = {
   mcpServers?: Record<string, unknown> | null;
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
+  desktopToolsModule?: string | null;
   /** The app-shipped prompt files the engine loads into every Pi with `-e` (crates/harness/src/pi/chat-rendering.ts,
    *  explain.ts; docs/design/commands.md §1.2): the chat-rendering block and `/explain`. Absent (an older engine): none. */
   chatRenderingModule?: string | null;

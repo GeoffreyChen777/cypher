@@ -466,6 +466,11 @@ impl AgyHarness {
                     .display()
                     .to_string()
             }),
+            desktop_tools_module: host.desktop_control_enabled().then(|| {
+                crate::pi::desktop_tools_module(&support)
+                    .display()
+                    .to_string()
+            }),
             chat_rendering_module: Some(
                 crate::pi::chat_rendering_module(&support)
                     .display()

@@ -202,6 +202,9 @@ struct DocHostInner {
     /// Tracks every spawned worker so `shutdown_workers` can await them.
     tasks: TaskTracker,
     handles: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
+    /// Command ids queued via `RelayRpc` (remote device driving this host over
+    /// `DeviceRoom` relay) so `execute` withholds local desktop control tools.
+    relayed_commands: Mutex<HashSet<String>>,
     /// Command ids between the durable processed-ledger claim and their
     /// outcome write. A pending command in the ledger but not in this set
     /// after a restart is a dead attempt from the mark/execute crash window.
@@ -600,6 +603,7 @@ impl DocHost {
                 tasks: TaskTracker::new(),
                 handles: Mutex::new(HashMap::new()),
                 executing: Mutex::new(HashSet::new()),
+                relayed_commands: Mutex::new(HashSet::new()),
                 attachment_wakes: Mutex::new(HashSet::new()),
                 held: Mutex::new(HashSet::new()),
                 moved_cwds: Mutex::new(HashMap::new()),

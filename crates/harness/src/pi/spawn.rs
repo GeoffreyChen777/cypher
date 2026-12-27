@@ -69,6 +69,9 @@ const ENV_CYPHER_BOT_WORKSPACE_ROOTS: &str = "CYPHER_BOT_WORKSPACE_ROOTS";
 /// registers its tools only when this is set (the engine gave the run
 /// memory).
 const ENV_CYPHER_MEMORY: &str = "CYPHER_MEMORY";
+/// The Computer Use v1 desktop tools extension (`desktop-tools.ts`), loaded
+/// ONLY into normal local interactive macOS desktop runs when active.
+const ENV_CYPHER_DESKTOP_CONTROL: &str = "CYPHER_DESKTOP_CONTROL";
 /// A new topic's chat grants, imported once by the permission extension
 /// (pi-runtime/policy/grants.ts `importSeed`).
 const ENV_PERMISSION_SEED: &str = "CYPHER_PERMISSION_SEED";
@@ -173,9 +176,10 @@ pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 11] = [
+const PROFILE_ENV: [&str; 12] = [
     ENV_ACCESS,
     ENV_CYPHER_MEMORY,
+    ENV_CYPHER_DESKTOP_CONTROL,
     ENV_PERMISSION_SEED,
     ENV_ROLE,
     ENV_CHANNEL_ROOT,
@@ -208,6 +212,11 @@ fn profile_launch(
     let mut env = Vec::new();
     if memory {
         env.push((ENV_CYPHER_MEMORY, "1".to_string()));
+    }
+    if host.desktop_control_enabled() {
+        args.push("-e".into());
+        args.push(support.join(support::DESKTOP_TOOLS).display().to_string());
+        env.push((ENV_CYPHER_DESKTOP_CONTROL, "1".to_string()));
     }
     if let Some(seed) = host
         .permission_seed
@@ -367,6 +376,11 @@ pub(crate) fn explain_module(support: &Path) -> PathBuf {
 /// The memory tools file (`memory.ts`) as written for Pi's `--extension`.
 pub(crate) fn memory_tools_module(support: &Path) -> PathBuf {
     support.join(support::MEMORY)
+}
+
+/// The Computer Use v1 desktop tools file (`desktop-tools.ts`) in a checked support folder.
+pub(crate) fn desktop_tools_module(support: &Path) -> PathBuf {
+    support.join(support::DESKTOP_TOOLS)
 }
 
 /// The wire name of a sandbox level (`SandboxLevel`'s serde form).
@@ -702,6 +716,9 @@ impl PiHarness {
         ];
         if matches!(host.profile, RunProfile::Bot(_)) {
             extensions.push(support.join(support::BOT_TOOLS).display().to_string());
+        }
+        if host.desktop_control_enabled() {
+            extensions.push(support.join(support::DESKTOP_TOOLS).display().to_string());
         }
         let profile = profile_launch(host, None, &support);
         let (tools, no_mcp) = if let Some(locked) = locked_tools(&host.profile) {

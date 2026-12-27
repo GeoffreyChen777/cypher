@@ -386,13 +386,20 @@ impl DesktopController {
 
     /// Attach `SessionsEngine` and `WorkspaceHost` so the controller can query
     /// `SandboxLevel`, emit `InputRequested` approvals, interrupt on physical `Esc`,
-    /// and auto-release on turn completion/error/interrupt.
+    /// auto-release on turn completion/error/interrupt, and report active status for
+    /// per-run desktop tool injection.
     pub fn attach_runtime(&self, sessions: SessionsEngine, workspace: WorkspaceHost) {
-        let weak = Arc::downgrade(&self.inner);
+        let weak_release = Arc::downgrade(&self.inner);
         sessions.set_desktop_release_hook(Arc::new(move |chat_id, reason| {
-            if let Some(inner) = weak.upgrade() {
+            if let Some(inner) = weak_release.upgrade() {
                 inner.release_lock(Some(chat_id), reason, false);
             }
+        }));
+        let weak_active = Arc::downgrade(&self.inner);
+        sessions.set_desktop_active_hook(Arc::new(move || {
+            weak_active
+                .upgrade()
+                .is_some_and(|inner| inner.resolve_eligible_context().is_ok())
         }));
         *lock(&self.inner.runtime) = Some(RuntimeLinks {
             sessions,
@@ -565,6 +572,12 @@ impl DesktopController {
     /// macOS 14+ is supported, and `settings.enabled` is `true`.
     pub fn ensure_eligible(&self) -> Result<(), DesktopToolError> {
         self.inner.resolve_eligible_context().map(|_| ())
+    }
+
+    /// True ONLY when local desktop control is active on this host (headed local
+    /// desktop mode, macOS 14+ supported, and `ComputerUseSettings::enabled` is true).
+    pub fn is_active(&self) -> bool {
+        self.ensure_eligible().is_ok()
     }
 
     /// Open a macOS System Settings privacy pane on the local desktop host.
@@ -799,6 +812,7 @@ impl DesktopController {
         lock(&self.inner.approvals).clear();
         if let Some(links) = lock(&self.inner.runtime).take() {
             links.sessions.clear_desktop_release_hook();
+            links.sessions.clear_desktop_active_hook();
         }
         sweep_stale_scratch(&self.inner.scratch_root);
     }

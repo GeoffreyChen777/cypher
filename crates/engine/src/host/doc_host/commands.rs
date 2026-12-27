@@ -159,6 +159,8 @@ impl DocHost {
                 None => agent_prompt.clone(),
             }
         };
+        let relayed = lock(&self.inner.relayed_commands).remove(&entry.id);
+        let remote_origin = relayed || entry.issued_by != self.inner.config.device_id;
         match &entry.payload {
             SessionCommandPayload::Run {
                 request,
@@ -166,8 +168,15 @@ impl DocHost {
                 agent_prompt,
             } => {
                 let agent_prompt = with_contract(&request.prompt, agent_prompt);
-                self.execute_run(sessions, handle, request, message_id, &agent_prompt)
-                    .await
+                self.execute_run(
+                    sessions,
+                    handle,
+                    request,
+                    message_id,
+                    &agent_prompt,
+                    remote_origin,
+                )
+                .await
             }
             SessionCommandPayload::Steer {
                 prompt,
@@ -175,8 +184,15 @@ impl DocHost {
                 agent_prompt,
             } => {
                 let agent_prompt = with_contract(prompt, agent_prompt);
-                self.execute_steer(sessions, chat_id, prompt, message_id, &agent_prompt)
-                    .await
+                self.execute_steer(
+                    sessions,
+                    chat_id,
+                    prompt,
+                    message_id,
+                    &agent_prompt,
+                    remote_origin,
+                )
+                .await
             }
             SessionCommandPayload::Interrupt {} => {
                 // A person's Stop pauses the chat's active goal (§3.6).
@@ -199,7 +215,7 @@ impl DocHost {
                 answers,
             } => {
                 let outcome = self
-                    .execute_respond_input(sessions, handle, request_id, answers)
+                    .execute_respond_input(sessions, handle, request_id, answers, remote_origin)
                     .await;
                 log_outcome(
                     "respond_input",
@@ -220,6 +236,7 @@ impl DocHost {
         request: &cypher_proto::RunRequest,
         message_id: &str,
         agent_prompt: &Option<String>,
+        remote_origin: bool,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
         let mut request = request.clone();
@@ -357,12 +374,13 @@ impl DocHost {
             }
         }
         sessions
-            .dispatch_augmented(
+            .dispatch_for_origin(
                 chat_id,
                 harness,
                 request,
                 effective_agent_prompt,
                 Some(message_id.to_string()),
+                remote_origin,
             )
             .await?;
         Ok((SessionCommandStatus::Applied, None))
@@ -375,13 +393,22 @@ impl DocHost {
         prompt: &str,
         message_id: &Option<String>,
         agent_prompt: &Option<String>,
+        remote_origin: bool,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         // The chat row carries the composer's current model pick: a
-        // parked run launched with other settings ends here, so the
-        // steer falls through to a fresh turn on the new model.
+        // parked run launched with other settings (or stale Computer Use
+        // desktop eligibility) ends here, so the steer falls through to a
+        // fresh turn.
         let wanted = self.chat_launch_config(chat_id);
+        let want_desktop = sessions.wants_desktop_control(chat_id, remote_origin);
         if let Some(wanted) = &wanted {
-            sessions.retire_stale_run(chat_id, wanted).await?;
+            sessions
+                .retire_stale_run_with_desktop(chat_id, wanted, Some(want_desktop))
+                .await?;
+        } else {
+            sessions
+                .retire_stale_desktop_run(chat_id, want_desktop)
+                .await?;
         }
         // Steer has no attachments field: every client sends the staged
         // paths only as the prompt's refs trailer.
@@ -423,12 +450,13 @@ impl DocHost {
                 request.attachments = attachments;
                 let harness = self.route_run(sessions, chat_id, &mut request);
                 sessions
-                    .dispatch_augmented(
+                    .dispatch_for_origin(
                         chat_id,
                         harness,
                         request,
                         agent_prompt.clone(),
                         message_id.clone(),
+                        remote_origin,
                     )
                     .await?;
                 Ok((
@@ -445,6 +473,7 @@ impl DocHost {
         handle: &Arc<ChatDocHandle>,
         request_id: &str,
         answers: &[UserInputAnswer],
+        remote_origin: bool,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
         if sessions.respond_input(chat_id, request_id, answers.to_vec())? {
@@ -518,7 +547,7 @@ impl DocHost {
         // request or the row says (docs/design/runtimes.md §15.14).
         let harness = self.route_run(sessions, chat_id, &mut request);
         sessions
-            .dispatch_augmented(chat_id, harness, request, None, None)
+            .dispatch_for_origin(chat_id, harness, request, None, None, remote_origin)
             .await?;
         Ok((
             SessionCommandStatus::Applied,
@@ -733,7 +762,11 @@ impl DocHost {
             payload,
             SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
         );
-        self.append_command(
+        let relayed = crate::rpc::is_relayed();
+        if relayed {
+            lock(&self.inner.relayed_commands).insert(id.clone());
+        }
+        if let Err(err) = self.append_command(
             &handle,
             &SessionCommandEntry {
                 id: id.clone(),
@@ -752,7 +785,12 @@ impl DocHost {
                 forwarded_from: None,
             },
             true,
-        )?;
+        ) {
+            if relayed {
+                lock(&self.inner.relayed_commands).remove(&id);
+            }
+            return Err(err);
+        }
         // Sending a message revives an archived chat: the user is acting in it
         // again, so the LWW row flips back to active on every device. Best-
         // effort — the command itself is durable regardless.
@@ -874,7 +912,16 @@ impl DocHost {
         // A command this device didn't sign — another device's, or one
         // planted in the doc — is retried unsigned: Retry must not lend this
         // device's signature to someone else's payload.
-        self.append_command(&handle, &retry, self.may_resign(&old_auth))?;
+        let relayed = crate::rpc::is_relayed();
+        if relayed {
+            lock(&self.inner.relayed_commands).insert(retry_id.clone());
+        }
+        if let Err(err) = self.append_command(&handle, &retry, self.may_resign(&old_auth)) {
+            if relayed {
+                lock(&self.inner.relayed_commands).remove(&retry_id);
+            }
+            return Err(err);
+        }
         self.nudge_remote_host(chat_id);
         Ok(retry_id)
     }

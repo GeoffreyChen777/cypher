@@ -40,6 +40,7 @@
           "mcpServers": {},
           "botToolsModule": null,
           "memoryToolsModule": null,
+          "desktopToolsModule": null,
           "agyPath": "/opt/homebrew/bin/agy",
           "peerRun": false
         }

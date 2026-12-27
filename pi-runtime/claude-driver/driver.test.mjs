@@ -3,7 +3,7 @@
 // withdrawn), tool progress, the options it sets, a stray init tool, bash process groups and
 // the pid file (docs/design/runtimes.md §2, §3, §5.2, §6.2, §6.3).
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
@@ -507,4 +507,96 @@ test("a one-shot start keeps nothing: persistSession false and no sidecar; a cha
     assert.equal(existsSync(join(transcriptDir("/w", configDir), `chat-sess-${persistSession}.cypher.jsonl`)), true, "the chat's sidecar");
     chat.driver.close();
   }
+});
+
+test("desktopToolsModule + image pass-through: loadAppToolDescriptors loads DESKTOP_TOOL_DESCRIPTORS, sdkServer preserves text+image blocks, and restricted tools exclude them", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const { callToolResult } = await import("../tools/sdk.ts");
+  const { resultText } = await import("./mapper.ts");
+
+  const samplePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const modPath = join(scratch, "mock-desktop-tools.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_windows",
+    label: "Desktop windows",
+    description: "List windows",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { action: { type: "string" } } },
+    async handler() { return { content: [{ type: "text", text: "[]" }] }; },
+  },
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { windowId: { type: "integer" } } },
+    async handler(args) {
+      return {
+        content: [
+          { type: "text", text: "Captured window " + (args?.windowId ?? "display") },
+          { type: "image", data: ${JSON.stringify(samplePng)}, mimeType: "image/png" },
+        ],
+      };
+    },
+  },
+];
+`,
+  );
+
+  const loaded = await loadAppToolDescriptors({ desktopToolsModule: modPath });
+  assert.deepEqual(loaded.map((t) => t.name), ["desktop_windows", "desktop_screenshot"]);
+  assert.deepEqual(await loadAppToolDescriptors({ desktopToolsModule: null }), []);
+
+  // Normal local run: desktop tools register on the SDK server and preserve BOTH text & image blocks.
+  const { driver, sdk } = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await driver.handle({ type: "start", config: { cwd: "/w", desktopToolsModule: modPath } });
+  assert.deepEqual([...sdk.state.tools.keys()], ["desktop_windows", "desktop_screenshot"]);
+  const shotTool = sdk.state.tools.get("desktop_screenshot");
+  const shotReply = await shotTool.handler({ windowId: 200 }, { _meta: { "claudecode/toolUseId": "toolu_cu_1" } });
+  assert.deepEqual(shotReply, {
+    content: [
+      { type: "text", text: "Captured window 200" },
+      { type: "image", data: samplePng, mimeType: "image/png" },
+    ],
+  });
+  // Transcript text extraction keeps only the text summary, never raw image base64.
+  assert.equal(resultText(shotReply.content), "Captured window 200");
+  // callToolResult also preserves isError alongside text+image blocks.
+  assert.deepEqual(
+    callToolResult({
+      content: [
+        { type: "text", text: "aborted" },
+        { type: "image", data: samplePng, mimeType: "image/png" },
+      ],
+      isError: true,
+    }),
+    {
+      content: [
+        { type: "text", text: "aborted" },
+        { type: "image", data: samplePng, mimeType: "image/png" },
+      ],
+      isError: true,
+    },
+  );
+  driver.close();
+
+  // Restricted / toolless run excludes desktop tools even if desktopToolsModule was passed.
+  const restricted = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await restricted.driver.handle({
+    type: "start",
+    config: { cwd: "/w", desktopToolsModule: modPath, tools: ["Read", "mcp__cypher__bash"] },
+  });
+  assert.deepEqual([...restricted.sdk.state.tools.keys()], []);
+  restricted.driver.close();
+
+  const toolless = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await toolless.driver.handle({
+    type: "start",
+    config: { cwd: "/w", desktopToolsModule: modPath, tools: [] },
+  });
+  assert.deepEqual([...toolless.sdk.state.tools.keys()], []);
+  toolless.driver.close();
 });

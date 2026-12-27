@@ -42,6 +42,15 @@ test("N5: the agy runtime's Cypher tools are request_permission, the goal tools,
   const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
   const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
   assert.ok(!childNames.includes("subagent"), childNames.join(","));
+
+  // Computer Use v1: desktopToolsModule loads DESKTOP_TOOL_DESCRIPTORS only when configured.
+  const repo = join(import.meta.dirname, "..", "..");
+  const desktopModule = join(repo, "crates", "harness", "src", "pi", "desktop-tools.ts");
+  assert.ok(!names.includes("desktop_screenshot"), "absent when desktopToolsModule is unset");
+  const withDesktop = (await agyTools({ cwd: scratch, desktopToolsModule: desktopModule })).map((tool) => tool.name);
+  for (const name of ["desktop_windows", "desktop_inspect_ui", "desktop_screenshot", "desktop_act"]) {
+    assert.ok(withDesktop.includes(name), `${name} loaded from desktopToolsModule`);
+  }
 });
 
 test("A11: with no reviewing model set up, agy's judge says so (the policy's `none`), never a silent nothing read as an error", async () => {

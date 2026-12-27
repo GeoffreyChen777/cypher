@@ -170,6 +170,10 @@ struct RunHandle {
     routed_steers: Arc<Mutex<std::collections::VecDeque<RoutedSteer>>>,
     /// What the harness process was launched with (routed turns reuse it).
     launch: LaunchConfig,
+    /// Whether this harness process was launched with Computer Use desktop tools
+    /// enabled. A parked process must not serve a turn with a different desktop
+    /// eligibility (e.g. a remote send after a local turn, or Computer Use toggled).
+    desktop_control: bool,
     /// When this run entered `park()` cleanly; `None` while working or
     /// tearing down. Synchronized under [`Inner::runs`].
     parked_since: Option<std::time::Instant>,
@@ -281,6 +285,9 @@ struct Inner {
     /// Release a chat's active Computer Use desktop lock when its turn completes,
     /// errors, or is interrupted (wired by [`crate::DesktopController::attach_runtime`]).
     desktop_release: Mutex<Option<DesktopReleaseHook>>,
+    /// Report whether local Computer Use desktop control is active on this host
+    /// (`DesktopController::is_active()`; wired by `DesktopController::attach_runtime`).
+    desktop_active: Mutex<Option<DesktopActiveHook>>,
     /// Temporary Side Chat ids: in-memory status + harness-session
     /// continuity ONLY. Everything that would make a chat observable or durable
     /// — the public `sessions_tx` watch, workspace session rows, the run
@@ -531,6 +538,9 @@ pub type UnattendedListener = Arc<dyn Fn(&UnattendedStop) + Send + Sync>;
 pub(crate) type DesktopReleaseHook =
     Arc<dyn Fn(&str, crate::computer_use::ReleaseReason) + Send + Sync>;
 
+/// Computer Use active-eligibility hook queried when building `RunHostContext`.
+pub(crate) type DesktopActiveHook = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// The input bridge a run asks its questions through.
 type InputBridge =
     Box<dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync>;
@@ -588,6 +598,7 @@ impl SessionsEngine {
             memory: OnceLock::new(),
             unattended_listeners: Mutex::new(Vec::new()),
             desktop_release: Mutex::new(None),
+            desktop_active: Mutex::new(None),
             ephemeral: Mutex::new(HashSet::new()),
             ephemeral_tx: Mutex::new(HashMap::new()),
             plugin_epoch: AtomicU64::new(0),
@@ -910,6 +921,24 @@ impl SessionsEngine {
     /// Clear the Computer Use lock-release hook on shutdown.
     pub(crate) fn clear_desktop_release_hook(&self) {
         *lock(&self.inner.desktop_release) = None;
+    }
+
+    /// Wire the Computer Use active-eligibility hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_active_hook(&self, hook: DesktopActiveHook) {
+        *lock(&self.inner.desktop_active) = Some(hook);
+    }
+
+    /// Clear the Computer Use active-eligibility hook on shutdown.
+    pub(crate) fn clear_desktop_active_hook(&self) {
+        *lock(&self.inner.desktop_active) = None;
+    }
+
+    /// Whether a turn for `chat_id` with `remote_origin` should receive Computer Use
+    /// desktop tools (used to retire parked runs when eligibility changes).
+    pub(crate) fn wants_desktop_control(&self, chat_id: &str, remote_origin: bool) -> bool {
+        self.inner
+            .host_context_for(chat_id, remote_origin)
+            .desktop_control_enabled()
     }
 
     /// Emit an interactive `InputRequested` prompt on `chat_id`'s live run and await
@@ -1342,6 +1371,29 @@ impl SessionsEngine {
         agent_prompt: Option<String>,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
+        self.dispatch_for_origin(
+            chat_id,
+            harness_id,
+            request,
+            agent_prompt,
+            message_id,
+            crate::rpc::is_relayed(),
+        )
+        .await
+    }
+
+    /// [`Self::dispatch_augmented`] carrying whether this turn originated from
+    /// a remote device (or automated non-interactive author) so Computer Use
+    /// desktop tools are strictly withheld for remote/non-interactive runs.
+    pub(crate) async fn dispatch_for_origin(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: RunRequest,
+        agent_prompt: Option<String>,
+        message_id: Option<String>,
+        remote_origin: bool,
+    ) -> Result<String, EngineError> {
         self.dispatch_with(
             chat_id,
             harness_id,
@@ -1349,6 +1401,7 @@ impl SessionsEngine {
             agent_prompt,
             message_id,
             false,
+            remote_origin,
         )
         .await
     }
@@ -1358,6 +1411,7 @@ impl SessionsEngine {
     /// final (its own startup death surfaces instead of retrying again).
     /// Boxed future: `drive_run` re-enters this for that retry, and the
     /// erasure breaks the opaque-type cycle the recursion would otherwise form.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_with<'a>(
         &'a self,
         chat_id: &'a str,
@@ -1366,6 +1420,7 @@ impl SessionsEngine {
         agent_prompt: Option<String>,
         message_id: Option<String>,
         startup_retry: bool,
+        remote_origin: bool,
     ) -> futures::future::BoxFuture<'a, Result<String, EngineError>> {
         Box::pin(self.dispatch_inner(
             chat_id,
@@ -1374,9 +1429,11 @@ impl SessionsEngine {
             agent_prompt,
             message_id,
             startup_retry,
+            remote_origin,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_inner(
         &self,
         chat_id: &str,
@@ -1385,6 +1442,7 @@ impl SessionsEngine {
         agent_prompt: Option<String>,
         mut message_id: Option<String>,
         startup_retry: bool,
+        remote_origin: bool,
     ) -> Result<String, EngineError> {
         // A custom command (docs/design/commands.md §5.2): the user entry
         // keeps `/name args`, the runtime gets the expanded template as
@@ -1495,11 +1553,16 @@ impl SessionsEngine {
         if let Some(level) = self.run_level(chat_id) {
             request.sandbox = level;
         }
-        // A parked process launched with other model settings or another
-        // level must not take this turn: end it here so the turn below
-        // spawns with the new ones.
-        self.retire_stale_run(chat_id, &LaunchConfig::of_request(harness_id, &request))
-            .await?;
+        let want_desktop = self.wants_desktop_control(chat_id, remote_origin);
+        // A parked process launched with other model settings, another level, or
+        // different Computer Use eligibility must not take this turn: end it here
+        // so the turn below spawns with the new ones.
+        self.retire_stale_run_with_desktop(
+            chat_id,
+            &LaunchConfig::of_request(harness_id, &request),
+            Some(want_desktop),
+        )
+        .await?;
         let routed = {
             let mut runs = lock(&self.inner.runs);
             runs.get_mut(chat_id).map(|h| {
@@ -1714,17 +1777,19 @@ impl SessionsEngine {
             })
         };
         let background_activity = Arc::new(AtomicBool::new(false));
+        let host = RunHostContext {
+            // The first user message's entry id: the Claude runtime
+            // sends it as the CC transcript uuid (runtimes.md §9).
+            message_id: Some(user_id.clone()),
+            native_fork,
+            ..self.inner.host_context_for(chat_id, remote_origin)
+        };
+        let desktop_control = host.desktop_control_enabled();
         let controls = RunControls {
             request_input,
             steering: steer_rx,
             interrupt: interrupt_token.clone(),
-            host: RunHostContext {
-                // The first user message's entry id: the Claude runtime
-                // sends it as the CC transcript uuid (runtimes.md §9).
-                message_id: Some(user_id.clone()),
-                native_fork,
-                ..self.inner.host_context(chat_id)
-            },
+            host,
             background_activity: background_activity.clone(),
         };
 
@@ -1740,6 +1805,7 @@ impl SessionsEngine {
                 pending_inputs,
                 routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 launch: LaunchConfig::of_request(harness_id, &request),
+                desktop_control,
                 parked_since: None,
                 parked_seq: 0,
                 provisional: false,
@@ -1791,6 +1857,7 @@ impl SessionsEngine {
                 resume_injected,
                 startup_retry,
                 agent_prompt,
+                remote_origin,
             },
         ));
         Ok(run_id)
@@ -2088,6 +2155,13 @@ impl Inner {
         if let Some(hook) = hook {
             hook(chat_id, reason);
         }
+    }
+
+    /// True ONLY when this host Engine has local desktop control active
+    /// (`DesktopController::is_active()`).
+    fn is_desktop_active(&self) -> bool {
+        let hook = lock(&self.desktop_active).clone();
+        hook.is_some_and(|check| check())
     }
 
     /// The recycle epoch a run on `harness` watches: every recycle, plus the
@@ -3159,14 +3233,23 @@ impl Inner {
     /// and the channel (an absolute host path) is engine-local — consumed
     /// here so later child turns keep the profile but have no channel
     /// (messaging tools then honestly report unavailable).
-    fn host_context(&self, chat_id: &str) -> RunHostContext {
+    fn host_context_for(&self, chat_id: &str, remote_origin: bool) -> RunHostContext {
         let mut profile = RunProfile::Root;
         let mut task = None;
         let mut topic_pass = false;
+        let mut local_interactive_chat = false;
         let memory = self.memory.get();
         if let Some(ws) = self.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
         {
+            // Normal local interactive sessions ONLY: hosted on this device, not a
+            // bot/workspace/routine/peer/work thread (including BotThread::RoutineSession),
+            // not a child subagent, not a memory pass, and not workspace-started.
+            local_interactive_chat = chat.device_id == self.device_id
+                && chat.bot.is_none()
+                && chat.child.is_none()
+                && chat.memory.is_none()
+                && chat.started_by.is_none();
             task = task_id::task_id(&chat, &ws.read_bot_records(), |id| {
                 ws.chat(id).ok().flatten()
             });
@@ -3188,6 +3271,12 @@ impl Inner {
                 profile = RunProfile::Child(self.child_env(chat_id, child));
             }
         }
+        let allow_desktop = self.is_desktop_active()
+            && !remote_origin
+            && local_interactive_chat
+            && !self.is_ephemeral(chat_id)
+            && !self.is_unattended(chat_id)
+            && matches!(profile, RunProfile::Root);
         RunHostContext {
             chat_id: Some(chat_id.to_string()),
             profile,
@@ -3204,6 +3293,8 @@ impl Inner {
             message_id: None,
             native_fork: None,
             one_shot: false,
+            desktop_prompt: allow_desktop
+                .then(|| cypher_harness::DESKTOP_CONTROL_PROMPT.to_string()),
         }
     }
 

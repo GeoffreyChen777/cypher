@@ -214,6 +214,7 @@ pub struct StartConfig {
     pub mcp_servers: Map<String, Value>,
     pub bot_tools_module: Option<String>,
     pub memory_tools_module: Option<String>,
+    pub desktop_tools_module: Option<String>,
     /// The app's prompt files the engine loads into every Pi with `-e`
     /// (`chat-rendering.ts`, `explain.ts`): the driver puts the same blocks
     /// in a Claude chat's prompt and runs `/explain` from them
@@ -243,6 +244,7 @@ impl StartConfig {
                 "mcpServers": self.mcp_servers,
                 "botToolsModule": self.bot_tools_module,
                 "memoryToolsModule": self.memory_tools_module,
+                "desktopToolsModule": self.desktop_tools_module,
                 "chatRenderingModule": self.chat_rendering_module,
                 "explainModule": self.explain_module,
                 "translation": null,
