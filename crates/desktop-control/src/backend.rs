@@ -1,0 +1,68 @@
+//! Platform-abstracted desktop control backend trait.
+
+use std::sync::Arc;
+
+use crate::action::{ActionOutcome, CancellationToken, DesktopAction};
+use crate::ax::{AxInspectOptions, UiRefTable, UiTreeSnapshot};
+use crate::error::DesktopResult;
+use crate::esc::EscMonitorGuard;
+use crate::policy::AccessPolicy;
+use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
+use crate::types::{HitTestResult, HudState, SystemSettingsPane, TccStatus, WindowInfo};
+
+/// Platform backend implementing macOS Computer Use primitives (or a mock / stub).
+pub trait DesktopBackend: Send + Sync {
+    /// Query macOS Accessibility and Screen Recording TCC permissions without prompting.
+    fn tcc_status(&self) -> DesktopResult<TccStatus>;
+
+    /// Open a macOS System Settings privacy pane.
+    fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()>;
+
+    /// List visible windows in front-to-back Z-order, excluding self PID and blocked apps.
+    fn list_windows(&self, policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>>;
+
+    /// Focus and raise a window, rejecting self PID and blocked apps.
+    fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo>;
+
+    /// Inspect a window's bounded Accessibility UI tree and issue ephemeral refs `e1..e150`.
+    fn inspect_ui(
+        &self,
+        window_id: u32,
+        options: &AxInspectOptions,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<(UiTreeSnapshot, UiRefTable)>;
+
+    /// Capture a display or window screenshot via ScreenCaptureKit, excluding self PID and blocked apps.
+    fn capture_screenshot(
+        &self,
+        request: &ScreenshotRequest,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<ScreenshotOutput>;
+
+    /// Determine the top-most window at `(x, y)` in global logical points and check policy.
+    fn hit_test(&self, x: f64, y: f64, policy: &AccessPolicy) -> DesktopResult<HitTestResult>;
+
+    /// Execute one validated desktop action under `policy` and `cancel`.
+    fn perform_action(
+        &self,
+        action: &DesktopAction,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<ActionOutcome>;
+
+    /// Invalidate cached AX refs (for example on window switch, turn end, or abort).
+    fn invalidate_refs(&self);
+
+    /// Start monitoring physical `Esc` key presses, cancelling `cancel` and invoking `on_escape`.
+    fn start_esc_monitor(
+        &self,
+        cancel: CancellationToken,
+        on_escape: Arc<dyn Fn() + Send + Sync>,
+    ) -> DesktopResult<EscMonitorGuard>;
+
+    /// Display or update the click-through HUD overlay (`NSWindowSharingNone`).
+    fn show_hud(&self, state: &HudState) -> DesktopResult<()>;
+
+    /// Hide the click-through HUD overlay.
+    fn hide_hud(&self) -> DesktopResult<()>;
+}

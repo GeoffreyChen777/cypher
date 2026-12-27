@@ -37,6 +37,7 @@ how it works. Everything else is grouped here by who reads it.
 - [Workspace chat in topics](design/workspace-segments.md) — a workspace's chat cut into topics: one chat doc each, an index, the state digest, the owner's decisions, lazy history and search (design, not built).
 - [End-to-end encrypted chats](design/e2e-chats.md) — per-chat encryption the Edge can't read: account and chat keys over the trust group, the recovery passphrase, the `e2e1` rooms and the stub shipped clients see, sealed registry fields, conversion and rollout (design, not built).
 - [Memory](design/memory.md) — what agents learn and keep, as synced markdown stores (You, Project, Workspace, role): injected `MEMORY.md`, the memory tool, history search, held writes after untrusted content, and nightly consolidation.
+- [Computer Use v1](design/computer-use.md) — local macOS 14+ desktop inspection, ScreenCaptureKit screenshots, bounded AX/CGEvent actions, PID self-block, sensitive-app blocklist, per-app approvals, physical `Esc` abort, and click-through HUD.
 
 ## Development — working on the code
 

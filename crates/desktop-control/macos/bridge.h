@@ -1,0 +1,193 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// Must match Rust `SYNTHETIC_EVENT_TAG` ("CYPHERCU" in ASCII).
+#define CYPHER_DC_SYNTHETIC_EVENT_TAG ((int64_t)0x4359504845524355LL)
+
+typedef enum {
+    CYPHER_DC_OK = 0,
+    CYPHER_DC_ERR_UNSUPPORTED = 1,
+    CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY = 2,
+    CYPHER_DC_ERR_PERMISSION_SCREEN_RECORDING = 3,
+    CYPHER_DC_ERR_SELF_BLOCKED = 4,
+    CYPHER_DC_ERR_APP_BLOCKED = 5,
+    CYPHER_DC_ERR_NOT_FOUND = 6,
+    CYPHER_DC_ERR_INVALID_ARGUMENT = 7,
+    CYPHER_DC_ERR_STALE_REF = 8,
+    CYPHER_DC_ERR_ABORTED = 9,
+    CYPHER_DC_ERR_SYSTEM = 10,
+} CypherDcStatus;
+
+typedef enum {
+    CYPHER_DC_PANE_ACCESSIBILITY = 0,
+    CYPHER_DC_PANE_SCREEN_RECORDING = 1,
+} CypherDcSettingsPane;
+
+typedef enum {
+    CYPHER_DC_MOUSE_LEFT = 0,
+    CYPHER_DC_MOUSE_RIGHT = 1,
+    CYPHER_DC_MOUSE_MIDDLE = 2,
+} CypherDcMouseButton;
+
+typedef struct {
+    uint8_t *bytes;
+    size_t len;
+    double origin_x;
+    double origin_y;
+    double logical_width;
+    double logical_height;
+    double backing_scale;
+    uint32_t native_pixel_width;
+    uint32_t native_pixel_height;
+    uint32_t image_width;
+    uint32_t image_height;
+    double downscale_factor;
+    uint32_t display_id;
+    uint32_t window_id;
+    size_t excluded_window_count;
+} CypherDcScreenshotResult;
+
+typedef bool (*CypherDcCancelCheck)(void *ctx);
+typedef void (*CypherDcEscCallback)(void *ctx);
+
+void cypher_dc_free_string(char *ptr);
+void cypher_dc_free_bytes(uint8_t *ptr);
+
+void cypher_dc_tcc_status(bool *accessibility, bool *screen_recording, bool *macos_supported);
+CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out);
+
+CypherDcStatus cypher_dc_list_windows(
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **json_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_focus_window(
+    uint32_t window_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **json_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_frontmost_app(
+    uint32_t *pid_out,
+    char **bundle_id_out,
+    char **app_name_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_hit_test(
+    double x,
+    double y,
+    char **json_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_inspect_ui(
+    uint32_t window_id,
+    uint64_t generation,
+    uint32_t max_depth,
+    uint32_t max_nodes,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **json_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, char **err_out);
+CypherDcStatus cypher_dc_ax_set_value(
+    uint64_t generation,
+    uint64_t native_token,
+    const char *value_utf8,
+    char **err_out
+);
+void cypher_dc_ax_clear_refs(void);
+
+CypherDcStatus cypher_dc_capture_screenshot(
+    bool is_window,
+    uint32_t target_id,
+    bool has_region,
+    double region_x,
+    double region_y,
+    double region_w,
+    double region_h,
+    uint32_t max_dimension,
+    bool is_jpeg,
+    float jpeg_quality,
+    bool include_cursor,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcScreenshotResult *result_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_mouse_click(
+    double x,
+    double y,
+    int32_t button,
+    uint32_t clicks,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_mouse_move(double x, double y, char **err_out);
+
+CypherDcStatus cypher_dc_mouse_drag(
+    double from_x,
+    double from_y,
+    double to_x,
+    double to_y,
+    int32_t button,
+    uint64_t duration_ms,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_mouse_scroll(
+    double x,
+    double y,
+    int32_t delta_x,
+    int32_t delta_y,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_type_utf16_chunk(
+    const uint16_t *units,
+    size_t len,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_press_hotkey(
+    uint16_t key_code,
+    uint64_t modifier_flags,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_esc_monitor_start(
+    CypherDcEscCallback callback,
+    void *ctx,
+    void **handle_out,
+    char **err_out
+);
+
+void cypher_dc_esc_monitor_stop(void *handle);
+
+void cypher_dc_hud_show(const char *session_label, const char *status, const char *detail);
+void cypher_dc_hud_hide(void);
+
+#ifdef __cplusplus
+}
+#endif

@@ -132,6 +132,7 @@ cypher/
   Cargo.toml  rust-toolchain.toml  rustfmt.toml  .editorconfig
   crates/
     env/          cypher-env      # every CYPHER_* variable, data directories, IPC socket paths
+    desktop-control/ cypher-desktop-control # macOS 14+ desktop inspection, ScreenCaptureKit, AX/CGEvent, HUD (stub elsewhere)
     proto/        cypher-proto    # wire types (AgentEvent, entities, RPC envelopes) + `view`,
                                   # the pure derivations both frontends share
     syntax/       cypher-syntax   # tree-sitter syntax highlighting
@@ -205,7 +206,7 @@ Each crate depends only on crates in lower layers, dev-dependencies included;
 
 | Layer | Crates |
 | --- | --- |
-| foundation | `cypher-env`, `cypher-proto`, `cypher-syntax`, `cypher-secrets`, `cypher-trust` |
+| foundation | `cypher-env`, `cypher-proto`, `cypher-syntax`, `cypher-secrets`, `cypher-trust`, `cypher-desktop-control` |
 | end-to-end keys | `cypher-e2e` |
 | model and transport | `cypher-doc`, `cypher-update`, `cypher-net` |
 | clients | `cypher-sync`, `cypher-harness` |

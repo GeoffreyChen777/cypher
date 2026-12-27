@@ -1805,6 +1805,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cypher-desktop-control"
+version = "0.4.21"
+dependencies = [
+ "cc",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "cypher-doc"
 version = "0.4.21"
 dependencies = [

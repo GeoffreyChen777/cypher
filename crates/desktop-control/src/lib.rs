@@ -1,0 +1,56 @@
+//! `cypher-desktop-control` — macOS 14+ desktop inspection, ScreenCaptureKit screenshots,
+//! bounded Accessibility / CGEvent actions, physical `Esc` kill switch, and click-through HUD.
+//!
+//! Sits in the workspace `foundation` layer with zero workspace crate dependencies.
+//! On non-macOS targets, [`NativeDesktopBackend`] compiles as a zero-dependency stub
+//! returning [`DesktopError::Unsupported`]. Design contract: `docs/design/computer-use.md`.
+
+pub mod action;
+pub mod ax;
+pub mod backend;
+pub mod error;
+pub mod esc;
+pub mod mock;
+pub mod policy;
+pub mod screenshot;
+pub mod types;
+
+#[cfg(target_os = "macos")]
+mod macos;
+pub mod stub;
+
+#[cfg(target_os = "macos")]
+pub use macos::NativeDesktopBackend;
+#[cfg(not(target_os = "macos"))]
+pub use stub::UnsupportedDesktopBackend as NativeDesktopBackend;
+pub use stub::UnsupportedDesktopBackend;
+
+pub use action::{
+    ActionOutcome, BatchOutcome, CancellationToken, DesktopAction, HotkeySpec, KeyModifier,
+    MAX_BATCH_ACTIONS, MAX_WAIT_MS, MouseButton, SYNTHETIC_EVENT_TAG, UNICODE_CHUNK_UTF16_UNITS,
+    chunk_utf16_for_cgevent, execute_action_batch, execute_action_batch_with_wait, validate_action,
+    validate_batch,
+};
+pub use ax::{
+    AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, MAX_AX_DEPTH, MAX_AX_NODES,
+    MAX_AX_REFS, MAX_AX_TEXT_CHARS, PrunedUiTree, UiNode, UiRefEntry, UiRefTable, UiTreeSnapshot,
+    prune_and_cap_tree,
+};
+pub use backend::DesktopBackend;
+pub use error::{DesktopError, DesktopResult, TccPermission};
+pub use esc::EscMonitorGuard;
+pub use mock::{ActionHook, MockDesktopBackend, MockDisplay};
+pub use policy::{AccessPolicy, DEFAULT_BLOCKED_BUNDLE_IDS, is_default_blocked_bundle_id};
+pub use screenshot::{
+    DEFAULT_JPEG_QUALITY, ImageFormat, MAX_SCREENSHOT_DIMENSION, ScreenshotCoordinateSpace,
+    ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
+};
+pub use types::{
+    BlockedReason, HitTestResult, HudState, Point, Rect, SystemSettingsPane, TccStatus, WindowInfo,
+};
+
+/// Construct the platform-native [`DesktopBackend`] (macOS Obj-C ARC bridge on macOS,
+/// zero-dep `Unsupported` stub on other operating systems).
+pub fn native_backend() -> NativeDesktopBackend {
+    NativeDesktopBackend::new()
+}

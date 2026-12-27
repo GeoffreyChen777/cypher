@@ -1,0 +1,1304 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use cypher_desktop_control::{
+    AccessPolicy, AxInspectOptions, BlockedReason, CancellationToken, DEFAULT_BLOCKED_BUNDLE_IDS,
+    DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard, HotkeySpec, HudState,
+    ImageFormat, KeyModifier, MAX_AX_DEPTH, MAX_AX_NODES, MAX_AX_REFS, MAX_AX_TEXT_CHARS,
+    MAX_BATCH_ACTIONS, MAX_SCREENSHOT_DIMENSION, MAX_WAIT_MS, MockDesktopBackend, MockDisplay,
+    MouseButton, Rect, ScreenshotCoordinateSpace, ScreenshotRequest, SystemSettingsPane,
+    TccPermission, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode, UiRefEntry, UiRefTable,
+    UnsupportedDesktopBackend, WindowInfo, chunk_utf16_for_cgevent, execute_action_batch,
+    execute_action_batch_with_wait, is_default_blocked_bundle_id, prune_and_cap_tree,
+    validate_action, validate_batch,
+};
+
+fn make_window(
+    window_id: u32,
+    pid: u32,
+    app_name: &str,
+    bundle_id: Option<&str>,
+    bounds: Rect,
+) -> WindowInfo {
+    WindowInfo {
+        window_id,
+        pid,
+        app_name: app_name.to_string(),
+        bundle_id: bundle_id.map(str::to_string),
+        title: format!("{app_name} Window"),
+        bounds,
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    }
+}
+
+fn assert_approx(actual: f64, expected: f64, eps: f64) {
+    assert!(
+        (actual - expected).abs() <= eps,
+        "expected {expected} ± {eps}, got {actual}"
+    );
+}
+
+// ============================================================================
+// 1. Retina & Zoom Coordinate Math
+// ============================================================================
+
+#[test]
+fn retina_full_display_downscales_to_1280_and_round_trips() {
+    let bounds = Rect::new(0.0, 0.0, 1_440.0, 900.0);
+    let space = ScreenshotCoordinateSpace::compute(bounds, 2.0, MAX_SCREENSHOT_DIMENSION).unwrap();
+
+    assert_eq!(space.native_pixel_width, 2_880);
+    assert_eq!(space.native_pixel_height, 1_800);
+    assert_eq!(space.image_width, 1_280);
+    assert_eq!(space.image_height, 800);
+    assert_approx(space.downscale_factor, 1_280.0 / 2_880.0, 1e-9);
+
+    // Top-left, center, and bottom-right corners map exactly.
+    let tl = space.image_to_screen(0.0, 0.0);
+    assert_approx(tl.x, 0.0, 1e-9);
+    assert_approx(tl.y, 0.0, 1e-9);
+
+    let center = space.image_to_screen(640.0, 400.0);
+    assert_approx(center.x, 720.0, 1e-9);
+    assert_approx(center.y, 450.0, 1e-9);
+
+    let back = space.screen_to_image(center.x, center.y);
+    assert_approx(back.x, 640.0, 1e-9);
+    assert_approx(back.y, 400.0, 1e-9);
+}
+
+#[test]
+fn zoomed_retina_region_on_secondary_display_preserves_native_resolution_and_origin() {
+    // Secondary display positioned to the left of main display (negative logical X).
+    let display_bounds = Rect::new(-1_920.0, 0.0, 1_920.0, 1_080.0);
+    let requested_region = Rect::new(-1_500.0, 200.0, 400.0, 300.0);
+
+    let capture =
+        ScreenshotCoordinateSpace::resolve_capture_bounds(display_bounds, Some(requested_region))
+            .unwrap();
+    assert_eq!(capture, requested_region);
+
+    // 400x300 pt @ 2x = 800x600 native pixels <= 1280, so zero downscaling!
+    let space = ScreenshotCoordinateSpace::compute(capture, 2.0, MAX_SCREENSHOT_DIMENSION).unwrap();
+    assert_eq!(space.native_pixel_width, 800);
+    assert_eq!(space.native_pixel_height, 600);
+    assert_eq!(space.image_width, 800);
+    assert_eq!(space.image_height, 600);
+    assert_approx(space.downscale_factor, 1.0, 1e-9);
+
+    let pt = space.image_to_screen(200.0, 150.0);
+    assert_approx(pt.x, -1_400.0, 1e-9);
+    assert_approx(pt.y, 275.0, 1e-9);
+    assert!(space.contains_screen_point(pt));
+
+    let img_rect = Rect::new(100.0, 50.0, 200.0, 100.0);
+    let screen_rect = space.image_rect_to_screen(img_rect);
+    assert_approx(screen_rect.x, -1_450.0, 1e-9);
+    assert_approx(screen_rect.y, 225.0, 1e-9);
+    assert_approx(screen_rect.width, 100.0, 1e-9);
+    assert_approx(screen_rect.height, 50.0, 1e-9);
+
+    let round_tripped = space.screen_rect_to_image(screen_rect);
+    assert_approx(round_tripped.x, img_rect.x, 1e-9);
+    assert_approx(round_tripped.y, img_rect.y, 1e-9);
+    assert_approx(round_tripped.width, img_rect.width, 1e-9);
+    assert_approx(round_tripped.height, img_rect.height, 1e-9);
+}
+
+#[test]
+fn screenshot_math_handles_portrait_clipping_and_validation() {
+    // Portrait display 900x1600 @ 2x -> native 1800x3200 -> longest edge capped to 1280.
+    let space = ScreenshotCoordinateSpace::compute(Rect::new(0.0, 0.0, 900.0, 1_600.0), 2.0, 4_096)
+        .unwrap();
+    assert_eq!(space.image_height, MAX_SCREENSHOT_DIMENSION);
+    assert_eq!(space.image_width, 720);
+
+    // Partial overlap region is clipped cleanly to target bounds.
+    let clipped = ScreenshotCoordinateSpace::resolve_capture_bounds(
+        Rect::new(100.0, 100.0, 500.0, 400.0),
+        Some(Rect::new(50.0, 200.0, 200.0, 500.0)),
+    )
+    .unwrap();
+    assert_eq!(clipped, Rect::new(100.0, 200.0, 150.0, 300.0));
+
+    // Disjoint region fails cleanly.
+    let disjoint = ScreenshotCoordinateSpace::resolve_capture_bounds(
+        Rect::new(0.0, 0.0, 500.0, 500.0),
+        Some(Rect::new(600.0, 600.0, 100.0, 100.0)),
+    );
+    assert!(matches!(
+        disjoint,
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+
+    // Invalid JPEG quality and zero max_dimension rejected.
+    assert!(matches!(
+        ScreenshotRequest::display(None)
+            .with_format(ImageFormat::Jpeg { quality: 1.5 })
+            .validate(),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        ScreenshotRequest::display(None)
+            .with_max_dimension(0)
+            .validate(),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+}
+
+// ============================================================================
+// 2. Hard PID Self-Block & Sensitive-App Blocklist
+// ============================================================================
+
+#[test]
+fn self_pid_is_blocked_while_separate_dev_cypher_pid_is_allowed() {
+    let my_pid = std::process::id();
+    let dev_cypher_pid = my_pid.wrapping_add(1).max(1);
+    let policy = AccessPolicy::current_process();
+
+    assert_eq!(policy.exclude_pid(), my_pid);
+    assert!(policy.is_self_pid(my_pid));
+    assert!(!policy.is_self_pid(dev_cypher_pid));
+
+    // Self PID with Cypher bundle ID is rejected.
+    assert_eq!(
+        policy.check_target(my_pid, Some("ai.mvp-lab.cypher")),
+        Err(DesktopError::SelfBlocked { pid: my_pid })
+    );
+    // Separate dev Cypher instance (different PID, same bundle ID) is ALLOWED.
+    assert!(
+        policy
+            .check_target(dev_cypher_pid, Some("ai.mvp-lab.cypher"))
+            .is_ok()
+    );
+}
+
+#[test]
+fn default_sensitive_app_blocklist_covers_required_apps_case_insensitively() {
+    let required = [
+        "com.1password.1password",
+        "com.agilebits.onepassword7",
+        "com.bitwarden.desktop",
+        "com.apple.Passwords",
+        "com.apple.keychainaccess",
+        "com.apple.SecurityAgent",
+    ];
+    for id in required {
+        assert!(
+            DEFAULT_BLOCKED_BUNDLE_IDS.contains(&id),
+            "DEFAULT_BLOCKED_BUNDLE_IDS missing {id}"
+        );
+        assert!(is_default_blocked_bundle_id(id));
+        assert!(is_default_blocked_bundle_id(&id.to_uppercase()));
+    }
+    assert!(!is_default_blocked_bundle_id("com.apple.Safari"));
+    assert!(!is_default_blocked_bundle_id("ai.mvp-lab.cypher"));
+
+    let policy = AccessPolicy::with_exclude_pid(100)
+        .with_extra_blocked_bundle_ids(["com.example.SecretVault"]);
+    assert!(policy.is_blocked_bundle_id(Some("COM.EXAMPLE.SECRETVAULT")));
+    assert_eq!(
+        policy.check_target(200, Some("com.apple.SecurityAgent")),
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.apple.SecurityAgent".to_string()
+        })
+    );
+    // Self PID takes precedence even if bundle ID is normal or blocked.
+    assert_eq!(
+        policy.check_target(100, Some("com.apple.Safari")),
+        Err(DesktopError::SelfBlocked { pid: 100 })
+    );
+}
+
+#[test]
+fn backend_enforces_pid_self_block_and_blocklist_across_all_operations() {
+    let self_pid = 4_242;
+    let dev_pid = 4_243;
+    let policy = AccessPolicy::with_exclude_pid(self_pid);
+
+    let mut security_agent = make_window(
+        1,
+        900,
+        "SecurityAgent",
+        Some("com.apple.SecurityAgent"),
+        Rect::new(200.0, 200.0, 300.0, 180.0),
+    );
+    security_agent.layer = 1_000; // Elevated macOS auth sheet!
+
+    let self_win = make_window(
+        2,
+        self_pid,
+        "Cypher",
+        Some("ai.mvp-lab.cypher"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    let onepassword_win = make_window(
+        3,
+        901,
+        "1Password",
+        Some("com.1password.1password"),
+        Rect::new(0.0, 620.0, 400.0, 250.0),
+    );
+    let dev_cypher_win = make_window(
+        4,
+        dev_pid,
+        "Cypher Dev",
+        Some("ai.mvp-lab.cypher"),
+        Rect::new(820.0, 0.0, 600.0, 600.0),
+    );
+    let safari_win = make_window(
+        5,
+        902,
+        "Safari",
+        Some("com.apple.Safari"),
+        Rect::new(0.0, 0.0, 1_440.0, 900.0),
+    );
+
+    let backend = MockDesktopBackend::new().with_windows(vec![
+        security_agent,
+        self_win,
+        onepassword_win,
+        dev_cypher_win,
+        safari_win,
+    ]);
+
+    // 1. list_windows hides self PID and blocked apps, keeps dev Cypher & Safari.
+    let listed = backend.list_windows(&policy).unwrap();
+    let ids: Vec<u32> = listed.iter().map(|w| w.window_id).collect();
+    assert_eq!(ids, vec![4, 5]);
+
+    // 2. focus_window rejects self PID and blocked apps; allows dev Cypher.
+    assert_eq!(
+        backend.focus_window(2, &policy),
+        Err(DesktopError::SelfBlocked { pid: self_pid })
+    );
+    assert_eq!(
+        backend.focus_window(3, &policy),
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.1password.1password".to_string()
+        })
+    );
+    assert!(backend.focus_window(4, &policy).is_ok());
+
+    // 3. inspect_ui rejects self PID and SecurityAgent.
+    let opts = AxInspectOptions::default();
+    assert_eq!(
+        backend.inspect_ui(2, &opts, &policy).unwrap_err(),
+        DesktopError::SelfBlocked { pid: self_pid }
+    );
+    assert_eq!(
+        backend.inspect_ui(1, &opts, &policy).unwrap_err(),
+        DesktopError::AppBlocked {
+            bundle_id: "com.apple.SecurityAgent".to_string()
+        }
+    );
+
+    // 4. capture_screenshot display counts excluded windows (SecurityAgent + self + 1Password = 3).
+    let display_shot = backend
+        .capture_screenshot(&ScreenshotRequest::display(None), &policy)
+        .unwrap();
+    assert_eq!(display_shot.excluded_window_count, 3);
+
+    // Window screenshot rejects self PID & 1Password, allows dev Cypher.
+    assert_eq!(
+        backend
+            .capture_screenshot(&ScreenshotRequest::window(2), &policy)
+            .unwrap_err(),
+        DesktopError::SelfBlocked { pid: self_pid }
+    );
+    assert_eq!(
+        backend
+            .capture_screenshot(&ScreenshotRequest::window(3), &policy)
+            .unwrap_err(),
+        DesktopError::AppBlocked {
+            bundle_id: "com.1password.1password".to_string()
+        }
+    );
+    assert!(
+        backend
+            .capture_screenshot(&ScreenshotRequest::window(4), &policy)
+            .is_ok()
+    );
+
+    // 5. Pre-click hit_test & Click reject SecurityAgent sheet, self PID, and 1Password.
+    let hit_sec = backend.hit_test(250.0, 250.0, &policy).unwrap();
+    assert!(!hit_sec.allowed);
+    assert_eq!(
+        hit_sec.blocked_reason,
+        Some(BlockedReason::BlockedApp {
+            bundle_id: "com.apple.SecurityAgent".to_string()
+        })
+    );
+
+    let cancel = CancellationToken::new();
+    let click_sec = backend.perform_action(
+        &DesktopAction::Click {
+            x: 250.0,
+            y: 250.0,
+            button: MouseButton::Left,
+            clicks: 1,
+        },
+        &policy,
+        &cancel,
+    );
+    assert_eq!(
+        click_sec,
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.apple.SecurityAgent".to_string()
+        })
+    );
+
+    // Self window sits at (50, 50) above Safari -> SelfBlocked!
+    let click_self = backend.perform_action(
+        &DesktopAction::Click {
+            x: 50.0,
+            y: 50.0,
+            button: MouseButton::Left,
+            clicks: 1,
+        },
+        &policy,
+        &cancel,
+    );
+    assert_eq!(click_self, Err(DesktopError::SelfBlocked { pid: self_pid }));
+
+    // Drag ending inside 1Password is rejected even when starting on allowed dev Cypher!
+    let drag_to_1p = backend.perform_action(
+        &DesktopAction::Drag {
+            from_x: 950.0,
+            from_y: 200.0,
+            to_x: 100.0,
+            to_y: 700.0,
+            button: MouseButton::Left,
+            duration_ms: 100,
+        },
+        &policy,
+        &cancel,
+    );
+    assert_eq!(
+        drag_to_1p,
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.1password.1password".to_string()
+        })
+    );
+
+    // Uncovered dev Cypher area is allowed.
+    let click_dev = backend.perform_action(
+        &DesktopAction::Click {
+            x: 950.0,
+            y: 200.0,
+            button: MouseButton::Left,
+            clicks: 1,
+        },
+        &policy,
+        &cancel,
+    );
+    assert!(click_dev.is_ok());
+}
+
+// ============================================================================
+// 3. AX Pruning, Caps, Redaction & Ref Invalidation
+// ============================================================================
+
+#[test]
+fn ax_pruning_collapses_wrappers_redacts_passwords_truncates_text_and_caps_refs() {
+    // Deep single-child anonymous AXGroup wrapper around a real button should collapse.
+    let mut wrapped_button = UiNode::new("AXButton")
+        .with_title("Submit")
+        .with_actions(["AXPress", "AXPress"]);
+    for _ in 0..4 {
+        wrapped_button = UiNode::new("AXGroup").with_children(vec![wrapped_button]);
+    }
+
+    // Empty layout leaf should be dropped.
+    let empty_group = UiNode::new("AXGroup").with_children(vec![UiNode::new("AXLayoutArea")]);
+
+    // Secure text field must have its value redacted!
+    let password_field = UiNode::new("AXSecureTextField")
+        .with_title("Master Password")
+        .with_value("hunter2-super-secret");
+
+    // Long UTF-8 string (CJK + emoji) must truncate safely to MAX_AX_TEXT_CHARS.
+    let long_title: String = "界🚀".repeat(MAX_AX_TEXT_CHARS);
+    let long_button = UiNode::new("AXButton").with_title(long_title);
+
+    let root = UiNode::new("AXWindow")
+        .with_title("Login")
+        .with_children(vec![
+            wrapped_button,
+            empty_group,
+            password_field,
+            long_button,
+        ]);
+
+    let pruned = prune_and_cap_tree(
+        root,
+        1,
+        500,
+        Some(10),
+        Some("com.apple.Safari"),
+        &AxInspectOptions::default(),
+    );
+
+    assert!(!pruned.truncated);
+    // Wrapper collapsed + empty group dropped -> 3 children directly under AXWindow!
+    assert_eq!(pruned.root.children.len(), 3);
+    assert_eq!(pruned.root.children[0].role, "AXButton");
+    assert_eq!(pruned.root.children[0].ref_id.as_deref(), Some("e1"));
+    assert_eq!(pruned.root.children[0].actions, vec!["AXPress"]);
+
+    // Password value redacted while still addressable as e2.
+    assert_eq!(pruned.root.children[1].role, "AXSecureTextField");
+    assert_eq!(pruned.root.children[1].value, None);
+    assert_eq!(pruned.root.children[1].ref_id.as_deref(), Some("e2"));
+
+    // Long title truncated safely to MAX_AX_TEXT_CHARS Unicode scalars ending in '…'.
+    let truncated_title = pruned.root.children[2].title.as_deref().unwrap();
+    assert_eq!(truncated_title.chars().count(), MAX_AX_TEXT_CHARS);
+    assert!(truncated_title.ends_with('…'));
+    assert_eq!(pruned.root.children[2].ref_id.as_deref(), Some("e3"));
+    assert_eq!(pruned.ref_count, 3);
+    assert_eq!(pruned.refs.len(), 3);
+
+    // Compact outline contains refs and never leaks redacted secret.
+    let snap = cypher_desktop_control::UiTreeSnapshot {
+        generation: 1,
+        pid: 500,
+        window_id: Some(10),
+        bundle_id: Some("com.apple.Safari".to_string()),
+        app_name: "Safari".to_string(),
+        root: pruned.root,
+        node_count: pruned.node_count,
+        ref_count: pruned.ref_count,
+        truncated: pruned.truncated,
+    };
+    let outline = snap.format_compact();
+    assert!(outline.contains("[e1] AXButton \"Submit\""));
+    assert!(!outline.contains("hunter2"));
+}
+
+#[test]
+fn ax_caps_enforce_max_refs_150_max_nodes_and_max_depth() {
+    // 200 buttons -> refs must stop at e150 and set truncated = true.
+    let buttons: Vec<UiNode> = (0..200)
+        .map(|i| UiNode::new("AXButton").with_title(format!("Btn {i}")))
+        .collect();
+    let root = UiNode::new("AXWindow").with_children(buttons);
+
+    let opts = AxInspectOptions {
+        max_depth: MAX_AX_DEPTH + 10, // clamped to MAX_AX_DEPTH
+        max_nodes: MAX_AX_NODES + 10, // clamped to MAX_AX_NODES
+        max_refs: MAX_AX_REFS + 50,   // clamped to MAX_AX_REFS (150)
+        include_non_interactive: true,
+    };
+    let clamped = opts.clamped();
+    assert_eq!(clamped.max_depth, MAX_AX_DEPTH);
+    assert_eq!(clamped.max_nodes, MAX_AX_NODES);
+    assert_eq!(clamped.max_refs, MAX_AX_REFS);
+
+    let pruned = prune_and_cap_tree(root, 1, 777, Some(1), None, &opts);
+    assert_eq!(pruned.ref_count, MAX_AX_REFS);
+    assert_eq!(pruned.refs.first().unwrap().ref_id, "e1");
+    assert_eq!(pruned.refs.last().unwrap().ref_id, "e150");
+    assert!(pruned.truncated);
+    assert!(pruned.root.children[149].ref_id.as_deref() == Some("e150"));
+    assert!(pruned.root.children[150].ref_id.is_none());
+
+    // Node cap = 5 stops emitting beyond 5 nodes.
+    let node_capped = prune_and_cap_tree(
+        UiNode::new("AXWindow").with_children(
+            (0..20)
+                .map(|i| UiNode::new("AXButton").with_title(format!("B{i}")))
+                .collect(),
+        ),
+        2,
+        777,
+        Some(1),
+        None,
+        &AxInspectOptions {
+            max_depth: 6,
+            max_nodes: 5,
+            max_refs: 150,
+            include_non_interactive: true,
+        },
+    );
+    assert_eq!(node_capped.node_count, 5);
+    assert!(node_capped.truncated);
+
+    // Depth cap = 2 cuts off deeper descendants and sets truncated = true.
+    let deep = UiNode::new("AXWindow").with_children(vec![
+        UiNode::new("AXToolbar")
+            .with_title("Top")
+            .with_children(vec![
+                UiNode::new("AXGroup")
+                    .with_title("Inner")
+                    .with_children(vec![UiNode::new("AXButton").with_title("Too Deep")]),
+            ]),
+    ]);
+    let depth_capped = prune_and_cap_tree(
+        deep,
+        3,
+        777,
+        Some(1),
+        None,
+        &AxInspectOptions {
+            max_depth: 2,
+            max_nodes: 100,
+            max_refs: 150,
+            include_non_interactive: true,
+        },
+    );
+    assert!(depth_capped.truncated);
+    assert_eq!(depth_capped.ref_count, 0);
+}
+
+#[test]
+fn ui_ref_table_invalidation_distinguishes_stale_vs_unknown_refs() {
+    let mut table = UiRefTable::new();
+    assert!(table.is_empty());
+
+    let entry = |id: &str, generation: u64| UiRefEntry {
+        ref_id: id.to_string(),
+        generation,
+        pid: 123,
+        window_id: Some(10),
+        bundle_id: Some("com.apple.Notes".to_string()),
+        role: "AXButton".to_string(),
+        title: Some("New".to_string()),
+        bounds: None,
+        actions: vec!["AXPress".to_string()],
+        native_token: Some(1),
+    };
+
+    table.replace(1, 123, Some(10), vec![entry("e1", 1), entry("e2", 1)]);
+    assert_eq!(table.len(), 2);
+    assert_eq!(table.resolve("e1").unwrap().generation, 1);
+    assert_eq!(
+        table
+            .resolve_with_generation("e1", Some(1))
+            .unwrap()
+            .generation,
+        1
+    );
+
+    // Replacing with generation 2 (only e1) retires e2 -> StaleRef; e1 with gen 1 -> StaleRef.
+    table.replace(2, 123, Some(10), vec![entry("e1", 2)]);
+    assert!(
+        matches!(table.resolve("e2"), Err(DesktopError::StaleRef { ref_id, .. }) if ref_id == "e2")
+    );
+    assert!(matches!(
+        table.resolve_with_generation("e1", Some(1)),
+        Err(DesktopError::StaleRef { ref_id, .. }) if ref_id == "e1"
+    ));
+    assert!(matches!(
+        table.resolve("e99"),
+        Err(DesktopError::UnknownRef { ref_id }) if ref_id == "e99"
+    ));
+
+    // Full invalidation retires e1 as well.
+    let bumped = table.invalidate();
+    assert_eq!(bumped, 3);
+    assert!(table.is_empty());
+    assert!(
+        matches!(table.resolve("e1"), Err(DesktopError::StaleRef { ref_id, .. }) if ref_id == "e1")
+    );
+}
+
+#[test]
+fn switching_window_focus_invalidates_prior_window_refs_in_mock() {
+    let policy = AccessPolicy::with_exclude_pid(1);
+    let win_a = make_window(
+        10,
+        200,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(0.0, 0.0, 500.0, 500.0),
+    );
+    let win_b = make_window(
+        11,
+        201,
+        "Safari",
+        Some("com.apple.Safari"),
+        Rect::new(500.0, 0.0, 500.0, 500.0),
+    );
+
+    let backend = MockDesktopBackend::new()
+        .with_windows(vec![win_a, win_b])
+        .with_ui_tree(
+            10,
+            UiNode::new("AXWindow").with_children(vec![UiNode::new("AXButton").with_title("Save")]),
+        );
+
+    let (snap, table) = backend
+        .inspect_ui(10, &AxInspectOptions::default(), &policy)
+        .unwrap();
+    assert_eq!(snap.ref_count, 1);
+    assert!(table.resolve("e1").is_ok());
+
+    let cancel = CancellationToken::new();
+    assert!(
+        backend
+            .perform_action(
+                &DesktopAction::AxPress {
+                    ref_id: "e1".to_string()
+                },
+                &policy,
+                &cancel
+            )
+            .is_ok()
+    );
+
+    // Focus another window -> e1 from window 10 becomes stale!
+    backend.focus_window(11, &policy).unwrap();
+    let stale = backend.perform_action(
+        &DesktopAction::AxPress {
+            ref_id: "e1".to_string(),
+        },
+        &policy,
+        &cancel,
+    );
+    assert!(matches!(stale, Err(DesktopError::StaleRef { ref_id, .. }) if ref_id == "e1"));
+}
+
+// ============================================================================
+// 4. Hotkey Parsing & UTF-16 Surrogate-Safe Chunking
+// ============================================================================
+
+#[test]
+fn hotkey_spec_parses_aliases_normalizes_and_maps_virtual_keycodes() {
+    let spec = HotkeySpec::parse("Shift+Command+P").unwrap();
+    assert_eq!(spec.key, "p");
+    assert_eq!(
+        spec.modifiers,
+        vec![KeyModifier::Command, KeyModifier::Shift]
+    );
+    assert_eq!(spec.canonical_string(), "cmd+shift+p");
+    assert_eq!(spec.virtual_key_code(), Some(0x23));
+    assert_eq!(
+        spec.modifier_flags(),
+        KeyModifier::Command.cg_event_flag() | KeyModifier::Shift.cg_event_flag()
+    );
+
+    // Duplicate modifiers deduplicated, Unicode symbols supported.
+    let dup = HotkeySpec::parse("⌘+cmd+⌥+alt+left").unwrap();
+    assert_eq!(dup.canonical_string(), "cmd+opt+left");
+    assert_eq!(dup.virtual_key_code(), Some(0x7B));
+
+    // Escape & Return aliases.
+    let esc = HotkeySpec::parse("esc").unwrap();
+    assert_eq!(esc.key, "escape");
+    assert_eq!(esc.virtual_key_code(), Some(0x35));
+
+    let ret = HotkeySpec::parse("ctrl+enter").unwrap();
+    assert_eq!(ret.key, "return");
+    assert_eq!(ret.virtual_key_code(), Some(0x24));
+
+    // Literal `+` key (`cmd++`) sets implicit Shift bit on ANSI `=` key.
+    let zoom_in = HotkeySpec::parse("cmd++").unwrap();
+    assert_eq!(zoom_in.key, "plus");
+    assert_eq!(zoom_in.virtual_key_code(), Some(0x18));
+    assert_ne!(
+        zoom_in.modifier_flags() & KeyModifier::Shift.cg_event_flag(),
+        0
+    );
+
+    // Invalid specs fail cleanly.
+    for bad in [
+        "",
+        "   ",
+        "cmd",
+        "cmd+shift",
+        "cmd+a+b",
+        "cmd+unknownkey",
+        "cmd+",
+        "+a",
+    ] {
+        assert!(
+            matches!(
+                HotkeySpec::parse(bad),
+                Err(DesktopError::InvalidArgument { .. })
+            ),
+            "expected '{bad}' to fail parsing"
+        );
+    }
+}
+
+#[test]
+fn unicode_utf16_chunking_respects_20_unit_limit_without_splitting_surrogate_pairs() {
+    assert!(chunk_utf16_for_cgevent("", UNICODE_CHUNK_UTF16_UNITS).is_empty());
+
+    // 19 ASCII units + 1 emoji (2 UTF-16 units) = 21 units -> must split BEFORE the emoji!
+    let tricky = format!("{}🚀abc", "a".repeat(19));
+    let chunks = chunk_utf16_for_cgevent(&tricky, UNICODE_CHUNK_UTF16_UNITS);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0].len(), 19);
+    assert_eq!(chunks[1].len(), 5); // 2 (🚀) + 3 (abc)
+
+    // Verify every chunk decodes cleanly back to valid UTF-8 and reconstructs original string.
+    let mut reconstructed = String::new();
+    for chunk in &chunks {
+        assert!(chunk.len() <= UNICODE_CHUNK_UTF16_UNITS);
+        let piece = String::from_utf16(chunk).expect("chunk must never split a surrogate pair");
+        reconstructed.push_str(&piece);
+    }
+    assert_eq!(reconstructed, tricky);
+
+    // Pure emoji stream (15 emojis = 30 UTF-16 units) -> 2 chunks of 20 and 10 units.
+    let emojis = "🎉".repeat(15);
+    let emoji_chunks = chunk_utf16_for_cgevent(&emojis, UNICODE_CHUNK_UTF16_UNITS);
+    assert_eq!(emoji_chunks.len(), 2);
+    assert_eq!(emoji_chunks[0].len(), 20);
+    assert_eq!(emoji_chunks[1].len(), 10);
+    let rebuilt: String = emoji_chunks
+        .iter()
+        .map(|c| String::from_utf16(c).unwrap())
+        .collect();
+    assert_eq!(rebuilt, emojis);
+}
+
+// ============================================================================
+// 5. Batch Validation, Wait Bounds, Esc Cancellation & RAII Guard
+// ============================================================================
+
+#[test]
+fn batch_and_action_validation_enforce_limits() {
+    assert!(matches!(
+        validate_batch(&[]),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+
+    let eight: Vec<DesktopAction> = (0..MAX_BATCH_ACTIONS)
+        .map(|_| DesktopAction::Wait { duration_ms: 100 })
+        .collect();
+    assert!(validate_batch(&eight).is_ok());
+
+    let nine: Vec<DesktopAction> = (0..=MAX_BATCH_ACTIONS)
+        .map(|_| DesktopAction::Wait { duration_ms: 100 })
+        .collect();
+    assert!(matches!(
+        validate_batch(&nine),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+
+    // Wait boundary: 5000ms allowed, 5001ms rejected.
+    assert!(
+        validate_action(&DesktopAction::Wait {
+            duration_ms: MAX_WAIT_MS
+        })
+        .is_ok()
+    );
+    assert!(matches!(
+        validate_action(&DesktopAction::Wait {
+            duration_ms: MAX_WAIT_MS + 1
+        }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+
+    // Drag duration boundary & bad click counts / NaN coordinates rejected.
+    assert!(matches!(
+        validate_action(&DesktopAction::Drag {
+            from_x: 0.0,
+            from_y: 0.0,
+            to_x: 10.0,
+            to_y: 10.0,
+            button: MouseButton::Left,
+            duration_ms: MAX_WAIT_MS + 1,
+        }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        validate_action(&DesktopAction::Click {
+            x: 10.0,
+            y: 10.0,
+            button: MouseButton::Left,
+            clicks: 0,
+        }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        validate_action(&DesktopAction::Click {
+            x: f64::NAN,
+            y: 10.0,
+            button: MouseButton::Left,
+            clicks: 1,
+        }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+}
+
+#[test]
+fn physical_esc_cancels_batch_mid_execution_and_guard_cleans_up_on_drop() {
+    let policy = AccessPolicy::with_exclude_pid(1);
+    let win = make_window(
+        10,
+        500,
+        "TextEdit",
+        Some("com.apple.TextEdit"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    let backend = MockDesktopBackend::new().with_windows(vec![win]);
+    let cancel = CancellationToken::new();
+    let esc_count = Arc::new(AtomicUsize::new(0));
+    let esc_count_cb = Arc::clone(&esc_count);
+
+    let guard = backend
+        .start_esc_monitor(
+            cancel.clone(),
+            Arc::new(move || {
+                esc_count_cb.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+    assert!(guard.is_active());
+    assert!(backend.is_esc_monitor_active());
+
+    // Simulate physical Esc arriving right after the 2nd action completes!
+    let backend_for_hook = backend.clone();
+    let seen = Arc::new(AtomicUsize::new(0));
+    backend.set_action_hook(Some(Arc::new(move |_act| {
+        if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+            assert!(backend_for_hook.trigger_escape());
+        }
+    })));
+
+    let actions = vec![
+        DesktopAction::MoveMouse { x: 100.0, y: 100.0 },
+        DesktopAction::Click {
+            x: 100.0,
+            y: 100.0,
+            button: MouseButton::Left,
+            clicks: 1,
+        },
+        DesktopAction::TypeText {
+            text: "never typed".to_string(),
+        },
+        DesktopAction::Wait { duration_ms: 1_000 },
+    ];
+
+    let err = execute_action_batch(&backend, &actions, &policy, &cancel).unwrap_err();
+    assert!(matches!(
+        err,
+        DesktopError::Aborted {
+            completed_actions: 2,
+            ..
+        }
+    ));
+    assert_eq!(esc_count.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.recorded_actions().len(), 2);
+
+    // Dropping EscMonitorGuard tears down the monitor.
+    drop(guard);
+    assert!(!backend.is_esc_monitor_active());
+    assert!(!backend.trigger_escape());
+}
+
+#[test]
+fn cancellation_token_wakes_waiting_thread_immediately_without_sleeping() {
+    let token = CancellationToken::new();
+    let token_worker = token.clone();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let barrier_worker = Arc::clone(&barrier);
+
+    let waiter = std::thread::spawn(move || {
+        barrier_worker.wait();
+        // Wait up to 5 seconds; cancelled immediately by main thread.
+        token_worker.wait_timeout(Duration::from_secs(5))
+    });
+
+    barrier.wait();
+    token.cancel("physical Esc pressed");
+
+    let was_cancelled = waiter.join().unwrap();
+    assert!(was_cancelled);
+    assert!(token.is_cancelled());
+    assert_eq!(token.reason().as_deref(), Some("physical Esc pressed"));
+}
+
+#[test]
+fn batch_with_injectable_wait_executes_and_aborts_deterministically() {
+    let policy = AccessPolicy::with_exclude_pid(1);
+    let win = make_window(
+        1,
+        100,
+        "Safari",
+        Some("com.apple.Safari"),
+        Rect::new(0.0, 0.0, 1_000.0, 800.0),
+    );
+    let backend = MockDesktopBackend::new().with_windows(vec![win]);
+    let cancel = CancellationToken::new();
+
+    let batch = vec![
+        DesktopAction::MoveMouse { x: 10.0, y: 10.0 },
+        DesktopAction::Wait { duration_ms: 5_000 },
+        DesktopAction::Hotkey {
+            spec: HotkeySpec::parse("cmd+r").unwrap(),
+        },
+    ];
+
+    let mut waited_ms = Vec::new();
+    let out = execute_action_batch_with_wait(&backend, &batch, &policy, &cancel, |dur, _| {
+        waited_ms.push(dur.as_millis() as u64);
+        false
+    })
+    .unwrap();
+    assert_eq!(out.completed.len(), 3);
+    assert_eq!(waited_ms, vec![5_000]);
+
+    // Cancel during wait -> aborted after 1 completed action.
+    let err = execute_action_batch_with_wait(&backend, &batch, &policy, &cancel, |_, tok| {
+        tok.cancel("esc during wait");
+        true
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        DesktopError::Aborted {
+            completed_actions: 1,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn esc_monitor_guard_stop_is_idempotent() {
+    let stopped = Arc::new(AtomicUsize::new(0));
+    let stopped_clone = Arc::clone(&stopped);
+    let mut guard = EscMonitorGuard::new(move || {
+        stopped_clone.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(guard.is_active());
+    guard.stop();
+    assert!(!guard.is_active());
+    guard.stop();
+    drop(guard);
+    assert_eq!(stopped.load(Ordering::SeqCst), 1);
+}
+
+// ============================================================================
+// 6. End-to-End Mock Flows, TCC Gates & Non-macOS Stub Contract
+// ============================================================================
+
+#[test]
+fn mock_end_to_end_flow_tcc_hud_settings_screenshot_ax_and_input() {
+    let policy = AccessPolicy::with_exclude_pid(10);
+    let mut safari = make_window(
+        42,
+        200,
+        "Safari",
+        Some("com.apple.Safari"),
+        Rect::new(100.0, 50.0, 1_200.0, 800.0),
+    );
+    safari.is_focused = true;
+
+    let tree = UiNode::new("AXWindow")
+        .with_title("Example")
+        .with_children(vec![
+            UiNode::new("AXTextField")
+                .with_title("Address")
+                .with_bounds(Rect::new(200.0, 80.0, 600.0, 30.0)),
+            UiNode::new("AXButton")
+                .with_title("Reload")
+                .with_actions(["AXPress"])
+                .with_bounds(Rect::new(820.0, 80.0, 40.0, 30.0)),
+        ]);
+
+    let backend = MockDesktopBackend::new()
+        .with_displays(vec![MockDisplay {
+            display_id: 7,
+            bounds: Rect::new(0.0, 0.0, 1_440.0, 900.0),
+            backing_scale: 2.0,
+        }])
+        .with_windows(vec![safari])
+        .with_ui_tree(42, tree);
+
+    // TCC check + System Settings deep links.
+    assert!(backend.tcc_status().unwrap().all_granted());
+    backend
+        .open_system_settings(SystemSettingsPane::Accessibility)
+        .unwrap();
+    backend
+        .open_system_settings(SystemSettingsPane::ScreenRecording)
+        .unwrap();
+    assert_eq!(
+        backend.opened_settings_panes(),
+        vec![
+            SystemSettingsPane::Accessibility,
+            SystemSettingsPane::ScreenRecording
+        ]
+    );
+    assert!(
+        SystemSettingsPane::Accessibility
+            .url()
+            .contains("Privacy_Accessibility")
+    );
+    assert!(
+        SystemSettingsPane::ScreenRecording
+            .url()
+            .contains("Privacy_ScreenCapture")
+    );
+
+    // HUD lifecycle.
+    let hud = HudState::new("Session 1", "Controlling Safari").with_detail("Clicking Reload");
+    backend.show_hud(&hud).unwrap();
+    assert_eq!(backend.current_hud().as_ref(), Some(&hud));
+    backend.hide_hud().unwrap();
+    assert_eq!(backend.current_hud(), None);
+    assert_eq!(backend.hud_history().len(), 2);
+
+    // Screenshot PNG & JPEG with zoom.
+    let png = backend
+        .capture_screenshot(
+            &ScreenshotRequest::window(42).with_region(Rect::new(200.0, 80.0, 300.0, 200.0)),
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(png.format, ImageFormat::Png);
+    assert!(png.bytes.starts_with(b"\x89PNG"));
+    assert_eq!(png.coordinate_space.image_width, 600);
+    assert_eq!(png.coordinate_space.image_height, 400);
+
+    let jpg = backend
+        .capture_screenshot(
+            &ScreenshotRequest::display(Some(7)).with_format(ImageFormat::jpeg_default()),
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(jpg.format.mime_type(), "image/jpeg");
+    assert_eq!(jpg.format.extension(), "jpg");
+    assert!(jpg.bytes.starts_with(&[0xFF, 0xD8]));
+
+    // Inspect UI + AX actions + keyboard + scroll batch.
+    let (snap, _table) = backend
+        .inspect_ui(42, &AxInspectOptions::default(), &policy)
+        .unwrap();
+    assert_eq!(snap.ref_count, 2);
+
+    let cancel = CancellationToken::new();
+    let batch = vec![
+        DesktopAction::AxSetValue {
+            ref_id: "e1".to_string(),
+            value: "https://example.com".to_string(),
+        },
+        DesktopAction::AxPress {
+            ref_id: "e2".to_string(),
+        },
+        DesktopAction::Scroll {
+            x: 500.0,
+            y: 400.0,
+            delta_x: 0,
+            delta_y: -120,
+        },
+        DesktopAction::TypeText {
+            text: "hello 世界".to_string(),
+        },
+    ];
+    let result = execute_action_batch(&backend, &batch, &policy, &cancel).unwrap();
+    assert_eq!(result.completed.len(), 4);
+
+    // Missing TCC permissions produce structured PermissionDenied / Unsupported errors.
+    backend.set_tcc_status(TccStatus {
+        accessibility: false,
+        screen_recording: false,
+        macos_supported: true,
+    });
+    assert!(matches!(
+        backend.inspect_ui(42, &AxInspectOptions::default(), &policy),
+        Err(DesktopError::PermissionDenied {
+            permission: TccPermission::Accessibility,
+            ..
+        })
+    ));
+    assert!(matches!(
+        backend.capture_screenshot(&ScreenshotRequest::display(None), &policy),
+        Err(DesktopError::PermissionDenied {
+            permission: TccPermission::ScreenRecording,
+            ..
+        })
+    ));
+
+    backend.set_tcc_status(TccStatus {
+        accessibility: true,
+        screen_recording: true,
+        macos_supported: false,
+    });
+    assert!(matches!(
+        backend.capture_screenshot(&ScreenshotRequest::display(None), &policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn unsupported_stub_returns_unsupported_for_all_operations() {
+    let stub = UnsupportedDesktopBackend::new();
+    let policy = AccessPolicy::current_process();
+    let cancel = CancellationToken::new();
+
+    assert!(matches!(
+        stub.tcc_status(),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.open_system_settings(SystemSettingsPane::Accessibility),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.list_windows(&policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.focus_window(1, &policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.inspect_ui(1, &AxInspectOptions::default(), &policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.capture_screenshot(&ScreenshotRequest::display(None), &policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.hit_test(0.0, 0.0, &policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.perform_action(&DesktopAction::Wait { duration_ms: 1 }, &policy, &cancel),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.start_esc_monitor(cancel, Arc::new(|| {})),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.show_hud(&HudState::new("s", "active")),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.hide_hud(),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    stub.invalidate_refs();
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_native_backend_safe_non_interactive_smoke() {
+    let backend = cypher_desktop_control::native_backend();
+    let status = backend.tcc_status().unwrap();
+    // On macOS 14+ host, ScreenCaptureKit weak symbol resolves.
+    assert!(status.macos_supported);
+
+    // Without NSApp initialized in test process, HUD calls must be safe no-ops.
+    backend
+        .show_hud(&HudState::new("Test", "Smoke check"))
+        .unwrap();
+    backend.hide_hud().unwrap();
+
+    // Clearing refs without an active snapshot is safe.
+    backend.invalidate_refs();
+
+    // Listing windows (even without Screen Recording) never includes our own PID or blocked apps.
+    let policy = AccessPolicy::current_process();
+    if let Ok(windows) = backend.list_windows(&policy) {
+        let my_pid = std::process::id();
+        for win in &windows {
+            assert_ne!(win.pid, my_pid);
+            assert!(!policy.is_blocked_bundle_id(win.bundle_id.as_deref()));
+        }
+    }
+
+    // Confirm DesktopBackend is Send + Sync and object-safe for both native and mock.
+    fn assert_backend<B: DesktopBackend + Send + Sync + 'static>(_b: B) {}
+    assert_backend(cypher_desktop_control::native_backend());
+    assert_backend(MockDesktopBackend::new());
+    let _boxed: Box<dyn DesktopBackend> = Box::new(cypher_desktop_control::native_backend());
+}
+
+#[test]
+fn keyboard_actions_reject_blocked_or_self_frontmost_windows() {
+    let self_pid = 8_000;
+    let policy = AccessPolicy::with_exclude_pid(self_pid);
+    let cancel = CancellationToken::new();
+
+    let mut self_focused = make_window(
+        1,
+        self_pid,
+        "Cypher",
+        Some("ai.mvp-lab.cypher"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    self_focused.is_focused = true;
+
+    let backend = MockDesktopBackend::new().with_windows(vec![self_focused]);
+    assert_eq!(
+        backend.perform_action(
+            &DesktopAction::TypeText {
+                text: "secret".to_string(),
+            },
+            &policy,
+            &cancel,
+        ),
+        Err(DesktopError::SelfBlocked { pid: self_pid })
+    );
+
+    let mut keychain_focused = make_window(
+        2,
+        9_001,
+        "Keychain Access",
+        Some("com.apple.keychainaccess"),
+        Rect::new(0.0, 0.0, 600.0, 500.0),
+    );
+    keychain_focused.is_focused = true;
+    backend.set_windows(vec![keychain_focused]);
+
+    assert_eq!(
+        backend.perform_action(
+            &DesktopAction::Hotkey {
+                spec: HotkeySpec::parse("cmd+c").unwrap(),
+            },
+            &policy,
+            &cancel,
+        ),
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.apple.keychainaccess".to_string(),
+        })
+    );
+}
+
+#[test]
+fn ax_pruning_respects_include_non_interactive_false_and_subrole_secure_redaction() {
+    let mut subrole_secure = UiNode::new("AXTextField")
+        .with_title("PIN")
+        .with_value("9999");
+    subrole_secure.subrole = Some("AXSecureTextField".to_string());
+
+    let static_label = UiNode::new("AXStaticText").with_title("Decorative caption");
+    let action_btn = UiNode::new("AXButton").with_title("Continue");
+
+    let root =
+        UiNode::new("AXWindow").with_children(vec![static_label, subrole_secure, action_btn]);
+
+    let pruned = prune_and_cap_tree(
+        root,
+        1,
+        500,
+        Some(1),
+        None,
+        &AxInspectOptions {
+            include_non_interactive: false,
+            ..AxInspectOptions::default()
+        },
+    );
+
+    // Static text leaf stripped; subrole-secure field redacted & kept; button kept.
+    assert_eq!(pruned.root.children.len(), 2);
+    assert_eq!(pruned.root.children[0].title.as_deref(), Some("PIN"));
+    assert_eq!(pruned.root.children[0].value, None);
+    assert_eq!(pruned.root.children[0].ref_id.as_deref(), Some("e1"));
+    assert_eq!(pruned.root.children[1].title.as_deref(), Some("Continue"));
+    assert_eq!(pruned.root.children[1].ref_id.as_deref(), Some("e2"));
+}
