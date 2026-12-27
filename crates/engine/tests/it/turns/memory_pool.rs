@@ -252,6 +252,7 @@ fn parking_harness(
             Ok(support::channel_stream(rx))
         })
         .steering()
+        .own_interrupt_exit()
         .background_activity(move |chat_id| {
             bg_state
                 .harness_bg

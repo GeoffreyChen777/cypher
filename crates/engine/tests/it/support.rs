@@ -42,6 +42,7 @@ pub struct TestHarness {
     fast_modes: Option<FastModes>,
     commands: Vec<cypher_proto::SlashCommand>,
     background_activity: Option<cypher_engine::BackgroundActivityHook>,
+    own_interrupt_exit: bool,
 }
 
 /// The `/` menu Fast mode toggles a harness was given: (chat id, enabled).
@@ -70,7 +71,16 @@ impl TestHarness {
             fast_modes: None,
             commands: Vec::new(),
             background_activity: None,
+            own_interrupt_exit: false,
         }
+    }
+
+    /// Let the closure's stream observe `controls.interrupt` and close on its
+    /// own schedule instead of wrapping it in [`until_interrupted`]. Needed by
+    /// tests that gate stream teardown behind a barrier after cancellation.
+    pub fn own_interrupt_exit(mut self) -> Self {
+        self.own_interrupt_exit = true;
+        self
     }
 
     /// Report harness-level background activity for a chat (e.g., detached
@@ -180,7 +190,11 @@ impl Harness for TestHarness {
     ) -> Result<EventStream, HarnessError> {
         let interrupt = controls.interrupt.clone();
         let stream = (self.run)(request, controls)?;
-        Ok(until_interrupted(stream, interrupt))
+        if self.own_interrupt_exit {
+            Ok(stream)
+        } else {
+            Ok(until_interrupted(stream, interrupt))
+        }
     }
 }
 
