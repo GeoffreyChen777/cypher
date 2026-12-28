@@ -74,7 +74,7 @@ bash scripts/check.sh runtime    # Pi runtime suites that need no staged runtime
 bash scripts/check.sh workflows  # actionlint + workflow policy (downloads actionlint)
 bash scripts/check.sh macos      # macOS: macos-lint, then macos-test
 bash scripts/check.sh macos-lint # workspace clippy -D warnings (gpui included)
-bash scripts/check.sh macos-test # icon, cypher-ui tests, Rust/Swift preview vectors
+bash scripts/check.sh macos-test # icon and desktop UI (cypher-ui) tests
 bash scripts/check.sh ios        # swift-format lint + iOS unit tests (pinned Xcode)
 bash scripts/check.sh all        # everything except ios; macos only on a Mac
 bash scripts/check-linux.sh      # CI's Linux checks in Docker, from a Mac (below)

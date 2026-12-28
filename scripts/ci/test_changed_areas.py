@@ -33,7 +33,9 @@ class Areas(unittest.TestCase):
     def test_ios_changes_run_ios_alone(self):
         for path in ("apps/ios/Cypher/Home/HomeView.swift", "apps/ios/CypherTests/TestSupport.swift",
                      "apps/ios/Cypher.xcodeproj/project.pbxproj", "apps/ios/README.md",
-                     "apps/ios/Cypher/Sync/RegistryClient.swift"):
+                     "apps/ios/Cypher/Sync/RegistryClient.swift",
+                     "apps/ios/Cypher/Sync/StreamPreview.swift",
+                     "apps/ios/Cypher/Vendor/Argon2/core.c"):
             self.assertEqual(changed_areas.areas([path]), {"rust": False, "ios": True}, path)
 
     def test_rust_changes_run_rust_alone(self):
@@ -45,18 +47,12 @@ class Areas(unittest.TestCase):
             self.assertEqual(changed_areas.areas([path]), {"rust": True, "ios": False}, path)
 
     def test_shared_inputs_run_both(self):
-        for path in ("protocol/vectors/chat-frames-v1.json", "scripts/check.sh",
-                     "apps/ios/Cypher/Sync/StreamPreview.swift"):
+        for path in ("protocol/vectors/chat-frames-v1.json", "scripts/check.sh"):
             self.assertEqual(changed_areas.areas([path]), ALL, path)
 
     def test_a_path_nobody_listed_runs_rust(self):
         self.assertEqual(changed_areas.areas(["a-new-directory/file"]),
                          {"rust": True, "ios": False})
-
-    def test_the_vendored_c_the_macos_stage_links_counts_as_rust(self):
-        files = ["apps/ios/Cypher/Vendor/Argon2/core.c"]
-        self.assertTrue(changed_areas.areas(files)["rust"])
-        self.assertTrue(changed_areas.areas(files)["ios"])
 
     def test_one_relevant_file_among_many_is_enough(self):
         files = ["docs/README.md", "apps/landing/public/index.html", "crates/doc/src/lib.rs"]
@@ -69,7 +65,6 @@ class Inputs(unittest.TestCase):
         check = (ROOT / "scripts/check.sh").read_text()
         stage = check[check.index("stage_macos_test() {"):check.index("stage_macos() {")]
         compiled = set(re.findall(r"apps/\S+\.swift", stage))
-        self.assertTrue(compiled)
         self.assertEqual(compiled, {path for path in changed_areas.RUST_READS
                                     if path.endswith(".swift")})
 

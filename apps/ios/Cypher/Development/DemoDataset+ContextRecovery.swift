@@ -241,7 +241,10 @@ extension DemoDataset {
     /// a trigger; the strip says the host is writing context, then
     /// restarting; the prompt and the failed reply leave the transcript, and
     /// the prompt comes back captioned and gets a real answer.
-    func playRecoveryStory(store: SessionStore, chatId: String, prompt: String) {
+    func playRecoveryStory(
+        store: SessionStore, chatId: String, prompt: String,
+        pause: @escaping @MainActor (UInt64) async -> Bool = DemoDataset.pause
+    ) {
         recoveryTask?.cancel()
         recoveryTask = Task { [weak self, weak store] in
             guard let self, let store else { return }
@@ -256,7 +259,7 @@ extension DemoDataset {
                 ])
             let failure =
                 "Sorry, I can't access the staging cluster from this sandbox, so I can't deploy the preview build."
-            guard await Self.stream(failure, into: failedId, of: store, after: []) else { return }
+            guard await Self.stream(failure, into: failedId, of: store, after: [], pause: pause) else { return }
 
             // A trigger matched: the host writes context, then restarts.
             let began = nowMs()
@@ -264,10 +267,10 @@ extension DemoDataset {
                 stage: .writingContext, trigger: "I can't access", matchedIn: .response,
                 attempt: 1, startedAt: began)
             self.setRecoverySession(chatId, status: .idle, recovery: progress)
-            guard await Self.pause(4_500) else { return }
+            guard await pause(4_500) else { return }
             progress.stage = .restarting
             self.setRecoverySession(chatId, status: .idle, recovery: progress)
-            guard await Self.pause(1_600) else { return }
+            guard await pause(1_600) else { return }
 
             let resent = nowMs()
             let previous = before.last { $0.role == .assistant }
@@ -291,17 +294,17 @@ extension DemoDataset {
                 ])
             let deploy = RenderToolCall(
                 tag: "exec", fields: ["command": "make deploy-preview PR=482 ENV=staging"])
-            guard await Self.pause(500) else { return }
+            guard await pause(500) else { return }
             Self.update(answerId, of: store) {
                 $0.parts = [.tool(id: "x1", call: deploy, isError: false, resolved: false)]
             }
-            guard await Self.pause(1_800) else { return }
+            guard await pause(1_800) else { return }
             let tools: [MessagePart] = [.tool(id: "x1", call: deploy, isError: false, resolved: true)]
             let success = """
                 Deployed `preview:pr-482` to staging with the cluster's kubeconfig. \
                 The preview is live at **https://pr-482.preview.staging.example.dev** and its health check passes.
                 """
-            guard await Self.stream(success, into: answerId, of: store, after: tools) else { return }
+            guard await Self.stream(success, into: answerId, of: store, after: tools, pause: pause) else { return }
             self.setRecoverySession(chatId, status: .idle, preview: "Deployed preview:pr-482 to staging.")
         }
     }
@@ -324,7 +327,8 @@ extension DemoDataset {
     /// Streams `text` into the entry word by word, then settles it. False
     /// when the replay was cancelled or the entry is gone.
     private static func stream(
-        _ text: String, into entryId: String, of store: SessionStore, after parts: [MessagePart]
+        _ text: String, into entryId: String, of store: SessionStore, after parts: [MessagePart],
+        pause: @MainActor (UInt64) async -> Bool
     ) async -> Bool {
         let words = text.split(separator: " ", omittingEmptySubsequences: false)
         var shown = ""
@@ -349,7 +353,7 @@ extension DemoDataset {
         return true
     }
 
-    private static func pause(_ ms: UInt64) async -> Bool {
+    static func pause(_ ms: UInt64) async -> Bool {
         try? await Task.sleep(nanoseconds: ms * 1_000_000)
         return !Task.isCancelled
     }

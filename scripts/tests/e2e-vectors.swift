@@ -4,7 +4,7 @@
 // without a simulator. The vectors come from the Rust implementation
 // (crates/e2e/tests/it/vectors.rs), so this proves the Swift envelopes, wraps,
 // HPKE envelopes, recovery derivation, sealed fields and readiness rule match
-// it byte for byte. scripts/check.sh's macos-test stage builds and runs it.
+// it byte for byte. CI runs these vectors via `CypherTests` (`E2ETests`).
 import CryptoKit
 import Foundation
 

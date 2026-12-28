@@ -17,7 +17,7 @@
 #   workflows    actionlint and the workflow policy (downloads actionlint)
 #   macos        macOS only: macos-lint and macos-test
 #   macos-lint   workspace clippy (gpui included)
-#   macos-test   icon, UI tests, and the Rust/Swift preview, trust and e2e vectors
+#   macos-test   icon and desktop UI (cypher-ui) tests
 #   ios          swift-format lint and the iOS unit tests on a simulator, with the
 #                Xcode pinned in .xcode-version
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
@@ -83,15 +83,15 @@ stage_rust_test() {
 }
 
 stage_rust_build() {
-  # Both development suites select the same packages and features, so the
-  # second reuses the first's build.
-  local development=(--locked --no-default-features -p cypher -p cypher-engine
-    --features cypher/development)
-  run "$CARGO" test "${development[@]}" --test development_profile
-  run "$CARGO" test "${development[@]}" --lib development_auth_tests
+  local target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  # Both development suites select the same packages and features; running
+  # them in one invocation builds and tests all 7 cases in a single pass.
+  run "$CARGO" test --locked --no-fail-fast --no-default-features -p cypher -p cypher-engine \
+    --features cypher/development --lib --test development_profile \
+    -- development_profile_tests development_auth_tests
   run "$CARGO" build --locked --no-default-features -p cypher
-  run "$PYTHON" scripts/ci/check-production-profile.py "$ROOT/target/debug/cypher"
-  run "$PYTHON" scripts/tests/test-linux-cli.py --binary target/debug/cypher
+  run "$PYTHON" scripts/ci/check-production-profile.py "$target_dir/debug/cypher"
+  run "$PYTHON" scripts/tests/test-linux-cli.py --binary "$target_dir/debug/cypher"
 }
 
 stage_rust() {
@@ -142,42 +142,7 @@ stage_macos_lint() {
 stage_macos_test() {
   require_macos macos-test
   run bash scripts/tests/test-macos-icon.sh
-  # cypher-sync's library holds the Rust side of the preview vectors; testing
-  # it with cypher-ui compiles their shared crates once.
-  run "$CARGO" test --locked --no-fail-fast -p cypher-ui -p cypher-sync --lib
-  local out
-  out="$(mktemp -d)"
-  run xcrun swiftc apps/ios/Cypher/Sync/ChatFrames.swift apps/ios/Cypher/Sync/StreamPreview.swift \
-    apps/ios/Cypher/Sync/PreviewProjection.swift scripts/tests/stream-preview-vectors.swift \
-    -o "$out/preview-vectors"
-  run "$out/preview-vectors" protocol/vectors/stream-preview-v1.json \
-    protocol/vectors/preview-reducer-v1.json
-  run xcrun swiftc -module-cache-path "$out/module-cache" apps/ios/Cypher/Sync/DeviceTrust.swift \
-    scripts/tests/device-trust-vectors.swift -o "$out/trust-vectors"
-  run "$out/trust-vectors" protocol/vectors/device-trust-v1.json
-  run xcrun swiftc -module-cache-path "$out/module-cache" apps/ios/Cypher/Sync/CommandSignature.swift \
-    scripts/tests/command-signing-vectors.swift -o "$out/command-vectors"
-  run "$out/command-vectors" protocol/vectors/command-signing-v1.json
-  # End-to-end keys and envelopes; Argon2 is the vendored reference C.
-  local argon2=apps/ios/Cypher/Vendor/Argon2 source
-  mkdir -p "$out/argon2"
-  for source in "$argon2"/{argon2,core,encoding,ref,thread}.c "$argon2"/blake2/blake2b.c; do
-    run xcrun clang -c -O2 -I "$argon2" "$source" -o "$out/argon2/$(basename "$source" .c).o"
-  done
-  run xcrun swiftc -module-cache-path "$out/module-cache" -import-objc-header "$argon2/Cypher-Bridging-Header.h" \
-    apps/ios/Cypher/Sync/DeviceTrust.swift apps/ios/Cypher/Sync/E2EEnvelope.swift \
-    apps/ios/Cypher/Sync/E2EKeys.swift apps/ios/Cypher/Sync/E2ERecovery.swift \
-    apps/ios/Cypher/Sync/E2EFields.swift apps/ios/Cypher/Sync/E2EPolicy.swift \
-    scripts/tests/e2e-vectors.swift "$out"/argon2/*.o -o "$out/e2e-vectors"
-  run "$out/e2e-vectors" protocol/vectors/e2e-keys-v1.json protocol/vectors/e2e-rows-v1.json
-  run xcrun swiftc -module-cache-path "$out/module-cache" \
-    apps/ios/Cypher/Bots/BotModels.swift apps/ios/Cypher/Bots/BotRecords.swift \
-    apps/ios/Cypher/Bots/BotRecordSet.swift apps/ios/Cypher/Bots/BotTopics.swift \
-    apps/ios/Cypher/Bots/TopicPlain.swift apps/ios/Cypher/Bots/BotNetwork.swift \
-    apps/ios/Cypher/Bots/MemoryModels.swift apps/ios/Cypher/Bots/ParallelTopics.swift \
-    scripts/tests/work-v2-vectors.swift -o "$out/work-v2-vectors"
-  run "$out/work-v2-vectors" protocol/vectors/work-v2-v1.json
-  rm -rf "$out"
+  run "$CARGO" test --locked --no-fail-fast -p cypher-ui --lib
 }
 
 stage_macos() {

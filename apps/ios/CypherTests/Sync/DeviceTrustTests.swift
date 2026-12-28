@@ -83,8 +83,26 @@ final class DeviceTrustVectorTests: XCTestCase {
         }
         let verified = try TrustChain.verify(entries)
         XCTAssertEqual(verified.members.keys.sorted(), chain["members"] as? [String])
+        XCTAssertEqual(verified.removed.sorted(), chain["removed"] as? [String])
         XCTAssertEqual(verified.requirePaired, chain["requirePaired"] as? Bool)
         XCTAssertEqual(verified.receiveOnly.sorted(), chain["receiveOnly"] as? [String])
+        XCTAssertEqual(TrustHex.encode(try XCTUnwrap(verified.head)), raw.last?["hash"] as? String)
+        if case .same = try verified.compare(entries) {} else { XCTFail("expected .same") }
+        if case .behind = try verified.compare(Array(entries.prefix(2))) {} else { XCTFail("expected .behind") }
+        let shorter = try TrustChain.verify(Array(entries.prefix(2)))
+        if case .ahead = try shorter.compare(entries) {} else { XCTFail("expected .ahead") }
+
+        for d in try XCTUnwrap(file["devices"] as? [[String: Any]]) {
+            let pub = try decode(TrustDevicePublic.self, d["public"])
+            XCTAssertEqual(pub.fingerprint, d["fingerprint"] as? String, pub.id)
+            let sign = try Curve25519.Signing.PrivateKey(
+                rawRepresentation: XCTUnwrap(TrustHex.decode(d["signSecret"] as? String ?? "")))
+            let dh = try Curve25519.KeyAgreement.PrivateKey(
+                rawRepresentation: XCTUnwrap(TrustHex.decode(d["dhSecret"] as? String ?? "")))
+            XCTAssertEqual(TrustHex.encode(sign.publicKey.rawRepresentation), pub.signPub, pub.id)
+            XCTAssertEqual(TrustHex.encode(dh.publicKey.rawRepresentation), pub.dhPub, pub.id)
+        }
+
         for invalid in try XCTUnwrap(file["invalidChains"] as? [[String: Any]]) {
             let name = invalid["name"] as? String ?? ""
             XCTAssertThrowsError(try TrustChain.verify(decode([TrustEntry].self, invalid["entries"])), name) {
@@ -102,25 +120,71 @@ final class DeviceTrustVectorTests: XCTestCase {
         let join = try XCTUnwrap(pairing["join"] as? [String: Any])
         let device = try decode(TrustDevicePublic.self, join["device"])
         XCTAssertEqual(TrustHex.encode(code.joinMac(device)), join["mac"] as? String)
+        let welcome = try XCTUnwrap(pairing["welcome"] as? [String: Any])
+        let welcomeMac = code.welcomeMac(
+            seq: try XCTUnwrap((welcome["seq"] as? NSNumber)?.uint64Value),
+            entry: try XCTUnwrap(TrustHex.decode(welcome["entry"] as? String ?? "")),
+            device: device)
+        XCTAssertEqual(TrustHex.encode(welcomeMac), welcome["mac"] as? String)
+        XCTAssertNil(PairingCode("0000-0000-0000-0000-000U"))
+        XCTAssertNil(PairingCode("0000"))
 
         let noise = try XCTUnwrap(file["noise"] as? [String: Any])
+        XCTAssertEqual(noise["pattern"] as? String, NoiseInitiator.pattern)
+        let hostId = try XCTUnwrap(noise["host"] as? String)
+        XCTAssertEqual(TrustHex.encode(NoiseInitiator.prologue(hostDeviceId: hostId)), noise["prologue"] as? String)
         let devices = try XCTUnwrap(file["devices"] as? [[String: Any]])
         func vectorDevice(_ id: String) throws -> [String: Any] {
             try XCTUnwrap(devices.first { ($0["public"] as? [String: Any])?["id"] as? String == id })
         }
-        let client = try vectorDevice(try XCTUnwrap(noise["client"] as? String))
-        let host = try vectorDevice(try XCTUnwrap(noise["host"] as? String))
-        var initiator = NoiseInitiator(
-            local: try .init(rawRepresentation: XCTUnwrap(TrustHex.decode(client["dhSecret"] as? String ?? ""))),
-            hostDeviceId: try XCTUnwrap(noise["host"] as? String),
-            hostKey: try .init(
-                rawRepresentation: XCTUnwrap(
-                    TrustHex.decode((host["public"] as? [String: Any])?["dhPub"] as? String ?? ""))),
-            ephemeral: try .init(
-                rawRepresentation: XCTUnwrap(TrustHex.decode(noise["clientEphemeral"] as? String ?? ""))))
-        let first = try initiator.first(localDeviceId: try XCTUnwrap(noise["client"] as? String))
+        let clientId = try XCTUnwrap(noise["client"] as? String)
+        let client = try vectorDevice(clientId)
+        let host = try vectorDevice(hostId)
+        func makeInitiator() throws -> NoiseInitiator {
+            NoiseInitiator(
+                local: try .init(rawRepresentation: XCTUnwrap(TrustHex.decode(client["dhSecret"] as? String ?? ""))),
+                hostDeviceId: hostId,
+                hostKey: try .init(
+                    rawRepresentation: XCTUnwrap(
+                        TrustHex.decode((host["public"] as? [String: Any])?["dhPub"] as? String ?? ""))),
+                ephemeral: try .init(
+                    rawRepresentation: XCTUnwrap(TrustHex.decode(noise["clientEphemeral"] as? String ?? ""))))
+        }
+        var initiator = try makeInitiator()
+        let first = try initiator.first(localDeviceId: clientId)
         XCTAssertEqual(TrustHex.encode(first), noise["first"] as? String)
-        XCTAssertNoThrow(try initiator.finish(reply: XCTUnwrap(TrustHex.decode(noise["reply"] as? String ?? ""))))
+        let replyData = try XCTUnwrap(TrustHex.decode(noise["reply"] as? String ?? ""))
+        var session = try initiator.finish(reply: replyData)
+
+        let messages = try XCTUnwrap(noise["messages"] as? [[String: Any]])
+        for message in messages {
+            let len = try XCTUnwrap((message["plaintextLen"] as? NSNumber)?.intValue)
+            let plaintext = Data((0..<len).map { UInt8($0 % 251) })
+            if message["from"] as? String == "client" {
+                let fragments = try session.seal(plaintext)
+                if let expected = message["fragments"] as? [String] {
+                    XCTAssertEqual(fragments.map(TrustHex.encode), expected, "client message of \(len) bytes")
+                } else {
+                    let hashes = fragments.map { TrustHex.encode(Data(SHA256.hash(data: $0))) }
+                    XCTAssertEqual(hashes, message["fragmentSha256"] as? [String], "client message of \(len) bytes")
+                }
+            } else {
+                var opened: Data?
+                for fragment in try XCTUnwrap(message["fragments"] as? [String]) {
+                    opened = try session.open(try XCTUnwrap(TrustHex.decode(fragment)))
+                }
+                XCTAssertEqual(opened, plaintext, "host message of \(len) bytes")
+            }
+        }
+
+        // A tampered fragment is refused.
+        var replay = try makeInitiator()
+        _ = try replay.first(localDeviceId: clientId)
+        var fresh = try replay.finish(reply: replyData)
+        let hostMessage = try XCTUnwrap(messages.first { $0["from"] as? String == "host" })
+        var broken = try XCTUnwrap(TrustHex.decode(try XCTUnwrap((hostMessage["fragments"] as? [String])?.first)))
+        broken[broken.startIndex + 3] ^= 1
+        XCTAssertThrowsError(try fresh.open(broken))
     }
 
     func testRefusalsReadLikeTheDesktop() {

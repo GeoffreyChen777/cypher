@@ -7,10 +7,18 @@ import SwiftUI
 @main
 struct CypherApp: App {
     @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
-    @State private var model = AppModel()
+    @State private var model: AppModel?
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        // Unit tests host their own views/windows via UIWindowScene; skip
+        // AppModel + RootView startup so the background app does not contend
+        // on the main thread during XCTest. XCUITest injects this variable
+        // into the test runner process, not the app under test.
+        let isUnitTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        _model = State(initialValue: isUnitTesting ? nil : AppModel())
+        guard !isUnitTesting else { return }
+
         // Navigation titles in the app's type. Only the text attributes: a
         // UINavigationBarAppearance override would replace the system's
         // Liquid Glass bar treatment.
@@ -28,43 +36,49 @@ struct CypherApp: App {
 
     var body: some Scene {
         WindowGroup(id: Self.mainWindowID) {
-            RootView()
-                .environment(model)
-                // Monochrome controls: glass buttons, toolbar icons, and
-                // toggles follow the text color — accent stays paint
-                // for status/markdown, never chrome.
-                .tint(Theme.text)
-                .background(Theme.bg)
-                .onAppear { pushDelegate.controller = model.notifications }
-                .overlay(alignment: .top) {
-                    InAppNotificationBanner(controller: model.notifications, data: model.data)
-                }
-                .modifier(AppAppearanceModifier())
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .background {
-                        model.notifications.setForeground(false)
-                        model.didEnterBackground()
-                    } else if phase == .active {
-                        // Case A (short switch before keep-alive expiration):
-                        // sockets stayed live — non-disruptive check only.
-                        // Case B (after suspension): tear down dead sockets
-                        // and redial immediately in parallel.
-                        let resume = model.foregrounded()
-                        model.notifications.setForeground(true, afterSuspension: resume.afterSuspension)
-                    } else {
-                        model.notifications.setForeground(false)
+            if let model {
+                RootView()
+                    .environment(model)
+                    // Monochrome controls: glass buttons, toolbar icons, and
+                    // toggles follow the text color — accent stays paint
+                    // for status/markdown, never chrome.
+                    .tint(Theme.text)
+                    .background(Theme.bg)
+                    .onAppear { pushDelegate.controller = model.notifications }
+                    .overlay(alignment: .top) {
+                        InAppNotificationBanner(controller: model.notifications, data: model.data)
                     }
-                }
+                    .modifier(AppAppearanceModifier())
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase == .background {
+                            model.notifications.setForeground(false)
+                            model.didEnterBackground()
+                        } else if phase == .active {
+                            // Case A (short switch before keep-alive expiration):
+                            // sockets stayed live — non-disruptive check only.
+                            // Case B (after suspension): tear down dead sockets
+                            // and redial immediately in parallel.
+                            let resume = model.foregrounded()
+                            model.notifications.setForeground(true, afterSuspension: resume.afterSuspension)
+                        } else {
+                            model.notifications.setForeground(false)
+                        }
+                    }
+            } else {
+                Color.clear
+            }
         }
         .commands { CypherCommands() }
 
         // iPad: a session in a window of its own ("Open in New Window").
         WindowGroup("Session", id: SessionWindow.id, for: String.self) { $chatId in
-            SessionWindow(chatId: chatId)
-                .environment(model)
-                .tint(Theme.text)
-                .background(Theme.bg)
-                .modifier(AppAppearanceModifier())
+            if let model {
+                SessionWindow(chatId: chatId)
+                    .environment(model)
+                    .tint(Theme.text)
+                    .background(Theme.bg)
+                    .modifier(AppAppearanceModifier())
+            }
         }
     }
 }

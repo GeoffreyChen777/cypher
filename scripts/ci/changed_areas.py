@@ -30,43 +30,10 @@ EVERYTHING = (
     "scripts/ci/changed_areas.py",
 )
 
-# What `check.sh macos-test` compiles from the iOS app and the binary embeds
-# from the Edge; test_changed_areas.py checks these against their users.
+# What a Rust build or test reads from a directory NOT_RUST otherwise skips;
+# test_changed_areas.py checks these against their users.
 RUST_READS = (
     "apps/edge/src/install.sh",
-    "apps/ios/Cypher/Bots/BotModels.swift",
-    "apps/ios/Cypher/Bots/BotNetwork.swift",
-    "apps/ios/Cypher/Bots/BotRecordSet.swift",
-    "apps/ios/Cypher/Bots/BotRecords.swift",
-    "apps/ios/Cypher/Bots/BotTopics.swift",
-    "apps/ios/Cypher/Bots/MemoryModels.swift",
-    "apps/ios/Cypher/Bots/ParallelTopics.swift",
-    "apps/ios/Cypher/Bots/TopicPlain.swift",
-    "apps/ios/Cypher/Sync/ChatFrames.swift",
-    "apps/ios/Cypher/Sync/CommandSignature.swift",
-    "apps/ios/Cypher/Sync/DeviceTrust.swift",
-    "apps/ios/Cypher/Sync/E2EEnvelope.swift",
-    "apps/ios/Cypher/Sync/E2EFields.swift",
-    "apps/ios/Cypher/Sync/E2EKeys.swift",
-    "apps/ios/Cypher/Sync/E2EPolicy.swift",
-    "apps/ios/Cypher/Sync/E2ERecovery.swift",
-    "apps/ios/Cypher/Sync/PreviewProjection.swift",
-    "apps/ios/Cypher/Sync/StreamPreview.swift",
-    # The vendored Argon2 C, its headers and the bridging header (the e2e vectors link them).
-    "apps/ios/Cypher/Vendor/Argon2/Cypher-Bridging-Header.h",
-    "apps/ios/Cypher/Vendor/Argon2/argon2.c",
-    "apps/ios/Cypher/Vendor/Argon2/argon2.h",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blake2-impl.h",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blake2.h",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blake2b.c",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blamka-round-ref.h",
-    "apps/ios/Cypher/Vendor/Argon2/core.c",
-    "apps/ios/Cypher/Vendor/Argon2/core.h",
-    "apps/ios/Cypher/Vendor/Argon2/encoding.c",
-    "apps/ios/Cypher/Vendor/Argon2/encoding.h",
-    "apps/ios/Cypher/Vendor/Argon2/ref.c",
-    "apps/ios/Cypher/Vendor/Argon2/thread.c",
-    "apps/ios/Cypher/Vendor/Argon2/thread.h",
 )
 
 NOT_RUST = (

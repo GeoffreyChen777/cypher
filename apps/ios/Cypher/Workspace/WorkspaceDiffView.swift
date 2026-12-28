@@ -117,6 +117,9 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
     var focusFile: Int? = nil
     /// The edit menu's Comment: takes the selected code.
     var comment: ((String) -> Void)? = nil
+    /// Non-zero values force a fresh render even when every content field
+    /// matches the previous input (used by tests reusing one WKWebView host).
+    var renderEpoch: Int = 0
     var onStatus: (DiffRendererStatus) -> Void
 
     /// How long one input may take to render, launching WebKit's processes
@@ -161,13 +164,14 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
         return view
     }
     func updateUIView(_ view: WKWebView, context: Context) {
+        view.accessibilityIdentifier = source == nil ? "workspace-diff-web" : "workspace-source-web"
         context.coordinator.onStatus = onStatus
         context.coordinator.comment = comment
         (view as? WorkspaceWebView)?.commentsEnabled = comment != nil
         context.coordinator.loadSources = source == nil ? loadSources : nil
         context.coordinator.update(
             path: path, patch: patch, split: split, dark: dark, entries: entries, source: source,
-            focusFile: focusFile)
+            focusFile: focusFile, renderEpoch: renderEpoch)
     }
     static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
         coordinator.stop()
@@ -201,17 +205,19 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
             var entries: [WorkspaceDiffEntry]?
             var source: WorkspaceSourceDocument?
             var focusFile: Int?
+            var renderEpoch: Int = 0
         }
         init(onStatus: @escaping (DiffRendererStatus) -> Void) { self.onStatus = onStatus }
 
         func update(
             path: String, patch: String, split: Bool, dark: Bool,
             entries: [WorkspaceDiffEntry]? = nil, source: WorkspaceSourceDocument? = nil,
-            focusFile: Int? = nil
+            focusFile: Int? = nil, renderEpoch: Int = 0
         ) {
             let input = Input(
                 path: path, patch: entries == nil && source == nil ? patch : "",
-                split: split, dark: dark, entries: entries, source: source, focusFile: focusFile)
+                split: split, dark: dark, entries: entries, source: source, focusFile: focusFile,
+                renderEpoch: renderEpoch)
             guard pending != input, !stopped else { return }
             cancelSourceTasks()
             pending = input

@@ -22,6 +22,15 @@ final class WorkspaceDiffWebTests: XCTestCase {
     private static let launchBudget: Duration = .seconds(60)
     private var savedDeadline = WorkspaceDiffWebView.renderDeadline
     private var savedHighlightDeadline = WorkspaceDiffWebView.highlightDeadline
+    private static var sharedHost: Fixture?
+
+    override class func tearDown() {
+        MainActor.assumeIsolated {
+            sharedHost?.close()
+            sharedHost = nil
+        }
+        super.tearDown()
+    }
 
     /// The page's own highlighting deadlines are raised with the view's, so
     /// no test here meets a product timer it is not testing.
@@ -33,8 +42,33 @@ final class WorkspaceDiffWebTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        if let host = Self.sharedHost {
+            await host.reset()
+        }
         WorkspaceDiffWebView.renderDeadline = savedDeadline
         WorkspaceDiffWebView.highlightDeadline = savedHighlightDeadline
+    }
+
+    /// Reuses one class-level WKWebView host across tests while resetting DOM,
+    /// worker, scroll, selection, and Swift callbacks before every test method.
+    private func sharedFixture(
+        patch: String, entries: [WorkspaceDiffEntry]? = nil,
+        loadSources: ((String) async throws -> WorkspaceDiffSources)? = nil,
+        source: WorkspaceSourceDocument? = nil, focusFile: Int? = nil,
+        comment: ((String) -> Void)? = nil
+    ) async throws -> Fixture {
+        if let existing = Self.sharedHost {
+            await existing.reset()
+            existing.configure(
+                patch: patch, entries: entries, loadSources: loadSources,
+                source: source, focusFile: focusFile, comment: comment)
+            return existing
+        }
+        let created = try Fixture(
+            patch: patch, entries: entries, loadSources: loadSources,
+            source: source, focusFile: focusFile, comment: comment)
+        Self.sharedHost = created
+        return created
     }
 
     /// The shadow root's mounted code rows, as a JS expression.
@@ -47,6 +81,8 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let previous: UIWindow?
         let host: UIHostingController<WorkspaceDiffWebView>
         var status: DiffRendererStatus = .loading
+        private var renderEpoch = 1
+        private var statusGeneration = 0
         init(
             patch: String, entries: [WorkspaceDiffEntry]? = nil,
             loadSources: ((String) async throws -> WorkspaceDiffSources)? = nil,
@@ -60,26 +96,91 @@ final class WorkspaceDiffWebTests: XCTestCase {
                 rootView: WorkspaceDiffWebView(
                     path: "Example.swift", patch: patch, split: false, dark: false,
                     entries: entries, loadSources: loadSources, source: source, focusFile: focusFile,
-                    comment: comment, onStatus: { _ in }))
-            host.rootView.onStatus = { [weak self] in self?.status = $0 }
+                    comment: comment, renderEpoch: renderEpoch, onStatus: { _ in }))
+            let generation = statusGeneration
+            host.rootView.onStatus = { [weak self] in
+                guard let self, self.statusGeneration == generation else { return }
+                self.status = $0
+            }
             window.rootViewController = host
             window.makeKeyAndVisible()
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
         }
         func close() {
+            statusGeneration += 1
             window.isHidden = true
             window.rootViewController = nil
             previous?.makeKey()
         }
+        func reset() async {
+            statusGeneration += 1
+            status = .loading
+            let old = host.rootView
+            // Keep the same renderEpoch/content so Coordinator.update short-circuits
+            // without triggering a dummy render, while clearing test closures.
+            host.rootView = WorkspaceDiffWebView(
+                path: old.path, patch: old.patch, split: old.split, dark: old.dark,
+                entries: old.entries, loadSources: nil, source: old.source, focusFile: old.focusFile,
+                comment: nil, renderEpoch: old.renderEpoch, onStatus: { _ in })
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            if let web = web() {
+                _ = try? await web.evaluateJavaScript(
+                    """
+                    (() => {
+                      window.cypherDiff?.dispose();
+                      document.getSelection()?.removeAllRanges();
+                      window.scrollTo(0, 0);
+                      document.documentElement.style.colorScheme = '';
+                      delete window.PWNED;
+                      delete window.selectedRow;
+                      delete window.firstRow;
+                      return true;
+                    })()
+                    """)
+            }
+        }
+        func configure(
+            patch: String, entries: [WorkspaceDiffEntry]? = nil,
+            loadSources: ((String) async throws -> WorkspaceDiffSources)? = nil,
+            source: WorkspaceSourceDocument? = nil, focusFile: Int? = nil,
+            comment: ((String) -> Void)? = nil
+        ) {
+            renderEpoch += 1
+            statusGeneration += 1
+            let generation = statusGeneration
+            status = .loading
+            window.makeKeyAndVisible()
+            host.rootView = WorkspaceDiffWebView(
+                path: "Example.swift", patch: patch, split: false, dark: false,
+                entries: entries, loadSources: loadSources, source: source, focusFile: focusFile,
+                comment: comment, renderEpoch: renderEpoch,
+                onStatus: { [weak self] in
+                    guard let self, self.statusGeneration == generation else { return }
+                    self.status = $0
+                })
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
         func update(patch: String? = nil, split: Bool? = nil, dark: Bool? = nil, source: WorkspaceSourceDocument? = nil)
         {
             let old = host.rootView
+            statusGeneration += 1
+            let generation = statusGeneration
             status = .loading
             host.rootView = WorkspaceDiffWebView(
                 path: old.path, patch: patch ?? old.patch,
                 split: split ?? old.split, dark: dark ?? old.dark,
                 entries: old.entries, loadSources: old.loadSources, source: source ?? old.source,
-                comment: old.comment, onStatus: old.onStatus
+                focusFile: old.focusFile, comment: old.comment, renderEpoch: old.renderEpoch,
+                onStatus: { [weak self] in
+                    guard let self, self.statusGeneration == generation else { return }
+                    self.status = $0
+                }
             )
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
         }
         func web(in view: UIView? = nil) -> WKWebView? {
             let view = view ?? host.view!
@@ -112,8 +213,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
 
     func testOfflineWorkerRendersStructuredDiffAndSwitchesLayoutAndTheme() async throws {
         XCTAssertNotNil(WorkspaceDiffWebView.resourceURL)
-        let fixture = try Fixture(patch: patch)
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: patch)
         let web = try await fixture.wait()
         try await fixture.waitForHighlight(in: web)
         XCTAssertFalse(web.configuration.websiteDataStore.isPersistent)
@@ -145,8 +245,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let unsafe = patch.replacingOccurrences(
             of: "+let value = 2",
             with: #"+let value = "</script><img src='https://example.invalid/x' onerror='window.PWNED=1'>""#)
-        let fixture = try Fixture(patch: unsafe)
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: unsafe)
         let web = try await fixture.wait()
         let result =
             try await web.evaluateJavaScript(
@@ -180,8 +279,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let lines = (1...3_000).map { "+let value\($0) = \($0)" }.joined(separator: "\n")
         let large =
             "diff --git a/Example.swift b/Example.swift\n--- /dev/null\n+++ b/Example.swift\n@@ -0,0 +1,3000 @@\n\(lines)\n"
-        let fixture = try Fixture(patch: large)
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: large)
         let web = try await fixture.wait()
         try await fixture.waitForHighlight(in: web)
         let nodes =
@@ -210,15 +308,14 @@ final class WorkspaceDiffWebTests: XCTestCase {
     }
 
     func testOversizedPatchFailsExplicitlyInsteadOfParsingATruncatedHunk() async throws {
-        let fixture = try Fixture(patch: "diff --git a/x b/x\n+" + String(repeating: "x", count: 512 * 1024))
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(
+            patch: "diff --git a/x b/x\n+" + String(repeating: "x", count: 512 * 1024))
         try await fixture.settle()
         XCTAssertEqual(fixture.status, .tooLarge)
     }
 
     func testLatestInputWinsWhileThePageAndWorkerAreStarting() async throws {
-        let fixture = try Fixture(patch: patch)
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: patch)
         for value in 10...17 {
             fixture.update(
                 patch: patch.replacingOccurrences(
@@ -237,8 +334,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
 
     func testCitedLinesOpenSelectedAndInView() async throws {
         let text = (1...300).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
-        let fixture = try Fixture(patch: "", source: .init(text: text, lines: 200...202))
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: "", source: .init(text: text, lines: 200...202))
         let web = try await fixture.wait()
         let focus =
             try await web.evaluateJavaScript("JSON.stringify(window.cypherDiff.inspect().focusLines)") as? String
@@ -257,8 +353,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
     /// cited lines of a short file scroll it there.
     func testCitedLinesNearTheEndOfAShortFileKeepEveryRow() async throws {
         let text = (1...60).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
-        let fixture = try Fixture(patch: "", source: .init(text: text, lines: 44...45))
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: "", source: .init(text: text, lines: 44...45))
         let web = try await fixture.wait()
         let lastRow = """
             Math.max(...[...document.querySelector('diffs-container').shadowRoot
@@ -273,8 +368,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
     func testCommentTakesTheSelectedCodeWithoutLineNumbers() async throws {
         let text = (1...30).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
         var quotes: [String] = []
-        let fixture = try Fixture(patch: "", source: .init(text: text), comment: { quotes.append($0) })
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: "", source: .init(text: text), comment: { quotes.append($0) })
         let web = try await fixture.wait()
         // Highlighting has landed, so the only rebuild is the one forced below.
         try await fixture.waitForHighlight(in: web)
@@ -315,8 +409,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
     /// (the CI failure) and a forced rebuild are the same case.
     func testASelectionSurvivesItsRowsBeingRebuilt() async throws {
         let text = (1...30).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
-        let fixture = try Fixture(patch: "", source: .init(text: text))
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: "", source: .init(text: text))
         let web = try await fixture.wait()
         try await fixture.waitForHighlight(in: web)
         let text1 =
@@ -338,8 +431,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
 
     func testARoundsFileOpensItsCard() async throws {
         let (_, snapshot, entries) = try await demo()
-        let fixture = try Fixture(patch: snapshot.patch, entries: entries, focusFile: 1)
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: snapshot.patch, entries: entries, focusFile: 1)
         let web = try await fixture.wait()
         let focus = try await web.evaluateJavaScript("window.cypherDiff.inspect().focusFile") as? Int
         XCTAssertEqual(focus, 1)
@@ -363,13 +455,12 @@ final class WorkspaceDiffWebTests: XCTestCase {
     func testContinuousListExpandsSnapshotContextOnDemandAndReleasesItOnCollapse() async throws {
         let (session, snapshot, entries) = try await demo()
         var requested: [String] = []
-        let fixture = try Fixture(
+        let fixture = try await sharedFixture(
             patch: snapshot.patch, entries: entries,
             loadSources: { path in
                 requested.append(path)
                 return try await session.diffSources(snapshot: snapshot, path: path)
             })
-        defer { fixture.close() }
         let web = try await fixture.wait()
         try await fixture.waitForHighlight(in: web)
         let count = try await web.evaluateJavaScript("document.querySelectorAll('.file-header').length")
@@ -421,10 +512,9 @@ final class WorkspaceDiffWebTests: XCTestCase {
 
     func testStaleContextLeavesTheDiffIntactAndRequestsRefresh() async throws {
         let (_, snapshot, entries) = try await demo()
-        let fixture = try Fixture(
+        let fixture = try await sharedFixture(
             patch: snapshot.patch, entries: entries,
             loadSources: { _ in throw WorkspaceDiffContextError.stale })
-        defer { fixture.close() }
         let web = try await fixture.wait()
         _ = try await web.evaluateJavaScript(
             "document.querySelector('diffs-container').shadowRoot.querySelector('[data-expand-button]').click()")
@@ -442,7 +532,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
     func testRenameOnlyCanRevealUnchangedCode() async throws {
         let patch =
             "diff --git a/Old.swift b/New.swift\nsimilarity index 100%\nrename from Old.swift\nrename to New.swift\n"
-        let fixture = try Fixture(
+        let fixture = try await sharedFixture(
             patch: patch,
             entries: [
                 .init(path: "New.swift", patch: patch, additions: 0, deletions: 0, binary: false)
@@ -453,7 +543,6 @@ final class WorkspaceDiffWebTests: XCTestCase {
                     diffChecksum: "rename", oldText: "let unchanged = 1\n",
                     newText: "let unchanged = 1\n", binary: false, truncated: false, stale: false)
             })
-        defer { fixture.close() }
         let web = try await fixture.wait()
         _ = try await web.evaluateJavaScript("document.querySelector('.context-notice button').click()")
         try await waitUntil(
@@ -488,14 +577,13 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let (_, snapshot, entries) = try await demo()
         // The context load answers when the test lets it, not after a time.
         let (release, released) = AsyncStream<Void>.makeStream()
-        let fixture = try Fixture(
+        let fixture = try await sharedFixture(
             patch: snapshot.patch, entries: entries,
             loadSources: { _ in
                 for await _ in release { break }
                 throw WorkspaceDiffContextError.stale
             })
         defer { released.finish() }
-        defer { fixture.close() }
         let web = try await fixture.wait()
         let geometry = """
             (() => {
@@ -559,8 +647,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
                 path: "Sources/Networking/Transport/AReallyLongConnectionCoordinator.swift",
                 patch: nil, additions: 12_340, deletions: 321, binary: false),
         ]
-        let fixture = try Fixture(patch: "", entries: entries)
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: "", entries: entries)
         let web = try await fixture.wait()
         for dark in [false, true] {
             if dark {
@@ -589,13 +676,12 @@ final class WorkspaceDiffWebTests: XCTestCase {
     func testSourceReaderHighlightsAndReusesWorkerAcrossWrapAndTheme() async throws {
         let source = WorkspaceBrowserSession.readerExample
         var requested = false
-        let fixture = try Fixture(
+        let fixture = try await sharedFixture(
             patch: "",
             loadSources: { _ in
                 requested = true
                 throw WorkspaceDiffContextError.unavailable
             }, source: .init(text: source))
-        defer { fixture.close() }
         let web = try await fixture.wait()
         try await fixture.waitForHighlight(in: web)
         let painted =
@@ -648,8 +734,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
         let text = (1...500).map {
             "let value\($0) = \"A long line that wraps across the viewport without changing the source.\""
         }.joined(separator: "\n")
-        let fixture = try Fixture(patch: "", source: .init(text: text))
-        defer { fixture.close() }
+        let fixture = try await sharedFixture(patch: "", source: .init(text: text))
         let web = try await fixture.wait()
         let visibleLine = """
             (() => { const rows = [...document.querySelector('diffs-container').shadowRoot.querySelectorAll('[data-content] [data-line]')];
