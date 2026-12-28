@@ -1146,6 +1146,16 @@ pub struct ToolReply {
 /// Check and apply a goal tool call to the chat's goal (pi-goal's checks,
 /// in its order). The goal is changed only when the call is accepted.
 pub fn apply_tool(goal: Option<&mut ChatGoal>, tool: &str, args: &Value, now: i64) -> ToolReply {
+    apply_tool_with_min_wait(goal, tool, args, now, MIN_GOAL_WAIT_DELAY_MS)
+}
+
+pub(crate) fn apply_tool_with_min_wait(
+    goal: Option<&mut ChatGoal>,
+    tool: &str,
+    args: &Value,
+    now: i64,
+    min_wait_delay_ms: u64,
+) -> ToolReply {
     let text_arg = |key: &str| {
         args.get(key)
             .and_then(Value::as_str)
@@ -1275,7 +1285,7 @@ pub fn apply_tool(goal: Option<&mut ChatGoal>, tool: &str, args: &Value, now: i6
                     }
                 },
             };
-            let effective = requested.map(|ms| ms.max(MIN_GOAL_WAIT_DELAY_MS));
+            let effective = requested.map(|ms| ms.max(min_wait_delay_ms));
             goal.waiting = Some(GoalWait {
                 reason: reason.clone(),
                 resume_at: effective.map(|ms| now + ms as i64),

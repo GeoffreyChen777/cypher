@@ -1,7 +1,7 @@
 #!/bin/sh
 # Wedged pi for cypher-harness tests: answers setup + prompt, streams one
 # delta, then hangs (ignores abort entirely) — the SIGTERM/SIGKILL escalation
-# path. Driven by crates/harness/tests/pi.rs.
+# path. Driven by crates/harness/tests/it/pi.rs.
 
 emit() { printf '%s\n' "$1"; }
 # pi ids are strings — keep the surrounding quotes in the echoed id.

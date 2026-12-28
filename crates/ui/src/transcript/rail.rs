@@ -8,7 +8,7 @@
 //! extension since the rail shares the transcript's rows and `ListState`.
 
 use gpui::{AnyElement, App, Context, ListOffset, SharedString, Task, div, prelude::*, px};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cypher_doc::{MessagePart, MessageRole, SessionMessageEntry};
 
@@ -295,8 +295,8 @@ impl Transcript {
             cx.notify();
             return;
         }
+        let started = self.scroll_now();
         self.set_scroll_task(cx.spawn(async move |this, cx| {
-            let started = Instant::now();
             let total = motion::SCROLL_GLIDE.total();
             let mut timeline = GlideTimeline::new();
             let mut height_ema: Option<f32> = None;
@@ -305,10 +305,15 @@ impl Transcript {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
-                let raw = (started.elapsed().as_secs_f32() / total.as_secs_f32()).min(1.0);
-                let eased = motion::SCROLL_GLIDE.curve.eval(raw);
-                let frac = timeline.step(eased);
                 let done = this.update(cx, |t, cx| {
+                    let raw = (t
+                        .scroll_now()
+                        .saturating_duration_since(started)
+                        .as_secs_f32()
+                        / total.as_secs_f32())
+                    .min(1.0);
+                    let eased = motion::SCROLL_GLIDE.curve.eval(raw);
+                    let frac = timeline.step(eased);
                     let list = t.list_state().clone();
                     if raw >= 1.0 {
                         list.scroll_to(ListOffset {

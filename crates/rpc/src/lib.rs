@@ -30,7 +30,9 @@ pub use device_room::{
     LinkCacheConfig, NoTrust, NudgeHandler, PeerTrust, PresenceCheck, StaticToken, TokenSource,
     decode_device_frame, device_room_ws_url, encode_device_frame,
 };
-pub use local::{LocalListener, connect_local, probe_local};
+pub use local::{
+    LOCAL_HANDSHAKE_TIMEOUT, LocalListener, connect_local, connect_local_with_timeout, probe_local,
+};
 
 /// Lock a mutex, ignoring poisoning: every critical section leaves its data
 /// consistent, so one panicking task must not wedge the transport.

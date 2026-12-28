@@ -21,11 +21,15 @@ use support::{FeedRig, TestHarness, entries, run_request, status, text, wait_for
 
 const CHAT: &str = "chat-quiesce";
 /// Watchdog window for the prompt-turn tests.
-const QUIESCE_MS: u64 = 300;
+const QUIESCE_MS: u64 = 200;
 /// The self-turn tests: a normal window far beyond the test horizon, so a
 /// fast park can only have come through the short self-continued window.
 const LONG_QUIESCE_MS: u64 = 600_000;
-const SELF_QUIESCE_MS: u64 = 400;
+const SELF_QUIESCE_MS: u64 = 250;
+/// Shortened parked-session self-continuation resume gate (production: 1 s).
+const RESUME_GATE_MS: u64 = 150;
+/// Wait comfortably past `RESUME_GATE_MS`.
+const PAST_RESUME_GATE_MS: u64 = RESUME_GATE_MS + 100;
 
 fn done(status: DoneStatus) -> AgentEvent {
     support::done_with(status, Some("hs-q"))
@@ -62,6 +66,9 @@ fn assemble_self_turn(main_prompt: &str) -> FeedRig {
 fn assemble_with(main_prompt: &str, windows: QuiesceWindows) -> FeedRig {
     let rig = support::feed_rig(main_prompt, true);
     rig.core.sessions.set_quiesce_windows(windows);
+    rig.core
+        .sessions
+        .set_resume_gate(Duration::from_millis(RESUME_GATE_MS));
     rig
 }
 
@@ -116,7 +123,7 @@ async fn parked_self_continuation_folds_and_requiesces() {
     // Self-continuation: streamed output with NO turn behind it, arriving
     // well past the resume gate (a real one follows a whole agent round
     // trip — the incident's came five minutes after the park).
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed
         .send(text("Build finished successfully. Launching Waku."))
         .unwrap();
@@ -242,7 +249,7 @@ async fn open_tool_call_never_quiesces() {
     .await;
 
     // Several full watchdog windows of silence mid-tool-call.
-    tokio::time::sleep(Duration::from_millis(QUIESCE_MS * 4)).await;
+    tokio::time::sleep(Duration::from_millis(QUIESCE_MS * 3)).await;
     assert_eq!(
         status(&rig.core, CHAT),
         Some(SessionStatus::Working),
@@ -313,7 +320,7 @@ async fn stale_tool_echo_stays_parked() {
     // A late tool_call_update re-emitted as a full ToolCall for the OLD id —
     // sent past the resume gate, so it is the seen-tools guard (not the
     // gate) keeping the session parked.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed
         .send(AgentEvent::ToolCall {
             id: "tool-echoed".into(),
@@ -354,7 +361,7 @@ async fn self_continued_turn_parks_on_the_short_window() {
     .await;
 
     // Background wake: self-continued output past the resume gate.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed
         .send(text("The build is green. Released."))
         .unwrap();
@@ -399,7 +406,7 @@ async fn steered_turn_keeps_the_normal_window() {
     .await;
 
     // Background wake resumes the session (short window armed)…
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed.send(text("Build done.")).unwrap();
     wait_for(
         || status(&rig.core, CHAT) == Some(SessionStatus::Working),
@@ -422,7 +429,7 @@ async fn steered_turn_keeps_the_normal_window() {
     )
     .await;
     rig.feed.send(text("Answering the steer.")).unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(SELF_QUIESCE_MS * 3)).await;
     assert_eq!(
         status(&rig.core, CHAT),
         Some(SessionStatus::Working),

@@ -302,7 +302,7 @@ impl Rig {
     }
 
     async fn settle(&self) {
-        tokio::time::sleep(Duration::from_millis(600)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -735,6 +735,11 @@ async fn a_blocked_goal_still_asks_after_a_restart() {
 async fn goal_wait_is_quiet_until_woken_or_due() {
     for harness in RUNTIMES {
         let (rig, _dir) = rig(&[Act::Wait(None), Act::Wait(Some(10)), Act::Complete]);
+        // Production's 10 s clamp is pinned by unit tests in `goal::tests`;
+        // use 1 s here so both runtimes prove clamping and timer wake-up end to end.
+        rig.core
+            .sessions
+            .set_goal_min_wait_delay(Duration::from_millis(1_000));
         rig.create_chat("waits", harness).await;
         rig.send("waits", "/goal Deploy after CI");
         let goal = rig
@@ -750,9 +755,9 @@ async fn goal_wait_is_quiet_until_woken_or_due() {
                 g.waiting.as_ref().is_some_and(|w| w.resume_at.is_some())
             })
             .await;
-        // pi-goal's clamp: 10 ms → 10 s.
+        // Clamp verified end-to-end: 10 ms → 1 s test floor.
         let waiting = goal.waiting.unwrap();
-        assert!(waiting.resume_at.unwrap() - goal.updated_at >= 9_000);
+        assert!(waiting.resume_at.unwrap() - goal.updated_at >= 500);
         assert_eq!(rig.goal_prompts().len(), 2);
         let goal = rig
             .wait_goal("waits", "complete after the deadline", |g| {
@@ -1125,6 +1130,9 @@ async fn a_pi_goal_goal_is_carried_over_paused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_goal_waits_while_the_owner_types() {
     let (rig, _dir) = rig(&[Act::Complete]);
+    rig.core
+        .sessions
+        .set_goal_typing_lease(Duration::from_millis(600));
     rig.create_chat("typing", "pi").await;
     rig.client
         .call(
@@ -1136,13 +1144,13 @@ async fn the_goal_waits_while_the_owner_types() {
     let typed_at = std::time::Instant::now();
     rig.send("typing", "/goal Tidy the README");
     rig.wait_goal("typing", "the goal", |g| g.is_active()).await;
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(rig.goal_prompts().is_empty(), "held while the owner types");
     rig.wait_goal("typing", "complete", |g| g.status == "complete")
         .await;
     assert!(
-        typed_at.elapsed() >= Duration::from_secs(7),
-        "sent after the 8 s lease: {:?}",
+        typed_at.elapsed() >= Duration::from_millis(550),
+        "sent after the 600 ms test lease: {:?}",
         typed_at.elapsed()
     );
 }

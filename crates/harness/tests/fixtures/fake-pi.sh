@@ -4,7 +4,7 @@
 # Speaks pi's RPC protocol (strict JSONL over stdio) scripted per command:
 # get_state / get_available_models / get_commands answer the discovery
 # probes, then a scenario picked from the prompt text drives a run.
-# Driven by crates/harness/tests/pi.rs. A switch_session whose path contains
+# Driven by crates/harness/tests/it/pi.rs. A switch_session whose path contains
 # "missing" answers success:false (the loud-resume-failure test); a successful
 # switch makes the loaded path the reported sessionFile.
 

@@ -279,6 +279,8 @@ pub struct Transcript {
     own_turn_scheduled: bool,
     /// Wall-clock of the previous entry-glide tick (`None` = not gliding).
     own_turn_last_tick: Option<Instant>,
+    #[cfg(test)]
+    test_clock_offset: Duration,
     spring: StickSpring,
     /// Wall-clock of the previous spring tick (`None` = parked).
     spring_last_tick: Option<Instant>,
@@ -618,6 +620,8 @@ impl Transcript {
             own_turn_kick: false,
             own_turn_scheduled: false,
             own_turn_last_tick: None,
+            #[cfg(test)]
+            test_clock_offset: Duration::ZERO,
             spring: StickSpring::new(),
             spring_last_tick: None,
             spring_settled_at: None,

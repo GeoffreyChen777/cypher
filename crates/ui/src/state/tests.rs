@@ -428,22 +428,32 @@ async fn concurrent_bootstraps_elect_one_embedded_engine() {
 async fn a_stranger_on_the_ipc_socket_does_not_wedge_the_window() {
     let dir = tempfile::tempdir().unwrap();
     // The port probe only proves *something* is listening. A process that
-    // accepts TCP and never speaks WebSocket used to hang the dial forever;
-    // now it times out and we embed instead, losing only the ability to
-    // serve other viewports.
+    // accepts Unix connections and never speaks WebSocket used to hang the
+    // dial forever; now it times out and fails closed. Inject a short test
+    // handshake timeout so production keeps its 5s budget without stalling
+    // unit tests.
     let port = cypher_env::ipc_socket(dir.path()).unwrap();
     let squatter = cypher_rpc::LocalListener::bind(&port).await.unwrap();
-    let handle = EngineHandle::bootstrap(EngineBootConfig {
-        data_dir: dir.path().to_path_buf(),
-        ipc_socket: port.clone(),
-        edge_url: "http://127.0.0.1:1".into(),
-        edge_token: None,
-        org_id: None,
-        workos_client_id: None,
-        default_harness: HarnessId::Mock,
-    })
+    let started = std::time::Instant::now();
+    let handle = EngineHandle::bootstrap_with_handshake_timeout(
+        EngineBootConfig {
+            data_dir: dir.path().to_path_buf(),
+            ipc_socket: port.clone(),
+            edge_url: "http://127.0.0.1:1".into(),
+            edge_token: None,
+            org_id: None,
+            workos_client_id: None,
+            default_harness: HarnessId::Mock,
+        },
+        std::time::Duration::from_millis(200),
+    )
     .await;
     assert!(handle.is_err(), "a foreign IPC endpoint must fail closed");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "stranger IPC socket timed out too slowly: {:?}",
+        started.elapsed()
+    );
     drop(squatter);
 }
 

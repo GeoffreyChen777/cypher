@@ -3077,7 +3077,7 @@ mod tests {
     /// listed under the step session; (2) a step session whose row stopped
     /// being refreshed (its run ended with a forwarded question held, its
     /// host offline) is listed, offline when its device is; the step reads
-    /// Asking on the same rule. Every case: `tests/plan_asks_vectors.rs`.
+    /// Asking on the same rule. Every case: `tests/vectors/plan_asks_vectors.rs`.
     #[test]
     fn plan_questions_outside_fresh_step_rows_are_needs_you() {
         use crate::view::{ChatLink, ChatTree, PlanQuestion, plan_question};

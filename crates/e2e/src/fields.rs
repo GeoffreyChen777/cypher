@@ -6,7 +6,7 @@
 //! enums stay plaintext. A sealed field `f` is written as `fSealed` (the
 //! ciphertext, [`crate::envelope::seal_field`]) plus `f` (its stand-in).
 //! [`SEALED_FIELDS`] lists every row kind with every field classified;
-//! `tests/fields_complete.rs` fails when a row struct gains a field the
+//! `tests/it/fields_complete.rs` fails when a row struct gains a field the
 //! table doesn't classify.
 //!
 //! Stand-ins:

@@ -4,6 +4,21 @@
 use super::*;
 
 impl Transcript {
+    #[cfg(not(test))]
+    pub(super) fn scroll_now(&self) -> Instant {
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    pub(super) fn scroll_now(&self) -> Instant {
+        Instant::now() + self.test_clock_offset
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_test_clock(&mut self, delta: Duration) {
+        self.test_clock_offset += delta;
+    }
+
     /// Shell-driven width gate: the rail hides below 48rem of container width.
     pub fn set_rail_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.rail_enabled != enabled {
@@ -115,9 +130,10 @@ impl Transcript {
             return;
         }
         let glide = motion::SCROLL_GLIDE.total();
+        let now = self.scroll_now();
         let in_flight = self
             .prompt_nav
-            .filter(|(_, started)| started.elapsed() < glide)
+            .filter(|(_, started)| now.saturating_duration_since(*started) < glide)
             .map(|(row, _)| row);
         let top = match in_flight {
             Some(row) => (row, 0.0),
@@ -147,7 +163,7 @@ impl Transcript {
         match crate::transcript::rail::prompt_step(&rows, top, forward) {
             Some(target) => {
                 self.scroll_to_row(target, cx);
-                self.prompt_nav = Some((target, Instant::now()));
+                self.prompt_nav = Some((target, self.scroll_now()));
             }
             None if forward => {
                 self.scroll_anim = None;
@@ -638,9 +654,9 @@ impl Transcript {
             match self.list.bounds_for_item(anchor_ix) {
                 Some(b) => {
                     let err = f32::from(b.top()) - (f32::from(viewport.top()) + inset);
-                    let now = Instant::now();
+                    let now = self.scroll_now();
                     let frames = match self.own_turn_last_tick {
-                        Some(last) => (now.duration_since(last).as_secs_f32() * 1000.0
+                        Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
                             / SPRING_FRAME_MS)
                             .min(SPRING_MAX_CATCHUP_FRAMES),
                         None => 1.0,
@@ -679,9 +695,10 @@ impl Transcript {
             inset,
             ..
         } = *frame;
-        let now = Instant::now();
+        let now = self.scroll_now();
         let frames = match self.own_turn_last_tick {
-            Some(last) => (now.duration_since(last).as_secs_f32() * 1000.0 / SPRING_FRAME_MS)
+            Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
+                / SPRING_FRAME_MS)
                 .min(SPRING_MAX_CATCHUP_FRAMES),
             None => 1.0,
         };
@@ -835,9 +852,10 @@ impl Transcript {
             self.spring_last_tick = None;
             return;
         }
-        let now = Instant::now();
+        let now = self.scroll_now();
         let frames = match self.spring_last_tick {
-            Some(last) => (now.duration_since(last).as_secs_f32() * 1000.0 / SPRING_FRAME_MS)
+            Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
+                / SPRING_FRAME_MS)
                 .min(SPRING_MAX_CATCHUP_FRAMES),
             None => 1.0,
         };
@@ -860,7 +878,8 @@ impl Transcript {
 
         if target - next <= 0.5 {
             let settled = *self.spring_settled_at.get_or_insert(now);
-            if now.duration_since(settled) >= Duration::from_millis(SPRING_SETTLE_GRACE_MS)
+            if now.saturating_duration_since(settled)
+                >= Duration::from_millis(SPRING_SETTLE_GRACE_MS)
                 && self.spring.is_idle()
             {
                 // Park: stop scheduling frames until the next wake.

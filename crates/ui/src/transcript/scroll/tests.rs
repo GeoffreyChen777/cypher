@@ -91,10 +91,14 @@ impl Rig {
         }
     }
 
-    /// Advance `n` real-time frames (wall-clock eased scroll animations).
+    /// Advance `n` 16 ms frames (virtual-clock eased scroll animations) without
+    /// sleeping on wall-clock time.
     fn realtime_frames(&mut self, n: usize) {
+        let step = Duration::from_millis(16);
         for _ in 0..n {
-            std::thread::sleep(Duration::from_millis(16));
+            self.transcript
+                .update(&mut self.visual, |t, _| t.advance_test_clock(step));
+            self.visual.executor().advance_clock(step);
             self.frames(1);
         }
     }
@@ -351,9 +355,19 @@ fn wedges(cx: &mut gpui::TestAppContext, seed: u64) -> Option<String> {
 #[gpui::test]
 fn interleaved_input_never_wedges_the_wheel(cx: &mut gpui::TestAppContext) {
     // Seeds that wedged the distance-baseline escape, plus a few fresh ones.
-    for seed in [
+    // Run the core regression seeds by default; run the full 10-seed sweep when
+    // `CYPHER_STRESS_TESTS=1` is set.
+    const DEFAULT_SEEDS: &[u64] = &[79191, 316761, 1053228];
+    const STRESS_SEEDS: &[u64] = &[
         79191, 316761, 340518, 736468, 855253, 1053228, 1148256, 1, 2, 3,
-    ] {
+    ];
+    let seeds =
+        if std::env::var_os("CYPHER_STRESS_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
+            STRESS_SEEDS
+        } else {
+            DEFAULT_SEEDS
+        };
+    for &seed in seeds {
         if let Some(report) = wedges(cx, seed) {
             panic!("{report}");
         }
@@ -444,11 +458,7 @@ fn held_arrow_keeps_stepping_mid_glide(cx: &mut gpui::TestAppContext) {
         if rig.prompt_at_top() == Some(first - 1) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(16));
-        rig.visual
-            .executor()
-            .advance_clock(Duration::from_millis(16));
-        rig.frames(1);
+        rig.realtime_frames(1);
     }
     panic!("the glide never landed u{}", first - 1);
 }

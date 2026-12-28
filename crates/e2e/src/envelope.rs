@@ -611,11 +611,20 @@ mod tests {
         assert_eq!(open([&k], &ROW, &empty).unwrap(), b"");
     }
 
+    /// Verifies random 96-bit nonces do not repeat across repeated seals.
+    /// Runs 10,000 seals by default and the full 1,000,000 when
+    /// `CYPHER_STRESS_TESTS=1` is set.
     #[test]
     fn nonces_never_repeat_over_a_million_seals() {
+        let count =
+            if std::env::var_os("CYPHER_STRESS_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
+                1_000_000
+            } else {
+                10_000
+            };
         let k = key(3);
-        let mut seen = std::collections::HashSet::with_capacity(1_000_000);
-        for _ in 0..1_000_000 {
+        let mut seen = std::collections::HashSet::with_capacity(count);
+        for _ in 0..count {
             let sealed = seal(&k, &ROW, b"");
             assert!(seen.insert(<[u8; 12]>::try_from(&sealed[16..28]).unwrap()));
         }
