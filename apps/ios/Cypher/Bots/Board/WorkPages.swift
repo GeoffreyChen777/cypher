@@ -883,6 +883,12 @@ struct WorkSteerBar: View {
     @State private var sent = false
     @State private var clearSentTask: Task<Void, Never>?
 
+    /// Shared single-line height of the send button and the text field's
+    /// minimum vertical slot so 1-line placeholder/input text stays vertically
+    /// centered against the button while 2–3 wrapped lines still anchor the
+    /// button to the bottom row.
+    static let inputRowMinHeight: CGFloat = 28
+
     private var canSend: Bool {
         !busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -918,6 +924,8 @@ struct WorkSteerBar: View {
                             clearSentTask = nil
                         }
                     }
+                    .padding(.vertical, 4)
+                    .frame(minHeight: Self.inputRowMinHeight, alignment: .center)
                     .accessibilityIdentifier("work-steer-input")
 
                 Button(action: submit) {
@@ -931,7 +939,7 @@ struct WorkSteerBar: View {
                                 .foregroundStyle(canSend ? Theme.text : Theme.textFaint.opacity(0.6))
                         }
                     }
-                    .frame(width: 28, height: 28)
+                    .frame(width: Self.inputRowMinHeight, height: Self.inputRowMinHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
