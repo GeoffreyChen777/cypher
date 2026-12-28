@@ -87,7 +87,7 @@ enum SessionReferences {
                 case .error(_, let message):
                     let message = message.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !message.isEmpty { lines.append("[error: \(message)]") }
-                case .input(_, _, let questions, _):
+                case .input(_, _, let questions, _, _):
                     for question in questions {
                         let text = question.question.trimmingCharacters(in: .whitespacesAndNewlines)
                         if !text.isEmpty { lines.append("[question: \(text)]") }

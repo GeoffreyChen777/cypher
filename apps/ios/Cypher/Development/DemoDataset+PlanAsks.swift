@@ -157,7 +157,7 @@ extension DemoDataset {
                     var entry = entry
                     entry.parts = entry.parts.map { part in
                         // The one answered (any, for an answer from elsewhere).
-                        if case .input(let id, let rid, let questions, false) = part,
+                        if case .input(let id, let rid, let questions, false, _) = part,
                             requestId.isEmpty || rid == requestId
                         {
                             return .input(id: id, requestId: rid, questions: questions, resolved: true)

@@ -167,6 +167,9 @@ struct DocPartJson {
     questions: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resolved: Option<bool>,
+    /// The user's answers to a resolved input prompt (additive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    answers: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     message: Option<String>,
     /// Tool output summary (additive — absent on old rows and old writers;
@@ -246,11 +249,13 @@ fn to_doc_part(part: &MessagePart) -> Result<DocPartJson, DocError> {
             request_id,
             questions,
             resolved,
+            answers,
         } => DocPartJson {
             id: request_id.clone(),
             kind: "input".into(),
             questions: Some(serde_json::to_value(questions)?),
             resolved: Some(*resolved),
+            answers: answers.as_ref().map(serde_json::to_value).transpose()?,
             ..Default::default()
         },
         MessagePart::Error { id, message } => DocPartJson {
@@ -307,6 +312,7 @@ fn from_doc_part(p: DocPartJson) -> MessagePart {
                 .and_then(|q| serde_json::from_value(q).ok())
                 .unwrap_or_default(),
             resolved: p.resolved.unwrap_or(false),
+            answers: p.answers.and_then(|a| serde_json::from_value(a).ok()),
         },
         "error" => MessagePart::Error {
             id: p.id,
@@ -918,6 +924,16 @@ impl SessionDoc {
     /// question whose run already died — no fold owns the entry anymore.
     /// Returns `false` when no such part exists.
     pub fn resolve_input(&self, request_id: &str) -> Result<bool, DocError> {
+        self.resolve_input_with_answers(request_id, None)
+    }
+
+    /// Mark the input part carrying `request_id` resolved and, when provided,
+    /// record the user's answers on the same part.
+    pub fn resolve_input_with_answers(
+        &self,
+        request_id: &str,
+        answers: Option<&[cypher_proto::UserInputAnswer]>,
+    ) -> Result<bool, DocError> {
         let messages = self.doc.get_list("messages");
         for i in 0..messages.len() {
             let Some(loro::ValueOrContainer::Container(loro::Container::Map(entry))) =
@@ -946,6 +962,12 @@ impl SessionDoc {
                 );
                 if is_input && id_matches {
                     part.insert("resolved", true)?;
+                    if let Some(answers) = answers.filter(|a| !a.is_empty()) {
+                        part.insert(
+                            "answers",
+                            loro_value_from_json(&serde_json::to_value(answers)?),
+                        )?;
+                    }
                     self.doc.commit();
                     return Ok(true);
                 }
@@ -1177,6 +1199,9 @@ fn push_part(parts: &LoroList, part: &MessagePart) -> Result<(), DocError> {
     }
     if let Some(resolved) = doc_part.resolved {
         map.insert("resolved", resolved)?;
+    }
+    if let Some(answers) = &doc_part.answers {
+        map.insert("answers", loro_value_from_json(answers))?;
     }
     if let Some(message) = &doc_part.message {
         map.insert("message", message.as_str())?;

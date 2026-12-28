@@ -577,7 +577,9 @@ enum MessagePart: Hashable, Identifiable {
     /// rendering is `agentText`, a rule, then the translation.
     case text(id: String, text: String, agentText: String? = nil)
     case tool(id: String, call: RenderToolCall, isError: Bool, resolved: Bool)
-    case input(id: String, requestId: String, questions: [UserInputQuestion], resolved: Bool)
+    case input(
+        id: String, requestId: String, questions: [UserInputQuestion], resolved: Bool,
+        answers: [UserInputAnswer] = [])
     case error(id: String, message: String)
     /// The model's thinking (doc parts.rs `Reasoning`), stored under the
     /// part's `reasoning` key.
@@ -588,7 +590,7 @@ enum MessagePart: Hashable, Identifiable {
 
     var id: String {
         switch self {
-        case .text(let id, _, _), .tool(let id, _, _, _), .input(let id, _, _, _), .error(let id, _),
+        case .text(let id, _, _), .tool(let id, _, _, _), .input(let id, _, _, _, _), .error(let id, _),
             .reasoning(let id, _), .post(let id, _, _):
             return id
         }

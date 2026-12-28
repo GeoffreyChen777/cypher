@@ -3035,6 +3035,7 @@ mod state_tests {
                         asked_by: None,
                     }],
                     resolved: false,
+                    answers: None,
                 },
             ],
         )]

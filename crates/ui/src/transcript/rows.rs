@@ -111,6 +111,9 @@ pub enum RowKind {
         /// ahead, or from a Runtime that does not say which call): shown as
         /// a permission, not a question.
         permission: bool,
+        /// Resolved Q&A pairs for displaying the user's answer inline (and in
+        /// full when expanded). Empty for older records without saved answers.
+        answers: Arc<Vec<InputAnswerPair>>,
     },
     ErrorChip {
         message: SharedString,
@@ -246,6 +249,13 @@ pub struct Row {
     /// Shift-clicked it to read the original — and the other side's rows are
     /// dropped ([`show_translation_side`]). `None` for everything else.
     pub translation: Option<TranslationSide>,
+}
+
+/// One question and the user's answer to it, shown on a resolved [`RowKind::InputChip`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputAnswerPair {
+    pub question: SharedString,
+    pub answer: SharedString,
 }
 
 /// What a result notice is about.
@@ -952,8 +962,14 @@ pub(super) fn entry_rows(
                 request_id,
                 questions,
                 resolved,
-                ..
-            } => rows.push(cx.input_chip_row(part_id, request_id, questions, *resolved)),
+                answers,
+            } => rows.push(cx.input_chip_row(
+                part_id,
+                request_id,
+                questions,
+                *resolved,
+                answers.as_deref(),
+            )),
             MessagePart::Error {
                 id: part_id,
                 message,
@@ -1661,6 +1677,7 @@ impl EntryRows<'_> {
         request_id: &str,
         questions: &[cypher_proto::UserInputQuestion],
         resolved: bool,
+        answers: Option<&[cypher_proto::UserInputAnswer]>,
     ) -> Row {
         // Only resolved questions get here (`part_is_silent`): the composer
         // wizard is the interaction, and a pending "Awaiting your answer…"
@@ -1676,17 +1693,66 @@ impl EntryRows<'_> {
         )
         .into();
         let permission = is_permission_prompt(questions);
+        let pairs = input_answer_pairs(questions, answers);
+        let mut version =
+            (fnv1a(header.as_bytes()) << 2 | (permission as u64) << 1) | resolved as u64;
+        for pair in &pairs {
+            version = version.rotate_left(7)
+                ^ fnv1a(pair.question.as_bytes())
+                ^ fnv1a(pair.answer.as_bytes()).rotate_left(3);
+        }
         self.row(
             format!("{}#{}", self.entry.id, part_id),
-            (fnv1a(header.as_bytes()) << 2 | (permission as u64) << 1) | resolved as u64,
+            version,
             RowKind::InputChip {
                 header,
                 request_id: request_id.to_string().into(),
                 resolved,
                 permission,
+                answers: Arc::new(pairs),
             },
         )
     }
+}
+
+/// Pair each question in an input prompt with the user's answer (matched by
+/// `question_id`, falling back to position when lengths match).
+pub(super) fn input_answer_pairs(
+    questions: &[cypher_proto::UserInputQuestion],
+    answers: Option<&[cypher_proto::UserInputAnswer]>,
+) -> Vec<InputAnswerPair> {
+    let Some(answers) = answers.filter(|a| !a.is_empty()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (ix, q) in questions.iter().enumerate() {
+        let matched = answers
+            .iter()
+            .find(|a| a.question_id == q.id)
+            .or_else(|| (questions.len() == answers.len()).then(|| &answers[ix]));
+        let Some(matched) = matched else { continue };
+        let joined = matched
+            .labels
+            .iter()
+            .map(|l| single_line(l))
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if joined.is_empty() {
+            continue;
+        }
+        let raw_q = if q.question.trim().is_empty() {
+            &q.header
+        } else {
+            &q.question
+        };
+        let clean_q = single_line(&crate::composer::split_question_context(raw_q).0);
+        out.push(InputAnswerPair {
+            question: clean_q.into(),
+            answer: joined.into(),
+        });
+    }
+    out
 }
 
 /// How [`parse_for_row`] produced its tree — carries the incremental parser's

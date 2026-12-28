@@ -58,6 +58,71 @@ final class ScriptChipTests: XCTestCase {
         XCTAssertEqual(other.chipDetail, "")
     }
 
+    func testScriptChipsPreferLeadingCommentAndSingleBashCommand() {
+        // Leading descriptive `//` comment wins over tool names and bash commands.
+        XCTAssertEqual(
+            script("\n  //   Inspect git   status and recent commits\nawait tools.bash({ command: 'git status' });")
+                .chipDetail,
+            "Inspect git status and recent commits")
+        // `// @options:` header is skipped before checking for a descriptive comment.
+        XCTAssertEqual(
+            script("// @options: {\"timeout_ms\": 5000}\n\n/// Check disk usage\nawait tools.read({ path: 'a' });")
+                .chipDetail,
+            "Check disk usage")
+        // Empty leading `//` falls through to tool/command extraction.
+        XCTAssertEqual(script("//   \nawait tools.read({ path: 'a' });").chipDetail, "read")
+        // Single-`bash` script extracts the literal `command:` string.
+        XCTAssertEqual(
+            script("await tools.bash({ command: \"git status --short\" });").chipDetail,
+            "git status --short")
+        XCTAssertEqual(
+            script("await tools.bash({ timeout: 30, command: 'ls -la' });").chipDetail,
+            "ls -la")
+        XCTAssertEqual(
+            script("await tools[\"bash\"]({ \"command\": \"echo \\\"hi\\\"\\necho bye\" });").chipDetail,
+            "echo \"hi\"")
+        XCTAssertEqual(
+            script("await tools.bash({ command: `\n  rg -n 'foo' crates/\n  git diff\n` });").chipDetail,
+            "rg -n 'foo' crates/")
+        XCTAssertEqual(
+            script("await tools.bash({ command: `\\n  cargo fmt --check\\n  git status` });").chipDetail,
+            "cargo fmt --check")
+        // Nested objects with `command:` text do not shadow the top-level `command:` key.
+        XCTAssertEqual(
+            script("await tools.bash({ escalate: { label: 'command: fake' }, command: 'ssh web uptime' });")
+                .chipDetail,
+            "ssh web uptime")
+        // Backtick string containing `${` interpolation falls back to `"bash"`.
+        XCTAssertEqual(script("await tools.bash({ command: `git log -n ${n}` });").chipDetail, "bash")
+        // Non-literal command expression falls back to `"bash"`.
+        XCTAssertEqual(script("await tools.bash({ command: cmdVar });").chipDetail, "bash")
+        // Multi-tool scripts stay as the tool list.
+        XCTAssertEqual(
+            script("await tools.read({ path: 'a' });\nawait tools.bash({ command: 'ls' });").chipDetail,
+            "read, bash")
+    }
+
+    func testChipDetailIsCodeSeparatesCodeTargetsFromProse() {
+        XCTAssertTrue(exec("ls").chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "readFile", fields: ["path": "README.md"]).chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "writeFile", fields: ["path": "a.swift"]).chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "editFile", fields: ["path": "a.swift"]).chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "applyPatch", fields: [:]).chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "search", fields: ["pattern": "foo"]).chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "glob", fields: ["pattern": "**/*.swift"]).chipDetailIsCode)
+        XCTAssertTrue(RenderToolCall(tag: "webFetch", fields: ["url": "https://example.com"]).chipDetailIsCode)
+        XCTAssertTrue(script("return 1;").chipDetailIsCode)
+
+        XCTAssertFalse(RenderToolCall(tag: "webSearch", fields: ["query": "swiftui"]).chipDetailIsCode)
+        XCTAssertFalse(RenderToolCall(tag: "todo", fields: ["items": [] as [AnyHashable]]).chipDetailIsCode)
+        XCTAssertFalse(
+            RenderToolCall(tag: "unknown", fields: ["name": "delegate_work", "title": "Fix bug"]).chipDetailIsCode)
+        XCTAssertFalse(
+            RenderToolCall(tag: "unknown", fields: ["name": "tool_search", "query": "discord"]).chipDetailIsCode)
+        XCTAssertFalse(
+            RenderToolCall(tag: "mcp", fields: ["server": "github", "tool": "create_issue"]).chipDetailIsCode)
+    }
+
     func testToolSearchChipsShowTheirQuery() {
         let call = RenderToolCall(tag: "unknown", fields: ["name": "tool_search", "query": "discord messages"])
         XCTAssertEqual(call.chipLabel, "Find tools")
@@ -89,7 +154,7 @@ final class ScriptChipTests: XCTestCase {
             tool("s/2", exec("cat release.json")),
         ])
         XCTAssertEqual(nested.count, 1)
-        XCTAssertEqual(nested[0].tools.map(\.call.chipDetail), ["bash", "ls", "cat release.json", "pwd"])
+        XCTAssertEqual(nested[0].tools.map(\.call.chipDetail), ["ls", "ls", "cat release.json", "pwd"])
         XCTAssertEqual(nested[0].tools.map(\.depth), [0, 1, 1, 0])
         XCTAssertEqual(toolGroupSummary(nested[0].tools), "Ran 3 commands and 1 script")
 

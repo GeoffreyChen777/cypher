@@ -1233,18 +1233,31 @@ struct TranscriptView: View {
     private func rowView(
         _ row: TranscriptRow, lastEntryId: String?, earlierRounds: Int, revealAnchor: String?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            rowContent(row)
-                // A work run's thought text sits under its chip, lined up
-                // with the chips' icons.
-                .padding(.leading, row.nested && row.partKey != nil ? ThoughtChipRow.textInset : 0)
+        let nestedRailGap = row.nested && row.topGap > 0
+        return VStack(alignment: .leading, spacing: 0) {
+            if nestedRailGap {
+                // Keep a work run's vertical timeline rail unbroken across
+                // inter-row gaps (desktop `render.rs` `is_nested` gap bridge).
+                Color.clear
+                    .frame(height: row.topGap)
+                    .overlay(alignment: .leading) { TimelineRailOverlay() }
+            }
+            if row.nested && row.partKey != nil {
+                // Expanded thought prose inside a work run sits on the same
+                // continuous timeline rail, aligned with its thought beat.
+                rowContent(row)
+                    .padding(.leading, ThoughtChipRow.textInset)
+                    .overlay(alignment: .leading) { TimelineRailOverlay() }
+            } else {
+                rowContent(row)
+            }
             if row.timestamp != nil {
                 MessageStrip(row: row, isLastEntry: row.entryId == lastEntryId) { [store] in
                     store.entries.first { $0.id == row.entryId }.flatMap(MessageCopy.text)
                 }
             }
         }
-        .padding(.top, row.topGap)
+        .padding(.top, nestedRailGap ? 0 : row.topGap)
         .padding(.horizontal, 16)
         .environment(
             \.transcriptEntry,
@@ -1325,8 +1338,8 @@ struct TranscriptView: View {
                     }
                 }
 
-            case .inputChip(let header, let resolved, let permission):
-                InputChipView(header: header, resolved: resolved, permission: permission)
+            case .inputChip(let header, let resolved, let permission, let answers):
+                InputChipView(header: header, resolved: resolved, permission: permission, answers: answers)
 
             case .errorChip(let message):
                 ErrorChipView(message: message)

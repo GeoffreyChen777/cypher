@@ -140,13 +140,30 @@ final class QuestionPanelTests: XCTestCase {
         }
         let pending = try row(resolved: false)
         let resolved = try row(resolved: true)
-        if case .inputChip(let header, _, _) = resolved.kind {
+        if case .inputChip(let header, _, _, let answers) = resolved.kind {
             XCTAssertEqual(header, "Your input")
+            XCTAssertTrue(answers.isEmpty)
         } else {
             XCTFail("Expected question chip")
         }
         XCTAssertNotEqual(pending.version, resolved.version)
         XCTAssertEqual(pending.id, resolved.id)
+
+        let answeredEntry = MessageEntry.fixture(
+            "entry",
+            parts: [
+                .input(
+                    id: "input", requestId: "request", questions: [q], resolved: true,
+                    answers: [UserInputAnswer(questionId: q.id, labels: ["Staging"])])
+            ],
+            createdAt: 0, deviceId: "device")
+        let answered = try XCTUnwrap(buildRows([answeredEntry]).first)
+        if case .inputChip(_, _, _, let answers) = answered.kind {
+            XCTAssertEqual(answers, [InputAnswerPair(question: "Choose?", answer: "Staging")])
+        } else {
+            XCTFail("Expected answered question chip")
+        }
+        XCTAssertNotEqual(resolved.version, answered.version)
     }
 
     func testBlankOptionalCommentIsAnAnswerNotACancel() {

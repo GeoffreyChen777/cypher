@@ -307,6 +307,7 @@ fn message_copy_keeps_whole_markdown_and_skips_tool_internals() {
                 request_id: "request".into(),
                 questions: vec![],
                 resolved: true,
+                answers: None,
             },
         ],
     );
@@ -2026,7 +2027,7 @@ fn script_calls_nest_under_their_script() {
     assert_eq!(
         group_tools(&rows),
         vec![
-            ("bash".to_string(), 0),
+            ("ls".to_string(), 0),
             ("ls".to_string(), 1),
             ("cat release.json".to_string(), 1),
             ("pwd".to_string(), 0),
@@ -2973,6 +2974,7 @@ fn permission_question(request: &str, call: Option<&str>, marked: bool) -> Messa
             asked_by: None,
         }],
         resolved: true,
+        answers: None,
     }
 }
 
@@ -3086,6 +3088,7 @@ fn a_permission_prompt_without_a_call_is_a_permission_row_not_a_question() {
                     asked_by: None,
                 }],
                 resolved: true,
+                answers: None,
             },
             text_part("x", "ok"),
         ],
@@ -3102,6 +3105,81 @@ fn a_permission_prompt_without_a_call_is_a_permission_row_not_a_question() {
             )),
         "an ordinary question stays a question"
     );
+}
+
+#[test]
+fn resolved_question_chip_pairs_user_answers_and_bumps_version() {
+    let q1 = cypher_proto::UserInputQuestion {
+        id: "q1".into(),
+        header: "Environment".into(),
+        question: "Which environment should the next deploy go to?\n\nContext:\nInternal note"
+            .into(),
+        options: vec!["staging".into(), "production".into()],
+        multi_select: false,
+        permission: None,
+        asked_by: None,
+    };
+    let q2 = cypher_proto::UserInputQuestion {
+        id: "q2".into(),
+        header: "Migrations".into(),
+        question: "Run database migrations?".into(),
+        options: vec!["Dry-run first".into(), "Skip".into()],
+        multi_select: false,
+        permission: None,
+        asked_by: None,
+    };
+    let entry_without = assistant(
+        "e-qa",
+        MessageStatus::Complete,
+        vec![MessagePart::Input {
+            id: "in-1".into(),
+            request_id: "r1".into(),
+            questions: vec![q1.clone(), q2.clone()],
+            resolved: true,
+            answers: None,
+        }],
+    );
+    let entry_with = assistant(
+        "e-qa",
+        MessageStatus::Complete,
+        vec![MessagePart::Input {
+            id: "in-1".into(),
+            request_id: "r1".into(),
+            questions: vec![q1, q2],
+            resolved: true,
+            answers: Some(vec![
+                cypher_proto::UserInputAnswer {
+                    question_id: "q1".into(),
+                    labels: vec!["staging".into()],
+                },
+                cypher_proto::UserInputAnswer {
+                    question_id: "q2".into(),
+                    labels: vec!["Dry-run first".into()],
+                },
+            ]),
+        }],
+    );
+    let r_without = rows_for_entry(&entry_without, false, &mut parse);
+    let r_with = rows_for_entry(&entry_with, false, &mut parse);
+    assert_ne!(r_without[0].version, r_with[0].version);
+    match &r_with[0].kind {
+        RowKind::InputChip {
+            permission,
+            answers,
+            ..
+        } => {
+            assert!(!permission);
+            assert_eq!(answers.len(), 2);
+            assert_eq!(
+                answers[0].question.as_ref(),
+                "Which environment should the next deploy go to?"
+            );
+            assert_eq!(answers[0].answer.as_ref(), "staging");
+            assert_eq!(answers[1].question.as_ref(), "Run database migrations?");
+            assert_eq!(answers[1].answer.as_ref(), "Dry-run first");
+        }
+        _ => panic!("expected InputChip row"),
+    }
 }
 
 #[test]
