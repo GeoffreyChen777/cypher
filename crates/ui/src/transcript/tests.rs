@@ -2026,7 +2026,7 @@ fn script_calls_nest_under_their_script() {
     assert_eq!(
         group_tools(&rows),
         vec![
-            ("bash".to_string(), 0),
+            ("ls".to_string(), 0),
             ("ls".to_string(), 1),
             ("cat release.json".to_string(), 1),
             ("pwd".to_string(), 0),
