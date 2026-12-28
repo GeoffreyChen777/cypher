@@ -52,6 +52,7 @@ pub struct ContextRecoveryControl {
     error: Option<String>,
     notice: Option<&'static str>,
     task: Option<Task<()>>,
+    bare: bool,
     _target_observer: Subscription,
     _input_observers: Vec<Subscription>,
 }
@@ -66,9 +67,18 @@ fn trigger_lines(text: &str) -> Vec<String> {
 }
 
 impl ContextRecoveryControl {
-    pub fn new(
+    pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        bare: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let triggers = cx.new(|cx| {
@@ -132,11 +142,30 @@ impl ContextRecoveryControl {
             error: None,
             notice: None,
             task: None,
+            bare,
             _target_observer: observer,
             _input_observers: input_observers,
         };
         page.load(cx);
         page
+    }
+
+    pub fn summary_badge(&self) -> (SharedString, bool) {
+        match &self.settings {
+            Loadable::Ready(saved) => {
+                let active = saved
+                    .enabled_models
+                    .iter()
+                    .any(|model| saved.enabled_for(Some(model)));
+                if active {
+                    ("On".into(), true)
+                } else {
+                    ("Off".into(), false)
+                }
+            }
+            Loadable::Error(_) => ("Error".into(), false),
+            _ => ("Loading…".into(), false),
+        }
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -545,18 +574,26 @@ impl Render for ContextRecoveryControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let Loadable::Ready(saved) = self.settings.clone() else {
+            let loading = div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(match &self.settings {
+                    Loadable::Error(error) => SharedString::from(error.clone()),
+                    _ => "Loading context recovery settings…".into(),
+                });
+            if self.bare {
+                return div()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .child(loading)
+                    .into_any_element();
+            }
             return widgets::section_card(&theme)
                 .mt(px(24.0))
                 .p(px(16.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(match &self.settings {
-                            Loadable::Error(error) => SharedString::from(error.clone()),
-                            _ => "Loading context recovery settings…".into(),
-                        }),
-                )
+                .child(loading)
                 .into_any_element();
         };
         let model_count = self.models.ready().map_or(0, Vec::len);
@@ -606,137 +643,137 @@ impl Render for ContextRecoveryControl {
                 )
                 .on_click(cx.listener(move |page, _, _, cx| page.set_attempts(n, cx)))
             }));
-        widgets::section_card(&theme)
-            .mt(px(24.0))
-            .child(recovery_header(active, &theme))
+        let body = div()
+            .border_t_1()
+            .border_color(theme.border)
+            .px(px(20.0))
+            .py(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(
+                settings_row(
+                    &theme,
+                    "Enable for session models",
+                    Some(
+                        format!(
+                            "{} of {} models selected",
+                            self.enabled_models.len(),
+                            model_count
+                        )
+                        .into(),
+                    ),
+                )
+                .child(
+                    dropdown_trigger(
+                        &theme,
+                        "recovery-session-trigger",
+                        &self.session_focus,
+                        220.0,
+                        SharedString::from(session_label),
+                        !self.enabled_models.is_empty(),
+                        writable,
+                    )
+                    .on_click(cx.listener(|page, _, window, cx| {
+                        page.toggle_picker(Picker::Sessions, window, cx)
+                    }))
+                    .children(session_popup),
+                ),
+            )
+            .child(
+                settings_row(
+                    &theme,
+                    "Write context with",
+                    Some("A model from this host\u{2019}s model catalog".into()),
+                )
+                .child(
+                    dropdown_trigger(
+                        &theme,
+                        "recovery-model-trigger",
+                        &self.recovery_focus,
+                        220.0,
+                        SharedString::from(recovery_label),
+                        false,
+                        writable,
+                    )
+                    .on_click(cx.listener(|page, _, window, cx| {
+                        page.toggle_picker(Picker::Recovery, window, cx)
+                    }))
+                    .children(recovery_popup),
+                ),
+            )
+            .child(
+                settings_row(
+                    &theme,
+                    "Attempts per message",
+                    Some("How many times one message is restarted before a failure is left standing".into()),
+                )
+                .child(attempts),
+            )
             .child(
                 div()
                     .border_t_1()
                     .border_color(theme.border)
-                    .px(px(20.0))
-                    .py(px(18.0))
+                    .pt(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(16.0))
-                    .child(
-                        settings_row(
-                            &theme,
-                            "Enable for session models",
-                            Some(
-                                format!(
-                                    "{} of {} models selected",
-                                    self.enabled_models.len(),
-                                    model_count
-                                )
-                                .into(),
-                            ),
-                        )
-                        .child(
-                            dropdown_trigger(
-                                &theme,
-                                "recovery-session-trigger",
-                                &self.session_focus,
-                                220.0,
-                                SharedString::from(session_label),
-                                !self.enabled_models.is_empty(),
-                                writable,
-                            )
-                            .on_click(cx.listener(|page, _, window, cx| {
-                                page.toggle_picker(Picker::Sessions, window, cx)
-                            }))
-                            .children(session_popup),
-                        ),
-                    )
-                    .child(
-                        settings_row(
-                            &theme,
-                            "Write context with",
-                            Some("A model from this device\u{2019}s Pi catalog".into()),
-                        )
-                        .child(
-                            dropdown_trigger(
-                                &theme,
-                                "recovery-model-trigger",
-                                &self.recovery_focus,
-                                220.0,
-                                SharedString::from(recovery_label),
-                                false,
-                                writable,
-                            )
-                            .on_click(cx.listener(|page, _, window, cx| {
-                                page.toggle_picker(Picker::Recovery, window, cx)
-                            }))
-                            .children(recovery_popup),
-                        ),
-                    )
-                    .child(
-                        settings_row(
-                            &theme,
-                            "Attempts per message",
-                            Some("How many times one message is restarted before a failure is left standing".into()),
-                        )
-                        .child(attempts),
-                    )
+                    .gap(px(14.0))
+                    .child(Self::text_field(
+                        &theme,
+                        "Trigger phrases",
+                        "One per line. A turn whose answer or error contains one, in any letter case, is restarted.",
+                        &self.triggers,
+                    ))
+                    .child(Self::text_field(
+                        &theme,
+                        "Context instruction",
+                        "What the model is asked to write. It also receives your message, the agent\u{2019}s answer and any error.",
+                        &self.instruction,
+                    ))
                     .child(
                         div()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .pt(px(16.0))
                             .flex()
-                            .flex_col()
-                            .gap(px(14.0))
-                            .child(Self::text_field(
-                                &theme,
-                                "Trigger phrases",
-                                "One per line. A turn whose answer or error contains one, in any letter case, is restarted.",
-                                &self.triggers,
-                            ))
-                            .child(Self::text_field(
-                                &theme,
-                                "Context instruction",
-                                "What the model is asked to write. It also receives your message, the agent\u{2019}s answer and any error.",
-                                &self.instruction,
-                            ))
+                            .items_center()
+                            .justify_end()
+                            .gap(px(10.0))
+                            .when_some(self.notice, |el, notice| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(notice),
+                                )
+                            })
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(10.0))
-                                    .when_some(self.notice, |el, notice| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(12.0))
-                                                .text_color(theme.text_muted)
-                                                .child(notice),
+                                popover::btn_primary(
+                                    &theme,
+                                    if self.busy { "Saving…" } else { "Save" },
+                                )
+                                .id("recovery-save-text")
+                                .when(!(writable && dirty), |el| el.opacity(0.45))
+                                .when(writable && dirty, |el| {
+                                    el.cursor_pointer().on_click(cx.listener(|page, _, _, cx| {
+                                        page.save(
+                                            Some("Saved. The next failed turn uses these."),
+                                            cx,
                                         )
-                                    })
-                                    .child(
-                                        popover::btn_primary(
-                                            &theme,
-                                            if self.busy { "Saving…" } else { "Save" },
-                                        )
-                                        .id("recovery-save-text")
-                                        .when(!(writable && dirty), |el| el.opacity(0.45))
-                                        .when(writable && dirty, |el| {
-                                            el.cursor_pointer().on_click(cx.listener(
-                                                |page, _, _, cx| {
-                                                    page.save(
-                                                        Some("Saved. The next failed turn uses these."),
-                                                        cx,
-                                                    )
-                                                },
-                                            ))
-                                        }),
-                                    ),
+                                    }))
+                                }),
                             ),
-                    )
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|error| widgets::error_strip(&theme, error)),
                     ),
             )
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| widgets::error_strip(&theme, error)),
+            );
+        if self.bare {
+            return body.into_any_element();
+        }
+        widgets::section_card(&theme)
+            .mt(px(24.0))
+            .child(recovery_header(active, &theme))
+            .child(body)
             .into_any_element()
     }
 }

@@ -29,14 +29,24 @@ pub struct SystemPromptControl {
     error: Option<String>,
     notice: Option<&'static str>,
     task: Option<Task<()>>,
+    bare: bool,
     _target_observer: Subscription,
     _input_observer: Subscription,
 }
 
 impl SystemPromptControl {
-    pub fn new(
+    pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        bare: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
@@ -72,11 +82,21 @@ impl SystemPromptControl {
             error: None,
             notice: None,
             task: None,
+            bare,
             _target_observer: target_observer,
             _input_observer: input_observer,
         };
         page.load(cx);
         page
+    }
+
+    pub fn summary_badge(&self) -> (SharedString, bool) {
+        match &self.saved {
+            Loadable::Ready(saved) if !saved.text.is_empty() => ("Set".into(), true),
+            Loadable::Ready(_) => ("Empty".into(), false),
+            Loadable::Error(_) => ("Error".into(), false),
+            _ => ("Loading…".into(), false),
+        }
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -185,100 +205,107 @@ impl Render for SystemPromptControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let Loadable::Ready(saved) = self.saved.clone() else {
+            let loading = div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(match &self.saved {
+                    Loadable::Error(error) => SharedString::from(error.clone()),
+                    _ => "Loading the system prompt…".into(),
+                });
+            if self.bare {
+                return div()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .child(loading)
+                    .into_any_element();
+            }
             return widgets::section_card(&theme)
                 .mt(px(24.0))
                 .p(px(16.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(match &self.saved {
-                            Loadable::Error(error) => SharedString::from(error.clone()),
-                            _ => "Loading the system prompt…".into(),
-                        }),
-                )
+                .child(loading)
                 .into_any_element();
         };
         let writable = self.target.read(cx).can_write(cx);
         let can_save = writable && !self.busy && self.dirty(cx);
-        widgets::section_card(&theme)
-            .mt(px(24.0))
-            .child(header(!saved.text.is_empty(), &theme))
+        let body = div()
+            .border_t_1()
+            .border_color(theme.border)
+            .px(px(20.0))
+            .py(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
             .child(
                 div()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .px(px(20.0))
-                    .py(px(18.0))
+                    .text_size(px(11.5))
+                    .line_height(px(16.0))
+                    .text_color(theme.text_muted)
+                    .child(
+                        "Appended to every chat\u{2019}s system prompt on this host, \
+                         on every model. On Claude it follows Claude Code\u{2019}s own prompt, \
+                         and on Antigravity agy\u{2019}s own, from the chat\u{2019}s start. \
+                         Subagents with a prompt of their own use theirs instead.",
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .bg(theme.input_glass_bg())
+                    .child(self.input.clone()),
+            )
+            .child(
+                div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap(px(10.0))
                     .child(
                         div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.0))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child(
-                                "Pi appends this to every chat\u{2019}s system prompt on this device, \
-                                 on every model. On Claude it follows Claude Code\u{2019}s own prompt, \
-                                 and on Antigravity agy\u{2019}s own, from the chat\u{2019}s start. \
-                                 Subagents with a prompt of their own use theirs instead.",
-                            ),
+                            .child(SharedString::from(saved.path.clone())),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .bg(theme.input_glass_bg())
-                            .child(self.input.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(SharedString::from(saved.path.clone())),
-                            )
-                            .when_some(self.notice, |el, notice| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(12.0))
-                                        .text_color(theme.text_muted)
-                                        .child(notice),
-                                )
-                            })
-                            .child(
-                                popover::btn_primary(
-                                    &theme,
-                                    if self.busy { "Saving…" } else { "Save" },
-                                )
-                                .id("system-prompt-save")
+                    .when_some(self.notice, |el, notice| {
+                        el.child(
+                            div()
                                 .flex_none()
-                                .when(!can_save, |el| el.opacity(0.45))
-                                .when(can_save, |el| {
-                                    el.cursor_pointer()
-                                        .on_click(cx.listener(|page, _, _, cx| page.save(cx)))
-                                }),
-                            ),
-                    )
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|error| widgets::error_strip(&theme, error)),
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child(notice),
+                        )
+                    })
+                    .child(
+                        popover::btn_primary(&theme, if self.busy { "Saving…" } else { "Save" })
+                            .id("system-prompt-save")
+                            .flex_none()
+                            .when(!can_save, |el| el.opacity(0.45))
+                            .when(can_save, |el| {
+                                el.cursor_pointer()
+                                    .on_click(cx.listener(|page, _, _, cx| page.save(cx)))
+                            }),
                     ),
             )
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| widgets::error_strip(&theme, error)),
+            );
+        if self.bare {
+            return body.into_any_element();
+        }
+        widgets::section_card(&theme)
+            .mt(px(24.0))
+            .child(header(!saved.text.is_empty(), &theme))
+            .child(body)
             .into_any_element()
     }
 }

@@ -1739,19 +1739,17 @@ fn settings_navigation_groups_are_disjoint_and_complete() {
         );
     }
     assert_eq!(
-        SettingsSection::DEVICE_SETTINGS,
+        SettingsSection::HOST_SETTINGS,
         [
-            SettingsSection::Harnesses,
             SettingsSection::Providers,
-            SettingsSection::Subagents,
-            SettingsSection::Commands,
-            SettingsSection::Mcp,
             SettingsSection::Permissions,
-            SettingsSection::Github,
+            SettingsSection::Behavior,
+            SettingsSection::Workflows,
+            SettingsSection::Integrations,
         ]
     );
     assert_eq!(
-        SettingsSection::CLIENT_SETTINGS,
+        SettingsSection::APP_SETTINGS,
         [
             SettingsSection::Appearance,
             SettingsSection::Notifications,
@@ -1759,9 +1757,9 @@ fn settings_navigation_groups_are_disjoint_and_complete() {
         ]
     );
     assert_eq!(
-        SettingsSection::WORKSPACE_SETTINGS,
+        SettingsSection::ACCOUNT_SETTINGS,
         [
-            SettingsSection::Devices,
+            SettingsSection::AccountDevices,
             SettingsSection::Encryption,
             SettingsSection::Memory,
             SettingsSection::Archived,
@@ -1781,7 +1779,7 @@ fn nav_history_starts_with_nothing_to_walk() {
 fn nav_push_then_back_and_forward() {
     let mut nav = NavHistory::new(chat("a"));
     nav.push(chat("b"));
-    nav.push(NavEntry::Settings(SettingsSection::Devices));
+    nav.push(NavEntry::Settings(SettingsSection::AccountDevices));
     assert!(nav.can_back());
     assert!(!nav.can_forward());
 
@@ -1800,7 +1798,7 @@ fn nav_push_then_back_and_forward() {
     assert_eq!(nav.forward(), Some(chat("b")));
     assert_eq!(
         nav.forward(),
-        Some(NavEntry::Settings(SettingsSection::Devices))
+        Some(NavEntry::Settings(SettingsSection::AccountDevices))
     );
     assert!(!nav.can_forward());
     assert_eq!(nav.forward(), None);
@@ -1870,12 +1868,12 @@ fn nav_replace_swaps_in_place() {
 #[test]
 fn nav_settings_sections_are_distinct_entries() {
     let mut nav = NavHistory::new(chat("a"));
-    nav.push(NavEntry::Settings(SettingsSection::Devices));
+    nav.push(NavEntry::Settings(SettingsSection::AccountDevices));
     nav.push(NavEntry::Settings(SettingsSection::Shortcuts));
     assert_eq!(nav.len(), 3, "section changes are navigations");
     assert_eq!(
         nav.back(),
-        Some(NavEntry::Settings(SettingsSection::Devices))
+        Some(NavEntry::Settings(SettingsSection::AccountDevices))
     );
     assert_eq!(nav.back(), Some(chat("a")));
 }

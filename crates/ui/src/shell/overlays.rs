@@ -160,7 +160,7 @@ impl Shell {
                 popover::menu_row(theme, false, "user-menu-settings")
                     .id("user-menu-settings")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_settings(SettingsSection::Harnesses, cx)
+                        this.open_settings(SettingsSection::DEFAULT, cx)
                     }))
                     .child(
                         icon(icons::SETTINGS_MINIMALISTIC)
@@ -1131,15 +1131,19 @@ impl Shell {
         ))
     }
 
-    /// Settings route: just the section outlet — the section label lives in
-    /// the unified window titlebar (render_title_bar). Settings never
-    /// underlaps: pad below the overlaid titlebar.
+    /// Settings route: shows either live search results (when the sidebar
+    /// search input is non-empty) or the active section outlet.
     pub(super) fn render_settings_main(
         &mut self,
         section: SettingsSection,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let outlet = self.settings_outlet(section, cx);
+        let query = self.pages.search_input.read(cx).text().trim().to_string();
+        let outlet = if query.is_empty() {
+            self.settings_outlet(section, cx)
+        } else {
+            self.render_settings_search_results(&query, cx)
+        };
         let card_bg = crate::appearance::chat_style::panel_background(
             crate::appearance::chat_style::settings(cx),
             Theme::of(cx),
@@ -1168,6 +1172,105 @@ impl Shell {
             .flex()
             .flex_col()
             .child(div().flex_1().min_h_0().child(outlet))
+            .into_any_element()
+    }
+
+    fn render_settings_search_results(&self, query: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = Theme::of(cx).clone();
+        let hits = crate::settings::nav_model::search_settings(query);
+        let count = hits.len();
+        let body: AnyElement = if hits.is_empty() {
+            crate::settings::widgets::section_card(&theme)
+                .p(px(24.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(format!(
+                            "No settings match \u{201c}{query}\u{201d}."
+                        ))),
+                )
+                .child(
+                    crate::settings::widgets::ghost_action(&theme)
+                        .id("settings-search-empty-clear")
+                        .border_1()
+                        .border_color(theme.border)
+                        .text_color(theme.text)
+                        .hover({
+                            let hover_theme = theme.clone();
+                            move |s| crate::settings::widgets::ghost_hover(&hover_theme, s)
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_settings_search(cx);
+                            cx.notify();
+                        }))
+                        .child(SharedString::from("Clear search")),
+                )
+                .into_any_element()
+        } else {
+            let rows = hits
+                .into_iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let target = entry.target;
+                    let glyph = settings_section_icon(target.section);
+                    crate::settings::widgets::card_row(&theme, index == 0)
+                        .id(SharedString::from(format!(
+                            "settings-search-hit-{}",
+                            entry.id
+                        )))
+                        .role(gpui::Role::Button)
+                        .aria_label(entry.title)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_settings_target(target, cx);
+                        }))
+                        .child(crate::settings::widgets::row_tile(&theme, glyph))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(crate::settings::widgets::row_title(&theme, entry.title))
+                                .child(
+                                    div()
+                                        .mt(px(3.0))
+                                        .truncate()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(entry.description)),
+                                ),
+                        )
+                        .child(crate::settings::widgets::badge(&theme, entry.breadcrumb))
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            crate::settings::widgets::section_card(&theme)
+                .children(rows)
+                .into_any_element()
+        };
+
+        div()
+            .id("settings-search-results")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                crate::settings::widgets::page_column()
+                    .child(crate::settings::widgets::page_header(
+                        &theme,
+                        "Search settings",
+                        Some(count),
+                    ))
+                    .child(crate::settings::widgets::page_subtitle(
+                        &theme,
+                        format!("Showing matches for \u{201c}{query}\u{201d}"),
+                    ))
+                    .child(body),
+            )
             .into_any_element()
     }
 

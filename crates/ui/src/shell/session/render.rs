@@ -699,7 +699,7 @@ fn locked_canvas(
                                         SettingsSection::Encryption
                                     }
                                     crate::encryption::LockedAction::Pair => {
-                                        SettingsSection::Devices
+                                        SettingsSection::AccountDevices
                                     }
                                 },
                                 cx,

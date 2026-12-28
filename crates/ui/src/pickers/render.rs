@@ -616,7 +616,7 @@ impl Pickers {
         let Some(target_device) = target_device else {
             return popover::error_row(
                 theme,
-                "The engine is not connected. Reconnect before installing Pi Runtime.",
+                "The engine is not connected. Reconnect before installing Agent Runtime.",
             )
             .into_any_element();
         };
@@ -624,7 +624,7 @@ impl Pickers {
         let label = state.device_name(&target_device).unwrap_or(&target_device);
         popover::error_row(theme, &runtime_install_guidance(label, remote))
             .child(
-                popover::btn_primary(theme, "Open Agents settings")
+                popover::btn_primary(theme, "Open Providers settings")
                     .id("model-open-agents")
                     .debug_selector(|| "model-open-agents".into())
                     .on_click(cx.listener(move |this, _, _, cx| {
