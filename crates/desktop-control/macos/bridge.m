@@ -554,6 +554,499 @@ CypherDcStatus cypher_dc_frontmost_app(
 }
 
 // ============================================================================
+// Application Identity, Pre-Launch Resolution & NSWorkspace Launch/Activate
+// ============================================================================
+
+static NSString *normalize_app_name_ns(NSString *raw) {
+    if (!raw) {
+        return @"";
+    }
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length >= 4 && [[trimmed substringFromIndex:(trimmed.length - 4)] caseInsensitiveCompare:@".app"] == NSOrderedSame) {
+        trimmed = [[trimmed substringToIndex:(trimmed.length - 4)]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    }
+    return trimmed;
+}
+
+static void activate_running_app_compat(NSRunningApplication *app) {
+    if (!app) {
+        return;
+    }
+    [app unhide];
+    if (@available(macOS 14.0, *)) {
+        [app activateWithOptions:0];
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+    }
+}
+
+static NSString *bundle_display_name(NSBundle *bundle, NSURL *url) {
+    if (bundle) {
+        NSString *display = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+        if ([display isKindOfClass:[NSString class]] && display.length > 0) {
+            return display;
+        }
+        NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleName"];
+        if ([name isKindOfClass:[NSString class]] && name.length > 0) {
+            return name;
+        }
+    }
+    if (url) {
+        NSString *last = [[url lastPathComponent] stringByDeletingPathExtension];
+        if (last.length > 0) {
+            return last;
+        }
+    }
+    return @"";
+}
+
+static NSRunningApplication *find_best_running_app_for_bundle_id(NSString *bundleId) {
+    if (bundleId.length == 0) {
+        return nil;
+    }
+    NSArray<NSRunningApplication *> *apps =
+        [NSRunningApplication runningApplicationsWithBundleIdentifier:bundleId];
+    NSRunningApplication *fallback = nil;
+    for (NSRunningApplication *app in apps) {
+        if (app.isTerminated) {
+            continue;
+        }
+        if (app.activationPolicy == NSApplicationActivationPolicyRegular) {
+            return app;
+        }
+        if (!fallback) {
+            fallback = app;
+        }
+    }
+    return fallback;
+}
+
+static NSRunningApplication *find_best_running_app_for_name(NSString *cleanName) {
+    if (cleanName.length == 0) {
+        return nil;
+    }
+    NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+    NSRunningApplication *fallback = nil;
+    for (NSRunningApplication *app in apps) {
+        if (app.isTerminated) {
+            continue;
+        }
+        NSString *loc = normalize_app_name_ns(app.localizedName);
+        NSString *bundleStem = app.bundleURL
+            ? normalize_app_name_ns([app.bundleURL lastPathComponent])
+            : @"";
+        BOOL matches =
+            (loc.length > 0 && [loc caseInsensitiveCompare:cleanName] == NSOrderedSame) ||
+            (bundleStem.length > 0 && [bundleStem caseInsensitiveCompare:cleanName] == NSOrderedSame);
+        if (!matches) {
+            continue;
+        }
+        if (app.activationPolicy == NSApplicationActivationPolicyRegular) {
+            return app;
+        }
+        if (!fallback) {
+            fallback = app;
+        }
+    }
+    return fallback;
+}
+
+static NSURL *search_app_bundle_in_dir(
+    NSFileManager *fm,
+    NSString *dirPath,
+    NSString *cleanName,
+    int maxSubdirDepth
+) {
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:dirPath isDirectory:&isDir] || !isDir) {
+        return nil;
+    }
+    NSError *err = nil;
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dirPath error:&err];
+    if (!entries) {
+        return nil;
+    }
+
+    NSURL *bundleNameMatch = nil;
+    NSMutableArray<NSString *> *subdirs = [NSMutableArray array];
+    for (NSString *entry in entries) {
+        if ([entry hasPrefix:@"."]) {
+            continue;
+        }
+        NSString *fullPath = [dirPath stringByAppendingPathComponent:entry];
+        if ([[entry pathExtension] caseInsensitiveCompare:@"app"] == NSOrderedSame) {
+            NSString *stem = [entry stringByDeletingPathExtension];
+            if ([stem caseInsensitiveCompare:cleanName] == NSOrderedSame) {
+                return [NSURL fileURLWithPath:fullPath];
+            }
+            if (!bundleNameMatch) {
+                NSBundle *b = [NSBundle bundleWithPath:fullPath];
+                NSString *disp = normalize_app_name_ns(bundle_display_name(b, nil));
+                if (disp.length > 0 && [disp caseInsensitiveCompare:cleanName] == NSOrderedSame) {
+                    bundleNameMatch = [NSURL fileURLWithPath:fullPath];
+                }
+            }
+        } else if (maxSubdirDepth > 0) {
+            BOOL childIsDir = NO;
+            if ([fm fileExistsAtPath:fullPath isDirectory:&childIsDir] && childIsDir) {
+                [subdirs addObject:fullPath];
+            }
+        }
+    }
+    if (bundleNameMatch) {
+        return bundleNameMatch;
+    }
+    if (maxSubdirDepth > 0) {
+        for (NSString *sub in subdirs) {
+            NSURL *found = search_app_bundle_in_dir(fm, sub, cleanName, maxSubdirDepth - 1);
+            if (found) {
+                return found;
+            }
+        }
+    }
+    return nil;
+}
+
+static NSURL *find_installed_app_url_by_name(NSString *cleanName) {
+    if (cleanName.length == 0) {
+        return nil;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *homeApps = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+    NSArray<NSString *> *roots = @[
+        @"/Applications",
+        @"/System/Applications",
+        @"/System/Applications/Utilities",
+        homeApps,
+        @"/System/Library/CoreServices",
+    ];
+    NSString *fileName = [NSString stringWithFormat:@"%@.app", cleanName];
+    for (NSString *root in roots) {
+        NSString *direct = [root stringByAppendingPathComponent:fileName];
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:direct isDirectory:&isDir] && isDir) {
+            return [NSURL fileURLWithPath:direct];
+        }
+    }
+    for (NSString *root in roots) {
+        int depth = ([root isEqualToString:@"/Applications"] || [root isEqualToString:homeApps]) ? 1 : 0;
+        NSURL *found = search_app_bundle_in_dir(fm, root, cleanName, depth);
+        if (found) {
+            return found;
+        }
+    }
+    return nil;
+}
+
+static NSDictionary *resolve_app_candidate(
+    NSString *rawAppName,
+    NSString *rawBundleId,
+    NSRunningApplication **runningOut,
+    NSURL **urlOut
+) {
+    if (runningOut) *runningOut = nil;
+    if (urlOut) *urlOut = nil;
+
+    NSString *bundleId = rawBundleId
+        ? [rawBundleId stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        : @"";
+    NSString *cleanName = normalize_app_name_ns(rawAppName);
+
+    NSRunningApplication *running = nil;
+    NSURL *appUrl = nil;
+
+    if (bundleId.length > 0) {
+        running = find_best_running_app_for_bundle_id(bundleId);
+        appUrl = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:bundleId];
+        if (!appUrl && running.bundleURL) {
+            appUrl = running.bundleURL;
+        }
+    }
+
+    if (!running && !appUrl && cleanName.length > 0) {
+        running = find_best_running_app_for_name(cleanName);
+        if (running.bundleURL) {
+            appUrl = running.bundleURL;
+        }
+        if (!appUrl) {
+            appUrl = find_installed_app_url_by_name(cleanName);
+        }
+        if (!running && appUrl) {
+            NSBundle *bundle = [NSBundle bundleWithURL:appUrl];
+            if (bundle.bundleIdentifier.length > 0) {
+                running = find_best_running_app_for_bundle_id(bundle.bundleIdentifier);
+            }
+        }
+    }
+
+    if (!running && !appUrl) {
+        return nil;
+    }
+
+    NSBundle *bundle = appUrl ? [NSBundle bundleWithURL:appUrl] : nil;
+    NSString *resolvedBundleId = running.bundleIdentifier;
+    if (resolvedBundleId.length == 0) {
+        resolvedBundleId = bundle.bundleIdentifier;
+    }
+    if (resolvedBundleId.length == 0 && bundleId.length > 0) {
+        resolvedBundleId = bundleId;
+    }
+
+    NSString *resolvedName = running.localizedName;
+    if (resolvedName.length == 0) {
+        resolvedName = bundle_display_name(bundle, appUrl);
+    }
+    if (resolvedName.length == 0) {
+        resolvedName = cleanName.length > 0 ? cleanName : (resolvedBundleId ?: @"");
+    }
+
+    if (runningOut) *runningOut = running;
+    if (urlOut) *urlOut = appUrl;
+
+    BOOL isRunning = (running != nil && !running.isTerminated);
+    NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"appName": resolvedName,
+        @"isRunning": [NSNumber numberWithBool:isRunning],
+    }];
+    if (resolvedBundleId.length > 0) {
+        dict[@"bundleId"] = resolvedBundleId;
+    }
+    if (appUrl.path.length > 0) {
+        dict[@"bundlePath"] = appUrl.path;
+    }
+    if (running != nil && !running.isTerminated && running.processIdentifier > 0) {
+        dict[@"pid"] = @((uint32_t)running.processIdentifier);
+    }
+    return dict;
+}
+
+CypherDcStatus cypher_dc_app_identity_for_pid(
+    uint32_t pid,
+    char **json_out,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!json_out) {
+            set_error(err_out, @"json_out is NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        *json_out = NULL;
+        if (pid == 0) {
+            return CYPHER_DC_OK;
+        }
+        NSRunningApplication *app =
+            [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
+        NSString *name = app.localizedName;
+        NSString *bundleId = app.bundleIdentifier;
+        NSString *bundlePath = app.bundleURL.path;
+
+        if (!app && pid == (uint32_t)getpid()) {
+            NSBundle *mainBundle = [NSBundle mainBundle];
+            if (mainBundle) {
+                bundleId = mainBundle.bundleIdentifier;
+                bundlePath = mainBundle.bundlePath;
+                name = bundle_display_name(mainBundle, mainBundle.bundleURL);
+            }
+        }
+        if (name.length == 0 && bundleId.length == 0) {
+            return CYPHER_DC_OK;
+        }
+        NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"appName": name.length > 0 ? name : (bundleId ?: @""),
+            @"pid": @(pid),
+            @"isRunning": @YES,
+        }];
+        if (bundleId.length > 0) {
+            dict[@"bundleId"] = bundleId;
+        }
+        if (bundlePath.length > 0) {
+            dict[@"bundlePath"] = bundlePath;
+        }
+        return serialize_json(dict, json_out, err_out);
+    }
+}
+
+CypherDcStatus cypher_dc_resolve_app(
+    const char *app_name,
+    const char *bundle_id,
+    char **json_out,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!json_out) {
+            set_error(err_out, @"json_out is NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        *json_out = NULL;
+        NSString *nsName = app_name ? [NSString stringWithUTF8String:app_name] : nil;
+        NSString *nsBundle = bundle_id ? [NSString stringWithUTF8String:bundle_id] : nil;
+        if (normalize_app_name_ns(nsName).length == 0 &&
+            [nsBundle stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].length == 0) {
+            set_error(err_out, @"open_app requires appName and/or bundleId");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+
+        NSDictionary *resolved = resolve_app_candidate(nsName, nsBundle, NULL, NULL);
+        if (!resolved) {
+            set_error(err_out, [NSString stringWithFormat:@"application not found (appName=%@, bundleId=%@)",
+                                nsName ?: @"", nsBundle ?: @""]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
+        return serialize_json(resolved, json_out, err_out);
+    }
+}
+
+CypherDcStatus cypher_dc_open_app(
+    const char *app_name,
+    const char *bundle_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **json_out,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!json_out) {
+            set_error(err_out, @"json_out is NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        *json_out = NULL;
+
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        NSString *nsName = app_name ? [NSString stringWithUTF8String:app_name] : nil;
+        NSString *nsBundle = bundle_id ? [NSString stringWithUTF8String:bundle_id] : nil;
+
+        if (is_bundle_blocked(nsBundle, blocked)) {
+            set_error(err_out, nsBundle ?: @"");
+            return CYPHER_DC_ERR_APP_BLOCKED;
+        }
+
+        NSRunningApplication *running = nil;
+        NSURL *appUrl = nil;
+        NSDictionary *resolved = resolve_app_candidate(nsName, nsBundle, &running, &appUrl);
+        if (!resolved) {
+            set_error(err_out, [NSString stringWithFormat:@"application not found (appName=%@, bundleId=%@)",
+                                nsName ?: @"", nsBundle ?: @""]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
+
+        NSNumber *resolvedPidNum = resolved[@"pid"];
+        if (resolvedPidNum && (uint32_t)[resolvedPidNum unsignedIntValue] == exclude_pid) {
+            set_error(err_out, [NSString stringWithFormat:@"%u", exclude_pid]);
+            return CYPHER_DC_ERR_SELF_BLOCKED;
+        }
+        NSString *resolvedBundleId = resolved[@"bundleId"];
+        if (is_bundle_blocked(resolvedBundleId, blocked)) {
+            set_error(err_out, resolvedBundleId ?: @"");
+            return CYPHER_DC_ERR_APP_BLOCKED;
+        }
+
+        BOOL wasRunning = (running != nil && !running.isTerminated);
+        NSRunningApplication *finalApp = running;
+
+        if (appUrl != nil) {
+            NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+            config.activates = YES;
+            config.createsNewApplicationInstance = NO;
+
+            // Heap-owned box shared safely with the async completion handler so even a
+            // timeout never touches stack memory.
+            NSMutableDictionary *box = [NSMutableDictionary dictionary];
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+
+            [[NSWorkspace sharedWorkspace]
+                openApplicationAtURL:appUrl
+                       configuration:config
+                   completionHandler:^(NSRunningApplication *opened, NSError *openErr) {
+                       @synchronized(box) {
+                           box[@"done"] = @(YES);
+                           if (opened) {
+                               box[@"app"] = opened;
+                           }
+                           if (openErr) {
+                               box[@"err"] = openErr;
+                           }
+                       }
+                       dispatch_semaphore_signal(sem);
+                   }];
+
+            if ([NSThread isMainThread]) {
+                NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:5.0];
+                while ([[NSDate date] compare:deadline] == NSOrderedAscending) {
+                    BOOL done = NO;
+                    @synchronized(box) {
+                        done = [box[@"done"] boolValue];
+                    }
+                    if (done) {
+                        break;
+                    }
+                    [[NSRunLoop currentRunLoop]
+                        runMode:NSDefaultRunLoopMode
+                     beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+                }
+            } else {
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+            }
+
+            NSRunningApplication *opened = nil;
+            NSError *openErr = nil;
+            BOOL done = NO;
+            @synchronized(box) {
+                done = [box[@"done"] boolValue];
+                opened = box[@"app"];
+                openErr = box[@"err"];
+            }
+
+            if (opened) {
+                finalApp = opened;
+            } else if (wasRunning) {
+                activate_running_app_compat(running);
+                finalApp = running;
+            } else if (openErr) {
+                set_error(err_out, openErr.localizedDescription ?: @"failed to open application");
+                return CYPHER_DC_ERR_SYSTEM;
+            } else if (!done) {
+                set_error(err_out, @"timed out waiting for NSWorkspace to open application");
+                return CYPHER_DC_ERR_SYSTEM;
+            }
+        } else if (running != nil) {
+            activate_running_app_compat(running);
+            finalApp = running;
+        } else {
+            set_error(err_out, @"resolved application has neither running instance nor bundle URL");
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
+
+        NSString *finalName = finalApp.localizedName;
+        if (finalName.length == 0) {
+            finalName = resolved[@"appName"] ?: @"";
+        }
+        NSString *finalBundle = finalApp.bundleIdentifier;
+        if (finalBundle.length == 0) {
+            finalBundle = resolvedBundleId;
+        }
+        NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"appName": finalName,
+            @"launched": [NSNumber numberWithBool:!wasRunning],
+            @"activated": @YES,
+        }];
+        if (finalBundle.length > 0) {
+            out[@"bundleId"] = finalBundle;
+        }
+        if (finalApp && finalApp.processIdentifier > 0) {
+            out[@"pid"] = @((uint32_t)finalApp.processIdentifier);
+        } else if (resolvedPidNum) {
+            out[@"pid"] = resolvedPidNum;
+        }
+        return serialize_json(out, json_out, err_out);
+    }
+}
+
+// ============================================================================
 // Pre-click Top-Window Hit-Test
 // ============================================================================
 
@@ -932,6 +1425,10 @@ CypherDcStatus cypher_dc_ax_set_value(
 // ScreenCaptureKit Persistent SCStream Frame Cache & Screenshot (macOS 14+)
 // ============================================================================
 
+#define CYPHER_DC_FRAME_SIG_W 32
+#define CYPHER_DC_FRAME_SIG_H 18
+#define CYPHER_DC_FRAME_SIG_LEN (CYPHER_DC_FRAME_SIG_W * CYPHER_DC_FRAME_SIG_H)
+
 static os_unfair_lock g_stream_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_stream_generation = 0;
 static bool g_stream_running = false;
@@ -944,6 +1441,9 @@ static double g_stream_backing_scale = 1.0;
 static uint32_t g_stream_native_w = 0;
 static uint32_t g_stream_native_h = 0;
 static CVPixelBufferRef g_stream_latest_buffer = NULL;
+static uint64_t g_stream_frame_seq = 0;
+static uint64_t g_stream_sig_seq = 0;
+static uint8_t g_stream_sig_luma[CYPHER_DC_FRAME_SIG_LEN];
 
 static id g_stream_instance = nil; // SCStream * (weak-linked macOS 14+)
 static id g_stream_delegate = nil; // CypherStreamDelegate *
@@ -1013,6 +1513,7 @@ API_AVAILABLE(macos(14.0))
         previous = g_stream_latest_buffer;
         CVBufferRetain(pb);
         g_stream_latest_buffer = pb;
+        g_stream_frame_seq += 1;
     }
     os_unfair_lock_unlock(&g_stream_lock);
 
@@ -1030,6 +1531,7 @@ API_AVAILABLE(macos(14.0))
         g_stream_running = false;
         previous = g_stream_latest_buffer;
         g_stream_latest_buffer = NULL;
+        g_stream_sig_seq = 0;
     }
     os_unfair_lock_unlock(&g_stream_lock);
     if (previous) {
@@ -1156,7 +1658,7 @@ static void stream_start_async(
                             SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
                             config.width = outW;
                             config.height = outH;
-                            config.minimumFrameInterval = CMTimeMake(1, 5); // 5 fps lightweight cache
+                            config.minimumFrameInterval = CMTimeMake(1, 10); // 10 fps lightweight cache for Smart Settle
                             config.queueDepth = 3;
                             config.showsCursor = NO;
                             config.scalesToFit = YES;
@@ -1209,6 +1711,7 @@ static void stream_start_async(
                                         g_stream_running = false;
                                         staleBuf = g_stream_latest_buffer;
                                         g_stream_latest_buffer = NULL;
+                                        g_stream_sig_seq = 0;
                                     }
                                     os_unfair_lock_unlock(&g_stream_lock);
                                     if (staleBuf) {
@@ -1262,6 +1765,7 @@ CypherDcStatus cypher_dc_stream_start(
             g_stream_running = false;
             previous = g_stream_latest_buffer;
             g_stream_latest_buffer = NULL;
+            g_stream_sig_seq = 0;
             os_unfair_lock_unlock(&g_stream_lock);
 
             if (previous) {
@@ -1287,6 +1791,7 @@ void cypher_dc_stream_stop(void) {
         g_stream_blocked_set = nil;
         previous = g_stream_latest_buffer;
         g_stream_latest_buffer = NULL;
+        g_stream_sig_seq = 0;
         os_unfair_lock_unlock(&g_stream_lock);
 
         if (previous) {
@@ -1301,6 +1806,126 @@ void cypher_dc_stream_stop(void) {
             });
         }
     }
+}
+
+static BOOL compute_luma_signature_from_pixelbuffer(
+    CVPixelBufferRef pixelBuffer,
+    uint8_t out_luma[CYPHER_DC_FRAME_SIG_LEN]
+) {
+    if (!pixelBuffer) {
+        return NO;
+    }
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return NO;
+    }
+    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    if (!base || width == 0 || height == 0 || bytesPerRow < width * 4) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return NO;
+    }
+
+    for (size_t gy = 0; gy < CYPHER_DC_FRAME_SIG_H; gy++) {
+        size_t y0 = (gy * height) / CYPHER_DC_FRAME_SIG_H;
+        size_t y1 = ((gy + 1) * height) / CYPHER_DC_FRAME_SIG_H;
+        if (y1 <= y0) y1 = y0 + 1;
+        if (y1 > height) y1 = height;
+        size_t stepY = (y1 - y0) / 8;
+        if (stepY == 0) stepY = 1;
+
+        for (size_t gx = 0; gx < CYPHER_DC_FRAME_SIG_W; gx++) {
+            size_t x0 = (gx * width) / CYPHER_DC_FRAME_SIG_W;
+            size_t x1 = ((gx + 1) * width) / CYPHER_DC_FRAME_SIG_W;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (x1 > width) x1 = width;
+            size_t stepX = (x1 - x0) / 8;
+            if (stepX == 0) stepX = 1;
+
+            uint64_t sum = 0;
+            uint64_t count = 0;
+            for (size_t y = y0; y < y1; y += stepY) {
+                const uint8_t *row = base + y * bytesPerRow;
+                for (size_t x = x0; x < x1; x += stepX) {
+                    const uint8_t *px = row + x * 4;
+                    // 32BGRA: [B, G, R, A]
+                    uint32_t luma = (29u * (uint32_t)px[0] +
+                                     150u * (uint32_t)px[1] +
+                                     77u * (uint32_t)px[2]) >> 8;
+                    sum += luma;
+                    count += 1;
+                }
+            }
+            out_luma[gy * CYPHER_DC_FRAME_SIG_W + gx] =
+                count > 0 ? (uint8_t)(sum / count) : 0;
+        }
+    }
+
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+    return YES;
+}
+
+bool cypher_dc_stream_frame_signature(
+    uint64_t *sequence_out,
+    uint32_t *display_id_out,
+    uint16_t *grid_w_out,
+    uint16_t *grid_h_out,
+    uint8_t *luma_out,
+    size_t luma_cap
+) {
+    if (!sequence_out || !grid_w_out || !grid_h_out || !luma_out ||
+        luma_cap < CYPHER_DC_FRAME_SIG_LEN) {
+        return false;
+    }
+
+    CVPixelBufferRef pb = NULL;
+    uint64_t seq = 0;
+    uint64_t gen = 0;
+    uint32_t dispId = 0;
+
+    os_unfair_lock_lock(&g_stream_lock);
+    if (!g_stream_running || g_stream_latest_buffer == NULL || g_stream_frame_seq == 0) {
+        os_unfair_lock_unlock(&g_stream_lock);
+        return false;
+    }
+    dispId = (uint32_t)g_stream_display_id;
+    if (g_stream_sig_seq != 0 && g_stream_sig_seq == g_stream_frame_seq) {
+        memcpy(luma_out, g_stream_sig_luma, CYPHER_DC_FRAME_SIG_LEN);
+        seq = g_stream_sig_seq;
+        os_unfair_lock_unlock(&g_stream_lock);
+        *sequence_out = seq;
+        if (display_id_out) *display_id_out = dispId;
+        *grid_w_out = CYPHER_DC_FRAME_SIG_W;
+        *grid_h_out = CYPHER_DC_FRAME_SIG_H;
+        return true;
+    }
+    pb = g_stream_latest_buffer;
+    CVBufferRetain(pb);
+    seq = g_stream_frame_seq;
+    gen = g_stream_generation;
+    os_unfair_lock_unlock(&g_stream_lock);
+
+    uint8_t computed[CYPHER_DC_FRAME_SIG_LEN];
+    BOOL ok = compute_luma_signature_from_pixelbuffer(pb, computed);
+    CVBufferRelease(pb);
+    if (!ok) {
+        return false;
+    }
+
+    os_unfair_lock_lock(&g_stream_lock);
+    if (g_stream_generation == gen && g_stream_frame_seq == seq) {
+        memcpy(g_stream_sig_luma, computed, CYPHER_DC_FRAME_SIG_LEN);
+        g_stream_sig_seq = seq;
+    }
+    os_unfair_lock_unlock(&g_stream_lock);
+
+    memcpy(luma_out, computed, CYPHER_DC_FRAME_SIG_LEN);
+    *sequence_out = seq;
+    if (display_id_out) *display_id_out = dispId;
+    *grid_w_out = CYPHER_DC_FRAME_SIG_W;
+    *grid_h_out = CYPHER_DC_FRAME_SIG_H;
+    return true;
 }
 
 // Verify every currently on-screen window belonging to self PID or a blocked bundle
@@ -1463,6 +2088,7 @@ static BOOL try_capture_from_stream_cache(
             g_stream_running = false;
             CVPixelBufferRef old = g_stream_latest_buffer;
             g_stream_latest_buffer = NULL;
+            g_stream_sig_seq = 0;
             os_unfair_lock_unlock(&g_stream_lock);
             if (old) {
                 CVBufferRelease(old);

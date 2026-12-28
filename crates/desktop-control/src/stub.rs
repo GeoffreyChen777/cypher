@@ -10,7 +10,8 @@ use crate::esc::EscMonitorGuard;
 use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
 use crate::types::{
-    HitTestResult, HudState, OverlayEffect, SystemSettingsPane, TccStatus, WindowInfo,
+    AppTargetQuery, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
+    ResolvedAppInfo, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 /// Zero-dependency stub backend returning [`DesktopError::Unsupported`] for all operations.
@@ -110,6 +111,26 @@ impl DesktopBackend for UnsupportedDesktopBackend {
     }
 
     fn stop_capture_stream(&self) -> DesktopResult<()> {
+        Err(unsupported())
+    }
+
+    fn latest_frame_signature(&self) -> DesktopResult<Option<FrameSignature>> {
+        Ok(None)
+    }
+
+    fn app_identity_for_pid(&self, _pid: u32) -> DesktopResult<Option<ResolvedAppInfo>> {
+        Ok(None)
+    }
+
+    fn resolve_app(&self, _query: &AppTargetQuery) -> DesktopResult<ResolvedAppInfo> {
+        Err(unsupported())
+    }
+
+    fn open_app(
+        &self,
+        _query: &AppTargetQuery,
+        _policy: &AccessPolicy,
+    ) -> DesktopResult<OpenAppOutcome> {
         Err(unsupported())
     }
 }

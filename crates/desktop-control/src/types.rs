@@ -161,6 +161,8 @@ pub struct HitTestResult {
     pub pid: Option<u32>,
     pub bundle_id: Option<String>,
     pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
     pub allowed: bool,
     pub blocked_reason: Option<BlockedReason>,
 }
@@ -225,4 +227,197 @@ pub enum OverlayEffect {
 
 const fn default_overlay_clicks() -> u32 {
     1
+}
+
+/// Coarse horizontal grid resolution for lightweight persistent-stream frame signatures.
+pub const FRAME_SIGNATURE_GRID_W: usize = 32;
+/// Coarse vertical grid resolution for lightweight persistent-stream frame signatures.
+pub const FRAME_SIGNATURE_GRID_H: usize = 18;
+/// Total cell count (`32 * 18 = 576`) in a standard [`FrameSignature`].
+pub const FRAME_SIGNATURE_LEN: usize = FRAME_SIGNATURE_GRID_W * FRAME_SIGNATURE_GRID_H;
+/// Default global mean absolute luma difference indicating visible UI change.
+pub const DEFAULT_FRAME_CHANGE_MEAN_DIFF: f64 = 1.5;
+/// Default single-cell peak luma difference indicating localized UI change (above caret blink).
+pub const DEFAULT_FRAME_CHANGE_BLOCK_DIFF: u8 = 12;
+/// Default global mean absolute luma threshold below which frames are considered visually stable.
+pub const DEFAULT_FRAME_STABLE_MEAN_DIFF: f64 = 1.0;
+/// Default single-cell peak luma threshold below which frames are considered visually stable.
+pub const DEFAULT_FRAME_STABLE_BLOCK_DIFF: u8 = 10;
+
+/// Quantitative comparison between two [`FrameSignature`] snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameDiffMetrics {
+    pub mean_abs_diff: f64,
+    pub max_block_diff: u8,
+    pub changed_blocks: usize,
+    pub dimension_mismatch: bool,
+}
+
+/// Lightweight downsampled grayscale block signature + monotonic sequence number from
+/// the persistent `SCStream` frame cache.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FrameSignature {
+    /// Monotonically increasing stream frame sequence number.
+    pub sequence: u64,
+    /// Display ID producing this frame stream, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_id: Option<u32>,
+    pub grid_width: u16,
+    pub grid_height: u16,
+    /// Row-major `grid_width * grid_height` grayscale mean luma cells (`0..=255`).
+    pub luma: Vec<u8>,
+}
+
+impl FrameSignature {
+    /// Construct a standard 32x18 signature filled with a uniform grayscale luma value.
+    pub fn uniform(sequence: u64, luma_value: u8) -> Self {
+        Self {
+            sequence,
+            display_id: None,
+            grid_width: FRAME_SIGNATURE_GRID_W as u16,
+            grid_height: FRAME_SIGNATURE_GRID_H as u16,
+            luma: vec![luma_value; FRAME_SIGNATURE_LEN],
+        }
+    }
+
+    /// Attach a display ID to this signature.
+    pub const fn with_display_id(mut self, display_id: u32) -> Self {
+        self.display_id = Some(display_id);
+        self
+    }
+
+    /// Construct a standard 32x18 signature with a localized changed block (useful for tests).
+    pub fn with_block_override(
+        sequence: u64,
+        base_luma: u8,
+        block_index: usize,
+        block_luma: u8,
+    ) -> Self {
+        let mut sig = Self::uniform(sequence, base_luma);
+        if let Some(slot) = sig.luma.get_mut(block_index) {
+            *slot = block_luma;
+        }
+        sig
+    }
+
+    /// Compute global mean diff, max block diff, and count of blocks changing by `>= block_threshold`.
+    pub fn diff_metrics(&self, other: &Self, block_threshold: u8) -> FrameDiffMetrics {
+        if self.grid_width != other.grid_width
+            || self.grid_height != other.grid_height
+            || self.luma.len() != other.luma.len()
+            || self.luma.is_empty()
+        {
+            return FrameDiffMetrics {
+                mean_abs_diff: 255.0,
+                max_block_diff: 255,
+                changed_blocks: self.luma.len().max(other.luma.len()).max(1),
+                dimension_mismatch: true,
+            };
+        }
+
+        let mut sum: u64 = 0;
+        let mut max_diff: u8 = 0;
+        let mut changed_blocks: usize = 0;
+        for (&a, &b) in self.luma.iter().zip(other.luma.iter()) {
+            let d = a.abs_diff(b);
+            sum += u64::from(d);
+            if d > max_diff {
+                max_diff = d;
+            }
+            if d >= block_threshold {
+                changed_blocks += 1;
+            }
+        }
+        FrameDiffMetrics {
+            mean_abs_diff: (sum as f64) / (self.luma.len() as f64),
+            max_block_diff: max_diff,
+            changed_blocks,
+            dimension_mismatch: false,
+        }
+    }
+
+    /// True when visual content has changed meaningfully relative to `baseline`
+    /// (either across the frame or in at least one localized UI block).
+    pub fn has_meaningful_change(&self, baseline: &Self) -> bool {
+        let m = self.diff_metrics(baseline, DEFAULT_FRAME_CHANGE_BLOCK_DIFF);
+        m.dimension_mismatch
+            || m.mean_abs_diff >= DEFAULT_FRAME_CHANGE_MEAN_DIFF
+            || m.max_block_diff >= DEFAULT_FRAME_CHANGE_BLOCK_DIFF
+    }
+
+    /// True when visual content is stable relative to `anchor` (no significant frame-to-frame motion).
+    pub fn is_stable_relative_to(&self, anchor: &Self) -> bool {
+        let m = self.diff_metrics(anchor, DEFAULT_FRAME_STABLE_BLOCK_DIFF);
+        !m.dimension_mismatch
+            && m.mean_abs_diff < DEFAULT_FRAME_STABLE_MEAN_DIFF
+            && m.max_block_diff < DEFAULT_FRAME_STABLE_BLOCK_DIFF
+    }
+}
+
+/// Query identifying a macOS application to resolve or open via `open_app`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppTargetQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+}
+
+impl AppTargetQuery {
+    pub fn normalized(&self) -> Self {
+        Self {
+            app_name: self
+                .app_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            bundle_id: self
+                .bundle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.app_name.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .bundle_id
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+    }
+}
+
+/// Metadata resolved for a macOS application prior to launching or activating it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedAppInfo {
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub is_running: bool,
+}
+
+/// Result returned by [`crate::DesktopBackend::open_app`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAppOutcome {
+    pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// True when the application was newly launched (cold start); false if already running.
+    pub launched: bool,
+    /// True when the application was activated / brought to the foreground.
+    pub activated: bool,
 }

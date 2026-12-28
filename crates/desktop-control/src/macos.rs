@@ -20,7 +20,8 @@ use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 use crate::types::{
-    BlockedReason, HitTestResult, HudState, OverlayEffect, Point, SystemSettingsPane, TccStatus,
+    AppTargetQuery, BlockedReason, FRAME_SIGNATURE_LEN, FrameSignature, HitTestResult, HudState,
+    OpenAppOutcome, OverlayEffect, Point, ResolvedAppInfo, SystemSettingsPane, TccStatus,
     WindowInfo,
 };
 
@@ -198,6 +199,38 @@ unsafe extern "C" {
         err_out: *mut *mut c_char,
     ) -> i32;
     fn cypher_dc_stream_stop();
+
+    fn cypher_dc_stream_frame_signature(
+        sequence_out: *mut u64,
+        display_id_out: *mut u32,
+        grid_w_out: *mut u16,
+        grid_h_out: *mut u16,
+        luma_out: *mut u8,
+        luma_cap: usize,
+    ) -> bool;
+
+    fn cypher_dc_app_identity_for_pid(
+        pid: u32,
+        json_out: *mut *mut c_char,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_resolve_app(
+        app_name: *const c_char,
+        bundle_id: *const c_char,
+        json_out: *mut *mut c_char,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_open_app(
+        app_name: *const c_char,
+        bundle_id: *const c_char,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        json_out: *mut *mut c_char,
+        err_out: *mut *mut c_char,
+    ) -> i32;
 
     fn cypher_dc_overlay_move(x: c_double, y: c_double, duration_ms: u32) -> bool;
     fn cypher_dc_overlay_set_pos(x: c_double, y: c_double);
@@ -516,6 +549,7 @@ impl DesktopBackend for NativeDesktopBackend {
         }
 
         let mut hit_test = None;
+        let mut end_hit_test = None;
         match action {
             DesktopAction::AxPress { ref_id } => {
                 let entry = {
@@ -649,6 +683,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 };
                 map_status(status, err_ptr, None)?;
                 hit_test = Some(start_hit);
+                end_hit_test = Some(end_hit);
             }
             DesktopAction::Scroll {
                 x,
@@ -713,6 +748,7 @@ impl DesktopBackend for NativeDesktopBackend {
             index: 0,
             action_kind: action.kind_name().to_string(),
             hit_test,
+            end_hit_test,
         })
     }
 
@@ -854,6 +890,161 @@ impl DesktopBackend for NativeDesktopBackend {
     fn stop_capture_stream(&self) -> DesktopResult<()> {
         unsafe { cypher_dc_stream_stop() };
         Ok(())
+    }
+
+    fn latest_frame_signature(&self) -> DesktopResult<Option<FrameSignature>> {
+        let mut sequence: u64 = 0;
+        let mut display_id: u32 = 0;
+        let mut grid_width: u16 = 0;
+        let mut grid_height: u16 = 0;
+        let mut luma = vec![0u8; FRAME_SIGNATURE_LEN];
+
+        let ok = unsafe {
+            cypher_dc_stream_frame_signature(
+                &mut sequence,
+                &mut display_id,
+                &mut grid_width,
+                &mut grid_height,
+                luma.as_mut_ptr(),
+                luma.len(),
+            )
+        };
+        if !ok {
+            return Ok(None);
+        }
+        let expected_len = usize::from(grid_width) * usize::from(grid_height);
+        luma.truncate(expected_len);
+        Ok(Some(FrameSignature {
+            sequence,
+            display_id: (display_id != 0).then_some(display_id),
+            grid_width,
+            grid_height,
+            luma,
+        }))
+    }
+
+    fn app_identity_for_pid(&self, pid: u32) -> DesktopResult<Option<ResolvedAppInfo>> {
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe { cypher_dc_app_identity_for_pid(pid, &mut json_ptr, &mut err_ptr) };
+        map_status(status, err_ptr, None)?;
+        let Some(json) = take_c_string(json_ptr) else {
+            return Ok(None);
+        };
+        let info: ResolvedAppInfo =
+            serde_json::from_str(&json).map_err(|e| DesktopError::Platform {
+                detail: format!("failed to parse app identity JSON: {e}"),
+            })?;
+        Ok(Some(info))
+    }
+
+    fn resolve_app(&self, query: &AppTargetQuery) -> DesktopResult<ResolvedAppInfo> {
+        let q = query.normalized();
+        if q.is_empty() {
+            return Err(DesktopError::InvalidArgument {
+                detail: "open_app requires appName and/or bundleId".to_string(),
+            });
+        }
+        let c_name = match &q.app_name {
+            Some(s) => {
+                Some(
+                    CString::new(s.as_str()).map_err(|_| DesktopError::InvalidArgument {
+                        detail: "appName must not contain NUL bytes".to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let c_bundle = match &q.bundle_id {
+            Some(s) => {
+                Some(
+                    CString::new(s.as_str()).map_err(|_| DesktopError::InvalidArgument {
+                        detail: "bundleId must not contain NUL bytes".to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_resolve_app(
+                c_name.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                c_bundle.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                &mut json_ptr,
+                &mut err_ptr,
+            )
+        };
+        map_status(status, err_ptr, None)?;
+        let json = take_c_string(json_ptr).ok_or_else(|| DesktopError::Platform {
+            detail: "resolve_app returned empty JSON".to_string(),
+        })?;
+        serde_json::from_str(&json).map_err(|e| DesktopError::Platform {
+            detail: format!("failed to parse resolve_app JSON: {e}"),
+        })
+    }
+
+    fn open_app(
+        &self,
+        query: &AppTargetQuery,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<OpenAppOutcome> {
+        let q = query.normalized();
+        if q.is_empty() {
+            return Err(DesktopError::InvalidArgument {
+                detail: "open_app requires appName and/or bundleId".to_string(),
+            });
+        }
+        policy.check_app_target(None, q.app_name.as_deref(), q.bundle_id.as_deref())?;
+
+        let c_name = match &q.app_name {
+            Some(s) => {
+                Some(
+                    CString::new(s.as_str()).map_err(|_| DesktopError::InvalidArgument {
+                        detail: "appName must not contain NUL bytes".to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let c_bundle = match &q.bundle_id {
+            Some(s) => {
+                Some(
+                    CString::new(s.as_str()).map_err(|_| DesktopError::InvalidArgument {
+                        detail: "bundleId must not contain NUL bytes".to_string(),
+                    })?,
+                )
+            }
+            None => None,
+        };
+        let blocked = BlockedCList::from_policy(policy);
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_open_app(
+                c_name.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                c_bundle.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                &mut json_ptr,
+                &mut err_ptr,
+            )
+        };
+        map_status(status, err_ptr, None)?;
+        let json = take_c_string(json_ptr).ok_or_else(|| DesktopError::Platform {
+            detail: "open_app returned empty JSON".to_string(),
+        })?;
+        let outcome: OpenAppOutcome =
+            serde_json::from_str(&json).map_err(|e| DesktopError::Platform {
+                detail: format!("failed to parse open_app JSON: {e}"),
+            })?;
+        policy.check_app_target(
+            outcome.pid,
+            Some(&outcome.app_name),
+            outcome.bundle_id.as_deref(),
+        )?;
+        Ok(outcome)
     }
 }
 

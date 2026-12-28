@@ -9,11 +9,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
-    AccessPolicy, ActionOutcome, BatchOutcome, BlockedReason, CancellationToken, DesktopAction,
-    DesktopBackend, DesktopError, EscMonitorGuard, HitTestResult, HudState, ImageFormat,
-    MAX_SCREENSHOT_DIMENSION, Point, ScreenshotCoordinateSpace, ScreenshotOutput,
-    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
-    WindowInfo, validate_batch,
+    AccessPolicy, ActionOutcome, AppTargetQuery, BatchOutcome, BlockedReason, CancellationToken,
+    DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard, FrameSignature, HitTestResult,
+    HudState, ImageFormat, MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, Point, ResolvedAppInfo,
+    ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput, ScreenshotRequest,
+    ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable, WindowInfo,
+    normalize_app_name, validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
@@ -31,9 +32,12 @@ use crate::util::{lock, now_ms};
 
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
-    COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, POST_ACTION_JPEG_QUALITY, WindowsAction,
-    app_approval_question, batch_has_mutating_action, display_capture_approval_question,
-    parse_act_args, parse_inspect_ui_args, parse_screenshot_args, parse_windows_args,
+    COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, DEFAULT_FALLBACK_SETTLE_MS,
+    DEFAULT_SMART_SETTLE_MAX_MS, MAX_POST_ACTION_SETTLE_MS, OPEN_APP_POLL_INTERVAL_MS,
+    POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS, SMART_SETTLE_POLL_INTERVAL_MS,
+    SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction, app_approval_question,
+    batch_has_mutating_action, display_capture_approval_question, parse_act_args,
+    parse_inspect_ui_args, parse_screenshot_args, parse_windows_args,
 };
 
 /// Default inactivity window before an idle desktop control lock is released.
@@ -774,10 +778,19 @@ impl DesktopController {
             "desktop_windows" => {
                 let action = parse_windows_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-                if matches!(action, WindowsAction::Focus { .. }) && is_read_only {
-                    return Err(DesktopToolError::ToolFailed(
-                        "desktop_windows focus is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to interact with desktop windows.".into(),
-                    ));
+                if matches!(
+                    action,
+                    WindowsAction::Focus { .. } | WindowsAction::OpenApp { .. }
+                ) && is_read_only
+                {
+                    let op = match action {
+                        WindowsAction::Focus { .. } => "focus",
+                        WindowsAction::OpenApp { .. } => "open_app",
+                        WindowsAction::List => unreachable!(),
+                    };
+                    return Err(DesktopToolError::ToolFailed(format!(
+                        "desktop_windows {op} is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to interact with desktop windows."
+                    )));
                 }
                 let guard = self.acquire_guard(chat_id)?;
                 self.run_windows(&guard, action, tool_call_id).await
@@ -837,14 +850,27 @@ impl DesktopController {
         action: WindowsAction,
         tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
+        let call_start = std::time::Instant::now();
         guard.ensure_not_cancelled()?;
         match action {
             WindowsAction::List => {
                 guard.update_hud("Listing windows", None);
                 let windows = self.list_windows_filtered(guard).await?;
+                let total_ms = elapsed_ms(call_start);
+                tracing::debug!(
+                    chat = %guard.chat_id(),
+                    tool = "desktop_windows",
+                    action = "list",
+                    count = windows.len(),
+                    total_ms,
+                    "desktop_windows completed"
+                );
                 let payload = serde_json::json!({
                     "count": windows.len(),
                     "windows": windows,
+                    "timing": {
+                        "totalMs": total_ms,
+                    },
                 });
                 Ok(DesktopToolReply::ok(payload.to_string()))
             }
@@ -869,6 +895,7 @@ impl DesktopController {
                     .await?;
                 }
                 guard.ensure_not_cancelled()?;
+                let act_start = std::time::Instant::now();
                 let backend = Arc::clone(guard.backend());
                 let policy = guard.policy().clone();
                 let focused =
@@ -880,6 +907,7 @@ impl DesktopController {
                             ))
                         })?
                         .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                let act_ms = elapsed_ms(act_start);
 
                 // Defense-in-depth verification on returned window.
                 guard
@@ -891,10 +919,217 @@ impl DesktopController {
                     .on_window_focused(guard.lock_id(), focused.window_id, guard.backend());
                 guard.update_hud("Focused window", Some(focused.app_name.clone()));
 
-                let payload = serde_json::json!({ "focused": focused });
+                let total_ms = elapsed_ms(call_start);
+                tracing::debug!(
+                    chat = %guard.chat_id(),
+                    tool = "desktop_windows",
+                    action = "focus",
+                    window_id = focused.window_id,
+                    app_name = %focused.app_name,
+                    act_ms,
+                    total_ms,
+                    "desktop_windows completed"
+                );
+                let payload = serde_json::json!({
+                    "focused": focused,
+                    "timing": {
+                        "actMs": act_ms,
+                        "totalMs": total_ms,
+                    },
+                });
                 Ok(DesktopToolReply::ok(payload.to_string()))
             }
+            WindowsAction::OpenApp {
+                app_name,
+                bundle_id,
+                wait_ms,
+            } => {
+                self.run_open_app(
+                    guard,
+                    app_name,
+                    bundle_id,
+                    wait_ms,
+                    tool_call_id,
+                    call_start,
+                )
+                .await
+            }
         }
+    }
+
+    async fn run_open_app(
+        &self,
+        guard: &DesktopGuard,
+        app_name: Option<String>,
+        bundle_id: Option<String>,
+        wait_ms: u64,
+        tool_call_id: Option<String>,
+        call_start: std::time::Instant,
+    ) -> Result<DesktopToolReply, DesktopToolError> {
+        guard.ensure_not_cancelled()?;
+
+        // Discover own process bundle/name so Cypher can never launch/activate itself.
+        let backend_id = Arc::clone(guard.backend());
+        let exclude_pid = guard.policy().exclude_pid();
+        let self_identity =
+            tokio::task::spawn_blocking(move || backend_id.app_identity_for_pid(exclude_pid))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+
+        // Gate 2a & 3a: check REQUESTED bundleId / appName before resolution or launch.
+        check_open_app_policy(
+            guard.policy(),
+            self_identity.as_ref(),
+            None,
+            app_name.as_deref(),
+            bundle_id.as_deref(),
+        )?;
+
+        // Pre-launch resolution (metadata lookup only — does not launch or activate).
+        let query = AppTargetQuery {
+            app_name: app_name.clone(),
+            bundle_id: bundle_id.clone(),
+        };
+        let backend_resolve = Arc::clone(guard.backend());
+        let query_for_resolve = query.clone();
+        let resolved =
+            tokio::task::spawn_blocking(move || backend_resolve.resolve_app(&query_for_resolve))
+                .await
+                .map_err(|err| {
+                    DesktopToolError::ToolFailed(format!("desktop resolve_app task failed: {err}"))
+                })?
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+
+        // Gate 2b & 3b: check RESOLVED pid, bundleId, and appName BEFORE approval or launch.
+        check_open_app_policy(
+            guard.policy(),
+            self_identity.as_ref(),
+            resolved.pid,
+            Some(&resolved.app_name),
+            resolved.bundle_id.as_deref(),
+        )?;
+
+        // Gate 4: per-session app approval BEFORE launching or activating.
+        self.ensure_app_approved(
+            guard,
+            resolved.pid.unwrap_or(0),
+            &resolved.app_name,
+            resolved.bundle_id.as_deref(),
+            "open application",
+            "desktop_windows",
+            tool_call_id,
+        )
+        .await?;
+        guard.ensure_not_cancelled()?;
+
+        guard.update_hud("Opening application", Some(resolved.app_name.clone()));
+
+        let effective_query = AppTargetQuery {
+            app_name: Some(resolved.app_name.clone()),
+            bundle_id: resolved.bundle_id.clone().or(bundle_id),
+        };
+        let act_start = std::time::Instant::now();
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || backend.open_app(&effective_query, &policy))
+                .await
+                .map_err(|err| {
+                    DesktopToolError::ToolFailed(format!("desktop open_app task failed: {err}"))
+                })?
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let act_ms = elapsed_ms(act_start);
+
+        // Defense-in-depth policy check on launched/activated outcome.
+        check_open_app_policy(
+            guard.policy(),
+            self_identity.as_ref(),
+            outcome.pid,
+            Some(&outcome.app_name),
+            outcome.bundle_id.as_deref(),
+        )?;
+
+        // If the app had no bundle ID and just got a fresh PID on cold launch, carry the
+        // session approval over to its newly assigned process key so follow-up calls don't re-ask.
+        if outcome.bundle_id.is_none()
+            && let Some(new_pid) = outcome.pid
+        {
+            let key = ApprovalKey::for_window(new_pid, &outcome.app_name, None);
+            self.inner.record_approval(guard.chat_id(), key);
+        }
+
+        // Wait briefly (bounded, immediately cancellable by Esc) for a visible window to appear.
+        let settle_start = std::time::Instant::now();
+        let deadline = settle_start + Duration::from_millis(wait_ms);
+        let mut matched_window: Option<WindowInfo> = None;
+        loop {
+            guard.ensure_not_cancelled()?;
+            let windows = self.list_windows_filtered(guard).await?;
+            if let Some(win) = find_window_for_opened_app(&windows, &outcome) {
+                matched_window = Some(win);
+                break;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let sleep_dur = Duration::from_millis(OPEN_APP_POLL_INTERVAL_MS)
+                .min(deadline.saturating_duration_since(now));
+            tokio::select! {
+                biased;
+                _ = guard.async_cancel_token().cancelled() => {
+                    return Err(DesktopToolError::ToolFailed(
+                        "Desktop control aborted while waiting for application window.".into(),
+                    ));
+                }
+                _ = tokio::time::sleep(sleep_dur) => {}
+            }
+        }
+        let settle_ms = elapsed_ms(settle_start);
+        guard.ensure_not_cancelled()?;
+
+        if let Some(ref win) = matched_window {
+            guard
+                .policy()
+                .check_window(win)
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            self.inner
+                .on_window_focused(guard.lock_id(), win.window_id, guard.backend());
+            guard.update_hud("Opened application", Some(win.app_name.clone()));
+        }
+
+        let total_ms = elapsed_ms(call_start);
+        tracing::debug!(
+            chat = %guard.chat_id(),
+            tool = "desktop_windows",
+            action = "open_app",
+            app_name = %outcome.app_name,
+            bundle_id = ?outcome.bundle_id,
+            pid = ?outcome.pid,
+            launched = outcome.launched,
+            activated = outcome.activated,
+            window_id = ?matched_window.as_ref().map(|w| w.window_id),
+            act_ms,
+            settle_ms,
+            total_ms,
+            "desktop_windows completed"
+        );
+        let payload = serde_json::json!({
+            "appName": outcome.app_name,
+            "bundleId": outcome.bundle_id,
+            "pid": outcome.pid,
+            "launched": outcome.launched,
+            "activated": outcome.activated,
+            "window": matched_window,
+            "timing": {
+                "actMs": act_ms,
+                "settleMs": settle_ms,
+                "totalMs": total_ms,
+            },
+        });
+        Ok(DesktopToolReply::ok(payload.to_string()))
     }
 
     async fn run_inspect_ui(
@@ -905,6 +1140,7 @@ impl DesktopController {
         verbose: bool,
         tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
+        let call_start = std::time::Instant::now();
         guard.ensure_not_cancelled()?;
         self.inner.ensure_esc_monitor_for_accessibility(guard)?;
 
@@ -944,6 +1180,7 @@ impl DesktopController {
         guard.ensure_not_cancelled()?;
         guard.update_hud("Inspecting UI", Some(format!("window #{window_id}")));
 
+        let ax_start = std::time::Instant::now();
         let backend = Arc::clone(guard.backend());
         let policy = guard.policy().clone();
         let (snapshot, ref_table) =
@@ -953,6 +1190,7 @@ impl DesktopController {
                     DesktopToolError::ToolFailed(format!("desktop inspect_ui task failed: {err}"))
                 })?
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let ax_ms = elapsed_ms(ax_start);
 
         // Defense-in-depth policy & approval checks on the snapshot target.
         guard
@@ -992,6 +1230,21 @@ impl DesktopController {
             }
         }
 
+        let total_ms = elapsed_ms(call_start);
+        tracing::debug!(
+            chat = %guard.chat_id(),
+            tool = "desktop_inspect_ui",
+            window_id,
+            node_count = snapshot.node_count,
+            ref_count = snapshot.ref_count,
+            ax_ms,
+            total_ms,
+            "desktop_inspect_ui completed"
+        );
+        let timing = serde_json::json!({
+            "axMs": ax_ms,
+            "totalMs": total_ms,
+        });
         let payload = if verbose {
             serde_json::json!({
                 "generation": snapshot.generation,
@@ -1004,6 +1257,7 @@ impl DesktopController {
                 "truncated": snapshot.truncated,
                 "outline": snapshot.format_compact(),
                 "tree": snapshot.root,
+                "timing": timing,
             })
         } else {
             serde_json::json!({
@@ -1015,6 +1269,7 @@ impl DesktopController {
                 "refCount": snapshot.ref_count,
                 "truncated": snapshot.truncated,
                 "outline": snapshot.format_compact(),
+                "timing": timing,
             })
         };
         Ok(DesktopToolReply::ok(payload.to_string()))
@@ -1026,6 +1281,7 @@ impl DesktopController {
         request: ScreenshotRequest,
         tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
+        let call_start = std::time::Instant::now();
         guard.ensure_not_cancelled()?;
         match request.target {
             ScreenshotTarget::Window { window_id } => {
@@ -1058,6 +1314,7 @@ impl DesktopController {
         // Lazily start persistent SCStream if Screen Recording was granted after lock acquire.
         self.inner.ensure_capture_stream_started(guard);
 
+        let capture_start = std::time::Instant::now();
         let backend = Arc::clone(guard.backend());
         let policy = guard.policy().clone();
         let req_clone = request.clone();
@@ -1068,8 +1325,29 @@ impl DesktopController {
                     DesktopToolError::ToolFailed(format!("desktop screenshot task failed: {err}"))
                 })?
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let capture_ms = elapsed_ms(capture_start);
 
-        let (metadata, encoded, mime_type) = self.persist_screenshot_output(guard, &output)?;
+        let (mut metadata, encoded, mime_type) = self.persist_screenshot_output(guard, &output)?;
+        let total_ms = elapsed_ms(call_start);
+        if let Some(obj) = metadata.as_object_mut() {
+            obj.insert(
+                "timing".into(),
+                serde_json::json!({
+                    "captureMs": capture_ms,
+                    "totalMs": total_ms,
+                }),
+            );
+        }
+        tracing::debug!(
+            chat = %guard.chat_id(),
+            tool = "desktop_screenshot",
+            display_id = output.display_id,
+            window_id = ?output.window_id,
+            bytes_len = output.bytes.len(),
+            capture_ms,
+            total_ms,
+            "desktop_screenshot completed"
+        );
         Ok(DesktopToolReply::with_image(
             metadata.to_string(),
             encoded,
@@ -1134,6 +1412,7 @@ impl DesktopController {
         parsed: super::tools::ActArgs,
         tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
+        let call_start = std::time::Instant::now();
         guard.ensure_not_cancelled()?;
         self.inner.ensure_esc_monitor_for_accessibility(guard)?;
 
@@ -1146,7 +1425,7 @@ impl DesktopController {
         let should_screenshot_after = parsed
             .screenshot_after
             .unwrap_or_else(|| batch_has_mutating_action(&actions));
-        let settle_ms = parsed.settle_ms;
+        let requested_settle_ms = parsed.settle_ms;
 
         // Pre-flight defense-in-depth policy & per-session app approval checks for all actions.
         self.preflight_actions(
@@ -1158,20 +1437,55 @@ impl DesktopController {
         .await?;
         guard.ensure_not_cancelled()?;
 
+        // Snapshot expected target window before the batch mutates active_window_id, so we
+        // can detect clicks/drags that landed on desktop, Dock, or an unexpected window/app.
+        let has_click_or_drag = actions
+            .iter()
+            .any(|a| matches!(a, DesktopAction::Click { .. } | DesktopAction::Drag { .. }));
+        let expected_window_id = {
+            let slot = lock(&self.inner.lock_state);
+            slot.as_ref()
+                .filter(|a| a.lock_id == guard.lock_id())
+                .and_then(|active| {
+                    active
+                        .active_window_id
+                        .or_else(|| active.last_screenshot.and_then(|s| s.window_id))
+                })
+        };
+        let expected_window = if has_click_or_drag && let Some(exp_id) = expected_window_id {
+            self.find_listed_window(guard, exp_id).await.ok().flatten()
+        } else {
+            None
+        };
+
+        // Sample pre-action baseline frame signature for Smart Settle when SCStream is active.
+        let baseline_frame = if should_screenshot_after && requested_settle_ms != Some(0) {
+            self.inner.ensure_capture_stream_started(guard);
+            self.probe_frame_signature(guard).await
+        } else {
+            None
+        };
+
+        let last_marker = last_pointer_marker(&actions);
+
         guard.update_hud(
             "Executing desktop actions",
             Some(format!("{} action(s)", actions.len())),
         );
 
+        let act_start = std::time::Instant::now();
         let backend = Arc::clone(guard.backend());
         let policy = guard.policy().clone();
         let cancel = guard.cancel_token().clone();
         let chat_id = guard.chat_id().to_string();
         let inner = Arc::clone(&self.inner);
+        let actions_for_exec = actions;
 
-        let outcome: BatchOutcome = tokio::task::spawn_blocking(move || {
-            let mut completed = Vec::with_capacity(actions.len());
-            for (index, action) in actions.iter().enumerate() {
+        let (outcome, ax_ms_opt): (BatchOutcome, Option<u64>) = tokio::task::spawn_blocking(move || {
+            let mut completed = Vec::with_capacity(actions_for_exec.len());
+            let mut ax_dur = Duration::ZERO;
+            let mut ran_ax = false;
+            for (index, action) in actions_for_exec.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(DesktopError::Aborted {
                         completed_actions: completed.len(),
@@ -1203,6 +1517,11 @@ impl DesktopController {
                     }
                 }
 
+                let is_ax = matches!(
+                    action,
+                    DesktopAction::AxPress { .. } | DesktopAction::AxSetValue { .. }
+                );
+                let step_start = is_ax.then(std::time::Instant::now);
                 let step_outcome = match action {
                     DesktopAction::Wait { duration_ms } => {
                         if cancel.wait_timeout(Duration::from_millis(*duration_ms)) {
@@ -1217,6 +1536,7 @@ impl DesktopController {
                             index,
                             action_kind: action.kind_name().to_string(),
                             hit_test: None,
+                            end_hit_test: None,
                         }
                     }
                     _ => {
@@ -1234,33 +1554,61 @@ impl DesktopController {
                         out
                     }
                 };
+                if let Some(started) = step_start {
+                    ran_ax = true;
+                    ax_dur += started.elapsed();
+                }
                 completed.push(step_outcome);
             }
-            Ok(BatchOutcome { completed })
+            Ok((
+                BatchOutcome { completed },
+                ran_ax.then_some(ax_dur.as_millis() as u64),
+            ))
         })
         .await
         .map_err(|err| DesktopToolError::ToolFailed(format!("desktop_act task failed: {err}")))?
         .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let act_ms = elapsed_ms(act_start);
 
         // Check cancellation right after the batch finishes so physical Esc / StopDesktopControl
         // fired as the last action completed aborts cleanly instead of skipping post-action settle.
         guard.ensure_not_cancelled()?;
 
-        // If a focus-changing pointer action targeted a different window than the
+        // Check landed click/drag hit-tests against desktop, Dock, or expected target window.
+        let hit_mismatch = detect_hit_mismatch(
+            &outcome.completed,
+            expected_window_id,
+            expected_window.as_ref(),
+        );
+
+        // If a focus-changing pointer action targeted a different normal app window than the
         // currently tracked active window, invalidate cached AX refs and screenshot
-        // coordinate space so subsequent calls re-acquire fresh state.
+        // coordinate space so subsequent calls re-acquire fresh state. Never switch active
+        // target window to Dock or Window Server.
         let clicked_window = outcome.completed.iter().rev().find_map(|step| {
             if matches!(step.action_kind.as_str(), "click" | "drag") {
-                step.hit_test.as_ref().and_then(|hit| hit.window_id)
+                step.hit_test
+                    .as_ref()
+                    .filter(|hit| {
+                        !is_dock_hit(hit)
+                            && !is_window_server_hit(hit)
+                            && !is_finder_desktop_hit(hit, expected_window.as_ref())
+                    })
+                    .and_then(|hit| hit.window_id)
             } else {
                 None
             }
         });
-        let last_pointer_window = outcome
-            .completed
-            .iter()
-            .rev()
-            .find_map(|step| step.hit_test.as_ref().and_then(|hit| hit.window_id));
+        let last_pointer_window = outcome.completed.iter().rev().find_map(|step| {
+            step.hit_test
+                .as_ref()
+                .filter(|hit| {
+                    !is_dock_hit(hit)
+                        && !is_window_server_hit(hit)
+                        && !is_finder_desktop_hit(hit, expected_window.as_ref())
+                })
+                .and_then(|hit| hit.window_id)
+        });
         if let Some(target_window_id) = clicked_window {
             self.inner.on_window_targeted_by_act(
                 guard.lock_id(),
@@ -1270,21 +1618,18 @@ impl DesktopController {
         }
 
         if should_screenshot_after
-            && let Some(target) = self
+            && let Some((target, target_display_id)) = self
                 .resolve_post_action_screenshot_target(guard, last_pointer_window)
                 .await?
         {
-            if settle_ms > 0 {
-                tokio::select! {
-                    biased;
-                    _ = guard.async_cancel_token().cancelled() => {
-                        return Err(DesktopToolError::ToolFailed(
-                            "Desktop control aborted before post-action screenshot.".into(),
-                        ));
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
-                }
-            }
+            let (settle_ms, settle_mode) = self
+                .wait_for_post_action_settle(
+                    guard,
+                    baseline_frame,
+                    target_display_id,
+                    requested_settle_ms,
+                )
+                .await?;
             guard.ensure_not_cancelled()?;
 
             self.inner.ensure_capture_stream_started(guard);
@@ -1297,6 +1642,7 @@ impl DesktopController {
                 },
                 include_cursor: false,
             };
+            let capture_start = std::time::Instant::now();
             let backend = Arc::clone(guard.backend());
             let policy = guard.policy().clone();
             let capture_res =
@@ -1340,16 +1686,58 @@ impl DesktopController {
                 }
                 other => other,
             };
+            let capture_ms = elapsed_ms(capture_start);
 
             guard.ensure_not_cancelled()?;
             match capture_res {
-                Ok(output) => {
-                    let (shot_meta, encoded, mime_type) =
+                Ok(mut output) => {
+                    let mut marker_applied = false;
+                    if let Some(marker) = last_marker {
+                        match output.apply_marker(marker) {
+                            Ok(applied) => marker_applied = applied,
+                            Err(err) => {
+                                tracing::debug!(
+                                    chat = %guard.chat_id(),
+                                    error = %err,
+                                    "post-action click marker skipped"
+                                );
+                            }
+                        }
+                    }
+                    let (mut shot_meta, encoded, mime_type) =
                         self.persist_screenshot_output(guard, &output)?;
-                    let payload = serde_json::json!({
+                    if marker_applied && let Some(obj) = shot_meta.as_object_mut() {
+                        obj.insert("clickMarker".into(), serde_json::json!(true));
+                    }
+                    let total_ms = elapsed_ms(call_start);
+                    let timing = build_act_timing(
+                        act_ms,
+                        ax_ms_opt,
+                        settle_ms,
+                        settle_mode,
+                        Some(capture_ms),
+                        total_ms,
+                    );
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        tool = "desktop_act",
+                        completed = outcome.completed.len(),
+                        act_ms,
+                        ax_ms = ?ax_ms_opt,
+                        settle_ms,
+                        settle_mode = settle_mode.as_str(),
+                        capture_ms,
+                        total_ms,
+                        marker_applied,
+                        has_warning = hit_mismatch.is_some(),
+                        "desktop_act completed"
+                    );
+                    let mut payload = serde_json::json!({
                         "completed": outcome.completed,
                         "screenshot": shot_meta,
+                        "timing": timing,
                     });
+                    attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
                     return Ok(DesktopToolReply::with_image(
                         payload.to_string(),
                         encoded,
@@ -1371,16 +1759,141 @@ impl DesktopController {
             }
         }
 
-        let payload = serde_json::to_string(&outcome)
-            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-        Ok(DesktopToolReply::ok(payload))
+        let total_ms = elapsed_ms(call_start);
+        let timing = build_act_timing(act_ms, ax_ms_opt, 0, SettleMode::Skipped, None, total_ms);
+        tracing::debug!(
+            chat = %guard.chat_id(),
+            tool = "desktop_act",
+            completed = outcome.completed.len(),
+            act_ms,
+            ax_ms = ?ax_ms_opt,
+            settle_ms = 0u64,
+            settle_mode = SettleMode::Skipped.as_str(),
+            total_ms,
+            has_warning = hit_mismatch.is_some(),
+            "desktop_act completed"
+        );
+        let mut payload = serde_json::json!({
+            "completed": outcome.completed,
+            "timing": timing,
+        });
+        attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
+        Ok(DesktopToolReply::ok(payload.to_string()))
+    }
+
+    async fn probe_frame_signature(&self, guard: &DesktopGuard) -> Option<FrameSignature> {
+        let backend = Arc::clone(guard.backend());
+        tokio::task::spawn_blocking(move || backend.latest_frame_signature())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    }
+
+    async fn wait_for_post_action_settle(
+        &self,
+        guard: &DesktopGuard,
+        baseline: Option<FrameSignature>,
+        target_display_id: Option<u32>,
+        requested_settle_ms: Option<u64>,
+    ) -> Result<(u64, SettleMode), DesktopToolError> {
+        if requested_settle_ms == Some(0) {
+            return Ok((0, SettleMode::Skipped));
+        }
+
+        let start = std::time::Instant::now();
+        let baseline_usable = baseline.as_ref().is_some_and(|base| {
+            target_display_id.is_none_or(|tid| base.display_id.is_none_or(|bid| bid == tid))
+        });
+
+        let Some(base) = baseline.filter(|_| baseline_usable) else {
+            let sleep_ms = requested_settle_ms
+                .unwrap_or(DEFAULT_FALLBACK_SETTLE_MS)
+                .min(MAX_POST_ACTION_SETTLE_MS);
+            if sleep_ms > 0 {
+                cancellable_sleep(guard, Duration::from_millis(sleep_ms)).await?;
+            }
+            guard.ensure_not_cancelled()?;
+            return Ok((elapsed_ms(start), SettleMode::FallbackSleep));
+        };
+
+        let max_wait = Duration::from_millis(
+            requested_settle_ms
+                .unwrap_or(DEFAULT_SMART_SETTLE_MAX_MS)
+                .min(MAX_POST_ACTION_SETTLE_MS),
+        );
+        let deadline = start + max_wait;
+
+        // Initial wait so fast UI responses start rendering before first diff check.
+        let initial_wait = Duration::from_millis(SMART_SETTLE_INITIAL_WAIT_MS).min(max_wait);
+        if !initial_wait.is_zero() {
+            cancellable_sleep(guard, initial_wait).await?;
+        }
+        guard.ensure_not_cancelled()?;
+
+        let stable_window = Duration::from_millis(SMART_SETTLE_STABLE_WINDOW_MS);
+        let poll_interval = Duration::from_millis(SMART_SETTLE_POLL_INTERVAL_MS);
+        let mut saw_change = false;
+        let mut stable_anchor = base.clone();
+        let mut stable_since: Option<std::time::Instant> = None;
+
+        loop {
+            guard.ensure_not_cancelled()?;
+            let probed = self.probe_frame_signature(guard).await;
+            let now = std::time::Instant::now();
+
+            match probed {
+                Some(sig) => {
+                    if !saw_change {
+                        if sig.has_meaningful_change(&base) {
+                            saw_change = true;
+                            stable_anchor = sig;
+                            stable_since = Some(now);
+                        }
+                    } else if sig.sequence != stable_anchor.sequence
+                        && !sig.is_stable_relative_to(&stable_anchor)
+                    {
+                        // Still animating / repainting — reset stability anchor.
+                        stable_anchor = sig;
+                        stable_since = Some(now);
+                    } else if let Some(since) = stable_since
+                        && now.saturating_duration_since(since) >= stable_window
+                    {
+                        return Ok((elapsed_ms(start), SettleMode::SmartSettled));
+                    }
+                }
+                None => {
+                    // Persistent stream became unavailable mid-settle: finish a bounded fallback.
+                    let target_fallback = Duration::from_millis(
+                        requested_settle_ms
+                            .unwrap_or(DEFAULT_FALLBACK_SETTLE_MS)
+                            .min(MAX_POST_ACTION_SETTLE_MS),
+                    );
+                    let remaining = target_fallback.saturating_sub(start.elapsed());
+                    if !remaining.is_zero() {
+                        cancellable_sleep(guard, remaining).await?;
+                    }
+                    guard.ensure_not_cancelled()?;
+                    return Ok((elapsed_ms(start), SettleMode::FallbackSleep));
+                }
+            }
+
+            if now >= deadline {
+                return Ok((elapsed_ms(start), SettleMode::SmartTimeout));
+            }
+
+            let step = poll_interval.min(deadline.saturating_duration_since(now));
+            if !step.is_zero() {
+                cancellable_sleep(guard, step).await?;
+            }
+        }
     }
 
     async fn resolve_post_action_screenshot_target(
         &self,
         guard: &DesktopGuard,
         last_pointer_window: Option<u32>,
-    ) -> Result<Option<ScreenshotTarget>, DesktopToolError> {
+    ) -> Result<Option<(ScreenshotTarget, Option<u32>)>, DesktopToolError> {
         let (active_window_id, last_screenshot) = {
             let slot = lock(&self.inner.lock_state);
             match slot.as_ref().filter(|a| a.lock_id == guard.lock_id()) {
@@ -1411,9 +1924,12 @@ impl DesktopController {
             if let Some(win) = listed.iter().find(|w| w.window_id == candidate_id)
                 && is_window_approved(win)
             {
-                return Ok(Some(ScreenshotTarget::Window {
-                    window_id: candidate_id,
-                }));
+                return Ok(Some((
+                    ScreenshotTarget::Window {
+                        window_id: candidate_id,
+                    },
+                    Some(win.display_id),
+                )));
             }
         }
 
@@ -1425,9 +1941,12 @@ impl DesktopController {
             && last.window_id.is_none()
             && display_approved
         {
-            return Ok(Some(ScreenshotTarget::Display {
-                display_id: Some(last.display_id),
-            }));
+            return Ok(Some((
+                ScreenshotTarget::Display {
+                    display_id: Some(last.display_id),
+                },
+                Some(last.display_id),
+            )));
         }
 
         // Otherwise, if the frontmost focused window is already approved, capture it.
@@ -1435,13 +1954,16 @@ impl DesktopController {
             .iter()
             .find(|w| w.is_focused && is_window_approved(w))
         {
-            return Ok(Some(ScreenshotTarget::Window {
-                window_id: focused.window_id,
-            }));
+            return Ok(Some((
+                ScreenshotTarget::Window {
+                    window_id: focused.window_id,
+                },
+                Some(focused.display_id),
+            )));
         }
 
         if display_approved {
-            return Ok(Some(ScreenshotTarget::Display { display_id: None }));
+            return Ok(Some((ScreenshotTarget::Display { display_id: None }, None)));
         }
 
         Ok(None)
@@ -1758,10 +2280,17 @@ impl DesktopController {
         tool_call_id: Option<String>,
     ) -> Result<(), DesktopToolError> {
         // Defense-in-depth: never ask to approve a self-PID or blocked app.
-        guard
-            .policy()
-            .check_target(pid, bundle_id)
-            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        if pid != 0 {
+            guard
+                .policy()
+                .check_target(pid, bundle_id)
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        } else {
+            guard
+                .policy()
+                .check_app_target(None, Some(app_name), bundle_id)
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        }
 
         let key = ApprovalKey::for_window(pid, app_name, bundle_id);
         if self.inner.is_approved(guard.chat_id(), &key) {
@@ -2382,5 +2911,366 @@ fn sweep_stale_scratch(scratch_root: &Path) {
                 "failed to sweep stale desktop scratch entry"
             );
         }
+    }
+}
+
+fn elapsed_ms(start: std::time::Instant) -> u64 {
+    start.elapsed().as_millis() as u64
+}
+
+async fn cancellable_sleep(
+    guard: &DesktopGuard,
+    duration: Duration,
+) -> Result<(), DesktopToolError> {
+    if duration.is_zero() {
+        return guard.ensure_not_cancelled();
+    }
+    tokio::select! {
+        biased;
+        _ = guard.async_cancel_token().cancelled() => {
+            Err(DesktopToolError::ToolFailed(
+                "Desktop control aborted before post-action screenshot.".into(),
+            ))
+        }
+        _ = tokio::time::sleep(duration) => {
+            guard.ensure_not_cancelled()
+        }
+    }
+}
+
+fn build_act_timing(
+    act_ms: u64,
+    ax_ms: Option<u64>,
+    settle_ms: u64,
+    settle_mode: SettleMode,
+    capture_ms: Option<u64>,
+    total_ms: u64,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    map.insert("actMs".into(), serde_json::json!(act_ms));
+    if let Some(ax) = ax_ms {
+        map.insert("axMs".into(), serde_json::json!(ax));
+    }
+    map.insert("settleMs".into(), serde_json::json!(settle_ms));
+    map.insert("settleMode".into(), serde_json::json!(settle_mode.as_str()));
+    if let Some(cap) = capture_ms {
+        map.insert("captureMs".into(), serde_json::json!(cap));
+    }
+    map.insert("totalMs".into(), serde_json::json!(total_ms));
+    Value::Object(map)
+}
+
+/// Built-in Cypher macOS bundle IDs & app names blocked from `open_app` self-targeting.
+const CYPHER_SELF_BUNDLE_IDS: &[&str] = &["ai.mvp-lab.cypher", "ai.mvp-lab.cypher.dev"];
+const CYPHER_SELF_APP_NAMES: &[&str] = &["Cypher", "Cypher Dev"];
+
+fn check_open_app_policy(
+    policy: &AccessPolicy,
+    self_identity: Option<&ResolvedAppInfo>,
+    pid: Option<u32>,
+    app_name: Option<&str>,
+    bundle_id: Option<&str>,
+) -> Result<(), DesktopToolError> {
+    if let Some(p) = pid
+        && policy.is_self_pid(p)
+    {
+        return Err(DesktopToolError::ToolFailed(
+            DesktopError::SelfBlocked { pid: p }.to_string(),
+        ));
+    }
+
+    if let Some(raw_bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let matches_own_bundle = self_identity
+            .and_then(|id| id.bundle_id.as_deref())
+            .is_some_and(|own| own.eq_ignore_ascii_case(raw_bid))
+            || CYPHER_SELF_BUNDLE_IDS
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(raw_bid));
+        if matches_own_bundle {
+            return Err(DesktopToolError::ToolFailed(format!(
+                "target application '{raw_bid}' is blocked (current Cypher process PID {})",
+                policy.exclude_pid()
+            )));
+        }
+    }
+
+    if let Some(raw_name) = app_name {
+        let norm = normalize_app_name(raw_name);
+        if !norm.is_empty() {
+            let matches_own_name = self_identity
+                .map(|id| normalize_app_name(&id.app_name))
+                .filter(|s| !s.is_empty())
+                .is_some_and(|own| own.eq_ignore_ascii_case(norm))
+                || CYPHER_SELF_APP_NAMES
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(norm))
+                || CYPHER_SELF_BUNDLE_IDS
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(norm));
+            if matches_own_name {
+                return Err(DesktopToolError::ToolFailed(format!(
+                    "target application '{norm}' is blocked (current Cypher process PID {})",
+                    policy.exclude_pid()
+                )));
+            }
+        }
+    }
+
+    policy
+        .check_app_target(pid, app_name, bundle_id)
+        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))
+}
+
+fn find_window_for_opened_app(
+    windows: &[WindowInfo],
+    outcome: &OpenAppOutcome,
+) -> Option<WindowInfo> {
+    let matches_app = |w: &WindowInfo| -> bool {
+        if let Some(pid) = outcome.pid
+            && w.pid == pid
+        {
+            return true;
+        }
+        if let Some(bid) = outcome.bundle_id.as_deref()
+            && w.bundle_id
+                .as_deref()
+                .is_some_and(|wb| wb.eq_ignore_ascii_case(bid))
+        {
+            return true;
+        }
+        let target_name = normalize_app_name(&outcome.app_name);
+        !target_name.is_empty() && normalize_app_name(&w.app_name).eq_ignore_ascii_case(target_name)
+    };
+    windows
+        .iter()
+        .find(|w| w.is_focused && matches_app(w))
+        .or_else(|| windows.iter().find(|w| matches_app(w)))
+        .cloned()
+}
+
+fn last_pointer_marker(actions: &[DesktopAction]) -> Option<ScreenshotMarker> {
+    actions.iter().rev().find_map(|action| match action {
+        DesktopAction::Click { x, y, .. } => Some(ScreenshotMarker::Click {
+            point: Point::new(*x, *y),
+        }),
+        DesktopAction::Drag {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            ..
+        } => Some(ScreenshotMarker::Drag {
+            from: Point::new(*from_x, *from_y),
+            to: Point::new(*to_x, *to_y),
+        }),
+        _ => None,
+    })
+}
+
+fn is_dock_hit(hit: &HitTestResult) -> bool {
+    hit.bundle_id
+        .as_deref()
+        .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.dock"))
+        || hit
+            .app_name
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("Dock"))
+}
+
+fn is_window_server_hit(hit: &HitTestResult) -> bool {
+    hit.bundle_id
+        .as_deref()
+        .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.WindowServer"))
+        || hit.app_name.as_deref().is_some_and(|a| {
+            a.eq_ignore_ascii_case("Window Server") || a.eq_ignore_ascii_case("WindowServer")
+        })
+}
+
+fn is_finder_desktop_hit(hit: &HitTestResult, expected: Option<&WindowInfo>) -> bool {
+    let is_finder = hit
+        .bundle_id
+        .as_deref()
+        .is_some_and(|b| b.eq_ignore_ascii_case("com.apple.finder"))
+        || hit
+            .app_name
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case("Finder"));
+    if !is_finder {
+        return false;
+    }
+    // If the active target window is this exact Finder window, it is NOT a desktop miss.
+    if let Some(exp) = expected
+        && hit.window_id == Some(exp.window_id)
+    {
+        return false;
+    }
+    // Finder desktop backdrop typically has no window_id or empty/"Desktop" title.
+    hit.window_id.is_none()
+        || hit
+            .window_title
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("Desktop"))
+}
+
+#[derive(Debug, Clone)]
+struct HitMismatchWarning {
+    message: String,
+    details: Value,
+}
+
+fn classify_hit_mismatch(
+    action_index: usize,
+    action_kind: &str,
+    hit: &HitTestResult,
+    expected_window_id: Option<u32>,
+    expected_window: Option<&WindowInfo>,
+) -> Option<HitMismatchWarning> {
+    let reason = if hit.window_id.is_none()
+        || is_window_server_hit(hit)
+        || is_finder_desktop_hit(hit, expected_window)
+    {
+        Some("landed_on_desktop")
+    } else if is_dock_hit(hit) {
+        Some("landed_on_dock")
+    } else if let Some(exp_id) = expected_window_id
+        && hit.window_id != Some(exp_id)
+    {
+        let same_app = expected_window.is_some_and(|exp| {
+            match (exp.bundle_id.as_deref(), hit.bundle_id.as_deref()) {
+                (Some(eb), Some(hb)) => eb.eq_ignore_ascii_case(hb),
+                _ => hit
+                    .app_name
+                    .as_deref()
+                    .is_some_and(|ha| ha.eq_ignore_ascii_case(&exp.app_name)),
+            }
+        });
+        if same_app {
+            Some("different_window")
+        } else {
+            Some("different_app")
+        }
+    } else {
+        None
+    }?;
+
+    let landed_desc = match reason {
+        "landed_on_desktop" => {
+            if let Some(app) = hit.app_name.as_deref() {
+                format!("desktop ({app})")
+            } else {
+                "desktop (no app window)".to_string()
+            }
+        }
+        "landed_on_dock" => "Dock (com.apple.dock)".to_string(),
+        _ => {
+            let app = hit.app_name.as_deref().unwrap_or("unknown app");
+            match (hit.bundle_id.as_deref(), hit.window_id) {
+                (Some(bid), Some(wid)) => format!("{app} ({bid}, window #{wid})"),
+                (None, Some(wid)) => format!("{app} (window #{wid})"),
+                (Some(bid), None) => format!("{app} ({bid})"),
+                (None, None) => app.to_string(),
+            }
+        }
+    };
+
+    let expected_desc = match (expected_window, expected_window_id) {
+        (Some(exp), _) => match exp.bundle_id.as_deref() {
+            Some(bid) => format!("{} ({bid}, window #{})", exp.app_name, exp.window_id),
+            None => format!("{} (window #{})", exp.app_name, exp.window_id),
+        },
+        (None, Some(exp_id)) => format!("window #{exp_id}"),
+        (None, None) => String::new(),
+    };
+
+    let message = if expected_desc.is_empty() {
+        format!(
+            "{action_kind} at screen ({:.0}, {:.0}) landed on {landed_desc}.",
+            hit.point.x, hit.point.y
+        )
+    } else {
+        format!(
+            "{action_kind} at screen ({:.0}, {:.0}) landed on {landed_desc} instead of expected target {expected_desc}.",
+            hit.point.x, hit.point.y
+        )
+    };
+
+    let expected_json = match (expected_window, expected_window_id) {
+        (Some(exp), _) => serde_json::json!({
+            "windowId": exp.window_id,
+            "appName": exp.app_name,
+            "bundleId": exp.bundle_id,
+            "title": exp.title,
+        }),
+        (None, Some(exp_id)) => serde_json::json!({
+            "windowId": exp_id,
+        }),
+        (None, None) => Value::Null,
+    };
+
+    let mut details = serde_json::json!({
+        "actionIndex": action_index,
+        "actionKind": action_kind,
+        "reason": reason,
+        "point": hit.point,
+        "landed": {
+            "windowId": hit.window_id,
+            "appName": hit.app_name,
+            "bundleId": hit.bundle_id,
+            "pid": hit.pid,
+        },
+        "message": message,
+    });
+    if !expected_json.is_null()
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("expected".into(), expected_json);
+    }
+
+    Some(HitMismatchWarning { message, details })
+}
+
+fn detect_hit_mismatch(
+    completed: &[ActionOutcome],
+    expected_window_id: Option<u32>,
+    expected_window: Option<&WindowInfo>,
+) -> Option<HitMismatchWarning> {
+    for step in completed.iter().rev() {
+        if !matches!(step.action_kind.as_str(), "click" | "drag") {
+            continue;
+        }
+        // For drag, inspect end point first (where the drop landed), then start point.
+        if let Some(end_hit) = step.end_hit_test.as_ref()
+            && let Some(warn) = classify_hit_mismatch(
+                step.index,
+                &step.action_kind,
+                end_hit,
+                expected_window_id,
+                expected_window,
+            )
+        {
+            return Some(warn);
+        }
+        if let Some(hit) = step.hit_test.as_ref()
+            && let Some(warn) = classify_hit_mismatch(
+                step.index,
+                &step.action_kind,
+                hit,
+                expected_window_id,
+                expected_window,
+            )
+        {
+            return Some(warn);
+        }
+    }
+    None
+}
+
+fn attach_hit_mismatch(payload: &mut Value, mismatch: Option<&HitMismatchWarning>) {
+    if let Some(warn) = mismatch
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("clickWarning".into(), Value::String(warn.message.clone()));
+        obj.insert("hitMismatch".into(), warn.details.clone());
     }
 }

@@ -1,20 +1,22 @@
 //! Reusable in-memory [`DesktopBackend`] mock for M1 unit tests and M2a engine integration tests.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use image::{ExtendedColorType, Rgb, RgbImage};
 
 use crate::action::{ActionOutcome, CancellationToken, DesktopAction, validate_action};
 use crate::ax::{AxInspectOptions, UiNode, UiRefTable, UiTreeSnapshot, prune_and_cap_tree};
 use crate::backend::DesktopBackend;
 use crate::error::{DesktopError, DesktopResult, TccPermission};
 use crate::esc::EscMonitorGuard;
-use crate::policy::AccessPolicy;
+use crate::policy::{AccessPolicy, normalize_app_name};
 use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 use crate::types::{
-    BlockedReason, HitTestResult, HudState, OverlayEffect, Point, Rect, SystemSettingsPane,
-    TccStatus, WindowInfo,
+    AppTargetQuery, BlockedReason, FrameSignature, HitTestResult, HudState, OpenAppOutcome,
+    OverlayEffect, Point, Rect, ResolvedAppInfo, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 /// Minimal valid 1x1 PNG bytes used as default mock screenshot payload.
@@ -26,10 +28,63 @@ const MOCK_PNG_BYTES: &[u8] = &[
     0x42, 0x60, 0x82,
 ];
 
-/// Minimal JPEG SOI/EOI marker bytes used as default mock JPEG payload.
-const MOCK_JPEG_BYTES: &[u8] = &[
-    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9,
-];
+/// Valid minimal 1x1 JPEG bytes generated once via `image::codecs::jpeg::JpegEncoder`.
+fn default_mock_jpeg_bytes() -> &'static [u8] {
+    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+    BYTES.get_or_init(|| {
+        let img = RgbImage::from_pixel(1, 1, Rgb([128, 128, 128]));
+        let mut buf = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 75);
+        let _ = enc.encode(img.as_raw(), 1, 1, ExtendedColorType::Rgb8);
+        buf
+    })
+}
+
+/// Callback invoked whenever [`MockDesktopBackend`] executes a `perform_action` step.
+pub type ActionHook = Arc<dyn Fn(&DesktopAction) + Send + Sync>;
+
+/// Dynamic frame signature generator invoked on each `latest_frame_signature` probe
+/// (receives 0-based probe index).
+pub type FrameSignatureHook = Arc<dyn Fn(usize) -> Option<FrameSignature> + Send + Sync>;
+
+/// Installed macOS application entry for deterministic `resolve_app` / `open_app` testing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MockInstalledApp {
+    pub app_name: String,
+    pub bundle_id: Option<String>,
+    pub bundle_path: Option<String>,
+    pub launch_pid: u32,
+    /// Optional window spawned when cold-launched via `open_app`.
+    pub launch_window: Option<WindowInfo>,
+    /// Number of `list_windows` polls before `launch_window` becomes visible (0 = immediate).
+    pub window_appear_delay_polls: usize,
+}
+
+impl MockInstalledApp {
+    pub fn new(app_name: impl Into<String>, bundle_id: Option<String>, launch_pid: u32) -> Self {
+        let app_name = app_name.into();
+        let bundle_path = Some(format!("/Applications/{app_name}.app"));
+        Self {
+            app_name,
+            bundle_id,
+            bundle_path,
+            launch_pid,
+            launch_window: None,
+            window_appear_delay_polls: 0,
+        }
+    }
+
+    pub fn with_launch_window(mut self, window: WindowInfo, delay_polls: usize) -> Self {
+        self.launch_window = Some(window);
+        self.window_appear_delay_polls = delay_polls;
+        self
+    }
+}
+
+struct PendingDelayedWindow {
+    remaining_polls: usize,
+    window: WindowInfo,
+}
 
 /// Mock display geometry for [`MockDesktopBackend`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,9 +104,6 @@ impl Default for MockDisplay {
     }
 }
 
-/// Callback invoked whenever [`MockDesktopBackend`] executes a `perform_action` step.
-pub type ActionHook = Arc<dyn Fn(&DesktopAction) + Send + Sync>;
-
 struct ActiveEscMonitor {
     id: u64,
     cancel: CancellationToken,
@@ -63,6 +115,10 @@ struct MockState {
     displays: Vec<MockDisplay>,
     /// Windows ordered front-to-back in Z-order.
     windows: Vec<WindowInfo>,
+    installed_apps: Vec<MockInstalledApp>,
+    pending_delayed_windows: Vec<PendingDelayedWindow>,
+    self_app_identity: HashMap<u32, ResolvedAppInfo>,
+    recorded_open_apps: Vec<AppTargetQuery>,
     ui_trees: HashMap<u32, UiNode>,
     ref_table: UiRefTable,
     next_generation: u64,
@@ -78,6 +134,10 @@ struct MockState {
     stream_start_count: usize,
     stream_stop_count: usize,
     stream_start_error: Option<DesktopError>,
+    current_frame_signature: Option<FrameSignature>,
+    frame_signature_queue: VecDeque<FrameSignature>,
+    frame_signature_hook: Option<FrameSignatureHook>,
+    frame_signature_probe_count: usize,
     esc_monitor: Option<ActiveEscMonitor>,
     next_esc_id: u64,
     injected_errors: VecDeque<DesktopError>,
@@ -94,6 +154,10 @@ impl Default for MockState {
             },
             displays: vec![MockDisplay::default()],
             windows: Vec::new(),
+            installed_apps: Vec::new(),
+            pending_delayed_windows: Vec::new(),
+            self_app_identity: HashMap::new(),
+            recorded_open_apps: Vec::new(),
             ui_trees: HashMap::new(),
             ref_table: UiRefTable::new(),
             next_generation: 1,
@@ -109,6 +173,10 @@ impl Default for MockState {
             stream_start_count: 0,
             stream_stop_count: 0,
             stream_start_error: None,
+            current_frame_signature: None,
+            frame_signature_queue: VecDeque::new(),
+            frame_signature_hook: None,
+            frame_signature_probe_count: 0,
             esc_monitor: None,
             next_esc_id: 1,
             injected_errors: VecDeque::new(),
@@ -261,6 +329,58 @@ impl MockDesktopBackend {
         self.lock().stream_start_error = err;
     }
 
+    /// Set the steady-state frame signature returned by `latest_frame_signature` once any
+    /// queued signatures are consumed (while persistent stream is active).
+    pub fn set_frame_signature(&self, sig: Option<FrameSignature>) {
+        self.lock().current_frame_signature = sig;
+    }
+
+    /// Enqueue a deterministic sequence of frame signatures consumed one per
+    /// `latest_frame_signature` call while the persistent stream is active.
+    pub fn push_frame_signatures<I>(&self, sigs: I)
+    where
+        I: IntoIterator<Item = FrameSignature>,
+    {
+        self.lock().frame_signature_queue.extend(sigs);
+    }
+
+    /// Clear any queued or steady-state frame signatures and reset the probe counter.
+    pub fn clear_frame_signatures(&self) {
+        let mut guard = self.lock();
+        guard.current_frame_signature = None;
+        guard.frame_signature_queue.clear();
+        guard.frame_signature_hook = None;
+        guard.frame_signature_probe_count = 0;
+    }
+
+    /// Register a dynamic hook invoked on each `latest_frame_signature` probe (while stream active).
+    pub fn set_frame_signature_hook(&self, hook: Option<FrameSignatureHook>) {
+        self.lock().frame_signature_hook = hook;
+    }
+
+    pub fn frame_signature_probe_count(&self) -> usize {
+        self.lock().frame_signature_probe_count
+    }
+
+    /// Register installed applications discoverable via `resolve_app` / `open_app`.
+    pub fn with_installed_apps(self, apps: Vec<MockInstalledApp>) -> Self {
+        self.lock().installed_apps = apps;
+        self
+    }
+
+    pub fn register_installed_app(&self, app: MockInstalledApp) {
+        self.lock().installed_apps.push(app);
+    }
+
+    /// Configure the process identity returned by `app_identity_for_pid(pid)`.
+    pub fn set_app_identity_for_pid(&self, pid: u32, info: ResolvedAppInfo) {
+        self.lock().self_app_identity.insert(pid, info);
+    }
+
+    pub fn recorded_open_apps(&self) -> Vec<AppTargetQuery> {
+        self.lock().recorded_open_apps.clone()
+    }
+
     pub fn ref_generation(&self) -> u64 {
         self.lock().ref_table.generation()
     }
@@ -281,7 +401,29 @@ impl DesktopBackend for MockDesktopBackend {
     }
 
     fn list_windows(&self, policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>> {
-        let windows = self.lock().windows.clone();
+        let mut guard = self.lock();
+        if !guard.pending_delayed_windows.is_empty() {
+            let mut ready = Vec::new();
+            let mut still_pending = Vec::new();
+            for mut item in guard.pending_delayed_windows.drain(..) {
+                if item.remaining_polls == 0 {
+                    ready.push(item.window);
+                } else {
+                    item.remaining_polls -= 1;
+                    still_pending.push(item);
+                }
+            }
+            guard.pending_delayed_windows = still_pending;
+            for mut win in ready {
+                for other in &mut guard.windows {
+                    other.is_focused = false;
+                }
+                win.is_focused = true;
+                guard.windows.retain(|w| w.window_id != win.window_id);
+                guard.windows.insert(0, win);
+            }
+        }
+        let windows = guard.windows.clone();
         Ok(policy.filter_windows(windows))
     }
 
@@ -449,7 +591,7 @@ impl DesktopBackend for MockDesktopBackend {
             Some(custom) => custom.clone(),
             None => match request.format {
                 ImageFormat::Png => MOCK_PNG_BYTES.to_vec(),
-                ImageFormat::Jpeg { .. } => MOCK_JPEG_BYTES.to_vec(),
+                ImageFormat::Jpeg { .. } => default_mock_jpeg_bytes().to_vec(),
             },
         };
 
@@ -509,6 +651,7 @@ impl DesktopBackend for MockDesktopBackend {
         };
 
         let mut hit_test = None;
+        let mut end_hit_test = None;
         let mut overlay_effect: Option<OverlayEffect> = None;
 
         match action {
@@ -567,6 +710,7 @@ impl DesktopBackend for MockDesktopBackend {
                 let end_hit = self.hit_test(*to_x, *to_y, policy)?;
                 enforce_hit_allowed(&end_hit)?;
                 hit_test = Some(start_hit);
+                end_hit_test = Some(end_hit);
                 overlay_effect = Some(OverlayEffect::Drag {
                     from_x: *from_x,
                     from_y: *from_y,
@@ -609,6 +753,7 @@ impl DesktopBackend for MockDesktopBackend {
             index: 0,
             action_kind: action.kind_name().to_string(),
             hit_test,
+            end_hit_test,
         })
     }
 
@@ -703,6 +848,254 @@ impl DesktopBackend for MockDesktopBackend {
         guard.stream_stop_count += 1;
         Ok(())
     }
+
+    fn latest_frame_signature(&self) -> DesktopResult<Option<FrameSignature>> {
+        let hook_and_idx = {
+            let mut guard = self.lock();
+            if !guard.stream_active {
+                return Ok(None);
+            }
+            let idx = guard.frame_signature_probe_count;
+            guard.frame_signature_probe_count = guard.frame_signature_probe_count.saturating_add(1);
+            if let Some(hook) = guard.frame_signature_hook.clone() {
+                Some((hook, idx))
+            } else if let Some(next) = guard.frame_signature_queue.pop_front() {
+                guard.current_frame_signature = Some(next.clone());
+                return Ok(Some(next));
+            } else {
+                return Ok(guard.current_frame_signature.clone());
+            }
+        };
+        if let Some((hook, idx)) = hook_and_idx {
+            let sig = hook(idx);
+            if let Some(ref s) = sig {
+                self.lock().current_frame_signature = Some(s.clone());
+            }
+            return Ok(sig);
+        }
+        Ok(None)
+    }
+
+    fn app_identity_for_pid(&self, pid: u32) -> DesktopResult<Option<ResolvedAppInfo>> {
+        let guard = self.lock();
+        if let Some(explicit) = guard.self_app_identity.get(&pid) {
+            return Ok(Some(explicit.clone()));
+        }
+        if let Some(win) = guard.windows.iter().find(|w| w.pid == pid) {
+            return Ok(Some(ResolvedAppInfo {
+                app_name: win.app_name.clone(),
+                bundle_id: win.bundle_id.clone(),
+                bundle_path: None,
+                pid: Some(win.pid),
+                is_running: true,
+            }));
+        }
+        Ok(None)
+    }
+
+    fn resolve_app(&self, query: &AppTargetQuery) -> DesktopResult<ResolvedAppInfo> {
+        let q = query.normalized();
+        if q.is_empty() {
+            return Err(DesktopError::InvalidArgument {
+                detail: "open_app requires appName and/or bundleId".to_string(),
+            });
+        }
+        let guard = self.lock();
+        resolve_mock_app_locked(&guard, &q).ok_or_else(|| DesktopError::NotFound {
+            detail: format!(
+                "application not found (appName={:?}, bundleId={:?})",
+                q.app_name, q.bundle_id
+            ),
+        })
+    }
+
+    fn open_app(
+        &self,
+        query: &AppTargetQuery,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<OpenAppOutcome> {
+        let q = query.normalized();
+        if q.is_empty() {
+            return Err(DesktopError::InvalidArgument {
+                detail: "open_app requires appName and/or bundleId".to_string(),
+            });
+        }
+        policy.check_app_target(None, q.app_name.as_deref(), q.bundle_id.as_deref())?;
+
+        let mut guard = self.lock();
+        let resolved =
+            resolve_mock_app_locked(&guard, &q).ok_or_else(|| DesktopError::NotFound {
+                detail: format!(
+                    "application not found (appName={:?}, bundleId={:?})",
+                    q.app_name, q.bundle_id
+                ),
+            })?;
+        policy.check_app_target(
+            resolved.pid,
+            Some(&resolved.app_name),
+            resolved.bundle_id.as_deref(),
+        )?;
+
+        guard.recorded_open_apps.push(q.clone());
+
+        // Already running: activate frontmost matching window.
+        if resolved.is_running {
+            let mut focused_pid = resolved.pid;
+            if let Some(pos) = guard.windows.iter().position(|w| {
+                resolved.pid.is_some_and(|p| w.pid == p)
+                    || resolved.bundle_id.as_deref().is_some_and(|bid| {
+                        w.bundle_id
+                            .as_deref()
+                            .is_some_and(|wb| wb.eq_ignore_ascii_case(bid))
+                    })
+                    || w.app_name.eq_ignore_ascii_case(&resolved.app_name)
+            }) {
+                let mut win = guard.windows.remove(pos);
+                for other in &mut guard.windows {
+                    other.is_focused = false;
+                }
+                win.is_focused = true;
+                focused_pid = Some(win.pid);
+                guard.windows.insert(0, win);
+            }
+            return Ok(OpenAppOutcome {
+                app_name: resolved.app_name,
+                bundle_id: resolved.bundle_id,
+                pid: focused_pid,
+                launched: false,
+                activated: true,
+            });
+        }
+
+        // Cold launch from installed apps.
+        let installed = find_installed_app_locked(&guard, &q)
+            .cloned()
+            .ok_or_else(|| DesktopError::NotFound {
+                detail: format!("installed application '{}' not found", resolved.app_name),
+            })?;
+        policy.check_app_target(
+            Some(installed.launch_pid),
+            Some(&installed.app_name),
+            installed.bundle_id.as_deref(),
+        )?;
+
+        if let Some(mut win) = installed.launch_window {
+            if installed.window_appear_delay_polls == 0 {
+                for other in &mut guard.windows {
+                    other.is_focused = false;
+                }
+                win.is_focused = true;
+                guard.windows.retain(|w| w.window_id != win.window_id);
+                guard.windows.insert(0, win);
+            } else {
+                guard.pending_delayed_windows.push(PendingDelayedWindow {
+                    remaining_polls: installed.window_appear_delay_polls,
+                    window: win,
+                });
+            }
+        }
+
+        Ok(OpenAppOutcome {
+            app_name: installed.app_name,
+            bundle_id: installed.bundle_id,
+            pid: Some(installed.launch_pid),
+            launched: true,
+            activated: true,
+        })
+    }
+}
+
+fn find_running_window_locked<'a>(
+    guard: &'a MockState,
+    q: &AppTargetQuery,
+) -> Option<&'a WindowInfo> {
+    if let Some(bid) = q.bundle_id.as_deref()
+        && let Some(win) = guard.windows.iter().find(|w| {
+            w.bundle_id
+                .as_deref()
+                .is_some_and(|wb| wb.eq_ignore_ascii_case(bid))
+        })
+    {
+        return Some(win);
+    }
+    if let Some(name) = q.app_name.as_deref() {
+        let target = normalize_app_name(name);
+        if let Some(win) = guard
+            .windows
+            .iter()
+            .find(|w| normalize_app_name(&w.app_name).eq_ignore_ascii_case(target))
+        {
+            return Some(win);
+        }
+    }
+    None
+}
+
+fn find_installed_app_locked<'a>(
+    guard: &'a MockState,
+    q: &AppTargetQuery,
+) -> Option<&'a MockInstalledApp> {
+    if let Some(bid) = q.bundle_id.as_deref()
+        && let Some(app) = guard.installed_apps.iter().find(|a| {
+            a.bundle_id
+                .as_deref()
+                .is_some_and(|ab| ab.eq_ignore_ascii_case(bid))
+        })
+    {
+        return Some(app);
+    }
+    if let Some(name) = q.app_name.as_deref() {
+        let target = normalize_app_name(name);
+        if let Some(app) = guard
+            .installed_apps
+            .iter()
+            .find(|a| normalize_app_name(&a.app_name).eq_ignore_ascii_case(target))
+        {
+            return Some(app);
+        }
+    }
+    None
+}
+
+fn resolve_mock_app_locked(guard: &MockState, q: &AppTargetQuery) -> Option<ResolvedAppInfo> {
+    if let Some(win) = find_running_window_locked(guard, q) {
+        let bundle_path = guard
+            .installed_apps
+            .iter()
+            .find(|a| {
+                win.bundle_id.as_deref().is_some_and(|wb| {
+                    a.bundle_id
+                        .as_deref()
+                        .is_some_and(|ab| ab.eq_ignore_ascii_case(wb))
+                }) || a.app_name.eq_ignore_ascii_case(&win.app_name)
+            })
+            .and_then(|a| a.bundle_path.clone());
+        return Some(ResolvedAppInfo {
+            app_name: win.app_name.clone(),
+            bundle_id: win.bundle_id.clone(),
+            bundle_path,
+            pid: Some(win.pid),
+            is_running: true,
+        });
+    }
+    if let Some(app) = find_installed_app_locked(guard, q) {
+        // Also check if already running by resolved bundle_id / name.
+        let running = guard.windows.iter().find(|w| {
+            app.bundle_id.as_deref().is_some_and(|ab| {
+                w.bundle_id
+                    .as_deref()
+                    .is_some_and(|wb| wb.eq_ignore_ascii_case(ab))
+            }) || w.app_name.eq_ignore_ascii_case(&app.app_name)
+        });
+        return Some(ResolvedAppInfo {
+            app_name: app.app_name.clone(),
+            bundle_id: app.bundle_id.clone(),
+            bundle_path: app.bundle_path.clone(),
+            pid: running.map(|w| w.pid),
+            is_running: running.is_some(),
+        });
+    }
+    None
 }
 
 fn enforce_hit_allowed(hit: &HitTestResult) -> DesktopResult<()> {

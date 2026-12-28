@@ -18,6 +18,42 @@ pub const DEFAULT_BLOCKED_BUNDLE_IDS: &[&str] = &[
     "com.apple.SecurityAgent",
 ];
 
+/// Default sensitive application display names blocked from `open_app` even when
+/// requested by name alone (before or without bundle resolution).
+pub const DEFAULT_BLOCKED_APP_NAMES: &[&str] = &[
+    "1Password",
+    "1Password 7",
+    "1Password 8",
+    "1Password for Mac",
+    "Bitwarden",
+    "Passwords",
+    "Keychain Access",
+    "SecurityAgent",
+];
+
+/// Strip whitespace and an optional trailing `.app` suffix for normalized app-name matching.
+pub fn normalize_app_name(app_name: &str) -> &str {
+    let trimmed = app_name.trim();
+    if let Some(stem) = trimmed
+        .strip_suffix(".app")
+        .or_else(|| trimmed.strip_suffix(".APP"))
+        .or_else(|| {
+            trimmed.len().checked_sub(4).and_then(|idx| {
+                let tail = trimmed.get(idx..)?;
+                if tail.eq_ignore_ascii_case(".app") {
+                    trimmed.get(..idx)
+                } else {
+                    None
+                }
+            })
+        })
+    {
+        stem.trim()
+    } else {
+        trimmed
+    }
+}
+
 /// Returns true if `bundle_id` matches [`DEFAULT_BLOCKED_BUNDLE_IDS`] (case-insensitively).
 pub fn is_default_blocked_bundle_id(bundle_id: &str) -> bool {
     let trimmed = bundle_id.trim();
@@ -27,6 +63,18 @@ pub fn is_default_blocked_bundle_id(bundle_id: &str) -> bool {
     DEFAULT_BLOCKED_BUNDLE_IDS
         .iter()
         .any(|blocked| blocked.eq_ignore_ascii_case(trimmed))
+}
+
+/// Returns true if `app_name` matches [`DEFAULT_BLOCKED_APP_NAMES`] (case-insensitively,
+/// ignoring an optional `.app` suffix).
+pub fn is_default_blocked_app_name(app_name: &str) -> bool {
+    let normalized = normalize_app_name(app_name);
+    if normalized.is_empty() {
+        return false;
+    }
+    DEFAULT_BLOCKED_APP_NAMES
+        .iter()
+        .any(|blocked| blocked.eq_ignore_ascii_case(normalized))
 }
 
 /// Isolation policy enforced across every desktop-control operation.
@@ -122,6 +170,56 @@ impl AccessPolicy {
             .any(|blocked| blocked.eq_ignore_ascii_case(trimmed))
     }
 
+    /// True if `app_name` matches [`DEFAULT_BLOCKED_APP_NAMES`] or matches the trailing
+    /// component of any blocked bundle ID (e.g. `"MyVault"` vs `"com.example.MyVault"`).
+    pub fn is_blocked_app_name(&self, app_name: Option<&str>) -> bool {
+        let Some(raw) = app_name else {
+            return false;
+        };
+        let normalized = normalize_app_name(raw);
+        if normalized.is_empty() {
+            return false;
+        }
+        if is_default_blocked_app_name(normalized) {
+            return true;
+        }
+        // Also check if caller passed a full bundle ID in the appName field.
+        if self.is_blocked_bundle_id(Some(normalized)) {
+            return true;
+        }
+        false
+    }
+
+    /// Validate a `(pid, app_name, bundle_id)` application target against self-block
+    /// and sensitive-app bundle/name blocklists (used by `open_app` defense-in-depth).
+    pub fn check_app_target(
+        &self,
+        pid: Option<u32>,
+        app_name: Option<&str>,
+        bundle_id: Option<&str>,
+    ) -> DesktopResult<()> {
+        if let Some(p) = pid
+            && self.is_self_pid(p)
+        {
+            return Err(DesktopError::SelfBlocked { pid: p });
+        }
+        if let Some(id) = bundle_id
+            && self.is_blocked_bundle_id(Some(id))
+        {
+            return Err(DesktopError::AppBlocked {
+                bundle_id: id.trim().to_string(),
+            });
+        }
+        if let Some(name) = app_name
+            && self.is_blocked_app_name(Some(name))
+        {
+            return Err(DesktopError::AppBlocked {
+                bundle_id: normalize_app_name(name).to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate a `(pid, bundle_id)` target against self-block and sensitive-app rules.
     pub fn check_target(&self, pid: u32, bundle_id: Option<&str>) -> DesktopResult<()> {
         if self.is_self_pid(pid) {
@@ -159,6 +257,7 @@ impl AccessPolicy {
                 pid: None,
                 bundle_id: None,
                 app_name: None,
+                window_title: None,
                 allowed: true,
                 blocked_reason: None,
             },
@@ -178,6 +277,7 @@ impl AccessPolicy {
                     pid: Some(win.pid),
                     bundle_id: win.bundle_id.clone(),
                     app_name: Some(win.app_name.clone()),
+                    window_title: (!win.title.trim().is_empty()).then(|| win.title.clone()),
                     allowed: blocked_reason.is_none(),
                     blocked_reason,
                 }

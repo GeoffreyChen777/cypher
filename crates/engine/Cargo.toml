@@ -54,6 +54,7 @@ rusqlite.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 # The engine's warnings in a failing test's output (tests/it/support.rs).

@@ -121,10 +121,11 @@ pub struct RunHostContext {
 /// active for a normal interactive session (mirrors `desktop-tools.ts`).
 pub const DESKTOP_CONTROL_PROMPT: &str = "<computer_use>
 Local macOS desktop control is active for this session (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
+- Launch or activate apps with `desktop_windows` (`action: \"open_app\"`, `appName` and/or `bundleId`) instead of running sandboxed `bash open -a`; it enforces approvals, waits for the app window, and sets it as the active target.
 - Minimize round trips: batch predictable sequential steps into one `desktop_act` call (up to 8 actions per call, e.g. click + type_text + hotkey).
-- `desktop_act` automatically returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) and updates the session coordinate space — do NOT call a redundant `desktop_screenshot` or `desktop_windows` after every action unless you need to switch windows or zoom into a dense `region` (global logical points).
+- `desktop_act` automatically waits adaptively for UI changes to settle (`settleMs` / `maxSettleMs`), returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) marked with a target reticle at the last landed click/drag, updates the session coordinate space, and reports a `clickWarning` if a click missed the target window — do NOT call a redundant `desktop_screenshot` or `desktop_windows` after every action unless you need to switch windows or zoom into a dense `region` (global logical points).
 - Call `desktop_windows` or `desktop_inspect_ui` when you need a `windowId` or ephemeral AX refs (`e1..e150`); prefer semantic AX actions (`ax_press`, `ax_set_value`) when a ref is already known, or click directly using image pixel coordinates from the latest screenshot (`coordinateSpace` defaults to `\"image\"` once a screenshot is active, falling back to `\"screen\"` before any capture).
-- Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+- Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions (including `focus` and `open_app`) are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>";
 
 /// Where a native Claude fork starts (§9): `resume_session_at` is the CC

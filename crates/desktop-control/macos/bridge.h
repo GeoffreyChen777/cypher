@@ -196,6 +196,38 @@ CypherDcStatus cypher_dc_stream_start(
 );
 void cypher_dc_stream_stop(void);
 
+bool cypher_dc_stream_frame_signature(
+    uint64_t *sequence_out,
+    uint32_t *display_id_out,
+    uint16_t *grid_w_out,
+    uint16_t *grid_h_out,
+    uint8_t *luma_out,
+    size_t luma_cap
+);
+
+CypherDcStatus cypher_dc_app_identity_for_pid(
+    uint32_t pid,
+    char **json_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_resolve_app(
+    const char *app_name,
+    const char *bundle_id,
+    char **json_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_open_app(
+    const char *app_name,
+    const char *bundle_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **json_out,
+    char **err_out
+);
+
 bool cypher_dc_overlay_move(double x, double y, uint32_t duration_ms);
 void cypher_dc_overlay_set_pos(double x, double y);
 void cypher_dc_overlay_click_ripple(double x, double y, uint32_t clicks);

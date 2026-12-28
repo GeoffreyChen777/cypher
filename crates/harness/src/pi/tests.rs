@@ -1120,3 +1120,28 @@ fn worker_open_spec_gates_desktop_tools_extension_and_env() {
         );
     }
 }
+
+#[test]
+fn desktop_control_prompt_in_rust_matches_typescript_verbatim() {
+    let ts = include_str!("desktop-tools.ts");
+    let marker = "export const DESKTOP_CONTROL_PROMPT = `";
+    let start = ts
+        .find(marker)
+        .expect("DESKTOP_CONTROL_PROMPT export in desktop-tools.ts")
+        + marker.len();
+    let rest = &ts[start..];
+    let closing = "</computer_use>`;";
+    let end = rest
+        .find(closing)
+        .expect("closing template literal for DESKTOP_CONTROL_PROMPT")
+        + "</computer_use>".len();
+    let unescaped = rest[..end].replace("\\`", "`");
+    assert_eq!(
+        crate::DESKTOP_CONTROL_PROMPT,
+        unescaped,
+        "crates/harness/src/lib.rs DESKTOP_CONTROL_PROMPT must match desktop-tools.ts verbatim"
+    );
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("open_app"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("maxSettleMs"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("clickWarning"));
+}

@@ -102,10 +102,13 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0, `${tool.name} guidelines`);
   }
 
-  // Prompt guidance mentions batching, auto post-action screenshot, default image coords,
-  // inspect/windows, region zoom, and Esc abort.
+  // Prompt guidance mentions open_app, batching, Smart Settle, auto post-action screenshot,
+  // clickWarning, default image coords, inspect/windows, region zoom, and Esc abort.
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_windows.*desktop_inspect_ui/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /open_app/);
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /maxSettleMs/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /clickWarning/);
   assert.match(DESKTOP_CONTROL_PROMPT, /coordinateSpace.*"image"/);
   assert.match(DESKTOP_CONTROL_PROMPT, /region/);
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_act/);
@@ -113,7 +116,16 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
 
   // Verify schema keys match crates/engine/src/computer_use/tools.rs verbatim.
   const byName = Object.fromEntries(DESKTOP_TOOL_DESCRIPTORS.map((t) => [t.name, t.parameters]));
-  assert.deepEqual(Object.keys(byName.desktop_windows.properties).sort(), ["action", "windowId"]);
+  assert.deepEqual(Object.keys(byName.desktop_windows.properties).sort(), [
+    "action",
+    "appName",
+    "bundleId",
+    "windowId",
+  ]);
+  assert.deepEqual(
+    byName.desktop_windows.properties.action.anyOf.map((v) => v.const),
+    ["list", "focus", "open_app"],
+  );
   assert.deepEqual(Object.keys(byName.desktop_inspect_ui.properties).sort(), [
     "includeNonInteractive",
     "maxDepth",
@@ -142,9 +154,12 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "actions",
     "coordinateSpace",
     "expectedGeneration",
+    "maxSettleMs",
     "screenshotAfter",
     "settleMs",
   ]);
+  assert.equal(byName.desktop_act.properties.settleMs.maximum, 5000);
+  assert.equal(byName.desktop_act.properties.maxSettleMs.maximum, 5000);
 
   // Flat DesktopActionSchema keeps a single object schema with all 9 action types and passthrough aliases.
   const actionItem = byName.desktop_act.properties.actions.items;
@@ -326,4 +341,44 @@ test("multiplexed worker AsyncLocalStorage gating isolates desktopControlEnabled
     if (prevStorage === undefined) delete globalThis[sym];
     else globalThis[sym] = prevStorage;
   }
+});
+
+test("forwards desktop_windows open_app and desktop_act maxSettleMs cleanly", async () => {
+  const calls = [];
+  globalThis.desktopEngine = async (method, params) => {
+    calls.push({ method, params });
+    return {
+      text: JSON.stringify({
+        appName: "Notes",
+        bundleId: "com.apple.Notes",
+        launched: true,
+        activated: true,
+      }),
+      images: [],
+      isError: false,
+    };
+  };
+
+  const tools = registerWithEnv({});
+  const openArgs = { action: "open_app", appName: "Notes", bundleId: "com.apple.Notes" };
+  const openRes = await tools.get("desktop_windows").execute("call-open-1", openArgs);
+  assert.equal(openRes.isError, undefined);
+  assert.deepEqual(calls[0].params, {
+    chatId: "chat-desktop",
+    tool: "desktop_windows",
+    args: openArgs,
+    toolCallId: "call-open-1",
+  });
+
+  const actArgs = {
+    actions: [{ type: "click", x: 100, y: 200 }],
+    maxSettleMs: 1500,
+  };
+  await tools.get("desktop_act").execute("call-act-settle", actArgs);
+  assert.deepEqual(calls[1].params, {
+    chatId: "chat-desktop",
+    tool: "desktop_act",
+    args: actArgs,
+    toolCallId: "call-act-settle",
+  });
 });

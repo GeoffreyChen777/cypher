@@ -17,17 +17,56 @@ pub const COMPUTER_USE_APPROVE_OPTION: &str = "Allow for this session";
 /// Denial button label for per-session Computer Use approval.
 pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
 
-/// Default settle delay (ms) before capturing an automatic post-action screenshot.
-pub(crate) const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 200;
-/// Maximum allowed settle delay (ms) before a post-action screenshot.
-pub(crate) const MAX_POST_ACTION_SETTLE_MS: u64 = 2_000;
+/// Default max settle window (ms) for adaptive Smart Settle when `SCStream` is active.
+pub(crate) const DEFAULT_SMART_SETTLE_MAX_MS: u64 = 1_200;
+/// Default fallback settle sleep (ms) when `SCStream` frame signatures are unavailable.
+pub(crate) const DEFAULT_FALLBACK_SETTLE_MS: u64 = 200;
+/// Maximum allowed settle bound (ms) before a post-action screenshot (`settleMs` / `maxSettleMs`).
+pub(crate) const MAX_POST_ACTION_SETTLE_MS: u64 = 5_000;
+/// Minimum initial wait (ms) before Smart Settle polls for UI frame changes.
+pub(crate) const SMART_SETTLE_INITIAL_WAIT_MS: u64 = 100;
+/// Poll interval (ms) during Smart Settle frame-diff observation.
+pub(crate) const SMART_SETTLE_POLL_INTERVAL_MS: u64 = 50;
+/// Required consecutive visual stability window (ms) after detecting a UI change.
+pub(crate) const SMART_SETTLE_STABLE_WINDOW_MS: u64 = 160;
+/// Default bounded wait (ms) after `open_app` for the launched app's window to appear.
+pub(crate) const DEFAULT_OPEN_APP_WINDOW_WAIT_MS: u64 = 3_000;
+/// Poll interval (ms) while waiting for an opened app's visible window.
+pub(crate) const OPEN_APP_POLL_INTERVAL_MS: u64 = 100;
 /// Default JPEG quality for automatic post-action screenshots in `desktop_act`.
 pub(crate) const POST_ACTION_JPEG_QUALITY: f32 = 0.75;
 
+/// Outcome of the post-action settle phase before capturing a screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SettleMode {
+    SmartSettled,
+    SmartTimeout,
+    FallbackSleep,
+    Skipped,
+}
+
+impl SettleMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SmartSettled => "smart_settled",
+            Self::SmartTimeout => "smart_timeout",
+            Self::FallbackSleep => "fallback_sleep",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WindowsAction {
     List,
-    Focus { window_id: u32 },
+    Focus {
+        window_id: u32,
+    },
+    OpenApp {
+        app_name: Option<String>,
+        bundle_id: Option<String>,
+        wait_ms: u64,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -37,6 +76,12 @@ struct RawWindowsArgs {
     action: Option<String>,
     #[serde(default, alias = "window_id")]
     window_id: Option<u32>,
+    #[serde(default, alias = "app_name", alias = "app", alias = "name")]
+    app_name: Option<String>,
+    #[serde(default, alias = "bundle_id")]
+    bundle_id: Option<String>,
+    #[serde(default, alias = "wait_ms", alias = "timeoutMs", alias = "timeout_ms")]
+    wait_ms: Option<u64>,
 }
 
 pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopError> {
@@ -58,9 +103,38 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
             })?;
             Ok(WindowsAction::Focus { window_id })
         }
+        "open_app" | "open" => {
+            let app_name = raw
+                .app_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let bundle_id = raw
+                .bundle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if app_name.is_none() && bundle_id.is_none() {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "desktop_windows action='open_app' requires appName and/or bundleId"
+                        .into(),
+                });
+            }
+            let wait_ms = raw
+                .wait_ms
+                .unwrap_or(DEFAULT_OPEN_APP_WINDOW_WAIT_MS)
+                .min(MAX_POST_ACTION_SETTLE_MS);
+            Ok(WindowsAction::OpenApp {
+                app_name,
+                bundle_id,
+                wait_ms,
+            })
+        }
         other => Err(DesktopError::InvalidArgument {
             detail: format!(
-                "unsupported desktop_windows action '{other}' (expected 'list' or 'focus')"
+                "unsupported desktop_windows action '{other}' (expected 'list', 'focus', or 'open_app')"
             ),
         }),
     }
@@ -206,7 +280,9 @@ pub(crate) struct ActArgs {
     pub coordinate_space: CoordinateSpaceMode,
     pub expected_generation: Option<u64>,
     pub screenshot_after: Option<bool>,
-    pub settle_ms: u64,
+    /// Explicit settle cap in ms (`None` = use Smart Settle 1200ms max or 200ms fallback;
+    /// `Some(0)` = skip settle immediately; `Some(ms)` = bounded up to 5000ms).
+    pub settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -224,6 +300,8 @@ struct RawActArgs {
     screenshot_after: Option<bool>,
     #[serde(default, alias = "settle_ms")]
     settle_ms: Option<u64>,
+    #[serde(default, alias = "max_settle_ms")]
+    max_settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -253,6 +331,16 @@ enum RawDesktopAction {
         button: MouseButton,
         #[serde(default = "default_clicks")]
         clicks: u32,
+    },
+    DoubleClick {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: MouseButton,
+    },
+    RightClick {
+        x: f64,
+        y: f64,
     },
     MoveMouse {
         x: f64,
@@ -375,6 +463,18 @@ impl RawDesktopAction {
                 button,
                 clicks,
             },
+            Self::DoubleClick { x, y, button } => DesktopAction::Click {
+                x,
+                y,
+                button,
+                clicks: 2,
+            },
+            Self::RightClick { x, y } => DesktopAction::Click {
+                x,
+                y,
+                button: MouseButton::Right,
+                clicks: 1,
+            },
             Self::MoveMouse { x, y } => DesktopAction::MoveMouse { x, y },
             Self::Drag {
                 from_x,
@@ -461,9 +561,9 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
         }
     };
     let settle_ms = raw
-        .settle_ms
-        .unwrap_or(DEFAULT_POST_ACTION_SETTLE_MS)
-        .min(MAX_POST_ACTION_SETTLE_MS);
+        .max_settle_ms
+        .or(raw.settle_ms)
+        .map(|ms| ms.min(MAX_POST_ACTION_SETTLE_MS));
     Ok(ActArgs {
         actions,
         coordinate_space,

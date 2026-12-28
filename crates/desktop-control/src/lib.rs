@@ -39,14 +39,21 @@ pub use ax::{
 pub use backend::DesktopBackend;
 pub use error::{DesktopError, DesktopResult, TccPermission};
 pub use esc::EscMonitorGuard;
-pub use mock::{ActionHook, MockDesktopBackend, MockDisplay};
-pub use policy::{AccessPolicy, DEFAULT_BLOCKED_BUNDLE_IDS, is_default_blocked_bundle_id};
+pub use mock::{ActionHook, FrameSignatureHook, MockDesktopBackend, MockDisplay, MockInstalledApp};
+pub use policy::{
+    AccessPolicy, DEFAULT_BLOCKED_APP_NAMES, DEFAULT_BLOCKED_BUNDLE_IDS,
+    is_default_blocked_app_name, is_default_blocked_bundle_id, normalize_app_name,
+};
 pub use screenshot::{
     DEFAULT_JPEG_QUALITY, ImageFormat, MAX_SCREENSHOT_DIMENSION, ScreenshotCoordinateSpace,
-    ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
+    ScreenshotMarker, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
+    annotate_screenshot_marker,
 };
 pub use types::{
-    BlockedReason, HitTestResult, HudState, OverlayEffect, Point, Rect, SystemSettingsPane,
+    AppTargetQuery, BlockedReason, DEFAULT_FRAME_CHANGE_BLOCK_DIFF, DEFAULT_FRAME_CHANGE_MEAN_DIFF,
+    DEFAULT_FRAME_STABLE_BLOCK_DIFF, DEFAULT_FRAME_STABLE_MEAN_DIFF, FRAME_SIGNATURE_GRID_H,
+    FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FrameDiffMetrics, FrameSignature, HitTestResult,
+    HudState, OpenAppOutcome, OverlayEffect, Point, Rect, ResolvedAppInfo, SystemSettingsPane,
     TccStatus, WindowInfo,
 };
 

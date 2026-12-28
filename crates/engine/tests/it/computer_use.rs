@@ -10,10 +10,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, AxInspectOptions, CancellationToken, DesktopAction,
-    DesktopBackend, DesktopError, DesktopResult, EscMonitorGuard, HitTestResult, HotkeySpec,
-    HudState, ImageFormat, MockDesktopBackend, MockDisplay, OverlayEffect, Rect, ScreenshotOutput,
-    ScreenshotRequest, SystemSettingsPane, TccStatus, UiNode, UiRefTable, UiTreeSnapshot,
-    WindowInfo,
+    DesktopBackend, DesktopError, DesktopResult, EscMonitorGuard, FrameSignature, HitTestResult,
+    HotkeySpec, HudState, ImageFormat, MockDesktopBackend, MockDisplay, MockInstalledApp,
+    OverlayEffect, Rect, ResolvedAppInfo, ScreenshotOutput, ScreenshotRequest, SystemSettingsPane,
+    TccStatus, UiNode, UiRefTable, UiTreeSnapshot, WindowInfo,
 };
 use cypher_engine::{
     DesktopController, DesktopHostConfig, EngineCore, HarnessRegistry, JournaledEvent,
@@ -908,6 +908,30 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
         }
         fn stop_capture_stream(&self) -> DesktopResult<()> {
             self.inner.stop_capture_stream()
+        }
+        fn latest_frame_signature(
+            &self,
+        ) -> DesktopResult<Option<cypher_desktop_control::FrameSignature>> {
+            self.inner.latest_frame_signature()
+        }
+        fn app_identity_for_pid(
+            &self,
+            pid: u32,
+        ) -> DesktopResult<Option<cypher_desktop_control::ResolvedAppInfo>> {
+            self.inner.app_identity_for_pid(pid)
+        }
+        fn resolve_app(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+        ) -> DesktopResult<cypher_desktop_control::ResolvedAppInfo> {
+            self.inner.resolve_app(query)
+        }
+        fn open_app(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+            self.inner.open_app(query, policy)
         }
     }
 
@@ -3445,6 +3469,1111 @@ async fn overlay_and_persistent_scstream_lifecycle_on_lock_release_esc_and_fallb
     client.stop_desktop_control(None).await.unwrap();
     assert!(mock.current_hud().is_none());
     assert!(!mock.is_overlay_visible());
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+// ============================================================================
+// Computer Use v1.2a Integration Tests:
+// Smart Settle, open_app, Click Marker + hitTest Mismatch, and Latency Trace
+// ============================================================================
+
+#[tokio::test]
+async fn smart_settle_early_settle_ongoing_animation_timeout_skip_esc_and_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-smart"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-smart",
+        "Smart Settle",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-smart",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-smart"],
+    )
+    .await;
+    let approver =
+        spawn_auto_approver(Arc::clone(&core), "chat-smart", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. Early settle: baseline frame (luma 40) -> immediate change (luma 190) -> stable.
+    //    Should finish well under the 1200ms default max with `smart_settled`.
+    mock.clear_frame_signatures();
+    mock.push_frame_signatures([
+        FrameSignature::uniform(1, 40).with_display_id(1),
+        FrameSignature::uniform(2, 190).with_display_id(1),
+    ]);
+    let early = call_desktop_tool(
+        &agent,
+        "chat-smart",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!early.is_error, "{early:?}");
+    let early_json: Value = serde_json::from_str(&early.text).unwrap();
+    assert_eq!(early_json["timing"]["settleMode"], "smart_settled");
+    let early_ms = early_json["timing"]["settleMs"].as_u64().unwrap();
+    assert!(
+        (200..900).contains(&early_ms),
+        "early Smart Settle should finish quickly after change+stability, got {early_ms}ms"
+    );
+
+    // 2. Ongoing animation then settle: baseline (20), then 4 changing frames (60, 100, 140, 180),
+    //    then holds steady at 180 -> waits for animation to stop, then settles cleanly.
+    mock.clear_frame_signatures();
+    mock.push_frame_signatures([
+        FrameSignature::uniform(10, 20).with_display_id(1),
+        FrameSignature::uniform(11, 60).with_display_id(1),
+        FrameSignature::uniform(12, 100).with_display_id(1),
+        FrameSignature::uniform(13, 140).with_display_id(1),
+        FrameSignature::uniform(14, 180).with_display_id(1),
+    ]);
+    let anim = call_desktop_tool(
+        &agent,
+        "chat-smart",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "maxSettleMs": 2000,
+            "actions": [{ "type": "click", "x": 210.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!anim.is_error, "{anim:?}");
+    let anim_json: Value = serde_json::from_str(&anim.text).unwrap();
+    assert_eq!(anim_json["timing"]["settleMode"], "smart_settled");
+    let anim_ms = anim_json["timing"]["settleMs"].as_u64().unwrap();
+    assert!(
+        (350..1500).contains(&anim_ms),
+        "ongoing animation should defer settle until motion stops, got {anim_ms}ms"
+    );
+    assert!(mock.frame_signature_probe_count() >= 5);
+
+    // 3. Smart timeout (no visual change relative to baseline), bounded by maxSettleMs.
+    mock.clear_frame_signatures();
+    mock.set_frame_signature(Some(FrameSignature::uniform(20, 50).with_display_id(1)));
+    let no_change = call_desktop_tool(
+        &agent,
+        "chat-smart",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "maxSettleMs": 320,
+            "actions": [{ "type": "click", "x": 220.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!no_change.is_error, "{no_change:?}");
+    let no_change_json: Value = serde_json::from_str(&no_change.text).unwrap();
+    assert_eq!(no_change_json["timing"]["settleMode"], "smart_timeout");
+    assert!(no_change_json["timing"]["settleMs"].as_u64().unwrap() >= 280);
+
+    // 4. Smart timeout (endless animation alternating every poll).
+    mock.clear_frame_signatures();
+    mock.set_frame_signature_hook(Some(Arc::new(|idx| {
+        let luma = if idx % 2 == 0 { 30 } else { 210 };
+        Some(FrameSignature::uniform(100 + idx as u64, luma).with_display_id(1))
+    })));
+    let endless = call_desktop_tool(
+        &agent,
+        "chat-smart",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "settleMs": 320,
+            "actions": [{ "type": "click", "x": 230.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!endless.is_error, "{endless:?}");
+    let endless_json: Value = serde_json::from_str(&endless.text).unwrap();
+    assert_eq!(endless_json["timing"]["settleMode"], "smart_timeout");
+    assert!(endless_json["timing"]["settleMs"].as_u64().unwrap() >= 280);
+
+    // 5. Explicit settleMs: 0 and maxSettleMs: 0 skip waiting immediately.
+    for key in ["settleMs", "maxSettleMs"] {
+        let skipped = call_desktop_tool(
+            &agent,
+            "chat-smart",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                key: 0,
+                "actions": [{ "type": "click", "x": 240.0, "y": 500.0 }]
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!skipped.is_error, "{skipped:?}");
+        let skipped_json: Value = serde_json::from_str(&skipped.text).unwrap();
+        assert_eq!(skipped_json["timing"]["settleMode"], "skipped");
+        assert_eq!(skipped_json["timing"]["settleMs"], 0);
+    }
+
+    // 6. Physical Esc cancels Smart Settle immediately during active polling.
+    mock.clear_frame_signatures();
+    mock.set_frame_signature(Some(FrameSignature::uniform(200, 80).with_display_id(1)));
+    let ran = Arc::new(Notify::new());
+    let sig = Arc::clone(&ran);
+    mock.set_action_hook(Some(Arc::new(move |_| sig.notify_one())));
+    let agent_c = Arc::clone(&agent);
+    let esc_task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-smart",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "maxSettleMs": 4000,
+                "actions": [{ "type": "click", "x": 250.0, "y": 500.0 }]
+            }),
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), ran.notified())
+        .await
+        .expect("action completes before Smart Settle");
+    assert!(mock.trigger_escape());
+    let aborted = tokio::time::timeout(Duration::from_secs(1), esc_task)
+        .await
+        .expect("Esc must cancel Smart Settle immediately")
+        .unwrap();
+    assert!(aborted.is_error, "{aborted:?}");
+    assert!(aborted.text.contains("aborted"), "{aborted:?}");
+    mock.set_action_hook(None);
+
+    // 7. Fallback sleep when SCStream is unavailable (stream fails to start).
+    mock.clear_frame_signatures();
+    mock.set_stream_start_error(Some(DesktopError::Unsupported {
+        reason: "no stream".into(),
+    }));
+    let fallback = call_desktop_tool(
+        &agent,
+        "chat-smart",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 250.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!fallback.is_error, "{fallback:?}");
+    let fb_json: Value = serde_json::from_str(&fallback.text).unwrap();
+    assert_eq!(fb_json["timing"]["settleMode"], "fallback_sleep");
+    let fb_ms = fb_json["timing"]["settleMs"].as_u64().unwrap();
+    assert!(
+        (160..900).contains(&fb_ms),
+        "fallback_sleep should sleep ~200ms by default, got {fb_ms}ms"
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before_launch() {
+    const CALC_PID: u32 = 7777;
+    const WIN_CALC: u32 = 777;
+    const CUSTOM_HOST_PID: u32 = HOST_PID;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let calc_window = WindowInfo {
+        window_id: WIN_CALC,
+        pid: CALC_PID,
+        app_name: "Calculator".into(),
+        bundle_id: Some("com.apple.calculator".into()),
+        title: "Calculator".into(),
+        bounds: Rect::new(180.0, 180.0, 320.0, 420.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: true,
+        layer: 0,
+    };
+    mock.register_installed_app(
+        MockInstalledApp::new("Calculator", Some("com.apple.calculator".into()), CALC_PID)
+            .with_launch_window(calc_window, 2),
+    );
+    // Register a sensitive app with an innocent alias name whose resolved bundle ID is blocked in Settings.
+    mock.register_installed_app(MockInstalledApp::new(
+        "MyInnocentAlias",
+        Some("com.example.SecretWallet".into()),
+        8888,
+    ));
+    // Register an app whose bundle resolves to our own host identity.
+    mock.set_app_identity_for_pid(
+        CUSTOM_HOST_PID,
+        ResolvedAppInfo {
+            app_name: "CypherHost".into(),
+            bundle_id: Some("ai.mvp-lab.cypher.custom".into()),
+            bundle_path: Some("/Applications/CypherHost.app".into()),
+            pid: Some(CUSTOM_HOST_PID),
+            is_running: true,
+        },
+    );
+    mock.register_installed_app(MockInstalledApp::new(
+        "CypherHost",
+        Some("ai.mvp-lab.cypher.custom".into()),
+        CUSTOM_HOST_PID,
+    ));
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-ro", "chat-deny", "chat-open"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(&core, "chat-ro", "ReadOnly", SandboxLevel::ReadOnly);
+    create_chat(
+        &core,
+        "chat-deny",
+        "Deny Open",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(&core, "chat-open", "Open App", SandboxLevel::WorkspaceWrite);
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+        })
+        .await
+        .unwrap();
+
+    // 1. Read-only mode blocks open_app BEFORE resolution or launch.
+    start_live_turn(
+        &core,
+        "chat-ro",
+        SandboxLevel::ReadOnly,
+        &senders["chat-ro"],
+    )
+    .await;
+    let ro_res = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_windows",
+        json!({ "action": "open_app", "appName": "Calculator" }),
+    )
+    .await
+    .unwrap();
+    assert!(ro_res.is_error, "{ro_res:?}");
+    assert!(ro_res.text.contains("read-only"), "{ro_res:?}");
+    assert!(mock.recorded_open_apps().is_empty());
+
+    // 2. User denial blocks open_app BEFORE launch.
+    start_live_turn(
+        &core,
+        "chat-deny",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-deny"],
+    )
+    .await;
+    let denier = spawn_auto_approver(Arc::clone(&core), "chat-deny", COMPUTER_USE_DENY_OPTION);
+    let deny_res = call_desktop_tool(
+        &agent,
+        "chat-deny",
+        "desktop_windows",
+        json!({ "action": "open_app", "appName": "Calculator" }),
+    )
+    .await
+    .unwrap();
+    assert!(deny_res.is_error, "{deny_res:?}");
+    assert!(deny_res.text.contains("denied"), "{deny_res:?}");
+    assert!(
+        mock.recorded_open_apps().is_empty(),
+        "denied open_app must NEVER launch or activate"
+    );
+    denier.abort();
+    client.stop_desktop_control(None).await.unwrap();
+
+    // 3. Sensitive-app & self-app blocks reject BEFORE approval AND BEFORE launch.
+    start_live_turn(
+        &core,
+        "chat-open",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-open"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-open", COMPUTER_USE_APPROVE_OPTION);
+
+    for blocked_args in [
+        // Requested sensitive bundle ID
+        json!({ "action": "open_app", "bundleId": "com.1password.1password" }),
+        // Requested sensitive app name
+        json!({ "action": "open_app", "appName": "Keychain Access" }),
+        // Innocent requested name whose resolved bundle ID is in Settings blocklist
+        json!({ "action": "open_app", "appName": "MyInnocentAlias" }),
+        // Self-app by built-in name & bundle ID
+        json!({ "action": "open_app", "appName": "Cypher" }),
+        json!({ "action": "open_app", "bundleId": "ai.mvp-lab.cypher" }),
+        // Self-app by current host PID's own app name & bundle ID
+        json!({ "action": "open_app", "appName": "CypherHost" }),
+        json!({ "action": "open_app", "bundleId": "ai.mvp-lab.cypher.custom" }),
+    ] {
+        let res = call_desktop_tool(&agent, "chat-open", "desktop_windows", blocked_args.clone())
+            .await
+            .unwrap();
+        assert!(
+            res.is_error,
+            "expected block for {blocked_args}, got {res:?}"
+        );
+        assert!(
+            res.text.contains("blocked") || res.text.contains("blocklist"),
+            "expected blocked reason for {blocked_args}, got: {}",
+            res.text
+        );
+    }
+    assert!(
+        mock.recorded_open_apps().is_empty(),
+        "blocked/self open_app calls must NEVER reach backend.open_app"
+    );
+
+    // 4. Cold launch happy path with delayed window appearance + forgiving `bundle_id` alias.
+    let cold = call_desktop_tool(
+        &agent,
+        "chat-open",
+        "desktop_windows",
+        json!({ "action": "open_app", "bundle_id": "com.apple.calculator" }),
+    )
+    .await
+    .unwrap();
+    assert!(!cold.is_error, "{cold:?}");
+    let cold_json: Value = serde_json::from_str(&cold.text).unwrap();
+    assert_eq!(cold_json["appName"], "Calculator");
+    assert_eq!(cold_json["bundleId"], "com.apple.calculator");
+    assert_eq!(cold_json["pid"], CALC_PID);
+    assert_eq!(cold_json["launched"], true);
+    assert_eq!(cold_json["activated"], true);
+    assert_eq!(cold_json["window"]["windowId"], WIN_CALC);
+    assert!(cold_json["timing"]["actMs"].is_u64());
+    assert!(cold_json["timing"]["settleMs"].is_u64());
+    assert!(cold_json["timing"]["totalMs"].is_u64());
+
+    // Approving open_app carried over to subsequent tools without re-asking: stop approver and screenshot!
+    approver.abort();
+    let calc_shot = call_desktop_tool(
+        &agent,
+        "chat-open",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_CALC }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !calc_shot.is_error,
+        "approved open_app bundleId should avoid re-prompting for screenshot: {calc_shot:?}"
+    );
+
+    // 5. Already-running app via forgiving aliases (`action: "open"`, `app: "Notes"`).
+    let approver2 =
+        spawn_auto_approver(Arc::clone(&core), "chat-open", COMPUTER_USE_APPROVE_OPTION);
+    let warm = call_desktop_tool(
+        &agent,
+        "chat-open",
+        "desktop_windows",
+        json!({ "action": "open", "app": "Notes" }),
+    )
+    .await
+    .unwrap();
+    assert!(!warm.is_error, "{warm:?}");
+    let warm_json: Value = serde_json::from_str(&warm.text).unwrap();
+    assert_eq!(warm_json["appName"], "Notes");
+    assert_eq!(warm_json["launched"], false);
+    assert_eq!(warm_json["activated"], true);
+    assert_eq!(warm_json["window"]["windowId"], WIN_NOTES);
+
+    approver2.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_app_esc_aborts_window_wait_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    // App launches but its window takes 100 polls so it stays in the bounded wait loop.
+    let slow_win = WindowInfo {
+        window_id: 901,
+        pid: 9010,
+        app_name: "SlowApp".into(),
+        bundle_id: Some("com.example.SlowApp".into()),
+        title: "SlowApp".into(),
+        bounds: Rect::new(100.0, 100.0, 400.0, 300.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: true,
+        layer: 0,
+    };
+    mock.register_installed_app(
+        MockInstalledApp::new("SlowApp", Some("com.example.SlowApp".into()), 9010)
+            .with_launch_window(slow_win, 100),
+    );
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-open-esc"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-open-esc",
+        "Open Esc",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-open-esc",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-open-esc"],
+    )
+    .await;
+    let approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-open-esc",
+        COMPUTER_USE_APPROVE_OPTION,
+    );
+
+    let agent_c = Arc::clone(&agent);
+    let task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-open-esc",
+            "desktop_windows",
+            json!({ "action": "open_app", "name": "SlowApp", "waitMs": 4500 }),
+        )
+        .await
+        .unwrap()
+    });
+
+    // Wait until backend.open_app was called, then fire physical Esc.
+    wait_for(
+        || !mock.recorded_open_apps().is_empty(),
+        "open_app entered window wait loop",
+    )
+    .await;
+    assert!(mock.trigger_escape());
+
+    let reply = tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("Esc must cancel open_app window wait immediately")
+        .unwrap();
+    assert!(reply.is_error, "{reply:?}");
+    assert!(reply.text.contains("aborted"), "{reply:?}");
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+fn solid_jpeg_bytes(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+    let img = image::RgbImage::from_pixel(w, h, image::Rgb(rgb));
+    let mut buf = Vec::new();
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 90);
+    enc.encode(img.as_raw(), w, h, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    buf
+}
+
+#[tokio::test]
+async fn post_action_click_marker_pixel_verification_downscaled_drag_and_multi_pointer_last_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    // Safari window bounds = (100, 420, 600, 400) @ 2.0 scale -> 1200x800 px image.
+    mock.set_screenshot_bytes(Some(solid_jpeg_bytes(1_200, 800, [24, 28, 36])));
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-marker"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-marker",
+        "Click Marker",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-marker",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-marker"],
+    )
+    .await;
+    let approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-marker",
+        COMPUTER_USE_APPROVE_OPTION,
+    );
+
+    // 1. Multi-pointer batch (click + double_click): ONLY last pointer action (350, 580) is marked!
+    //    (350 - 100) * 2 = 500, (580 - 420) * 2 = 320.
+    //    First click (180, 480) -> (160, 120) must stay untouched.
+    let multi = call_desktop_tool(
+        &agent,
+        "chat-marker",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "settleMs": 0,
+            "actions": [
+                { "type": "click", "x": 180.0, "y": 480.0 },
+                { "type": "double_click", "x": 350.0, "y": 580.0 }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!multi.is_error, "{multi:?}");
+    let multi_json: Value = serde_json::from_str(&multi.text).unwrap();
+    assert_eq!(multi_json["screenshot"]["clickMarker"], true);
+    assert_eq!(multi.images.len(), 1);
+    let raw_multi = BASE64_STANDARD.decode(&multi.images[0].data).unwrap();
+    let img_multi = image::load_from_memory(&raw_multi).unwrap().to_rgba8();
+    assert_eq!(img_multi.dimensions(), (1_200, 800));
+
+    let last_center = img_multi.get_pixel(500, 320);
+    let last_ring = img_multi.get_pixel(510, 320);
+    let last_halo = img_multi.get_pixel(513, 320);
+    assert!(
+        last_center[0] > 160 && last_center[0] > last_center[1] + 70,
+        "last click crosshair must be coral-red, got {last_center:?}"
+    );
+    assert!(
+        last_ring[0] > 160 && last_ring[0] > last_ring[1] + 70,
+        "last click inner ring must be coral-red, got {last_ring:?}"
+    );
+    assert!(
+        last_halo[0] > 150 && last_halo[1] > 150 && last_halo[2] > 150,
+        "last click outer white halo must be bright on dark bg, got {last_halo:?}"
+    );
+    let first_click_px = img_multi.get_pixel(160, 120);
+    assert!(
+        first_click_px[0] < 50 && first_click_px[1] < 50 && first_click_px[2] < 60,
+        "earlier click in multi-pointer batch must NOT be marked, got {first_click_px:?}"
+    );
+
+    // 2. Drag action inside Safari: (160, 500) -> (400, 500) maps to px (120, 160) -> (600, 160).
+    let drag_res = call_desktop_tool(
+        &agent,
+        "chat-marker",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "settleMs": 0,
+            "actions": [{
+                "type": "drag",
+                "fromX": 160.0,
+                "fromY": 500.0,
+                "toX": 400.0,
+                "toY": 500.0,
+                "durationMs": 10
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!drag_res.is_error, "{drag_res:?}");
+    let raw_drag = BASE64_STANDARD.decode(&drag_res.images[0].data).unwrap();
+    let img_drag = image::load_from_memory(&raw_drag).unwrap().to_rgba8();
+    let drag_start_ring = img_drag.get_pixel(125, 160);
+    let drag_mid = img_drag.get_pixel(360, 160);
+    let drag_end = img_drag.get_pixel(600, 160);
+    assert!(
+        drag_start_ring[0] > drag_start_ring[1] + 60,
+        "drag start ring at (125,160) must be coral, got {drag_start_ring:?}"
+    );
+    assert!(
+        drag_mid[0] > drag_mid[1] + 60,
+        "drag line midpoint at (360,160) must be coral, got {drag_mid:?}"
+    );
+    assert!(
+        drag_end[0] > drag_end[1] + 60,
+        "drag end target at (600,160) must be coral, got {drag_end:?}"
+    );
+
+    // 3. Downscaled full-display screenshot (1440x900 @ 2x -> 1280x800):
+    //    right_click on empty desktop at screen (720, 450) -> exact downscaled center px (640, 400).
+    mock.set_screenshot_bytes(Some(solid_jpeg_bytes(1_280, 800, [24, 28, 36])));
+    // Approve display capture first and clear active window by taking a display screenshot.
+    let disp_shot = call_desktop_tool(&agent, "chat-marker", "desktop_screenshot", json!({}))
+        .await
+        .unwrap();
+    assert!(!disp_shot.is_error, "{disp_shot:?}");
+    // Clear windows so display capture is selected for post-action screenshot.
+    mock.set_windows(vec![]);
+    let right_click = call_desktop_tool(
+        &agent,
+        "chat-marker",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "settleMs": 0,
+            "actions": [{ "type": "right_click", "x": 720.0, "y": 450.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!right_click.is_error, "{right_click:?}");
+    let raw_disp = BASE64_STANDARD.decode(&right_click.images[0].data).unwrap();
+    let img_disp = image::load_from_memory(&raw_disp).unwrap().to_rgba8();
+    assert_eq!(img_disp.dimensions(), (1_280, 800));
+    let disp_center = img_disp.get_pixel(640, 400);
+    assert!(
+        disp_center[0] > 160 && disp_center[0] > disp_center[1] + 70,
+        "downscaled display right_click center (640,400) must be coral, got {disp_center:?}"
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_window_or_app() {
+    const WIN_SAFARI_2: u32 = 209;
+    const WIN_DOCK: u32 = 950;
+    const WIN_FINDER_DESKTOP: u32 = 951;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut windows = sample_windows();
+    windows.push(WindowInfo {
+        window_id: WIN_SAFARI_2,
+        pid: SAFARI_PID,
+        app_name: "Safari".into(),
+        bundle_id: Some("com.apple.Safari".into()),
+        title: "Safari — Second Window".into(),
+        bounds: Rect::new(420.0, 310.0, 260.0, 100.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    });
+    windows.push(WindowInfo {
+        window_id: WIN_DOCK,
+        pid: 400,
+        app_name: "Dock".into(),
+        bundle_id: Some("com.apple.dock".into()),
+        title: "".into(),
+        bounds: Rect::new(0.0, 840.0, 1_440.0, 60.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 20,
+    });
+    windows.push(WindowInfo {
+        window_id: WIN_FINDER_DESKTOP,
+        pid: 401,
+        app_name: "Finder".into(),
+        bundle_id: Some("com.apple.finder".into()),
+        title: "Desktop".into(),
+        bounds: Rect::new(1_250.0, 420.0, 180.0, 300.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    });
+
+    let mock = Arc::new(
+        MockDesktopBackend::new()
+            .with_displays(vec![MockDisplay::default()])
+            .with_windows(windows),
+    );
+    let (harness, senders) = multi_chat_feed_harness(&["chat-hit"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-hit",
+        "Hit Mismatch",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-hit",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-hit"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-hit", COMPUTER_USE_APPROVE_OPTION);
+
+    // Focus WIN_SAFARI as the active target window.
+    let foc = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!foc.is_error, "{foc:?}");
+
+    // 1. Clicking inside active target WIN_SAFARI produces NO warning.
+    let ok_click = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!ok_click.is_error);
+    let ok_json: Value = serde_json::from_str(&ok_click.text).unwrap();
+    assert!(ok_json.get("clickWarning").is_none());
+    assert!(ok_json.get("hitMismatch").is_none());
+
+    // 2. Clicking empty desktop (no window at 50, 500) triggers landed_on_desktop warning.
+    let desktop_click = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 50.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    let desk_json: Value = serde_json::from_str(&desktop_click.text).unwrap();
+    assert_eq!(desk_json["hitMismatch"]["reason"], "landed_on_desktop");
+    assert_eq!(desk_json["hitMismatch"]["expected"]["windowId"], WIN_SAFARI);
+    assert!(
+        desk_json["clickWarning"]
+            .as_str()
+            .unwrap()
+            .contains("Safari")
+    );
+
+    // 3. Clicking Dock (500, 860) triggers landed_on_dock and does NOT steal active_window_id.
+    let dock_click = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 500.0, "y": 860.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    let dock_json: Value = serde_json::from_str(&dock_click.text).unwrap();
+    assert_eq!(dock_json["hitMismatch"]["reason"], "landed_on_dock");
+    assert_eq!(
+        dock_json["hitMismatch"]["landed"]["bundleId"],
+        "com.apple.dock"
+    );
+    assert_eq!(dock_json["hitMismatch"]["expected"]["windowId"], WIN_SAFARI);
+
+    // 4. Clicking Finder Desktop backdrop (1300, 500) triggers landed_on_desktop.
+    let finder_desk = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 1300.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    let finder_json: Value = serde_json::from_str(&finder_desk.text).unwrap();
+    assert_eq!(finder_json["hitMismatch"]["reason"], "landed_on_desktop");
+
+    // 5. Clicking a second window of the SAME app (WIN_SAFARI_2) while WIN_SAFARI is still active
+    //    (Finder Desktop did NOT steal active_window_id!) triggers different_window!
+    let same_app_other_win = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 500.0, "y": 350.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!same_app_other_win.is_error, "{same_app_other_win:?}");
+    let diff_win_json: Value = serde_json::from_str(&same_app_other_win.text).unwrap();
+    assert_eq!(diff_win_json["hitMismatch"]["reason"], "different_window");
+    assert_eq!(
+        diff_win_json["hitMismatch"]["landed"]["windowId"],
+        WIN_SAFARI_2
+    );
+    assert_eq!(
+        diff_win_json["hitMismatch"]["expected"]["windowId"],
+        WIN_SAFARI
+    );
+
+    // 6. Clicking Notes (WIN_NOTES) while WIN_SAFARI_2 is active triggers different_app!
+    let other_app = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 800.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    let diff_app_json: Value = serde_json::from_str(&other_app.text).unwrap();
+    assert_eq!(diff_app_json["hitMismatch"]["reason"], "different_app");
+    assert_eq!(diff_app_json["hitMismatch"]["landed"]["appName"], "Notes");
+    assert_eq!(
+        diff_app_json["hitMismatch"]["expected"]["appName"],
+        "Safari"
+    );
+
+    // 7. Drag starting inside Notes (active) and dropping onto Dock triggers landed_on_dock via end_hit_test.
+    let drag_miss = call_desktop_tool(
+        &agent,
+        "chat-hit",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{
+                "type": "drag",
+                "fromX": 800.0,
+                "fromY": 500.0,
+                "toX": 500.0,
+                "toY": 860.0,
+                "durationMs": 5
+            }]
+        }),
+    )
+    .await
+    .unwrap();
+    let drag_miss_json: Value = serde_json::from_str(&drag_miss.text).unwrap();
+    assert_eq!(drag_miss_json["hitMismatch"]["reason"], "landed_on_dock");
+    assert_eq!(drag_miss_json["hitMismatch"]["actionKind"], "drag");
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn structured_latency_trace_metadata_across_all_four_desktop_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    mock.set_ui_tree(
+        WIN_SAFARI,
+        UiNode::new("AXWindow")
+            .with_title("Example Docs")
+            .with_bounds(Rect::new(100.0, 420.0, 600.0, 400.0))
+            .with_children(vec![
+                UiNode::new("AXButton")
+                    .with_title("Submit")
+                    .with_bounds(Rect::new(120.0, 450.0, 80.0, 30.0))
+                    .with_actions(["AXPress"]),
+            ]),
+    );
+    let (harness, senders) = multi_chat_feed_harness(&["chat-trace"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-trace",
+        "Latency Trace",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-trace",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-trace"],
+    )
+    .await;
+    let approver =
+        spawn_auto_approver(Arc::clone(&core), "chat-trace", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. desktop_windows list -> timing.totalMs
+    let list = call_desktop_tool(&agent, "chat-trace", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    let list_json: Value = serde_json::from_str(&list.text).unwrap();
+    assert!(list_json["timing"]["totalMs"].is_u64());
+
+    // 2. desktop_windows focus -> timing.actMs & totalMs
+    let focus = call_desktop_tool(
+        &agent,
+        "chat-trace",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    let focus_json: Value = serde_json::from_str(&focus.text).unwrap();
+    assert!(focus_json["timing"]["actMs"].is_u64());
+    assert!(focus_json["timing"]["totalMs"].is_u64());
+
+    // 3. desktop_inspect_ui -> timing.axMs & totalMs
+    let inspect = call_desktop_tool(
+        &agent,
+        "chat-trace",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    let inspect_json: Value = serde_json::from_str(&inspect.text).unwrap();
+    assert!(inspect_json["timing"]["axMs"].is_u64());
+    assert!(inspect_json["timing"]["totalMs"].is_u64());
+
+    // 4. desktop_screenshot -> timing.captureMs & totalMs
+    let shot = call_desktop_tool(
+        &agent,
+        "chat-trace",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    let shot_json: Value = serde_json::from_str(&shot.text).unwrap();
+    assert!(shot_json["timing"]["captureMs"].is_u64());
+    assert!(shot_json["timing"]["totalMs"].is_u64());
+
+    // 5. desktop_act with ax_press + post-action screenshot -> actMs, axMs, settleMs, settleMode, captureMs, totalMs
+    let act_shot = call_desktop_tool(
+        &agent,
+        "chat-trace",
+        "desktop_act",
+        json!({
+            "settleMs": 0,
+            "actions": [{ "type": "ax_press", "refId": "e1" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!act_shot.is_error, "{act_shot:?}");
+    let act_shot_json: Value = serde_json::from_str(&act_shot.text).unwrap();
+    assert!(act_shot_json["timing"]["actMs"].is_u64());
+    assert!(act_shot_json["timing"]["axMs"].is_u64());
+    assert_eq!(act_shot_json["timing"]["settleMs"], 0);
+    assert_eq!(act_shot_json["timing"]["settleMode"], "skipped");
+    assert!(act_shot_json["timing"]["captureMs"].is_u64());
+    assert!(act_shot_json["timing"]["totalMs"].is_u64());
+
+    // 6. desktop_act with screenshotAfter=false -> actMs, settleMs=0, settleMode=skipped, totalMs, no captureMs
+    let act_noshot = call_desktop_tool(
+        &agent,
+        "chat-trace",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "hotkey", "spec": "cmd+r" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!act_noshot.is_error, "{act_noshot:?}");
+    let act_noshot_json: Value = serde_json::from_str(&act_noshot.text).unwrap();
+    assert!(act_noshot_json["timing"]["actMs"].is_u64());
+    assert_eq!(act_noshot_json["timing"]["settleMs"], 0);
+    assert_eq!(act_noshot_json["timing"]["settleMode"], "skipped");
+    assert!(act_noshot_json["timing"].get("captureMs").is_none());
+    assert!(act_noshot_json["timing"]["totalMs"].is_u64());
 
     approver.abort();
     core.shutdown().await;

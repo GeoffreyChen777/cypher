@@ -9,7 +9,8 @@ use crate::esc::EscMonitorGuard;
 use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
 use crate::types::{
-    HitTestResult, HudState, OverlayEffect, SystemSettingsPane, TccStatus, WindowInfo,
+    AppTargetQuery, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
+    ResolvedAppInfo, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 /// Platform backend implementing macOS Computer Use primitives (or a mock / stub).
@@ -84,4 +85,27 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Stop and tear down the persistent `SCStream` frame cache immediately.
     fn stop_capture_stream(&self) -> DesktopResult<()>;
+
+    /// Probe the latest downsampled luma frame signature + monotonic sequence number from
+    /// the persistent `SCStream` frame cache, if active and populated.
+    ///
+    /// Returns `Ok(None)` when persistent streaming is unavailable or has no cached frame yet.
+    fn latest_frame_signature(&self) -> DesktopResult<Option<FrameSignature>>;
+
+    /// Look up the bundle ID and localized application name for `pid`, if running.
+    ///
+    /// Used for defense-in-depth self-app protection before `open_app`.
+    fn app_identity_for_pid(&self, pid: u32) -> DesktopResult<Option<ResolvedAppInfo>>;
+
+    /// Resolve a macOS application by `app_name` and/or `bundle_id` without launching or
+    /// activating it so callers can run policy & approval gates before launch.
+    fn resolve_app(&self, query: &AppTargetQuery) -> DesktopResult<ResolvedAppInfo>;
+
+    /// Launch or activate a macOS application identified by `query` (with `policy`
+    /// re-checked as defense-in-depth).
+    fn open_app(
+        &self,
+        query: &AppTargetQuery,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<OpenAppOutcome>;
 }

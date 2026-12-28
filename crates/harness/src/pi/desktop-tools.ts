@@ -23,10 +23,11 @@ const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
 
 export const DESKTOP_CONTROL_PROMPT = `<computer_use>
 Local macOS desktop control is active for this session (\`desktop_windows\`, \`desktop_inspect_ui\`, \`desktop_screenshot\`, \`desktop_act\`).
+- Launch or activate apps with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window, and sets it as the active target.
 - Minimize round trips: batch predictable sequential steps into one \`desktop_act\` call (up to 8 actions per call, e.g. click + type_text + hotkey).
-- \`desktop_act\` automatically returns a compact post-action JPEG screenshot (\`screenshotAfter: true\` by default) and updates the session coordinate space — do NOT call a redundant \`desktop_screenshot\` or \`desktop_windows\` after every action unless you need to switch windows or zoom into a dense \`region\` (global logical points).
+- \`desktop_act\` automatically waits adaptively for UI changes to settle (\`settleMs\` / \`maxSettleMs\`), returns a compact post-action JPEG screenshot (\`screenshotAfter: true\` by default) marked with a target reticle at the last landed click/drag, updates the session coordinate space, and reports a \`clickWarning\` if a click missed the target window — do NOT call a redundant \`desktop_screenshot\` or \`desktop_windows\` after every action unless you need to switch windows or zoom into a dense \`region\` (global logical points).
 - Call \`desktop_windows\` or \`desktop_inspect_ui\` when you need a \`windowId\` or ephemeral AX refs (\`e1..e150\`); prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) when a ref is already known, or click directly using image pixel coordinates from the latest screenshot (\`coordinateSpace\` defaults to \`"image"\` once a screenshot is active, falling back to \`"screen"\` before any capture).
-- Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+- Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions (including \`focus\` and \`open_app\`) are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
 
 type SessionContextView = {
@@ -239,20 +240,34 @@ const TOOLS = [
     label: "Desktop windows",
     exposure: "model-only" as const,
     description:
-      'List visible on-screen macOS windows in front-to-back order (action="list", default) or focus a target window by windowId (action="focus"). Cypher itself and blocked sensitive credential/auth apps are always excluded. Focusing requires per-session app approval and is blocked in read-only mode.',
-    promptSnippet: "List visible macOS windows or focus a window by windowId",
+      'List visible on-screen macOS windows in front-to-back order (action="list", default), focus a target window by windowId (action="focus"), or launch/activate a macOS application by appName and/or bundleId (action="open_app", waiting briefly for its visible window and setting it as the active target). Use action="open_app" instead of sandboxed `bash open -a`. Cypher itself and blocked sensitive credential/auth apps are always excluded/blocked. Focusing and open_app require per-session app approval and are blocked in read-only mode.',
+    promptSnippet: "List visible macOS windows, focus a window by windowId, or open/activate an app via open_app",
     promptGuidelines: [
+      'Use desktop_windows with action="open_app" (appName and/or bundleId) to launch or bring up a macOS app instead of running bash open -a.',
       "Call desktop_windows first to find windowIds and bounds before inspecting UI or clicking.",
-      'action="focus" mutates focus, requires per-session app approval, and invalidates prior AX refs.',
+      'action="focus" and action="open_app" require per-session app approval, are blocked in read-only mode, and invalidate prior AX refs.',
     ],
     parameters: Type.Object({
       action: Type.Optional(
-        Type.Union([Type.Literal("list"), Type.Literal("focus")], {
-          description: 'Action: "list" visible windows (default) or "focus" a window by windowId',
+        Type.Union([Type.Literal("list"), Type.Literal("focus"), Type.Literal("open_app")], {
+          description:
+            'Action: "list" visible windows (default), "focus" a window by windowId, or "open_app" to launch/activate an application by appName/bundleId',
         }),
       ),
       windowId: Type.Optional(
         Type.Integer({ minimum: 0, description: 'Target window ID (required when action is "focus")' }),
+      ),
+      appName: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: 'Application display name (e.g. "Safari", "Notes"), for action="open_app"',
+        }),
+      ),
+      bundleId: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: 'macOS bundle identifier (e.g. "com.apple.Safari"), for action="open_app"',
+        }),
       ),
     }),
   },
@@ -350,12 +365,13 @@ const TOOLS = [
     label: "Desktop action",
     exposure: "model-only" as const,
     description:
-      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and cancellable `wait` (<= 5000ms). Validates the full batch upfront, stops immediately on error/blocked target/Esc, and automatically captures & returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) while updating the session coordinate space. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
+      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and cancellable `wait` (<= 5000ms). Validates the full batch upfront, stops immediately on error/blocked target/Esc, adaptively waits for UI changes to settle (Smart Settle), and automatically captures & returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) annotated with a target reticle at the last landed click/drag while updating the session coordinate space and surfacing a `clickWarning` if a click landed on desktop, Dock, or another window. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
     promptSnippet:
-      "Run 1..8 sequential desktop actions (AX, pointer, keyboard, wait) and automatically return a post-action screenshot",
+      "Run 1..8 sequential desktop actions (AX, pointer, keyboard, wait) and automatically return a settled, click-marked post-action screenshot",
     promptGuidelines: [
-      "Batch related sequential steps into a single actions array (up to 8 actions) and rely on the automatic post-action screenshot instead of calling desktop_screenshot separately.",
+      "Batch related sequential steps into a single actions array (up to 8 actions) and rely on the automatic Smart Settle post-action screenshot instead of calling desktop_screenshot separately.",
       'When coordinateSpace is omitted, pointer coordinates default to "image" whenever a screenshot is active in the session (or pass "screen" explicitly for global logical points).',
+      "Check the returned target marker and any `clickWarning` / `hitMismatch` field to verify clicks landed inside the intended window.",
       "Respect physical Esc aborts: if a call returns an Esc/abort error, stop immediately and check with the user before taking further desktop actions.",
     ],
     parameters: Type.Object({
@@ -388,9 +404,16 @@ const TOOLS = [
       settleMs: Type.Optional(
         Type.Integer({
           minimum: 0,
-          maximum: 2000,
+          maximum: 5000,
           description:
-            "Wait time in ms before capturing the post-action screenshot (default 200, max 2000; cancellable by Esc)",
+            "Maximum Smart Settle wait in ms before capturing the post-action screenshot (default 1200ms adaptive when SCStream is active, 200ms fallback sleep otherwise; 0 skips immediately; max 5000ms; cancellable by Esc)",
+        }),
+      ),
+      maxSettleMs: Type.Optional(
+        Type.Integer({
+          minimum: 0,
+          maximum: 5000,
+          description: "Alias for settleMs: maximum adaptive Smart Settle wait in ms (0..5000; cancellable by Esc)",
         }),
       ),
     }),

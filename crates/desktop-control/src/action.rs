@@ -513,6 +513,9 @@ pub struct ActionOutcome {
     pub action_kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hit_test: Option<HitTestResult>,
+    /// End-point hit-test for multi-point actions such as `drag`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_hit_test: Option<HitTestResult>,
 }
 
 /// Outcome of a completed action batch.
@@ -746,6 +749,7 @@ where
                     index,
                     action_kind: action.kind_name().to_string(),
                     hit_test: None,
+                    end_hit_test: None,
                 }
             }
             _ => {

@@ -3,16 +3,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use cypher_desktop_control::{
-    AccessPolicy, AxInspectOptions, BlockedReason, CancellationToken, DEFAULT_BLOCKED_BUNDLE_IDS,
-    DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard, HotkeySpec, HudState,
+    AccessPolicy, AppTargetQuery, AxInspectOptions, BlockedReason, CancellationToken,
+    DEFAULT_BLOCKED_APP_NAMES, DEFAULT_BLOCKED_BUNDLE_IDS, DesktopAction, DesktopBackend,
+    DesktopError, EscMonitorGuard, FRAME_SIGNATURE_LEN, FrameSignature, HotkeySpec, HudState,
     ImageFormat, KeyModifier, MAX_AX_DEPTH, MAX_AX_NODES, MAX_AX_REFS, MAX_AX_TEXT_CHARS,
     MAX_BATCH_ACTIONS, MAX_SCREENSHOT_DIMENSION, MAX_WAIT_MS, MockDesktopBackend, MockDisplay,
-    MouseButton, OverlayEffect, Rect, ScreenshotCoordinateSpace, ScreenshotRequest,
-    SystemSettingsPane, TccPermission, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode, UiRefEntry,
-    UiRefTable, UnsupportedDesktopBackend, WindowInfo, chunk_utf16_for_cgevent,
-    execute_action_batch, execute_action_batch_with_wait, is_default_blocked_bundle_id,
-    prune_and_cap_tree, validate_action, validate_batch,
+    MockInstalledApp, MouseButton, OverlayEffect, Point, Rect, ResolvedAppInfo,
+    ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotRequest, SystemSettingsPane,
+    TccPermission, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode, UiRefEntry, UiRefTable,
+    UnsupportedDesktopBackend, WindowInfo, annotate_screenshot_marker, chunk_utf16_for_cgevent,
+    execute_action_batch, execute_action_batch_with_wait, is_default_blocked_app_name,
+    is_default_blocked_bundle_id, normalize_app_name, prune_and_cap_tree, validate_action,
+    validate_batch,
 };
+use image::{ExtendedColorType, ImageEncoder as _, Rgb, RgbImage, Rgba, RgbaImage};
 
 fn make_window(
     window_id: u32,
@@ -1197,6 +1201,25 @@ fn unsupported_stub_returns_unsupported_for_all_operations() {
         stub.stop_capture_stream(),
         Err(DesktopError::Unsupported { .. })
     ));
+    assert_eq!(stub.latest_frame_signature().unwrap(), None);
+    assert_eq!(stub.app_identity_for_pid(1).unwrap(), None);
+    assert!(matches!(
+        stub.resolve_app(&AppTargetQuery {
+            app_name: Some("Safari".into()),
+            bundle_id: None,
+        }),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.open_app(
+            &AppTargetQuery {
+                app_name: Some("Safari".into()),
+                bundle_id: None,
+            },
+            &policy
+        ),
+        Err(DesktopError::Unsupported { .. })
+    ));
     stub.invalidate_refs();
 }
 
@@ -1278,6 +1301,19 @@ fn macos_native_backend_safe_non_interactive_smoke() {
     assert_backend(cypher_desktop_control::native_backend());
     assert_backend(MockDesktopBackend::new());
     let _boxed: Box<dyn DesktopBackend> = Box::new(cypher_desktop_control::native_backend());
+
+    // Frame signature probe returns None safely when stream is stopped.
+    assert_eq!(backend.latest_frame_signature().unwrap(), None);
+
+    // Self-PID lookup is non-crashing and pre-launch metadata resolution finds Finder without launching.
+    let _ = backend.app_identity_for_pid(std::process::id()).unwrap();
+    let finder = backend
+        .resolve_app(&AppTargetQuery {
+            app_name: Some("Finder".into()),
+            bundle_id: Some("com.apple.finder".into()),
+        })
+        .unwrap();
+    assert_eq!(finder.bundle_id.as_deref(), Some("com.apple.finder"));
 }
 
 #[test]
@@ -1468,4 +1504,346 @@ fn mock_overlay_effects_and_capture_stream_lifecycle() {
     backend.hide_overlay().unwrap();
     assert!(!backend.is_overlay_visible());
     assert!(backend.overlay_history().last().unwrap().is_none());
+}
+
+// ============================================================================
+// Computer Use v1.2a: Smart Settle Signatures, open_app & Click Visual Markers
+// ============================================================================
+
+#[test]
+fn frame_signature_diff_and_stability_thresholds_and_mock_queue() {
+    let base = FrameSignature::uniform(1, 100);
+    assert_eq!(base.luma.len(), FRAME_SIGNATURE_LEN);
+
+    // Identical or tiny caret-blink-level jitter stays stable and does not trigger change.
+    let caret_jitter = FrameSignature::with_block_override(2, 100, 42, 105);
+    assert!(!caret_jitter.has_meaningful_change(&base));
+    assert!(caret_jitter.is_stable_relative_to(&base));
+
+    // Localized UI button highlight in a single block triggers meaningful change.
+    let button_change = FrameSignature::with_block_override(3, 100, 42, 130);
+    assert!(button_change.has_meaningful_change(&base));
+    assert!(!button_change.is_stable_relative_to(&base));
+
+    // Global subtle shift >= 1.5 luma also triggers meaningful change.
+    let global_shift = FrameSignature::uniform(4, 103);
+    assert!(global_shift.has_meaningful_change(&base));
+
+    // Dimension mismatch always counts as changed and unstable.
+    let mismatch = FrameSignature {
+        sequence: 5,
+        display_id: None,
+        grid_width: 16,
+        grid_height: 9,
+        luma: vec![100; 144],
+    };
+    assert!(mismatch.has_meaningful_change(&base));
+    assert!(!mismatch.is_stable_relative_to(&base));
+
+    // MockDesktopBackend returns None when stream is inactive, then drains queue when active.
+    let policy = AccessPolicy::with_exclude_pid(1_000);
+    let backend = MockDesktopBackend::new();
+    backend.push_frame_signatures([base.clone(), button_change.clone()]);
+    assert_eq!(backend.latest_frame_signature().unwrap(), None);
+
+    backend.start_capture_stream(&policy).unwrap();
+    assert_eq!(backend.latest_frame_signature().unwrap(), Some(base));
+    assert_eq!(
+        backend.latest_frame_signature().unwrap(),
+        Some(button_change.clone())
+    );
+    // Steady state keeps returning last popped frame until new frames arrive.
+    assert_eq!(
+        backend.latest_frame_signature().unwrap(),
+        Some(button_change)
+    );
+    assert_eq!(backend.frame_signature_probe_count(), 3);
+}
+
+#[test]
+fn blocked_app_names_and_mock_open_app_lifecycle_and_delayed_window() {
+    assert!(!DEFAULT_BLOCKED_APP_NAMES.is_empty());
+    assert!(is_default_blocked_app_name("1Password"));
+    assert!(is_default_blocked_app_name("1password.app"));
+    assert!(is_default_blocked_app_name("  Keychain Access.APP "));
+    assert!(!is_default_blocked_app_name("Notes"));
+    assert_eq!(normalize_app_name("  Safari.app "), "Safari");
+
+    let self_pid = 1_000;
+    let policy = AccessPolicy::with_exclude_pid(self_pid)
+        .with_extra_blocked_bundle_ids(["com.example.Vault"]);
+    assert!(policy.is_blocked_app_name(Some("Bitwarden")));
+    assert!(policy.is_blocked_app_name(Some("com.example.Vault")));
+    assert!(matches!(
+        policy.check_app_target(Some(self_pid), Some("Any"), None),
+        Err(DesktopError::SelfBlocked { pid: 1_000 })
+    ));
+    assert!(matches!(
+        policy.check_app_target(None, Some("1Password"), None),
+        Err(DesktopError::AppBlocked { .. })
+    ));
+
+    let notes_win = make_window(
+        77,
+        3_001,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(100.0, 100.0, 600.0, 400.0),
+    );
+    let calc_win = make_window(
+        88,
+        3_002,
+        "Calculator",
+        Some("com.apple.calculator"),
+        Rect::new(200.0, 200.0, 320.0, 420.0),
+    );
+
+    let backend = MockDesktopBackend::new()
+        .with_windows(vec![notes_win.clone()])
+        .with_installed_apps(vec![
+            MockInstalledApp::new("Calculator", Some("com.apple.calculator".into()), 3_002)
+                .with_launch_window(calc_win.clone(), 2),
+        ]);
+    backend.set_app_identity_for_pid(
+        self_pid,
+        ResolvedAppInfo {
+            app_name: "Cypher".into(),
+            bundle_id: Some("ai.mvp-lab.cypher".into()),
+            bundle_path: Some("/Applications/Cypher.app".into()),
+            pid: Some(self_pid),
+            is_running: true,
+        },
+    );
+    assert_eq!(
+        backend
+            .app_identity_for_pid(self_pid)
+            .unwrap()
+            .unwrap()
+            .bundle_id
+            .as_deref(),
+        Some("ai.mvp-lab.cypher")
+    );
+
+    // Already running app activates with launched=false.
+    let res_notes = backend
+        .resolve_app(&AppTargetQuery {
+            app_name: Some("Notes.app".into()),
+            bundle_id: None,
+        })
+        .unwrap();
+    assert!(res_notes.is_running);
+    let open_notes = backend
+        .open_app(
+            &AppTargetQuery {
+                app_name: Some("Notes".into()),
+                bundle_id: None,
+            },
+            &policy,
+        )
+        .unwrap();
+    assert!(!open_notes.launched);
+    assert!(open_notes.activated);
+    assert_eq!(open_notes.pid, Some(3_001));
+
+    // Cold launch app resolves as not running, launches with launched=true, and spawns window after 2 polls.
+    let res_calc = backend
+        .resolve_app(&AppTargetQuery {
+            app_name: None,
+            bundle_id: Some("com.apple.calculator".into()),
+        })
+        .unwrap();
+    assert!(!res_calc.is_running);
+    let open_calc = backend
+        .open_app(
+            &AppTargetQuery {
+                app_name: None,
+                bundle_id: Some("com.apple.calculator".into()),
+            },
+            &policy,
+        )
+        .unwrap();
+    assert!(open_calc.launched);
+    assert!(open_calc.activated);
+    assert_eq!(open_calc.pid, Some(3_002));
+
+    // Poll 1 & 2: Calculator window not yet visible; Poll 3: appears focused at front.
+    assert!(
+        !backend
+            .list_windows(&policy)
+            .unwrap()
+            .iter()
+            .any(|w| w.window_id == 88)
+    );
+    assert!(
+        !backend
+            .list_windows(&policy)
+            .unwrap()
+            .iter()
+            .any(|w| w.window_id == 88)
+    );
+    let after_appear = backend.list_windows(&policy).unwrap();
+    assert_eq!(after_appear[0].window_id, 88);
+    assert!(after_appear[0].is_focused);
+}
+
+fn encode_solid_image(w: u32, h: u32, rgb: [u8; 3], format: ImageFormat) -> Vec<u8> {
+    let mut out = Vec::new();
+    match format {
+        ImageFormat::Png => {
+            let img = RgbaImage::from_pixel(w, h, Rgba([rgb[0], rgb[1], rgb[2], 255]));
+            let enc = image::codecs::png::PngEncoder::new(&mut out);
+            enc.write_image(img.as_raw(), w, h, ExtendedColorType::Rgba8)
+                .unwrap();
+        }
+        ImageFormat::Jpeg { quality } => {
+            let img = RgbImage::from_pixel(w, h, Rgb(rgb));
+            let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(
+                &mut out,
+                (quality * 100.0) as u8,
+            );
+            enc.encode(img.as_raw(), w, h, ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+    }
+    out
+}
+
+#[test]
+fn click_marker_annotates_png_and_jpeg_accurately_with_offset_and_downscale() {
+    // Secondary Retina display at negative X origin (-1440, 200), size 1440x900 @ 2x
+    // -> native 2880x1800 -> downscaled to 1280x800 (scale = 1280/1440 = 8/9 px/pt).
+    let space = ScreenshotCoordinateSpace::compute(
+        Rect::new(-1_440.0, 200.0, 1_440.0, 900.0),
+        2.0,
+        MAX_SCREENSHOT_DIMENSION,
+    )
+    .unwrap();
+    assert_eq!((space.image_width, space.image_height), (1_280, 800));
+
+    // Logical click at (-720, 650) = exact center -> pixel (640, 400).
+    let click_pt = Point::new(-720.0, 650.0);
+
+    // 1. Dark background PNG: verify coral crosshair, coral inner ring (~r=10), white outer halo (~r=12.2).
+    let dark_png = encode_solid_image(1_280, 800, [20, 24, 30], ImageFormat::Png);
+    let annotated_dark = annotate_screenshot_marker(
+        &dark_png,
+        ImageFormat::Png,
+        &space,
+        ScreenshotMarker::Click { point: click_pt },
+    )
+    .unwrap()
+    .expect("in-bounds click should annotate");
+
+    let decoded_dark = image::load_from_memory(&annotated_dark).unwrap().to_rgba8();
+    assert_eq!(decoded_dark.dimensions(), (1_280, 800));
+
+    let center_px = decoded_dark.get_pixel(640, 400);
+    assert!(
+        center_px[0] > 180 && center_px[0] > center_px[1] + 80,
+        "center crosshair must be coral-red, got {center_px:?}"
+    );
+    let inner_ring_px = decoded_dark.get_pixel(650, 400); // dx=+10
+    assert!(
+        inner_ring_px[0] > 180 && inner_ring_px[0] > inner_ring_px[1] + 80,
+        "inner ring at r=10 must be coral-red, got {inner_ring_px:?}"
+    );
+    let outer_halo_px = decoded_dark.get_pixel(653, 400); // dx=+13 (white halo outside coral)
+    assert!(
+        outer_halo_px[0] > 160 && outer_halo_px[1] > 160 && outer_halo_px[2] > 160,
+        "outer halo at r=13 on dark bg must be bright white, got {outer_halo_px:?}"
+    );
+    // Distant pixel stays completely untouched.
+    assert_eq!(decoded_dark.get_pixel(10, 10).0, [20, 24, 30, 255]);
+
+    // 2. Light background JPEG: verify coral ring remains crisp and red-dominant after JPEG encode.
+    let light_jpg = encode_solid_image(
+        1_280,
+        800,
+        [245, 245, 245],
+        ImageFormat::Jpeg { quality: 0.85 },
+    );
+    let annotated_light = annotate_screenshot_marker(
+        &light_jpg,
+        ImageFormat::Jpeg { quality: 0.85 },
+        &space,
+        ScreenshotMarker::Click { point: click_pt },
+    )
+    .unwrap()
+    .expect("in-bounds JPEG click should annotate");
+    assert!(annotated_light.starts_with(&[0xFF, 0xD8]));
+    let decoded_light = image::load_from_memory(&annotated_light)
+        .unwrap()
+        .to_rgba8();
+    let ring_light = decoded_light.get_pixel(650, 400);
+    assert!(
+        ring_light[0] > ring_light[1] + 70 && ring_light[0] > ring_light[2] + 70,
+        "inner coral ring on light JPEG bg must stand out in red, got {ring_light:?}"
+    );
+    let corner_light = decoded_light.get_pixel(10, 10);
+    assert!(corner_light[0] > 235 && corner_light[1] > 235 && corner_light[2] > 235);
+
+    // 3. Out-of-bounds click returns Ok(None) without re-encoding.
+    let oob = annotate_screenshot_marker(
+        &dark_png,
+        ImageFormat::Png,
+        &space,
+        ScreenshotMarker::Click {
+            point: Point::new(500.0, 650.0),
+        },
+    )
+    .unwrap();
+    assert!(oob.is_none());
+}
+
+#[test]
+fn drag_marker_draws_start_ring_line_and_end_reticle() {
+    // 1:1 logical=pixel window at origin (100, 50), size 300x200.
+    let space = ScreenshotCoordinateSpace::compute(
+        Rect::new(100.0, 50.0, 300.0, 200.0),
+        1.0,
+        MAX_SCREENSHOT_DIMENSION,
+    )
+    .unwrap();
+    let base_png = encode_solid_image(300, 200, [40, 44, 52], ImageFormat::Png);
+
+    // Drag from logical (150, 150) -> pixel (50, 100) to logical (310, 150) -> pixel (210, 100).
+    let annotated = annotate_screenshot_marker(
+        &base_png,
+        ImageFormat::Png,
+        &space,
+        ScreenshotMarker::Drag {
+            from: Point::new(150.0, 150.0),
+            to: Point::new(310.0, 150.0),
+        },
+    )
+    .unwrap()
+    .expect("drag inside bounds should annotate");
+
+    let decoded = image::load_from_memory(&annotated).unwrap().to_rgba8();
+    // Start point center (50, 100) is HOLLOW (stays dark background!), while ring at r=5 (55, 100) is coral.
+    assert_eq!(decoded.get_pixel(50, 100).0, [40, 44, 52, 255]);
+    let start_ring = decoded.get_pixel(55, 100);
+    assert!(
+        start_ring[0] > 180 && start_ring[0] > start_ring[1] + 70,
+        "drag start hollow ring must be coral-red, got {start_ring:?}"
+    );
+    // Connecting line midpoint (130, 100) is marked coral-red.
+    let line_mid = decoded.get_pixel(130, 100);
+    assert!(
+        line_mid[0] > 180 && line_mid[0] > line_mid[1] + 70,
+        "drag connecting line midpoint must be coral-red, got {line_mid:?}"
+    );
+    // End point center (210, 100) and target ring (220, 100) are coral-red.
+    let end_center = decoded.get_pixel(210, 100);
+    let end_ring = decoded.get_pixel(220, 100);
+    assert!(
+        end_center[0] > 180 && end_center[0] > end_center[1] + 70,
+        "drag end center crosshair must be coral-red, got {end_center:?}"
+    );
+    assert!(
+        end_ring[0] > 180 && end_ring[0] > end_ring[1] + 70,
+        "drag end target ring must be coral-red, got {end_ring:?}"
+    );
+    // Off-path pixel stays untouched.
+    assert_eq!(decoded.get_pixel(130, 40).0, [40, 44, 52, 255]);
 }
