@@ -69,8 +69,6 @@ pub(super) const CHIP_SURFACE_BG_ALPHA: f32 = SUMMARY_PILL_BG_ALPHA;
 pub(super) const TIMELINE_ROW_HOVER_ALPHA: f32 = 0.042;
 /// Quiet frameless surface that appears only when a tool row is expanded.
 pub(super) const TOOL_OPEN_SURFACE_ALPHA: f32 = 0.038;
-/// Subtle frameless danger wash on failed tool rows so errors stand out cleanly.
-pub(super) const TOOL_FAILED_SURFACE_ALPHA: f32 = 0.08;
 /// Frameless danger wash for `error_chip` (replaces the former 0.05 fill + 0.16 border).
 pub(super) const ERROR_CHIP_BG_ALPHA: f32 = 0.09;
 pub(super) const SUMMARY_ITEM_GAP: f32 = 5.0;

@@ -478,9 +478,8 @@ enum TimelineMetrics {
     /// Leading inset of depth-0 tool rows past the rail (4pt deeper than
     /// narrative thoughts so actions visually sit under their thought beat).
     static let toolLeading: CGFloat = 20
-    /// Subtle frameless surface alphas (surface only on expand or error).
+    /// Subtle frameless surface alpha (surface appears only when expanded).
     static let openSurfaceAlpha: Double = 0.038
-    static let failedSurfaceAlpha: Double = 0.08
 }
 
 /// Optional circular node anchored to the primary timeline rail.
@@ -1023,9 +1022,7 @@ struct ToolChipRow: View {
     private var detailFont: Font { tool.call.chipDetailIsCode ? Theme.mono(11) : Theme.sans(12) }
 
     private var cardBackground: Color {
-        if failed { return Theme.danger.opacity(TimelineMetrics.failedSurfaceAlpha) }
-        if open { return whiteAlpha(TimelineMetrics.openSurfaceAlpha) }
-        return .clear
+        open ? whiteAlpha(TimelineMetrics.openSurfaceAlpha) : .clear
     }
 
     private var expandableAccessibilityValue: String {

@@ -967,9 +967,9 @@ impl Transcript {
         let open = paint.open;
         let dfold = paint.fold;
         // Expandable tool row: transparent at rest, gaining a quiet frameless
-        // surface only when expanded (or a subtle danger wash on failure). The
-        // timeline gutter stretches with the row, so an open detail never
-        // breaks the vertical rail.
+        // surface only when expanded (failures stay transparent at rest and
+        // signal via red text/icon ink). The timeline gutter stretches with
+        // the row, so an open detail never breaks the vertical rail.
         //
         // The card's height is EXPLICIT, matching the group's analytic height
         // and driving the open/close tween.
@@ -984,7 +984,6 @@ impl Transcript {
                 .toggled_at
                 .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
         let surface_open = open || animating;
-        let failed = tool.is_error && !held(tool);
         let running = ToolStatus::of(tool) == ToolStatus::Running;
         let toggle_key = key.clone();
         let group_key = row_id.clone();
@@ -999,9 +998,7 @@ impl Transcript {
             .flex_col()
             .overflow_hidden()
             .rounded(px(if surface_open { 8.0 } else { 7.0 }));
-        if failed {
-            card = card.bg(theme.danger.opacity(TOOL_FAILED_SURFACE_ALPHA));
-        } else if surface_open {
+        if surface_open {
             card = card.bg(theme.text.opacity(TOOL_OPEN_SURFACE_ALPHA));
         }
         card = card.child(

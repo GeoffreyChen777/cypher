@@ -2123,7 +2123,7 @@ pub(super) fn chip_header(
 }
 
 /// A plain (non-expandable) tool row: timeline gutter + transparent compact row
-/// (taking a quiet danger wash only if the call failed).
+/// (failures signal via red text/icon ink rather than a background wash).
 pub(super) fn tool_chip(
     tool: &ToolItem,
     badge_id: SharedString,
@@ -2131,7 +2131,6 @@ pub(super) fn tool_chip(
     theme: &Theme,
     view: EntityId,
 ) -> AnyElement {
-    let failed = tool.is_error && !held(tool);
     let running = ToolStatus::of(tool) == ToolStatus::Running;
     let card = div()
         .ml(px(10.0))
@@ -2140,9 +2139,6 @@ pub(super) fn tool_chip(
         .flex_1()
         .overflow_hidden()
         .rounded(px(7.0))
-        .when(failed, |el| {
-            el.bg(theme.danger.opacity(TOOL_FAILED_SURFACE_ALPHA))
-        })
         .child(chip_header_row(
             tool, badge_id, thumb, None, None, theme, view,
         ));
