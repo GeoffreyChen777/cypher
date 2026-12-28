@@ -395,6 +395,8 @@ pub enum SettingsSection {
     Mcp,
     /// What agents on the device may touch (the Runtime's permission extension).
     Permissions,
+    /// Local macOS desktop observation and control (`docs/design/computer-use.md`).
+    ComputerUse,
     /// The `agents/*.md` profiles a chat can spawn as children.
     Subagents,
     /// The device's GitHub sign-in (`#` issue references).
@@ -408,13 +410,14 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const DEVICE_SETTINGS: [Self; 7] = [
+    pub const DEVICE_SETTINGS: [Self; 8] = [
         Self::Harnesses,
         Self::Providers,
         Self::Subagents,
         Self::Commands,
         Self::Mcp,
         Self::Permissions,
+        Self::ComputerUse,
         Self::Github,
     ];
     pub const CLIENT_SETTINGS: [Self; 3] = [Self::Appearance, Self::Notifications, Self::Shortcuts];
@@ -433,7 +436,7 @@ impl SettingsSection {
     ];
 
     #[cfg(test)]
-    pub const ALL: [SettingsSection; 14] = [
+    pub const ALL: [SettingsSection; 15] = [
         SettingsSection::Devices,
         SettingsSection::Encryption,
         SettingsSection::Harnesses,
@@ -442,6 +445,7 @@ impl SettingsSection {
         SettingsSection::Commands,
         SettingsSection::Mcp,
         SettingsSection::Permissions,
+        SettingsSection::ComputerUse,
         SettingsSection::Github,
         SettingsSection::Appearance,
         SettingsSection::Notifications,
@@ -462,6 +466,7 @@ impl SettingsSection {
             SettingsSection::Commands => "Commands",
             SettingsSection::Mcp => "MCP",
             SettingsSection::Permissions => "Permissions",
+            SettingsSection::ComputerUse => "Computer Use",
             SettingsSection::Subagents => "Subagents",
             SettingsSection::Github => "GitHub",
             SettingsSection::Appearance => "Appearance",
@@ -1175,6 +1180,7 @@ struct SettingsPages {
     commands_sub: Option<Subscription>,
     mcp: Option<Entity<McpPage>>,
     permissions: Option<Entity<crate::settings::permissions::PermissionsPage>>,
+    computer_use: Option<Entity<crate::settings::computer_use::ComputerUsePage>>,
     subagents: Option<Entity<SubagentsPage>>,
     github: Option<Entity<crate::settings::github::GithubPage>>,
     memory: Option<Entity<crate::settings::memory::MemorySettingsPage>>,
@@ -1466,6 +1472,9 @@ pub struct Shell {
     whats_new: whats_new::WhatsNewUi,
     /// Scratch-folder removal after a quick chat was deleted (host RPC).
     scratch_cleanup_task: Option<Task<()>>,
+    /// In-flight `StopDesktopControl` invoked from the desktop status chrome.
+    desktop_stop_busy: bool,
+    desktop_stop_task: Option<Task<()>>,
     /// Sidebar scroll, notice strip, resort glide and disclosure state.
     sidebar: SidebarUi,
     /// The sidebar column's content as a cached view (see [`sidebar_pane`]).
@@ -1705,6 +1714,7 @@ impl Shell {
                 commands_sub: None,
                 mcp: None,
                 permissions: None,
+                computer_use: None,
                 subagents: None,
                 github: None,
                 memory: None,
@@ -1734,6 +1744,8 @@ impl Shell {
                 install: cypher_update::detect_install(),
             },
             scratch_cleanup_task: None,
+            desktop_stop_busy: false,
+            desktop_stop_task: None,
             sidebar: SidebarUi {
                 scroll: gpui::ScrollHandle::new(),
                 notice: None,
@@ -1864,14 +1876,43 @@ impl Shell {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |shell: &mut Shell, cx| {
                     // Any visible tile's session counts.
-                    let live = {
+                    let (live, poll_computer_use) = {
                         let s = shell.state.read(cx);
                         let now = Utc::now();
-                        shell
+                        let live = shell
                             .shown_chats()
                             .iter()
-                            .any(|id| s.indicator_for(id, now) != Indicator::None)
+                            .any(|id| s.indicator_for(id, now) != Indicator::None);
+                        let any_local_running = s.sessions.iter().any(|session| {
+                            matches!(
+                                session.status,
+                                cypher_proto::SessionStatus::Working
+                                    | cypher_proto::SessionStatus::AwaitingInput
+                            ) && s.local_device_id.as_deref() == Some(session.device_id.as_str())
+                        });
+                        let computer_use_watchable = match s.computer_use.as_ref() {
+                            Some(status) => {
+                                status.active_lock.is_some()
+                                    || (status.eligible && any_local_running)
+                            }
+                            None => any_local_running,
+                        };
+                        let in_computer_use_settings =
+                            shell.route == Route::Settings(SettingsSection::ComputerUse);
+                        (
+                            live,
+                            computer_use_watchable
+                                || (in_computer_use_settings
+                                    && s.computer_use.as_ref().is_some_and(|st| {
+                                        st.platform_supported && st.desktop_host_active
+                                    })),
+                        )
                     };
+                    if poll_computer_use {
+                        shell
+                            .state
+                            .update(cx, |state, cx| state.refresh_computer_use(cx));
+                    }
                     if live
                         || shell
                             .attention
@@ -1905,6 +1946,7 @@ impl Shell {
             Some("settings/commands") => Route::Settings(SettingsSection::Commands),
             Some("settings/mcp") => Route::Settings(SettingsSection::Mcp),
             Some("settings/permissions") => Route::Settings(SettingsSection::Permissions),
+            Some("settings/computer-use") => Route::Settings(SettingsSection::ComputerUse),
             Some("settings/subagents") => Route::Settings(SettingsSection::Subagents),
             Some("settings/github") => Route::Settings(SettingsSection::Github),
             Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),

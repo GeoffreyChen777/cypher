@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use cypher_engine::rpc::AuthRpc;
-use cypher_engine::{Engine, EngineConfig, EngineRuntime, InstanceLock};
+use cypher_engine::{DesktopHostConfig, Engine, EngineConfig, EngineRuntime, InstanceLock};
 use cypher_proto::{EngineInfo, HarnessId};
 use cypher_rpc::{RpcClient, RpcError, RpcReply, RpcService, memory_client, methods};
 
@@ -335,7 +335,15 @@ impl EngineHandle {
                 }
             };
 
-            match Engine::assemble_runtime_with_lock(&engine_config, auth, profile, lock).await {
+            match Engine::assemble_runtime_with_desktop(
+                &engine_config,
+                auth,
+                profile,
+                Some(lock),
+                DesktopHostConfig::local_desktop(),
+            )
+            .await
+            {
                 Ok(engine_runtime) => {
                     let service: Arc<dyn RpcService> = engine_runtime.core().rpc_service();
                     *runtime_for_boot.lock().await = Some(engine_runtime);

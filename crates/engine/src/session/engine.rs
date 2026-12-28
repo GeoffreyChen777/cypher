@@ -935,10 +935,9 @@ impl SessionsEngine {
 
     /// Whether a turn for `chat_id` with `remote_origin` should receive Computer Use
     /// desktop tools (used to retire parked runs when eligibility changes).
+    /// Pure read-only check so it never consumes one-shot child channel state.
     pub(crate) fn wants_desktop_control(&self, chat_id: &str, remote_origin: bool) -> bool {
-        self.inner
-            .host_context_for(chat_id, remote_origin)
-            .desktop_control_enabled()
+        self.inner.is_desktop_eligible_chat(chat_id, remote_origin)
     }
 
     /// Emit an interactive `InputRequested` prompt on `chat_id`'s live run and await
@@ -3221,6 +3220,40 @@ impl Inner {
 
     fn workspace(&self) -> Option<crate::host::workspace_host::WorkspaceHost> {
         self.doc_host().and_then(|host| host.workspace().cloned())
+    }
+
+    /// Pure read-only eligibility check for Computer Use desktop tools on
+    /// `chat_id` (mirrors [`Self::host_context_for`] without consuming
+    /// one-shot state such as [`Self::child_channels`]).
+    fn is_desktop_eligible_chat(&self, chat_id: &str, remote_origin: bool) -> bool {
+        if !self.is_desktop_active()
+            || remote_origin
+            || self.is_ephemeral(chat_id)
+            || self.is_unattended(chat_id)
+        {
+            return false;
+        }
+        let Some(ws) = self.workspace() else {
+            return false;
+        };
+        let Ok(Some(chat)) = ws.chat(chat_id) else {
+            return false;
+        };
+        if chat.device_id != self.device_id
+            || chat.bot.is_some()
+            || chat.child.is_some()
+            || chat.memory.is_some()
+            || chat.started_by.is_some()
+        {
+            return false;
+        }
+        if self.topics.get().and_then(|t| t.pass_env(&chat)).is_some()
+            || self.memory.get().and_then(|m| m.run_env(chat_id)).is_some()
+            || crate::bots::profile::bot_env(&ws, &chat).is_some()
+        {
+            return false;
+        }
+        true
     }
 
     /// Host-side run context for one chat: its identity plus the run profile

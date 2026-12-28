@@ -409,6 +409,7 @@ impl Shell {
             SettingsSection::Commands => icons::COMMAND,
             SettingsSection::Mcp => icons::GLOBAL,
             SettingsSection::Permissions => icons::SHIELD_CHECK,
+            SettingsSection::ComputerUse => icons::WINDOW_FRAME,
             SettingsSection::Subagents => icons::CHECKLIST,
             SettingsSection::Github => icons::GITHUB_MARK,
             SettingsSection::Appearance => icons::TUNING,
@@ -1913,7 +1914,10 @@ impl Shell {
             // Reduce Motion is changed in System Settings, so coming back
             // is when it may have moved.
             crate::kit::motion::sync_system_reduce_motion(cx);
-            self.state.update(cx, |s, cx| s.probe_sync(cx));
+            self.state.update(cx, |s, cx| {
+                s.probe_sync(cx);
+                s.refresh_computer_use(cx);
+            });
             // Platforms release independently, so the build you want
             // may have shipped while you were away. The engine rate
             // limits this, so the rising edge is safe to forward every
@@ -1962,6 +1966,128 @@ impl Shell {
         }
     }
 
+    /// Visible desktop status chrome while a local session holds desktop
+    /// control (`StopDesktopControl`), complementing the floating AppKit HUD
+    /// pill and physical `Esc`. Suppressed on `Settings → Computer Use` where
+    /// the page already renders the same lock card (each fact shown once).
+    fn render_desktop_control_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.route == Route::Settings(SettingsSection::ComputerUse) {
+            return None;
+        }
+        let holder = self
+            .state
+            .read(cx)
+            .computer_use
+            .as_ref()
+            .and_then(|status| status.active_lock.as_ref())?
+            .clone();
+        let theme = Theme::of(cx).clone();
+        let holder_label = crate::settings::computer_use::lock_holder_label(&holder);
+        let stopping = self.desktop_stop_busy;
+        let stop_button = div()
+            .id("desktop-control-status-stop")
+            .debug_selector(|| "desktop-control-status-stop".into())
+            .flex_none()
+            .rounded(px(6.0))
+            .px(px(10.0))
+            .py(px(4.0))
+            .bg(theme.solid)
+            .text_color(theme.on_solid)
+            .text_size(px(11.5))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .opacity(if stopping { 0.5 } else { 1.0 })
+            .when(!stopping, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .on_click(cx.listener(|this, _, _, cx| this.stop_desktop_control(cx)))
+            })
+            .child(SharedString::from(if stopping {
+                "Stopping…"
+            } else {
+                "Stop"
+            }));
+
+        Some(
+            div()
+                .id("desktop-control-status-bar")
+                .debug_selector(|| "desktop-control-status-bar".into())
+                .flex_none()
+                .ml(px(self.workspace_left_inset()))
+                .mr(px(PANEL_EDGE_INSET))
+                .mb(px(PANEL_EDGE_INSET))
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.card_glass_bg())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    icon(icons::MONITOR)
+                        .size(px(14.0))
+                        .text_color(theme.text_muted),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(SharedString::from("Desktop control active")),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from("·")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child(SharedString::from(holder_label)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.5))
+                        .text_color(theme.text_faint)
+                        .child(SharedString::from("Esc to abort")),
+                )
+                .child(stop_button)
+                .into_any_element(),
+        )
+    }
+
+    fn stop_desktop_control(&mut self, cx: &mut Context<Self>) {
+        if self.desktop_stop_busy {
+            return;
+        }
+        self.desktop_stop_busy = true;
+        let task = self
+            .state
+            .update(cx, |state, cx| state.stop_desktop_control(None, cx));
+        self.desktop_stop_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.desktop_stop_busy = false;
+                if let Err(err) = result {
+                    shell.sidebar.notice =
+                        Some(format!("Couldn't stop desktop control: {err}").into());
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// The Ready page: sidebar | workspace (or settings), the titlebar over
     /// it, and the overlays, as one keyed entrance.
     fn render_ready_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1979,6 +2105,18 @@ impl Shell {
             Route::Chat if self.botboard() => self.render_botboard(window, cx),
             Route::Chat => self.render_workspace(window, cx),
             Route::Settings(section) => self.render_settings_main(section, cx),
+        };
+        let main_column: AnyElement = match self.render_desktop_control_bar(cx) {
+            Some(bar) => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(main)
+                .child(bar)
+                .into_any_element(),
+            None => main,
         };
         let overlays = self.render_overlays(window.viewport_size(), window, cx);
         // The whole app page is one keyed `animate-in` entrance (zeron
@@ -2015,7 +2153,7 @@ impl Shell {
                     .flex_row()
                     .child(sidebar)
                     .child(sidebar_seam)
-                    .child(main),
+                    .child(main_column),
             )
             .child(div().absolute().top_0().left_0().right_0().child(title_bar))
             .child(self.render_titlebar_cluster(cx))

@@ -671,6 +671,19 @@ pub(super) fn tool_fingerprint(tools: &[ToolItem], auto_open: bool) -> u64 {
                     acc.extend_from_slice(&stat.deletions.to_le_bytes());
                 }
             }
+            Some(ToolDetail::DesktopScreenshot {
+                screenshot_path,
+                summary_lines,
+            }) => {
+                acc.push(4);
+                if let Some(path) = screenshot_path {
+                    acc.extend_from_slice(path.as_bytes());
+                }
+                acc.extend_from_slice(&(summary_lines.len() as u32).to_le_bytes());
+                for line in summary_lines {
+                    acc.extend_from_slice(line.as_bytes());
+                }
+            }
         }
         // The invocation block is pure over `call`, which the one-line hash
         // above only covers by length — hash its bytes so an in-place call
@@ -1334,8 +1347,14 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
                     )
                 ),
             resolved: *resolved,
-            detail: tool_detail(output.as_deref(), diff.as_ref(), diff_stats.as_deref())
-                .map(Arc::new),
+            detail: tool_detail_for_call(
+                call,
+                *is_error,
+                output.as_deref(),
+                diff.as_ref(),
+                diff_stats.as_deref(),
+            )
+            .map(Arc::new),
             invocation: call_block(call).map(Arc::new),
             output_ref: output_ref.clone().map(SharedString::from),
             output_bytes: *output_bytes,

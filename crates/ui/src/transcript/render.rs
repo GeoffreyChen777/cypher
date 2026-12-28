@@ -501,14 +501,15 @@ impl Transcript {
     }
 
     /// Available content-column width (logical px) for single-line summary
-    /// header overflow folding.
-    fn summary_column_width(&self, wide: bool) -> f32 {
+    /// header overflow folding. Never borrows `self.list` (this runs inside
+    /// `list`'s `render_row` callback while `ListState` is mutably borrowed).
+    fn summary_column_width(&self, wide: bool, window: &Window) -> f32 {
         let pane_w = self
             .viewport_size
             .map(|(w, _)| w)
             .filter(|w| *w > 0.0)
             .or_else(|| {
-                let w = f32::from(self.list.viewport_bounds().size.width);
+                let w = f32::from(window.viewport_size().width);
                 (w > 0.0).then_some(w)
             });
         let Some(pane_w) = pane_w else {
@@ -629,7 +630,7 @@ impl Transcript {
                     auto_open: *auto_open,
                     nested: *nested,
                     skip: *skip,
-                    column_width: self.summary_column_width(wide),
+                    column_width: self.summary_column_width(wide, window),
                 },
                 theme,
                 cx,
@@ -646,7 +647,7 @@ impl Transcript {
                     open,
                     summary.clone(),
                     items,
-                    self.summary_column_width(wide),
+                    self.summary_column_width(wide, window),
                     theme,
                     cx,
                 )
@@ -1712,6 +1713,22 @@ pub(super) fn detail_body(
                         .child(SharedString::from(format!("… {truncated_by} more lines"))),
                 )
             })
+            .into_any_element(),
+        ToolDetail::DesktopScreenshot { summary_lines, .. } => body
+            .py(px(6.0))
+            .mono(theme)
+            .text_size(px(11.0))
+            .children(summary_lines.iter().map(|line| {
+                div()
+                    .h(px(OUTPUT_LINE_HEIGHT))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .flex()
+                    .items_center()
+                    .text_color(theme.text_muted)
+                    .child(div().w_full().min_w_0().truncate().child(line.clone()))
+            }))
             .into_any_element(),
     }
 }

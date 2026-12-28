@@ -2994,3 +2994,71 @@ fn notice_shows_while_live_until_dismissed_and_a_newer_one_shows_again() {
     );
     assert!(state.shown_notice("other", later).is_none());
 }
+
+#[tokio::test]
+async fn bootstrap_embeds_local_desktop_host_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let handle = EngineHandle::bootstrap(EngineBootConfig {
+        data_dir: dir.path().to_path_buf(),
+        ipc_socket: cypher_env::ipc_socket(dir.path()).unwrap(),
+        edge_url: "http://127.0.0.1:1".into(),
+        edge_token: None,
+        org_id: None,
+        workos_client_id: None,
+        default_harness: HarnessId::Mock,
+    })
+    .await
+    .unwrap();
+    assert_eq!(handle.mode(), EngineMode::InProcess);
+
+    let status = handle
+        .client()
+        .get_computer_use_status()
+        .await
+        .expect("embedded engine serves GetComputerUseStatus");
+    assert!(
+        status.desktop_host_active,
+        "Cypher.app embedded Engine must pass DesktopHostConfig::local_desktop()"
+    );
+    assert!(
+        !status.enabled,
+        "Computer Use must default to off on a fresh data directory"
+    );
+    assert_eq!(status.platform_supported, cfg!(target_os = "macos"));
+
+    let mut state = AppState::new();
+    state.engine_data_dir = Some(dir.path().to_path_buf());
+    assert_eq!(
+        state.desktop_scratch_root(),
+        Some(dir.path().join("desktop-scratch"))
+    );
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn headless_assembly_keeps_desktop_host_inactive() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine_config = cypher_engine::EngineConfig {
+        data_dir: dir.path().to_path_buf(),
+        ipc_socket: cypher_env::ipc_socket(dir.path()).unwrap(),
+        edge_url: "http://127.0.0.1:1".into(),
+        edge_token: None,
+        org_id: None,
+        workos_client_id: None,
+        default_harness: HarnessId::Mock,
+    };
+    let auth = cypher_engine::Engine::build_auth(&engine_config).await;
+    let profile = cypher_engine::EngineProfile::local(dir.path()).unwrap();
+    let runtime = cypher_engine::Engine::assemble_runtime(&engine_config, auth, profile)
+        .await
+        .expect("headless engine runtime assembles");
+    let status = runtime.core().desktop.status();
+    assert!(
+        !status.desktop_host_active,
+        "headless Engine assembly must keep DesktopHostConfig::headless()"
+    );
+    assert!(!status.eligible);
+    assert!(!status.ready);
+    runtime.core().shutdown().await;
+}

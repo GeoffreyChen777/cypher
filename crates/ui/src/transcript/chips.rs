@@ -179,11 +179,39 @@ pub fn chips_height(count: usize) -> f32 {
     CHIPS_TOP_PAD + count as f32 * CHIP_HEIGHT + (count as f32 - 1.0) * CHIP_GAP
 }
 
-/// Analytic height an open detail adds to its chip's card (separator + body)
-/// — output blocks by line count, diff blocks via the changes pane's own
-/// [`crate::changes::body_height`]. The chip's own [`CHIP_HEIGHT`] is already
-/// counted by [`chips_height`].
-pub fn detail_height(detail: &ToolDetail) -> f32 {
+/// Height of the frameless local screenshot preview inside an expanded
+/// `desktop_screenshot` chip (click to enlarge in the full-size lightbox).
+pub const DESKTOP_SCREENSHOT_PREVIEW_HEIGHT: f32 = 132.0;
+/// Compact neutral fallback/loading row height when the local screenshot
+/// scratch file is missing, expired, or from another device.
+pub const DESKTOP_SCREENSHOT_FALLBACK_HEIGHT: f32 = 22.0;
+/// Vertical gap between the screenshot preview/fallback row and its metadata
+/// summary lines.
+pub const DESKTOP_SCREENSHOT_SECTION_GAP: f32 = 8.0;
+/// Vertical padding around an expanded `desktop_screenshot` body (`py(10) × 2`).
+pub const DESKTOP_SCREENSHOT_BODY_PAD: f32 = 20.0;
+
+/// Analytic height of an expanded `desktop_screenshot` chip detail.
+pub fn desktop_screenshot_detail_height(preview_ready: bool, summary_lines: usize) -> f32 {
+    let preview_h = if preview_ready {
+        DESKTOP_SCREENSHOT_PREVIEW_HEIGHT
+    } else {
+        DESKTOP_SCREENSHOT_FALLBACK_HEIGHT
+    };
+    let meta_h = if summary_lines > 0 {
+        DESKTOP_SCREENSHOT_SECTION_GAP + summary_lines as f32 * OUTPUT_LINE_HEIGHT
+    } else {
+        0.0
+    };
+    DETAIL_SEPARATOR + DESKTOP_SCREENSHOT_BODY_PAD + preview_h + meta_h
+}
+
+/// Analytic height an open detail adds to its chip's card (separator + body),
+/// accounting for whether a `desktop_screenshot`'s local thumbnail is loaded.
+pub fn chip_detail_height(detail: &ToolDetail, desktop_preview_ready: bool) -> f32 {
+    if let ToolDetail::DesktopScreenshot { summary_lines, .. } = detail {
+        return desktop_screenshot_detail_height(desktop_preview_ready, summary_lines.len());
+    }
     let body = match detail {
         ToolDetail::Output {
             lines,
@@ -194,8 +222,17 @@ pub fn detail_height(detail: &ToolDetail) -> f32 {
         }
         ToolDetail::Diff { file, .. } => crate::changes::body_height(file),
         ToolDetail::Stats { stats } => stats.len() as f32 * OUTPUT_LINE_HEIGHT + OUTPUT_BODY_PAD,
+        ToolDetail::DesktopScreenshot { .. } => unreachable!(),
     };
     DETAIL_SEPARATOR + body
+}
+
+/// Analytic height an open detail adds to its chip's card (separator + body)
+/// — output blocks by line count, diff blocks via the changes pane's own
+/// [`crate::changes::body_height`]. The chip's own [`CHIP_HEIGHT`] is already
+/// counted by [`chips_height`].
+pub fn detail_height(detail: &ToolDetail) -> f32 {
+    chip_detail_height(detail, false)
 }
 
 /// Height of the "Show full output/diff" affordance row appended below an
