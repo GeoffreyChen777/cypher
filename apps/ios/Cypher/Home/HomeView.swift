@@ -96,12 +96,6 @@ struct HomeView: View {
         }
     }
 
-    /// The live chat currently shown on screen (follows parallel-topic switches
-    /// inside an open workspace as well as stack pushes/pops).
-    private var activeViewedChat: String? {
-        viewedChat(path.last)
-    }
-
     private var botsKey: String {
         model.bots.map(\.id).joined(separator: "|")
     }
@@ -185,7 +179,14 @@ struct HomeView: View {
             }
             .allowsHitTesting(false)
             ShellInspectorSyncBridge(shell: shell, inspector: inspector)
+            ActiveViewedChatBridge(activeRoute: path.last)
+            WorkspaceTopicPreloadBridge(botId: preloadWorkspaceId)
         }
+    }
+
+    private var preloadWorkspaceId: String? {
+        if case .bot(let id) = path.last { return id }
+        return isTablet && mode == .workspaces ? activeWorkspace?.id : nil
     }
 
     private func compactLayout(occlusionInsets: OcclusionInsets) -> some View {
@@ -612,11 +613,6 @@ struct HomeView: View {
                     lastSessionRoute = route.first
                 default:
                     break
-                }
-            }
-            .onChange(of: activeViewedChat) { _, chatId in
-                if model.notifications.currentChat != chatId {
-                    model.notifications.viewing(chatId)
                 }
             }
             // Each list starts from its own top, unsearched; entering Workspace
@@ -1392,6 +1388,59 @@ struct HomeView: View {
                 .listRowBackground(Color.clear)
             }
         }
+    }
+}
+
+/// Zero-UI observer bridge that warms up to `openTopicsSoftCap` open parallel
+/// topics (snapshot-only, zero extra ChatRoom sockets) for the active workspace
+/// without subscribing `HomeView.body` to `botRecords.segments` changes or
+/// `focusedTopicChatByBot`.
+private struct WorkspaceTopicPreloadBridge: View {
+    @Environment(AppModel.self) private var model
+    let botId: String?
+
+    private var preloadKey: String {
+        guard let botId else { return "" }
+        let openIds = model.data?.allOpenTopics(of: botId).map(\.chatId).sorted() ?? []
+        return "\(botId)|\(openIds.joined(separator: ","))"
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .task(id: preloadKey) {
+                if let botId {
+                    model.preloadWorkspaceOpenTopics(botId: botId)
+                } else {
+                    model.activeWorkspaceId = nil
+                }
+            }
+    }
+}
+
+/// Zero-UI observer bridge that keeps `NotificationController.currentChat`
+/// synchronized with parallel-topic focus changes without subscribing
+/// `HomeView.body` to `model.focusedTopicChatByBot`.
+struct ActiveViewedChatBridge: View {
+    @Environment(AppModel.self) private var model
+    let activeRoute: Route?
+
+    private var activeViewedChat: String? {
+        switch activeRoute {
+        case .chat(let id): id
+        case .bot(let id): model.bot(id: id).map { model.focusedTopicChatId(for: $0) }
+        default: nil
+        }
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: activeViewedChat, initial: true) { _, chatId in
+                if model.notifications.currentChat != chatId {
+                    model.notifications.viewing(chatId)
+                }
+            }
     }
 }
 

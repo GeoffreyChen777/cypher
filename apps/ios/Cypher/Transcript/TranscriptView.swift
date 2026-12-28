@@ -29,7 +29,9 @@ struct TranscriptView: View {
         // time"). Every new view identity now earns its reveal through
         // settleToBottom, which converges on the MEASURED pin error and is
         // ~1 frame for content that lays out where the anchor put it.
-        _hydrated = State(initialValue: !store.entries.isEmpty || !store.pendingSends.isEmpty)
+        let warm = !store.entries.isEmpty || !store.pendingSends.isEmpty
+        _hydrated = State(initialValue: warm)
+        _showSkeleton = State(initialValue: !warm)
     }
 
     nonisolated static let gapTurn: CGFloat = 14
@@ -60,6 +62,10 @@ struct TranscriptView: View {
     @State private var hydrated = false
     /// Gates the reveal: false until the transcript has landed at the bottom.
     @State private var settled = false
+    /// Delays showing `TranscriptSkeleton` on already-warm transcripts so fast
+    /// 1-frame topic switches reveal cleanly with zero skeleton flash.
+    @State private var showSkeleton = false
+    @State private var skeletonDelayTask: Task<Void, Never>?
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var hydrationTask: Task<Void, Never>?
     @State private var widthReflowTask: Task<Void, Never>?
@@ -116,9 +122,26 @@ struct TranscriptView: View {
                             .onDisappear { [scroll] in scroll.loaderMaxY = nil }
                     }
                     // Scrolling up from the current topic's first message
-                    // reaches the newest earlier topic's card.
+                    // reaches the newest earlier topic's card. Flattened
+                    // directly into the LazyVStack (matching desktop's
+                    // virtualized rows) so archived cards materialize only as
+                    // they enter the viewport.
                     if floor == 0, !store.hasEarlier, let topicLead, !topicLead.items.isEmpty {
-                        TopicLeadView(lead: topicLead)
+                        let firstLeadId = topicLead.items.first?.id
+                        let lastLeadId = topicLead.items.last?.id
+                        ForEach(topicLead.items) { item in
+                            Group {
+                                switch item {
+                                case .card(let card):
+                                    TopicCardView(card: card, lead: topicLead)
+                                case .divider(let divider):
+                                    TopicDividerView(divider: divider, lead: topicLead)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, item.id == firstLeadId ? 12 : 10)
+                            .padding(.bottom, item.id == lastLeadId ? 4 : 0)
+                        }
                     }
                     let lastEntryId = allRows.last?.entryId
                     let lastRowId = rows.last?.id
@@ -158,10 +181,13 @@ struct TranscriptView: View {
             .onGeometryChange(for: CGFloat.self) {
                 $0.frame(in: .global).maxY
             } action: { [scroll] _, new in
-                if scroll.updateViewportBottom(new), scroll.insetTopGlobalY <= 0,
-                    scroll.pinned, !scroll.userScrolling
-                {
-                    queuePinCorrection()
+                if scroll.updateViewportBottom(new) {
+                    if padFrame != nil, scroll.pinBoundaryGlobalY > 0 {
+                        scroll.padSignal.notify()
+                    }
+                    if scroll.insetTopGlobalY <= 0, scroll.pinned, !scroll.userScrolling {
+                        queuePinCorrection()
+                    }
                 }
             }
             .accessibilityIdentifier("chat-transcript")
@@ -207,12 +233,12 @@ struct TranscriptView: View {
             // settle it WAS multiple seconds of void).
             .overlay {
                 ZStack {
-                    if !settled {
+                    if !settled && showSkeleton {
                         TranscriptSkeleton()
                             .background(Theme.bg)
                     }
                 }
-                .motionAnimation(Motion.fadeQuick, value: settled)
+                .motionAnimation(Motion.fadeQuick, value: !settled && showSkeleton)
             }
             .background(Theme.bg)
             .task {
@@ -306,7 +332,9 @@ struct TranscriptView: View {
                 geo.contentOffset.y + geo.contentInsets.top
             } action: { [scroll, ambientScroll] _, new in
                 scroll.scrollY = new
-                ambientScroll?.update(scrollY: new)
+                if settled {
+                    ambientScroll?.update(scrollY: new)
+                }
                 scroll.motion.geometryChanged(now: Date().timeIntervalSinceReferenceDate)
                 if scroll.revealAnchorId != nil { queueRevealSettle() }
                 if new < scroll.viewportHeight * Self.earlierPrefetchViewports { pageEarlier() }
@@ -519,6 +547,8 @@ struct TranscriptView: View {
             .onDisappear {
                 hydrationTask?.cancel()
                 hydrationTask = nil
+                skeletonDelayTask?.cancel()
+                skeletonDelayTask = nil
                 cancelWidthReflow()
                 scroll.correctionGeneration &+= 1
                 scroll.correctionScheduled = false
@@ -526,6 +556,7 @@ struct TranscriptView: View {
                 scroll.pinCorrectionForce = false
                 scroll.pinGuard.reset()
                 scroll.requestCorrection = {}
+                scroll.padSignal.notify()
             }
         }
     }
@@ -542,6 +573,9 @@ struct TranscriptView: View {
             } action: { [scroll, padOwner] new in
                 scroll.padGlobalMaxY = new
                 scroll.padOwner = padOwner
+                if new > 0, scroll.pinBoundaryGlobalY > 0 {
+                    scroll.padSignal.notify()
+                }
                 queuePinCorrection()
             }
             .onDisappear { [scroll, padOwner] in
@@ -572,6 +606,9 @@ struct TranscriptView: View {
     /// AttributeGraph layout pass.
     private func queuePinCorrection(force: Bool = false) {
         guard !hostedInGlassPanel || rightPanelInteractive else { return }
+        // Until reveal, `settleToBottom()` owns scroll positioning; avoid
+        // firing a competing `correctPin()` on the same layout pass.
+        guard force || settled else { return }
         if force { scroll.pinCorrectionForce = true }
         guard !scroll.pinCorrectionQueued else { return }
         scroll.pinCorrectionQueued = true
@@ -1095,7 +1132,19 @@ struct TranscriptView: View {
     /// Bounded (~2s worst case), and it yields the moment the user takes the
     /// scroll view. `settled` flips either way — never left invisible.
     private func settleToBottom() async {
-        for _ in 0..<60 {
+        // Defer skeleton overlay on already-hydrated transcripts so warm topic
+        // switches settling within a couple frames never flash TranscriptSkeleton.
+        if !showSkeleton {
+            skeletonDelayTask?.cancel()
+            skeletonDelayTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(100))
+                guard !Task.isCancelled, !settled else { return }
+                showSkeleton = true
+            }
+        }
+        var attempts = 0
+        for attempt in 0..<60 {
+            attempts = attempt + 1
             guard !Task.isCancelled, scroll.pinned, !scroll.userScrolling else { break }
             guard !hostedInGlassPanel || rightPanelInteractive else { break }
             // Don't chase targets through a keyboard transition — the edge
@@ -1104,7 +1153,7 @@ struct TranscriptView: View {
             if scroll.keyboardTransitioning
                 || scroll.motion.blocksPositioning(now: Date().timeIntervalSinceReferenceDate)
             {
-                try? await Task.sleep(nanoseconds: 60_000_000)
+                try? await Task.sleep(nanoseconds: 50_000_000)
                 continue
             }
             let boundary = scroll.pinBoundaryGlobalY
@@ -1113,7 +1162,7 @@ struct TranscriptView: View {
                 // Near-pinned (or a short transcript resting at y == 0 above
                 // the bottom boundary) is converged — correctPin's trailing
                 // nudges close the last few points invisibly, while every
-                // 50ms spent here is the user staring at the loader.
+                // extra tick spent here delays warm topic reveal.
                 if abs(error) < 24 || (error < 0 && scroll.scrollY <= 0.5) { break }
                 if scroll.viewportHeight > 0, abs(error) > scroll.viewportHeight {
                     // Off by more than a screen: the estimated heights are
@@ -1123,13 +1172,28 @@ struct TranscriptView: View {
                 } else {
                     scrollPosition.scrollTo(y: max(0, scroll.scrollY + error))
                 }
+                // Let the scroll commit and update both `scrollY` and `padFrame`
+                // before re-measuring error on the next pass.
+                try? await Task.sleep(nanoseconds: attempt < 4 ? 20_000_000 : 50_000_000)
             } else {
-                jumpToBottomRow()
+                if attempt > 0 {
+                    // Give frame-0 layout one beat to report `bottomPadProbe`
+                    // before issuing a redundant `jumpToBottomRow()` on top of
+                    // `.defaultScrollAnchor(.bottom)`.
+                    jumpToBottomRow()
+                }
+                await scroll.padSignal.wait(timeoutNs: attempt < 4 ? 16_000_000 : 50_000_000)
             }
-            try? await Task.sleep(nanoseconds: 50_000_000)
         }
         guard !Task.isCancelled else { return }
+        scroll.lastSettleAttempts = attempts
+        skeletonDelayTask?.cancel()
+        skeletonDelayTask = nil
         settled = true
+        showSkeleton = false
+        if !hostedInGlassPanel {
+            tabletShell?.ambientScroll.update(scrollY: scroll.scrollY)
+        }
         // Revealed-with-CONTENT only: a settle that ran against a still-empty
         // projection must not latch, or the rows landing a beat later find
         // `hasRevealed` true, seed `hydrated`/`settled` from it on the next
@@ -1211,10 +1275,13 @@ struct TranscriptView: View {
                 UserBubble(
                     text: text, pending: row.timestamp == nil,
                     isSteer: isSteer, recovery: recovery, comments: comments,
-                    deviceId: store.hostDeviceId ?? "")
+                    deviceId: store.hostDeviceId ?? "",
+                    cachedMemo: store.transcriptCache.userBubbleMemo(for: row.id))
 
             case .prose(let blocks, let streaming):
-                ProseRowView(row: row, blocks: blocks, streaming: streaming, veils: veils)
+                ProseRowView(
+                    row: row, blocks: blocks, streaming: streaming, veils: veils,
+                    cachedMemo: store.transcriptCache.proseMemo(for: row.id))
 
             case .markdown(let block, let streaming):
                 // A thought's code block or table: its own colors, quieted.

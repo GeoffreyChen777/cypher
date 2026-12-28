@@ -518,14 +518,15 @@ extension WorkspaceData {
 
     /// The Needs you rows, most pressing first, paired with source-topic
     /// context from `aggregatedNeedsYou`; an item whose record is gone is left out.
-    func boardNeedRows(_ bot: Bot) -> [BoardNeedRow] {
-        aggregatedNeedsYou(of: bot).compactMap { agg in
-            boardNeedRow(agg.item.needsYouItem, bot: bot, topicContext: agg.topic)
+    func boardNeedRows(_ bot: Bot, tree: ChatTree? = nil) -> [BoardNeedRow] {
+        let resolvedTree = tree ?? chatTree
+        return aggregatedNeedsYou(of: bot, tree: resolvedTree).compactMap { agg in
+            boardNeedRow(agg.item.needsYouItem, bot: bot, topicContext: agg.topic, tree: resolvedTree)
         }
     }
 
     func boardNeedRow(
-        _ item: NeedsYouItem, bot: Bot, topicContext: NeedsYouTopicContext? = nil
+        _ item: NeedsYouItem, bot: Bot, topicContext: NeedsYouTopicContext? = nil, tree: ChatTree? = nil
     ) -> BoardNeedRow? {
         let context = topicContext ?? resolvedTopicContext(for: item, bot: bot)
         switch item {
@@ -554,7 +555,7 @@ extension WorkspaceData {
             let project = chat.spaceId.flatMap { id in spaces.first { $0.id == id } }?.displayName
             // Where the question is open (the session or a child chat under
             // it), and whether it waits for its device.
-            let question = planQuestion(chatId)
+            let question = planQuestion(chatId, tree: tree)
             let waiting = question?.offline == true
             // What the asker waits on: a question, or its blocked goal.
             let ask = sessions[question?.chatId ?? chatId]?.asking

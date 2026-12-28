@@ -408,7 +408,32 @@ final class RemotePiCatalog {
         self.deviceId == deviceId && !loading ? models : []
     }
 
-    func load(deviceId: String, fetch: (String) async throws -> [ModelInfo]) async {
+    /// Loads `deviceId`'s models.
+    /// - `force`: clear and reload even if `deviceId` is already loaded.
+    /// - `refresh`: re-fetch in the background while keeping an already-loaded
+    ///   list visible (no `loading = true` flash); transient refresh failures
+    ///   keep the loaded list.
+    func load(
+        deviceId: String, force: Bool = false, refresh: Bool = false,
+        fetch: (String) async throws -> [ModelInfo]
+    ) async {
+        if refresh, self.deviceId == deviceId, !loading, error == nil, !models.isEmpty {
+            let ticket = UUID()
+            generation = ticket
+            do {
+                let result = try await fetch(deviceId)
+                guard generation == ticket, !Task.isCancelled else { return }
+                models = result
+                error = result.isEmpty ? .noModels : nil
+                reason = nil
+            } catch {
+                // Keep the already-loaded list on a background refresh failure.
+            }
+            return
+        }
+        if !force, self.deviceId == deviceId, loading || (error == nil && !models.isEmpty) {
+            return
+        }
         let ticket = UUID()
         generation = ticket
         self.deviceId = deviceId

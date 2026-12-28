@@ -341,19 +341,34 @@ final class SessionStore {
         }
     }
 
+    /// How many window refreshes (`publishFed` / `project`) were started by
+    /// `refreshWindow` (tests).
+    @ObservationIgnored private(set) var windowRefreshCount = 0
+
+    /// True when the held window includes earlier pages (or fell behind new
+    /// tail messages) and releasing the last hold needs to trim back to the tail.
+    private var windowNeedsTailTrim: Bool {
+        guard let start = windowStart else { return false }
+        let count = fed ? fedEntries.count : Int(doc.getList(id: "messages").len())
+        let tail = max(0, count - Self.openMessages)
+        return start < tail || shownStart < tail
+    }
+
     /// A transcript went on screen: until it lets go, the window only grows.
     func holdWindow() {
         windowHolds += 1
     }
 
     /// A transcript went away for good. With none left, the window follows
-    /// the tail again and drops the pages its reader loaded.
+    /// the tail again and drops the pages its reader loaded — skipping the
+    /// background projection when the window is already at the tail.
     func releaseWindow() {
         windowHolds = max(0, windowHolds - 1)
-        if windowHolds == 0 { refreshWindow() }
+        if windowHolds == 0, windowNeedsTailTrim { refreshWindow() }
     }
 
     private func refreshWindow() {
+        windowRefreshCount += 1
         if fed {
             publishFed()
         } else if started {

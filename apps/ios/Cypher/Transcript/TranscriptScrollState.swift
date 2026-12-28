@@ -2,6 +2,47 @@
 
 import SwiftUI
 
+/// Event-driven wakeup signal fired when `TranscriptView`'s bottom pad or
+/// viewport boundary reports a layout frame, letting `settleToBottom()` reveal
+/// warm transcripts on frame 0/1 instead of waiting out 50ms sleep ticks.
+@MainActor
+final class PadReportSignal {
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+    nonisolated init() {}
+
+    func notify() {
+        guard !waiters.isEmpty else { return }
+        let pending = Array(waiters.values)
+        waiters.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    func wait(timeoutNs: UInt64) async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waiters[id] = continuation
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: timeoutNs)
+                    if let pending = self?.waiters.removeValue(forKey: id) {
+                        pending.resume()
+                    }
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                if let pending = self?.waiters.removeValue(forKey: id) {
+                    pending.resume()
+                }
+            }
+        }
+    }
+}
+
 /// Per-frame scroll tracking for the transcript. Only `showJump` is
 /// observable — everything else is written every scroll frame and read only
 /// inside closures/the settle loop, so observation (and with it, whole-body
@@ -32,6 +73,10 @@ final class ScrollState {
     /// SessionView, which owns the inset).
     @ObservationIgnored var padGlobalMaxY: CGFloat = 0
     @ObservationIgnored var padOwner: UUID?
+    /// Wakes `TranscriptView.settleToBottom()` as soon as pad/boundary frames arrive.
+    @ObservationIgnored let padSignal = PadReportSignal()
+    /// Number of settle loop iterations taken by the latest `settleToBottom()` (tests/diagnostics).
+    @ObservationIgnored var lastSettleAttempts = 0
     /// Latest turn-scrubber jump; an older jump's trailing landing yields.
     @ObservationIgnored var turnJump: UInt64 = 0
     /// Paging: a page was shown above the reader, and the next content-height

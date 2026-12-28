@@ -39,15 +39,19 @@ struct ComposerView: View {
     /// The host's Settings → Permissions, from the Antigravity line.
     @State private var showPermissions = false
     @State private var catalogRevision = 0
-    @State private var commands = RemoteCommandCatalog()
     @State private var modes = SlashModesCatalog()
     @State private var mentionEditor = MentionEditor()
     @State private var mentionSearch = MentionSearch()
     /// When the typing lease was last renewed (`NoteComposing`, every 3 s
     /// while the draft is non-empty; docs/design/commands.md §3.5).
     @State private var composingNotedAt: Date?
+    /// Suppresses `NoteComposing` on programmatic draft swaps when switching topics.
+    @State private var suppressComposingForDraft: String?
+    /// Tracks the outgoing chat's workspace id across `onChange(of: chat.id)`.
+    @State private var trackedBotId: String?
 
     private var harness: String { chat.config?.harness ?? "" }
+    private var commands: RemoteCommandCatalog { model.commandCatalog(for: chat.deviceId, harness: harness) }
 
     /// A pick that moves the chat between Antigravity and another runtime,
     /// waiting for its send (HarnessCatalog.crossesRuntime); the chips show
@@ -400,12 +404,19 @@ struct ComposerView: View {
             maxSelectionCount: 8, matching: .images
         )
         .onChange(of: text) { _, draft in
-            noteComposing(draft)
+            if suppressComposingForDraft == draft {
+                suppressComposingForDraft = nil
+            } else {
+                noteComposing(draft)
+            }
             // Preserve per-topic draft across open topic switches and rollover.
             if !sideChat, chat.isWorkspaceChat, let botId = chat.bot?.botId {
                 model.topicDrafts[chat.id] = draft.isEmpty ? nil : draft
                 TopicDraftCarry.shared.note(botId: botId, chatId: chat.id, text: draft)
             }
+        }
+        .onChange(of: chat.id) { oldId, newId in
+            handleChatSwitch(from: oldId, to: newId)
         }
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
@@ -448,14 +459,18 @@ struct ComposerView: View {
                     : "Open a new parallel topic in this workspace."
             )
         }
-        .task(
-            id:
-                "\(chat.id)/\(chat.deviceId)/\(harness)/\(canControl)/\(scenePhase)/\(catalogRevision)/\(connectionRetry)"
-        ) {
+        .task(id: "\(chat.deviceId)/\(harness)/\(canControl)/\(scenePhase)") {
             guard showsCatalog else { return }
-            // Prefetch, so the first `/` opens a filled menu.
+            // Prefetch once per host & harness; topic switches on the same host
+            // reuse the shared catalogs without refetching or flashing status.
             async let commandList: Void = canControl ? loadCommands() : ()
             await catalog.load(deviceId: chat.deviceId, fetch: model.listChatModels)
+            await commandList
+        }
+        .task(id: "\(catalogRevision)/\(connectionRetry)") {
+            guard showsCatalog, catalogRevision > 0 || connectionRetry > 0 else { return }
+            async let commandList: Void = canControl ? loadCommands(refresh: true) : ()
+            await catalog.load(deviceId: chat.deviceId, refresh: true, fetch: model.listChatModels)
             await commandList
         }
         .task(id: "\(chat.id)/\(slashLevel != nil)") {
@@ -485,12 +500,15 @@ struct ComposerView: View {
             if showing { catalogRevision += 1 }
         }
         .onAppear {
+            trackedBotId = chat.bot?.botId
             // A fork before a prompt hands that prompt back for editing.
             if draftState.text.isEmpty, let seeded = model.takePendingDraft(chatId: chat.id) {
+                suppressComposingForDraft = seeded
                 draftState.replace(with: seeded)
             } else if draftState.text.isEmpty, !sideChat, chat.isWorkspaceChat,
                 let saved = model.topicDrafts[chat.id], !saved.isEmpty
             {
+                suppressComposingForDraft = saved
                 draftState.replace(with: saved)
             }
             restoreReturnedDraft()
@@ -514,12 +532,51 @@ struct ComposerView: View {
         }
     }
 
+    /// Preserves the outgoing topic's draft and restores the incoming topic's
+    /// draft/state in place when `SessionView` stays mounted across topic switches.
+    private func handleChatSwitch(from oldId: String, to newId: String) {
+        let outgoing = draftState.text
+        if !sideChat, let oldBotId = trackedBotId ?? chat.bot?.botId {
+            model.topicDrafts[oldId] = outgoing.isEmpty ? nil : outgoing
+            TopicDraftCarry.shared.note(botId: oldBotId, chatId: oldId, text: outgoing)
+        }
+        trackedBotId = chat.bot?.botId
+        attachments = []
+        pickerItems = []
+        uploadError = nil
+        openingNewTopic = false
+        confirmNewTopic = false
+        composingNotedAt = nil
+        showModelPicker = false
+        showPermissions = false
+        mentionEditor.publish(nil)
+
+        var incoming: String
+        if let seeded = model.takePendingDraft(chatId: newId) {
+            incoming = seeded
+        } else if !sideChat, chat.isWorkspaceChat, let saved = model.topicDrafts[newId] {
+            incoming = saved
+        } else {
+            incoming = ""
+        }
+        if let returned = model.takeReturnedDraft(chatId: newId) {
+            incoming = ReturnedSteers.restore(existing: incoming, draft: returned)
+        }
+        if incoming != draftState.text {
+            suppressComposingForDraft = incoming
+            draftState.replace(with: incoming)
+        }
+    }
+
     /// A refused run's steers come back (ReturnedSteers.swift): into this
     /// composer once, after anything typed.
     private func restoreReturnedDraft() {
         guard let returned = model.takeReturnedDraft(chatId: chat.id) else { return }
         let next = ReturnedSteers.restore(existing: draftState.text, draft: returned)
-        if next != draftState.text { draftState.replace(with: next) }
+        if next != draftState.text {
+            suppressComposingForDraft = next
+            draftState.replace(with: next)
+        }
     }
 
     /// Merge a model/effort change into the chat's config row (LWW; the host

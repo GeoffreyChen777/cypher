@@ -24,15 +24,24 @@ struct BotView: View {
         tabletShell != nil && shellTier.isTabletShell
     }
 
+    private var openTopicsPreloadKey: String {
+        let ids = model.data?.allOpenTopics(of: botId).map(\.chatId).sorted() ?? []
+        return "\(botId)|\(ids.joined(separator: ","))"
+    }
+
     var body: some View {
         Group {
             if let bot = model.bot(id: botId) {
                 let chatId = activeChatId(for: bot)
+                // Key SessionView on `botId` (not `chatId`) so switching between
+                // open parallel topics of the same workspace reuses ComposerView,
+                // ComposerUITextView, TopicLeadMemo, and DuoVerticalRailHost;
+                // only TranscriptView resets per `chatId`.
                 SessionView(
                     chatId: chatId, path: $path, route: .bot(botId),
                     openBotSettings: { botSettings = BoardTarget(botId: $0, page: .overview) }
                 )
-                .id(chatId)
+                .id(botId)
                 // A new topic rollover (docs/design/workspace-segments.md §8.2)
                 // or a host migration: when the previous topic closed, follow
                 // the new primary topic and carry its draft over. Switching
@@ -69,6 +78,9 @@ struct BotView: View {
                 }
                 .toolbar(usesTabletCanvasHeader ? .hidden : .automatic, for: .navigationBar)
             }
+        }
+        .task(id: openTopicsPreloadKey) {
+            model.preloadWorkspaceOpenTopics(botId: botId)
         }
         .sheet(item: $botSettings) { target in
             BotSettingsSheet(

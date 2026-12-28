@@ -250,38 +250,117 @@ extension AppModel {
     /// `ChatRoom` WebSockets, so opening one renders immediately and connects
     /// on demand.
     func preloadSessions() {
-        let all = overviewChats + projectlessChats + quickChats
+        let regular = overviewChats + projectlessChats + quickChats
         if let demo {
-            all.forEach { _ = demo.sessionStore(for: $0.id) }  // offline, no rooms
+            regular.forEach { _ = demo.sessionStore(for: $0.id) }  // offline, no rooms
+            if let activeWorkspaceId {
+                preloadWorkspaceOpenTopics(botId: activeWorkspaceId)
+            }
             return
         }
+        if let activeWorkspaceId {
+            preloadWorkspaceOpenTopics(botId: activeWorkspaceId)
+        }
         let active =
-            all
+            regular
             .sorted { ($0.lastMessageAt ?? $0.createdAt) > ($1.lastMessageAt ?? $1.createdAt) }
         for chat in active where sessionStores.count < Self.liveSessionLimit {
-            _ = warmSessionStore(for: chat)
+            _ = warmSessionStore(for: chat, connectRoom: false)
         }
+        if sessionStores.count < Self.liveSessionLimit, let data {
+            let openTopicChats = workspaceOpenTopicChats(in: data)
+            for chat in openTopicChats where sessionStores.count < Self.liveSessionLimit {
+                _ = warmSessionStore(for: chat, connectRoom: false)
+            }
+        }
+    }
+
+    /// Warm up to `openTopicsSoftCap` open parallel topics of `botId` using
+    /// snapshot-only disk hydration (`connectRoom: false` — zero extra
+    /// `ChatRoom` WebSockets) so switching topics renders warm entries at once.
+    func preloadWorkspaceOpenTopics(botId: String) {
+        activeWorkspaceId = botId
+        guard let data, let bot = data.bot(id: botId) else { return }
+        let chatsToWarm = openTopicChatsToWarm(for: bot, in: data)
+        if let demo {
+            chatsToWarm.forEach { _ = demo.sessionStore(for: $0.id) }  // offline, no rooms
+            return
+        }
+        for chat in chatsToWarm {
+            _ = warmSessionStore(for: chat, connectRoom: false)
+        }
+        trimSessionStores()
+    }
+
+    private func openTopicChatsToWarm(for bot: Bot, in data: any WorkspaceData) -> [Chat] {
+        let openTopics = data.openTopics(of: bot, primaryChat: focusedTopicChatId(for: bot))
+        var chats: [Chat] = []
+        var seen: Set<String> = []
+        for topic in openTopics.prefix(openTopicsSoftCap) {
+            if let chat = data.chat(id: topic.chatId), seen.insert(chat.id).inserted {
+                chats.append(chat)
+            }
+        }
+        if chats.isEmpty, let primary = data.botChat(bot), seen.insert(primary.id).inserted {
+            chats.append(primary)
+        }
+        return chats
+    }
+
+    private func workspaceOpenTopicChats(in data: any WorkspaceData) -> [Chat] {
+        var chats: [Chat] = []
+        var seen: Set<String> = []
+        for bot in data.bots {
+            for chat in openTopicChatsToWarm(for: bot, in: data) where seen.insert(chat.id).inserted {
+                chats.append(chat)
+            }
+        }
+        return chats.sorted { ($0.lastMessageAt ?? $0.createdAt) > ($1.lastMessageAt ?? $1.createdAt) }
+    }
+
+    /// Open topic chat ids of the active workspace protected from premature
+    /// eviction while bounded inside `liveSessionLimit`.
+    private func protectedWorkspaceTopicIds() -> [String] {
+        guard let activeWorkspaceId, let data, let bot = data.bot(id: activeWorkspaceId) else {
+            return []
+        }
+        return openTopicChatsToWarm(for: bot, in: data).map(\.id)
+    }
+
+    /// Stores kept warm in memory: every on-screen session, followed by the
+    /// active workspace's open topics (up to `openTopicsSoftCap`), followed by
+    /// the most recent sessions up to `liveSessionLimit`.
+    private func keptSessionIds() -> Set<String> {
+        var kept = Set(onScreenSessions.keys.filter { sessionStores[$0] != nil })
+        for id in protectedWorkspaceTopicIds() where sessionStores[id] != nil {
+            guard kept.count < Self.liveSessionLimit || onScreenSessions[id] != nil else { break }
+            kept.insert(id)
+        }
+        for id in recentSessionIds where sessionStores[id] != nil {
+            guard kept.count < Self.liveSessionLimit else { break }
+            kept.insert(id)
+        }
+        return kept
     }
 
     /// Stop and drop stores beyond the live limit. A store whose local writes
     /// haven't reached the room yet stays until a later trim — its push queue
     /// is in memory only.
     func trimSessionStores() {
-        for id in recentSessionIds.dropFirst(Self.liveSessionLimit) {
-            guard let store = sessionStores[id] else {
-                recentSessionIds.removeAll { $0 == id }
-                continue
-            }
+        recentSessionIds.removeAll { sessionStores[$0] == nil }
+        let kept = keptSessionIds()
+        let candidates = sessionStores.keys.filter { !kept.contains($0) }
+        for id in candidates {
+            guard let store = sessionStores[id] else { continue }
             Task { @MainActor [weak self] in
                 guard await !store.hasUnpushedUpdates(), let self,
                     self.sessionStores[id] === store,
-                    let rank = self.recentSessionIds.firstIndex(of: id),
-                    rank >= Self.liveSessionLimit,
+                    !self.keptSessionIds().contains(id),
                     self.onScreenSessions[id] == nil
                 else { return }
                 self.cancelIdleDisconnect(id)
                 self.sessionStores.removeValue(forKey: id)
-                self.recentSessionIds.remove(at: rank)
+                self.recentSessionIds.removeAll { $0 == id }
                 store.stop()
             }
         }

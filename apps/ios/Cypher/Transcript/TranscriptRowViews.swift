@@ -9,15 +9,18 @@ import os
 /// Caches a user bubble's parsed attachments and styled `NSAttributedString`
 /// so parent re-renders never rebuild `Mentions.inlineRuns` or `TranscriptTextStyle.inline`.
 @MainActor
-private final class UserBubbleTextMemo {
+final class UserBubbleTextMemo {
     private var lastRaw: String?
     private var lastParsed = ParsedUserMessage(text: "", attachments: [])
     private var lastAttributed = NSAttributedString()
+    /// How many times `TranscriptTextStyle.inline` was built (tests).
+    private(set) var builds = 0
 
     func resolve(_ raw: String) -> (parsed: ParsedUserMessage, attributed: NSAttributedString) {
         if lastRaw == raw {
             return (lastParsed, lastAttributed)
         }
+        builds += 1
         let parsed = parseUserMessageImages(raw)
         let attributed: NSAttributedString =
             if parsed.text.isEmpty {
@@ -43,13 +46,15 @@ struct UserBubble: View {
     var comments: [MessageComment] = []
     /// The chat's host device — where attachment files live (read-back key).
     var deviceId = ""
-    @State private var memo = UserBubbleTextMemo()
+    /// Store-owned memo surviving view churn across topic switches.
+    var cachedMemo: UserBubbleTextMemo? = nil
+    @State private var fallbackMemo = UserBubbleTextMemo()
 
     var body: some View {
         // Attachment refs ride the message text (message-attachments.ts
         // transport); split them out and render thumbnails above the bubble,
         // exactly like the desktop's user rows.
-        let resolved = memo.resolve(text)
+        let resolved = (cachedMemo ?? fallbackMemo).resolve(text)
         let parsed = resolved.parsed
         VStack(alignment: .trailing, spacing: 4) {
             if isSteer {
@@ -363,15 +368,18 @@ struct ProseRowView: View {
     let blocks: [MDBlock]
     let streaming: Bool
     let veils: VeilStore
-    @State private var memo = ProseTextMemo()
+    /// Store-owned memo surviving view churn across topic switches.
+    var cachedMemo: ProseTextMemo? = nil
+    @State private var fallbackMemo = ProseTextMemo()
 
     var body: some View {
-        let base = memo.resolve(blocks: blocks, muted: row.muted)
+        let activeMemo = cachedMemo ?? fallbackMemo
+        let base = activeMemo.resolve(blocks: blocks, muted: row.muted)
         let veil = streaming ? veils.veil(for: row.id, seeded: false) : nil
         let deadline: Date?
         if let veil {
             let now = Date()
-            veil.noteLength(memo.characterCount, now: now)
+            veil.noteLength(activeMemo.characterCount, now: now)
             deadline = veil.activeUntil(at: now)
         } else {
             deadline = nil
@@ -379,7 +387,7 @@ struct ProseRowView: View {
         // Keep the native text view's identity when a live block settles,
         // so an active selection is not destroyed.
         return TimelineView(VeilTimelineSchedule(deadline: deadline)) { context in
-            let segments = veil.map { memo.veilSegments(for: $0, at: context.date) } ?? []
+            let segments = veil.map { activeMemo.veilSegments(for: $0, at: context.date) } ?? []
             SelectableTranscriptText(attributed: base, veil: segments)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
