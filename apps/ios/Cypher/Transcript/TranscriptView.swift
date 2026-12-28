@@ -44,7 +44,17 @@ struct TranscriptView: View {
     @Environment(\.tabletShell) private var tabletShell
     @Environment(\.adaptiveShellTier) private var shellTier
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
+    @Environment(\.rightPanelInteractivityGate) private var rightPanelInteractivityGate
     @Environment(\.rightPanelInteractive) private var rightPanelInteractive
+
+    /// True outside the persistent tablet/Duo right panel, or while the
+    /// enclosing right panel is onscreen. Reads `rightPanelInteractivityGate`
+    /// only when hosted inside a glass panel so center-canvas transcripts never
+    /// register an observation dependency on right-panel visibility.
+    private var isRightPanelInteractive: Bool {
+        guard hostedInGlassPanel else { return true }
+        return rightPanelInteractivityGate?.isInteractive ?? rightPanelInteractive
+    }
     @State private var veils = VeilStore()
     @State private var folds: [String: Bool] = [:]
     /// Toggles the reader tapped (a translation's original, a thought, a
@@ -450,7 +460,7 @@ struct TranscriptView: View {
                 // later correctPin. `hydrated` covers the first rows arriving
                 // before the rows-arrived handler has flipped `settled`.
                 guard settled, hydrated else { return }
-                guard !hostedInGlassPanel || rightPanelInteractive else { return }
+                guard isRightPanelInteractive else { return }
                 // A page shown above: the reveal positions for it.
                 guard !scroll.revealPending else { return }
                 guard scroll.pinned else { return }
@@ -472,7 +482,7 @@ struct TranscriptView: View {
                     }
                 }
             }
-            .onChange(of: rightPanelInteractive) { _, interactive in
+            .onChange(of: isRightPanelInteractive) { _, interactive in
                 if interactive {
                     scroll.pinGuard.reset()
                     queuePinCorrection()
@@ -605,7 +615,7 @@ struct TranscriptView: View {
     /// scrollPosition` is never mutated synchronously inside an active
     /// AttributeGraph layout pass.
     private func queuePinCorrection(force: Bool = false) {
-        guard !hostedInGlassPanel || rightPanelInteractive else { return }
+        guard isRightPanelInteractive else { return }
         // Until reveal, `settleToBottom()` owns scroll positioning; avoid
         // firing a competing `correctPin()` on the same layout pass.
         guard force || settled else { return }
@@ -636,7 +646,7 @@ struct TranscriptView: View {
     /// `TranscriptPinGuard` so missing boundaries, clamped offsets, or
     /// oscillating estimates can never feed a layout loop.
     private func correctPin(force: Bool = false) {
-        guard !hostedInGlassPanel || rightPanelInteractive else { return }
+        guard isRightPanelInteractive else { return }
         guard !scroll.motion.isMoving else { return }
         let now = Date().timeIntervalSinceReferenceDate
         if scroll.motion.blocksPositioning(now: now) {
@@ -730,7 +740,7 @@ struct TranscriptView: View {
         guard abs(nextWidth - previousWidth) > 1 else { return false }
         scroll.readingWidth = nextWidth
 
-        guard settled, hydrated, !scroll.userScrolling, !hostedInGlassPanel || rightPanelInteractive else {
+        guard settled, hydrated, !scroll.userScrolling, isRightPanelInteractive else {
             return false
         }
         if !scroll.motion.isMoving {
@@ -1146,7 +1156,7 @@ struct TranscriptView: View {
         for attempt in 0..<60 {
             attempts = attempt + 1
             guard !Task.isCancelled, scroll.pinned, !scroll.userScrolling else { break }
-            guard !hostedInGlassPanel || rightPanelInteractive else { break }
+            guard isRightPanelInteractive else { break }
             // Don't chase targets through a keyboard transition — the edge
             // math lies there and the budget burns on garbage jumps. The
             // didShow correction handles that endpoint; just wait it out.

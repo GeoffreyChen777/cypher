@@ -4,6 +4,27 @@
 use super::*;
 
 impl Shell {
+    /// Elapsed time since `started`, honoring the test clock override when set.
+    fn tween_elapsed(&self, started: std::time::Instant) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(now) = self.motion.clock_override {
+            return now.saturating_duration_since(started);
+        }
+        started.elapsed()
+    }
+
+    /// Whether `tween` is actively mid-flight right now (`raw < 1.0`, not under
+    /// reduced motion). Pure: never sets `self.motion.active`.
+    pub(super) fn is_tween_in_flight(&self, tween: Option<WidthTween>) -> bool {
+        let Some(WidthTween { started, .. }) = tween else {
+            return false;
+        };
+        if self.motion.reduced_motion {
+            return false;
+        }
+        self.tween_elapsed(started) < RESIZE.total()
+    }
+
     /// Evaluate a width tween at "now" (manual drive — see [`WidthTween`]).
     /// Mid-flight: eased 200ms lerp, and `motion_active` is flagged so render
     /// schedules the next animation frame. Finished, stale, absent, or under
@@ -26,7 +47,7 @@ impl Shell {
             return target;
         }
         let total = spec.total();
-        let raw = started.elapsed().as_secs_f32() / total.as_secs_f32();
+        let raw = self.tween_elapsed(started).as_secs_f32() / total.as_secs_f32();
         if raw >= 1.0 {
             return target;
         }
@@ -1969,7 +1990,11 @@ impl Shell {
         let sidebar_handle = self.resize_handle(
             "sidebar-resize",
             || SidebarResize,
-            |shell, _| shell.settings.sidebar_width = SIDEBAR_DEFAULT,
+            |shell, _| {
+                shell.settings.sidebar_width = SIDEBAR_DEFAULT;
+                shell.motion.sidebar_tween = None;
+                shell.clear_all_horizontal_holds();
+            },
             cx,
         );
         // Chat: the workspace of session tiles; Settings: the section

@@ -933,36 +933,21 @@ impl Shell {
             }
             return None;
         }
-        let item = column_item
-            .clone()
-            .or_else(|| self.board.panel_last.clone())?;
-        // An item that no longer resolves (its record went away) slides the
-        // panel shut, empty, instead of leaving the chat narrowed.
-        let card = match self.render_panel_card(&item, window, cx) {
-            Some(card) => card,
-            None => {
-                if self.board.panel.as_ref() == Some(&item) {
-                    self.close_panel(cx);
-                } else if self.board.panel_under_sheet.as_ref() == Some(&item) {
-                    self.board.panel_under_sheet = None;
-                }
-                // Gone: the header's button opens the page instead.
-                if self.board.panel_recent.as_ref() == Some(&item) {
-                    self.board.panel_recent = None;
-                }
-                let card_bg = crate::appearance::chat_style::panel_background(
-                    crate::appearance::chat_style::settings(cx),
-                    Theme::of(cx),
-                    true,
-                );
-                div()
-                    .size_full()
-                    .rounded(px(PANEL_CORNER_RADIUS))
-                    .bg(card_bg)
-                    .shadow_sm()
-                    .into_any_element()
-            }
-        };
+        let _item = column_item.as_ref().or(self.board.panel_last.as_ref())?;
+        // Render the panel card behind the cached `BotPanelPane` boundary with
+        // its live loader/hover overlay painted outside the cache so 20Hz pulse
+        // ticks never rebuild heavy markdown cards.
+        let live = self.board.panel_live.clone();
+        let pane = self.panel_pane.clone();
+        let card = div()
+            .relative()
+            .size_full()
+            .child(
+                pane.clone()
+                    .cached(gpui::StyleRefinement::default().size_full()),
+            )
+            .child(live.overlay(pane.entity_id(), self.pulse_ticker.entity_id()))
+            .into_any_element();
         // The handle is the gap itself, drawn like the gap between split
         // tiles: a faint wash on hover. A drag resizes, a double click
         // resets.
@@ -974,6 +959,12 @@ impl Shell {
                 |shell, _| {
                     shell.settings.bot_panel_width = crate::prefs::BOT_PANEL_DEFAULT;
                     shell.board.panel_tween = None;
+                    if let Some(sid) = shell.board.slot {
+                        shell.clear_horizontal_hold_for_slot(sid);
+                    }
+                    if let Some(sid) = shell.board.beside_slot {
+                        shell.clear_horizontal_hold_for_slot(sid);
+                    }
                 },
                 cx,
             )
@@ -1118,6 +1109,12 @@ impl Shell {
         self.settings.bot_panel_width =
             width.clamp(crate::prefs::BOT_PANEL_MIN, crate::prefs::BOT_PANEL_MAX);
         self.board.panel_tween = None;
+        if let Some(sid) = self.board.slot {
+            self.clear_horizontal_hold_for_slot(sid);
+        }
+        if let Some(sid) = self.board.beside_slot {
+            self.clear_horizontal_hold_for_slot(sid);
+        }
         self.schedule_save(cx);
         cx.notify();
     }

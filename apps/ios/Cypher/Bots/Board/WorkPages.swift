@@ -344,10 +344,10 @@ struct WorkItemPage: View {
             // What it produced comes before how it got there.
             if let result {
                 Section {
-                    VStack(alignment: .leading, spacing: 2) {
-                        BotMarkdown(text: result, cacheKey: "work-result-\(work.id)")
-                            .padding(.vertical, 4)
-                        if text.resultSource.isPreview { PlanLoadingLine(part: .result) }
+                    BotMarkdownListRows(text: result, cacheKey: "work-result-\(work.id)")
+                    if text.resultSource.isPreview {
+                        PlanLoadingLine(part: .result)
+                            .listRowSeparator(.hidden)
                     }
                 } header: {
                     ListSectionHeader(title: "Result") {
@@ -524,20 +524,27 @@ struct WorkItemPage: View {
 
         if detail.summary != nil || detail.brief != nil {
             Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let summary = detail.summary {
-                        BotMarkdown(text: summary, cacheKey: "work-delegate-summary-\(work.id)")
-                            .foregroundStyle(Theme.text)
-                    }
-                    if let brief = detail.brief {
-                        BotMarkdown(text: brief, cacheKey: "work-delegate-brief-\(work.id)")
-                            .foregroundStyle(Theme.textMuted)
-                        if detail.briefLoading {
-                            PlanLoadingLine(part: .plan)
-                        }
+                if let summary = detail.summary {
+                    BotMarkdownListRows(
+                        text: summary,
+                        cacheKey: "work-delegate-summary-\(work.id)",
+                        verticalPadding: 2
+                    )
+                    .foregroundStyle(Theme.text)
+                    .listRowSeparator(.hidden)
+                }
+                if let brief = detail.brief {
+                    BotMarkdownListRows(
+                        text: brief,
+                        cacheKey: "work-delegate-brief-\(work.id)",
+                        verticalPadding: 2
+                    )
+                    .foregroundStyle(Theme.textMuted)
+                    if detail.briefLoading {
+                        PlanLoadingLine(part: .plan)
+                            .listRowSeparator(.hidden)
                     }
                 }
-                .padding(.vertical, 2)
             } header: {
                 ListSectionHeader(title: "Brief")
             }

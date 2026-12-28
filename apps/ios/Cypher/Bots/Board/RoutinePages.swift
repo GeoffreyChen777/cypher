@@ -405,8 +405,10 @@ struct RoutinePage: View {
                 default: BotStatusText(BotStatusLabel(when, .muted, symbol: "checkmark"))
                 }
                 if let summary = run.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-                    BotMarkdown(text: summary, cacheKey: "routine-\(routine.id)-summary")
-                        .padding(.vertical, 2)
+                    BotMarkdownListRows(
+                        text: summary,
+                        cacheKey: "routine-\(routine.id)-summary",
+                        verticalPadding: 2)
                 }
             } header: {
                 ListSectionHeader(title: "Last run")

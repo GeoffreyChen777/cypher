@@ -321,6 +321,8 @@ impl Shell {
                     gpui::point(px(0.0), px(0.0)),
                     gpui::size(px(1000.0), px(800.0)),
                 ))),
+                resting_chat_width: 0.0,
+                horizontal_hold: HorizontalWidthHold::Idle,
                 terminal,
                 // Opened on first render (`render_terminal_container`).
                 terminal_open: docks.terminal_open,

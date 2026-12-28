@@ -586,6 +586,7 @@ impl Shell {
         let area_w = f32::from(area.size.width);
         slot.dock.tween = None;
         slot.dock.expanded = false;
+        slot.horizontal_hold = super::session::HorizontalWidthHold::Idle;
         // Clamp to what the area can hold beside the chat's minimum; the
         // session remembers the share of its area.
         slot.right_fraction = fraction_of(dock_width(area_w, width, false), area_w);
@@ -1600,6 +1601,8 @@ impl Shell {
                             && let Some(slot) = this.tiles.slots.get_mut(&sid)
                         {
                             let area_w = f32::from(slot.area.get().size.width);
+                            slot.dock.tween = None;
+                            slot.horizontal_hold = super::session::HorizontalWidthHold::Idle;
                             slot.right_fraction = fraction_of(RIGHT_PANE_DEFAULT, area_w);
                             this.remember_slot_docks(sid, cx);
                             cx.notify();

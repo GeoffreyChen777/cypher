@@ -21,8 +21,8 @@ struct BotThreadLink: Hashable {
 }
 
 struct BotBoard: View {
-    let botId: String
-    var initial: BotPage = .overview
+    let botId: String?
+    var initial: BotPage?
     var openChat: (String) -> Void = { _ in }
     /// The toolbar's ×; nil dismisses (a sheet).
     var close: (() -> Void)?
@@ -32,11 +32,29 @@ struct BotBoard: View {
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @State private var path = NavigationPath()
 
+    private struct RootKey: Hashable {
+        let botId: String?
+        let page: BotPage?
+    }
+
     init(
         botId: String, initial: BotPage = .overview, openChat: @escaping (String) -> Void = { _ in },
         close: (() -> Void)? = nil
     ) {
         self.botId = botId
+        self.initial = initial
+        self.openChat = openChat
+        self.close = close
+    }
+
+    /// Persistent warm tablet-shell host (`botId == nil` mounts an empty
+    /// `NavigationStack` offscreen so the first board open avoids cold
+    /// `UINavigationController` creation).
+    init(
+        warmBotId: String?, initial: BotPage?, openChat: @escaping (String) -> Void = { _ in },
+        close: (() -> Void)? = nil
+    ) {
+        self.botId = warmBotId
         self.initial = initial
         self.openChat = openChat
         self.close = close
@@ -49,30 +67,41 @@ struct BotBoard: View {
 
     var body: some View {
         let close = close ?? { dismiss() }
+        let rootKey = RootKey(botId: botId, page: initial)
         NavigationStack(path: $path) {
-            BotPageView(botId: botId, page: initial)
-                .id(initial)
-                .environment(\.rightPanelIsSubpage, false)
-                .toolbar {
-                    if !hostedInGlassPanel {
-                        ToolbarItem(placement: .topBarTrailing) {
-                            Button("Close", systemImage: "xmark", action: close)
-                                .accessibilityIdentifier("board-close")
-                        }
+            Group {
+                if let botId, let initial {
+                    BotPageView(botId: botId, page: initial)
+                        .id(rootKey)
+                        .environment(\.rightPanelIsSubpage, false)
+                } else {
+                    Color.clear
+                        .containerBackground(.clear, for: .navigation)
+                        .toolbar(.hidden, for: .navigationBar)
+                }
+            }
+            .toolbar {
+                if !hostedInGlassPanel {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Close", systemImage: "xmark", action: close)
+                            .accessibilityIdentifier("board-close")
                     }
                 }
-                .navigationDestination(for: BotPage.self) { page in
-                    // The phone's sheet grows for a page that needs the room.
+            }
+            .navigationDestination(for: BotPage.self) { page in
+                // The phone's sheet grows for a page that needs the room.
+                if let botId {
                     BotPageView(botId: botId, page: page)
                         .environment(\.rightPanelIsSubpage, true)
                         .onAppear { pageShown?(page) }
                 }
-                .navigationDestination(for: BotThreadLink.self) {
-                    BotThreadPage(chatId: $0.chatId)
-                        .environment(\.rightPanelIsSubpage, true)
-                }
+            }
+            .navigationDestination(for: BotThreadLink.self) {
+                BotThreadPage(chatId: $0.chatId)
+                    .environment(\.rightPanelIsSubpage, true)
+            }
         }
-        .onChange(of: initial) { _, _ in
+        .onChange(of: rootKey) { _, _ in
             if !path.isEmpty {
                 path = NavigationPath()
             }
@@ -290,7 +319,6 @@ struct BotThreadPage: View {
     @Environment(\.hostedInGlassPanel) private var hostedInGlassPanel
     @Environment(\.rightPanelClose) private var rightPanelClose
     @Environment(\.rightPanelIsSubpage) private var isSubpage
-    @Environment(\.rightPanelInteractive) private var rightPanelInteractive
     @Environment(\.dismiss) private var dismiss
     let chatId: String
     @State private var scroll = ScrollState()
@@ -323,7 +351,7 @@ struct BotThreadPage: View {
                                     scroll.updateInsetTop(new)
                                 }
                         }
-                        .trackSessionOnScreen(rightPanelInteractive ? chatId : nil)
+                        .modifier(RightPanelSessionTrackingModifier(chatId: chatId))
                 } else {
                     ContentUnavailableView(
                         "Not on this device yet", systemImage: "bubble.left.and.text.bubble.right",
@@ -360,5 +388,22 @@ struct BotThreadPage: View {
             return model.data?.connection(id: id).map { "Questions from \($0.peer.name)" } ?? chat.displayTitle
         default: return chat.displayTitle
         }
+    }
+}
+
+/// Leaf modifier observing `RightPanelInteractivityGate` (falling back to
+/// `rightPanelInteractive`) so toggling the persistent Right Detail Panel
+/// updates session on-screen tracking without re-evaluating `BotThreadPage.body`.
+private struct RightPanelSessionTrackingModifier: ViewModifier {
+    @Environment(\.rightPanelInteractivityGate) private var gate
+    @Environment(\.rightPanelInteractive) private var fallbackInteractive
+    let chatId: String
+
+    private var isInteractive: Bool {
+        gate?.isInteractive ?? fallbackInteractive
+    }
+
+    func body(content: Content) -> some View {
+        content.trackSessionOnScreen(isInteractive ? chatId : nil)
     }
 }

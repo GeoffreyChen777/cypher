@@ -70,8 +70,7 @@ struct BotPostPage: View {
             }
             .groupedRowStyle()
             Section {
-                BotMarkdown(text: text, cacheKey: "post-\(entryId)")
-                    .padding(.vertical, 4)
+                BotMarkdownListRows(text: text, cacheKey: "post-\(entryId)")
             }
             .groupedRowStyle()
             if case .routine(let routineId, _, _, _, let threadChatId, _) = from {

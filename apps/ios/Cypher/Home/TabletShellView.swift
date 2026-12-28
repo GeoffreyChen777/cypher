@@ -4,15 +4,14 @@
 // iOS Liquid Glass rounded cards without mechanical divider walls.
 //
 // Performance design:
-// - Opening a docked panel narrows the center canvas in one layout pass on
-//   frame 0 and glides it horizontally via an isolated, CoreAnimation-backed
-//   `.offset(x:)` transform (zero custom `GeometryEffect` display-link ticks
-//   and zero per-frame TextKit relayout storms across 20 intermediate widths).
-// - Closing a docked panel mirrors that invariant: the narrower pre-close
-//   canvas width is held through the entire close slide so frame 0 never
-//   clips off the trailing edge or triggers synchronous `LazyVStack` / TextKit
-//   widening reflow mid-slide, then snaps cleanly to full width once the slide
-//   clears (`dockedWidenDelay`).
+// - Opening or closing a docked panel holds the pre-transition center canvas
+//   width (`DockedCanvasWidthHold`) through the entire slide so frame 0 never
+//   triggers synchronous TextKit / `LazyVStack` reflow, horizontal jumps,
+//   mid-slide `TranscriptView` width-reflow scrolling, or Duo safe-area
+//   bleed, then snaps once to the resting width after the slide clears
+//   (`dockedNarrowDelay` / `dockedWidenDelay`). Only the GPU `.offset(x:)`
+//   transform animates via `IsolatedHorizontalSlide` (zero custom
+//   `GeometryEffect` display-link ticks).
 // - Both the left sidebar and right detail panel stay persistently mounted and
 //   slide off-edge via CoreAnimation-backed GPU transforms (culling opacity
 //   once settled) so toggling panels never tears down or rebuilds sidebar
@@ -158,57 +157,175 @@ struct TabletShellSlideDirections: Equatable, Sendable {
     }
 }
 
-/// Holds the narrower pre-close canvas width on frame 0 and throughout a
-/// docked panel close slide so the canvas never clips past the trailing edge
-/// or triggers mid-slide TextKit/`LazyVStack` widening reflow, then releases
-/// to the full target width in one non-animated pass once `dockedWidenDelay`
+/// Holds the pre-transition canvas width on frame 0 and throughout a docked
+/// panel close (widening) or open (narrowing) slide so the center canvas never
+/// jumps horizontally, clips into iPhone Duo's trailing 84pt Vertical Bar safe
+/// area, or triggers mid-slide TextKit/`LazyVStack` reflow and `TranscriptView`
+/// width-reflow scrolling, then releases to the resting width and center shift
+/// in one non-animated pass once `dockedWidenDelay` / `dockedNarrowDelay`
 /// elapses.
 @MainActor
 @Observable
 final class DockedCanvasWidthHold {
-    struct Resolution: Equatable, Sendable {
-        let width: CGFloat
-        let isWideningSlide: Bool
+    enum Direction: Equatable, Sendable {
+        case widening
+        case narrowing
     }
 
-    /// Incremented only when the deferred widen timer expires, invalidating
-    /// `TabletShellView.body` without ever mutating observable state during
-    /// view evaluation.
+    struct Resolution: Equatable, Sendable {
+        let width: CGFloat
+        let centerShift: CGFloat
+        let animateOffset: Bool
+        let isWideningSlide: Bool
+        let holdDirection: Direction?
+    }
+
+    private struct ActiveHold {
+        let direction: Direction
+        let heldWidth: CGFloat
+        let heldOriginMinX: CGFloat
+        let containerWidth: CGFloat
+        let targetWidth: CGFloat
+    }
+
+    /// Incremented only when the deferred hold-release timer expires,
+    /// invalidating `TabletShellView.body` without ever mutating observable
+    /// state during view evaluation.
     private(set) var releaseGeneration = 0
 
     @ObservationIgnored private var committedContainerWidth: CGFloat = 0
     @ObservationIgnored private var committedTargetWidth: CGFloat = 0
-    @ObservationIgnored private var activeHeldWidth: CGFloat?
-    @ObservationIgnored private var activeHoldContainerWidth: CGFloat = 0
-    @ObservationIgnored private var activeHoldTargetWidth: CGFloat = 0
+    @ObservationIgnored private var committedTargetMinX: CGFloat = 0
+    @ObservationIgnored private var activeHold: ActiveHold?
+    @ObservationIgnored private var releasedAtGeneration: Int?
     @ObservationIgnored private var releaseTask: Task<Void, Never>?
 
-    var hasActiveHold: Bool { activeHeldWidth != nil }
+    var hasActiveHold: Bool { activeHold != nil }
+    var activeDirection: Direction? { activeHold?.direction }
+
+    /// Horizontal offset from the shell container's center for a canvas frame
+    /// starting at `minX` with width `width`.
+    static func centerShift(minX: CGFloat, width: CGFloat, containerWidth: CGFloat) -> CGFloat {
+        (minX + width / 2) - containerWidth / 2
+    }
+
+    /// Computes the horizontal center shift for a wider canvas held through a
+    /// docked narrowing slide (`heldWidth > targetWidth`).
+    ///
+    /// Keeps the held frame strictly inside `[0, maxSafeX]` (preserving Duo's
+    /// 1pt clearance from the 84pt Vertical Bar safe area when active) while
+    /// fully covering `[targetMinX, targetMinX + targetWidth]` and shifting
+    /// `previousMinX` by the minimum distance required so the leading/trailing
+    /// anchor never jumps on frame 0 or bounces when the hold releases.
+    static func narrowingHeldCenterShift(
+        heldWidth: CGFloat,
+        previousMinX: CGFloat,
+        targetMinX: CGFloat,
+        targetWidth: CGFloat,
+        containerWidth: CGFloat,
+        hasVerticalRail: Bool
+    ) -> CGFloat {
+        let maxSafeX = max(0, containerWidth - (hasVerticalRail ? 1 : 0))
+        let clampedWidth = min(heldWidth, maxSafeX)
+        let targetMaxX = targetMinX + targetWidth
+        let lower = max(0, targetMaxX - clampedWidth)
+        let upper = min(targetMinX, maxSafeX - clampedWidth)
+        let heldMinX = min(max(previousMinX, lower), max(lower, upper))
+        return centerShift(minX: heldMinX, width: heldWidth, containerWidth: containerWidth)
+    }
 
     /// Pure read safe to call inside `View.body` on frame 0 before `.onChange`
     /// commits. Never mutates observable properties.
     func resolve(
         targetWidth: CGFloat,
+        targetMinX: CGFloat,
         containerWidth: CGFloat,
+        hasVerticalRail: Bool = false,
         animateLayout: Bool,
         reduceMotion: Bool
     ) -> Resolution {
         _ = releaseGeneration
+        let targetShift = Self.centerShift(minX: targetMinX, width: targetWidth, containerWidth: containerWidth)
         guard animateLayout, !reduceMotion, targetWidth > 0, containerWidth > 0 else {
-            return Resolution(width: targetWidth, isWideningSlide: false)
+            return Resolution(
+                width: targetWidth,
+                centerShift: targetShift,
+                animateOffset: true,
+                isWideningSlide: false,
+                holdDirection: nil)
         }
-        // Keep holding across body passes while a widening slide is in flight
-        // (including if a second docked panel starts closing before the first
-        // widen timer fires).
-        if let held = activeHeldWidth,
-            abs(containerWidth - activeHoldContainerWidth) <= 0.5,
-            targetWidth > held + 0.5,
-            targetWidth >= activeHoldTargetWidth - 0.5
-        {
-            return Resolution(width: held, isWideningSlide: true)
+
+        // Keep holding across body passes while a docked slide is in flight
+        // (including if a second docked panel toggles in the same direction
+        // before the first timer fires).
+        if let hold = activeHold, abs(containerWidth - hold.containerWidth) <= 0.5 {
+            switch hold.direction {
+            case .widening:
+                if targetWidth > hold.heldWidth + 0.5, targetWidth >= hold.targetWidth - 0.5 {
+                    return Resolution(
+                        width: hold.heldWidth,
+                        centerShift: targetShift,
+                        animateOffset: true,
+                        isWideningSlide: true,
+                        holdDirection: .widening)
+                }
+                if targetWidth < hold.heldWidth - 0.5 {
+                    let shift = Self.narrowingHeldCenterShift(
+                        heldWidth: hold.heldWidth,
+                        previousMinX: hold.heldOriginMinX,
+                        targetMinX: targetMinX,
+                        targetWidth: targetWidth,
+                        containerWidth: containerWidth,
+                        hasVerticalRail: hasVerticalRail)
+                    return Resolution(
+                        width: hold.heldWidth,
+                        centerShift: shift,
+                        animateOffset: true,
+                        isWideningSlide: false,
+                        holdDirection: .narrowing)
+                }
+                return Resolution(
+                    width: targetWidth,
+                    centerShift: targetShift,
+                    animateOffset: true,
+                    isWideningSlide: false,
+                    holdDirection: nil)
+
+            case .narrowing:
+                if targetWidth < hold.heldWidth - 0.5, targetWidth <= hold.targetWidth + 0.5 {
+                    let shift = Self.narrowingHeldCenterShift(
+                        heldWidth: hold.heldWidth,
+                        previousMinX: hold.heldOriginMinX,
+                        targetMinX: targetMinX,
+                        targetWidth: targetWidth,
+                        containerWidth: containerWidth,
+                        hasVerticalRail: hasVerticalRail)
+                    return Resolution(
+                        width: hold.heldWidth,
+                        centerShift: shift,
+                        animateOffset: true,
+                        isWideningSlide: false,
+                        holdDirection: .narrowing)
+                }
+                if targetWidth > hold.heldWidth + 0.5 {
+                    return Resolution(
+                        width: hold.heldWidth,
+                        centerShift: targetShift,
+                        animateOffset: true,
+                        isWideningSlide: true,
+                        holdDirection: .widening)
+                }
+                return Resolution(
+                    width: targetWidth,
+                    centerShift: targetShift,
+                    animateOffset: true,
+                    isWideningSlide: targetWidth > hold.targetWidth + 0.5,
+                    holdDirection: nil)
+            }
         }
-        // Frame 0 of a newly initiated docked close, before `.onChange` runs.
-        if Self.shouldHoldPreviousWidth(
+
+        // Frame 0 of a newly initiated docked open/close, before `.onChange` runs.
+        if let direction = Self.holdDirection(
             previousTargetWidth: committedTargetWidth,
             nextTargetWidth: targetWidth,
             previousContainerWidth: committedContainerWidth,
@@ -216,68 +333,186 @@ final class DockedCanvasWidthHold {
             animateLayout: animateLayout,
             reduceMotion: reduceMotion)
         {
-            return Resolution(width: committedTargetWidth, isWideningSlide: true)
+            switch direction {
+            case .widening:
+                return Resolution(
+                    width: committedTargetWidth,
+                    centerShift: targetShift,
+                    animateOffset: true,
+                    isWideningSlide: true,
+                    holdDirection: .widening)
+            case .narrowing:
+                let shift = Self.narrowingHeldCenterShift(
+                    heldWidth: committedTargetWidth,
+                    previousMinX: committedTargetMinX,
+                    targetMinX: targetMinX,
+                    targetWidth: targetWidth,
+                    containerWidth: containerWidth,
+                    hasVerticalRail: hasVerticalRail)
+                return Resolution(
+                    width: committedTargetWidth,
+                    centerShift: shift,
+                    animateOffset: true,
+                    isWideningSlide: false,
+                    holdDirection: .narrowing)
+            }
         }
-        return Resolution(width: targetWidth, isWideningSlide: false)
+
+        // On the exact render pass triggered when a hold releases, snap both
+        // width and centerShift atomically without animating `offsetX` so the
+        // anchored edge never bounces.
+        let matchesCommitted =
+            abs(targetWidth - committedTargetWidth) <= 0.5
+            && abs(targetMinX - committedTargetMinX) <= 0.5
+            && abs(containerWidth - committedContainerWidth) <= 0.5
+        let isJustReleased = matchesCommitted && releasedAtGeneration == releaseGeneration
+        return Resolution(
+            width: targetWidth,
+            centerShift: targetShift,
+            animateOffset: !isJustReleased,
+            isWideningSlide: false,
+            holdDirection: nil)
     }
 
     /// Commits geometry updates from `.onChange` after frame 0 and schedules
-    /// or cancels the deferred widen timer.
+    /// or cancels the deferred hold-release timer.
     func commit(
         targetWidth: CGFloat,
+        targetMinX: CGFloat,
         containerWidth: CGFloat,
         animateLayout: Bool,
         reduceMotion: Bool,
-        widenDelay: Duration = TabletGlassPanelStyle.dockedWidenDelay
+        widenDelay: Duration = TabletGlassPanelStyle.dockedWidenDelay,
+        narrowDelay: Duration = TabletGlassPanelStyle.dockedNarrowDelay
     ) {
-        let shouldHold = Self.shouldHoldPreviousWidth(
+        if let hold = activeHold {
+            let sameContainer = abs(containerWidth - hold.containerWidth) <= 0.5
+            let unchangedTarget = abs(targetWidth - hold.targetWidth) <= 0.5
+            if !animateLayout || reduceMotion || !sameContainer {
+                cancel()
+                committedTargetWidth = targetWidth
+                committedTargetMinX = targetMinX
+                committedContainerWidth = containerWidth
+                return
+            }
+            if unchangedTarget {
+                committedTargetWidth = targetWidth
+                committedTargetMinX = targetMinX
+                committedContainerWidth = containerWidth
+                return
+            }
+            switch hold.direction {
+            case .widening:
+                if targetWidth > hold.heldWidth + 0.5, targetWidth >= hold.targetWidth - 0.5 {
+                    activeHold = ActiveHold(
+                        direction: .widening,
+                        heldWidth: hold.heldWidth,
+                        heldOriginMinX: hold.heldOriginMinX,
+                        containerWidth: containerWidth,
+                        targetWidth: targetWidth)
+                    releasedAtGeneration = nil
+                    committedTargetWidth = targetWidth
+                    committedTargetMinX = targetMinX
+                    committedContainerWidth = containerWidth
+                    scheduleRelease(after: widenDelay)
+                    return
+                } else if targetWidth < hold.heldWidth - 0.5 {
+                    activeHold = ActiveHold(
+                        direction: .narrowing,
+                        heldWidth: hold.heldWidth,
+                        heldOriginMinX: hold.heldOriginMinX,
+                        containerWidth: containerWidth,
+                        targetWidth: targetWidth)
+                    releasedAtGeneration = nil
+                    committedTargetWidth = targetWidth
+                    committedTargetMinX = targetMinX
+                    committedContainerWidth = containerWidth
+                    scheduleRelease(after: narrowDelay)
+                    return
+                } else {
+                    cancel()
+                    committedTargetWidth = targetWidth
+                    committedTargetMinX = targetMinX
+                    committedContainerWidth = containerWidth
+                    return
+                }
+            case .narrowing:
+                if targetWidth < hold.heldWidth - 0.5, targetWidth <= hold.targetWidth + 0.5 {
+                    activeHold = ActiveHold(
+                        direction: .narrowing,
+                        heldWidth: hold.heldWidth,
+                        heldOriginMinX: hold.heldOriginMinX,
+                        containerWidth: containerWidth,
+                        targetWidth: targetWidth)
+                    releasedAtGeneration = nil
+                    committedTargetWidth = targetWidth
+                    committedTargetMinX = targetMinX
+                    committedContainerWidth = containerWidth
+                    scheduleRelease(after: narrowDelay)
+                    return
+                } else if targetWidth > hold.heldWidth + 0.5 {
+                    activeHold = ActiveHold(
+                        direction: .widening,
+                        heldWidth: hold.heldWidth,
+                        heldOriginMinX: hold.heldOriginMinX,
+                        containerWidth: containerWidth,
+                        targetWidth: targetWidth)
+                    releasedAtGeneration = nil
+                    committedTargetWidth = targetWidth
+                    committedTargetMinX = targetMinX
+                    committedContainerWidth = containerWidth
+                    scheduleRelease(after: widenDelay)
+                    return
+                } else {
+                    cancel()
+                    committedTargetWidth = targetWidth
+                    committedTargetMinX = targetMinX
+                    committedContainerWidth = containerWidth
+                    return
+                }
+            }
+        }
+
+        if let direction = Self.holdDirection(
             previousTargetWidth: committedTargetWidth,
             nextTargetWidth: targetWidth,
             previousContainerWidth: committedContainerWidth,
             nextContainerWidth: containerWidth,
             animateLayout: animateLayout,
             reduceMotion: reduceMotion)
-
-        if shouldHold {
-            let held: CGFloat
-            if let existing = activeHeldWidth,
-                abs(containerWidth - activeHoldContainerWidth) <= 0.5,
-                existing < committedTargetWidth
-            {
-                held = existing
-            } else {
-                held = committedTargetWidth
-            }
-            activeHeldWidth = held
-            activeHoldContainerWidth = containerWidth
-            activeHoldTargetWidth = targetWidth
+        {
+            activeHold = ActiveHold(
+                direction: direction,
+                heldWidth: committedTargetWidth,
+                heldOriginMinX: committedTargetMinX,
+                containerWidth: containerWidth,
+                targetWidth: targetWidth)
+            releasedAtGeneration = nil
             committedTargetWidth = targetWidth
+            committedTargetMinX = targetMinX
             committedContainerWidth = containerWidth
-            scheduleRelease(after: widenDelay)
+            scheduleRelease(after: direction == .widening ? widenDelay : narrowDelay)
             return
         }
 
-        let containerChanged = abs(containerWidth - activeHoldContainerWidth) > 0.5
-        let targetChanged = abs(targetWidth - activeHoldTargetWidth) > 0.5
-        if activeHeldWidth != nil,
-            !animateLayout || reduceMotion || containerChanged || targetChanged
+        if abs(targetWidth - committedTargetWidth) > 0.5
+            || abs(targetMinX - committedTargetMinX) > 0.5
+            || abs(containerWidth - committedContainerWidth) > 0.5
+            || !animateLayout
+            || reduceMotion
         {
-            releaseTask?.cancel()
-            releaseTask = nil
-            activeHeldWidth = nil
-            activeHoldContainerWidth = 0
-            activeHoldTargetWidth = 0
+            releasedAtGeneration = nil
         }
         committedTargetWidth = targetWidth
+        committedTargetMinX = targetMinX
         committedContainerWidth = containerWidth
     }
 
     func cancel() {
         releaseTask?.cancel()
         releaseTask = nil
-        activeHeldWidth = nil
-        activeHoldContainerWidth = 0
-        activeHoldTargetWidth = 0
+        activeHold = nil
+        releasedAtGeneration = nil
     }
 
     private func scheduleRelease(after delay: Duration) {
@@ -286,12 +521,31 @@ final class DockedCanvasWidthHold {
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled, let self else { return }
             self.releaseTask = nil
-            guard self.activeHeldWidth != nil else { return }
-            self.activeHeldWidth = nil
-            self.activeHoldContainerWidth = 0
-            self.activeHoldTargetWidth = 0
+            guard self.activeHold != nil else { return }
+            self.activeHold = nil
             self.releaseGeneration &+= 1
+            self.releasedAtGeneration = self.releaseGeneration
         }
+    }
+
+    static func holdDirection(
+        previousTargetWidth: CGFloat,
+        nextTargetWidth: CGFloat,
+        previousContainerWidth: CGFloat,
+        nextContainerWidth: CGFloat,
+        animateLayout: Bool,
+        reduceMotion: Bool
+    ) -> Direction? {
+        guard animateLayout, !reduceMotion else { return nil }
+        guard previousTargetWidth > 0, previousContainerWidth > 0 else { return nil }
+        guard abs(nextContainerWidth - previousContainerWidth) <= 0.5 else { return nil }
+        if nextTargetWidth > previousTargetWidth + 0.5 {
+            return .widening
+        }
+        if nextTargetWidth < previousTargetWidth - 0.5 {
+            return .narrowing
+        }
+        return nil
     }
 
     static func shouldHoldPreviousWidth(
@@ -302,10 +556,13 @@ final class DockedCanvasWidthHold {
         animateLayout: Bool,
         reduceMotion: Bool
     ) -> Bool {
-        guard animateLayout, !reduceMotion else { return false }
-        guard previousTargetWidth > 0, previousContainerWidth > 0 else { return false }
-        guard abs(nextContainerWidth - previousContainerWidth) <= 0.5 else { return false }
-        return nextTargetWidth > previousTargetWidth + 0.5
+        holdDirection(
+            previousTargetWidth: previousTargetWidth,
+            nextTargetWidth: nextTargetWidth,
+            previousContainerWidth: previousContainerWidth,
+            nextContainerWidth: nextContainerWidth,
+            animateLayout: animateLayout,
+            reduceMotion: reduceMotion) != nil
     }
 }
 
@@ -357,6 +614,11 @@ enum TabletGlassPanelStyle {
     /// spring's immediate velocity burst (which whipped panels offscreen in
     /// ~108ms) and completes cleanly at 280ms with no offscreen tail.
     static let panelCloseAnimation: Animation = .timingCurve(0.32, 0.0, 0.28, 1.0, duration: 0.28)
+    /// Delay after a docked open starts before narrowing the held wider canvas
+    /// to its resting width (clears the 260ms `panelOpenAnimation` spring travel
+    /// with a 40ms margin so TextKit reflow and `TranscriptView` width-reflow
+    /// scrolling never compete with the slide).
+    static let dockedNarrowDelay: Duration = .milliseconds(300)
     /// Delay after a docked close starts before widening the held narrower
     /// canvas to its resting width (clears the 280ms `panelCloseAnimation`
     /// with a 20ms margin so widening never competes with the slide).
@@ -854,7 +1116,8 @@ struct TabletShellView<
     @ViewBuilder var sidebarHeader: SidebarHeader
     @ViewBuilder var sidebarContent: SidebarContent
     @ViewBuilder var canvas: Canvas
-    @ViewBuilder var rightPanel: (_ target: RightDetailTarget?, _ inspectorContent: AnyView?) -> RightPanel
+    @ViewBuilder var rightPanel:
+        (_ target: RightDetailTarget?, _ inspectorContent: AnyView?, _ warmShell: Bool) -> RightPanel
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.duoVerticalRail) private var duoVerticalRail
@@ -875,6 +1138,10 @@ struct TabletShellView<
     /// offscreen so we can drop its opacity to 0 and release transient live
     /// sessions while keeping lightweight `BotBoard` navigation warm.
     @State private var rightHiddenSettled = true
+    @State private var rightVisuallyOpen = false
+    @State private var rightShellWarmed = false
+    @State private var mountedRightKey: RightPanelContentKey = .none
+    @State private var rightRevealTask: Task<Void, Never>?
     @State private var cachedRightTarget: RightDetailTarget?
     @State private var cachedRightInspector: AnyView?
     /// Remembers whether each side panel was last presented as a drawer so the
@@ -887,12 +1154,28 @@ struct TabletShellView<
     /// synchronously before frame 0 on panel toggles without propagating
     /// `EnvironmentValues` diffs into child trees.
     @State private var spinnerCoordinator = PanelSpinnerPauseCoordinator()
-    /// Holds the pre-close narrower canvas width during docked close slides
-    /// so frame 0 never clips or triggers mid-slide widening reflow.
+    /// Constant observable interactivity gate for the persistent right panel
+    /// so open/close toggles update only leaf shortcut and session-tracking
+    /// modifiers instead of broadcasting an environment diff on frame 0.
+    @State private var rightPanelInteractivityGate = RightPanelInteractivityGate(isInteractive: false)
+    /// Holds the pre-transition canvas width during docked open/close slides
+    /// so frame 0 never jumps, clips into Duo's rail, or triggers mid-slide reflow.
     @State private var canvasWidthHold = DockedCanvasWidthHold()
+
+    private enum RightPanelContentKey: Equatable {
+        case none
+        case target(RightDetailTarget)
+        case inspector
+    }
+
+    private struct RightPreMountTrigger: Equatable {
+        let needsPreMount: Bool
+        let key: RightPanelContentKey
+    }
 
     private struct CanvasGeometryKey: Equatable {
         let targetWidth: CGFloat
+        let targetMinX: CGFloat
         let containerWidth: CGFloat
         let animateLayout: Bool
         let reduceMotion: Bool
@@ -907,52 +1190,83 @@ struct TabletShellView<
         let activeTarget = shell.rightDetailTarget
         let activeInspector = inspector.content
         let hasRightPanelContent = activeTarget != nil || activeInspector != nil
+        let activeRightKey: RightPanelContentKey =
+            if let activeTarget {
+                .target(activeTarget)
+            } else if activeInspector != nil {
+                .inspector
+            } else {
+                .none
+            }
+        let needsOffscreenPreMount =
+            animateLayout
+            && !reduceMotion
+            && layout.rightPresentation != .hidden
+            && hasRightPanelContent
+            && !rightVisuallyOpen
+            && (activeRightKey != mountedRightKey || rightHiddenSettled)
+        let visualLayout: AdaptiveShellState = {
+            guard needsOffscreenPreMount else { return layout }
+            var staged = layout
+            staged.setRightPanelOpen(false)
+            return staged
+        }()
+        let preMountTrigger = RightPreMountTrigger(
+            needsPreMount: needsOffscreenPreMount,
+            key: activeRightKey)
         let hasVerticalRail = duoVerticalRail.isActive
         let inset = TabletGlassPanelStyle.outerInset
 
         GeometryReader { proxy in
             let metrics = TabletShellLayoutMetrics.resolve(
                 containerSize: proxy.size,
-                layout: layout,
-                hasRightPanelContent: hasRightPanelContent,
+                layout: visualLayout,
+                hasRightPanelContent: hasRightPanelContent && !needsOffscreenPreMount,
                 hasVerticalRail: hasVerticalRail,
                 leadingOcclusion: occlusionInsets.leading)
             let leftAboveScrim = metrics.isLeftDrawer || (!metrics.isLeftVisible && leftWasDrawer)
             let rightAboveScrim = metrics.isRightDrawer || (!metrics.isRightVisible && rightWasDrawer)
             let effectiveRightPresentation: ShellPanelPresentation =
                 metrics.isRightDrawer ? .drawer : (metrics.isRightVisible ? .docked : .hidden)
-            let displayedRightTarget = metrics.isRightVisible ? activeTarget : cachedRightTarget
-            let displayedRightInspector = metrics.isRightVisible ? activeInspector : cachedRightInspector
-            let hasRenderedRightContent = displayedRightTarget != nil || displayedRightInspector != nil
+            let showActiveRightContent = metrics.isRightVisible || needsOffscreenPreMount
+            let displayedRightTarget = showActiveRightContent ? activeTarget : cachedRightTarget
+            let displayedRightInspector = showActiveRightContent ? activeInspector : cachedRightInspector
 
             let railClearance = metrics.railClearance(hasVerticalRail: hasVerticalRail)
             let targetCanvasFrameWidth = max(0, metrics.canvasWidth - railClearance)
+            let targetCanvasMinX = metrics.canvasOffsetX
             let canvasResolution = canvasWidthHold.resolve(
                 targetWidth: targetCanvasFrameWidth,
+                targetMinX: targetCanvasMinX,
                 containerWidth: metrics.containerWidth,
+                hasVerticalRail: hasVerticalRail,
                 animateLayout: animateLayout,
                 reduceMotion: reduceMotion)
             let canvasFrameWidth = canvasResolution.width
-            let canvasSlideOffset = metrics.canvasCenterShift - railClearance / 2
+            let canvasSlideOffset = canvasResolution.centerShift
             let slideDirections = TabletShellSlideDirections.resolve(
                 metrics: metrics,
                 isCanvasWidening: canvasResolution.isWideningSlide,
                 leftWasDrawer: leftWasDrawer)
+            let canvasAnimation =
+                canvasResolution.animateOffset ? animation(for: slideDirections.canvas) : nil
             let canvasGeometryKey = CanvasGeometryKey(
                 targetWidth: targetCanvasFrameWidth,
+                targetMinX: targetCanvasMinX,
                 containerWidth: metrics.containerWidth,
                 animateLayout: animateLayout,
                 reduceMotion: reduceMotion)
 
             ZStack(alignment: .topLeading) {
-                // Layer 0: Center canvas. Opening a docked panel narrows once
-                // on frame 0; closing holds the narrower width through the
-                // slide and widens once after `dockedWidenDelay` so the canvas
-                // stays strictly inside `containerWidth` with zero mid-slide
-                // TextKit/`LazyVStack` reflow.
+                // Layer 0: Center canvas. Both opening (narrowing) and closing
+                // (widening) a docked panel hold the pre-transition canvas
+                // width through the slide and snap once after
+                // `dockedNarrowDelay` / `dockedWidenDelay` so the canvas stays
+                // strictly inside `containerWidth` (and clear of Duo's right
+                // Vertical Bar) with zero mid-slide TextKit/`LazyVStack` reflow.
                 IsolatedHorizontalSlide(
                     offsetX: canvasSlideOffset,
-                    animation: animation(for: slideDirections.canvas)
+                    animation: canvasAnimation
                 ) {
                     canvas
                         .frame(width: canvasFrameWidth, height: metrics.containerHeight)
@@ -1000,10 +1314,10 @@ struct TabletShellView<
                 .zIndex(leftAboveScrim ? 3 : 1)
 
                 // Layer 1 (docked) or 3 (drawer): Persistent Right Detail Panel.
-                // Always mounts the slide transform container (holding a zero-cost
-                // `Color.clear` before first open) so even the very first open
-                // glides cleanly from offscreen, while keeping `BotBoard`'s
-                // `UINavigationController` warm across close/reopen toggles.
+                // Keeps its container and warm `BotBoard` `NavigationStack`
+                // structurally mounted offscreen without `if/else` swaps so
+                // cold first open and transient reopens pre-mount offscreen
+                // before sliding in smoothly from offscreen.
                 ZStack(alignment: .trailing) {
                     Color.clear
                         .allowsHitTesting(false)
@@ -1011,29 +1325,22 @@ struct TabletShellView<
                         offsetX: metrics.rightOffsetX,
                         animation: animation(for: slideDirections.right)
                     ) {
-                        Group {
-                            if hasRenderedRightContent {
-                                rightPanelContainer(
-                                    width: metrics.rightWidth,
-                                    hasVerticalRail: hasVerticalRail,
-                                    target: displayedRightTarget,
-                                    inspectorContent: displayedRightInspector
-                                )
-                            } else {
-                                Color.clear
-                                    .frame(width: metrics.rightWidth)
-                                    .frame(maxHeight: .infinity)
-                            }
-                        }
+                        rightPanelContainer(
+                            width: metrics.rightWidth,
+                            hasVerticalRail: hasVerticalRail,
+                            target: displayedRightTarget,
+                            inspectorContent: displayedRightInspector,
+                            warmShell: rightShellWarmed
+                        )
                         .padding(.top, inset)
                         .padding(.trailing, metrics.rightTrailingInset)
                         .padding(.bottom, inset)
                         .ignoresSafeArea(.container, edges: .horizontal)
                         .allowsHitTesting(metrics.isRightVisible)
                         .accessibilityHidden(!metrics.isRightVisible)
-                        .environment(\.rightPanelInteractive, metrics.isRightVisible)
+                        .environment(\.rightPanelInteractivityGate, rightPanelInteractivityGate)
                         .environment(\.panelSpinnerPauseGate, spinnerCoordinator.right)
-                        .opacity(rightHiddenSettled && !metrics.isRightVisible ? 0 : 1)
+                        .opacity(rightHiddenSettled && !metrics.isRightVisible && !needsOffscreenPreMount ? 0 : 1)
                     }
                 }
                 .frame(width: metrics.containerWidth, alignment: .trailing)
@@ -1046,15 +1353,19 @@ struct TabletShellView<
             .onChange(of: canvasGeometryKey, initial: true) { _, next in
                 canvasWidthHold.commit(
                     targetWidth: next.targetWidth,
+                    targetMinX: next.targetMinX,
                     containerWidth: next.containerWidth,
                     animateLayout: next.animateLayout,
                     reduceMotion: next.reduceMotion)
             }
-            .onChange(of: layout.leftPresentation, initial: true) { old, next in
+            .onChange(of: visualLayout.leftPresentation, initial: true) { old, next in
                 handleLeftPresentationChange(from: old, to: next)
             }
             .onChange(of: effectiveRightPresentation, initial: true) { old, next in
                 handleRightPresentationChange(from: old, to: next)
+            }
+            .onChange(of: preMountTrigger, initial: true) { _, trigger in
+                handleRightPreMountTrigger(trigger)
             }
             .onChange(of: activeTarget, initial: true) { _, next in
                 if let next {
@@ -1092,11 +1403,19 @@ struct TabletShellView<
             await Task.yield()
             animateLayout = true
             spinnerCoordinator.animationsEnabled = !reduceMotion
+            // Warm up the offscreen right-panel `NavigationStack` once launch
+            // settles so the very first right-panel open never pays the
+            // 103-145ms `UINavigationController` cold-mount stall on frame 0.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            rightShellWarmed = true
         }
         .onDisappear {
             shell.onWillChangePanelPresentation = nil
             leftSettleTask?.cancel()
             rightSettleTask?.cancel()
+            rightRevealTask?.cancel()
+            rightPanelInteractivityGate.isInteractive = false
             spinnerCoordinator.endSlide()
             canvasWidthHold.cancel()
         }
@@ -1104,13 +1423,41 @@ struct TabletShellView<
 
     private func wirePreTransitionPauseHook() {
         let coordinator = spinnerCoordinator
-        shell.onWillChangePanelPresentation = { [weak coordinator] _, next in
+        let interactivityGate = rightPanelInteractivityGate
+        shell.onWillChangePanelPresentation = { [weak coordinator, weak interactivityGate] _, next in
             guard let coordinator else { return }
             coordinator.beginSlide()
             coordinator.setLeftHidden(next.leftPresentation == .hidden)
             if next.rightPresentation == .hidden {
                 coordinator.setRightHidden(true)
+                interactivityGate?.isInteractive = false
             }
+        }
+    }
+
+    private func handleRightPreMountTrigger(_ trigger: RightPreMountTrigger) {
+        rightRevealTask?.cancel()
+        rightRevealTask = nil
+        guard trigger.needsPreMount else {
+            if trigger.key != .none, rightVisuallyOpen || !animateLayout || reduceMotion {
+                mountedRightKey = trigger.key
+            }
+            return
+        }
+        rightSettleTask?.cancel()
+        let key = trigger.key
+        rightRevealTask = Task { @MainActor in
+            // Commit the newly mounted right-panel subtree in its own
+            // offscreen CoreAnimation transaction before starting the slide.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+            guard !Task.isCancelled else { return }
+            rightRevealTask = nil
+            rightHiddenSettled = false
+            mountedRightKey = key
         }
     }
 
@@ -1145,17 +1492,25 @@ struct TabletShellView<
         from old: ShellPanelPresentation, to next: ShellPanelPresentation
     ) {
         spinnerCoordinator.setRightHidden(next == .hidden)
+        rightPanelInteractivityGate.isInteractive = (next != .hidden)
         if old != next {
             spinnerCoordinator.beginSlide()
         }
         rightSettleTask?.cancel()
         if next != .hidden {
             rightHiddenSettled = false
+            rightVisuallyOpen = true
             rightWasDrawer = (next == .drawer)
             cachedRightTarget = shell.rightDetailTarget
             cachedRightInspector = shell.rightDetailTarget == nil ? inspector.content : nil
+            if let target = cachedRightTarget {
+                mountedRightKey = .target(target)
+            } else if cachedRightInspector != nil {
+                mountedRightKey = .inspector
+            }
             return
         }
+        rightVisuallyOpen = false
         if !animateLayout || reduceMotion {
             rightHiddenSettled = true
             rightWasDrawer = false
@@ -1178,11 +1533,17 @@ struct TabletShellView<
     /// `.botPage` `BotBoard` instances warm for zero-lag reopen.
     private func releaseTransientRightContentIfNeeded() {
         cachedRightInspector = nil
+        if mountedRightKey == .inspector {
+            mountedRightKey = .none
+        }
         if let target = cachedRightTarget {
             if case .botPage = target {
-                // Keep warm NavigationStack for board pages.
+                // Keep warm NavigationStack and board page.
             } else {
                 cachedRightTarget = nil
+                if mountedRightKey == .target(target) {
+                    mountedRightKey = .none
+                }
             }
         }
     }
@@ -1240,13 +1601,14 @@ struct TabletShellView<
         width: CGFloat,
         hasVerticalRail: Bool,
         target: RightDetailTarget?,
-        inspectorContent: AnyView?
+        inspectorContent: AnyView?,
+        warmShell: Bool
     ) -> some View {
         let radius = TabletGlassPanelStyle.rightPanelCornerRadius(
             concentric: concentricPanelRadius,
             hasVerticalRail: hasVerticalRail
         )
-        return rightPanel(target, inspectorContent)
+        return rightPanel(target, inspectorContent, warmShell)
             .frame(width: width)
             .frame(maxHeight: .infinity)
             .modifier(FloatingPanelSurfaceModifier(cornerRadius: radius))

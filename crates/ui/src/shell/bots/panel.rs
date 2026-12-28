@@ -81,6 +81,51 @@ impl PanelItem {
     }
 }
 
+/// The Botboard's right detail panel card behind a cached GPUI view boundary
+/// (mirroring [`super::super::sidebar_pane::SidebarPane`]): idle pulse-clock
+/// ticks replay the panel's paint list instead of rebuilding its markdown and
+/// layout tree, while [`BoardUi::panel_live`] paints animated loaders and
+/// hover fades on top.
+pub(in crate::shell) struct BotPanelPane {
+    shell: gpui::WeakEntity<Shell>,
+    observation: Option<Subscription>,
+    #[cfg(test)]
+    renders: usize,
+}
+
+impl BotPanelPane {
+    pub(in crate::shell) fn new(shell: gpui::WeakEntity<Shell>) -> Self {
+        Self {
+            shell,
+            observation: None,
+            #[cfg(test)]
+            renders: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::shell) fn render_count(&self) -> usize {
+        self.renders
+    }
+}
+
+impl Render for BotPanelPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell) = self.shell.upgrade() else {
+            return Empty.into_any_element();
+        };
+        if self.observation.is_none() {
+            self.observation = Some(cx.observe(&shell, |_, _, cx| cx.notify()));
+        }
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let live = shell.read(cx).board.panel_live.clone();
+        live.scope(|| shell.update(cx, |shell, cx| shell.render_panel_pane_content(window, cx)))
+    }
+}
+
 /// The panel header's glyph and title. Item actions join it through
 /// [`Shell::set_panel_actions`]; there is no subtitle (a panel says where
 /// things stand in its body).
@@ -324,7 +369,7 @@ impl Shell {
     }
 
     /// Shut at once (the bot changed under it).
-    pub(super) fn close_panel_now(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_panel_now(&mut self, cx: &mut Context<Self>) {
         self.board.panel = None;
         self.board.panel_under_sheet = None;
         self.board.panel_last = None;
@@ -556,6 +601,47 @@ impl Shell {
         Some(motion::fade_quick("bot-workspace-sheet-fade", backdrop).into_any_element())
     }
 
+    /// Renders the right-column panel card inside the cached [`BotPanelPane`]
+    /// boundary. If the displayed item no longer resolves, closes the panel
+    /// cleanly and renders an empty card shell so the chat never stays narrowed.
+    pub(super) fn render_panel_pane_content(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(item) = self
+            .right_column_panel()
+            .cloned()
+            .or_else(|| self.board.panel_last.clone())
+        else {
+            return Empty.into_any_element();
+        };
+        match self.render_panel_card(&item, window, cx) {
+            Some(card) => card,
+            None => {
+                if self.board.panel.as_ref() == Some(&item) {
+                    self.close_panel(cx);
+                } else if self.board.panel_under_sheet.as_ref() == Some(&item) {
+                    self.board.panel_under_sheet = None;
+                }
+                if self.board.panel_recent.as_ref() == Some(&item) {
+                    self.board.panel_recent = None;
+                }
+                let card_bg = crate::appearance::chat_style::panel_background(
+                    crate::appearance::chat_style::settings(cx),
+                    Theme::of(cx),
+                    true,
+                );
+                div()
+                    .size_full()
+                    .rounded(px(PANEL_CORNER_RADIUS))
+                    .bg(card_bg)
+                    .shadow_sm()
+                    .into_any_element()
+            }
+        }
+    }
+
     /// The panel card for `item`, `None` when it no longer resolves (the
     /// project went away, or the bot).
     pub(super) fn render_panel_card(
@@ -574,6 +660,12 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        // Right-column cards render inside the cached `BotPanelPane` boundary
+        // (and enter via `panel_tween`), so inner `with_animation` fades are
+        // reserved for uncached centered global sheets (`!framed`) — an
+        // `AnimationElement` starting at opacity 0 inside a cached view would
+        // capture invisible frame 0 until an unrelated notify arrived.
+        let animate_inner = !framed;
         let theme = Theme::of(cx).clone();
         let bot = {
             let state = self.state.read(cx);
@@ -592,15 +684,21 @@ impl Shell {
             // The Needs you page: its cards alone, no frame or title.
             PanelItem::NeedsYou => {
                 let page = self.render_needs_page(&bot, &theme, window, cx);
-                return Some(motion::fade_quick("bot-panel-needs", page).into_any_element());
+                return Some(if animate_inner {
+                    motion::fade_quick("bot-panel-needs", page).into_any_element()
+                } else {
+                    page.into_any_element()
+                });
             }
             // A single Needs you item card in the Right Detail Panel.
             PanelItem::Need(key) => {
                 let page = self.render_single_need_panel(&bot, key, &theme, window, cx)?;
-                return Some(
+                return Some(if animate_inner {
                     motion::fade_quick(SharedString::from(format!("bot-panel-need-{key}")), page)
-                        .into_any_element(),
-                );
+                        .into_any_element()
+                } else {
+                    page.into_any_element()
+                });
             }
             // A plan is a work item waiting on its approval: one page.
             PanelItem::Plan(id) => self.render_work_item(id, &theme, window, cx)?,
@@ -705,6 +803,11 @@ impl Shell {
         // An empty item: what its body still shows (a filter, say) on top,
         // the message centred in the rest.
         let body = if let Some(empty) = self.board.panel_empty.take() {
+            let empty_view: AnyElement = if animate_inner {
+                motion::fade_quick(content_key, div().child(empty)).into_any_element()
+            } else {
+                div().child(empty).into_any_element()
+            };
             div()
                 .flex_1()
                 .min_h_0()
@@ -720,25 +823,31 @@ impl Shell {
                         .justify_center()
                         .px(px(32.0))
                         .pb(px(56.0))
-                        .child(motion::fade_quick(content_key, div().child(empty))),
+                        .child(empty_view),
                 )
                 .into_any_element()
         } else if matches!(
             item,
             PanelItem::Thread(_) | PanelItem::Session(_) | PanelItem::Topic(_)
         ) {
-            div()
-                .flex_1()
-                .min_h_0()
-                .child(motion::fade_quick(content_key, body.size_full()))
-                .into_any_element()
+            let content: AnyElement = if animate_inner {
+                motion::fade_quick(content_key, body.size_full()).into_any_element()
+            } else {
+                body.size_full().into_any_element()
+            };
+            div().flex_1().min_h_0().child(content).into_any_element()
         } else {
+            let content: AnyElement = if animate_inner {
+                motion::fade_quick(content_key, body).into_any_element()
+            } else {
+                body.into_any_element()
+            };
             div()
                 .id("bot-panel-body")
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
-                .child(motion::fade_quick(content_key, body))
+                .child(content)
                 .into_any_element()
         };
         // A form's buttons stay put at the foot while its fields scroll.

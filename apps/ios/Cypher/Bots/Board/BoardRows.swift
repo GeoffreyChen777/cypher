@@ -221,39 +221,58 @@ struct WorkRow: View {
 
 // MARK: - Markdown
 
-/// Caches parsed markdown blocks for `BotMarkdown` so re-renders inside the
-/// Right Detail Panel never re-parse unchanged markdown on the main thread.
-@MainActor
-private final class BotMarkdownMemo {
-    private var lastText: String?
-    private var lastBlocks: [TopBlock] = []
-
-    func parse(_ text: String) -> [TopBlock] {
-        if lastText == text {
-            return lastBlocks
-        }
-        let blocks = MarkdownParser.parse(text)
-        lastText = text
-        lastBlocks = blocks
-        return blocks
-    }
-}
-
 /// Agent-written markdown (a request, a summary, a step note, a result) in
-/// the transcript's blocks, at a page's reading size.
+/// the transcript's blocks, at a page's reading size. Coalesces consecutive
+/// prose blocks into one memoized `SelectableTranscriptText` per contiguous run.
 struct BotMarkdown: View {
     let text: String
     var cacheKey = "bot-md"
-    @State private var memo = BotMarkdownMemo()
 
     var body: some View {
-        let blocks = memo.parse(text)
+        let chunks = MarkdownDocumentCache.chunks(text)
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { ix, top in
-                MarkdownBlockView(block: top.block, cacheKey: "\(cacheKey)/\(ix)")
+            ForEach(Array(chunks.enumerated()), id: \.offset) { ix, chunk in
+                MarkdownChunkView(chunk: chunk, cacheKey: "\(cacheKey)/\(ix)", blockGap: 8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Emits coalesced, bounded markdown chunks as individual rows inside a SwiftUI
+/// `List` `Section` so long documents (`WorkItemPage` results/briefs,
+/// `BotPostPage`, `RoutinePage` summaries) virtualize via `UICollectionView`
+/// instead of constructing dozens of eager offscreen `UITextView`s on frame 0.
+struct BotMarkdownListRows: View {
+    let text: String
+    var cacheKey = "bot-md"
+    var verticalPadding: CGFloat = 4
+    var blockGap: CGFloat = 8
+    var maxProseBlocks = 6
+    var maxProseCharacters = 1_400
+
+    var body: some View {
+        let chunks = MarkdownDocumentCache.chunks(
+            text,
+            maxProseBlocks: maxProseBlocks,
+            maxProseCharacters: maxProseCharacters)
+        if chunks.count <= 1, let only = chunks.first {
+            MarkdownChunkView(chunk: only, cacheKey: "\(cacheKey)/0", blockGap: blockGap)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, verticalPadding)
+        } else {
+            ForEach(Array(chunks.enumerated()), id: \.offset) { ix, chunk in
+                let isFirst = ix == 0
+                let isLast = ix == chunks.count - 1
+                MarkdownChunkView(chunk: chunk, cacheKey: "\(cacheKey)/\(ix)", blockGap: blockGap)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, isFirst ? verticalPadding : 0)
+                    .padding(.bottom, isLast ? verticalPadding : 0)
+                    .listRowInsets(.top, isFirst ? nil : blockGap / 2)
+                    .listRowInsets(.bottom, isLast ? nil : blockGap / 2)
+                    .listRowSeparator(.hidden)
+            }
+        }
     }
 }
 
