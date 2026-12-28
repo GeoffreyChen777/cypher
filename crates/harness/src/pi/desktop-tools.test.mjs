@@ -62,12 +62,18 @@ process.env.CYPHER_DESKTOP_CONTROL = "1";
 const {
   default: extension,
   DESKTOP_CONTROL_PROMPT,
+  DESKTOP_RUN_PROMPT,
   DESKTOP_TOOL_DESCRIPTORS,
+  DESKTOP_RUN_TOOL_DESCRIPTORS,
+  PRUNED_SCREENSHOT_PLACEHOLDER,
+  DEFAULT_DESKTOP_IMAGE_WINDOW,
+  parseDesktopImageWindow,
+  pruneOldDesktopScreenshots,
 } = await import("./desktop-tools.ts");
 
 const SAMPLE_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
-function registerWithEnv(envPatch) {
+function registerWithEnv(envPatch, eventsOut) {
   const prev = {};
   for (const [k, v] of Object.entries(envPatch)) {
     prev[k] = process.env[k];
@@ -76,7 +82,12 @@ function registerWithEnv(envPatch) {
   }
   const registered = new Map();
   try {
-    extension({ registerTool: (tool) => registered.set(tool.name, tool) });
+    extension({
+      registerTool: (tool) => registered.set(tool.name, tool),
+      on: (event, handler) => {
+        if (eventsOut) eventsOut.set(event, handler);
+      },
+    });
   } finally {
     for (const [k, v] of Object.entries(prev)) {
       if (v === undefined) delete process.env[k];
@@ -381,4 +392,186 @@ test("forwards desktop_windows open_app and desktop_act maxSettleMs cleanly", as
     args: actArgs,
     toolCallId: "call-act-settle",
   });
+});
+
+test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards DesktopTool RPC", async () => {
+  assert.deepEqual(
+    DESKTOP_RUN_TOOL_DESCRIPTORS.map((t) => t.name),
+    ["desktop_run"],
+  );
+  const runDesc = DESKTOP_RUN_TOOL_DESCRIPTORS[0];
+  assert.equal(runDesc.exposure, "model-only");
+  assert.deepEqual(Object.keys(runDesc.parameters.properties).sort(), ["app", "goal", "maxSteps"]);
+  assert.deepEqual(runDesc.parameters.required, ["goal"]);
+  assert.equal(runDesc.parameters.properties.maxSteps.minimum, 1);
+  assert.equal(runDesc.parameters.properties.maxSteps.maximum, 30);
+  assert.match(DESKTOP_RUN_PROMPT, /desktop_run/);
+  assert.match(DESKTOP_RUN_PROMPT, /Esc/);
+
+  // Standalone env mode="run" registers ONLY desktop_run (not the 4 direct tools).
+  const registered = registerWithEnv({ CYPHER_DESKTOP_CONTROL: "run", CYPHER_CHAT_ID: "chat-run" });
+  assert.deepEqual([...registered.keys()], ["desktop_run"]);
+
+  const calls = [];
+  globalThis.desktopEngine = async (method, params) => {
+    calls.push({ method, params });
+    return {
+      text: JSON.stringify({ summary: "Opened Notes", steps: 2, finalScreenshotPath: "/tmp/final.jpg" }),
+      images: [{ data: SAMPLE_PNG_B64, mimeType: "image/jpeg" }],
+      isError: false,
+    };
+  };
+  const args = { goal: "Create a note titled Hello", app: "Notes", maxSteps: 10 };
+  const result = await registered.get("desktop_run").execute("call-run-1", args);
+  assert.equal(result.isError, undefined);
+  assert.equal(result.content.length, 2);
+  assert.equal(result.content[1].type, "image");
+  assert.deepEqual(calls[0], {
+    method: "DesktopTool",
+    params: { chatId: "chat-desktop", tool: "desktop_run", args, toolCallId: "call-run-1" },
+  });
+
+  // Multiplexed worker sessionCtx with desktopControlMode="run" exposes ONLY desktop_run and uses its own chatId.
+  const sym = Symbol.for("cypher.pi.sessionContext.v1");
+  const prevStorage = globalThis[sym];
+  const storage = new AsyncLocalStorage();
+  globalThis[sym] = storage;
+  try {
+    const workerRunTools = new Map();
+    const ctx = {
+      chatId: "chat-worker-run",
+      desktopControlEnabled: true,
+      desktopControlMode: "run",
+      engineClientModule: client,
+    };
+    storage.run(ctx, () => extension({ registerTool: (t) => workerRunTools.set(t.name, t) }));
+    assert.deepEqual([...workerRunTools.keys()], ["desktop_run"]);
+    await storage.run(ctx, () => workerRunTools.get("desktop_run").execute("call-worker-run", { goal: "Check Mail" }));
+    assert.equal(calls[1].params.chatId, "chat-worker-run");
+    assert.equal(calls[1].params.tool, "desktop_run");
+  } finally {
+    if (prevStorage === undefined) delete globalThis[sym];
+    else globalThis[sym] = prevStorage;
+  }
+});
+
+test("pruneOldDesktopScreenshots keeps latest N screenshots and preserves system, tool_use, and thinking blocks", () => {
+  assert.equal(DEFAULT_DESKTOP_IMAGE_WINDOW, 2);
+  assert.equal(parseDesktopImageWindow("2"), 2);
+  assert.equal(parseDesktopImageWindow("0"), 0);
+  assert.equal(parseDesktopImageWindow("-1"), undefined);
+  assert.equal(parseDesktopImageWindow(""), undefined);
+
+  const systemMsg = { role: "system", content: "Static cached prefix" };
+  const assistant1 = {
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "Step 1 reasoning", thinkingSignature: "sig-1" },
+      { type: "redacted_thinking", data: "opaque-redacted-blob" },
+      { type: "text", text: "Taking screenshot 1" },
+      { type: "toolCall", id: "call-1", name: "desktop_screenshot", arguments: {} },
+    ],
+  };
+  const result1 = {
+    role: "toolResult",
+    toolCallId: "call-1",
+    toolName: "desktop_screenshot",
+    content: [
+      { type: "text", text: "Shot 1 meta" },
+      { type: "image", data: "img-1", mimeType: "image/jpeg" },
+    ],
+  };
+  const assistant2 = {
+    role: "assistant",
+    content: [
+      { type: "thinking", thinking: "Step 2 reasoning", thoughtSignature: "sig-2" },
+      { type: "tool_use", id: "call-2", name: "desktop_act", input: { action: { type: "click", x: 10, y: 20 } } },
+    ],
+  };
+  const result2 = {
+    role: "user",
+    content: [
+      {
+        type: "tool_result",
+        tool_use_id: "call-2",
+        content: [
+          { type: "text", text: "Shot 2 meta" },
+          { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "img-2" } },
+        ],
+      },
+    ],
+  };
+  const result3 = {
+    role: "toolResult",
+    toolCallId: "call-3",
+    toolName: "desktop_act",
+    content: [
+      { type: "text", text: "Shot 3 meta" },
+      { type: "image", data: "img-3", mimeType: "image/jpeg" },
+    ],
+  };
+  const result4 = {
+    role: "toolResult",
+    toolCallId: "call-4",
+    toolName: "desktop_act",
+    content: [
+      { type: "text", text: "Shot 4 meta" },
+      { type: "image", data: "img-4", mimeType: "image/png" },
+    ],
+  };
+
+  const original = [systemMsg, assistant1, result1, assistant2, result2, result3, result4];
+  const snapshotBefore = JSON.stringify(original);
+
+  const pruned = pruneOldDesktopScreenshots(original, 2);
+
+  // Input is never mutated.
+  assert.equal(JSON.stringify(original), snapshotBefore);
+  // System prompt and assistant thinking/redacted_thinking/tool_use messages keep reference equality.
+  assert.equal(pruned[0], systemMsg);
+  assert.equal(pruned[1], assistant1);
+  assert.equal(pruned[3], assistant2);
+  // Latest 2 screenshot messages (result3, result4) stay untouched with image blocks intact.
+  assert.equal(pruned[5], result3);
+  assert.equal(pruned[6], result4);
+  // Older screenshot blocks (result1, result2) are replaced with exact placeholder text.
+  assert.deepEqual(pruned[2].content, [
+    { type: "text", text: "Shot 1 meta" },
+    { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER },
+  ]);
+  assert.deepEqual(pruned[4].content, [
+    {
+      type: "tool_result",
+      tool_use_id: "call-2",
+      content: [
+        { type: "text", text: "Shot 2 meta" },
+        { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER },
+      ],
+    },
+  ]);
+
+  // When image count <= keepLatest, returns original array reference directly.
+  assert.equal(pruneOldDesktopScreenshots(original, 4), original);
+});
+
+test("Pi extension registers context pruning hook ONLY when CYPHER_DESKTOP_IMAGE_WINDOW is set", () => {
+  const withoutWindowEvents = new Map();
+  registerWithEnv({ CYPHER_DESKTOP_CONTROL: "1", CYPHER_CHAT_ID: "chat-direct", CYPHER_DESKTOP_IMAGE_WINDOW: undefined }, withoutWindowEvents);
+  assert.equal(withoutWindowEvents.has("context"), false, "direct mode without image window registers no context hook");
+
+  const withWindowEvents = new Map();
+  registerWithEnv({ CYPHER_DESKTOP_CONTROL: "1", CYPHER_CHAT_ID: "chat-sub", CYPHER_DESKTOP_IMAGE_WINDOW: "2" }, withWindowEvents);
+  assert.equal(withWindowEvents.has("context"), true, "sub-runner mode registers Pi context hook");
+
+  const hook = withWindowEvents.get("context");
+  const msgs = [
+    { role: "toolResult", content: [{ type: "image", data: "a", mimeType: "image/jpeg" }] },
+    { role: "toolResult", content: [{ type: "image", data: "b", mimeType: "image/jpeg" }] },
+    { role: "toolResult", content: [{ type: "image", data: "c", mimeType: "image/jpeg" }] },
+  ];
+  const out = hook({ messages: msgs });
+  assert.ok(out && Array.isArray(out.messages));
+  assert.deepEqual(out.messages[0].content, [{ type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER }]);
+  assert.equal(out.messages[1].content[0].type, "image");
+  assert.equal(out.messages[2].content[0].type, "image");
 });

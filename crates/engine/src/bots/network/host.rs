@@ -1047,6 +1047,7 @@ mod tests {
                 reasoning: Some(ReasoningLevel::XHigh),
                 model_options: options.clone(),
                 sandbox,
+                computer_use: None,
             };
             let peer = peer_thread_config(&main);
             assert_eq!(peer.harness, HarnessId::ClaudeCode);
@@ -1077,6 +1078,7 @@ mod tests {
                 reasoning: Some(ReasoningLevel::High),
                 model_options: options.clone(),
                 sandbox: SandboxLevel::ReadOnly,
+                computer_use: None,
             }),
             Some(crate::session::native::RUNTIME_AGY),
             Some("sess-agy"),
@@ -1111,6 +1113,7 @@ mod tests {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::ReadOnly,
+                computer_use: None,
             }),
             Some(crate::session::native::RUNTIME_AGY),
             Some("sess-agy"),
@@ -1129,6 +1132,7 @@ mod tests {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::ReadOnly,
+                computer_use: None,
             }),
             Some(crate::session::native::RUNTIME_AGY),
             Some("sess-agy"),
@@ -1158,6 +1162,7 @@ mod tests {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::ReadOnly,
+                computer_use: None,
             }),
             Some(crate::session::native::RUNTIME_CLAUDE),
             Some("sess-cc"),

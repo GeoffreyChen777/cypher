@@ -4,6 +4,7 @@
 //! Design contract: `docs/design/computer-use.md`.
 
 mod controller;
+mod runner;
 mod settings;
 mod tools;
 

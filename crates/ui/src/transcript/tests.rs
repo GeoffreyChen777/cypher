@@ -2651,6 +2651,7 @@ fn pi_chat(child: bool, non_pi: bool) -> Chat {
             reasoning: None,
             model_options: Default::default(),
             sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         }),
         created_at: chrono::Utc::now(),
         child: child.then(|| cypher_proto::ChildChat {

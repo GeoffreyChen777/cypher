@@ -114,6 +114,7 @@ impl Rig {
             reasoning: None,
             model_options: Default::default(),
             sandbox: cypher_proto::SandboxLevel::ReadOnly,
+            computer_use: None,
         });
         self.core.workspace.import_chat_row(&chat).unwrap();
     }

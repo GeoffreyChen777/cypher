@@ -1144,4 +1144,107 @@ fn desktop_control_prompt_in_rust_matches_typescript_verbatim() {
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("open_app"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("maxSettleMs"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("clickWarning"));
+
+    let run_marker = "export const DESKTOP_RUN_PROMPT = `";
+    let run_start = ts
+        .find(run_marker)
+        .expect("DESKTOP_RUN_PROMPT export in desktop-tools.ts")
+        + run_marker.len();
+    let run_rest = &ts[run_start..];
+    let run_end = run_rest
+        .find(closing)
+        .expect("closing template literal for DESKTOP_RUN_PROMPT")
+        + "</computer_use>".len();
+    let run_unescaped = run_rest[..run_end].replace("\\`", "`");
+    assert_eq!(
+        crate::DESKTOP_RUN_PROMPT,
+        run_unescaped,
+        "crates/harness/src/lib.rs DESKTOP_RUN_PROMPT must match desktop-tools.ts verbatim"
+    );
+    assert!(crate::DESKTOP_RUN_PROMPT.contains("desktop_run"));
+    assert!(crate::DESKTOP_RUN_PROMPT.contains("Esc"));
+}
+
+#[test]
+fn worker_open_spec_supports_delegated_run_and_desktop_subrunner() {
+    let dir = tempfile::tempdir().unwrap();
+    let harness = PiHarness::new(dir.path().join("sessions"))
+        .with_support_dir(dir.path().join("support"))
+        .with_runtime_environment(dir.path().join("agent"), dir.path().join("pkg"));
+    let cwd = dir.path().display().to_string();
+
+    // Mode B: DelegatedRun exposes CYPHER_DESKTOP_CONTROL=run and no image window.
+    let delegated = crate::RunHostContext {
+        chat_id: Some("chat-delegated".into()),
+        desktop_prompt: Some(crate::DESKTOP_RUN_PROMPT.into()),
+        desktop_mode: crate::DesktopControlMode::DelegatedRun,
+        ..Default::default()
+    };
+    let spec = harness
+        .worker_open_spec(
+            &cwd,
+            &delegated,
+            Some(crate::DESKTOP_RUN_PROMPT.into()),
+            spawn::Launch::default(),
+        )
+        .expect("delegated worker_open_spec");
+    assert_eq!(
+        spec.env.get("CYPHER_DESKTOP_CONTROL").map(String::as_str),
+        Some("run")
+    );
+    assert!(!spec.env.contains_key("CYPHER_DESKTOP_IMAGE_WINDOW"));
+    assert!(spec.tools.is_none());
+
+    // DesktopSubRunner: strictly desktop-only tools, noMcp, in-memory session, image window set.
+    let sub = crate::RunHostContext {
+        chat_id: Some("chat-parent".into()),
+        profile: RunProfile::DesktopSubRunner(crate::DesktopSubRunnerEnv {
+            sub_run_id: "sub-42".into(),
+            system_prompt: "Focus Safari.".into(),
+            image_window: 2,
+        }),
+        ..Default::default()
+    };
+    let sub_spec = harness
+        .worker_open_spec(
+            &cwd,
+            &sub,
+            Some("Focus Safari.".into()),
+            spawn::Launch::default(),
+        )
+        .expect("subrunner worker_open_spec");
+    assert_eq!(sub_spec.session_dir, "");
+    assert!(sub_spec.no_mcp);
+    assert!(sub_spec.permission_level_file.is_none());
+    assert_eq!(
+        sub_spec.tools.as_deref(),
+        Some(
+            &[
+                "desktop_windows".to_string(),
+                "desktop_inspect_ui".to_string(),
+                "desktop_screenshot".to_string(),
+                "desktop_act".to_string(),
+            ][..]
+        )
+    );
+    assert_eq!(sub_spec.extensions.len(), 1);
+    assert!(sub_spec.extensions[0].ends_with("cypher-desktop-tools.ts"));
+    assert_eq!(
+        sub_spec
+            .env
+            .get("CYPHER_DESKTOP_CONTROL")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        sub_spec
+            .env
+            .get("CYPHER_DESKTOP_IMAGE_WINDOW")
+            .map(String::as_str),
+        Some("2")
+    );
+    assert_eq!(
+        sub_spec.env.get("CYPHER_CHAT_ID").map(String::as_str),
+        Some("chat-parent")
+    );
 }

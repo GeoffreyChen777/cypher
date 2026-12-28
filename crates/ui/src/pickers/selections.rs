@@ -395,6 +395,7 @@ impl Pickers {
             .and_then(|c| c.config.as_ref())
         {
             config.sandbox = existing.sandbox;
+            config.computer_use = existing.computer_use.clone();
         }
         change(&mut config);
         // Reasoning must stay concrete for whatever model the row now names —

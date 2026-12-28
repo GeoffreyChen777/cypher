@@ -208,6 +208,7 @@ mod tests {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             last_message_preview: None,
             last_message_at: None,

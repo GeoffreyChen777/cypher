@@ -335,6 +335,7 @@ impl Bots {
                 reasoning: request.reasoning,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::ReadOnly,
+                computer_use: None,
             }),
             last_message_preview: None,
             last_message_at: None,

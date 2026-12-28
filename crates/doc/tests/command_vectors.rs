@@ -106,6 +106,7 @@ fn written_record() -> BTreeMap<String, LoroValue> {
         reasoning: None,
         model_options: Default::default(),
         sandbox: cypher_proto::SandboxLevel::ReadOnly,
+        computer_use: None,
     };
     doc.append_launch_record(
         "chat-7",

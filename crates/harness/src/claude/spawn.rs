@@ -201,11 +201,16 @@ impl ClaudeHarness {
             // The policy library keeps its state (rules, ledger, levels)
             // under the same agent directory Pi's extension uses.
             cmd.env(ENV_AGENT_DIR, agent_dir);
-            if let Some(chat) = chat {
+            if !host.is_ephemeral_sub_runner()
+                && let Some(chat) = chat
+            {
                 cmd.env(ENV_LEVEL_FILE, crate::pi::level_file(agent_dir, chat));
             }
         }
-        cmd.env(ENV_PID_FILE, pid_file(&self.state_dir, chat));
+        cmd.env(
+            ENV_PID_FILE,
+            pid_file(&self.state_dir, host.pid_file_chat_id()),
+        );
         // The bot/memory profile env and the engine client module, exactly
         // as a Pi child of the same chat.
         let support = crate::pi::support_dir(self.support_dir.as_deref())?;
@@ -229,20 +234,30 @@ impl ClaudeHarness {
             .memory_prompt
             .as_ref()
             .map(|_| crate::pi::memory_tools_module(&support));
-        let desktop_tools_module = host
-            .desktop_control_enabled()
-            .then(|| crate::pi::desktop_tools_module(&support));
+        let desktop_mode = match host.effective_desktop_mode() {
+            crate::DesktopControlMode::Off => None,
+            crate::DesktopControlMode::Direct | crate::DesktopControlMode::SubRunner => {
+                Some("direct")
+            }
+            crate::DesktopControlMode::DelegatedRun => Some("run"),
+        };
+        let desktop_tools_module = desktop_mode.map(|_| crate::pi::desktop_tools_module(&support));
         let resume = request.resume.clone().filter(|id| !id.is_empty());
         // A fork needs the parent's session; without one it is a fresh start.
         let fork = host.native_fork.as_ref().filter(|_| resume.is_some());
         let chat = host.chat_id.as_deref().unwrap_or_default();
         // The run's own request wins; else a `/` menu toggle made while no
-        // driver was live (taken once).
-        let fast_mode = request
-            .model_options
-            .get(cypher_proto::FAST_MODEL_OPTION)
-            .and_then(Value::as_bool)
-            .or_else(|| crate::lock(&self.pending_fast).remove(chat));
+        // driver was live (taken once). Ephemeral sub-runners never consume
+        // the parent chat's pending fast-mode toggle.
+        let fast_mode = if host.is_ephemeral_sub_runner() {
+            None
+        } else {
+            request
+                .model_options
+                .get(cypher_proto::FAST_MODEL_OPTION)
+                .and_then(Value::as_bool)
+                .or_else(|| crate::lock(&self.pending_fast).remove(chat))
+        };
         // A bot thread or a pass connects no owner MCP server when its list
         // reaches none (`crate::pi::locked_tools`).
         let locked = crate::pi::locked_tools(&host.profile);
@@ -262,7 +277,7 @@ impl ClaudeHarness {
             resume_session_at: fork.and_then(|fork| fork.resume_session_at.clone()),
             tools,
             resume,
-            persist_session: !host.one_shot,
+            persist_session: !host.one_shot && !host.is_ephemeral_sub_runner(),
             append_system_prompt: host
                 .appended_prompt_with_owner(self.owner_system_prompt().as_deref())
                 .map(|(_, prompt)| prompt),
@@ -276,13 +291,17 @@ impl ClaudeHarness {
             bot_tools_module: bot_tools_module.map(|p| p.display().to_string()),
             memory_tools_module: memory_tools_module.map(|p| p.display().to_string()),
             desktop_tools_module: desktop_tools_module.map(|p| p.display().to_string()),
-            // Every chat, as every Pi loads them (docs/design/commands.md §1.2).
-            chat_rendering_module: Some(
+            desktop_mode,
+            desktop_image_window: host.desktop_image_window(),
+            // Every chat, as every Pi loads them (docs/design/commands.md §1.2);
+            // ephemeral desktop sub-runners omit chat rendering & /explain.
+            chat_rendering_module: (!host.is_ephemeral_sub_runner()).then(|| {
                 crate::pi::chat_rendering_module(&support)
                     .display()
-                    .to_string(),
-            ),
-            explain_module: Some(crate::pi::explain_module(&support).display().to_string()),
+                    .to_string()
+            }),
+            explain_module: (!host.is_ephemeral_sub_runner())
+                .then(|| crate::pi::explain_module(&support).display().to_string()),
         })
     }
 
@@ -294,10 +313,12 @@ impl ClaudeHarness {
         host: &RunHostContext,
     ) -> Result<(Child, crate::process::StderrTail, Option<JoinHandle<()>>), HarnessError> {
         let mut cmd = self.spawn_command(request, host)?;
-        if let (Some(agent_dir), Some(chat)) = (
-            self.agent_dir.as_deref(),
-            host.chat_id.as_deref().filter(|id| !id.is_empty()),
-        ) && let Err(err) = crate::pi::write_level_file(agent_dir, chat, request.sandbox)
+        if !host.is_ephemeral_sub_runner()
+            && let (Some(agent_dir), Some(chat)) = (
+                self.agent_dir.as_deref(),
+                host.chat_id.as_deref().filter(|id| !id.is_empty()),
+            )
+            && let Err(err) = crate::pi::write_level_file(agent_dir, chat, request.sandbox)
         {
             tracing::warn!(chat = %chat, error = %err, "could not write the live level file");
         }

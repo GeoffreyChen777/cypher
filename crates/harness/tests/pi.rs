@@ -273,6 +273,7 @@ fn run_profiles_spawn_exact_args() {
         chat_id: Some("child-chat".into()),
         memory_prompt: Some("<memory>…</memory>".into()),
         desktop_prompt: None,
+        desktop_mode: cypher_harness::DesktopControlMode::Off,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -344,6 +345,7 @@ fn run_profiles_spawn_exact_args() {
         chat_id: Some("child-chat".into()),
         memory_prompt: None,
         desktop_prompt: None,
+        desktop_mode: cypher_harness::DesktopControlMode::Off,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -400,6 +402,7 @@ fn run_profiles_spawn_exact_args() {
             chat_id: Some("bot-chat".into()),
             memory_prompt: None,
             desktop_prompt: None,
+            desktop_mode: cypher_harness::DesktopControlMode::Off,
             owner_words: None,
             task_id: None,
             native_fork: None,
@@ -465,6 +468,7 @@ fn run_profiles_spawn_exact_args() {
                     chat_id: Some("bot-chat".into()),
                     memory_prompt: None,
                     desktop_prompt: None,
+                    desktop_mode: cypher_harness::DesktopControlMode::Off,
                     owner_words: None,
                     task_id: None,
                     native_fork: None,
@@ -517,6 +521,7 @@ fn run_profiles_spawn_exact_args() {
                         chat_id: Some("bot-chat".into()),
                         memory_prompt: None,
                         desktop_prompt: None,
+                        desktop_mode: cypher_harness::DesktopControlMode::Off,
                         owner_words: None,
                         task_id: None,
                         native_fork: None,
@@ -550,6 +555,7 @@ fn run_profiles_spawn_exact_args() {
         chat_id: Some("bot-chat".into()),
         memory_prompt: None,
         desktop_prompt: None,
+        desktop_mode: cypher_harness::DesktopControlMode::Off,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -779,6 +785,7 @@ fn subagents_with_file_tools_can_request_permission() {
             chat_id: Some("child-chat".into()),
             memory_prompt: None,
             desktop_prompt: None,
+            desktop_mode: cypher_harness::DesktopControlMode::Off,
             owner_words: None,
             task_id: None,
             native_fork: None,
@@ -2997,6 +3004,7 @@ fn a_bot_working_directly_gets_its_roots_and_level() {
         chat_id: Some("bot-chat".into()),
         memory_prompt: None,
         desktop_prompt: None,
+        desktop_mode: cypher_harness::DesktopControlMode::Off,
         owner_words: None,
         task_id: None,
         native_fork: None,
@@ -3354,4 +3362,90 @@ fn desktop_control_injection_gating_on_pi_harness() {
             "{label}: must clear CYPHER_DESKTOP_CONTROL"
         );
     }
+
+    // 3. Mode B (DelegatedRun): exposes CYPHER_DESKTOP_CONTROL=run + DESKTOP_RUN_PROMPT.
+    let delegated = RunHostContext {
+        chat_id: Some("chat-delegated".into()),
+        desktop_prompt: Some(cypher_harness::DESKTOP_RUN_PROMPT.into()),
+        desktop_mode: cypher_harness::DesktopControlMode::DelegatedRun,
+        ..Default::default()
+    };
+    assert_eq!(
+        delegated.effective_desktop_mode(),
+        cypher_harness::DesktopControlMode::DelegatedRun
+    );
+    let delegated_cmd = harness
+        .spawn_command(None, &delegated, Some(&prompt))
+        .expect("delegated command builds");
+    assert!(
+        has_desktop_ext(&delegated_cmd),
+        "{:?}",
+        args_of(&delegated_cmd)
+    );
+    assert_eq!(
+        env_of(&delegated_cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("run".into()))
+    );
+    assert_eq!(
+        env_of(&delegated_cmd, "CYPHER_DESKTOP_IMAGE_WINDOW"),
+        Some(None)
+    );
+
+    // 4. DesktopSubRunner: locked strictly to the 4 desktop tools, --no-mcp, --no-session,
+    //    omits CHAT_RENDERING/EXPLAIN/MEMORY extensions, and sets CYPHER_DESKTOP_IMAGE_WINDOW.
+    let subrunner = RunHostContext {
+        chat_id: Some("chat-parent".into()),
+        profile: RunProfile::DesktopSubRunner(cypher_harness::DesktopSubRunnerEnv {
+            sub_run_id: "sub-run-1".into(),
+            system_prompt: "Run desktop goal.".into(),
+            image_window: 2,
+        }),
+        ..Default::default()
+    };
+    assert_eq!(
+        subrunner.effective_desktop_mode(),
+        cypher_harness::DesktopControlMode::SubRunner
+    );
+    assert_eq!(subrunner.live_registry_chat_id(), None);
+    assert_eq!(subrunner.pid_file_chat_id(), Some("sub-run-1"));
+    let sub_cmd = harness
+        .spawn_command(None, &subrunner, Some(&prompt))
+        .expect("subrunner command builds");
+    let sub_args = args_of(&sub_cmd);
+    assert!(has_desktop_ext(&sub_cmd), "{sub_args:?}");
+    assert!(sub_args.iter().any(|a| a == "--no-mcp"), "{sub_args:?}");
+    assert!(sub_args.iter().any(|a| a == "--no-session"), "{sub_args:?}");
+    assert!(
+        !sub_args.iter().any(|a| a == "--session-dir"),
+        "ephemeral sub-runner must not persist sessions: {sub_args:?}"
+    );
+    assert!(
+        !sub_args.iter().any(|a| {
+            a.ends_with("cypher-chat-rendering.ts")
+                || a.ends_with("cypher-explain.ts")
+                || a.ends_with("memory.ts")
+        }),
+        "sub-runner omits chat/explain/memory extensions: {sub_args:?}"
+    );
+    let tools_arg = sub_args
+        .windows(2)
+        .find(|pair| pair[0] == "--tools")
+        .map(|pair| pair[1].clone())
+        .expect("sub-runner passes --tools allowlist");
+    assert_eq!(
+        tools_arg,
+        "desktop_windows,desktop_inspect_ui,desktop_screenshot,desktop_act"
+    );
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_CHAT_ID"),
+        Some(Some("chat-parent".into()))
+    );
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("1".into()))
+    );
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_DESKTOP_IMAGE_WINDOW"),
+        Some(Some("2".into()))
+    );
 }

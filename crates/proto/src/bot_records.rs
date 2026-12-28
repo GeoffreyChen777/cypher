@@ -279,6 +279,7 @@ impl SessionChoice {
             reasoning: request.reasoning,
             model_options: std::mem::take(&mut request.model_options),
             sandbox: request.sandbox,
+            computer_use: None,
         };
         self.apply(&mut config);
         request.model = config.model;
@@ -2591,6 +2592,7 @@ mod tests {
             reasoning: Some(crate::ReasoningLevel::Medium),
             model_options: options,
             sandbox: crate::SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         };
         choice.apply(&mut config);
         assert_eq!(config.model.as_deref(), Some("call"));

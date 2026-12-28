@@ -215,6 +215,10 @@ pub struct StartConfig {
     pub bot_tools_module: Option<String>,
     pub memory_tools_module: Option<String>,
     pub desktop_tools_module: Option<String>,
+    /// Computer Use tool mode (`"direct"` or `"run"`); omitted when desktop control is off.
+    pub desktop_mode: Option<&'static str>,
+    /// Sliding-window screenshot retention limit for dedicated desktop sub-runners.
+    pub desktop_image_window: Option<usize>,
     /// The app's prompt files the engine loads into every Pi with `-e`
     /// (`chat-rendering.ts`, `explain.ts`): the driver puts the same blocks
     /// in a Claude chat's prompt and runs `/explain` from them
@@ -225,33 +229,42 @@ pub struct StartConfig {
 
 impl StartConfig {
     pub fn frame(&self) -> Value {
+        let mut config = json!({
+            "cwd": self.cwd,
+            "model": self.model,
+            "reasoning": self.reasoning,
+            "fastMode": self.fast_mode,
+            "sandbox": self.sandbox,
+            "resume": self.resume,
+            "resumeSessionAt": self.resume_session_at,
+            "forkSession": self.fork_session,
+            "tools": self.tools,
+            "persistSession": self.persist_session,
+            // D2's fallback (probe d): CC's own ~/.claude.
+            "configDir": null,
+            "appendSystemPrompt": self.append_system_prompt,
+            "mcpServers": self.mcp_servers,
+            "botToolsModule": self.bot_tools_module,
+            "memoryToolsModule": self.memory_tools_module,
+            "desktopToolsModule": self.desktop_tools_module,
+            "chatRenderingModule": self.chat_rendering_module,
+            "explainModule": self.explain_module,
+            "translation": null,
+            // docs/design/commands.md §2.3: the only Claude Code commands
+            // the driver passes through; it refuses CC's others.
+            "nativeCommands": super::CC_COMMANDS,
+        });
+        if let Some(obj) = config.as_object_mut() {
+            if let Some(mode) = self.desktop_mode {
+                obj.insert("desktopMode".into(), json!(mode));
+            }
+            if let Some(window) = self.desktop_image_window {
+                obj.insert("desktopImageWindow".into(), json!(window));
+            }
+        }
         json!({
             "type": "start",
-            "config": {
-                "cwd": self.cwd,
-                "model": self.model,
-                "reasoning": self.reasoning,
-                "fastMode": self.fast_mode,
-                "sandbox": self.sandbox,
-                "resume": self.resume,
-                "resumeSessionAt": self.resume_session_at,
-                "forkSession": self.fork_session,
-                "tools": self.tools,
-                "persistSession": self.persist_session,
-                // D2's fallback (probe d): CC's own ~/.claude.
-                "configDir": null,
-                "appendSystemPrompt": self.append_system_prompt,
-                "mcpServers": self.mcp_servers,
-                "botToolsModule": self.bot_tools_module,
-                "memoryToolsModule": self.memory_tools_module,
-                "desktopToolsModule": self.desktop_tools_module,
-                "chatRenderingModule": self.chat_rendering_module,
-                "explainModule": self.explain_module,
-                "translation": null,
-                // docs/design/commands.md §2.3: the only Claude Code commands
-                // the driver passes through; it refuses CC's others.
-                "nativeCommands": super::CC_COMMANDS,
-            }
+            "config": config,
         })
     }
 }

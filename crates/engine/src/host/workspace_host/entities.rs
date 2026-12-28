@@ -589,6 +589,7 @@ impl WorkspaceHost {
                     reasoning,
                     model_options: Default::default(),
                     sandbox,
+                    computer_use: None,
                 }),
                 last_message_preview: None,
                 last_message_at: None,

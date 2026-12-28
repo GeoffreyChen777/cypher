@@ -633,6 +633,7 @@ impl Bots {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             });
             let choice = step.session_choice.or(&bot.session_choice);
             let level = ws
@@ -891,6 +892,7 @@ impl Bots {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: p::SandboxLevel::ReadOnly,
+                computer_use: None,
             });
             work.coordinator_choice.apply(config);
         }
@@ -996,6 +998,7 @@ impl Bots {
             reasoning: None,
             model_options: Default::default(),
             sandbox: p::SandboxLevel::ReadOnly,
+            computer_use: None,
         });
         self.inner.doc_host.queue_agent_command(
             &thread.id,
@@ -1176,6 +1179,7 @@ impl Bots {
                     reasoning: None,
                     model_options: Default::default(),
                     sandbox: work.effective_level(),
+                    computer_use: None,
                 });
                 let cwd = worker_chat
                     .cwd

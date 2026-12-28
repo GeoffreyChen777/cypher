@@ -600,3 +600,83 @@ test("desktopToolsModule + image pass-through: loadAppToolDescriptors loads DESK
   assert.deepEqual([...toolless.sdk.state.tools.keys()], []);
   toolless.driver.close();
 });
+
+test("Computer Use v1.2 on Claude: Mode B exposes ONLY desktop_run and SubRunner prunes older screenshots in conversation", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const { PRUNED_SCREENSHOT_PLACEHOLDER } = await import("../tools/desktop-image-pruning.ts");
+  const modPath = join(scratch, "mock-desktop-v12.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { seq: { type: "integer" } } },
+    async handler(args) {
+      return {
+        content: [
+          { type: "text", text: "Shot #" + (args?.seq ?? 0) },
+          { type: "image", data: "img-" + (args?.seq ?? 0), mimeType: "image/jpeg" },
+        ],
+      };
+    },
+  },
+];
+export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_run",
+    label: "Desktop run",
+    description: "Delegate desktop task",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { goal: { type: "string" } }, required: ["goal"] },
+    async handler(args) {
+      return { content: [{ type: "text", text: "Delegated: " + args.goal }] };
+    },
+  },
+];
+`,
+  );
+
+  // Mode B ("run"): loads ONLY desktop_run, not direct desktop_screenshot.
+  const modeB = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await modeB.driver.handle({
+    type: "start",
+    config: { cwd: "/w", desktopToolsModule: modPath, desktopMode: "run" },
+  });
+  assert.deepEqual([...modeB.sdk.state.tools.keys()], ["desktop_run"]);
+  modeB.driver.close();
+
+  // DesktopSubRunner: locked to desktop MCP tools (zero builtins), persistSession=false, desktopImageWindow=2.
+  const sub = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await sub.driver.handle({
+    type: "start",
+    config: {
+      cwd: "/w",
+      desktopToolsModule: modPath,
+      desktopMode: "direct",
+      desktopImageWindow: 2,
+      persistSession: false,
+      tools: ["mcp__cypher__desktop_screenshot"],
+    },
+  });
+  assert.deepEqual(sub.sdk.state.options.tools, [], "sub-runner disables all CC built-in coding tools");
+  assert.equal(sub.sdk.state.options.persistSession, false);
+  assert.deepEqual([...sub.sdk.state.tools.keys()], ["desktop_screenshot"]);
+
+  const shotTool = sub.sdk.state.tools.get("desktop_screenshot");
+  for (const seq of [1, 2, 3, 4]) {
+    await shotTool.handler({ seq }, { _meta: { "claudecode/toolUseId": `toolu_sub_${seq}` } });
+  }
+  // Conversation history retains full images only for latest 2 screenshots (3 and 4); shots 1 and 2 are pruned.
+  const toolResults = sub.driver.conversation.filter((entry) => entry.message?.role === "toolResult");
+  assert.equal(toolResults.length, 4);
+  assert.deepEqual(toolResults[0].message.content[1], { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER });
+  assert.deepEqual(toolResults[1].message.content[1], { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER });
+  assert.equal(toolResults[2].message.content[1].type, "image");
+  assert.equal(toolResults[2].message.content[1].data, "img-3");
+  assert.equal(toolResults[3].message.content[1].type, "image");
+  assert.equal(toolResults[3].message.content[1].data, "img-4");
+  sub.driver.close();
+});

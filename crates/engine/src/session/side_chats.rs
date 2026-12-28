@@ -425,12 +425,14 @@ impl SideChats {
             if let Err(err) = ws.set_chat_runtime(side_chat_id, cypher_proto::CLAUDE_SDK_RUNTIME) {
                 tracing::warn!(chat = %side_chat_id, error = %err, "native marker of a promoted side chat failed");
             }
+            let existing_cu = ws.chat_config(side_chat_id).and_then(|c| c.computer_use);
             let config = cypher_proto::ChatConfig {
                 harness: cypher_proto::HarnessId::ClaudeCode,
                 model: request.model.clone(),
                 reasoning: request.reasoning,
                 model_options: request.model_options.clone(),
                 sandbox: request.sandbox,
+                computer_use: existing_cu,
             };
             if let Err(err) = ws.set_chat_config(side_chat_id, &config) {
                 tracing::warn!(chat = %side_chat_id, error = %err, "config of a promoted side chat failed");

@@ -173,4 +173,30 @@ final class SessionCommandTests: XCTestCase {
         XCTAssertTrue(store.sendSteer(prompt: "go on"))
         XCTAssertNil(store.sentOutcomeLine, "A new message ends the line")
     }
+
+    func testChatConfigComputerUseRoundTripsAndPreservesDesktopSettings() throws {
+        // Legacy JSON without `computerUse` decodes with nil and omits the key on re-encode.
+        let legacyData = Data(
+            #"{"harness":"pi","model":"openai-codex/gpt-5.4","reasoning":"high","modelOptions":{},"sandbox":"workspace-write"}"#
+                .utf8)
+        let legacy = try JSONDecoder().decode(ChatConfig.self, from: legacyData)
+        XCTAssertNil(legacy.computerUse)
+        let legacyEncoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as? [String: Any]
+        XCTAssertNil(legacyEncoded?["computerUse"])
+
+        // Dedicated per-session computerUse survives Codable + JSONValue round-trips.
+        var dedicated = legacy
+        dedicated.computerUse = ChatComputerUseConfig(
+            enabled: true, harness: "pi", model: "openai-codex/gpt-6.1-terra", reasoning: "low")
+        let jsonValue = try XCTUnwrap(JSONValue(encodable: dedicated))
+        let computerUseObj = jsonValue.objectValue?["computerUse"]
+        let decodedComputerUse = SubagentProjection.decode(computerUseObj, as: ChatComputerUseConfig.self)
+        XCTAssertEqual(decodedComputerUse, dedicated.computerUse)
+
+        // Editing model/sandbox on a copy retains computerUse.
+        var edited = dedicated
+        edited.sandbox = "read-only"
+        edited.reasoning = "medium"
+        XCTAssertEqual(edited.computerUse, dedicated.computerUse)
+    }
 }

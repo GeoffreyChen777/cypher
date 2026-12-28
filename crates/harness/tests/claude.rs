@@ -1266,4 +1266,63 @@ fn desktop_control_injection_gating_on_claude_harness() {
             "{label}: must clear CYPHER_DESKTOP_CONTROL"
         );
     }
+
+    // Mode B (DelegatedRun) passes desktopMode: "run" and CYPHER_DESKTOP_CONTROL=run.
+    let delegated = RunHostContext {
+        desktop_prompt: Some(cypher_harness::DESKTOP_RUN_PROMPT.into()),
+        desktop_mode: cypher_harness::DesktopControlMode::DelegatedRun,
+        ..host("chat-delegated")
+    };
+    let delegated_frame = rig.harness.start_frame(&req, &delegated).unwrap();
+    assert_eq!(delegated_frame["config"]["desktopMode"], "run");
+    assert!(
+        delegated_frame["config"]
+            .get("desktopImageWindow")
+            .is_none()
+    );
+    let delegated_cmd = rig.harness.spawn_command(&req, &delegated).unwrap();
+    assert_eq!(
+        env_of(&delegated_cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("run".into()))
+    );
+
+    // DesktopSubRunner: locked to the 4 mcp__cypher__desktop_* tools (zero built-ins, zero owner MCP),
+    // persistSession: false, desktopMode: "direct", desktopImageWindow: 2, no chatRendering/explain modules.
+    let sub = RunHostContext {
+        profile: RunProfile::DesktopSubRunner(cypher_harness::DesktopSubRunnerEnv {
+            sub_run_id: "sub-claude-1".into(),
+            system_prompt: "Execute desktop task.".into(),
+            image_window: 2,
+        }),
+        ..host("chat-parent")
+    };
+    let sub_frame = rig.harness.start_frame(&req, &sub).unwrap();
+    assert_eq!(sub_frame["config"]["persistSession"], false);
+    assert_eq!(sub_frame["config"]["desktopMode"], "direct");
+    assert_eq!(sub_frame["config"]["desktopImageWindow"], 2);
+    assert_eq!(sub_frame["config"]["chatRenderingModule"], Value::Null);
+    assert_eq!(sub_frame["config"]["explainModule"], Value::Null);
+    assert_eq!(sub_frame["config"]["mcpServers"], serde_json::json!({}));
+    assert_eq!(
+        sub_frame["config"]["tools"],
+        serde_json::json!([
+            "mcp__cypher__desktop_windows",
+            "mcp__cypher__desktop_inspect_ui",
+            "mcp__cypher__desktop_screenshot",
+            "mcp__cypher__desktop_act"
+        ])
+    );
+    let sub_cmd = rig.harness.spawn_command(&req, &sub).unwrap();
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_CHAT_ID"),
+        Some(Some("chat-parent".into()))
+    );
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_DESKTOP_IMAGE_WINDOW"),
+        Some(Some("2".into()))
+    );
+    assert_eq!(
+        env_of(&sub_cmd, cypher_harness::claude::ENV_LEVEL_FILE),
+        Some(None)
+    );
 }

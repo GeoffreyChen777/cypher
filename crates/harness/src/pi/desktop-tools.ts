@@ -21,6 +21,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const CALL_TIMEOUT_MS = 11 * 60_000;
 const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
 
+export const DESKTOP_RUN_PROMPT = `<computer_use>
+Local macOS desktop control is available via the dedicated \`desktop_run\` tool (\`goal\`, optional \`app\`, optional \`maxSteps\`).
+- Delegate GUI or macOS app tasks to \`desktop_run\` with a clear, self-contained \`goal\` (and \`app\` when targeting a specific application) instead of running sandboxed \`bash open -a\` or asking the user to click manually.
+- \`desktop_run\` runs a dedicated fast desktop actor that shares this session's desktop lock, per-session app/display approvals (prompted directly to the user), and physical \`Esc\` abort, and returns a concise factual summary plus the final local screenshot.
+- Cypher and sensitive credential/auth apps are blocked, mutating desktop actions are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+</computer_use>`;
+
 export const DESKTOP_CONTROL_PROMPT = `<computer_use>
 Local macOS desktop control is active for this session (\`desktop_windows\`, \`desktop_inspect_ui\`, \`desktop_screenshot\`, \`desktop_act\`).
 - Launch or activate apps with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window, and sets it as the active target.
@@ -30,9 +37,150 @@ Local macOS desktop control is active for this session (\`desktop_windows\`, \`d
 - Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions (including \`focus\` and \`open_app\`) are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
 
+export const PRUNED_SCREENSHOT_PLACEHOLDER = "[earlier screenshot pruned; see action log]";
+export const DEFAULT_DESKTOP_IMAGE_WINDOW = 2;
+
+export function parseDesktopImageWindow(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0) return undefined;
+    return Math.floor(raw);
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+    return Math.floor(parsed);
+  }
+  return undefined;
+}
+
+function isImageContentBlock(block: unknown): boolean {
+  if (!block || typeof block !== "object") return false;
+  const record = block as Record<string, unknown>;
+  const type = record.type;
+  if (type === "image" || type === "image_url" || type === "input_image") return true;
+  if (record.inlineData && typeof record.inlineData === "object") {
+    const mime = (record.inlineData as Record<string, unknown>).mimeType;
+    if (typeof mime === "string" && mime.toLowerCase().startsWith("image/")) return true;
+  }
+  return false;
+}
+
+function isPrunableMessageRole(role: unknown): boolean {
+  return role === "toolResult" || role === "tool" || role === "user";
+}
+
+function unwrapMessageObject(entry: unknown): Record<string, unknown> | undefined {
+  if (!entry || typeof entry !== "object") return undefined;
+  const record = entry as Record<string, unknown>;
+  if (typeof record.role === "string") return record;
+  if (record.type === "message" && record.message && typeof record.message === "object") {
+    const inner = record.message as Record<string, unknown>;
+    if (typeof inner.role === "string") return inner;
+  }
+  return undefined;
+}
+
+function countImagesInContent(content: unknown): number {
+  if (!Array.isArray(content)) return 0;
+  let count = 0;
+  for (const block of content) {
+    if (isImageContentBlock(block)) {
+      count += 1;
+    } else if (block && typeof block === "object" && (block as Record<string, unknown>).type === "tool_result") {
+      count += countImagesInContent((block as Record<string, unknown>).content);
+    }
+  }
+  return count;
+}
+
+function pruneContentBlocksReverse(
+  content: readonly unknown[],
+  state: { remaining: number },
+): { content: unknown[]; changed: boolean } {
+  const out = content.slice();
+  let changed = false;
+  for (let i = out.length - 1; i >= 0; i--) {
+    const block = out[i];
+    if (isImageContentBlock(block)) {
+      if (state.remaining > 0) {
+        state.remaining -= 1;
+      } else {
+        out[i] = { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER };
+        changed = true;
+      }
+      continue;
+    }
+    if (block && typeof block === "object") {
+      const record = block as Record<string, unknown>;
+      if (record.type === "tool_result" && Array.isArray(record.content)) {
+        const nested = pruneContentBlocksReverse(record.content, state);
+        if (nested.changed) {
+          out[i] = { ...record, content: nested.content };
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed ? { content: out, changed: true } : { content: content as unknown[], changed: false };
+}
+
+/**
+ * Pure sliding-window screenshot pruner for dedicated `desktop_run` sub-loops.
+ *
+ * Scans user/tool-result messages in reverse chronological order, keeps the latest
+ * `keepLatest` screenshot image blocks intact, and replaces older image blocks with
+ * `{ type: "text", text: "[earlier screenshot pruned; see action log]" }`.
+ *
+ * Never mutates input messages or touches system prompts, tool definitions, text/tool_use
+ * blocks, or preserved-thinking blocks (`thinking`, `redacted_thinking`, reasoning signatures).
+ */
+export function pruneOldDesktopScreenshots<T>(
+  messages: readonly T[],
+  keepLatest: number = DEFAULT_DESKTOP_IMAGE_WINDOW,
+): T[] {
+  if (!Array.isArray(messages) || messages.length === 0) return messages as T[];
+  const normalizedKeep =
+    typeof keepLatest === "number" && Number.isFinite(keepLatest) && keepLatest >= 0
+      ? Math.floor(keepLatest)
+      : DEFAULT_DESKTOP_IMAGE_WINDOW;
+
+  let totalImages = 0;
+  for (const entry of messages) {
+    const msg = unwrapMessageObject(entry);
+    if (!msg || !isPrunableMessageRole(msg.role)) continue;
+    totalImages += countImagesInContent(msg.content);
+  }
+  if (totalImages <= normalizedKeep) return messages as T[];
+
+  const state = { remaining: normalizedKeep };
+  const out = messages.slice();
+  let changed = false;
+  for (let i = out.length - 1; i >= 0; i--) {
+    const entry = out[i];
+    const msg = unwrapMessageObject(entry);
+    if (!msg || !isPrunableMessageRole(msg.role) || !Array.isArray(msg.content)) continue;
+    const pruned = pruneContentBlocksReverse(msg.content, state);
+    if (!pruned.changed) continue;
+    changed = true;
+    if (entry === msg) {
+      out[i] = { ...msg, content: pruned.content } as T;
+    } else {
+      out[i] = { ...(entry as Record<string, unknown>), message: { ...msg, content: pruned.content } } as T;
+    }
+  }
+  return changed ? out : (messages as T[]);
+}
+
+type DesktopControlMode = "direct" | "run";
+
 type SessionContextView = {
   chatId?: string;
   desktopControlEnabled?: boolean;
+  desktopControlMode?: DesktopControlMode;
+  desktopImageWindow?: number;
+  env?: Readonly<Record<string, string | undefined>>;
   engineSocket?: string;
   engineClientModule?: string;
   lockedTools?: readonly string[];
@@ -420,8 +568,46 @@ const TOOLS = [
   },
 ];
 
-function buildDesktopDescriptors(callDesktopTool: ReturnType<typeof createDesktopCaller>): DesktopTool[] {
-  return TOOLS.map((tool) => ({
+const RUN_TOOLS = [
+  {
+    name: "desktop_run",
+    label: "Desktop run",
+    exposure: "model-only" as const,
+    description:
+      "Delegate a local macOS GUI or application task to this session's dedicated fast desktop actor. Shares the session's desktop lock, per-session app/display approvals (prompted to the user), and physical Esc abort, and returns a concise factual summary, step/action log, and the final local screenshot without filling this session with intermediate pixel-clicking turns. Blocked for Cypher and sensitive credential/auth apps; mutating actions are blocked in read-only mode.",
+    promptSnippet: "Delegate a local macOS GUI/app task to the dedicated fast desktop actor",
+    promptGuidelines: [
+      "Give a clear, self-contained `goal` describing the desired outcome and what to observe or report back.",
+      "Supply `app` when targeting a specific macOS application so the desktop actor opens or focuses it first.",
+      "Respect physical Esc aborts: if desktop_run reports aborted, stop and check with the user before retrying.",
+    ],
+    parameters: Type.Object({
+      goal: Type.String({
+        minLength: 1,
+        description: "Clear, self-contained desktop goal to accomplish and summarize back",
+      }),
+      app: Type.Optional(
+        Type.String({
+          minLength: 1,
+          description: 'Optional target macOS application name or bundle id (e.g. "Safari", "Notes", "com.apple.Notes")',
+        }),
+      ),
+      maxSteps: Type.Optional(
+        Type.Integer({
+          minimum: 1,
+          maximum: 30,
+          description: "Maximum desktop tool steps allowed for the sub-runner (default 12, max 30)",
+        }),
+      ),
+    }),
+  },
+];
+
+function buildToolDescriptors(
+  definitions: readonly (typeof TOOLS)[number][] | readonly (typeof RUN_TOOLS)[number][],
+  callDesktopTool: ReturnType<typeof createDesktopCaller>,
+): DesktopTool[] {
+  return definitions.map((tool) => ({
     ...tool,
     async handler(args: unknown, { signal, toolUseId }: ToolCall): Promise<ToolResult> {
       try {
@@ -434,8 +620,11 @@ function buildDesktopDescriptors(callDesktopTool: ReturnType<typeof createDeskto
   }));
 }
 
-/** Every Computer Use v1 tool with its handler: one `DesktopTool` call to the engine. */
-export const DESKTOP_TOOL_DESCRIPTORS: DesktopTool[] = buildDesktopDescriptors(standaloneDesktopTool);
+/** Every direct Computer Use v1 tool with its handler: one `DesktopTool` call to the engine. */
+export const DESKTOP_TOOL_DESCRIPTORS: DesktopTool[] = buildToolDescriptors(TOOLS, standaloneDesktopTool);
+
+/** Mode B delegated Computer Use tool (`desktop_run`) with its handler. */
+export const DESKTOP_RUN_TOOL_DESCRIPTORS: DesktopTool[] = buildToolDescriptors(RUN_TOOLS, standaloneDesktopTool);
 
 /** The Pi adapter (as pi-runtime/tools/pi.ts): the descriptor's model-facing fields, and `execute` calling its handler. */
 function registerPi(pi: ExtensionAPI, tools: readonly DesktopTool[]): void {
@@ -448,15 +637,51 @@ function registerPi(pi: ExtensionAPI, tools: readonly DesktopTool[]): void {
   }
 }
 
+function resolveDesktopMode(sessionCtx?: SessionContextView): DesktopControlMode | undefined {
+  if (sessionCtx) {
+    if (sessionCtx.desktopControlEnabled !== true || !sessionCtx.chatId) return undefined;
+    if (sessionCtx.desktopControlMode === "run" || sessionCtx.desktopControlMode === "direct") {
+      return sessionCtx.desktopControlMode;
+    }
+    const raw = sessionCtx.env?.CYPHER_DESKTOP_CONTROL?.trim().toLowerCase();
+    return raw === "run" ? "run" : "direct";
+  }
+  const raw = process.env.CYPHER_DESKTOP_CONTROL?.trim().toLowerCase();
+  if (!raw || !process.env.CYPHER_CHAT_ID) return undefined;
+  return raw === "run" ? "run" : "direct";
+}
+
+function resolveDesktopImageWindow(sessionCtx?: SessionContextView): number | undefined {
+  if (sessionCtx) {
+    if (typeof sessionCtx.desktopImageWindow === "number") {
+      return parseDesktopImageWindow(sessionCtx.desktopImageWindow);
+    }
+    return parseDesktopImageWindow(sessionCtx.env?.CYPHER_DESKTOP_IMAGE_WINDOW);
+  }
+  return parseDesktopImageWindow(process.env.CYPHER_DESKTOP_IMAGE_WINDOW);
+}
+
 export default function cypherDesktopTools(pi: ExtensionAPI): void {
   const sessionCtx = currentSessionCtx();
-  const enabled = sessionCtx
-    ? sessionCtx.desktopControlEnabled === true && Boolean(sessionCtx.chatId)
-    : Boolean(process.env.CYPHER_DESKTOP_CONTROL && process.env.CYPHER_CHAT_ID);
-  if (!enabled) return;
-  const descriptors = sessionCtx ? buildDesktopDescriptors(createDesktopCaller(sessionCtx)) : DESKTOP_TOOL_DESCRIPTORS;
+  const mode = resolveDesktopMode(sessionCtx);
+  if (!mode) return;
+  const defs = mode === "run" ? RUN_TOOLS : TOOLS;
+  const descriptors = sessionCtx
+    ? buildToolDescriptors(defs, createDesktopCaller(sessionCtx))
+    : mode === "run"
+      ? DESKTOP_RUN_TOOL_DESCRIPTORS
+      : DESKTOP_TOOL_DESCRIPTORS;
   const offered = sessionCtx?.lockedTools
     ? descriptors.filter((tool) => sessionCtx.lockedTools!.includes(tool.name))
     : descriptors;
   registerPi(pi, offered);
+
+  const imageWindow = resolveDesktopImageWindow(sessionCtx);
+  if (imageWindow !== undefined && typeof (pi as { on?: unknown }).on === "function") {
+    pi.on("context", (event: any) => {
+      if (!Array.isArray(event?.messages)) return undefined;
+      const pruned = pruneOldDesktopScreenshots(event.messages, imageWindow);
+      return pruned === event.messages ? undefined : { messages: pruned };
+    });
+  }
 }

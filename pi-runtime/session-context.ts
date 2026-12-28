@@ -42,6 +42,7 @@ export const PER_SESSION_ENV_KEYS = [
   "CYPHER_BOT_WORKSPACE_ROOTS",
   "CYPHER_MEMORY",
   "CYPHER_DESKTOP_CONTROL",
+  "CYPHER_DESKTOP_IMAGE_WINDOW",
   "PI_SUBAGENT_ROLE",
   "PI_SUBAGENT_CHANNEL_ROOT",
   "PI_SUBAGENT_RUN_ID",
@@ -110,6 +111,8 @@ export interface PiSessionContext {
   readonly botWorkspaceRoots: string | undefined;
   readonly memoryEnabled: boolean;
   readonly desktopControlEnabled: boolean;
+  readonly desktopControlMode: "direct" | "run" | undefined;
+  readonly desktopImageWindow: number | undefined;
   readonly mcpEnabled: boolean;
   readonly lockedTools: readonly string[] | undefined;
   readonly hasToolAllowlist: boolean;
@@ -210,6 +213,18 @@ export function createSessionContext(init: SessionContextInit): PiSessionContext
   }
 
   const nonEmpty = (value: string | undefined): string | undefined => (value && value.length > 0 ? value : undefined);
+  const desktopControlRaw = nonEmpty(overlay.CYPHER_DESKTOP_CONTROL);
+  const desktopControlMode: "direct" | "run" | undefined = desktopControlRaw
+    ? desktopControlRaw.trim().toLowerCase() === "run"
+      ? "run"
+      : "direct"
+    : undefined;
+  const desktopImageWindowRaw = nonEmpty(overlay.CYPHER_DESKTOP_IMAGE_WINDOW);
+  const desktopImageWindowParsed = desktopImageWindowRaw !== undefined ? Number(desktopImageWindowRaw.trim()) : Number.NaN;
+  const desktopImageWindow =
+    Number.isFinite(desktopImageWindowParsed) && desktopImageWindowParsed >= 0
+      ? Math.floor(desktopImageWindowParsed)
+      : undefined;
   const closeHooks: Array<() => void | Promise<void>> = [];
   const bgSources = new Set<string>();
   let lastBgActive = false;
@@ -233,7 +248,9 @@ export function createSessionContext(init: SessionContextInit): PiSessionContext
     botName: nonEmpty(overlay.CYPHER_BOT_NAME),
     botWorkspaceRoots: overlay.CYPHER_BOT_WORKSPACE_ROOTS,
     memoryEnabled: Boolean(nonEmpty(overlay.CYPHER_MEMORY)),
-    desktopControlEnabled: Boolean(nonEmpty(overlay.CYPHER_DESKTOP_CONTROL)),
+    desktopControlEnabled: Boolean(desktopControlRaw),
+    desktopControlMode,
+    desktopImageWindow,
     mcpEnabled: init.mcpEnabled ?? true,
     lockedTools: init.lockedTools ? [...init.lockedTools] : undefined,
     hasToolAllowlist: Boolean(init.hasToolAllowlist),

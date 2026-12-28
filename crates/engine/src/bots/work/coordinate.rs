@@ -2121,6 +2121,7 @@ impl Bots {
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         });
         // This call's choice, else the step's, else the workspace's for
         // sessions, else the workspace chat's own config.

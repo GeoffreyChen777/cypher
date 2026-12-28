@@ -137,6 +137,7 @@ fn pi_config() -> ChatConfig {
         reasoning: None,
         model_options: Default::default(),
         sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use: None,
     }
 }
 

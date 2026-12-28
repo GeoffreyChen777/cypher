@@ -219,6 +219,20 @@ impl EngineRpc {
                     .map_err(failed)?;
                 self.doc_host
                     .record_chat_launch(&chat_id, false, true, false);
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let sessions = self.sessions.clone();
+                    let chat_id = chat_id.clone();
+                    handle.spawn(async move {
+                        let want = sessions.desktop_run_config(&chat_id, false);
+                        if let Err(err) = sessions.retire_stale_desktop_run(&chat_id, &want).await {
+                            tracing::debug!(
+                                chat = %chat_id,
+                                error = %err,
+                                "retiring parked run after SetChatConfig failed"
+                            );
+                        }
+                    });
+                }
                 Ok(())
             }
             MutateParams::DeleteChat { chat_id } => {

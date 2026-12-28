@@ -1275,6 +1275,7 @@ async fn a_peer_thread_follows_main_model_reasoning_options_and_enforces_readonl
             reasoning: Some(ReasoningLevel::Low),
             model_options: fast_options(false),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1313,6 +1314,7 @@ async fn a_peer_thread_follows_main_model_reasoning_options_and_enforces_readonl
             reasoning: Some(ReasoningLevel::XHigh),
             model_options: fast_options(true),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1355,6 +1357,7 @@ async fn a_peer_thread_follows_main_model_reasoning_options_and_enforces_readonl
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::DangerFullAccess,
+            computer_use: None,
         },
     )
     .await;
@@ -1400,6 +1403,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::Low),
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1420,6 +1424,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::High),
             model_options: fast_options(true),
             sandbox: SandboxLevel::DangerFullAccess,
+            computer_use: None,
         },
     )
     .await;
@@ -1452,6 +1457,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::Medium),
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1478,6 +1484,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::High),
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1504,6 +1511,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1519,6 +1527,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1559,6 +1568,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::High),
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         },
     )
     .await;
@@ -1571,6 +1581,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::High),
             model_options: fast_options(true),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1610,6 +1621,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         },
     )
     .await;
@@ -1622,6 +1634,7 @@ async fn a_peer_thread_follows_cross_runtime_switches_and_respects_antigravity_r
             reasoning: Some(ReasoningLevel::XHigh),
             model_options: fast_options(true),
             sandbox: SandboxLevel::DangerFullAccess,
+            computer_use: None,
         },
     )
     .await;
@@ -1666,6 +1679,7 @@ async fn a_peer_thread_follows_the_new_topic_after_rollover() {
             reasoning: Some(ReasoningLevel::Low),
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1745,6 +1759,7 @@ async fn a_peer_thread_follows_the_new_topic_after_rollover() {
             reasoning: Some(ReasoningLevel::XHigh),
             model_options: fast_options(true),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1798,6 +1813,7 @@ async fn a_peer_thread_falls_back_to_its_own_readonly_config_when_main_has_none(
             reasoning: Some(ReasoningLevel::Medium),
             model_options: fast_options(true),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     )
     .await;
@@ -1838,6 +1854,7 @@ async fn a_peer_thread_falls_back_to_its_own_readonly_config_when_main_has_none(
             reasoning: Some(ReasoningLevel::Medium),
             model_options: widened_options,
             sandbox: SandboxLevel::DangerFullAccess,
+            computer_use: None,
         },
     )
     .await;

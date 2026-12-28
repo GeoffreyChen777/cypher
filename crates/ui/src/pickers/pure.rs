@@ -93,6 +93,7 @@ impl ResolvedRunConfig {
             reasoning: self.reasoning,
             model_options: self.model_options.clone(),
             sandbox: self.sandbox_level(),
+            computer_use: None,
         })
     }
 

@@ -70,8 +70,12 @@ const ENV_CYPHER_BOT_WORKSPACE_ROOTS: &str = "CYPHER_BOT_WORKSPACE_ROOTS";
 /// memory).
 const ENV_CYPHER_MEMORY: &str = "CYPHER_MEMORY";
 /// The Computer Use v1 desktop tools extension (`desktop-tools.ts`), loaded
-/// ONLY into normal local interactive macOS desktop runs when active.
+/// ONLY into normal local interactive macOS desktop runs when active (`1` for
+/// direct tools / sub-runner, `run` for Mode B `desktop_run`).
 const ENV_CYPHER_DESKTOP_CONTROL: &str = "CYPHER_DESKTOP_CONTROL";
+/// Sliding-window screenshot retention count inside the dedicated `desktop_run`
+/// sub-runner (`cypher-desktop-tools.ts` `context` hook and Claude/Agy drivers).
+const ENV_CYPHER_DESKTOP_IMAGE_WINDOW: &str = "CYPHER_DESKTOP_IMAGE_WINDOW";
 /// A new topic's chat grants, imported once by the permission extension
 /// (pi-runtime/policy/grants.ts `importSeed`).
 const ENV_PERMISSION_SEED: &str = "CYPHER_PERMISSION_SEED";
@@ -129,16 +133,30 @@ pub(crate) struct LockedTools {
 /// runtime. `None`: the run's whole set (an ordinary session; a child's
 /// profile, which each runtime adds its messaging tools to).
 pub(crate) fn locked_tools(profile: &RunProfile) -> Option<LockedTools> {
-    let tools = match profile {
-        RunProfile::Bot(bot) => &bot.tools,
-        RunProfile::Memory(pass) => &pass.tools,
-        RunProfile::Root | RunProfile::Child(_) => return None,
-    };
-    let tools = with_permission_tool(tools.clone());
-    Some(LockedTools {
-        mcp: reaches_mcp(&tools),
-        tools,
-    })
+    match profile {
+        RunProfile::Bot(bot) => {
+            let tools = with_permission_tool(bot.tools.clone());
+            Some(LockedTools {
+                mcp: reaches_mcp(&tools),
+                tools,
+            })
+        }
+        RunProfile::Memory(pass) => {
+            let tools = with_permission_tool(pass.tools.clone());
+            Some(LockedTools {
+                mcp: reaches_mcp(&tools),
+                tools,
+            })
+        }
+        RunProfile::DesktopSubRunner(_) => Some(LockedTools {
+            tools: cypher_proto::COMPUTER_USE_TOOLS
+                .iter()
+                .map(|tool| (*tool).to_string())
+                .collect(),
+            mcp: false,
+        }),
+        RunProfile::Root | RunProfile::Child(_) => None,
+    }
 }
 
 /// A child run's tool list in Pi's names (runtimes.md §15.16), the one rule
@@ -176,10 +194,11 @@ pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 12] = [
+const PROFILE_ENV: [&str; 13] = [
     ENV_ACCESS,
     ENV_CYPHER_MEMORY,
     ENV_CYPHER_DESKTOP_CONTROL,
+    ENV_CYPHER_DESKTOP_IMAGE_WINDOW,
     ENV_PERMISSION_SEED,
     ENV_ROLE,
     ENV_CHANNEL_ROOT,
@@ -213,10 +232,26 @@ fn profile_launch(
     if memory {
         env.push((ENV_CYPHER_MEMORY, "1".to_string()));
     }
-    if host.desktop_control_enabled() {
-        args.push("-e".into());
-        args.push(support.join(support::DESKTOP_TOOLS).display().to_string());
-        env.push((ENV_CYPHER_DESKTOP_CONTROL, "1".to_string()));
+    match host.effective_desktop_mode() {
+        crate::DesktopControlMode::Off => {}
+        crate::DesktopControlMode::Direct => {
+            args.push("-e".into());
+            args.push(support.join(support::DESKTOP_TOOLS).display().to_string());
+            env.push((ENV_CYPHER_DESKTOP_CONTROL, "1".to_string()));
+        }
+        crate::DesktopControlMode::DelegatedRun => {
+            args.push("-e".into());
+            args.push(support.join(support::DESKTOP_TOOLS).display().to_string());
+            env.push((ENV_CYPHER_DESKTOP_CONTROL, "run".to_string()));
+        }
+        crate::DesktopControlMode::SubRunner => {
+            args.push("-e".into());
+            args.push(support.join(support::DESKTOP_TOOLS).display().to_string());
+            env.push((ENV_CYPHER_DESKTOP_CONTROL, "1".to_string()));
+            if let Some(window) = host.desktop_image_window() {
+                env.push((ENV_CYPHER_DESKTOP_IMAGE_WINDOW, window.to_string()));
+            }
+        }
     }
     if let Some(seed) = host
         .permission_seed
@@ -291,6 +326,8 @@ fn profile_launch(
         }
         // A pass sees only its allowlist (the memory tools), like a bot.
         RunProfile::Memory(_) => {}
+        // An ephemeral desktop sub-runner sees only the 4 desktop_* tools.
+        RunProfile::DesktopSubRunner(_) => {}
     }
     if let Some(path) = append_prompt
         && host.appended_prompt().is_some()
@@ -567,9 +604,19 @@ impl PiHarness {
         // Checked now, right before this launch: a folder emptied since the
         // last one is filled again (support.rs).
         let support = support_dir(self.support_dir.as_deref())?;
-        for extension in [support::CHAT_RENDERING, support::EXPLAIN, support::MEMORY] {
-            args.push("--extension".into());
-            args.push(support.join(extension).display().to_string());
+        if host.is_ephemeral_sub_runner() {
+            // Ephemeral desktop sub-runner: never persist a Pi session file
+            // and never load coding/chat/memory extensions — only
+            // cypher-desktop-tools.ts (added by profile_launch below).
+            if let Some(idx) = args.iter().position(|a| a == "--session-dir") {
+                args.drain(idx..=(idx + 1).min(args.len() - 1));
+            }
+            args.push("--no-session".into());
+        } else {
+            for extension in [support::CHAT_RENDERING, support::EXPLAIN, support::MEMORY] {
+                args.push("--extension".into());
+                args.push(support.join(extension).display().to_string());
+            }
         }
         let profile = profile_launch(host, append_prompt, &support);
         args.extend(profile.args);
@@ -658,11 +705,13 @@ impl PiHarness {
         let mut cmd = self.spawn_command_with_config(cwd, host, append_prompt, launch)?;
         // The live level starts as the one it launches with: a file a
         // previous run of the chat left says nothing about this one.
-        if let (Some(agent_dir), Some(chat_id), Some(level)) = (
-            self.agent_dir.as_deref(),
-            host.chat_id.as_deref().filter(|id| !id.is_empty()),
-            launch.sandbox,
-        ) && let Err(err) = write_level_file(agent_dir, chat_id, level)
+        if !host.is_ephemeral_sub_runner()
+            && let (Some(agent_dir), Some(chat_id), Some(level)) = (
+                self.agent_dir.as_deref(),
+                host.chat_id.as_deref().filter(|id| !id.is_empty()),
+                launch.sandbox,
+            )
+            && let Err(err) = write_level_file(agent_dir, chat_id, level)
         {
             tracing::warn!(chat = %chat_id, error = %err, "could not write the live level file");
         }
@@ -709,11 +758,15 @@ impl PiHarness {
             fast,
         } = launch;
         let support = support_dir(self.support_dir.as_deref())?;
-        let mut extensions = vec![
-            support.join(support::CHAT_RENDERING).display().to_string(),
-            support.join(support::EXPLAIN).display().to_string(),
-            support.join(support::MEMORY).display().to_string(),
-        ];
+        let mut extensions = if host.is_ephemeral_sub_runner() {
+            Vec::new()
+        } else {
+            vec![
+                support.join(support::CHAT_RENDERING).display().to_string(),
+                support.join(support::EXPLAIN).display().to_string(),
+                support.join(support::MEMORY).display().to_string(),
+            ]
+        };
         if matches!(host.profile, RunProfile::Bot(_)) {
             extensions.push(support.join(support::BOT_TOOLS).display().to_string());
         }
@@ -786,10 +839,12 @@ impl PiHarness {
             env.insert(key.to_string(), value);
         }
         let mut permission_level_file = None;
-        if let (Some(agent_dir), Some(chat_id)) = (
-            self.agent_dir.as_deref(),
-            host.chat_id.as_deref().filter(|id| !id.is_empty()),
-        ) {
+        if !host.is_ephemeral_sub_runner()
+            && let (Some(agent_dir), Some(chat_id)) = (
+                self.agent_dir.as_deref(),
+                host.chat_id.as_deref().filter(|id| !id.is_empty()),
+            )
+        {
             permission_level_file = Some(level_file(agent_dir, chat_id).display().to_string());
             if let Some(level) = sandbox
                 && let Err(err) = write_level_file(agent_dir, chat_id, level)
@@ -799,7 +854,12 @@ impl PiHarness {
         }
         Ok(worker_pool::WorkerOpenSpec {
             cwd: cwd.to_owned(),
-            session_dir: self.session_dir.display().to_string(),
+            // Ephemeral desktop sub-runners use an in-memory Pi session.
+            session_dir: if host.is_ephemeral_sub_runner() {
+                String::new()
+            } else {
+                self.session_dir.display().to_string()
+            },
             agent_dir: self.agent_dir.as_ref().map(|p| p.display().to_string()),
             package_dir: self.package_dir.as_ref().map(|p| p.display().to_string()),
             extensions,

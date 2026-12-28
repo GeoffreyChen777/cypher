@@ -30,6 +30,7 @@ import type { HostEntry } from "../policy/host.ts";
 import { claudeAppend } from "../features/prompt-blocks.ts";
 import { CODEMODE_TOOL, codemodeTool } from "../tools/codemode.ts";
 import type { CodemodeApi } from "../tools/codemode.ts";
+import { parseDesktopImageWindow, pruneOldDesktopScreenshots, pruneToolResultImages } from "../tools/desktop-image-pruning.ts";
 import type { CommandReply } from "../tools/subagent.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
 import { callToolResult, promptAddendum } from "../tools/sdk.ts";
@@ -89,6 +90,10 @@ export type StartConfig = {
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
   desktopToolsModule?: string | null;
+  /** Computer Use tool exposure mode (`"direct"` or `"run"`), omitted when inactive. */
+  desktopMode?: "direct" | "run" | null;
+  /** Sliding-window screenshot retention limit for dedicated desktop sub-runs. */
+  desktopImageWindow?: number | null;
   chatRenderingModule?: string | null;
   explainModule?: string | null;
   judgeModel?: string | null;
@@ -335,6 +340,7 @@ export class Driver {
   }
   private ownerServers: string[] = [];
   private closing = false;
+  private desktopImageWindow: number | undefined;
   /** agy was stopped (interrupt fallback, exit, a sandbox change): the next send starts it again and resumes. */
   private needsRestart = false;
   private interruptTimer: ReturnType<typeof setTimeout> | undefined;
@@ -576,6 +582,9 @@ export class Driver {
     if (!available) return this.failStart(unenforced(made.status?.problem));
     this.permissionsMade = made;
     this.config = config;
+    this.desktopImageWindow = parseDesktopImageWindow(
+      config.desktopImageWindow ?? process.env.CYPHER_DESKTOP_IMAGE_WINDOW,
+    );
     this.useStdioMcp = this.deps.mcpStdio ?? envBool(process.env.CYPHER_AGY_MCP_STDIO);
     this.ownerServers = Object.keys(config.mcpServers ?? {});
     this.chatHost = new ClaudeChatHost(() => this.conversation);
@@ -970,7 +979,28 @@ export class Driver {
     }
     this.trace(`tools/call ${name} handler done (isError: ${Boolean(result.isError)})`);
     this.policy!.recordResult(toolUseId, (result.details as { cypherPermissions?: any } | undefined)?.cypherPermissions);
+    if (this.desktopImageWindow !== undefined && name.startsWith("desktop_")) {
+      result = pruneToolResultImages(result, this.desktopImageWindow);
+      if (Array.isArray(result.content) && result.content.length > 0) {
+        this.conversation.push({
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: toolUseId,
+            toolName: name,
+            content: result.content,
+          },
+        } as HostEntry);
+        this.conversation = pruneOldDesktopScreenshots(this.conversation, this.desktopImageWindow);
+      }
+    }
     return callToolResult(result);
+  }
+
+  /** Apply this run's desktop screenshot sliding window (if active) to a message history array. */
+  pruneDesktopHistory<T>(messages: readonly T[]): T[] {
+    if (this.desktopImageWindow === undefined) return messages as T[];
+    return pruneOldDesktopScreenshots(messages, this.desktopImageWindow);
   }
 
   /** A running Cypher call agy no longer waits for: its handler is aborted (`runningCalls`). */

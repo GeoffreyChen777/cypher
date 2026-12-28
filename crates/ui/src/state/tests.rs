@@ -2066,6 +2066,7 @@ fn session_context_forwards_config_and_seen_to_main(cx: &mut gpui::TestAppContex
         reasoning: None,
         model_options: serde_json::Map::new(),
         sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+        computer_use: None,
     };
     ctx.update(cx, |c, cx| {
         c.set_chat_config_optimistic("a", config.clone(), cx)
@@ -2206,6 +2207,7 @@ fn apply_chat_config_stamps_the_row() {
         reasoning: Some(cypher_proto::ReasoningLevel::XHigh),
         model_options: serde_json::Map::new(),
         sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+        computer_use: None,
     };
     state.apply_chat_config("a", config.clone());
     assert_eq!(
@@ -2230,6 +2232,7 @@ fn apply_chat_config_stamps_the_row() {
             reasoning: None,
             model_options: serde_json::Map::new(),
             sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         },
     );
 }
@@ -2253,6 +2256,7 @@ fn side_chat_synthetic_row_inherits_parent_context() {
         reasoning: Some(cypher_proto::ReasoningLevel::High),
         model_options: serde_json::Map::new(),
         sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+        computer_use: None,
     });
     let row = side_chat_synthetic_row(&parent, "side-1", "remote-dev");
     assert_eq!(row.id, "side-1");

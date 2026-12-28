@@ -8,12 +8,24 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Agent-facing Computer Use v1 tool names.
+/// Direct agent-facing Computer Use v1 desktop tools (Mode A and dedicated sub-runner).
 pub const COMPUTER_USE_TOOLS: &[&str] = &[
     "desktop_windows",
     "desktop_inspect_ui",
     "desktop_screenshot",
     "desktop_act",
+];
+
+/// Delegated Computer Use sub-runner tool exposed to the main session in Mode B.
+pub const DESKTOP_RUN_TOOL: &str = "desktop_run";
+
+/// All Computer Use tool names (direct tools plus delegated `desktop_run`).
+pub const ALL_COMPUTER_USE_TOOLS: &[&str] = &[
+    "desktop_windows",
+    "desktop_inspect_ui",
+    "desktop_screenshot",
+    "desktop_act",
+    DESKTOP_RUN_TOOL,
 ];
 
 /// Default macOS bundle IDs always blocked by Computer Use v1.

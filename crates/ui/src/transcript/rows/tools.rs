@@ -132,7 +132,68 @@ fn desktop_tool_detail(
         DesktopToolKind::Windows => desktop_windows_detail(obj),
         DesktopToolKind::InspectUi => desktop_inspect_ui_detail(obj),
         DesktopToolKind::Act => desktop_act_detail(obj),
+        DesktopToolKind::Run => desktop_run_detail(obj),
     }
+}
+
+fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Option<ToolDetail> {
+    let summary = obj
+        .get("summary")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let screenshot_path = obj
+        .get("finalScreenshotPath")
+        .or_else(|| obj.get("screenshotPath"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| SharedString::from(s.to_owned()));
+    let mut lines: Vec<String> = Vec::new();
+    let model = obj
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let steps = obj.get("steps").and_then(serde_json::Value::as_u64);
+    let max_steps = obj.get("maxSteps").and_then(serde_json::Value::as_u64);
+    let mut meta = Vec::new();
+    if let Some(m) = model {
+        meta.push(m.to_string());
+    }
+    if let Some(s) = steps {
+        match max_steps {
+            Some(max) => meta.push(format!("{s}/{max} steps")),
+            None => meta.push(format!("{s} steps")),
+        }
+    }
+    if !meta.is_empty() {
+        lines.push(meta.join(" · "));
+    }
+    if let Some(text) = summary {
+        for line in text.lines() {
+            lines.push(line.to_string());
+        }
+    }
+    if let Some(path) = screenshot_path {
+        return Some(ToolDetail::DesktopScreenshot {
+            screenshot_path: Some(path),
+            summary_lines: lines.into_iter().map(SharedString::from).collect(),
+        });
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let truncated_by = lines.len().saturating_sub(OUTPUT_DETAIL_MAX_LINES);
+    let shown = lines
+        .into_iter()
+        .take(OUTPUT_DETAIL_MAX_LINES)
+        .map(SharedString::from)
+        .collect();
+    Some(ToolDetail::Output {
+        lines: shown,
+        truncated_by,
+    })
 }
 
 fn desktop_screenshot_detail(
@@ -511,6 +572,7 @@ fn desktop_kept_text(kind: cypher_proto::view::DesktopToolKind, call: &ToolCall)
                 // multi-action batch was collapsed to `"N actions"`.
                 line.text.contains('\n')
             }
+            DesktopToolKind::Run => !matches!(line.label.as_str(), "App" | "Goal"),
         })
         .collect();
     if filtered.is_empty() {

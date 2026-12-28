@@ -99,6 +99,7 @@ impl Bots {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::ReadOnly,
+                computer_use: None,
             });
         let mut choice = SessionChoice {
             model: req

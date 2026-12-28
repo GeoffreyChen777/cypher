@@ -30,6 +30,7 @@ use crate::host::workspace_host::WorkspaceHost;
 use crate::session::engine::SessionsEngine;
 use crate::util::{lock, now_ms};
 
+use super::runner::{CapturedScreenshot, SubRunTracker, summarize_desktop_tool_action};
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
     COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, DEFAULT_FALLBACK_SETTLE_MS,
@@ -37,7 +38,7 @@ use super::tools::{
     POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS, SMART_SETTLE_POLL_INTERVAL_MS,
     SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction, app_approval_question,
     batch_has_mutating_action, display_capture_approval_question, parse_act_args,
-    parse_inspect_ui_args, parse_screenshot_args, parse_windows_args,
+    parse_inspect_ui_args, parse_run_args, parse_screenshot_args, parse_windows_args,
 };
 
 /// Default inactivity window before an idle desktop control lock is released.
@@ -220,12 +221,12 @@ struct ActiveDesktopLock {
     rt_handle: Option<tokio::runtime::Handle>,
 }
 
-struct RuntimeLinks {
-    sessions: SessionsEngine,
-    workspace: WorkspaceHost,
+pub(super) struct RuntimeLinks {
+    pub(super) sessions: SessionsEngine,
+    pub(super) workspace: WorkspaceHost,
 }
 
-struct DesktopInner {
+pub(super) struct DesktopInner {
     settings: ComputerUseSettingsStore,
     scratch_root: PathBuf,
     host: Mutex<DesktopHostConfig>,
@@ -234,6 +235,7 @@ struct DesktopInner {
     lock_state: Mutex<Option<ActiveDesktopLock>>,
     next_lock_id: Mutex<u64>,
     approvals: Mutex<HashMap<String, SessionApprovals>>,
+    pub(super) active_subruns: Mutex<HashMap<String, Arc<Mutex<SubRunTracker>>>>,
 }
 
 /// Engine-owned controller for Computer Use v1: eligibility gating, settings,
@@ -242,7 +244,7 @@ struct DesktopInner {
 /// local-only scratch screenshot storage.
 #[derive(Clone)]
 pub struct DesktopController {
-    inner: Arc<DesktopInner>,
+    pub(super) inner: Arc<DesktopInner>,
 }
 
 /// Active-call RAII guard obtained while a session executes a Computer Use tool.
@@ -375,6 +377,7 @@ impl DesktopController {
                 lock_state: Mutex::new(None),
                 next_lock_id: Mutex::new(1),
                 approvals: Mutex::new(HashMap::new()),
+                active_subruns: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -755,8 +758,9 @@ impl DesktopController {
         })
     }
 
-    /// Execute one of the four Computer Use v1 tools (`desktop_windows`,
-    /// `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`) for `chat_id`.
+    /// Execute one of the Computer Use tools (`desktop_windows`,
+    /// `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`, or Mode B's
+    /// delegated `desktop_run`) for `chat_id`.
     pub async fn execute_tool(
         &self,
         chat_id: &str,
@@ -766,11 +770,26 @@ impl DesktopController {
     ) -> Result<DesktopToolReply, DesktopToolError> {
         // Hard eligibility gate first (headless / unsupported OS / disabled in Settings).
         self.ensure_eligible()?;
+        // Per-session `ChatConfig.computer_use.enabled == false` refusal.
+        self.inner.ensure_session_computer_use_enabled(chat_id)?;
 
         let args = if args.is_null() {
             serde_json::json!({})
         } else {
             args
+        };
+        if tool == cypher_proto::DESKTOP_RUN_TOOL {
+            let parsed = parse_run_args(args)
+                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            return self.run_delegated(chat_id, parsed, tool_call_id).await;
+        }
+
+        // If this call originates from an active `desktop_run` sub-runner, enforce its
+        // step cap (`maxSteps`) and append a privacy-safe action summary.
+        let subrun_step = if cypher_proto::COMPUTER_USE_TOOLS.contains(&tool) {
+            self.inner.begin_subrun_step(chat_id, tool, &args)?
+        } else {
+            None
         };
         let is_read_only = self.inner.is_read_only_session(chat_id);
 
@@ -793,12 +812,18 @@ impl DesktopController {
                     )));
                 }
                 let guard = self.acquire_guard(chat_id)?;
+                if let Some((step, max_steps)) = subrun_step {
+                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
+                }
                 self.run_windows(&guard, action, tool_call_id).await
             }
             "desktop_inspect_ui" => {
                 let parsed = parse_inspect_ui_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
                 let guard = self.acquire_guard(chat_id)?;
+                if let Some((step, max_steps)) = subrun_step {
+                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
+                }
                 self.run_inspect_ui(
                     &guard,
                     parsed.window_id,
@@ -812,6 +837,9 @@ impl DesktopController {
                 let request = parse_screenshot_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
                 let guard = self.acquire_guard(chat_id)?;
+                if let Some((step, max_steps)) = subrun_step {
+                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
+                }
                 self.run_screenshot(&guard, request, tool_call_id).await
             }
             "desktop_act" => {
@@ -823,6 +851,9 @@ impl DesktopController {
                 let parsed = parse_act_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
                 let guard = self.acquire_guard(chat_id)?;
+                if let Some((step, max_steps)) = subrun_step {
+                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
+                }
                 self.run_act(&guard, parsed, tool_call_id).await
             }
             other => Err(DesktopToolError::ToolFailed(format!(
@@ -834,6 +865,13 @@ impl DesktopController {
     /// Graceful engine shutdown: release any active lock, hide HUD, clean scratch files,
     /// clear session approvals, and sever runtime handles.
     pub fn shutdown(&self) {
+        for tracker in lock(&self.inner.active_subruns).values() {
+            let mut st = lock(tracker);
+            if st.abort_reason.is_none() {
+                st.abort_reason = Some("engine shutting down".into());
+            }
+            st.force_stop.cancel();
+        }
         self.inner
             .release_lock(None, ReleaseReason::Shutdown, false);
         lock(&self.inner.approvals).clear();
@@ -1393,6 +1431,12 @@ impl DesktopController {
             .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
         let mime_type = output.format.mime_type().to_string();
         let encoded = BASE64_STANDARD.encode(&output.bytes);
+        self.inner.record_subrun_screenshot(
+            guard.chat_id(),
+            screenshot_path.to_string_lossy().into_owned(),
+            encoded.clone(),
+            mime_type.clone(),
+        );
 
         let metadata = serde_json::json!({
             "screenshotPath": screenshot_path.to_string_lossy(),
@@ -2480,7 +2524,69 @@ impl DesktopInner {
             .insert(key);
     }
 
-    fn dispatch_approval(
+    pub(super) fn runtime_links(&self) -> Option<(SessionsEngine, WorkspaceHost)> {
+        lock(&self.runtime)
+            .as_ref()
+            .map(|r| (r.sessions.clone(), r.workspace.clone()))
+    }
+
+    fn ensure_session_computer_use_enabled(&self, chat_id: &str) -> Result<(), DesktopToolError> {
+        let Some((_, workspace)) = self.runtime_links() else {
+            return Ok(());
+        };
+        if let Some(cfg) = workspace.launch_config(chat_id)
+            && cfg.computer_use.as_ref().is_some_and(|cu| !cu.enabled)
+        {
+            return Err(DesktopToolError::ToolFailed(
+                "Computer Use is disabled for this chat.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn begin_subrun_step(
+        &self,
+        chat_id: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Option<(u32, u32)>, DesktopToolError> {
+        let Some(tracker) = lock(&self.active_subruns).get(chat_id).cloned() else {
+            return Ok(None);
+        };
+        let mut st = lock(&tracker);
+        if st.steps_executed >= st.max_steps {
+            st.limit_reached = true;
+            st.overflow_attempts = st.overflow_attempts.saturating_add(1);
+            if st.overflow_attempts >= 2 {
+                st.force_stop.cancel();
+            }
+            return Err(DesktopToolError::ToolFailed(format!(
+                "desktop_run step limit ({}) reached. Do not call any more desktop tools; summarize what you completed and observed so far.",
+                st.max_steps
+            )));
+        }
+        st.steps_executed = st.steps_executed.saturating_add(1);
+        st.actions.push(summarize_desktop_tool_action(tool, args));
+        Ok(Some((st.steps_executed, st.max_steps)))
+    }
+
+    fn record_subrun_screenshot(
+        &self,
+        chat_id: &str,
+        path: String,
+        data_base64: String,
+        mime_type: String,
+    ) {
+        if let Some(tracker) = lock(&self.active_subruns).get(chat_id).cloned() {
+            lock(&tracker).last_screenshot = Some(CapturedScreenshot {
+                path,
+                data_base64,
+                mime_type,
+            });
+        }
+    }
+
+    pub(super) fn dispatch_approval(
         &self,
         chat_id: &str,
         questions: Vec<UserInputQuestion>,

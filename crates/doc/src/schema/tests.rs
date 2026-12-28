@@ -1442,6 +1442,7 @@ fn launch_records_round_trip_with_their_signing_bytes() {
         reasoning: None,
         model_options: Default::default(),
         sandbox: cypher_proto::SandboxLevel::DangerFullAccess,
+        computer_use: None,
     };
     let host = LaunchFact::Host {
         device_id: "dev-a".into(),
@@ -1617,4 +1618,38 @@ fn a_pushed_question_is_never_read_without_its_questions() {
         },
     );
     assert_eq!(torn, 0, "{torn} half-written entries in {reads} reads");
+}
+
+#[test]
+fn launch_record_preserves_chat_config_computer_use() {
+    let doc = SessionDoc::init("chat-cu-launch").unwrap();
+    let config = cypher_proto::ChatConfig {
+        harness: cypher_proto::HarnessId::Antigravity,
+        model: Some("gemini-4-neon".into()),
+        reasoning: Some(cypher_proto::ReasoningLevel::High),
+        model_options: Default::default(),
+        sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+        computer_use: Some(cypher_proto::ChatComputerUseConfig::dedicated(
+            Some(cypher_proto::HarnessId::Pi),
+            "openai-codex/gpt-6.1-terra",
+            Some(cypher_proto::ReasoningLevel::Low),
+        )),
+    };
+    assert!(
+        doc.append_launch_record(
+            "chat-cu-launch",
+            &LaunchFact::Config(config.clone()),
+            10,
+            "dev-a",
+            |_| Some([7; 64]),
+        )
+        .unwrap()
+    );
+    let replica = loro::LoroDoc::new();
+    replica
+        .import(&doc.doc().export(ExportMode::Snapshot).unwrap())
+        .unwrap();
+    let records = SessionDoc::from_doc(replica).read_launch_records("chat-cu-launch");
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].fact, LaunchFact::Config(config));
 }

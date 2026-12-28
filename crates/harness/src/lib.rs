@@ -48,6 +48,29 @@ pub struct SlashUi {
     pub cancel: CancellationToken,
 }
 
+/// How Computer Use desktop tools are wired into a harness run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DesktopControlMode {
+    /// No desktop tools or `<computer_use>` prompt injected.
+    #[default]
+    Off,
+    /// Mode A ("Follow chat"): normal interactive root run with all 4 direct
+    /// `desktop_*` tools alongside the chat's coding tools.
+    Direct,
+    /// Mode B (dedicated fast model): normal interactive root run exposed ONLY
+    /// to the single `desktop_run` tool (keeping pixel-clicking loops out of
+    /// the main session's context).
+    DelegatedRun,
+    /// Internal ephemeral sub-runner spawned by `desktop_run`: locked strictly
+    /// to ONLY the 4 `desktop_*` tools (no coding/file/bash/git/subagent/MCP
+    /// tools), non-persisted session, with sliding-window screenshot pruning.
+    SubRunner,
+}
+
+/// Default sliding-window count of recent screenshots retained inline inside
+/// the dedicated `desktop_run` sub-runner context.
+pub const DEFAULT_DESKTOP_IMAGE_WINDOW: usize = 2;
+
 /// Host-side run context: which chat this run belongs to and the role it
 /// runs in. A NON-SERIALIZED internal seam (never rides the wire —
 /// `RunRequest` stays clean); the engine builds it from the chat row at
@@ -115,7 +138,21 @@ pub struct RunHostContext {
     /// Pi, Claude, and Antigravity (additionally guarded by
     /// [`Self::desktop_control_enabled`]).
     pub desktop_prompt: Option<String>,
+    /// Computer Use tool wiring mode for this run. Defaults to
+    /// [`DesktopControlMode::Off`]; when `Off` while `desktop_prompt` is `Some`
+    /// on an eligible `Root` run, [`Self::effective_desktop_mode`] preserves
+    /// backward-compatible [`DesktopControlMode::Direct`] behavior.
+    pub desktop_mode: DesktopControlMode,
 }
+
+/// Concise system prompt guidance appended ONLY when local desktop control is
+/// active in Mode B (`DelegatedRun`, mirrors `desktop-tools.ts`).
+pub const DESKTOP_RUN_PROMPT: &str = "<computer_use>
+Local macOS desktop control is available via the dedicated `desktop_run` tool (`goal`, optional `app`, optional `maxSteps`).
+- Delegate GUI or macOS app tasks to `desktop_run` with a clear, self-contained `goal` (and `app` when targeting a specific application) instead of running sandboxed `bash open -a` or asking the user to click manually.
+- `desktop_run` runs a dedicated fast desktop actor that shares this session's desktop lock, per-session app/display approvals (prompted directly to the user), and physical `Esc` abort, and returns a concise factual summary plus the final local screenshot.
+- Cypher and sensitive credential/auth apps are blocked, mutating desktop actions are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+</computer_use>";
 
 /// Concise system prompt guidance appended ONLY when local desktop control is
 /// active for a normal interactive session (mirrors `desktop-tools.ts`).
@@ -136,18 +173,74 @@ pub struct NativeFork {
 }
 
 impl RunHostContext {
+    /// Effective Computer Use wiring mode for this run, enforcing hard guards:
+    /// requires a non-empty `chat_id`, `!one_shot`, and either a normal
+    /// interactive `Root` profile (with `desktop_prompt`) or the dedicated
+    /// `DesktopSubRunner` profile.
+    pub fn effective_desktop_mode(&self) -> DesktopControlMode {
+        let has_chat_id = self
+            .chat_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_chat_id || self.one_shot {
+            return DesktopControlMode::Off;
+        }
+        match &self.profile {
+            RunProfile::DesktopSubRunner(_) => DesktopControlMode::SubRunner,
+            RunProfile::Root => {
+                if self.desktop_prompt.is_none() {
+                    return DesktopControlMode::Off;
+                }
+                match self.desktop_mode {
+                    DesktopControlMode::DelegatedRun => DesktopControlMode::DelegatedRun,
+                    DesktopControlMode::Off
+                    | DesktopControlMode::Direct
+                    | DesktopControlMode::SubRunner => DesktopControlMode::Direct,
+                }
+            }
+            RunProfile::Child(_) | RunProfile::Bot(_) | RunProfile::Memory(_) => {
+                DesktopControlMode::Off
+            }
+        }
+    }
+
     /// Whether this run is eligible to receive Computer Use v1 desktop tools
-    /// and system prompt guidance: requires `desktop_prompt` set by the host
-    /// Engine, a non-empty `chat_id`, a normal interactive root profile
-    /// (`RunProfile::Root`), and `!one_shot`.
+    /// and system prompt guidance.
     pub fn desktop_control_enabled(&self) -> bool {
-        self.desktop_prompt.is_some()
-            && !self.one_shot
-            && matches!(self.profile, RunProfile::Root)
-            && self
-                .chat_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty())
+        self.effective_desktop_mode() != DesktopControlMode::Off
+    }
+
+    /// Sliding-window screenshot retention limit for dedicated desktop sub-runs.
+    pub fn desktop_image_window(&self) -> Option<usize> {
+        match &self.profile {
+            RunProfile::DesktopSubRunner(sub) => Some(sub.image_window),
+            _ => None,
+        }
+    }
+
+    /// True when this run is an internal ephemeral `desktop_run` sub-runner.
+    pub fn is_ephemeral_sub_runner(&self) -> bool {
+        matches!(self.profile, RunProfile::DesktopSubRunner(_))
+    }
+
+    /// Chat id key for harness-local live session maps (returns `None` for
+    /// ephemeral desktop sub-runners so same-harness delegation never collides
+    /// with the parent chat's live session entry).
+    pub fn live_registry_chat_id(&self) -> Option<&str> {
+        if self.is_ephemeral_sub_runner() {
+            return None;
+        }
+        self.chat_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// Chat id component used for per-process pid files (uses the unique
+    /// `sub_run_id` for ephemeral desktop sub-runners so teardown never reaps
+    /// the parent chat's background processes).
+    pub fn pid_file_chat_id(&self) -> Option<&str> {
+        match &self.profile {
+            RunProfile::DesktopSubRunner(sub) => Some(sub.sub_run_id.as_str()),
+            _ => self.chat_id.as_deref(),
+        }
     }
 
     /// Everything the run appends to its system prompt, with a name for the
@@ -170,11 +263,13 @@ impl RunHostContext {
             .memory_prompt
             .as_deref()
             .filter(|prompt| !prompt.trim().is_empty());
-        let desktop = self
-            .desktop_control_enabled()
-            .then_some(self.desktop_prompt.as_deref())
-            .flatten()
-            .filter(|prompt| !prompt.trim().is_empty());
+        let desktop = matches!(
+            self.effective_desktop_mode(),
+            DesktopControlMode::Direct | DesktopControlMode::DelegatedRun
+        )
+        .then_some(self.desktop_prompt.as_deref())
+        .flatten()
+        .filter(|prompt| !prompt.trim().is_empty());
         let own = match profile {
             Some((_, prompt)) => Some(prompt),
             None => owner.filter(|prompt| !prompt.trim().is_empty()),
@@ -223,6 +318,10 @@ pub enum RunProfile {
     Bot(BotRunEnv),
     /// A memory consolidation pass (docs/design/memory.md §6).
     Memory(MemoryRunEnv),
+    /// Internal ephemeral Computer Use `desktop_run` sub-runner: locked
+    /// strictly to the 4 `desktop_*` tools with a compact system prompt and
+    /// sliding-window screenshot pruning.
+    DesktopSubRunner(DesktopSubRunnerEnv),
 }
 
 impl RunProfile {
@@ -240,6 +339,13 @@ impl RunProfile {
         }
     }
 
+    pub fn desktop_sub_runner(&self) -> Option<&DesktopSubRunnerEnv> {
+        match self {
+            Self::DesktopSubRunner(sub) => Some(sub),
+            _ => None,
+        }
+    }
+
     /// The system prompt the run appends, with a name for its temp file;
     /// `None` when there is nothing to append.
     pub fn appended_prompt(&self) -> Option<(&str, &str)> {
@@ -248,6 +354,7 @@ impl RunProfile {
             Self::Child(child) => (child.agent.as_str(), child.system_prompt.as_str()),
             Self::Bot(bot) => ("bot", bot.system_prompt.as_str()),
             Self::Memory(pass) => ("memory-pass", pass.system_prompt.as_str()),
+            Self::DesktopSubRunner(sub) => ("desktop-runner", sub.system_prompt.as_str()),
         };
         (!prompt.trim().is_empty()).then_some((name, prompt))
     }
@@ -281,6 +388,19 @@ pub struct MemoryRunEnv {
     /// The run's whole tool allowlist (`--tools`).
     pub tools: Vec<String>,
     pub system_prompt: String,
+}
+
+/// Internal ephemeral `desktop_run` sub-runner env: strictly desktop-only
+/// tools (`COMPUTER_USE_TOOLS`), compact system prompt, and sliding-window
+/// screenshot pruning.
+#[derive(Debug, Clone)]
+pub struct DesktopSubRunnerEnv {
+    /// Unique ephemeral id for harness process bookkeeping (pid files) so
+    /// same-harness delegation never collides with the parent chat.
+    pub sub_run_id: String,
+    pub system_prompt: String,
+    /// Sliding-window count of recent screenshots retained inline in context.
+    pub image_window: usize,
 }
 
 /// The child-subagent runtime env the engine derives from the chat row's

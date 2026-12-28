@@ -1254,6 +1254,7 @@ impl DocHost {
                         Default::default()
                     },
                     sandbox: base.map_or(request.sandbox, |config| config.sandbox),
+                    computer_use: base.and_then(|config| config.computer_use.clone()),
                 };
                 if let Err(err) = ws.set_chat_config(chat_id, &config) {
                     tracing::warn!(chat = %chat_id, error = %err, "Antigravity config failed");
@@ -1312,6 +1313,7 @@ impl DocHost {
                         reasoning: request.reasoning,
                         model_options: request.model_options.clone(),
                         sandbox: request.sandbox,
+                        computer_use: None,
                     })
             };
             if let Err(err) = ws.set_chat_config(chat_id, &config) {
@@ -1417,6 +1419,7 @@ impl DocHost {
                     reasoning: request.reasoning,
                     model_options: request.model_options.clone(),
                     sandbox: request.sandbox,
+                    computer_use: None,
                 })
             };
             if let Err(err) = ws.set_chat_config(chat_id, &config) {

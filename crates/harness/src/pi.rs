@@ -705,7 +705,7 @@ impl Harness for PiHarness {
                     .await?;
                 let stderr_tail = handle.stderr_tail().clone();
                 let live_guard = self.register_live_session(
-                    controls.host.chat_id.as_deref(),
+                    controls.host.live_registry_chat_id(),
                     Arc::clone(&controls.background_activity),
                     Some(handle.control()),
                 );
@@ -759,7 +759,7 @@ impl Harness for PiHarness {
                     .ok_or_else(|| HarnessError::Protocol("pi child has no stdout".into()))?;
                 let (client, incoming) = PiClient::new(stdin, stdout);
                 let live_guard = self.register_live_session(
-                    controls.host.chat_id.as_deref(),
+                    controls.host.live_registry_chat_id(),
                     Arc::clone(&controls.background_activity),
                     None,
                 );

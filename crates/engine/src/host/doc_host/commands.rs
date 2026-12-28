@@ -368,6 +368,7 @@ impl DocHost {
                 reasoning: request.reasoning,
                 model_options: request.model_options.clone(),
                 sandbox: request.sandbox,
+                computer_use: None,
             };
             if let Err(err) = ws.set_chat_config(chat_id, &config) {
                 tracing::warn!(chat = %chat_id, error = %err, "run-config backfill failed");
@@ -400,14 +401,14 @@ impl DocHost {
         // desktop eligibility) ends here, so the steer falls through to a
         // fresh turn.
         let wanted = self.chat_launch_config(chat_id);
-        let want_desktop = sessions.wants_desktop_control(chat_id, remote_origin);
+        let want_desktop = sessions.desktop_run_config(chat_id, remote_origin);
         if let Some(wanted) = &wanted {
             sessions
-                .retire_stale_run_with_desktop(chat_id, wanted, Some(want_desktop))
+                .retire_stale_run_with_desktop(chat_id, wanted, Some(&want_desktop))
                 .await?;
         } else {
             sessions
-                .retire_stale_desktop_run(chat_id, want_desktop)
+                .retire_stale_desktop_run(chat_id, &want_desktop)
                 .await?;
         }
         // Steer has no attachments field: every client sends the staged

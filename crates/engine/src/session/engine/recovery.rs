@@ -130,15 +130,16 @@ impl SessionsEngine {
     }
 
     /// Retire a parked run when its launch settings OR Computer Use desktop
-    /// eligibility (`want_desktop`) no longer match the incoming turn.
+    /// config (`want_desktop`: eligibility, direct vs delegated mode, or dedicated
+    /// sub-runner harness/model/reasoning) no longer match the incoming turn.
     pub(crate) async fn retire_stale_run_with_desktop(
         &self,
         chat_id: &str,
         wanted: &LaunchConfig,
-        want_desktop: Option<bool>,
+        want_desktop: Option<&DesktopRunConfig>,
     ) -> Result<(), EngineError> {
         let target = lock(&self.inner.runs).get(chat_id).and_then(|h| {
-            let desktop_changed = want_desktop.is_some_and(|desired| h.desktop_control != desired);
+            let desktop_changed = want_desktop.is_some_and(|desired| h.desktop_config != *desired);
             (h.launch != *wanted || desktop_changed).then(|| {
                 (
                     h.run_id.clone(),
@@ -189,17 +190,17 @@ impl SessionsEngine {
         self.interrupt(chat_id).await.map(drop)
     }
 
-    /// Retire a parked run when ONLY its Computer Use desktop eligibility changed
-    /// (e.g. a remote steer arriving for a locally parked desktop-enabled session
-    /// with no workspace `LaunchConfig` change).
+    /// Retire a parked run when ONLY its Computer Use desktop config changed
+    /// (e.g. a remote steer arriving for a locally parked desktop-enabled session,
+    /// or `SetChatConfig` toggling/reconfiguring `computer_use`).
     pub(crate) async fn retire_stale_desktop_run(
         &self,
         chat_id: &str,
-        want_desktop: bool,
+        want_desktop: &DesktopRunConfig,
     ) -> Result<(), EngineError> {
         let launch = lock(&self.inner.runs)
             .get(chat_id)
-            .filter(|h| h.desktop_control != want_desktop)
+            .filter(|h| h.desktop_config != *want_desktop)
             .map(|h| h.launch.clone());
         if let Some(launch) = launch {
             self.retire_stale_run_with_desktop(chat_id, &launch, Some(want_desktop))

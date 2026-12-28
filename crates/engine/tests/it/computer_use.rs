@@ -20,9 +20,10 @@ use cypher_engine::{
     computer_use::{COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION},
 };
 use cypher_proto::{
-    AgentEvent, ChatConfig, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
-    ComputerUseSystemSettingsPane, DesktopToolReply, DoneStatus, HarnessId, PermissionPromptKind,
-    RunRequest, SandboxLevel, SessionStatus, StopDesktopControlReply, UserInputAnswer,
+    AgentEvent, ChatComputerUseConfig, ChatConfig, ComputerUsePermissionState, ComputerUseSettings,
+    ComputerUseStatus, ComputerUseSystemSettingsPane, DesktopToolReply, DoneStatus, HarnessId,
+    PermissionPromptKind, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
+    StopDesktopControlReply, UserInputAnswer,
 };
 use cypher_rpc::{RpcClient, RpcError, memory_client, methods};
 use serde_json::{Value, json};
@@ -182,6 +183,7 @@ fn create_chat(core: &EngineCore, chat_id: &str, title: &str, sandbox: SandboxLe
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox,
+                computer_use: None,
             }),
             Some("/tmp/cu-test".into()),
         )
@@ -2279,6 +2281,7 @@ async fn desktop_controller_is_active_and_injection_gating_across_all_three_harn
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/cu-m2b".into()),
         )
@@ -2586,6 +2589,7 @@ async fn remote_commands_relayed_rpcs_and_parked_retirement_exclude_desktop_tool
                     reasoning: None,
                     model_options: Default::default(),
                     sandbox: SandboxLevel::WorkspaceWrite,
+                    computer_use: None,
                 }),
                 Some("/tmp/cu-m2b".into()),
             )
@@ -4577,4 +4581,888 @@ async fn structured_latency_trace_metadata_across_all_four_desktop_tools() {
 
     approver.abort();
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn per_session_computer_use_config_modes_and_parked_run_retirement() {
+    use cypher_harness::{
+        DESKTOP_CONTROL_PROMPT, DESKTOP_RUN_PROMPT, DesktopControlMode, RunHostContext,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let captured: Arc<Mutex<Vec<(usize, RunHostContext)>>> = Arc::new(Mutex::new(Vec::new()));
+    let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let captured_h = Arc::clone(&captured);
+    let count_h = Arc::clone(&spawn_count);
+    // Persistent steerable harness that parks after emitting Done so we can prove
+    // parked-run retirement whenever `ChatConfig.computer_use` changes.
+    let harness = TestHarness::new(HarnessId::Pi, "SteerablePi", move |_req, controls| {
+        let idx = count_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        captured_h
+            .lock()
+            .unwrap()
+            .push((idx, controls.host.clone()));
+        let mut steering = controls.steering;
+        let interrupt = controls.interrupt;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                "pi-main",
+                "/tmp/cu-v12",
+                &format!("sess-{idx}"),
+                &format!("msg-{idx}-0"),
+            ));
+            let _ = tx.send(done_with(
+                DoneStatus::Completed,
+                Some(&format!("spawn-{idx}")),
+            ));
+            let mut turn = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = interrupt.cancelled() => break,
+                    maybe = steering.recv() => {
+                        let Some(_msg) = maybe else { break; };
+                        turn += 1;
+                        let _ = tx.send(AgentEvent::Steered {
+                            assistant_message_id: Some(format!("msg-{idx}-{turn}")),
+                            next_assistant_message_id: None,
+                        });
+                        let _ = tx.send(done_with(DoneStatus::Completed, Some(&format!("steered-{idx}-{turn}"))));
+                    }
+                }
+            }
+        });
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock.clone())
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let chat_id = "chat-modes-v12";
+    let base_cfg = |computer_use: Option<ChatComputerUseConfig>| ChatConfig {
+        harness: HarnessId::Pi,
+        model: Some("pi-main".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use,
+    };
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(base_cfg(None)),
+            Some("/tmp/cu-v12".into()),
+        )
+        .unwrap();
+    core.workspace.rename_chat(chat_id, "Modes Test").unwrap();
+
+    let send_turn = |core: Arc<EngineCore>, prompt: &'static str| async move {
+        let (_replay, mut sub) = core.sessions.subscribe(chat_id, 0).unwrap();
+        core.sessions
+            .dispatch(
+                chat_id,
+                HarnessId::Pi,
+                RunRequest {
+                    prompt: prompt.into(),
+                    cwd: "/tmp/cu-v12".into(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    model: Some("pi-main".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    harness: Some(HarnessId::Pi),
+                    resume: None,
+                    auto_approve: false,
+                    attachments: vec![],
+                    pending_attachments: vec![],
+                    worktree: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        loop {
+            let je = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .expect("turn done timeout")
+                .expect("broadcast");
+            if matches!(je.event, AgentEvent::Done { .. }) {
+                break;
+            }
+        }
+        wait_for(
+            || {
+                core.sessions
+                    .watch_sessions()
+                    .borrow()
+                    .iter()
+                    .any(|s| s.chat_id == chat_id && s.status == SessionStatus::Idle)
+            },
+            "session parks idle",
+        )
+        .await;
+    };
+
+    // 1. computer_use = None -> Mode A (Direct) with DESKTOP_CONTROL_PROMPT.
+    send_turn(Arc::clone(&core), "turn-1").await;
+    {
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 1);
+        assert_eq!(
+            cap[0].1.effective_desktop_mode(),
+            DesktopControlMode::Direct
+        );
+        assert_eq!(
+            cap[0].1.desktop_prompt.as_deref(),
+            Some(DESKTOP_CONTROL_PROMPT)
+        );
+    }
+
+    // 2. computer_use = Some(follow_chat()) is equivalent to None (Mode A Direct) -> parked run reused!
+    core.workspace
+        .set_chat_config(
+            chat_id,
+            &base_cfg(Some(ChatComputerUseConfig::follow_chat())),
+        )
+        .unwrap();
+    send_turn(Arc::clone(&core), "turn-2").await;
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        1,
+        "equivalent Mode A follow_chat config reuses parked process"
+    );
+
+    // 3. computer_use = Some(disabled()) -> retires parked run, next turn omits desktop tools,
+    //    and DesktopTool RPC refuses calls for this chat.
+    core.workspace
+        .set_chat_config(chat_id, &base_cfg(Some(ChatComputerUseConfig::disabled())))
+        .unwrap();
+    send_turn(Arc::clone(&core), "turn-3").await;
+    {
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 2, "toggling computer_use off retires parked run");
+        assert_eq!(cap[1].1.effective_desktop_mode(), DesktopControlMode::Off);
+        assert!(cap[1].1.desktop_prompt.is_none());
+    }
+    let refused = call_desktop_tool(&agent, chat_id, "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(refused.is_error, "disabled chat must refuse desktop tools");
+    assert!(
+        refused.text.to_lowercase().contains("disabled"),
+        "{}",
+        refused.text
+    );
+
+    // 4. Mode B dedicated fast model -> retires parked run, exposes DelegatedRun + DESKTOP_RUN_PROMPT.
+    core.workspace
+        .set_chat_config(
+            chat_id,
+            &base_cfg(Some(ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                None,
+            ))),
+        )
+        .unwrap();
+    send_turn(Arc::clone(&core), "turn-4").await;
+    {
+        let cap = captured.lock().unwrap();
+        assert_eq!(cap.len(), 3, "switching to Mode B retires parked run");
+        assert_eq!(
+            cap[2].1.effective_desktop_mode(),
+            DesktopControlMode::DelegatedRun
+        );
+        assert_eq!(cap[2].1.desktop_prompt.as_deref(), Some(DESKTOP_RUN_PROMPT));
+    }
+
+    // 5. Changing dedicated model or reasoning via `SetChatConfig` RPC eagerly retires
+    //    the parked Mode B run even before the next turn dispatches.
+    let _: Value = client
+        .call_as(
+            methods::MUTATE,
+            json!({
+                "op": "setChatConfig",
+                "chatId": chat_id,
+                "config": base_cfg(Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::ClaudeCode),
+                    "claude-haiku-5-5",
+                    Some(ReasoningLevel::Medium),
+                ))),
+            }),
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || !core.sessions.has_run(chat_id),
+        "SetChatConfig RPC eagerly retires parked Mode B run",
+    )
+    .await;
+    send_turn(Arc::clone(&core), "turn-5").await;
+    assert_eq!(
+        captured.lock().unwrap().len(),
+        4,
+        "changing dedicated harness/model/reasoning retires parked run"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_screenshot() {
+    use cypher_harness::{
+        DEFAULT_DESKTOP_IMAGE_WINDOW, DesktopControlMode, RunHostContext, RunProfile,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+    let sub_captured: Arc<Mutex<Option<(RunRequest, RunHostContext)>>> = Arc::new(Mutex::new(None));
+
+    // Parent coding chat runs on HarnessId::Antigravity.
+    let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+    let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+    let parent_harness = TestHarness::new(HarnessId::Antigravity, "FakeAgy", move |_req, _ctrl| {
+        let rx = parent_rx_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("parent stream once");
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    // Dedicated fast sub-runner runs on HarnessId::Pi (cross-harness!) and invokes real
+    // DesktopController tools under `controls.host.chat_id` (the parent chat).
+    let sub_desktop = Arc::clone(&desktop_slot);
+    let sub_cap = Arc::clone(&sub_captured);
+    let sub_harness = TestHarness::new(HarnessId::Pi, "FakeFastPi", move |req, controls| {
+        *sub_cap.lock().unwrap() = Some((req.clone(), controls.host.clone()));
+        let desktop = sub_desktop.lock().unwrap().clone().expect("desktop ready");
+        let parent_chat = controls.host.chat_id.clone().expect("parent chat_id");
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                req.model.as_deref().unwrap_or("fast"),
+                &req.cwd,
+                "sub-sess-1",
+                "sub-msg-1",
+            ));
+            // Step 1: list windows (no approval needed).
+            let list = desktop
+                .execute_tool(
+                    &parent_chat,
+                    "desktop_windows",
+                    json!({}),
+                    Some("sub-c1".into()),
+                )
+                .await
+                .expect("list");
+            assert!(!list.is_error, "{list:?}");
+
+            // Step 2: screenshot Safari (triggers per-session Safari approval on PARENT chat!).
+            let shot = desktop
+                .execute_tool(
+                    &parent_chat,
+                    "desktop_screenshot",
+                    json!({ "windowId": WIN_SAFARI }),
+                    Some("sub-c2".into()),
+                )
+                .await
+                .expect("shot");
+            assert!(!shot.is_error, "{shot:?}");
+
+            // Step 3: click + type_text in Safari (reuses shared Safari approval, produces post-action screenshot).
+            let act = desktop
+                .execute_tool(
+                    &parent_chat,
+                    "desktop_act",
+                    json!({
+                        "settleMs": 0,
+                        "actions": [
+                            { "type": "click", "x": 40, "y": 40 },
+                            { "type": "type_text", "text": "top-secret-password" }
+                        ]
+                    }),
+                    Some("sub-c3".into()),
+                )
+                .await
+                .expect("act");
+            assert!(!act.is_error, "{act:?}");
+
+            let _ = tx.send(AgentEvent::TextDelta {
+                text: "Clicked Safari and typed input.".into(),
+            });
+            let _ = tx.send(done_with(
+                DoneStatus::Completed,
+                Some("Clicked Safari and typed input."),
+            ));
+        });
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent_harness));
+    registry.register(Arc::new(sub_harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock.clone())
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let parent_chat_id = "chat-parent-agy";
+    core.workspace
+        .create_chat(
+            parent_chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Antigravity,
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some(ReasoningLevel::High),
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::Pi),
+                    "openai-codex/gpt-6.1-terra",
+                    None, // omitted -> must default to ReasoningLevel::Low
+                )),
+            }),
+            Some("/tmp/cu-cross".into()),
+        )
+        .unwrap();
+    core.workspace
+        .rename_chat(parent_chat_id, "Parent Agy Chat")
+        .unwrap();
+
+    // Start the parent chat's live turn on HarnessId::Antigravity.
+    core.sessions
+        .dispatch(
+            parent_chat_id,
+            HarnessId::Antigravity,
+            RunRequest {
+                prompt: "Run desktop task".into(),
+                cwd: "/tmp/cu-cross".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some(ReasoningLevel::High),
+                model_options: Default::default(),
+                harness: Some(HarnessId::Antigravity),
+                resume: None,
+                auto_approve: false,
+                attachments: vec![],
+                pending_attachments: vec![],
+                worktree: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    parent_tx
+        .send(session_started(
+            HarnessId::Antigravity,
+            "gemini-4-neon",
+            "/tmp/cu-cross",
+            "agy-sess-1",
+            "agy-msg-1",
+        ))
+        .unwrap();
+    wait_for(
+        || {
+            core.sessions
+                .watch_sessions()
+                .borrow()
+                .iter()
+                .any(|s| s.chat_id == parent_chat_id && s.status == SessionStatus::Working)
+        },
+        "parent turn active",
+    )
+    .await;
+
+    let chats_before = core.workspace.read_chats().unwrap().len();
+    let (_replay, mut parent_events) = core.sessions.subscribe(parent_chat_id, 0).unwrap();
+    let approvals_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let approvals_seen_task = Arc::clone(&approvals_seen);
+    let core_for_approver = Arc::clone(&core);
+    let approver = tokio::spawn(async move {
+        let q = answer_next_approval(
+            &core_for_approver,
+            parent_chat_id,
+            &mut parent_events,
+            COMPUTER_USE_APPROVE_OPTION,
+        )
+        .await;
+        approvals_seen_task.lock().unwrap().push(q.question);
+    });
+
+    // Main session invokes `desktop_run`.
+    let reply = call_desktop_tool(
+        &agent,
+        parent_chat_id,
+        "desktop_run",
+        json!({
+            "goal": "Click Submit in Safari and report result",
+            "app": "Safari",
+            "maxSteps": 10
+        }),
+    )
+    .await
+    .unwrap();
+    approver.await.unwrap();
+
+    assert!(!reply.is_error, "desktop_run succeeded: {reply:?}");
+    let body: Value = serde_json::from_str(&reply.text).expect("structured JSON reply");
+    assert_eq!(body["summary"], "Clicked Safari and typed input.");
+    assert_eq!(body["goal"], "Click Submit in Safari and report result");
+    assert_eq!(body["app"], "Safari");
+    assert_eq!(body["steps"], 3);
+    assert_eq!(body["maxSteps"], 10);
+    assert_eq!(body["limitReached"], false);
+    assert_eq!(body["aborted"], false);
+    assert_eq!(body["harness"], "pi");
+    assert_eq!(body["model"], "openai-codex/gpt-6.1-terra");
+    assert_eq!(body["reasoning"], "low");
+    assert!(body["timing"]["totalMs"].is_u64());
+
+    // Privacy-safe action log never leaks typed text!
+    let actions: Vec<String> = serde_json::from_value(body["actions"].clone()).unwrap();
+    assert_eq!(
+        actions,
+        vec![
+            "desktop_windows(list)".to_string(),
+            format!("desktop_screenshot(window #{WIN_SAFARI})"),
+            "desktop_act(click, type_text)".to_string(),
+        ]
+    );
+    assert!(!reply.text.contains("top-secret-password"));
+
+    // Final local scratch screenshot exists on disk AND inline image bytes match it.
+    let final_path = body["finalScreenshotPath"]
+        .as_str()
+        .expect("finalScreenshotPath present");
+    assert_eq!(body["screenshotPath"].as_str(), Some(final_path));
+    assert!(
+        PathBuf::from(final_path).is_file(),
+        "final screenshot must persist on disk for parent turn preview: {final_path}"
+    );
+    assert_eq!(reply.images.len(), 1);
+    let disk_bytes = std::fs::read(final_path).unwrap();
+    let inline_bytes = BASE64_STANDARD.decode(&reply.images[0].data).unwrap();
+    assert_eq!(inline_bytes, disk_bytes);
+
+    // Sub-runner received DesktopSubRunner profile (desktop-only tools, image_window=2, non-persisted),
+    // default Low reasoning, and parent chat_id for shared lock/approvals.
+    let (sub_req, sub_host) = sub_captured
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("sub-runner invoked");
+    assert_eq!(sub_req.harness, Some(HarnessId::Pi));
+    assert_eq!(sub_req.model.as_deref(), Some("openai-codex/gpt-6.1-terra"));
+    assert_eq!(sub_req.reasoning, Some(ReasoningLevel::Low));
+    assert_eq!(sub_host.chat_id.as_deref(), Some(parent_chat_id));
+    assert_eq!(
+        sub_host.effective_desktop_mode(),
+        DesktopControlMode::SubRunner
+    );
+    assert_eq!(
+        sub_host.desktop_image_window(),
+        Some(DEFAULT_DESKTOP_IMAGE_WINDOW)
+    );
+    assert_eq!(sub_host.live_registry_chat_id(), None);
+    assert!(matches!(sub_host.profile, RunProfile::DesktopSubRunner(_)));
+
+    // Safari approval was forwarded ONCE to parent chat and reused by desktop_act.
+    assert_eq!(approvals_seen.lock().unwrap().len(), 1);
+    assert!(approvals_seen.lock().unwrap()[0].contains("Safari"));
+
+    // Shared lock stays held by parent chat until parent turn ends; NO extra sidebar chat created.
+    assert_eq!(
+        core.desktop.active_lock_holder().unwrap().chat_id,
+        parent_chat_id
+    );
+    assert_eq!(
+        core.workspace.read_chats().unwrap().len(),
+        chats_before,
+        "desktop_run must not create any extra sidebar chat"
+    );
+
+    // Completing parent turn releases the shared desktop lock and sweeps scratch files.
+    parent_tx
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    wait_for(
+        || core.desktop.active_lock_holder().is_none(),
+        "lock released when parent turn ends",
+    )
+    .await;
+    assert!(
+        !PathBuf::from(final_path).exists(),
+        "scratch screenshot swept on lock release"
+    );
+
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_run_enforces_max_steps_cap_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+    let step_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+    let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+    let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, _ctrl| {
+        Ok(support::channel_stream(
+            parent_rx_slot.lock().unwrap().take().unwrap(),
+        ))
+    });
+
+    let sub_desktop = Arc::clone(&desktop_slot);
+    let errs_for_sub = Arc::clone(&step_errors);
+    let sub_harness = TestHarness::new(HarnessId::Pi, "GreedySubRunner", move |req, controls| {
+        let desktop = sub_desktop.lock().unwrap().clone().unwrap();
+        let parent_chat = controls.host.chat_id.clone().unwrap();
+        let errs = Arc::clone(&errs_for_sub);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                req.model.as_deref().unwrap_or("fast"),
+                &req.cwd,
+                "sub-cap",
+                "sub-cap-msg",
+            ));
+            // Attempt 4 calls against maxSteps=2: calls 1 & 2 succeed; 3 & 4 fail with step limit.
+            for idx in 1..=4 {
+                let res = desktop
+                    .execute_tool(
+                        &parent_chat,
+                        "desktop_windows",
+                        json!({}),
+                        Some(format!("c{idx}")),
+                    )
+                    .await;
+                if let Err(err) = res {
+                    errs.lock().unwrap().push(err.to_string());
+                }
+            }
+            let _ = tx.send(done_with(
+                DoneStatus::Completed,
+                Some("Stopped after hitting step limit."),
+            ));
+        });
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent_harness));
+    registry.register(Arc::new(sub_harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Mock,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock)
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let chat_id = "chat-max-steps";
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::Pi),
+                    "fast-actor",
+                    None,
+                )),
+            }),
+            Some("/tmp/cu-cap".into()),
+        )
+        .unwrap();
+    start_live_turn(&core, chat_id, SandboxLevel::WorkspaceWrite, &parent_tx).await;
+
+    let reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Inspect windows repeatedly", "maxSteps": 2 }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !reply.is_error,
+        "hitting maxSteps returns clean summary: {reply:?}"
+    );
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["steps"], 2);
+    assert_eq!(body["maxSteps"], 2);
+    assert_eq!(body["limitReached"], true);
+    assert_eq!(body["aborted"], false);
+    let recorded_errs = step_errors.lock().unwrap().clone();
+    assert!(
+        !recorded_errs.is_empty() && recorded_errs[0].contains("step limit (2) reached"),
+        "expected step limit refusal, got {recorded_errs:?}"
+    );
+
+    parent_tx
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_run_propagates_stop_desktop_control_physical_esc_and_parent_interrupt() {
+    #[derive(Clone, Copy)]
+    enum AbortTrigger {
+        StopRpc,
+        PhysicalEsc,
+        ParentInterrupt,
+    }
+
+    for (label, trigger) in [
+        ("stop_rpc", AbortTrigger::StopRpc),
+        ("physical_esc", AbortTrigger::PhysicalEsc),
+        ("parent_interrupt", AbortTrigger::ParentInterrupt),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = build_mock_backend();
+        let sub_started = Arc::new(Notify::new());
+        let sub_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+
+        let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+        let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+        let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, _ctrl| {
+            Ok(support::channel_stream(
+                parent_rx_slot.lock().unwrap().take().unwrap(),
+            ))
+        });
+
+        let started_flag = Arc::clone(&sub_started);
+        let cancelled_flag = Arc::clone(&sub_cancelled);
+        let sub_desktop = Arc::clone(&desktop_slot);
+        let sub_harness =
+            TestHarness::new(HarnessId::Pi, "WaitingSubRunner", move |req, controls| {
+                let started = Arc::clone(&started_flag);
+                let cancelled = Arc::clone(&cancelled_flag);
+                let desktop = sub_desktop.lock().unwrap().clone().unwrap();
+                let parent_chat = controls.host.chat_id.clone().unwrap();
+                let interrupt = controls.interrupt;
+                let (tx, rx) = mpsc::unbounded_channel();
+                tokio::spawn(async move {
+                    let _ = tx.send(session_started(
+                        HarnessId::Pi,
+                        req.model.as_deref().unwrap_or("fast"),
+                        &req.cwd,
+                        "sub-wait",
+                        "sub-wait-msg",
+                    ));
+                    // Perform one quick read-only call so Esc monitor & HUD are fully active.
+                    let _ = desktop
+                        .execute_tool(&parent_chat, "desktop_windows", json!({}), None)
+                        .await;
+                    started.notify_one();
+                    interrupt.cancelled().await;
+                    cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = tx.send(done_with(DoneStatus::Interrupted, None));
+                });
+                Ok(support::channel_stream(rx))
+            });
+
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(parent_harness));
+        registry.register(Arc::new(sub_harness));
+        let core = Arc::new(
+            EngineCore::assemble_with_desktop(
+                dir.path(),
+                registry,
+                HarnessId::Mock,
+                None,
+                DesktopHostConfig::local_desktop()
+                    .with_backend(mock.clone())
+                    .with_host_pid(HOST_PID),
+            )
+            .unwrap(),
+        );
+        *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+
+        let client = memory_client(core.rpc_service());
+        client
+            .set_computer_use_settings(&ComputerUseSettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let chat_id = format!("chat-abort-{label}");
+        core.workspace
+            .create_chat(
+                &chat_id,
+                None,
+                Some(&core.device_id),
+                Some(ChatConfig {
+                    harness: HarnessId::Mock,
+                    model: Some("mock-1".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    computer_use: Some(ChatComputerUseConfig::dedicated(
+                        Some(HarnessId::Pi),
+                        "fast-actor",
+                        None,
+                    )),
+                }),
+                Some("/tmp/cu-abort".into()),
+            )
+            .unwrap();
+        start_live_turn(&core, &chat_id, SandboxLevel::WorkspaceWrite, &parent_tx).await;
+
+        let agent_for_call = memory_client(core.agent_rpc_service());
+        let chat_for_call = chat_id.clone();
+        let run_handle = tokio::spawn(async move {
+            call_desktop_tool(
+                &agent_for_call,
+                &chat_for_call,
+                "desktop_run",
+                json!({ "goal": "Wait until aborted" }),
+            )
+            .await
+            .unwrap()
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), sub_started.notified())
+            .await
+            .unwrap_or_else(|_| panic!("{label}: sub-runner did not start"));
+        assert_eq!(
+            core.desktop.active_lock_holder().unwrap().chat_id,
+            chat_id,
+            "{label}: shared lock held by parent"
+        );
+
+        match trigger {
+            AbortTrigger::StopRpc => {
+                let stop: StopDesktopControlReply = client
+                    .call_as(methods::STOP_DESKTOP_CONTROL, json!({ "chatId": chat_id }))
+                    .await
+                    .unwrap();
+                assert!(
+                    stop.stopped,
+                    "{label}: StopDesktopControl must stop active lock"
+                );
+            }
+            AbortTrigger::PhysicalEsc => {
+                assert!(mock.is_esc_monitor_active(), "{label}: Esc monitor active");
+                mock.trigger_escape();
+            }
+            AbortTrigger::ParentInterrupt => {
+                core.sessions.interrupt(&chat_id).await.unwrap();
+            }
+        }
+
+        let reply = tokio::time::timeout(Duration::from_secs(5), run_handle)
+            .await
+            .unwrap_or_else(|_| panic!("{label}: desktop_run hung after abort"))
+            .unwrap();
+        assert!(
+            sub_cancelled.load(std::sync::atomic::Ordering::SeqCst),
+            "{label}: sub-runner harness interrupt token must fire"
+        );
+        assert!(
+            reply.is_error,
+            "{label}: aborted desktop_run sets isError=true"
+        );
+        let body: Value = serde_json::from_str(&reply.text).unwrap();
+        assert_eq!(body["aborted"], true, "{label}: {body}");
+        assert!(
+            body["abortReason"].as_str().is_some_and(|s| !s.is_empty()),
+            "{label}: abortReason present: {body}"
+        );
+        if matches!(trigger, AbortTrigger::PhysicalEsc) {
+            assert!(
+                body["abortReason"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .contains("esc"),
+                "{label}: {body}"
+            );
+        }
+
+        let _ = parent_tx.send(done_with(DoneStatus::Interrupted, None));
+        core.shutdown().await;
+    }
 }

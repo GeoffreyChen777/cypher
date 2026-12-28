@@ -48,7 +48,7 @@ export const LIMITS = Object.freeze({
 const SUBAGENT_TOOLS = new Set(["subagent", "send_message", "read_inbox", "reply_message"]);
 const GOAL_TOOLS = new Set(["goal_complete", "goal_blocked", "goal_wait"]);
 const MEMORY_TOOLS = new Set(["memory", "search_history", "read_history"]);
-const DESKTOP_TOOLS = new Set(["desktop_windows", "desktop_inspect_ui", "desktop_screenshot", "desktop_act"]);
+const DESKTOP_TOOLS = new Set(["desktop_windows", "desktop_inspect_ui", "desktop_screenshot", "desktop_act", "desktop_run"]);
 const WEB_SEARCH_TOOLS = new Set(["web_search", "fetch_url", "search_web", "web_fetch"]);
 const CODEMODE_TOOLS = new Set(["codemode", "tool_search"]);
 

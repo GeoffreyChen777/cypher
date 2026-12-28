@@ -296,6 +296,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         }),
         last_message_preview: None,
         last_message_at: None,
@@ -2584,4 +2585,51 @@ fn shared_vectors_sealed_writes_without_a_key() {
             .collect();
         assert_eq!(left_out, dropped, "{name}: left out");
     }
+}
+
+#[test]
+fn chat_config_computer_use_round_trips_through_registry_and_snapshot() {
+    let mut doc = RegistryDoc::new("dev-a");
+    let mut c = chat("c-cu", "dev-a");
+    c.config = Some(ChatConfig {
+        harness: HarnessId::ClaudeCode,
+        model: Some("claude-opus-5".into()),
+        reasoning: Some(cypher_proto::ReasoningLevel::High),
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use: Some(cypher_proto::ChatComputerUseConfig::dedicated(
+            Some(HarnessId::Pi),
+            "openai-codex/gpt-6.1-terra",
+            Some(cypher_proto::ReasoningLevel::Low),
+        )),
+    });
+    doc.upsert_chat(&c).unwrap();
+
+    // Round-trip through snapshot export/import preserves computerUse verbatim.
+    let bytes = doc.to_bytes().unwrap();
+    let loaded = RegistryDoc::from_bytes(&bytes, "dev-a").unwrap();
+    let read = loaded.chat("c-cu").unwrap().unwrap();
+    assert_eq!(read.config, c.config);
+
+    // Updating config via set_chat_config transitions cleanly to disabled and follow-chat.
+    let mut updated = loaded;
+    let disabled_cfg = ChatConfig {
+        computer_use: Some(cypher_proto::ChatComputerUseConfig::disabled()),
+        ..c.config.clone().unwrap()
+    };
+    assert!(updated.set_chat_config("c-cu", &disabled_cfg).unwrap());
+    assert_eq!(
+        updated.chat("c-cu").unwrap().unwrap().config,
+        Some(disabled_cfg)
+    );
+
+    let follow_cfg = ChatConfig {
+        computer_use: None,
+        ..c.config.unwrap()
+    };
+    assert!(updated.set_chat_config("c-cu", &follow_cfg).unwrap());
+    assert_eq!(
+        updated.chat("c-cu").unwrap().unwrap().config,
+        Some(follow_cfg)
+    );
 }

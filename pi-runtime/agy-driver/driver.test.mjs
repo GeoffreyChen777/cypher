@@ -1797,3 +1797,107 @@ test("Computer Use v1 on agy: desktopToolsModule loads DESKTOP_TOOL_DESCRIPTORS,
     await r.close();
   }
 });
+
+test("Computer Use v1.2 on agy: Mode B exposes ONLY desktop_run and SubRunner prunes older screenshots in conversation", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const { PRUNED_SCREENSHOT_PLACEHOLDER } = await import("../tools/desktop-image-pruning.ts");
+  const modPath = join(scratch, "agy-mock-desktop-v12.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { seq: { type: "integer" } } },
+    async handler(args) {
+      return {
+        content: [
+          { type: "text", text: "Shot #" + (args?.seq ?? 0) },
+          { type: "image", data: "agy-img-" + (args?.seq ?? 0), mimeType: "image/jpeg" },
+        ],
+      };
+    },
+  },
+];
+export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_run",
+    label: "Desktop run",
+    description: "Delegate desktop task",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { goal: { type: "string" } }, required: ["goal"] },
+    async handler(args) {
+      return { content: [{ type: "text", text: "Delegated: " + args.goal }] };
+    },
+  },
+];
+`,
+  );
+
+  // Mode B ("run"): loads ONLY desktop_run on Cypher's MCP server.
+  const modeB = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await modeB.start({ desktopToolsModule: modPath, desktopMode: "run" });
+  await modeB.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const srvB = modeB.acp().find((entry) => entry.in?.method === "session/new").in.params.mcpServers.find((s) => s.name === "cypher");
+  const hdrB = srvB.headers.find((x) => x.name.toLowerCase() === "authorization").value;
+  const listB = await fetch(srvB.url, {
+    method: "POST",
+    headers: { authorization: hdrB, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  }).then((r) => r.json());
+  assert.deepEqual(listB.result.tools.map((t) => t.name), ["desktop_run"]);
+  await modeB.close();
+
+  // DesktopSubRunner: locked to desktop_screenshot (denies coding tools in hook) and prunes older images with window=2.
+  const sub = harness({ tools: async (config) => [echoTool, ...(await loadAppToolDescriptors(config))] });
+  await sub.start({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+    desktopImageWindow: 2,
+    persistSession: false,
+    tools: ["desktop_screenshot"],
+  });
+  await sub.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const srvS = sub.acp().find((entry) => entry.in?.method === "session/new").in.params.mcpServers.find((s) => s.name === "cypher");
+  const hdrS = srvS.headers.find((x) => x.name.toLowerCase() === "authorization").value;
+  const postMcp = (body) =>
+    fetch(srvS.url, {
+      method: "POST",
+      headers: { authorization: hdrS, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => r.json());
+
+  const listS = await postMcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.deepEqual(listS.result.tools.map((t) => t.name), ["desktop_screenshot"]);
+  const deniedRead = await sub.driver.hook({
+    hookEventName: "PreToolUse",
+    conversationId: sub.driver.sessionId,
+    toolCall: { id: "tc-read-deny", name: "read_file", args: { Path: "/w/a.txt" } },
+  });
+  assert.equal(deniedRead.decision, "deny");
+
+  for (const seq of [1, 2, 3]) {
+    const decision = await sub.driver.hook({
+      hookEventName: "PreToolUse",
+      conversationId: sub.driver.sessionId,
+      toolCall: { id: `tc-sub-${seq}`, name: "mcp_cypher_desktop_screenshot", args: { seq } },
+    });
+    assert.equal(decision.decision, "auto_approve");
+    await postMcp({
+      jsonrpc: "2.0",
+      id: 10 + seq,
+      method: "tools/call",
+      params: { name: "desktop_screenshot", arguments: { seq } },
+    });
+  }
+  const toolResults = sub.driver.conversation.filter((entry) => entry.message?.role === "toolResult");
+  assert.equal(toolResults.length, 3);
+  assert.deepEqual(toolResults[0].message.content[1], { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER });
+  assert.equal(toolResults[1].message.content[1].type, "image");
+  assert.equal(toolResults[1].message.content[1].data, "agy-img-2");
+  assert.equal(toolResults[2].message.content[1].type, "image");
+  assert.equal(toolResults[2].message.content[1].data, "agy-img-3");
+  await sub.close();
+});

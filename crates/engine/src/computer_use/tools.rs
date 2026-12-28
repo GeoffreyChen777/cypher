@@ -35,6 +35,72 @@ pub(crate) const DEFAULT_OPEN_APP_WINDOW_WAIT_MS: u64 = 3_000;
 pub(crate) const OPEN_APP_POLL_INTERVAL_MS: u64 = 100;
 /// Default JPEG quality for automatic post-action screenshots in `desktop_act`.
 pub(crate) const POST_ACTION_JPEG_QUALITY: f32 = 0.75;
+/// Default maximum desktop tool steps for a delegated `desktop_run` sub-run.
+pub(crate) const DEFAULT_DESKTOP_RUN_MAX_STEPS: u32 = 12;
+/// Upper bound on `desktop_run` `maxSteps`.
+pub(crate) const MAX_DESKTOP_RUN_MAX_STEPS: u32 = 30;
+
+/// Parsed arguments for Mode B's delegated `desktop_run` tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DesktopRunArgs {
+    pub goal: String,
+    pub app: Option<String>,
+    pub max_steps: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawDesktopRunArgs {
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default, alias = "app_name", alias = "appName")]
+    app: Option<String>,
+    #[serde(default, alias = "max_steps")]
+    max_steps: Option<u32>,
+}
+
+pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError> {
+    let raw: RawDesktopRunArgs =
+        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
+            detail: format!("invalid desktop_run arguments: {e}"),
+        })?;
+    let goal = raw
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| DesktopError::InvalidArgument {
+            detail: "desktop_run requires a non-empty 'goal' string".into(),
+        })?;
+    let app = raw
+        .app
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let max_steps = match raw.max_steps {
+        None => DEFAULT_DESKTOP_RUN_MAX_STEPS,
+        Some(0) => {
+            return Err(DesktopError::InvalidArgument {
+                detail: "desktop_run 'maxSteps' must be at least 1".into(),
+            });
+        }
+        Some(n) if n > MAX_DESKTOP_RUN_MAX_STEPS => {
+            return Err(DesktopError::InvalidArgument {
+                detail: format!(
+                    "desktop_run 'maxSteps' must be at most {MAX_DESKTOP_RUN_MAX_STEPS}"
+                ),
+            });
+        }
+        Some(n) => n,
+    };
+    Ok(DesktopRunArgs {
+        goal,
+        app,
+        max_steps,
+    })
+}
 
 /// Outcome of the post-action settle phase before capturing a screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -789,5 +855,34 @@ pub(crate) fn display_capture_approval_question(
             card: Some(card),
         }),
         asked_by: None,
+    }
+}
+
+#[cfg(test)]
+mod run_args_tests {
+    use super::*;
+
+    #[test]
+    fn parse_run_args_defaults_and_bounds() {
+        let parsed = parse_run_args(serde_json::json!({
+            "goal": "  Open Safari and check title  "
+        }))
+        .expect("valid minimal args");
+        assert_eq!(parsed.goal, "Open Safari and check title");
+        assert_eq!(parsed.app, None);
+        assert_eq!(parsed.max_steps, DEFAULT_DESKTOP_RUN_MAX_STEPS);
+
+        let full = parse_run_args(serde_json::json!({
+            "goal": "Create a note",
+            "app": "Notes",
+            "maxSteps": 30
+        }))
+        .expect("valid full args");
+        assert_eq!(full.app.as_deref(), Some("Notes"));
+        assert_eq!(full.max_steps, 30);
+
+        assert!(parse_run_args(serde_json::json!({ "goal": "   " })).is_err());
+        assert!(parse_run_args(serde_json::json!({ "goal": "x", "maxSteps": 0 })).is_err());
+        assert!(parse_run_args(serde_json::json!({ "goal": "x", "maxSteps": 31 })).is_err());
     }
 }

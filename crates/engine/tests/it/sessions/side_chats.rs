@@ -138,6 +138,7 @@ async fn seed_parent_row(core: &EngineCore) {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )
