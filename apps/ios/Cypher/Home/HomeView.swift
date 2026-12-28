@@ -216,11 +216,12 @@ struct HomeView: View {
             DetailColumn(path: $path, probe: navigation, inspectorHost: inspector) {
                 detailPlaceholder
             }
-        } rightPanel: { target, inspectorContent in
+        } rightPanel: { target, inspectorContent, warmShell in
             RightDetailHost(
                 shell: shell,
                 target: target,
                 inspectorContent: inspectorContent,
+                warmShell: warmShell,
                 onOpenRoute: open)
         }
         .environment(\.tabletShell, shell)
@@ -557,7 +558,7 @@ struct HomeView: View {
             guard parts.count >= 2, let delay = Double(parts[0]), delay >= 0 else { continue }
             let action = parts[1]
             let arg1 = parts.count > 2 ? parts[2] : ""
-            let arg2 = parts.count > 3 ? parts[3] : ""
+            let arg2 = parts.count > 3 ? parts[3...].joined(separator: ":") : ""
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(delay))
                 switch action {

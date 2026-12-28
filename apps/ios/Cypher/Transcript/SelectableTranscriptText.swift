@@ -281,30 +281,39 @@ enum TranscriptTextStyle {
 
     /// `blocks` (all `isProse`) as one text, spaced and indented as their
     /// separate views were: the block gap between top-level blocks, list
-    /// markers in the accent with wrapped lines hanging on the item's text.
-    static func prose(_ blocks: [MDBlock]) -> NSAttributedString {
+    /// markers in `tone.markerColor` with wrapped lines hanging on the item's text.
+    static func prose(
+        _ blocks: [MDBlock],
+        tone: MarkdownTone = .transcript,
+        blockGap: CGFloat? = nil
+    ) -> NSAttributedString {
+        let gap = blockGap ?? tone.blockGap
         let result = NSMutableAttributedString()
         for block in blocks {
-            appendProse(block, to: result, indent: 0, spacingBefore: MD.blockGap)
+            appendProse(block, to: result, tone: tone, indent: 0, spacingBefore: gap)
         }
-        return result
+        return tone.ink(result)
     }
 
     private static func appendProse(
         _ block: MDBlock, to result: NSMutableAttributedString,
+        tone: MarkdownTone,
         indent: CGFloat, spacingBefore: CGFloat, marker: String? = nil,
         markerColor: UIColor? = nil
     ) {
         switch block {
         case .paragraph(let runs):
             appendParagraph(
-                inline(runs), lineHeight: MD.lineHeight, to: result, indent: indent,
+                inline(runs, size: tone.textSize, lineHeight: tone.lineHeight),
+                lineHeight: tone.lineHeight, markerSize: tone.textSize,
+                to: result, indent: indent,
                 spacingBefore: spacingBefore, marker: marker, markerColor: markerColor)
         case .heading(let level, let runs):
-            let m = MD.headingMetrics(level)
+            let m = tone.heading(level)
             appendParagraph(
                 inline(runs, size: m.size, weight: .semibold, lineHeight: m.line),
-                lineHeight: m.line, to: result, indent: indent,
+                lineHeight: m.line, markerSize: tone.textSize,
+                to: result, indent: indent,
                 spacingBefore: spacingBefore, marker: marker, markerColor: markerColor)
         case .list(let start, let items):
             for (index, item) in items.enumerated() {
@@ -313,14 +322,15 @@ enum TranscriptTextStyle {
                 let color: UIColor
                 if let checked = item.checked {
                     itemMarker = checked ? "\u{2611}" : "\u{2610}"
-                    color = UIColor(checked ? Theme.accent.opacity(0.85) : Theme.textMuted)
+                    color = UIColor(checked ? tone.markerColor : Theme.textMuted)
                 } else {
                     itemMarker = start.map { "\($0 + index)." } ?? "\u{2022}"
-                    color = UIColor(Theme.accent.opacity(0.85))
+                    color = UIColor(tone.markerColor)
                 }
                 guard let first = item.children.first else {
                     appendParagraph(
-                        NSAttributedString(), lineHeight: MD.lineHeight, to: result, indent: indent,
+                        NSAttributedString(), lineHeight: tone.lineHeight, markerSize: tone.textSize,
+                        to: result, indent: indent,
                         spacingBefore: gap, marker: itemMarker, markerColor: color)
                     continue
                 }
@@ -328,16 +338,18 @@ enum TranscriptTextStyle {
                 // opens with a nested list gets a line of its own for it.
                 if case .list = first {
                     appendParagraph(
-                        NSAttributedString(), lineHeight: MD.lineHeight, to: result, indent: indent,
+                        NSAttributedString(), lineHeight: tone.lineHeight, markerSize: tone.textSize,
+                        to: result, indent: indent,
                         spacingBefore: gap, marker: itemMarker, markerColor: color)
-                    appendProse(first, to: result, indent: indent + listIndent, spacingBefore: listItemGap)
+                    appendProse(first, to: result, tone: tone, indent: indent + listIndent, spacingBefore: listItemGap)
                 } else {
                     appendProse(
-                        first, to: result, indent: indent, spacingBefore: gap,
+                        first, to: result, tone: tone, indent: indent, spacingBefore: gap,
                         marker: itemMarker, markerColor: color)
                 }
                 for child in item.children.dropFirst() {
-                    appendProse(child, to: result, indent: indent + listIndent, spacingBefore: listItemGap)
+                    appendProse(
+                        child, to: result, tone: tone, indent: indent + listIndent, spacingBefore: listItemGap)
                 }
             }
         case .codeBlock, .artifact, .blockquote, .table, .rule, .image, .filePreview:
@@ -351,7 +363,7 @@ enum TranscriptTextStyle {
     /// marker at `indent`, the text from the list's text edge, and wrapped
     /// lines hanging there too.
     private static func appendParagraph(
-        _ text: NSAttributedString, lineHeight: CGFloat,
+        _ text: NSAttributedString, lineHeight: CGFloat, markerSize: CGFloat,
         to result: NSMutableAttributedString, indent: CGFloat,
         spacingBefore: CGFloat, marker: String?, markerColor: UIColor?
     ) {
@@ -383,7 +395,7 @@ enum TranscriptTextStyle {
                 NSAttributedString(
                     string: "\(marker)\t",
                     attributes: [
-                        .font: Theme.sansUI(MD.textSize, weight: .regular),
+                        .font: Theme.sansUI(markerSize, weight: .regular),
                         .foregroundColor: markerColor ?? UIColor(Theme.accent.opacity(0.85)),
                     ]))
         }

@@ -39,50 +39,80 @@ struct RightDetailHost: View {
     let shell: TabletShellController
     let target: RightDetailTarget?
     let inspectorContent: AnyView?
+    /// Keeps one empty `BotBoard` `NavigationStack` mounted offscreen once
+    /// launch settles so the very first right-panel open never pays the
+    /// `UINavigationController` creation stall on frame 0.
+    var warmShell = false
     let onOpenRoute: (Route) -> Void
 
+    private var activeBotPage: (botId: String, page: BotPage)? {
+        guard case .botPage(let botId, let page) = target else { return nil }
+        return (botId, normalizedPage(page, botId: botId))
+    }
+
     var body: some View {
+        let botPage = activeBotPage
+        let mountWarmBoard = warmShell || botPage != nil
         ZStack {
-            if let target {
-                targetContent(for: target)
-            } else if let inspectorContent {
+            if mountWarmBoard {
+                BotBoard(
+                    warmBotId: botPage?.botId,
+                    initial: botPage?.page,
+                    openChat: { chatId in
+                        if let botId = botPage?.botId {
+                            openChat(chatId, activeBotId: botId)
+                        }
+                    },
+                    close: closeRightDetail
+                )
+                .environment(
+                    \.openBotChat,
+                    { chatId in
+                        if let botId = botPage?.botId {
+                            openChat(chatId, activeBotId: botId)
+                        }
+                    }
+                )
+                .environment(
+                    \.openBotPage,
+                    { nextPage in
+                        if let botId = botPage?.botId {
+                            openPage(nextPage, botId: botId)
+                        }
+                    }
+                )
+                .environment(
+                    \.openBotRoute,
+                    { route in
+                        closeRightDetail()
+                        onOpenRoute(route)
+                    }
+                )
+                .environment(
+                    \.seedComposer,
+                    { text in
+                        if let botId = botPage?.botId, let bot = model.bot(id: botId) {
+                            model.offerDraft(text, chatId: model.focusedTopicChatId(for: bot))
+                        }
+                    }
+                )
+                .opacity(botPage == nil ? 0 : 1)
+                .allowsHitTesting(botPage != nil)
+                .accessibilityHidden(botPage == nil)
+            }
+            if let target, botPage == nil {
+                transientTargetContent(for: target)
+            } else if target == nil, let inspectorContent {
                 inspectorContent
             }
         }
     }
 
     @ViewBuilder
-    private func targetContent(for target: RightDetailTarget) -> some View {
+    private func transientTargetContent(for target: RightDetailTarget) -> some View {
         switch target {
-        case .botPage(let botId, let page):
-            let effectivePage = normalizedPage(page, botId: botId)
-            BotBoard(
-                botId: botId,
-                initial: effectivePage,
-                openChat: { chatId in
-                    openChat(chatId, activeBotId: botId)
-                },
-                close: closeRightDetail
-            )
-            // Keep one warm NavigationStack per workspace so switching sidebar
-            // items swaps the page content without recreating UINavigationController.
-            .id("bot-board:\(botId)")
-            .environment(\.openBotChat, { chatId in openChat(chatId, activeBotId: botId) })
-            .environment(\.openBotPage, { nextPage in openPage(nextPage, botId: botId) })
-            .environment(
-                \.openBotRoute,
-                { route in
-                    closeRightDetail()
-                    onOpenRoute(route)
-                }
-            )
-            .environment(
-                \.seedComposer,
-                { text in
-                    if let bot = model.bot(id: botId) {
-                        model.offerDraft(text, chatId: model.focusedTopicChatId(for: bot))
-                    }
-                })
+        case .botPage:
+            EmptyView()
 
         case .history(let botId):
             if let bot = model.bot(id: botId) {

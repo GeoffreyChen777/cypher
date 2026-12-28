@@ -14,15 +14,32 @@ struct RightPanelCloseAction {
     func callAsFunction() { perform() }
 }
 
+/// Observable interactivity gate owned by `TabletShellView` so toggling the
+/// persistent Right Detail Panel updates only leaf shortcut and session-tracking
+/// modifiers instead of broadcasting an `EnvironmentValues` diff down the
+/// entire right-panel subtree on frame 0.
+@MainActor
+@Observable
+final class RightPanelInteractivityGate {
+    var isInteractive: Bool
+
+    init(isInteractive: Bool = true) {
+        self.isInteractive = isInteractive
+    }
+}
+
 extension EnvironmentValues {
     /// Closes the enclosing tablet/Duo Right Detail Panel (`nil` on compact phone sheets).
     @Entry var rightPanelClose: RightPanelCloseAction? = nil
     /// True when the current screen was pushed onto a right-panel `NavigationStack`
     /// sub-drill so `RightPanelHeader` displays a quiet leading back chevron.
     @Entry var rightPanelIsSubpage = false
-    /// True while the enclosing persistent Right Detail Panel is onscreen so
-    /// keyboard shortcuts (like Escape to close) never fire while it is tucked
-    /// offscreen in its warm hidden cache.
+    /// Constant reference-type interactivity gate owned by `TabletShellView`
+    /// (`nil` outside the persistent tablet/Duo right panel, where leaf views
+    /// fall back to `rightPanelInteractive`).
+    @Entry var rightPanelInteractivityGate: RightPanelInteractivityGate? = nil
+    /// Fallback boolean interactivity value for compact sheets or test fixtures
+    /// that do not supply a `RightPanelInteractivityGate`.
     @Entry var rightPanelInteractive = true
 }
 
@@ -66,7 +83,6 @@ struct RightPanelHeader<Leading: View, Trailing: View>: View {
     @ViewBuilder var trailing: Trailing
 
     @Environment(\.displayScale) private var displayScale
-    @Environment(\.rightPanelInteractive) private var rightPanelInteractive
 
     static var minHeight: CGFloat { TabletCanvasHeader<EmptyView, EmptyView>.minHeight }
 
@@ -99,7 +115,7 @@ struct RightPanelHeader<Leading: View, Trailing: View>: View {
                             symbolSize: 12.5,
                             action: onClose
                         )
-                        .modifier(RightPanelOptionalCancelShortcut(enabled: rightPanelInteractive))
+                        .modifier(RightPanelOptionalCancelShortcut())
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -335,7 +351,12 @@ struct RightPanelMenuButton<MenuContent: View>: View {
 }
 
 private struct RightPanelOptionalCancelShortcut: ViewModifier {
-    let enabled: Bool
+    @Environment(\.rightPanelInteractivityGate) private var gate
+    @Environment(\.rightPanelInteractive) private var fallbackInteractive
+
+    private var enabled: Bool {
+        gate?.isInteractive ?? fallbackInteractive
+    }
 
     func body(content: Content) -> some View {
         if enabled {

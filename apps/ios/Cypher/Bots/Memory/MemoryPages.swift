@@ -339,8 +339,7 @@ struct MemoryPage: View {
         let index = view.files.first { $0.path == MemoryLimits.index }
         return Section {
             if let index, !index.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                MemoryMarkdown(text: index.text, cacheKey: "memory-index")
-                    .padding(.vertical, 6)
+                MemoryMarkdownListRows(text: index.text, cacheKey: "memory-index")
                     .groupedRowStyle()
             } else {
                 Text("Empty. It's the index every run reads first; the other files are read on demand.")
@@ -637,8 +636,7 @@ struct MemoryFilePage: View {
                     if file.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text("Empty.").foregroundStyle(Theme.textMuted).groupedRowStyle()
                     } else {
-                        MemoryMarkdown(text: file.text, cacheKey: "memory-file-\(file.path)")
-                            .padding(.vertical, 6)
+                        MemoryMarkdownListRows(text: file.text, cacheKey: "memory-file-\(file.path)")
                             .groupedRowStyle()
                     }
                 } footer: {

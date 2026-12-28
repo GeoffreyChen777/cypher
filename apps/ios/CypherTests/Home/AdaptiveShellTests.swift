@@ -879,25 +879,42 @@ final class AdaptiveShellTests: XCTestCase {
     func testPanelSettleDelayOutlastsSpringDecelerationTail() {
         XCTAssertGreaterThanOrEqual(TabletGlassPanelStyle.panelSettleDelay, .milliseconds(550))
         XCTAssertGreaterThanOrEqual(TabletGlassPanelStyle.dockedWidenDelay, .milliseconds(280))
+        XCTAssertGreaterThanOrEqual(TabletGlassPanelStyle.dockedNarrowDelay, .milliseconds(280))
         XCTAssertLessThan(TabletGlassPanelStyle.dockedWidenDelay, TabletGlassPanelStyle.panelSettleDelay)
+        XCTAssertLessThan(TabletGlassPanelStyle.dockedNarrowDelay, TabletGlassPanelStyle.panelSettleDelay)
     }
 
     @MainActor
-    func testDockedCanvasWidthHoldDefersWideningOnCloseAndSnapsOnNarrowResizeOrCancel() async {
+    func testDockedCanvasWidthHoldDefersWideningAndNarrowingAndCancelsOnReversalResizeOrReduceMotion() async {
         let hold = DockedCanvasWidthHold()
 
         // Cold mount (`animateLayout: false`): snaps directly and commits baseline.
         XCTAssertEqual(
-            hold.resolve(targetWidth: 534, containerWidth: 834, animateLayout: false, reduceMotion: false),
-            .init(width: 534, isWideningSlide: false))
-        hold.commit(targetWidth: 534, containerWidth: 834, animateLayout: false, reduceMotion: false)
+            hold.resolve(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: false,
+                reduceMotion: false),
+            .init(width: 534, centerShift: 150, animateOffset: true, isWideningSlide: false, holdDirection: nil))
+        hold.commit(
+            targetWidth: 534,
+            targetMinX: 300,
+            containerWidth: 834,
+            animateLayout: false,
+            reduceMotion: false)
         XCTAssertFalse(hold.hasActiveHold)
 
         // Frame 0 of docked left close (`534 -> 834` at fixed `834`) must hold `534`
         // BEFORE `.onChange` calls `commit(...)`.
         XCTAssertEqual(
-            hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
-            .init(width: 534, isWideningSlide: true))
+            hold.resolve(
+                targetWidth: 834,
+                targetMinX: 0,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 534, centerShift: 0, animateOffset: true, isWideningSlide: true, holdDirection: .widening))
 
         // Commit starts the deferred widen timer; wait on `releaseGeneration`
         // directly (no test sleep) until the timer releases the hold in one pass.
@@ -911,82 +928,471 @@ final class AdaptiveShellTests: XCTestCase {
             }
             hold.commit(
                 targetWidth: 834,
+                targetMinX: 0,
                 containerWidth: 834,
                 animateLayout: true,
                 reduceMotion: false,
                 widenDelay: .milliseconds(1))
             XCTAssertTrue(hold.hasActiveHold)
+            XCTAssertEqual(hold.activeDirection, .widening)
             XCTAssertEqual(
-                hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
-                .init(width: 534, isWideningSlide: true))
+                hold.resolve(
+                    targetWidth: 834,
+                    targetMinX: 0,
+                    containerWidth: 834,
+                    animateLayout: true,
+                    reduceMotion: false),
+                .init(width: 534, centerShift: 0, animateOffset: true, isWideningSlide: true, holdDirection: .widening))
         }
         XCTAssertFalse(hold.hasActiveHold)
         XCTAssertEqual(hold.releaseGeneration, 1)
+        // Release pass suppresses offset animation so width & centerShift snap atomically.
         XCTAssertEqual(
-            hold.resolve(targetWidth: 834, containerWidth: 834, animateLayout: true, reduceMotion: false),
-            .init(width: 834, isWideningSlide: false))
+            hold.resolve(
+                targetWidth: 834,
+                targetMinX: 0,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 834, centerShift: 0, animateOffset: false, isWideningSlide: false, holdDirection: nil))
 
-        // Narrowing (opening a docked panel) snaps immediately on frame 0.
+        // Narrowing (opening docked left `834 -> 534`) ALSO holds `834` symmetrically
+        // on frame 0 (anchored inside `[0, 834]`) and releases after `narrowDelay`.
         XCTAssertEqual(
-            hold.resolve(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false),
-            .init(width: 534, isWideningSlide: false))
-        hold.commit(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false)
+            hold.resolve(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 834, centerShift: 0, animateOffset: true, isWideningSlide: false, holdDirection: .narrowing))
+
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            withObservationTracking {
+                _ = hold.releaseGeneration
+            } onChange: {
+                Task { @MainActor in
+                    continuation.resume()
+                }
+            }
+            hold.commit(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false,
+                narrowDelay: .milliseconds(1))
+            XCTAssertTrue(hold.hasActiveHold)
+            XCTAssertEqual(hold.activeDirection, .narrowing)
+        }
         XCTAssertFalse(hold.hasActiveHold)
+        XCTAssertEqual(hold.releaseGeneration, 2)
+        // Release snaps width `834 -> 534` and centerShift `0 -> +150` atomically (animateOffset: false).
+        XCTAssertEqual(
+            hold.resolve(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 534, centerShift: 150, animateOffset: false, isWideningSlide: false, holdDirection: nil))
 
-        // Mid-slide re-open cancels the hold immediately with zero extra reflow.
+        // Mid-slide reversal of a widening hold (`534 -> 834 -> 534`) cancels immediately.
         hold.commit(
             targetWidth: 834,
+            targetMinX: 0,
             containerWidth: 834,
             animateLayout: true,
             reduceMotion: false,
             widenDelay: .seconds(5))
-        XCTAssertTrue(hold.hasActiveHold)
+        XCTAssertEqual(hold.activeDirection, .widening)
         XCTAssertEqual(
-            hold.resolve(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false),
-            .init(width: 534, isWideningSlide: false))
-        hold.commit(targetWidth: 534, containerWidth: 834, animateLayout: true, reduceMotion: false)
+            hold.resolve(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 534, centerShift: 150, animateOffset: true, isWideningSlide: false, holdDirection: nil))
+        hold.commit(
+            targetWidth: 534,
+            targetMinX: 300,
+            containerWidth: 834,
+            animateLayout: true,
+            reduceMotion: false)
+        XCTAssertFalse(hold.hasActiveHold)
+
+        // Mid-slide reversal of a narrowing hold (`534 -> 452 -> 534`) cancels immediately
+        // and selects the closing curve (`isWideningSlide: true`) with zero extra reflow.
+        hold.commit(
+            targetWidth: 452,
+            targetMinX: 0,
+            containerWidth: 834,
+            animateLayout: true,
+            reduceMotion: false,
+            narrowDelay: .seconds(5))
+        XCTAssertEqual(hold.activeDirection, .narrowing)
+        XCTAssertEqual(
+            hold.resolve(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 534, centerShift: 150, animateOffset: true, isWideningSlide: true, holdDirection: nil))
+        hold.commit(
+            targetWidth: 534,
+            targetMinX: 300,
+            containerWidth: 834,
+            animateLayout: true,
+            reduceMotion: false)
         XCTAssertFalse(hold.hasActiveHold)
 
         // Container resize (rotation / multitasking split) snaps immediately.
         hold.commit(
-            targetWidth: 834,
+            targetWidth: 452,
+            targetMinX: 0,
             containerWidth: 834,
             animateLayout: true,
             reduceMotion: false,
-            widenDelay: .seconds(5))
+            narrowDelay: .seconds(5))
         XCTAssertEqual(
-            hold.resolve(targetWidth: 1_194, containerWidth: 1_194, animateLayout: true, reduceMotion: false),
-            .init(width: 1_194, isWideningSlide: false))
-        hold.commit(targetWidth: 1_194, containerWidth: 1_194, animateLayout: true, reduceMotion: false)
+            hold.resolve(
+                targetWidth: 1_194,
+                targetMinX: 0,
+                containerWidth: 1_194,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 1_194, centerShift: 0, animateOffset: true, isWideningSlide: false, holdDirection: nil))
+        hold.commit(
+            targetWidth: 1_194,
+            targetMinX: 0,
+            containerWidth: 1_194,
+            animateLayout: true,
+            reduceMotion: false)
         XCTAssertFalse(hold.hasActiveHold)
 
-        // Reduce Motion never defers widening.
-        hold.commit(targetWidth: 694, containerWidth: 1_376, animateLayout: true, reduceMotion: false)
+        // Reduce Motion never defers narrowing or widening.
+        hold.commit(
+            targetWidth: 694,
+            targetMinX: 300,
+            containerWidth: 1_376,
+            animateLayout: false,
+            reduceMotion: false)
         XCTAssertEqual(
-            hold.resolve(targetWidth: 1_076, containerWidth: 1_376, animateLayout: true, reduceMotion: true),
-            .init(width: 1_076, isWideningSlide: false))
+            hold.resolve(
+                targetWidth: 1_076,
+                targetMinX: 300,
+                containerWidth: 1_376,
+                animateLayout: true,
+                reduceMotion: true),
+            .init(width: 1_076, centerShift: 150, animateOffset: true, isWideningSlide: false, holdDirection: nil))
 
-        // Closing a second docked panel in `.threeColumn` while the first hold is
-        // active keeps the narrower `694` width until both closes finish.
+        // Closing a second docked panel in `.threeColumn` while the first widen hold
+        // is active keeps the narrower `694` width until both closes finish.
         hold.commit(
             targetWidth: 994,
+            targetMinX: 0,
             containerWidth: 1_376,
             animateLayout: true,
             reduceMotion: false,
             widenDelay: .seconds(5))
         XCTAssertEqual(
-            hold.resolve(targetWidth: 1_376, containerWidth: 1_376, animateLayout: true, reduceMotion: false),
-            .init(width: 694, isWideningSlide: true))
+            hold.resolve(
+                targetWidth: 1_376,
+                targetMinX: 0,
+                containerWidth: 1_376,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 694, centerShift: 0, animateOffset: true, isWideningSlide: true, holdDirection: .widening))
         hold.commit(
             targetWidth: 1_376,
+            targetMinX: 0,
             containerWidth: 1_376,
             animateLayout: true,
             reduceMotion: false,
             widenDelay: .seconds(5))
         XCTAssertEqual(
-            hold.resolve(targetWidth: 1_376, containerWidth: 1_376, animateLayout: true, reduceMotion: false),
-            .init(width: 694, isWideningSlide: true))
+            hold.resolve(
+                targetWidth: 1_376,
+                targetMinX: 0,
+                containerWidth: 1_376,
+                animateLayout: true,
+                reduceMotion: false),
+            .init(width: 694, centerShift: 0, animateOffset: true, isWideningSlide: true, holdDirection: .widening))
         hold.cancel()
+    }
+
+    @MainActor
+    func testDockedCanvasNarrowingGeometryPreservesDuoSafeAreaAndZeroJumpAcrossAllTiers() async {
+        func frameSpan(resolution: DockedCanvasWidthHold.Resolution, containerWidth: CGFloat) -> (
+            minX: CGFloat, maxX: CGFloat
+        ) {
+            let center = containerWidth / 2 + resolution.centerShift
+            return (center - resolution.width / 2, center + resolution.width / 2)
+        }
+
+        // 1. iPhone Duo `.twoColumn` (`867x669`, `hasVerticalRail: true`):
+        //    left docked (`566pt`, `[300, 866]`) -> open right (`477pt`, `[0, 477]`).
+        do {
+            let hold = DockedCanvasWidthHold()
+            var duo = AdaptiveShellState(usableWidth: 867)
+            let before = TabletShellLayoutMetrics.resolve(
+                containerSize: CGSize(width: 867, height: 669),
+                layout: duo,
+                hasRightPanelContent: false,
+                hasVerticalRail: true)
+            let beforeW = before.canvasWidth - before.railClearance(hasVerticalRail: true)
+            XCTAssertEqual(beforeW, 566)
+            hold.commit(
+                targetWidth: beforeW,
+                targetMinX: before.canvasOffsetX,
+                containerWidth: before.containerWidth,
+                animateLayout: false,
+                reduceMotion: false)
+
+            duo.setRightPanelOpen(true)
+            let after = TabletShellLayoutMetrics.resolve(
+                containerSize: CGSize(width: 867, height: 669),
+                layout: duo,
+                hasRightPanelContent: true,
+                hasVerticalRail: true)
+            let afterW = after.canvasWidth - after.railClearance(hasVerticalRail: true)
+            XCTAssertEqual(afterW, 477)
+
+            let held = hold.resolve(
+                targetWidth: afterW,
+                targetMinX: after.canvasOffsetX,
+                containerWidth: after.containerWidth,
+                hasVerticalRail: true,
+                animateLayout: true,
+                reduceMotion: false)
+            let span = frameSpan(resolution: held, containerWidth: 867)
+            XCTAssertEqual(held.holdDirection, .narrowing)
+            XCTAssertEqual(held.width, 566)
+            XCTAssertTrue(held.animateOffset)
+            XCTAssertEqual(span.minX, 0, accuracy: 0.01)
+            XCTAssertEqual(span.maxX, 566, accuracy: 0.01)
+            // Strictly inside Duo's `containerWidth - 1` (84pt Vertical Bar safe area invariant).
+            XCTAssertLessThan(span.maxX, 867)
+
+            // Release snaps `566 -> 477` with `animateOffset: false` and preserves `minX == 0`.
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                withObservationTracking {
+                    _ = hold.releaseGeneration
+                } onChange: {
+                    Task { @MainActor in continuation.resume() }
+                }
+                hold.commit(
+                    targetWidth: afterW,
+                    targetMinX: after.canvasOffsetX,
+                    containerWidth: after.containerWidth,
+                    animateLayout: true,
+                    reduceMotion: false,
+                    narrowDelay: .milliseconds(1))
+            }
+            let released = hold.resolve(
+                targetWidth: afterW,
+                targetMinX: after.canvasOffsetX,
+                containerWidth: after.containerWidth,
+                hasVerticalRail: true,
+                animateLayout: true,
+                reduceMotion: false)
+            let releasedSpan = frameSpan(resolution: released, containerWidth: 867)
+            XCTAssertEqual(released.width, 477)
+            XCTAssertFalse(released.animateOffset)
+            XCTAssertEqual(releasedSpan.minX, 0, accuracy: 0.01)
+            XCTAssertEqual(releasedSpan.maxX, 477, accuracy: 0.01)
+        }
+
+        // 2. iPhone Duo `.twoColumn` collapsed (`866pt`, `[0, 866]`) -> open right (`477pt`)
+        //    and collapsed (`866pt`) -> open left (`566pt`): BOTH stay strictly `< 867` (`maxX == 866`).
+        for openRight in [true, false] {
+            let hold = DockedCanvasWidthHold()
+            var duo = AdaptiveShellState(usableWidth: 867, isLeftSidebarCollapsed: true)
+            let before = TabletShellLayoutMetrics.resolve(
+                containerSize: CGSize(width: 867, height: 669),
+                layout: duo,
+                hasRightPanelContent: false,
+                hasVerticalRail: true)
+            let beforeW = before.canvasWidth - before.railClearance(hasVerticalRail: true)
+            XCTAssertEqual(beforeW, 866)
+            hold.commit(
+                targetWidth: beforeW,
+                targetMinX: before.canvasOffsetX,
+                containerWidth: before.containerWidth,
+                animateLayout: false,
+                reduceMotion: false)
+
+            if openRight {
+                duo.setRightPanelOpen(true)
+            } else {
+                duo.openLeftSidebar()
+            }
+            let after = TabletShellLayoutMetrics.resolve(
+                containerSize: CGSize(width: 867, height: 669),
+                layout: duo,
+                hasRightPanelContent: openRight,
+                hasVerticalRail: true)
+            let afterW = after.canvasWidth - after.railClearance(hasVerticalRail: true)
+            let held = hold.resolve(
+                targetWidth: afterW,
+                targetMinX: after.canvasOffsetX,
+                containerWidth: after.containerWidth,
+                hasVerticalRail: true,
+                animateLayout: true,
+                reduceMotion: false)
+            let span = frameSpan(resolution: held, containerWidth: 867)
+            XCTAssertEqual(held.holdDirection, .narrowing)
+            XCTAssertEqual(held.width, 866)
+            XCTAssertEqual(span.minX, 0, accuracy: 0.01)
+            XCTAssertEqual(span.maxX, 866, accuracy: 0.01)
+            XCTAssertLessThan(span.maxX, 867)
+        }
+
+        // 3. iPad 11" portrait `.twoColumn` (`834x1194`, left docked `534 -> 452`).
+        do {
+            let hold = DockedCanvasWidthHold()
+            hold.commit(
+                targetWidth: 534,
+                targetMinX: 300,
+                containerWidth: 834,
+                animateLayout: false,
+                reduceMotion: false)
+            let held = hold.resolve(
+                targetWidth: 452,
+                targetMinX: 0,
+                containerWidth: 834,
+                hasVerticalRail: false,
+                animateLayout: true,
+                reduceMotion: false)
+            let span = frameSpan(resolution: held, containerWidth: 834)
+            XCTAssertEqual(held.holdDirection, .narrowing)
+            XCTAssertEqual(held.width, 534)
+            XCTAssertEqual(span.minX, 0, accuracy: 0.01)
+            XCTAssertEqual(span.maxX, 534, accuracy: 0.01)
+        }
+
+        // 4. iPad 11" landscape `.threeColumn` (`1194x834`):
+        //    left docked (`894`, `[300, 1194]`) -> left+right (`512`, `[300, 812]`): stays anchored at `[300, 1194]`.
+        //    right docked (`812`, `[0, 812]`) -> left+right (`512`, `[300, 812]`): stays anchored at `[0, 812]`.
+        do {
+            let hold = DockedCanvasWidthHold()
+            hold.commit(
+                targetWidth: 894,
+                targetMinX: 300,
+                containerWidth: 1_194,
+                animateLayout: false,
+                reduceMotion: false)
+            let heldFromLeft = hold.resolve(
+                targetWidth: 512,
+                targetMinX: 300,
+                containerWidth: 1_194,
+                animateLayout: true,
+                reduceMotion: false)
+            let spanFromLeft = frameSpan(resolution: heldFromLeft, containerWidth: 1_194)
+            XCTAssertEqual(heldFromLeft.holdDirection, .narrowing)
+            XCTAssertEqual(heldFromLeft.width, 894)
+            XCTAssertEqual(spanFromLeft.minX, 300, accuracy: 0.01)
+            XCTAssertEqual(spanFromLeft.maxX, 1_194, accuracy: 0.01)
+
+            let holdFromRight = DockedCanvasWidthHold()
+            holdFromRight.commit(
+                targetWidth: 812,
+                targetMinX: 0,
+                containerWidth: 1_194,
+                animateLayout: false,
+                reduceMotion: false)
+            let heldFromRight = holdFromRight.resolve(
+                targetWidth: 512,
+                targetMinX: 300,
+                containerWidth: 1_194,
+                animateLayout: true,
+                reduceMotion: false)
+            let spanFromRight = frameSpan(resolution: heldFromRight, containerWidth: 1_194)
+            XCTAssertEqual(heldFromRight.holdDirection, .narrowing)
+            XCTAssertEqual(heldFromRight.width, 812)
+            XCTAssertEqual(spanFromRight.minX, 0, accuracy: 0.01)
+            XCTAssertEqual(spanFromRight.maxX, 812, accuracy: 0.01)
+
+            // Chained double-narrowing in `.threeColumn` (`1194 -> 894 -> 512`) keeps `1194`.
+            let chained = DockedCanvasWidthHold()
+            chained.commit(
+                targetWidth: 1_194,
+                targetMinX: 0,
+                containerWidth: 1_194,
+                animateLayout: false,
+                reduceMotion: false)
+            chained.commit(
+                targetWidth: 894,
+                targetMinX: 300,
+                containerWidth: 1_194,
+                animateLayout: true,
+                reduceMotion: false,
+                narrowDelay: .seconds(5))
+            let secondNarrow = chained.resolve(
+                targetWidth: 512,
+                targetMinX: 300,
+                containerWidth: 1_194,
+                animateLayout: true,
+                reduceMotion: false)
+            XCTAssertEqual(secondNarrow.holdDirection, .narrowing)
+            XCTAssertEqual(secondNarrow.width, 1_194)
+            chained.cancel()
+        }
+
+        // 5. `.portraitOverlay` (`669x951`, `hasVerticalRail: true`): opening drawer keeps
+        //    `canvasWidth - railClearance == 668` unchanged -> no hold.
+        do {
+            let hold = DockedCanvasWidthHold()
+            var portrait = AdaptiveShellState(usableWidth: 669)
+            let before = TabletShellLayoutMetrics.resolve(
+                containerSize: CGSize(width: 669, height: 951),
+                layout: portrait,
+                hasRightPanelContent: false,
+                hasVerticalRail: true)
+            let beforeW = before.canvasWidth - before.railClearance(hasVerticalRail: true)
+            hold.commit(
+                targetWidth: beforeW,
+                targetMinX: before.canvasOffsetX,
+                containerWidth: before.containerWidth,
+                animateLayout: false,
+                reduceMotion: false)
+
+            portrait.setRightPanelOpen(true)
+            let after = TabletShellLayoutMetrics.resolve(
+                containerSize: CGSize(width: 669, height: 951),
+                layout: portrait,
+                hasRightPanelContent: true,
+                hasVerticalRail: true)
+            let afterW = after.canvasWidth - after.railClearance(hasVerticalRail: true)
+            let resolved = hold.resolve(
+                targetWidth: afterW,
+                targetMinX: after.canvasOffsetX,
+                containerWidth: after.containerWidth,
+                hasVerticalRail: true,
+                animateLayout: true,
+                reduceMotion: false)
+            XCTAssertNil(resolved.holdDirection)
+            XCTAssertEqual(resolved.width, 668)
+            XCTAssertFalse(hold.hasActiveHold)
+        }
+    }
+
+    @MainActor
+    func testRightPanelInteractivityGateNotifiesOnlyObservedLeafOnChanges() {
+        let gate = RightPanelInteractivityGate(isInteractive: false)
+        let notified = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = gate.isInteractive
+        } onChange: {
+            notified.withLock { $0 = true }
+        }
+
+        XCTAssertFalse(gate.isInteractive)
+        gate.isInteractive = true
+        XCTAssertTrue(notified.withLock { $0 })
+        XCTAssertTrue(gate.isInteractive)
     }
 
     func testTabletShellSlideDirectionsMatchOpenCloseAndTwoColumnSwaps() {
