@@ -126,6 +126,7 @@ final class WorkspaceDiffWebTests: XCTestCase {
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
             if let web = web() {
+                (web.navigationDelegate as? WorkspaceDiffWebView.Coordinator)?.rejectedNavigationURLs.removeAll()
                 _ = try? await web.evaluateJavaScript(
                     """
                     (() => {
@@ -270,8 +271,14 @@ final class WorkspaceDiffWebTests: XCTestCase {
             ) { continuation.resume(with: $0.map { $0 as? String }) }
         }
         XCTAssertEqual(blocked, "connect-src")
-        web.load(URLRequest(url: URL(string: "https://example.invalid/navigation")!))
-        try await Task.sleep(for: .milliseconds(250))
+        let coordinator = try XCTUnwrap(web.navigationDelegate as? WorkspaceDiffWebView.Coordinator)
+        let blockedURL = URL(string: "https://example.invalid/navigation")!
+        web.load(URLRequest(url: blockedURL))
+        try await waitUntil("the navigation policy to reject the external URL") {
+            coordinator.rejectedNavigationURLs.contains(blockedURL)
+                && !web.isLoading
+                && web.url == WorkspaceDiffWebView.resourceURL
+        }
         XCTAssertEqual(web.url, WorkspaceDiffWebView.resourceURL)
     }
 

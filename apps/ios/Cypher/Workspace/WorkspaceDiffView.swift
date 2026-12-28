@@ -196,6 +196,11 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
         private var sentID = ""
         private var deadline: Task<Void, Never>?
         private var sourceTasks: [String: Task<Void, Never>] = [:]
+        #if DEBUG
+            /// URLs rejected by `decidePolicyFor`, read by tests so they wait
+            /// for WebKit's actual policy decision instead of sleeping.
+            var rejectedNavigationURLs: [URL] = []
+        #endif
 
         struct Input: Equatable {
             var path: String
@@ -381,6 +386,11 @@ struct WorkspaceDiffWebView: UIViewRepresentable {
                 navigationAction.targetFrame?.isMainFrame == true
                 && navigationAction.navigationType == .other
                 && navigationAction.request.url == WorkspaceDiffWebView.resourceURL
+            #if DEBUG
+                if !allowed, let url = navigationAction.request.url {
+                    rejectedNavigationURLs.append(url)
+                }
+            #endif
             decisionHandler(allowed ? .allow : .cancel)
         }
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

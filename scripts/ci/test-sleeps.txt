@@ -12,7 +12,7 @@
 1 apps/edge/test/workerd/e2e-support.ts
 1 apps/ios/CypherTests/TestSupport+RoomSockets.swift
 1 apps/ios/CypherTests/TestSupport.swift
-2 apps/ios/CypherTests/Workspace/WorkspaceDiffWebTests.swift
+1 apps/ios/CypherTests/Workspace/WorkspaceDiffWebTests.swift
 1 apps/ios/CypherUITests/DesktopParityUITests.swift
 2 apps/ios/CypherUITests/IPadLayoutUITests.swift
 1 apps/ios/CypherUITests/MermaidUITests.swift
