@@ -4,6 +4,8 @@
 import SwiftUI
 
 struct NotificationSettingsView: View {
+    var embedded = false
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     private var controller: NotificationController { model.notifications }
@@ -34,98 +36,108 @@ struct NotificationSettingsView: View {
         }
     }
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    LabeledContent("iOS permission", value: controller.permission)
-                    if controller.permission == "Allowed" {
-                        LabeledContent(
-                            "App icon badge",
-                            value: controller.badgesAllowed
-                                ? (controller.badgeCount == 0
-                                    ? "No unread sessions" : "\(controller.badgeCount) unread")
-                                : "Off in iOS Settings")
-                        if !controller.badgesAllowed {
-                            Text(
-                                "Alerts are allowed but Badges are off, so the unread count can't appear on the app icon. Turn on Badges under Settings › Notifications › Cypher."
-                            )
-                            .font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
-                        }
+        if embedded {
+            formBody
+        } else {
+            NavigationStack {
+                formBody
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
                     }
-                    if controller.permission == "Disabled in iOS Settings" {
-                        Button("Open iOS Settings") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
-                        }
-                    } else {
-                        Button(
-                            controller.registered
-                                ? "Update notification permissions" : "Enable notifications on this iPhone"
-                        ) {
-                            Task { await controller.enable() }
-                        }
-                        .disabled(!controller.available || controller.busy)
-                        Button("Open iOS Settings") {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
-                        }
+            }
+        }
+    }
+
+    private var formBody: some View {
+        Form {
+            Section {
+                LabeledContent("iOS permission", value: controller.permission)
+                if controller.permission == "Allowed" {
+                    LabeledContent(
+                        "App icon badge",
+                        value: controller.badgesAllowed
+                            ? (controller.badgeCount == 0
+                                ? "No unread sessions" : "\(controller.badgeCount) unread")
+                            : "Off in iOS Settings")
+                    if !controller.badgesAllowed {
+                        Text(
+                            "Alerts are allowed but Badges are off, so the unread count can't appear on the app icon. Turn on Badges under Settings › Notifications › Cypher."
+                        )
+                        .font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
                     }
-                    if let error = controller.error {
-                        Text(error).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
-                        Button("Retry") { Task { await controller.refresh(force: true) } }
-                    }
-                    if model.demo != nil { Text("Notifications are not sent in Demo mode.") }
                 }
-                Section {
-                    Toggle("Approvals & questions", isOn: setting(\.input))
-                    Toggle("Failures", isOn: setting(\.failed))
-                    Toggle("Completions", isOn: setting(\.completed))
-                    Toggle("Standing routine runs", isOn: setting(\.standingRoutines))
-                    Toggle("Subagent results", isOn: setting(\.subagents))
-                } footer: {
-                    Text(
-                        "Only the last device used for a session receives its notification, after a 10-second grace window. One-time reminders always notify unless their workspace is muted; standing routine runs and subagent results stay off by default."
-                    )
-                }
-                .disabled(!controller.available || controller.busy)
-                Section("Muted projects & workspaces") {
-                    if model.spaces.isEmpty && model.bots.isEmpty {
-                        Text("No projects or workspaces yet.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(model.spaces) { project in
-                            muteToggle(
-                                id: project.id,
-                                title: project.displayName,
-                                subtitle: model.deviceName(project.deviceId))
+                if controller.permission == "Disabled in iOS Settings" {
+                    Button("Open iOS Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
                         }
-                        ForEach(model.bots) { bot in
-                            muteToggle(
-                                id: bot.id,
-                                title: bot.name,
-                                subtitle: "Workspace · \(model.deviceName(bot.hostDeviceId))")
+                    }
+                } else {
+                    Button(
+                        controller.registered
+                            ? "Update notification permissions" : "Enable notifications on this iPhone"
+                    ) {
+                        Task { await controller.enable() }
+                    }
+                    .disabled(!controller.available || controller.busy)
+                    Button("Open iOS Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
                         }
                     }
                 }
-                .disabled(!controller.available || controller.busy)
-                Section {
-                    Text(
-                        "The app icon badge counts sessions with unread important events in this account. Opening a session clears its count; opening Home does not clear everything. Enable Badges in iOS Settings if the number is hidden."
-                    )
-                    .font(.footnote).foregroundStyle(.secondary)
-                    Text(
-                        "Notification preferences apply to this account. Lock-screen alerts show the event type and, for project sessions, the project name — never chat text, titles, workspace names, or commands."
-                    )
-                    .font(.footnote).foregroundStyle(.secondary)
+                if let error = controller.error {
+                    Text(error).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
+                    Button("Retry") { Task { await controller.refresh(force: true) } }
+                }
+                if model.demo != nil { Text("Notifications are not sent in Demo mode.") }
+            }
+            Section {
+                Toggle("Approvals & questions", isOn: setting(\.input))
+                Toggle("Failures", isOn: setting(\.failed))
+                Toggle("Completions", isOn: setting(\.completed))
+                Toggle("Standing routine runs", isOn: setting(\.standingRoutines))
+                Toggle("Subagent results", isOn: setting(\.subagents))
+            } footer: {
+                Text(
+                    "Only the last device used for a session receives its notification, after a 10-second grace window. One-time reminders always notify unless their workspace is muted; standing routine runs and subagent results stay off by default."
+                )
+            }
+            .disabled(!controller.available || controller.busy)
+            Section("Muted projects & workspaces") {
+                if model.spaces.isEmpty && model.bots.isEmpty {
+                    Text("No projects or workspaces yet.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.spaces) { project in
+                        muteToggle(
+                            id: project.id,
+                            title: project.displayName,
+                            subtitle: model.deviceName(project.deviceId))
+                    }
+                    ForEach(model.bots) { bot in
+                        muteToggle(
+                            id: bot.id,
+                            title: bot.name,
+                            subtitle: "Workspace · \(model.deviceName(bot.hostDeviceId))")
+                    }
                 }
             }
-            .navigationTitle("Notifications")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
-            .task { await controller.refresh(force: true) }
+            .disabled(!controller.available || controller.busy)
+            Section {
+                Text(
+                    "The app icon badge counts sessions with unread important events in this account. Opening a session clears its count; opening Home does not clear everything. Enable Badges in iOS Settings if the number is hidden."
+                )
+                .font(.footnote).foregroundStyle(.secondary)
+                Text(
+                    "Notification preferences apply to this account. Lock-screen alerts show the event type and, for project sessions, the project name — never chat text, titles, workspace names, or commands."
+                )
+                .font(.footnote).foregroundStyle(.secondary)
+            }
         }
+        .navigationTitle("Notifications")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await controller.refresh(force: true) }
     }
 }
 
