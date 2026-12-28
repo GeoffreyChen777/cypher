@@ -46,7 +46,8 @@ pub use screenshot::{
     ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 pub use types::{
-    BlockedReason, HitTestResult, HudState, Point, Rect, SystemSettingsPane, TccStatus, WindowInfo,
+    BlockedReason, HitTestResult, HudState, OverlayEffect, Point, Rect, SystemSettingsPane,
+    TccStatus, WindowInfo,
 };
 
 /// Construct the platform-native [`DesktopBackend`] (macOS Obj-C ARC bridge on macOS,

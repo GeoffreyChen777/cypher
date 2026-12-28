@@ -7,11 +7,11 @@ use cypher_desktop_control::{
     DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard, HotkeySpec, HudState,
     ImageFormat, KeyModifier, MAX_AX_DEPTH, MAX_AX_NODES, MAX_AX_REFS, MAX_AX_TEXT_CHARS,
     MAX_BATCH_ACTIONS, MAX_SCREENSHOT_DIMENSION, MAX_WAIT_MS, MockDesktopBackend, MockDisplay,
-    MouseButton, Rect, ScreenshotCoordinateSpace, ScreenshotRequest, SystemSettingsPane,
-    TccPermission, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode, UiRefEntry, UiRefTable,
-    UnsupportedDesktopBackend, WindowInfo, chunk_utf16_for_cgevent, execute_action_batch,
-    execute_action_batch_with_wait, is_default_blocked_bundle_id, prune_and_cap_tree,
-    validate_action, validate_batch,
+    MouseButton, OverlayEffect, Rect, ScreenshotCoordinateSpace, ScreenshotRequest,
+    SystemSettingsPane, TccPermission, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode, UiRefEntry,
+    UiRefTable, UnsupportedDesktopBackend, WindowInfo, chunk_utf16_for_cgevent,
+    execute_action_batch, execute_action_batch_with_wait, is_default_blocked_bundle_id,
+    prune_and_cap_tree, validate_action, validate_batch,
 };
 
 fn make_window(
@@ -1181,6 +1181,22 @@ fn unsupported_stub_returns_unsupported_for_all_operations() {
         stub.hide_hud(),
         Err(DesktopError::Unsupported { .. })
     ));
+    assert!(matches!(
+        stub.show_overlay_effect(&OverlayEffect::CursorMove { x: 10.0, y: 20.0 }),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.hide_overlay(),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.start_capture_stream(&policy),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.stop_capture_stream(),
+        Err(DesktopError::Unsupported { .. })
+    ));
     stub.invalidate_refs();
 }
 
@@ -1192,17 +1208,63 @@ fn macos_native_backend_safe_non_interactive_smoke() {
     // On macOS 14+ host, ScreenCaptureKit weak symbol resolves.
     assert!(status.macos_supported);
 
-    // Without NSApp initialized in test process, HUD calls must be safe no-ops.
+    // Without NSApp initialized in test process, HUD & virtual cursor overlay calls must be safe no-ops.
     backend
         .show_hud(&HudState::new("Test", "Smoke check"))
         .unwrap();
     backend.hide_hud().unwrap();
+    backend
+        .show_overlay_effect(&OverlayEffect::CursorMove { x: 120.0, y: 240.0 })
+        .unwrap();
+    backend
+        .show_overlay_effect(&OverlayEffect::Click {
+            x: 120.0,
+            y: 240.0,
+            clicks: 2,
+        })
+        .unwrap();
+    backend
+        .show_overlay_effect(&OverlayEffect::Drag {
+            from_x: 100.0,
+            from_y: 100.0,
+            to_x: 200.0,
+            to_y: 200.0,
+            duration_ms: 80,
+        })
+        .unwrap();
+    backend
+        .show_overlay_effect(&OverlayEffect::Scroll {
+            x: 150.0,
+            y: 150.0,
+            delta_x: 0,
+            delta_y: -40,
+        })
+        .unwrap();
+    backend
+        .show_overlay_effect(&OverlayEffect::HighlightRect {
+            bounds: Rect::new(50.0, 60.0, 120.0, 36.0),
+        })
+        .unwrap();
+    backend.hide_overlay().unwrap();
+
+    // Persistent SCStream start/stop is non-crashing (returns PermissionDenied when Screen
+    // Recording isn't granted in the test process, or Ok when granted) and stop is idempotent.
+    let policy = AccessPolicy::current_process();
+    match backend.start_capture_stream(&policy) {
+        Ok(()) => backend.stop_capture_stream().unwrap(),
+        Err(DesktopError::PermissionDenied {
+            permission: TccPermission::ScreenRecording,
+            ..
+        }) => {
+            backend.stop_capture_stream().unwrap();
+        }
+        Err(other) => panic!("unexpected start_capture_stream error in smoke test: {other:?}"),
+    }
 
     // Clearing refs without an active snapshot is safe.
     backend.invalidate_refs();
 
     // Listing windows (even without Screen Recording) never includes our own PID or blocked apps.
-    let policy = AccessPolicy::current_process();
     if let Ok(windows) = backend.list_windows(&policy) {
         let my_pid = std::process::id();
         for win in &windows {
@@ -1301,4 +1363,109 @@ fn ax_pruning_respects_include_non_interactive_false_and_subrole_secure_redactio
     assert_eq!(pruned.root.children[0].ref_id.as_deref(), Some("e1"));
     assert_eq!(pruned.root.children[1].title.as_deref(), Some("Continue"));
     assert_eq!(pruned.root.children[1].ref_id.as_deref(), Some("e2"));
+}
+
+#[test]
+fn mock_overlay_effects_and_capture_stream_lifecycle() {
+    let policy = AccessPolicy::with_exclude_pid(1_000);
+    let cancel = CancellationToken::new();
+    let win = make_window(
+        50,
+        2_000,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(100.0, 100.0, 600.0, 400.0),
+    );
+    let ax_bounds = Rect::new(120.0, 140.0, 140.0, 32.0);
+    let tree = UiNode::new("AXWindow").with_children(vec![
+        UiNode::new("AXButton")
+            .with_title("New Note")
+            .with_bounds(ax_bounds)
+            .with_actions(["AXPress"]),
+    ]);
+    let backend = MockDesktopBackend::new()
+        .with_windows(vec![win])
+        .with_ui_tree(50, tree);
+
+    // 1. Capture stream starts cleanly when Screen Recording is granted and stops cleanly.
+    assert!(!backend.is_capture_stream_active());
+    backend.start_capture_stream(&policy).unwrap();
+    assert!(backend.is_capture_stream_active());
+    assert_eq!(backend.capture_stream_start_count(), 1);
+    backend.stop_capture_stream().unwrap();
+    assert!(!backend.is_capture_stream_active());
+    assert_eq!(backend.capture_stream_stop_count(), 1);
+
+    // 2. Injected SCStream start error leaves stream inactive without affecting one-shot capture.
+    backend.set_stream_start_error(Some(DesktopError::Platform {
+        detail: "simulated stream start failure".into(),
+    }));
+    assert!(matches!(
+        backend.start_capture_stream(&policy),
+        Err(DesktopError::Platform { .. })
+    ));
+    assert!(!backend.is_capture_stream_active());
+    backend
+        .capture_screenshot(&ScreenshotRequest::display(None), &policy)
+        .unwrap();
+
+    // 3. Pointer & AX actions emit matching overlay effects; hide_overlay clears visibility.
+    backend
+        .inspect_ui(50, &AxInspectOptions::default(), &policy)
+        .unwrap();
+    backend
+        .perform_action(
+            &DesktopAction::AxPress {
+                ref_id: "e1".into(),
+            },
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    backend
+        .perform_action(
+            &DesktopAction::Click {
+                x: 200.0,
+                y: 250.0,
+                button: MouseButton::Left,
+                clicks: 2,
+            },
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    backend
+        .perform_action(
+            &DesktopAction::Scroll {
+                x: 220.0,
+                y: 260.0,
+                delta_x: 0,
+                delta_y: -120,
+            },
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    assert!(backend.is_overlay_visible());
+    assert_eq!(
+        backend.recorded_overlay_effects(),
+        vec![
+            OverlayEffect::HighlightRect { bounds: ax_bounds },
+            OverlayEffect::Click {
+                x: 200.0,
+                y: 250.0,
+                clicks: 2,
+            },
+            OverlayEffect::Scroll {
+                x: 220.0,
+                y: 260.0,
+                delta_x: 0,
+                delta_y: -120,
+            },
+        ]
+    );
+
+    backend.hide_overlay().unwrap();
+    assert!(!backend.is_overlay_visible());
+    assert!(backend.overlay_history().last().unwrap().is_none());
 }

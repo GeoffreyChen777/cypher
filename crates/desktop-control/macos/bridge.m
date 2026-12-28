@@ -4,8 +4,11 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
 #import <math.h>
@@ -191,6 +194,7 @@ static NSDictionary *window_dict_from_cg_info(
 // ============================================================================
 
 static _Atomic uint32_t g_hud_window_number = 0;
+static _Atomic uint32_t g_overlay_window_number = 0;
 
 static os_unfair_lock g_ax_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_ax_generation = 0;
@@ -570,11 +574,12 @@ CypherDcStatus cypher_dc_hit_test(
         }
         NSArray *windows = (__bridge_transfer NSArray *)rawList;
         uint32_t hudWinNum = atomic_load(&g_hud_window_number);
+        uint32_t overlayWinNum = atomic_load(&g_overlay_window_number);
         CGPoint pt = CGPointMake(x, y);
 
         // Walk front-to-back across all layers >= 0 (including SecurityAgent sheets on
         // elevated layers) while skipping only desktop elements (layer < 0), invisible
-        // windows (alpha <= 0), and our own click-through HUD pill.
+        // windows (alpha <= 0), and our own click-through HUD & virtual cursor overlays.
         for (NSDictionary *info in windows) {
             NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
             int layer = layerNum ? [layerNum intValue] : 0;
@@ -583,7 +588,8 @@ CypherDcStatus cypher_dc_hit_test(
             }
             NSNumber *widNum = info[(__bridge NSString *)kCGWindowNumber];
             uint32_t wid = widNum ? [widNum unsignedIntValue] : 0;
-            if (hudWinNum != 0 && wid == hudWinNum) {
+            if ((hudWinNum != 0 && wid == hudWinNum) ||
+                (overlayWinNum != 0 && wid == overlayWinNum)) {
                 continue;
             }
             NSNumber *alphaNum = info[(__bridge NSString *)kCGWindowAlpha];
@@ -923,8 +929,607 @@ CypherDcStatus cypher_dc_ax_set_value(
 }
 
 // ============================================================================
-// ScreenCaptureKit Screenshot (Weak-Linked, @available(macOS 14.0, *))
+// ScreenCaptureKit Persistent SCStream Frame Cache & Screenshot (macOS 14+)
 // ============================================================================
+
+static os_unfair_lock g_stream_lock = OS_UNFAIR_LOCK_INIT;
+static uint64_t g_stream_generation = 0;
+static bool g_stream_running = false;
+static uint32_t g_stream_exclude_pid = 0;
+static NSSet<NSString *> *g_stream_blocked_set = nil;
+static NSSet<NSNumber *> *g_stream_excluded_pids = nil;
+static CGDirectDisplayID g_stream_display_id = 0;
+static CGRect g_stream_target_bounds = { { 0.0, 0.0 }, { 0.0, 0.0 } };
+static double g_stream_backing_scale = 1.0;
+static uint32_t g_stream_native_w = 0;
+static uint32_t g_stream_native_h = 0;
+static CVPixelBufferRef g_stream_latest_buffer = NULL;
+
+static id g_stream_instance = nil; // SCStream * (weak-linked macOS 14+)
+static id g_stream_delegate = nil; // CypherStreamDelegate *
+
+static dispatch_queue_t stream_control_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("ai.mvplab.cypher.dc.stream.control", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static dispatch_queue_t stream_sample_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,
+            QOS_CLASS_USER_INITIATED,
+            0
+        );
+        q = dispatch_queue_create("ai.mvplab.cypher.dc.stream.sample", attr);
+    });
+    return q;
+}
+
+API_AVAILABLE(macos(14.0))
+@interface CypherStreamDelegate : NSObject <SCStreamOutput, SCStreamDelegate>
+@property (nonatomic, assign) uint64_t generation;
+@end
+
+API_AVAILABLE(macos(14.0))
+@implementation CypherStreamDelegate
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+                   ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (type != SCStreamOutputTypeScreen || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+        return;
+    }
+    CFArrayRef attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (!attachmentsArray || CFArrayGetCount(attachmentsArray) == 0) {
+        return;
+    }
+    CFDictionaryRef attachments = (CFDictionaryRef)CFArrayGetValueAtIndex(attachmentsArray, 0);
+    if (!attachments) {
+        return;
+    }
+    NSNumber *statusNum = (__bridge NSNumber *)CFDictionaryGetValue(
+        attachments,
+        (__bridge const void *)SCStreamFrameInfoStatus
+    );
+    if (!statusNum || [statusNum integerValue] != SCFrameStatusComplete) {
+        return;
+    }
+
+    CVImageBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pb) {
+        return;
+    }
+
+    CVPixelBufferRef previous = NULL;
+    os_unfair_lock_lock(&g_stream_lock);
+    if (g_stream_running && g_stream_generation == self.generation) {
+        previous = g_stream_latest_buffer;
+        CVBufferRetain(pb);
+        g_stream_latest_buffer = pb;
+    }
+    os_unfair_lock_unlock(&g_stream_lock);
+
+    if (previous) {
+        CVBufferRelease(previous);
+    }
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream;
+    (void)error;
+    CVPixelBufferRef previous = NULL;
+    os_unfair_lock_lock(&g_stream_lock);
+    if (g_stream_generation == self.generation) {
+        g_stream_running = false;
+        previous = g_stream_latest_buffer;
+        g_stream_latest_buffer = NULL;
+    }
+    os_unfair_lock_unlock(&g_stream_lock);
+    if (previous) {
+        CVBufferRelease(previous);
+    }
+}
+
+@end
+
+static void stream_stop_current_on_control_queue(void) {
+    if (@available(macOS 14.0, *)) {
+        SCStream *existing = (SCStream *)g_stream_instance;
+        CypherStreamDelegate *existingDelegate = (CypherStreamDelegate *)g_stream_delegate;
+        g_stream_instance = nil;
+        g_stream_delegate = nil;
+        if (existing) {
+            if (existingDelegate) {
+                NSError *rmErr = nil;
+                [existing removeStreamOutput:existingDelegate
+                                        type:SCStreamOutputTypeScreen
+                                       error:&rmErr];
+            }
+            [existing stopCaptureWithCompletionHandler:^(NSError *err) {
+                (void)err;
+            }];
+        }
+    }
+}
+
+static void stream_start_async(
+    uint64_t generation,
+    uint32_t exclude_pid,
+    NSSet<NSString *> *blocked
+) {
+    if (@available(macOS 14.0, *)) {
+        dispatch_async(stream_control_queue(), ^{
+            @autoreleasepool {
+                os_unfair_lock_lock(&g_stream_lock);
+                bool stale = (g_stream_generation != generation);
+                os_unfair_lock_unlock(&g_stream_lock);
+                if (stale) {
+                    return;
+                }
+
+                stream_stop_current_on_control_queue();
+
+                [SCShareableContent
+                    getShareableContentExcludingDesktopWindows:NO
+                                           onScreenWindowsOnly:YES
+                                             completionHandler:^(SCShareableContent *content,
+                                                                 NSError *contentErr) {
+                    (void)contentErr;
+                    if (!content) {
+                        return;
+                    }
+                    dispatch_async(stream_control_queue(), ^{
+                        @autoreleasepool {
+                            os_unfair_lock_lock(&g_stream_lock);
+                            bool cancelled = (g_stream_generation != generation);
+                            os_unfair_lock_unlock(&g_stream_lock);
+                            if (cancelled) {
+                                return;
+                            }
+
+                            SCDisplay *targetDisplay = nil;
+                            CGDirectDisplayID mainId = CGMainDisplayID();
+                            for (SCDisplay *disp in content.displays) {
+                                if (disp.displayID == mainId) {
+                                    targetDisplay = disp;
+                                    break;
+                                }
+                            }
+                            if (!targetDisplay && content.displays.count > 0) {
+                                targetDisplay = content.displays.firstObject;
+                            }
+                            if (!targetDisplay) {
+                                return;
+                            }
+
+                            // Exclude every running application matching self PID or the blocked
+                            // bundle list so even dynamically created overlay/HUD windows owned by
+                            // Cypher are automatically omitted by WindowServer.
+                            NSMutableArray<SCRunningApplication *> *excludedApps = [NSMutableArray array];
+                            NSMutableSet<NSNumber *> *excludedPids = [NSMutableSet set];
+                            for (SCRunningApplication *app in content.applications) {
+                                if ((uint32_t)app.processID == exclude_pid ||
+                                    is_bundle_blocked(app.bundleIdentifier, blocked)) {
+                                    [excludedApps addObject:app];
+                                    [excludedPids addObject:@((uint32_t)app.processID)];
+                                }
+                            }
+                            // Also ensure self PID is always recorded even if content.applications
+                            // didn't include a background/headless process entry.
+                            if (exclude_pid != 0) {
+                                [excludedPids addObject:@(exclude_pid)];
+                            }
+
+                            SCContentFilter *filter = [[SCContentFilter alloc]
+                                        initWithDisplay:targetDisplay
+                                  excludingApplications:excludedApps
+                                       exceptingWindows:@[]];
+                            CGRect targetBounds = targetDisplay.frame;
+                            double backingScale = filter.pointPixelScale > 0.0f
+                                ? (double)filter.pointPixelScale
+                                : display_backing_scale(targetDisplay.displayID);
+                            if (!isfinite(backingScale) || backingScale <= 0.0) {
+                                backingScale = 1.0;
+                            }
+
+                            uint32_t cap = 1280;
+                            uint32_t nativeW = (uint32_t)fmax(1.0, round(targetBounds.size.width * backingScale));
+                            uint32_t nativeH = (uint32_t)fmax(1.0, round(targetBounds.size.height * backingScale));
+                            uint32_t longest = nativeW > nativeH ? nativeW : nativeH;
+                            uint32_t outW = nativeW;
+                            uint32_t outH = nativeH;
+                            if (longest > cap) {
+                                double ds = (double)cap / (double)longest;
+                                outW = (uint32_t)fmax(1.0, round((double)nativeW * ds));
+                                outH = (uint32_t)fmax(1.0, round((double)nativeH * ds));
+                                if (outW > cap) outW = cap;
+                                if (outH > cap) outH = cap;
+                            }
+
+                            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+                            config.width = outW;
+                            config.height = outH;
+                            config.minimumFrameInterval = CMTimeMake(1, 5); // 5 fps lightweight cache
+                            config.queueDepth = 3;
+                            config.showsCursor = NO;
+                            config.scalesToFit = YES;
+                            config.pixelFormat = kCVPixelFormatType_32BGRA;
+                            config.captureResolution = SCCaptureResolutionBest;
+
+                            CypherStreamDelegate *delegate = [[CypherStreamDelegate alloc] init];
+                            delegate.generation = generation;
+
+                            SCStream *stream = [[SCStream alloc] initWithFilter:filter
+                                                                  configuration:config
+                                                                       delegate:delegate];
+                            if (!stream) {
+                                return;
+                            }
+
+                            NSError *addErr = nil;
+                            BOOL added = [stream addStreamOutput:delegate
+                                                            type:SCStreamOutputTypeScreen
+                                              sampleHandlerQueue:stream_sample_queue()
+                                                           error:&addErr];
+                            if (!added) {
+                                return;
+                            }
+
+                            os_unfair_lock_lock(&g_stream_lock);
+                            if (g_stream_generation != generation) {
+                                os_unfair_lock_unlock(&g_stream_lock);
+                                return;
+                            }
+                            g_stream_running = true;
+                            g_stream_exclude_pid = exclude_pid;
+                            g_stream_blocked_set = blocked;
+                            g_stream_excluded_pids = [excludedPids copy];
+                            g_stream_display_id = targetDisplay.displayID;
+                            g_stream_target_bounds = targetBounds;
+                            g_stream_backing_scale = backingScale;
+                            g_stream_native_w = nativeW;
+                            g_stream_native_h = nativeH;
+                            os_unfair_lock_unlock(&g_stream_lock);
+
+                            g_stream_instance = stream;
+                            g_stream_delegate = delegate;
+
+                            [stream startCaptureWithCompletionHandler:^(NSError *startErr) {
+                                if (startErr) {
+                                    CVPixelBufferRef staleBuf = NULL;
+                                    os_unfair_lock_lock(&g_stream_lock);
+                                    if (g_stream_generation == generation) {
+                                        g_stream_running = false;
+                                        staleBuf = g_stream_latest_buffer;
+                                        g_stream_latest_buffer = NULL;
+                                    }
+                                    os_unfair_lock_unlock(&g_stream_lock);
+                                    if (staleBuf) {
+                                        CVBufferRelease(staleBuf);
+                                    }
+                                    return;
+                                }
+                                dispatch_async(stream_control_queue(), ^{
+                                    os_unfair_lock_lock(&g_stream_lock);
+                                    bool obsolete = (g_stream_generation != generation);
+                                    os_unfair_lock_unlock(&g_stream_lock);
+                                    if (obsolete) {
+                                        [stream stopCaptureWithCompletionHandler:^(NSError *stopErr) {
+                                            (void)stopErr;
+                                        }];
+                                    }
+                                });
+                            }];
+                        }
+                    });
+                }];
+            }
+        });
+    }
+}
+
+CypherDcStatus cypher_dc_stream_start(
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (@available(macOS 14.0, *)) {
+            if ([SCStream class] == nil || [SCShareableContent class] == nil) {
+                set_error(err_out, @"ScreenCaptureKit SCStream is unavailable");
+                return CYPHER_DC_ERR_UNSUPPORTED;
+            }
+            if (!CGPreflightScreenCaptureAccess()) {
+                set_error(err_out, @"Screen Recording permission is not granted");
+                return CYPHER_DC_ERR_PERMISSION_SCREEN_RECORDING;
+            }
+
+            NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+            CVPixelBufferRef previous = NULL;
+            uint64_t nextGen = 0;
+
+            os_unfair_lock_lock(&g_stream_lock);
+            g_stream_generation += 1;
+            nextGen = g_stream_generation;
+            g_stream_running = false;
+            previous = g_stream_latest_buffer;
+            g_stream_latest_buffer = NULL;
+            os_unfair_lock_unlock(&g_stream_lock);
+
+            if (previous) {
+                CVBufferRelease(previous);
+            }
+
+            stream_start_async(nextGen, exclude_pid, blocked);
+            return CYPHER_DC_OK;
+        } else {
+            set_error(err_out, @"Persistent SCStream requires macOS 14.0 or later");
+            return CYPHER_DC_ERR_UNSUPPORTED;
+        }
+    }
+}
+
+void cypher_dc_stream_stop(void) {
+    @autoreleasepool {
+        CVPixelBufferRef previous = NULL;
+        os_unfair_lock_lock(&g_stream_lock);
+        g_stream_generation += 1;
+        g_stream_running = false;
+        g_stream_excluded_pids = nil;
+        g_stream_blocked_set = nil;
+        previous = g_stream_latest_buffer;
+        g_stream_latest_buffer = NULL;
+        os_unfair_lock_unlock(&g_stream_lock);
+
+        if (previous) {
+            CVBufferRelease(previous);
+        }
+
+        if (@available(macOS 14.0, *)) {
+            dispatch_async(stream_control_queue(), ^{
+                @autoreleasepool {
+                    stream_stop_current_on_control_queue();
+                }
+            });
+        }
+    }
+}
+
+// Verify every currently on-screen window belonging to self PID or a blocked bundle
+// is owned by a PID excluded in the active SCStream filter. If any newly launched
+// sensitive app appeared after stream creation, returns NO so capture falls back to
+// fresh SCScreenshotManager and refreshes the stream filter.
+static BOOL all_sensitive_windows_excluded_by_pids(
+    uint32_t exclude_pid,
+    NSSet<NSString *> *blocked,
+    NSSet<NSNumber *> *excludedPids,
+    size_t *excluded_count_out
+) {
+    if (excluded_count_out) {
+        *excluded_count_out = 0;
+    }
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!rawList) {
+        return NO;
+    }
+    NSArray *windows = (__bridge_transfer NSArray *)rawList;
+    size_t excludedCount = 0;
+    for (NSDictionary *info in windows) {
+        NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
+        if (!pidNum) {
+            continue;
+        }
+        uint32_t pid = (uint32_t)[pidNum intValue];
+        if (pid == 0) {
+            continue;
+        }
+        BOOL isSelf = (pid == exclude_pid);
+        BOOL isBlocked = !isSelf && is_bundle_blocked(bundle_id_for_pid((pid_t)pid), blocked);
+        if (isSelf || isBlocked) {
+            if (![excludedPids containsObject:@(pid)]) {
+                return NO;
+            }
+            excludedCount += 1;
+        }
+    }
+    if (excluded_count_out) {
+        *excluded_count_out = excludedCount;
+    }
+    return YES;
+}
+
+static CGImageRef cgimage_from_cvpixelbuffer(CVPixelBufferRef pixelBuffer) {
+    if (!pixelBuffer) {
+        return NULL;
+    }
+    if (CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return NULL;
+    }
+    void *baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
+    size_t width = CVPixelBufferGetWidth(pixelBuffer);
+    size_t height = CVPixelBufferGetHeight(pixelBuffer);
+    size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
+    if (!baseAddress || width == 0 || height == 0 || bytesPerRow < width * 4) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return NULL;
+    }
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return NULL;
+    }
+    // Display captures are opaque BGRA: NoneSkipFirst + 32Little reads [B, G, R, X] cleanly
+    // and avoids JPEG alpha-channel warnings in ImageIO.
+    CGContextRef ctx = CGBitmapContextCreate(
+        NULL,
+        width,
+        height,
+        8,
+        width * 4,
+        cs,
+        (CGBitmapInfo)kCGImageAlphaNoneSkipFirst | (CGBitmapInfo)kCGBitmapByteOrder32Little
+    );
+    CGColorSpaceRelease(cs);
+    if (!ctx) {
+        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+        return NULL;
+    }
+    void *dst = CGBitmapContextGetData(ctx);
+    if (dst) {
+        size_t rowBytes = width * 4;
+        const uint8_t *srcRow = (const uint8_t *)baseAddress;
+        uint8_t *dstRow = (uint8_t *)dst;
+        for (size_t y = 0; y < height; y++) {
+            memcpy(dstRow, srcRow, rowBytes);
+            srcRow += bytesPerRow;
+            dstRow += rowBytes;
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
+
+    CGImageRef image = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return image;
+}
+
+static CGImageRef resize_cgimage_if_needed(CGImageRef image, size_t max_w, size_t max_h);
+static NSData *encode_cgimage(CGImageRef image, bool is_jpeg, float jpeg_quality);
+
+static BOOL try_capture_from_stream_cache(
+    uint32_t target_id,
+    uint32_t max_dimension,
+    bool is_jpeg,
+    float jpeg_quality,
+    uint32_t exclude_pid,
+    NSSet<NSString *> *blocked,
+    CypherDcScreenshotResult *result_out
+) {
+    CVPixelBufferRef pb = NULL;
+    NSSet<NSNumber *> *excludedPids = nil;
+    CGDirectDisplayID displayId = 0;
+    CGRect targetBounds = CGRectZero;
+    double backingScale = 1.0;
+    uint32_t nativeW = 0;
+    uint32_t nativeH = 0;
+    uint64_t currentGen = 0;
+
+    os_unfair_lock_lock(&g_stream_lock);
+    bool match = g_stream_running &&
+                 g_stream_latest_buffer != NULL &&
+                 g_stream_exclude_pid == exclude_pid &&
+                 ((g_stream_blocked_set == nil && blocked.count == 0) ||
+                  [g_stream_blocked_set isEqualToSet:blocked]) &&
+                 (target_id == 0 || (CGDirectDisplayID)target_id == g_stream_display_id);
+    if (match) {
+        pb = g_stream_latest_buffer;
+        CVBufferRetain(pb);
+        excludedPids = g_stream_excluded_pids;
+        displayId = g_stream_display_id;
+        targetBounds = g_stream_target_bounds;
+        backingScale = g_stream_backing_scale;
+        nativeW = g_stream_native_w;
+        nativeH = g_stream_native_h;
+        currentGen = g_stream_generation;
+    }
+    os_unfair_lock_unlock(&g_stream_lock);
+
+    if (!pb) {
+        return NO;
+    }
+
+    size_t excludedCount = 0;
+    BOOL displayBoundsChanged = !CGRectEqualToRect(CGDisplayBounds(displayId), targetBounds);
+    if (displayBoundsChanged ||
+        !all_sensitive_windows_excluded_by_pids(exclude_pid, blocked, excludedPids, &excludedCount)) {
+        CVBufferRelease(pb);
+        // Display geometry changed or a newly opened blocked application appeared; refresh
+        // stream filter asynchronously and fall back to fresh SCScreenshotManager now.
+        os_unfair_lock_lock(&g_stream_lock);
+        if (g_stream_generation == currentGen && g_stream_running) {
+            g_stream_generation += 1;
+            uint64_t refreshGen = g_stream_generation;
+            g_stream_running = false;
+            CVPixelBufferRef old = g_stream_latest_buffer;
+            g_stream_latest_buffer = NULL;
+            os_unfair_lock_unlock(&g_stream_lock);
+            if (old) {
+                CVBufferRelease(old);
+            }
+            stream_start_async(refreshGen, exclude_pid, blocked);
+        } else {
+            os_unfair_lock_unlock(&g_stream_lock);
+        }
+        return NO;
+    }
+
+    CGImageRef rawImage = cgimage_from_cvpixelbuffer(pb);
+    CVBufferRelease(pb);
+    if (!rawImage) {
+        return NO;
+    }
+
+    uint32_t cap = (max_dimension == 0 || max_dimension > 1280) ? 1280 : max_dimension;
+    uint32_t longest = nativeW > nativeH ? nativeW : nativeH;
+    double downscale = 1.0;
+    uint32_t outW = nativeW;
+    uint32_t outH = nativeH;
+    if (longest > cap) {
+        downscale = (double)cap / (double)longest;
+        outW = (uint32_t)fmax(1.0, round((double)nativeW * downscale));
+        outH = (uint32_t)fmax(1.0, round((double)nativeH * downscale));
+        if (outW > cap) outW = cap;
+        if (outH > cap) outH = cap;
+    }
+
+    CGImageRef finalImage = resize_cgimage_if_needed(rawImage, outW, outH);
+    CGImageRelease(rawImage);
+    if (!finalImage) {
+        return NO;
+    }
+
+    uint32_t actualW = (uint32_t)CGImageGetWidth(finalImage);
+    uint32_t actualH = (uint32_t)CGImageGetHeight(finalImage);
+    NSData *encoded = encode_cgimage(finalImage, is_jpeg, jpeg_quality);
+    CGImageRelease(finalImage);
+    if (!encoded || encoded.length == 0) {
+        return NO;
+    }
+
+    uint8_t *buf = (uint8_t *)malloc(encoded.length);
+    if (!buf) {
+        return NO;
+    }
+    memcpy(buf, encoded.bytes, encoded.length);
+
+    result_out->bytes = buf;
+    result_out->len = encoded.length;
+    result_out->origin_x = targetBounds.origin.x;
+    result_out->origin_y = targetBounds.origin.y;
+    result_out->logical_width = targetBounds.size.width;
+    result_out->logical_height = targetBounds.size.height;
+    result_out->backing_scale = backingScale;
+    result_out->native_pixel_width = nativeW;
+    result_out->native_pixel_height = nativeH;
+    result_out->image_width = actualW;
+    result_out->image_height = actualH;
+    result_out->downscale_factor = downscale;
+    result_out->display_id = (uint32_t)displayId;
+    result_out->window_id = 0;
+    result_out->excluded_window_count = excludedCount;
+    return YES;
+}
 
 static CGImageRef resize_cgimage_if_needed(CGImageRef image, size_t max_w, size_t max_h) {
     size_t w = CGImageGetWidth(image);
@@ -1027,6 +1632,23 @@ CypherDcStatus cypher_dc_capture_screenshot(
             }
 
             NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+
+            // Fast path: serve full-display captures from the persistent SCStream frame cache
+            // when available, redacted, and matching target display & cursor settings.
+            // Single-window captures, zoomed regions, and include_cursor=true always fall through
+            // to SCScreenshotManager to preserve window independence and Retina zoom clarity.
+            if (!is_window && !has_region && !include_cursor) {
+                if (try_capture_from_stream_cache(
+                        target_id,
+                        max_dimension,
+                        is_jpeg,
+                        jpeg_quality,
+                        exclude_pid,
+                        blocked,
+                        result_out)) {
+                    return CYPHER_DC_OK;
+                }
+            }
 
             __block SCShareableContent *content = nil;
             __block NSError *contentErr = nil;
@@ -1379,6 +2001,7 @@ CypherDcStatus cypher_dc_mouse_drag(
         }
         tag_and_post(down);
         CFRelease(down);
+        cypher_dc_overlay_click_ripple(from_x, from_y, 1);
 
         uint32_t steps = (uint32_t)(duration_ms / 16);
         if (steps < 4) steps = 4;
@@ -1397,6 +2020,7 @@ CypherDcStatus cypher_dc_mouse_drag(
                 from_x + (to_x - from_x) * t,
                 from_y + (to_y - from_y) * t
             );
+            cypher_dc_overlay_set_pos(current.x, current.y);
             CGEventRef drag = CGEventCreateMouseEvent(source, dragType, current, cgBtn);
             if (drag) {
                 tag_and_post(drag);
@@ -1763,11 +2387,29 @@ void cypher_dc_esc_monitor_stop(void *handle) {
 }
 
 // ============================================================================
-// Main-Queue-Safe Click-Through HUD NSPanel (NSWindowSharingNone)
+// Main-Queue-Safe Click-Through HUD NSPanel (Visible Over Screen Sharing)
 // ============================================================================
 
 static NSPanel *g_hud_panel = nil;
 static NSTextField *g_hud_label = nil;
+static CALayer *g_hud_dot_layer = nil;
+
+static void hud_start_dot_pulse(void) {
+    if (!g_hud_dot_layer) {
+        return;
+    }
+    if ([g_hud_dot_layer animationForKey:@"cypherPulse"] != nil) {
+        return;
+    }
+    CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    pulse.fromValue = @(1.0);
+    pulse.toValue = @(0.38);
+    pulse.duration = 1.1;
+    pulse.autoreverses = YES;
+    pulse.repeatCount = HUGE_VALF;
+    pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [g_hud_dot_layer addAnimation:pulse forKey:@"cypherPulse"];
+}
 
 static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString *detail) {
     if (NSApp == nil) {
@@ -1775,13 +2417,15 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
     }
 
     if (!g_hud_panel) {
-        NSRect initialRect = NSMakeRect(0, 0, 360, 36);
+        NSRect initialRect = NSMakeRect(0, 0, 320, 32);
         NSPanel *panel = [[NSPanel alloc]
             initWithContentRect:initialRect
                       styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
                         backing:NSBackingStoreBuffered
                           defer:NO];
-        [panel setSharingType:NSWindowSharingNone];
+        // Keep default sharing type so the HUD pill remains visible over Apple Screen
+        // Sharing (VNC); Cypher's own ScreenCaptureKit captures still exclude all windows
+        // owned by exclude_pid, and hit_test skips g_hud_window_number.
         [panel setIgnoresMouseEvents:YES];
         [panel setFloatingPanel:YES];
         [panel setHidesOnDeactivate:NO];
@@ -1789,7 +2433,7 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
         [panel setOpaque:NO];
         [panel setBackgroundColor:[NSColor clearColor]];
         [panel setHasShadow:YES];
-        [panel setLevel:NSStatusWindowLevel];
+        [panel setLevel:(NSStatusWindowLevel + 1)];
         [panel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                       NSWindowCollectionBehaviorFullScreenAuxiliary |
                                       NSWindowCollectionBehaviorStationary |
@@ -1797,52 +2441,71 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
 
         NSView *content = [[NSView alloc] initWithFrame:initialRect];
         [content setWantsLayer:YES];
-        content.layer.cornerRadius = 18.0;
-        content.layer.backgroundColor = [[NSColor colorWithCalibratedWhite:0.09 alpha:0.90] CGColor];
+        content.layer.cornerRadius = 16.0;
+        content.layer.backgroundColor = [[NSColor colorWithCalibratedRed:0.08 green:0.09 blue:0.11 alpha:0.90] CGColor];
         content.layer.borderWidth = 1.0;
-        content.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.14] CGColor];
+        content.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.16] CGColor];
+
+        CALayer *dot = [CALayer layer];
+        dot.frame = CGRectMake(12.0, 12.0, 8.0, 8.0);
+        dot.cornerRadius = 4.0;
+        dot.backgroundColor = [[NSColor colorWithCalibratedRed:0.20 green:0.83 blue:0.60 alpha:1.0] CGColor];
+        [content.layer addSublayer:dot];
 
         NSTextField *label = [NSTextField labelWithString:@""];
-        [label setTextColor:[NSColor colorWithCalibratedWhite:0.95 alpha:1.0]];
-        [label setFont:[NSFont monospacedSystemFontOfSize:12.0 weight:NSFontWeightMedium]];
         [label setLineBreakMode:NSLineBreakByTruncatingTail];
-        [label setFrame:NSMakeRect(16, 9, 328, 18)];
+        [label setFrame:NSMakeRect(28.0, 7.0, 278.0, 18.0)];
         [label setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
         [content addSubview:label];
 
         [panel setContentView:content];
         g_hud_panel = panel;
         g_hud_label = label;
+        g_hud_dot_layer = dot;
     }
 
-    NSMutableString *text = [NSMutableString string];
+    NSMutableString *primary = [NSMutableString string];
     if (sessionLabel.length > 0) {
-        [text appendString:sessionLabel];
-        [text appendString:@" · "];
+        [primary appendString:sessionLabel];
+        [primary appendString:@" · "];
     }
-    [text appendString:(status.length > 0 ? status : @"Desktop control active")];
+    [primary appendString:(status.length > 0 ? status : @"Desktop control active")];
     if (detail.length > 0) {
-        [text appendString:@" — "];
-        [text appendString:detail];
+        [primary appendString:@" — "];
+        [primary appendString:detail];
     }
-    [text appendString:@"  (Esc to stop)"];
 
-    [g_hud_label setStringValue:text];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
+        initWithString:primary
+            attributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
+                NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.96 alpha:1.0],
+            }];
+    NSAttributedString *hint = [[NSAttributedString alloc]
+        initWithString:@"  ·  Esc to stop"
+            attributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
+                NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.66 alpha:1.0],
+            }];
+    [attr appendAttributedString:hint];
+
+    [g_hud_label setAttributedStringValue:attr];
     [g_hud_label sizeToFit];
 
     CGFloat textW = g_hud_label.frame.size.width;
-    CGFloat pillW = fmin(fmax(textW + 32.0, 220.0), 680.0);
-    CGFloat pillH = 36.0;
+    CGFloat pillW = fmin(fmax(textW + 42.0, 200.0), 560.0);
+    CGFloat pillH = 32.0;
 
     NSScreen *screen = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
     NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-    CGFloat x = visible.origin.x + (visible.size.width - pillW) * 0.5;
+    // Anchor top-left below the menu bar so centered window toolbars stay unobstructed.
+    CGFloat x = visible.origin.x + 14.0;
     CGFloat y = NSMaxY(visible) - pillH - 12.0;
 
     [g_hud_panel setFrame:NSMakeRect(x, y, pillW, pillH) display:YES];
-    [g_hud_label setFrame:NSMakeRect(16.0, 9.0, pillW - 32.0, 18.0)];
-    [g_hud_panel setSharingType:NSWindowSharingNone];
+    [g_hud_label setFrame:NSMakeRect(28.0, 7.0, pillW - 42.0, 18.0)];
     [g_hud_panel setIgnoresMouseEvents:YES];
+    hud_start_dot_pulse();
     [g_hud_panel orderFrontRegardless];
 
     NSInteger winNum = [g_hud_panel windowNumber];
@@ -1876,12 +2539,525 @@ void cypher_dc_hud_hide(void) {
         if (NSApp == nil) {
             return;
         }
-        if ([NSThread isMainThread]) {
+        void (^hideBlock)(void) = ^{
+            [g_hud_dot_layer removeAllAnimations];
             [g_hud_panel orderOut:nil];
+        };
+        if ([NSThread isMainThread]) {
+            hideBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), hideBlock);
+        }
+    }
+}
+
+// ============================================================================
+// Main-Queue-Safe Click-Through Virtual Cursor & Action Feedback Overlay
+// ============================================================================
+
+static os_unfair_lock g_overlay_pos_lock = OS_UNFAIR_LOCK_INIT;
+static bool g_overlay_has_pos = false;
+static double g_overlay_last_x = 0.0;
+static double g_overlay_last_y = 0.0;
+
+static NSPanel *g_overlay_panel = nil;
+static NSView *g_overlay_view = nil;
+static CAShapeLayer *g_overlay_cursor_layer = nil;
+static BOOL g_overlay_cursor_visible = NO;
+static NSRect g_overlay_screen_frame = { { 0.0, 0.0 }, { 0.0, 0.0 } };
+static uint64_t g_overlay_gen = 0;
+
+static CGFloat primary_screen_height_for_cg(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count > 0) {
+        return screens.firstObject.frame.size.height;
+    }
+    CGRect mainBounds = CGDisplayBounds(CGMainDisplayID());
+    return mainBounds.size.height > 0.0 ? mainBounds.size.height : 900.0;
+}
+
+static NSPoint cg_point_to_appkit(double cgX, double cgY) {
+    return NSMakePoint((CGFloat)cgX, primary_screen_height_for_cg() - (CGFloat)cgY);
+}
+
+static NSRect cg_rect_to_appkit(double cgX, double cgY, double cgW, double cgH) {
+    return NSMakeRect(
+        (CGFloat)cgX,
+        primary_screen_height_for_cg() - (CGFloat)(cgY + cgH),
+        (CGFloat)cgW,
+        (CGFloat)cgH
+    );
+}
+
+static NSScreen *screen_for_appkit_point(NSPoint pt) {
+    for (NSScreen *screen in [NSScreen screens]) {
+        if (NSPointInRect(pt, screen.frame)) {
+            return screen;
+        }
+    }
+    return [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+}
+
+static CGPathRef create_virtual_cursor_path(void) {
+    // Non-flipped CoreAnimation coordinates (+Y up): hotspot tip sits at (0, 0)
+    // and the pointer body extends down-right (+X, -Y).
+    CGMutablePathRef path = CGPathCreateMutable();
+    CGPathMoveToPoint(path, NULL, 0.0, 0.0);
+    CGPathAddLineToPoint(path, NULL, 0.0, -19.5);
+    CGPathAddLineToPoint(path, NULL, 5.0, -15.0);
+    CGPathAddLineToPoint(path, NULL, 8.6, -22.8);
+    CGPathAddLineToPoint(path, NULL, 11.8, -21.2);
+    CGPathAddLineToPoint(path, NULL, 8.2, -13.6);
+    CGPathAddLineToPoint(path, NULL, 14.6, -13.6);
+    CGPathCloseSubpath(path);
+    return path;
+}
+
+static BOOL ensure_overlay_panel_for_screen(NSScreen *screen, BOOL *switched_screen_out) {
+    if (switched_screen_out) {
+        *switched_screen_out = NO;
+    }
+    if (NSApp == nil || !screen) {
+        return NO;
+    }
+
+    NSRect frame = screen.frame;
+    if (!g_overlay_panel) {
+        NSPanel *panel = [[NSPanel alloc]
+            initWithContentRect:frame
+                      styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        // Visible over Apple Screen Sharing; excluded from Cypher's own screenshots via
+        // SCContentFilter exclude_pid and skipped by cypher_dc_hit_test.
+        [panel setIgnoresMouseEvents:YES];
+        [panel setFloatingPanel:YES];
+        [panel setHidesOnDeactivate:NO];
+        [panel setCanHide:NO];
+        [panel setOpaque:NO];
+        [panel setBackgroundColor:[NSColor clearColor]];
+        [panel setHasShadow:NO];
+        [panel setLevel:NSStatusWindowLevel];
+        [panel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                      NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                      NSWindowCollectionBehaviorStationary |
+                                      NSWindowCollectionBehaviorIgnoresCycle)];
+
+        NSView *view = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+        [view setWantsLayer:YES];
+        view.layer.backgroundColor = [[NSColor clearColor] CGColor];
+
+        CAShapeLayer *cursor = [CAShapeLayer layer];
+        CGPathRef path = create_virtual_cursor_path();
+        cursor.path = path;
+        CGPathRelease(path);
+        cursor.fillColor = [[NSColor colorWithCalibratedRed:0.14 green:0.65 blue:0.98 alpha:0.94] CGColor];
+        cursor.strokeColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.96] CGColor];
+        cursor.lineWidth = 1.6;
+        cursor.lineJoin = kCALineJoinRound;
+        cursor.shadowColor = [[NSColor blackColor] CGColor];
+        cursor.shadowOpacity = 0.38f;
+        cursor.shadowRadius = 4.0;
+        cursor.shadowOffset = CGSizeMake(0.0, -2.0);
+        cursor.zPosition = 100.0;
+        cursor.hidden = YES;
+        [view.layer addSublayer:cursor];
+
+        [panel setContentView:view];
+        g_overlay_panel = panel;
+        g_overlay_view = view;
+        g_overlay_cursor_layer = cursor;
+        g_overlay_screen_frame = frame;
+        if (switched_screen_out) {
+            *switched_screen_out = YES;
+        }
+    } else if (!NSEqualRects(g_overlay_screen_frame, frame)) {
+        [g_overlay_panel setFrame:frame display:NO];
+        [g_overlay_view setFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+        g_overlay_screen_frame = frame;
+        if (switched_screen_out) {
+            *switched_screen_out = YES;
+        }
+    }
+
+    [g_overlay_panel setIgnoresMouseEvents:YES];
+    [g_overlay_panel orderFrontRegardless];
+
+    NSInteger winNum = [g_overlay_panel windowNumber];
+    if (winNum > 0) {
+        atomic_store(&g_overlay_window_number, (uint32_t)winNum);
+    }
+    return YES;
+}
+
+static void overlay_move_on_main(double cgX, double cgY, uint32_t durationMs) {
+    if (NSApp == nil) {
+        return;
+    }
+    NSPoint appPt = cg_point_to_appkit(cgX, cgY);
+    NSScreen *screen = screen_for_appkit_point(appPt);
+    BOOL switchedScreen = NO;
+    if (!ensure_overlay_panel_for_screen(screen, &switchedScreen)) {
+        return;
+    }
+
+    CGPoint localPt = CGPointMake(
+        appPt.x - g_overlay_screen_frame.origin.x,
+        appPt.y - g_overlay_screen_frame.origin.y
+    );
+
+    if (!g_overlay_cursor_visible || switchedScreen || durationMs == 0) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [g_overlay_cursor_layer removeAnimationForKey:@"cypherMove"];
+        g_overlay_cursor_layer.position = localPt;
+        g_overlay_cursor_layer.hidden = NO;
+        g_overlay_cursor_layer.opacity = 1.0f;
+        [CATransaction commit];
+
+        if (!g_overlay_cursor_visible) {
+            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            fade.fromValue = @(0.0);
+            fade.toValue = @(1.0);
+            fade.duration = 0.08;
+            [g_overlay_cursor_layer addAnimation:fade forKey:@"cypherFadeIn"];
+            g_overlay_cursor_visible = YES;
+        }
+        return;
+    }
+
+    CALayer *pres = g_overlay_cursor_layer.presentationLayer;
+    CGPoint fromPt = pres ? pres.position : g_overlay_cursor_layer.position;
+    double dur = (double)durationMs / 1000.0;
+    if (dur < 0.06) dur = 0.06;
+    if (dur > 0.16) dur = 0.16;
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    g_overlay_cursor_layer.hidden = NO;
+    g_overlay_cursor_layer.opacity = 1.0f;
+    g_overlay_cursor_layer.position = localPt;
+    [CATransaction commit];
+
+    CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
+    move.fromValue = [NSValue valueWithPoint:NSMakePoint(fromPt.x, fromPt.y)];
+    move.toValue = [NSValue valueWithPoint:NSMakePoint(localPt.x, localPt.y)];
+    move.duration = dur;
+    move.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    [g_overlay_cursor_layer addAnimation:move forKey:@"cypherMove"];
+}
+
+static void overlay_spawn_ring_on_main(
+    CGPoint localPt,
+    CGFloat radius,
+    double duration,
+    double delaySec,
+    float startOpacity
+) {
+    if (!g_overlay_view.layer) {
+        return;
+    }
+    uint64_t gen = g_overlay_gen;
+    void (^emitRing)(void) = ^{
+        if (gen != g_overlay_gen || !g_overlay_view.layer) {
+            return;
+        }
+        CAShapeLayer *ring = [CAShapeLayer layer];
+        CGRect rect = CGRectMake(-radius, -radius, radius * 2.0, radius * 2.0);
+        CGPathRef circle = CGPathCreateWithEllipseInRect(rect, NULL);
+        ring.path = circle;
+        CGPathRelease(circle);
+        ring.position = localPt;
+        ring.fillColor = [[NSColor colorWithCalibratedRed:0.14 green:0.65 blue:0.98 alpha:0.14] CGColor];
+        ring.strokeColor = [[NSColor colorWithCalibratedRed:0.22 green:0.74 blue:0.99 alpha:0.95] CGColor];
+        ring.lineWidth = 2.0;
+        ring.zPosition = 50.0;
+        ring.opacity = 0.0f;
+        [g_overlay_view.layer addSublayer:ring];
+
+        CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+        scale.fromValue = @(0.32);
+        scale.toValue = @(1.42);
+        scale.duration = duration;
+        scale.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @(startOpacity);
+        fade.toValue = @(0.0);
+        fade.duration = duration;
+        fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+
+        CAAnimationGroup *group = [CAAnimationGroup animation];
+        group.animations = @[scale, fade];
+        group.duration = duration;
+        group.fillMode = kCAFillModeForwards;
+        group.removedOnCompletion = NO;
+        [ring addAnimation:group forKey:@"cypherRipple"];
+
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)((duration + 0.05) * (double)NSEC_PER_SEC)),
+            dispatch_get_main_queue(),
+            ^{
+                [ring removeFromSuperlayer];
+            }
+        );
+    };
+
+    if (delaySec > 0.0) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * (double)NSEC_PER_SEC)),
+            dispatch_get_main_queue(),
+            emitRing
+        );
+    } else {
+        emitRing();
+    }
+}
+
+static void overlay_click_ripple_on_main(double cgX, double cgY, uint32_t clicks) {
+    if (NSApp == nil) {
+        return;
+    }
+    NSPoint appPt = cg_point_to_appkit(cgX, cgY);
+    NSScreen *screen = screen_for_appkit_point(appPt);
+    if (!ensure_overlay_panel_for_screen(screen, NULL)) {
+        return;
+    }
+    CGPoint localPt = CGPointMake(
+        appPt.x - g_overlay_screen_frame.origin.x,
+        appPt.y - g_overlay_screen_frame.origin.y
+    );
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    g_overlay_cursor_layer.position = localPt;
+    g_overlay_cursor_layer.hidden = NO;
+    g_overlay_cursor_layer.opacity = 1.0f;
+    g_overlay_cursor_visible = YES;
+    [CATransaction commit];
+
+    overlay_spawn_ring_on_main(localPt, 18.0, 0.26, 0.0, 0.90f);
+    if (clicks >= 2) {
+        overlay_spawn_ring_on_main(localPt, 22.0, 0.28, 0.065, 0.78f);
+    }
+}
+
+static void overlay_scroll_pulse_on_main(double cgX, double cgY) {
+    if (NSApp == nil) {
+        return;
+    }
+    overlay_move_on_main(cgX, cgY, 90);
+    NSPoint appPt = cg_point_to_appkit(cgX, cgY);
+    CGPoint localPt = CGPointMake(
+        appPt.x - g_overlay_screen_frame.origin.x,
+        appPt.y - g_overlay_screen_frame.origin.y
+    );
+    overlay_spawn_ring_on_main(localPt, 14.0, 0.22, 0.0, 0.65f);
+}
+
+static void overlay_highlight_rect_on_main(double cgX, double cgY, double cgW, double cgH) {
+    if (NSApp == nil || !isfinite(cgX) || !isfinite(cgY) || !isfinite(cgW) || !isfinite(cgH) ||
+        cgW <= 0.0 || cgH <= 0.0) {
+        return;
+    }
+    NSRect appRect = cg_rect_to_appkit(cgX, cgY, cgW, cgH);
+    NSPoint center = NSMakePoint(NSMidX(appRect), NSMidY(appRect));
+    NSScreen *screen = screen_for_appkit_point(center);
+    if (!ensure_overlay_panel_for_screen(screen, NULL)) {
+        return;
+    }
+
+    // Move the ghost cursor softly to the element's center as well.
+    overlay_move_on_main(cgX + cgW * 0.5, cgY + cgH * 0.5, 95);
+
+    CGRect localRect = CGRectMake(
+        appRect.origin.x - g_overlay_screen_frame.origin.x,
+        appRect.origin.y - g_overlay_screen_frame.origin.y,
+        appRect.size.width,
+        appRect.size.height
+    );
+    CAShapeLayer *highlight = [CAShapeLayer layer];
+    CGFloat radius = fmin(6.0, fmin(localRect.size.width, localRect.size.height) * 0.25);
+    CGPathRef rounded = CGPathCreateWithRoundedRect(localRect, radius, radius, NULL);
+    highlight.path = rounded;
+    CGPathRelease(rounded);
+    highlight.fillColor = [[NSColor colorWithCalibratedRed:0.14 green:0.65 blue:0.98 alpha:0.14] CGColor];
+    highlight.strokeColor = [[NSColor colorWithCalibratedRed:0.22 green:0.74 blue:0.99 alpha:0.88] CGColor];
+    highlight.lineWidth = 2.0;
+    highlight.zPosition = 40.0;
+    highlight.opacity = 0.0f;
+    [g_overlay_view.layer addSublayer:highlight];
+
+    CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    fade.fromValue = @(1.0);
+    fade.toValue = @(0.0);
+    fade.duration = 0.34;
+    fade.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    fade.fillMode = kCAFillModeForwards;
+    fade.removedOnCompletion = NO;
+    [highlight addAnimation:fade forKey:@"cypherHighlight"];
+
+    dispatch_after(
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.38 * (double)NSEC_PER_SEC)),
+        dispatch_get_main_queue(),
+        ^{
+            [highlight removeFromSuperlayer];
+        }
+    );
+}
+
+bool cypher_dc_overlay_move(double x, double y, uint32_t duration_ms) {
+    @autoreleasepool {
+        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+            return false;
+        }
+        bool significantHop = false;
+        os_unfair_lock_lock(&g_overlay_pos_lock);
+        if (!g_overlay_has_pos) {
+            significantHop = true;
+        } else {
+            double dx = x - g_overlay_last_x;
+            double dy = y - g_overlay_last_y;
+            significantHop = (dx * dx + dy * dy) >= 64.0; // >= 8pt
+        }
+        g_overlay_has_pos = true;
+        g_overlay_last_x = x;
+        g_overlay_last_y = y;
+        os_unfair_lock_unlock(&g_overlay_pos_lock);
+
+        if ([NSThread isMainThread]) {
+            overlay_move_on_main(x, y, duration_ms);
         } else {
             dispatch_async(dispatch_get_main_queue(), ^{
-                [g_hud_panel orderOut:nil];
+                overlay_move_on_main(x, y, duration_ms);
             });
+        }
+        return significantHop;
+    }
+}
+
+void cypher_dc_overlay_set_pos(double x, double y) {
+    @autoreleasepool {
+        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+            return;
+        }
+        os_unfair_lock_lock(&g_overlay_pos_lock);
+        g_overlay_has_pos = true;
+        g_overlay_last_x = x;
+        g_overlay_last_y = y;
+        os_unfair_lock_unlock(&g_overlay_pos_lock);
+
+        if ([NSThread isMainThread]) {
+            overlay_move_on_main(x, y, 0);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                overlay_move_on_main(x, y, 0);
+            });
+        }
+    }
+}
+
+void cypher_dc_overlay_click_ripple(double x, double y, uint32_t clicks) {
+    @autoreleasepool {
+        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+            return;
+        }
+        os_unfair_lock_lock(&g_overlay_pos_lock);
+        g_overlay_has_pos = true;
+        g_overlay_last_x = x;
+        g_overlay_last_y = y;
+        os_unfair_lock_unlock(&g_overlay_pos_lock);
+
+        if ([NSThread isMainThread]) {
+            overlay_click_ripple_on_main(x, y, clicks);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                overlay_click_ripple_on_main(x, y, clicks);
+            });
+        }
+    }
+}
+
+void cypher_dc_overlay_scroll_pulse(double x, double y, int32_t delta_x, int32_t delta_y) {
+    (void)delta_x;
+    (void)delta_y;
+    @autoreleasepool {
+        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+            return;
+        }
+        os_unfair_lock_lock(&g_overlay_pos_lock);
+        g_overlay_has_pos = true;
+        g_overlay_last_x = x;
+        g_overlay_last_y = y;
+        os_unfair_lock_unlock(&g_overlay_pos_lock);
+
+        if ([NSThread isMainThread]) {
+            overlay_scroll_pulse_on_main(x, y);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                overlay_scroll_pulse_on_main(x, y);
+            });
+        }
+    }
+}
+
+void cypher_dc_overlay_highlight_rect(double x, double y, double w, double h) {
+    @autoreleasepool {
+        if (NSApp == nil || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+            w <= 0.0 || h <= 0.0) {
+            return;
+        }
+        os_unfair_lock_lock(&g_overlay_pos_lock);
+        g_overlay_has_pos = true;
+        g_overlay_last_x = x + w * 0.5;
+        g_overlay_last_y = y + h * 0.5;
+        os_unfair_lock_unlock(&g_overlay_pos_lock);
+
+        if ([NSThread isMainThread]) {
+            overlay_highlight_rect_on_main(x, y, w, h);
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                overlay_highlight_rect_on_main(x, y, w, h);
+            });
+        }
+    }
+}
+
+void cypher_dc_overlay_hide(void) {
+    @autoreleasepool {
+        atomic_store(&g_overlay_window_number, 0);
+        os_unfair_lock_lock(&g_overlay_pos_lock);
+        g_overlay_has_pos = false;
+        os_unfair_lock_unlock(&g_overlay_pos_lock);
+
+        if (NSApp == nil) {
+            return;
+        }
+        void (^hideBlock)(void) = ^{
+            g_overlay_gen += 1;
+            g_overlay_cursor_visible = NO;
+            if (g_overlay_view.layer) {
+                NSArray<CALayer *> *subs = [g_overlay_view.layer.sublayers copy];
+                for (CALayer *sub in subs) {
+                    if (sub != g_overlay_cursor_layer) {
+                        [sub removeAllAnimations];
+                        [sub removeFromSuperlayer];
+                    }
+                }
+            }
+            if (g_overlay_cursor_layer) {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                [g_overlay_cursor_layer removeAllAnimations];
+                g_overlay_cursor_layer.hidden = YES;
+                [CATransaction commit];
+            }
+            [g_overlay_panel orderOut:nil];
+        };
+        if ([NSThread isMainThread]) {
+            hideBlock();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), hideBlock);
         }
     }
 }

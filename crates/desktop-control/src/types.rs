@@ -165,7 +165,8 @@ pub struct HitTestResult {
     pub blocked_reason: Option<BlockedReason>,
 }
 
-/// Content displayed in the click-through floating HUD (`NSWindowSharingNone`).
+/// Content displayed in the click-through floating HUD (visible over Screen Sharing,
+/// excluded from Cypher's own screenshots via `SCContentFilter` PID filtering).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HudState {
@@ -187,4 +188,41 @@ impl HudState {
         self.detail = Some(detail.into());
         self
     }
+}
+
+/// Visual feedback rendered in the click-through virtual cursor / action overlay
+/// while desktop control is active.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OverlayEffect {
+    /// Smoothly animate the virtual cursor pointer to global logical point `(x, y)`.
+    CursorMove { x: f64, y: f64 },
+    /// Smoothly animate the virtual cursor to `(x, y)` and trigger a brief click ripple ring.
+    Click {
+        x: f64,
+        y: f64,
+        #[serde(default = "default_overlay_clicks")]
+        clicks: u32,
+    },
+    /// Animate the virtual cursor along a drag path from `(from_x, from_y)` to `(to_x, to_y)`.
+    Drag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+        duration_ms: u64,
+    },
+    /// Animate the virtual cursor to `(x, y)` with a subtle scroll pulse.
+    Scroll {
+        x: f64,
+        y: f64,
+        delta_x: i32,
+        delta_y: i32,
+    },
+    /// Briefly highlight an Accessibility target rectangle in global logical points.
+    HighlightRect { bounds: Rect },
+}
+
+const fn default_overlay_clicks() -> u32 {
+    1
 }

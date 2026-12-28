@@ -10,9 +10,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, AxInspectOptions, CancellationToken, DesktopAction,
-    DesktopBackend, DesktopResult, EscMonitorGuard, HitTestResult, HudState, MockDesktopBackend,
-    MockDisplay, Rect, ScreenshotOutput, ScreenshotRequest, SystemSettingsPane, TccStatus, UiNode,
-    UiRefTable, UiTreeSnapshot, WindowInfo,
+    DesktopBackend, DesktopError, DesktopResult, EscMonitorGuard, HitTestResult, HotkeySpec,
+    HudState, ImageFormat, MockDesktopBackend, MockDisplay, OverlayEffect, Rect, ScreenshotOutput,
+    ScreenshotRequest, SystemSettingsPane, TccStatus, UiNode, UiRefTable, UiTreeSnapshot,
+    WindowInfo,
 };
 use cypher_engine::{
     DesktopController, DesktopHostConfig, EngineCore, HarnessRegistry, JournaledEvent,
@@ -896,6 +897,18 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
         fn hide_hud(&self) -> DesktopResult<()> {
             self.inner.hide_hud()
         }
+        fn show_overlay_effect(&self, effect: &OverlayEffect) -> DesktopResult<()> {
+            self.inner.show_overlay_effect(effect)
+        }
+        fn hide_overlay(&self) -> DesktopResult<()> {
+            self.inner.hide_overlay()
+        }
+        fn start_capture_stream(&self, policy: &AccessPolicy) -> DesktopResult<()> {
+            self.inner.start_capture_stream(policy)
+        }
+        fn stop_capture_stream(&self) -> DesktopResult<()> {
+            self.inner.stop_capture_stream()
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -1269,7 +1282,7 @@ async fn read_only_session_allows_observe_tools_and_blocks_act_and_focus() {
     .unwrap();
     assert!(!shot_ok.is_error, "{shot_ok:?}");
     assert_eq!(shot_ok.images.len(), 1);
-    assert_eq!(shot_ok.images[0].mime_type, "image/png");
+    assert_eq!(shot_ok.images[0].mime_type, "image/jpeg");
 
     approver.abort();
     core.shutdown().await;
@@ -1341,7 +1354,7 @@ async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
         .as_u64()
         .unwrap();
 
-    // 2. Capture Safari window screenshot -> stored ONLY in local scratch dir + returned base64.
+    // 2. Capture Safari window screenshot -> stored ONLY in local scratch dir + returned base64 (JPEG by default).
     let shot = call_desktop_tool(
         &agent,
         "chat-shot",
@@ -1352,7 +1365,7 @@ async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
     .unwrap();
     assert!(!shot.is_error, "{shot:?}");
     assert_eq!(shot.images.len(), 1);
-    assert_eq!(shot.images[0].mime_type, "image/png");
+    assert_eq!(shot.images[0].mime_type, "image/jpeg");
     let expected_b64 = BASE64_STANDARD.encode(&custom_png);
     assert_eq!(shot.images[0].data, expected_b64);
 
@@ -1420,16 +1433,22 @@ async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
     .unwrap();
     assert!(old_gen_err.is_error && old_gen_err.text.contains("stale"));
 
-    // 3c. Clicking a different window (Notes at 800, 500) invalidates Safari's refs & screenshot space.
+    // 3c. Clicking a different window (Notes at screen 800, 500) with screenshotAfter=false
+    //     invalidates Safari's refs & screenshot space cleanly.
     let click_notes = call_desktop_tool(
         &agent,
         "chat-shot",
         "desktop_act",
-        json!({ "actions": [{ "type": "click", "x": 800.0, "y": 500.0 }] }),
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 800.0, "y": 500.0 }]
+        }),
     )
     .await
     .unwrap();
     assert!(!click_notes.is_error, "{click_notes:?}");
+    assert!(click_notes.images.is_empty());
     assert!(core.desktop.active_coordinate_space("chat-shot").is_none());
 
     // Re-inspect and re-screenshot Safari before testing focus-based invalidation in step 4.
@@ -2738,5 +2757,695 @@ async fn remote_commands_relayed_rpcs_and_parked_retirement_exclude_desktop_tool
         "respawned remote turn must NOT inherit parked local desktop tools"
     );
 
+    core.shutdown().await;
+}
+
+// ============================================================================
+// Computer Use v1.1 Optimization Integration Tests
+// ============================================================================
+
+#[tokio::test]
+async fn desktop_act_auto_screenshot_after_on_off_jpeg_updates_last_screenshot_and_esc_cancels_settle()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-post"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-post",
+        "Post-Action Shot",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-post",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-post"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-post", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. Default screenshotAfter=true on mutating click returns inline compact JPEG, saves to scratch,
+    //    and populates last_screenshot coordinate space for the clicked window (Safari).
+    let act1 = call_desktop_tool(
+        &agent,
+        "chat-post",
+        "desktop_act",
+        json!({
+            "settleMs": 0,
+            "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!act1.is_error, "{act1:?}");
+    assert_eq!(act1.images.len(), 1, "expected inline post-action JPEG");
+    assert_eq!(act1.images[0].mime_type, "image/jpeg");
+    let body1: Value = serde_json::from_str(&act1.text).unwrap();
+    assert_eq!(body1["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(body1["screenshot"]["windowId"], WIN_SAFARI);
+    assert_eq!(body1["screenshot"]["mimeType"], "image/jpeg");
+    let shot_path1 = PathBuf::from(body1["screenshot"]["screenshotPath"].as_str().unwrap());
+    assert!(shot_path1.starts_with(core.desktop.scratch_root()));
+    assert!(shot_path1.is_file());
+    assert_eq!(
+        core.desktop
+            .active_coordinate_space("chat-post")
+            .unwrap()
+            .window_id,
+        Some(WIN_SAFARI)
+    );
+    // Verify post-action request used JPEG quality 0.75.
+    match mock.recorded_screenshots().last().unwrap().format {
+        ImageFormat::Jpeg { quality } => assert!((quality - 0.75).abs() < 1e-5, "q={quality}"),
+        other => panic!("expected JPEG post-action format, got {other:?}"),
+    }
+
+    // 2. Opting out with screenshotAfter=false executes actions without capturing any image.
+    let shots_before = mock.recorded_screenshots().len();
+    let act_off = call_desktop_tool(
+        &agent,
+        "chat-post",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 200.0, "y": 100.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!act_off.is_error, "{act_off:?}");
+    assert!(act_off.images.is_empty());
+    assert_eq!(mock.recorded_screenshots().len(), shots_before);
+    let body_off: Value = serde_json::from_str(&act_off.text).unwrap();
+    assert!(body_off.get("screenshot").is_none());
+
+    // 3. Clicking a different window (Notes in explicit screen coords) with default screenshotAfter=true
+    //    invalidates Safari and captures Notes, updating last_screenshot to Notes!
+    let act_notes = call_desktop_tool(
+        &agent,
+        "chat-post",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "settleMs": 0,
+            "actions": [{ "type": "click", "x": 800.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!act_notes.is_error, "{act_notes:?}");
+    assert_eq!(act_notes.images.len(), 1);
+    assert_eq!(
+        core.desktop
+            .active_coordinate_space("chat-post")
+            .unwrap()
+            .window_id,
+        Some(WIN_NOTES)
+    );
+
+    // 4. Pure `wait` batch omits post-action screenshot by default, but captures if screenshotAfter=true.
+    let shots_before_wait = mock.recorded_screenshots().len();
+    let wait_only = call_desktop_tool(
+        &agent,
+        "chat-post",
+        "desktop_act",
+        json!({ "actions": [{ "type": "wait", "ms": 0 }] }),
+    )
+    .await
+    .unwrap();
+    assert!(!wait_only.is_error, "{wait_only:?}");
+    assert!(wait_only.images.is_empty());
+    assert_eq!(mock.recorded_screenshots().len(), shots_before_wait);
+
+    let wait_with_shot = call_desktop_tool(
+        &agent,
+        "chat-post",
+        "desktop_act",
+        json!({
+            "screenshotAfter": true,
+            "settleMs": 0,
+            "actions": [{ "type": "wait", "ms": 0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!wait_with_shot.is_error, "{wait_with_shot:?}");
+    assert_eq!(wait_with_shot.images.len(), 1);
+
+    // 5. Physical Esc cancels post-action settleMs immediately without waiting 2000ms.
+    let ran = Arc::new(Notify::new());
+    let signal = Arc::clone(&ran);
+    mock.set_action_hook(Some(Arc::new(move |_| signal.notify_one())));
+    let agent_c = Arc::clone(&agent);
+    let settle_task = tokio::spawn(async move {
+        call_desktop_tool(
+            &agent_c,
+            "chat-post",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "settleMs": 2000,
+                "actions": [{ "type": "click", "x": 800.0, "y": 500.0 }]
+            }),
+        )
+        .await
+        .unwrap()
+    });
+    tokio::time::timeout(Duration::from_secs(5), ran.notified())
+        .await
+        .expect("action executes before settle");
+    assert!(mock.trigger_escape());
+    let aborted = tokio::time::timeout(Duration::from_secs(1), settle_task)
+        .await
+        .expect("Esc must cancel settleMs immediately")
+        .unwrap();
+    assert!(aborted.is_error, "{aborted:?}");
+    assert!(aborted.text.contains("aborted"), "{aborted:?}");
+    assert!(!shot_path1.exists(), "Esc cleans up scratch screenshots");
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_act_default_coordinate_space_uses_image_when_screenshot_active_and_screen_before_capture()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-coords"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-coords",
+        "Coords Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-coords",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-coords"],
+    )
+    .await;
+    let approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-coords",
+        COMPUTER_USE_APPROVE_OPTION,
+    );
+
+    // 1. Before any screenshot: omitting coordinateSpace falls back to "screen" (logical points).
+    //    Explicit coordinateSpace: "image" before capture still returns a clear error.
+    let explicit_img_err = call_desktop_tool(
+        &agent,
+        "chat-coords",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "image",
+            "actions": [{ "type": "click", "x": 100.0, "y": 100.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(explicit_img_err.is_error);
+    assert!(
+        explicit_img_err
+            .text
+            .contains("no active screenshot coordinate space")
+    );
+
+    let before_shot = call_desktop_tool(
+        &agent,
+        "chat-coords",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 250.0, "y": 510.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!before_shot.is_error, "{before_shot:?}");
+    match mock.recorded_actions().last().unwrap() {
+        DesktopAction::Click { x, y, .. } => {
+            assert!((*x - 250.0).abs() < 1e-6, "screen fallback x={x}");
+            assert!((*y - 510.0).abs() < 1e-6, "screen fallback y={y}");
+        }
+        other => panic!("expected Click, got {other:?}"),
+    }
+
+    // 2. Capture Safari screenshot (bounds=(100, 420, 600, 400), scale=2.0 => 1200x800 px).
+    //    Now omitting coordinateSpace defaults to "image": pixel (300, 200) -> screen (250, 520)!
+    let shot = call_desktop_tool(
+        &agent,
+        "chat-coords",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot.is_error, "{shot:?}");
+
+    let default_img_click = call_desktop_tool(
+        &agent,
+        "chat-coords",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 300.0, "y": 200.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!default_img_click.is_error, "{default_img_click:?}");
+    match mock.recorded_actions().last().unwrap() {
+        DesktopAction::Click { x, y, .. } => {
+            assert!((*x - 250.0).abs() < 1e-6, "default image->screen x={x}");
+            assert!((*y - 520.0).abs() < 1e-6, "default image->screen y={y}");
+        }
+        other => panic!("expected Click, got {other:?}"),
+    }
+
+    // 3. Explicit coordinateSpace: "screen" overrides active screenshot and uses logical points verbatim.
+    let explicit_screen = call_desktop_tool(
+        &agent,
+        "chat-coords",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 260.0, "y": 530.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!explicit_screen.is_error, "{explicit_screen:?}");
+    match mock.recorded_actions().last().unwrap() {
+        DesktopAction::Click { x, y, .. } => {
+            assert!((*x - 260.0).abs() < 1e-6, "explicit screen x={x}");
+            assert!((*y - 530.0).abs() < 1e-6, "explicit screen y={y}");
+        }
+        other => panic!("expected Click, got {other:?}"),
+    }
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_inspect_ui_compact_default_vs_verbose_true_and_screenshot_format_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    // Seed a richer AX tree so the compact vs verbose size difference is unmistakable.
+    let buttons: Vec<UiNode> = (0..30)
+        .map(|i| {
+            UiNode::new("AXButton")
+                .with_title(format!("Action {i}"))
+                .with_bounds(Rect::new(110.0 + (i as f64) * 10.0, 440.0, 80.0, 28.0))
+                .with_actions(["AXPress"])
+        })
+        .collect();
+    mock.set_ui_tree(
+        WIN_SAFARI,
+        UiNode::new("AXWindow")
+            .with_title("Safari — Rich")
+            .with_bounds(Rect::new(100.0, 420.0, 600.0, 400.0))
+            .with_children(buttons),
+    );
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-fmt"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-fmt",
+        "Compact & Format",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-fmt",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-fmt"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-fmt", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. Compact default omits `tree` and stays dramatically smaller than `verbose: true`.
+    let compact = call_desktop_tool(
+        &agent,
+        "chat-fmt",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!compact.is_error, "{compact:?}");
+    let compact_json: Value = serde_json::from_str(&compact.text).unwrap();
+    assert!(
+        compact_json.get("tree").is_none(),
+        "compact inspect must omit verbose tree JSON"
+    );
+    assert!(
+        compact_json["outline"]
+            .as_str()
+            .unwrap()
+            .contains("[e1] AXButton \"Action 0\"")
+    );
+
+    let verbose = call_desktop_tool(
+        &agent,
+        "chat-fmt",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI, "verbose": true }),
+    )
+    .await
+    .unwrap();
+    assert!(!verbose.is_error, "{verbose:?}");
+    let verbose_json: Value = serde_json::from_str(&verbose.text).unwrap();
+    assert!(
+        verbose_json["tree"].is_object(),
+        "verbose=true must include structured tree JSON"
+    );
+    assert!(
+        compact.text.len() * 3 < verbose.text.len(),
+        "compact ({}) should be >3x smaller than verbose ({})",
+        compact.text.len(),
+        verbose.text.len()
+    );
+
+    // 2. desktop_screenshot format defaults: JPEG (0.78) for full window/display, PNG for region zoom,
+    //    and explicit format override works in both directions.
+    let full_win = call_desktop_tool(
+        &agent,
+        "chat-fmt",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!full_win.is_error);
+    assert_eq!(full_win.images[0].mime_type, "image/jpeg");
+    match mock.recorded_screenshots().last().unwrap().format {
+        ImageFormat::Jpeg { quality } => assert!((quality - 0.78).abs() < 1e-5, "q={quality}"),
+        other => panic!("expected JPEG 0.78 default, got {other:?}"),
+    }
+
+    let zoomed_region = call_desktop_tool(
+        &agent,
+        "chat-fmt",
+        "desktop_screenshot",
+        json!({
+            "windowId": WIN_SAFARI,
+            "region": { "x": 120.0, "y": 440.0, "width": 200.0, "height": 150.0 }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!zoomed_region.is_error);
+    assert_eq!(zoomed_region.images[0].mime_type, "image/png");
+
+    let explicit_png = call_desktop_tool(
+        &agent,
+        "chat-fmt",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI, "format": "png" }),
+    )
+    .await
+    .unwrap();
+    assert!(!explicit_png.is_error);
+    assert_eq!(explicit_png.images[0].mime_type, "image/png");
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_act_forgiving_action_aliases_single_action_and_hotkey_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-alias"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-alias",
+        "Alias Session",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-alias",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-alias"],
+    )
+    .await;
+    let approver =
+        spawn_auto_approver(Arc::clone(&core), "chat-alias", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. Batch using forgiving aliases: `type` (alias for `type_text`), `key` string, `keys` array,
+    //    `key` + `modifiers`, `ms` (alias for `durationMs`), and `scroll` omitting `deltaX`.
+    let batch = call_desktop_tool(
+        &agent,
+        "chat-alias",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [
+                { "type": "click", "x": 200.0, "y": 500.0 },
+                { "type": "type", "text": "hello" },
+                { "type": "hotkey", "key": "cmd+b" },
+                { "type": "hotkey", "keys": ["cmd", "shift", "p"] },
+                { "type": "hotkey", "key": "c", "modifiers": ["cmd"] },
+                { "type": "scroll", "x": 200.0, "y": 500.0, "deltaY": -80 },
+                { "type": "wait", "ms": 0 }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!batch.is_error, "{batch:?}");
+
+    // 2. Single `action` field (instead of `actions` array) with `type` + `value` alias.
+    let single = call_desktop_tool(
+        &agent,
+        "chat-alias",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "type", "value": " world" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!single.is_error, "{single:?}");
+
+    let recorded = mock.recorded_actions();
+    assert_eq!(recorded.len(), 7); // wait is handled in controller, 6 + 1 actions reach backend
+    assert!(matches!(recorded[0], DesktopAction::Click { .. }));
+    assert_eq!(
+        recorded[1],
+        DesktopAction::TypeText {
+            text: "hello".into()
+        }
+    );
+    assert_eq!(
+        recorded[2],
+        DesktopAction::Hotkey {
+            spec: HotkeySpec::parse("cmd+b").unwrap()
+        }
+    );
+    assert_eq!(
+        recorded[3],
+        DesktopAction::Hotkey {
+            spec: HotkeySpec::parse("cmd+shift+p").unwrap()
+        }
+    );
+    assert_eq!(
+        recorded[4],
+        DesktopAction::Hotkey {
+            spec: HotkeySpec::parse("cmd+c").unwrap()
+        }
+    );
+    assert_eq!(
+        recorded[5],
+        DesktopAction::Scroll {
+            x: 200.0,
+            y: 500.0,
+            delta_x: 0,
+            delta_y: -80,
+        }
+    );
+    assert_eq!(
+        recorded[6],
+        DesktopAction::TypeText {
+            text: " world".into()
+        }
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn overlay_and_persistent_scstream_lifecycle_on_lock_release_esc_and_fallback_safety() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-life"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-life",
+        "Lifecycle Test",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-life",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-life"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-life", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. Acquiring lock starts HUD + persistent SCStream; pointer/AX actions render virtual cursor overlay.
+    assert!(!mock.is_capture_stream_active());
+    let list = call_desktop_tool(&agent, "chat-life", "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(!list.is_error);
+    assert!(mock.current_hud().is_some());
+    assert!(
+        mock.is_capture_stream_active(),
+        "SCStream should start when lock is acquired"
+    );
+
+    let act = call_desktop_tool(
+        &agent,
+        "chat-life",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!act.is_error, "{act:?}");
+    assert!(mock.is_overlay_visible());
+    assert!(matches!(
+        mock.recorded_overlay_effects().last(),
+        Some(OverlayEffect::Click { .. })
+    ));
+
+    // 2. Physical Esc immediately tears down SCStream, hides virtual cursor overlay, and hides HUD.
+    assert!(mock.trigger_escape());
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(!mock.is_capture_stream_active());
+    assert!(!mock.is_overlay_visible());
+    assert!(mock.current_hud().is_none());
+
+    // 3. Fallback safety: if SCStream fails to start on lock acquire, display/window screenshots
+    //    still succeed cleanly via one-shot SCScreenshotManager fallback.
+    mock.set_stream_start_error(Some(DesktopError::Platform {
+        detail: "SCStream start failed".into(),
+    }));
+    let shot = call_desktop_tool(
+        &agent,
+        "chat-life",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot.is_error, "fallback capture must succeed: {shot:?}");
+    assert!(!mock.is_capture_stream_active());
+    assert_eq!(shot.images.len(), 1);
+
+    // Releasing lock cleanly tears down HUD and overlay even when SCStream was inactive.
+    client.stop_desktop_control(None).await.unwrap();
+    assert!(mock.current_hud().is_none());
+    assert!(!mock.is_overlay_visible());
+
+    approver.abort();
     core.shutdown().await;
 }

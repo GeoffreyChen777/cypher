@@ -35,10 +35,13 @@ fn compile_macos_bridge() {
     for framework in [
         "AppKit",
         "ApplicationServices",
-        "CoreGraphics",
         "CoreFoundation",
+        "CoreGraphics",
+        "CoreMedia",
+        "CoreVideo",
         "Foundation",
         "ImageIO",
+        "QuartzCore",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

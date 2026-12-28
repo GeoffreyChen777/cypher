@@ -20,7 +20,8 @@ use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 use crate::types::{
-    BlockedReason, HitTestResult, HudState, Point, SystemSettingsPane, TccStatus, WindowInfo,
+    BlockedReason, HitTestResult, HudState, OverlayEffect, Point, SystemSettingsPane, TccStatus,
+    WindowInfo,
 };
 
 const CYPHER_DC_OK: i32 = 0;
@@ -189,6 +190,21 @@ unsafe extern "C" {
         detail: *const c_char,
     );
     fn cypher_dc_hud_hide();
+
+    fn cypher_dc_stream_start(
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+    fn cypher_dc_stream_stop();
+
+    fn cypher_dc_overlay_move(x: c_double, y: c_double, duration_ms: u32) -> bool;
+    fn cypher_dc_overlay_set_pos(x: c_double, y: c_double);
+    fn cypher_dc_overlay_click_ripple(x: c_double, y: c_double, clicks: u32);
+    fn cypher_dc_overlay_scroll_pulse(x: c_double, y: c_double, delta_x: i32, delta_y: i32);
+    fn cypher_dc_overlay_highlight_rect(x: c_double, y: c_double, w: c_double, h: c_double);
+    fn cypher_dc_overlay_hide();
 }
 
 struct BackendState {
@@ -511,6 +527,18 @@ impl DesktopBackend for NativeDesktopBackend {
                     ref_id: ref_id.clone(),
                     detail: "AX ref has no native element handle".to_string(),
                 })?;
+                if let Some(bounds) = entry.bounds
+                    && bounds.is_valid()
+                {
+                    unsafe {
+                        cypher_dc_overlay_highlight_rect(
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            bounds.height,
+                        );
+                    }
+                }
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe { cypher_dc_ax_press(entry.generation, token, &mut err_ptr) };
                 map_status(status, err_ptr, Some(ref_id))?;
@@ -529,6 +557,18 @@ impl DesktopBackend for NativeDesktopBackend {
                     CString::new(value.as_str()).map_err(|_| DesktopError::InvalidArgument {
                         detail: "AX value must not contain NUL bytes".to_string(),
                     })?;
+                if let Some(bounds) = entry.bounds
+                    && bounds.is_valid()
+                {
+                    unsafe {
+                        cypher_dc_overlay_highlight_rect(
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            bounds.height,
+                        );
+                    }
+                }
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe {
                     cypher_dc_ax_set_value(entry.generation, token, c_val.as_ptr(), &mut err_ptr)
@@ -543,16 +583,29 @@ impl DesktopBackend for NativeDesktopBackend {
             } => {
                 let hit = self.hit_test(*x, *y, policy)?;
                 enforce_hit_allowed(&hit)?;
+                let animated = unsafe { cypher_dc_overlay_move(*x, *y, 90) };
+                if animated && cancel.wait_timeout(Duration::from_millis(85)) {
+                    return Err(DesktopError::Aborted {
+                        completed_actions: 0,
+                        reason: cancel
+                            .reason()
+                            .unwrap_or_else(|| "cancelled during cursor animation".to_string()),
+                    });
+                }
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe {
                     cypher_dc_mouse_click(*x, *y, button_to_c(*button), *clicks, &mut err_ptr)
                 };
                 map_status(status, err_ptr, None)?;
+                unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
                 hit_test = Some(hit);
             }
             DesktopAction::MoveMouse { x, y } => {
                 let hit = self.hit_test(*x, *y, policy)?;
                 enforce_hit_allowed(&hit)?;
+                unsafe {
+                    let _ = cypher_dc_overlay_move(*x, *y, 100);
+                }
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe { cypher_dc_mouse_move(*x, *y, &mut err_ptr) };
                 map_status(status, err_ptr, None)?;
@@ -570,6 +623,15 @@ impl DesktopBackend for NativeDesktopBackend {
                 enforce_hit_allowed(&start_hit)?;
                 let end_hit = self.hit_test(*to_x, *to_y, policy)?;
                 enforce_hit_allowed(&end_hit)?;
+                let animated = unsafe { cypher_dc_overlay_move(*from_x, *from_y, 80) };
+                if animated && cancel.wait_timeout(Duration::from_millis(75)) {
+                    return Err(DesktopError::Aborted {
+                        completed_actions: 0,
+                        reason: cancel
+                            .reason()
+                            .unwrap_or_else(|| "cancelled during drag setup".to_string()),
+                    });
+                }
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
                 let status = unsafe {
@@ -596,6 +658,7 @@ impl DesktopBackend for NativeDesktopBackend {
             } => {
                 let hit = self.hit_test(*x, *y, policy)?;
                 enforce_hit_allowed(&hit)?;
+                unsafe { cypher_dc_overlay_scroll_pulse(*x, *y, *delta_x, *delta_y) };
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status =
                     unsafe { cypher_dc_mouse_scroll(*x, *y, *delta_x, *delta_y, &mut err_ptr) };
@@ -723,6 +786,73 @@ impl DesktopBackend for NativeDesktopBackend {
 
     fn hide_hud(&self) -> DesktopResult<()> {
         unsafe { cypher_dc_hud_hide() };
+        Ok(())
+    }
+
+    fn show_overlay_effect(&self, effect: &OverlayEffect) -> DesktopResult<()> {
+        match effect {
+            OverlayEffect::CursorMove { x, y } => unsafe {
+                let _ = cypher_dc_overlay_move(*x, *y, 100);
+            },
+            OverlayEffect::Click { x, y, clicks } => unsafe {
+                let _ = cypher_dc_overlay_move(*x, *y, 90);
+                cypher_dc_overlay_click_ripple(*x, *y, (*clicks).max(1));
+            },
+            OverlayEffect::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                duration_ms,
+            } => unsafe {
+                cypher_dc_overlay_set_pos(*from_x, *from_y);
+                let _ = cypher_dc_overlay_move(*to_x, *to_y, (*duration_ms).min(140) as u32);
+            },
+            OverlayEffect::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                unsafe { cypher_dc_overlay_scroll_pulse(*x, *y, *delta_x, *delta_y) };
+            }
+            OverlayEffect::HighlightRect { bounds } => {
+                if bounds.is_valid() {
+                    unsafe {
+                        cypher_dc_overlay_highlight_rect(
+                            bounds.x,
+                            bounds.y,
+                            bounds.width,
+                            bounds.height,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn hide_overlay(&self) -> DesktopResult<()> {
+        unsafe { cypher_dc_overlay_hide() };
+        Ok(())
+    }
+
+    fn start_capture_stream(&self, policy: &AccessPolicy) -> DesktopResult<()> {
+        let blocked = BlockedCList::from_policy(policy);
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_stream_start(
+                policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                &mut err_ptr,
+            )
+        };
+        map_status(status, err_ptr, None)
+    }
+
+    fn stop_capture_stream(&self) -> DesktopResult<()> {
+        unsafe { cypher_dc_stream_stop() };
         Ok(())
     }
 }

@@ -121,10 +121,9 @@ pub struct RunHostContext {
 /// active for a normal interactive session (mirrors `desktop-tools.ts`).
 pub const DESKTOP_CONTROL_PROMPT: &str = "<computer_use>
 Local macOS desktop control is active for this session (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
-- Start by inspecting state: call `desktop_windows` and `desktop_inspect_ui` to discover visible windows and ephemeral AX element refs (`e1..e150`) before resorting to blind coordinate clicks.
-- Prefer semantic AX actions (`ax_press`, `ax_set_value`) over raw pointer coordinates whenever an element has an AX ref; re-inspect if a ref becomes stale after UI changes or focus switches.
-- Use `desktop_screenshot` when visual context is needed, and pass `region` (global logical screen points) to zoom into dense or small UI areas at native Retina clarity before the 1280px cap.
-- Batch related sequential steps in one `desktop_act` call (up to 8 actions per call) when predictable; pass `coordinateSpace: \"image\"` when supplying pixel coordinates read directly from the latest screenshot.
+- Minimize round trips: batch predictable sequential steps into one `desktop_act` call (up to 8 actions per call, e.g. click + type_text + hotkey).
+- `desktop_act` automatically returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) and updates the session coordinate space — do NOT call a redundant `desktop_screenshot` or `desktop_windows` after every action unless you need to switch windows or zoom into a dense `region` (global logical points).
+- Call `desktop_windows` or `desktop_inspect_ui` when you need a `windowId` or ephemeral AX refs (`e1..e150`); prefer semantic AX actions (`ax_press`, `ax_set_value`) when a ref is already known, or click directly using image pixel coordinates from the latest screenshot (`coordinateSpace` defaults to `\"image\"` once a screenshot is active, falling back to `\"screen\"` before any capture).
 - Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>";
 

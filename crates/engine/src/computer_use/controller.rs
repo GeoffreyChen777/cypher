@@ -10,9 +10,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, BatchOutcome, BlockedReason, CancellationToken, DesktopAction,
-    DesktopBackend, DesktopError, EscMonitorGuard, HitTestResult, HudState, Point,
-    ScreenshotCoordinateSpace, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus,
-    UiRefTable, WindowInfo, validate_batch,
+    DesktopBackend, DesktopError, EscMonitorGuard, HitTestResult, HudState, ImageFormat,
+    MAX_SCREENSHOT_DIMENSION, Point, ScreenshotCoordinateSpace, ScreenshotOutput,
+    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
+    WindowInfo, validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
@@ -30,9 +31,9 @@ use crate::util::{lock, now_ms};
 
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
-    COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, WindowsAction, app_approval_question,
-    display_capture_approval_question, parse_act_args, parse_inspect_ui_args,
-    parse_screenshot_args, parse_windows_args,
+    COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, POST_ACTION_JPEG_QUALITY, WindowsAction,
+    app_approval_question, batch_has_mutating_action, display_capture_approval_question,
+    parse_act_args, parse_inspect_ui_args, parse_screenshot_args, parse_windows_args,
 };
 
 /// Default inactivity window before an idle desktop control lock is released.
@@ -206,6 +207,7 @@ struct ActiveDesktopLock {
     cancel: CancellationToken,
     async_cancel: tokio_util::sync::CancellationToken,
     esc_guard: Option<EscMonitorGuard>,
+    stream_active: bool,
     ui_refs: UiRefTable,
     active_window_id: Option<u32>,
     last_screenshot: Option<SessionScreenshotSpace>,
@@ -705,6 +707,7 @@ impl DesktopController {
                     cancel: cancel.clone(),
                     async_cancel: async_cancel.clone(),
                     esc_guard: None,
+                    stream_active: false,
                     ui_refs: UiRefTable::new(),
                     active_window_id: None,
                     last_screenshot: None,
@@ -726,6 +729,11 @@ impl DesktopController {
             // Start physical Esc monitor if Accessibility is granted.
             self.inner
                 .try_attach_esc_monitor(lock_id, chat_id, &backend, &cancel, &async_cancel);
+
+            // Start lightweight persistent SCStream frame cache (and native macOS Screen
+            // Recording menu-bar indicator) if Screen Recording is granted.
+            self.inner
+                .try_start_capture_stream(lock_id, chat_id, &backend, &policy);
 
             // Spawn the 60s idle expiry watchdog on the active Tokio runtime.
             self.inner.spawn_idle_watchdog(lock_id);
@@ -778,8 +786,14 @@ impl DesktopController {
                 let parsed = parse_inspect_ui_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
                 let guard = self.acquire_guard(chat_id)?;
-                self.run_inspect_ui(&guard, parsed.window_id, parsed.options, tool_call_id)
-                    .await
+                self.run_inspect_ui(
+                    &guard,
+                    parsed.window_id,
+                    parsed.options,
+                    parsed.verbose,
+                    tool_call_id,
+                )
+                .await
             }
             "desktop_screenshot" => {
                 let request = parse_screenshot_args(args)
@@ -888,6 +902,7 @@ impl DesktopController {
         guard: &DesktopGuard,
         requested_window_id: Option<u32>,
         options: cypher_desktop_control::AxInspectOptions,
+        verbose: bool,
         tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         guard.ensure_not_cancelled()?;
@@ -977,25 +992,38 @@ impl DesktopController {
             }
         }
 
-        let payload = serde_json::json!({
-            "generation": snapshot.generation,
-            "pid": snapshot.pid,
-            "windowId": snapshot.window_id,
-            "bundleId": snapshot.bundle_id,
-            "appName": snapshot.app_name,
-            "nodeCount": snapshot.node_count,
-            "refCount": snapshot.ref_count,
-            "truncated": snapshot.truncated,
-            "outline": snapshot.format_compact(),
-            "tree": snapshot.root,
-        });
+        let payload = if verbose {
+            serde_json::json!({
+                "generation": snapshot.generation,
+                "pid": snapshot.pid,
+                "windowId": snapshot.window_id,
+                "bundleId": snapshot.bundle_id,
+                "appName": snapshot.app_name,
+                "nodeCount": snapshot.node_count,
+                "refCount": snapshot.ref_count,
+                "truncated": snapshot.truncated,
+                "outline": snapshot.format_compact(),
+                "tree": snapshot.root,
+            })
+        } else {
+            serde_json::json!({
+                "generation": snapshot.generation,
+                "windowId": snapshot.window_id,
+                "bundleId": snapshot.bundle_id,
+                "appName": snapshot.app_name,
+                "nodeCount": snapshot.node_count,
+                "refCount": snapshot.ref_count,
+                "truncated": snapshot.truncated,
+                "outline": snapshot.format_compact(),
+            })
+        };
         Ok(DesktopToolReply::ok(payload.to_string()))
     }
 
     async fn run_screenshot(
         &self,
         guard: &DesktopGuard,
-        request: cypher_desktop_control::ScreenshotRequest,
+        request: ScreenshotRequest,
         tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         guard.ensure_not_cancelled()?;
@@ -1027,6 +1055,9 @@ impl DesktopController {
         }
         guard.ensure_not_cancelled()?;
 
+        // Lazily start persistent SCStream if Screen Recording was granted after lock acquire.
+        self.inner.ensure_capture_stream_started(guard);
+
         let backend = Arc::clone(guard.backend());
         let policy = guard.policy().clone();
         let req_clone = request.clone();
@@ -1038,7 +1069,19 @@ impl DesktopController {
                 })?
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
 
-        // Store screenshot coordinate space and allocate local-only scratch path.
+        let (metadata, encoded, mime_type) = self.persist_screenshot_output(guard, &output)?;
+        Ok(DesktopToolReply::with_image(
+            metadata.to_string(),
+            encoded,
+            mime_type,
+        ))
+    }
+
+    fn persist_screenshot_output(
+        &self,
+        guard: &DesktopGuard,
+        output: &ScreenshotOutput,
+    ) -> Result<(Value, String, String), DesktopToolError> {
         let (scratch_dir, file_name) = {
             let mut slot = lock(&self.inner.lock_state);
             let Some(active) = slot.as_mut().filter(|a| a.lock_id == guard.lock_id()) else {
@@ -1082,12 +1125,7 @@ impl DesktopController {
             "excludedWindowCount": output.excluded_window_count,
             "coordinateSpace": output.coordinate_space,
         });
-
-        Ok(DesktopToolReply::with_image(
-            metadata.to_string(),
-            encoded,
-            mime_type,
-        ))
+        Ok((metadata, encoded, mime_type))
     }
 
     async fn run_act(
@@ -1105,6 +1143,10 @@ impl DesktopController {
 
         // Validate the entire batch upfront before running any action.
         validate_batch(&actions).map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let should_screenshot_after = parsed
+            .screenshot_after
+            .unwrap_or_else(|| batch_has_mutating_action(&actions));
+        let settle_ms = parsed.settle_ms;
 
         // Pre-flight defense-in-depth policy & per-session app approval checks for all actions.
         self.preflight_actions(
@@ -1200,8 +1242,9 @@ impl DesktopController {
         .map_err(|err| DesktopToolError::ToolFailed(format!("desktop_act task failed: {err}")))?
         .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
 
-        let payload = serde_json::to_string(&outcome)
-            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        // Check cancellation right after the batch finishes so physical Esc / StopDesktopControl
+        // fired as the last action completed aborts cleanly instead of skipping post-action settle.
+        guard.ensure_not_cancelled()?;
 
         // If a focus-changing pointer action targeted a different window than the
         // currently tracked active window, invalidate cached AX refs and screenshot
@@ -1213,6 +1256,11 @@ impl DesktopController {
                 None
             }
         });
+        let last_pointer_window = outcome
+            .completed
+            .iter()
+            .rev()
+            .find_map(|step| step.hit_test.as_ref().and_then(|hit| hit.window_id));
         if let Some(target_window_id) = clicked_window {
             self.inner.on_window_targeted_by_act(
                 guard.lock_id(),
@@ -1221,7 +1269,182 @@ impl DesktopController {
             );
         }
 
+        if should_screenshot_after
+            && let Some(target) = self
+                .resolve_post_action_screenshot_target(guard, last_pointer_window)
+                .await?
+        {
+            if settle_ms > 0 {
+                tokio::select! {
+                    biased;
+                    _ = guard.async_cancel_token().cancelled() => {
+                        return Err(DesktopToolError::ToolFailed(
+                            "Desktop control aborted before post-action screenshot.".into(),
+                        ));
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
+                }
+            }
+            guard.ensure_not_cancelled()?;
+
+            self.inner.ensure_capture_stream_started(guard);
+            let req = ScreenshotRequest {
+                target,
+                region: None,
+                max_dimension: MAX_SCREENSHOT_DIMENSION,
+                format: ImageFormat::Jpeg {
+                    quality: POST_ACTION_JPEG_QUALITY,
+                },
+                include_cursor: false,
+            };
+            let backend = Arc::clone(guard.backend());
+            let policy = guard.policy().clone();
+            let capture_res =
+                tokio::task::spawn_blocking(move || backend.capture_screenshot(&req, &policy))
+                    .await
+                    .map_err(|err| {
+                        DesktopToolError::ToolFailed(format!(
+                            "post-action screenshot task failed: {err}"
+                        ))
+                    })?;
+
+            // If the targeted window closed during the action and display capture is already
+            // approved for this session, fall back once to the main display.
+            let capture_res = match capture_res {
+                Err(DesktopError::NotFound { .. })
+                    if matches!(target, ScreenshotTarget::Window { .. })
+                        && self
+                            .inner
+                            .is_approved(guard.chat_id(), &ApprovalKey::DisplayCapture) =>
+                {
+                    let fallback_req = ScreenshotRequest {
+                        target: ScreenshotTarget::Display { display_id: None },
+                        region: None,
+                        max_dimension: MAX_SCREENSHOT_DIMENSION,
+                        format: ImageFormat::Jpeg {
+                            quality: POST_ACTION_JPEG_QUALITY,
+                        },
+                        include_cursor: false,
+                    };
+                    let backend = Arc::clone(guard.backend());
+                    let policy = guard.policy().clone();
+                    tokio::task::spawn_blocking(move || {
+                        backend.capture_screenshot(&fallback_req, &policy)
+                    })
+                    .await
+                    .map_err(|err| {
+                        DesktopToolError::ToolFailed(format!(
+                            "post-action fallback screenshot task failed: {err}"
+                        ))
+                    })?
+                }
+                other => other,
+            };
+
+            guard.ensure_not_cancelled()?;
+            match capture_res {
+                Ok(output) => {
+                    let (shot_meta, encoded, mime_type) =
+                        self.persist_screenshot_output(guard, &output)?;
+                    let payload = serde_json::json!({
+                        "completed": outcome.completed,
+                        "screenshot": shot_meta,
+                    });
+                    return Ok(DesktopToolReply::with_image(
+                        payload.to_string(),
+                        encoded,
+                        mime_type,
+                    ));
+                }
+                Err(DesktopError::Aborted { reason, .. }) => {
+                    return Err(DesktopToolError::ToolFailed(format!(
+                        "Desktop control aborted: {reason}"
+                    )));
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        error = %err,
+                        "post-action screenshot skipped"
+                    );
+                }
+            }
+        }
+
+        let payload = serde_json::to_string(&outcome)
+            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
         Ok(DesktopToolReply::ok(payload))
+    }
+
+    async fn resolve_post_action_screenshot_target(
+        &self,
+        guard: &DesktopGuard,
+        last_pointer_window: Option<u32>,
+    ) -> Result<Option<ScreenshotTarget>, DesktopToolError> {
+        let (active_window_id, last_screenshot) = {
+            let slot = lock(&self.inner.lock_state);
+            match slot.as_ref().filter(|a| a.lock_id == guard.lock_id()) {
+                Some(active) => (active.active_window_id, active.last_screenshot),
+                None => return Ok(None),
+            }
+        };
+
+        let listed = self.list_windows_filtered(guard).await?;
+        let is_window_approved = |win: &WindowInfo| -> bool {
+            guard.policy().check_window(win).is_ok()
+                && self.inner.is_approved(
+                    guard.chat_id(),
+                    &ApprovalKey::for_window(win.pid, &win.app_name, win.bundle_id.as_deref()),
+                )
+        };
+
+        // Prefer the window touched by this batch, then the tracked active window, then
+        // the last screenshot's window — only when still eligible and already approved.
+        for candidate_id in [
+            last_pointer_window,
+            active_window_id,
+            last_screenshot.and_then(|s| s.window_id),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(win) = listed.iter().find(|w| w.window_id == candidate_id)
+                && is_window_approved(win)
+            {
+                return Ok(Some(ScreenshotTarget::Window {
+                    window_id: candidate_id,
+                }));
+            }
+        }
+
+        // Fall back to the last display screenshot target if display capture is approved.
+        let display_approved = self
+            .inner
+            .is_approved(guard.chat_id(), &ApprovalKey::DisplayCapture);
+        if let Some(last) = last_screenshot
+            && last.window_id.is_none()
+            && display_approved
+        {
+            return Ok(Some(ScreenshotTarget::Display {
+                display_id: Some(last.display_id),
+            }));
+        }
+
+        // Otherwise, if the frontmost focused window is already approved, capture it.
+        if let Some(focused) = listed
+            .iter()
+            .find(|w| w.is_focused && is_window_approved(w))
+        {
+            return Ok(Some(ScreenshotTarget::Window {
+                window_id: focused.window_id,
+            }));
+        }
+
+        if display_approved {
+            return Ok(Some(ScreenshotTarget::Display { display_id: None }));
+        }
+
+        Ok(None)
     }
 
     fn resolve_action_coordinates(
@@ -1230,17 +1453,24 @@ impl DesktopController {
         actions: Vec<DesktopAction>,
         mode: CoordinateSpaceMode,
     ) -> Result<Vec<DesktopAction>, DesktopToolError> {
-        if mode == CoordinateSpaceMode::Screen {
-            return Ok(actions);
-        }
-        let space = self
-            .active_coordinate_space(guard.chat_id())
-            .ok_or_else(|| {
-                DesktopToolError::ToolFailed(
-                    "no active screenshot coordinate space for this session (capture a fresh desktop_screenshot first)".into(),
-                )
-            })?
-            .coordinate_space;
+        let space = match mode {
+            CoordinateSpaceMode::Screen => return Ok(actions),
+            CoordinateSpaceMode::Image => {
+                self.active_coordinate_space(guard.chat_id())
+                    .ok_or_else(|| {
+                        DesktopToolError::ToolFailed(
+                            "no active screenshot coordinate space for this session (capture a fresh desktop_screenshot first)".into(),
+                        )
+                    })?
+                    .coordinate_space
+            }
+            CoordinateSpaceMode::Auto => {
+                let Some(active) = self.active_coordinate_space(guard.chat_id()) else {
+                    return Ok(actions);
+                };
+                active.coordinate_space
+            }
+        };
 
         let map_pt = |x: f64, y: f64| -> Result<Point, DesktopToolError> {
             if !x.is_finite() || !y.is_finite() {
@@ -1799,6 +2029,58 @@ impl DesktopInner {
         }
     }
 
+    fn try_start_capture_stream(
+        &self,
+        lock_id: u64,
+        chat_id: &str,
+        backend: &Arc<dyn DesktopBackend>,
+        policy: &AccessPolicy,
+    ) {
+        match backend.start_capture_stream(policy) {
+            Ok(()) => {
+                let mut slot = lock(&self.lock_state);
+                if let Some(active) = slot.as_mut()
+                    && active.lock_id == lock_id
+                {
+                    active.stream_active = true;
+                } else {
+                    drop(slot);
+                    let _ = backend.stop_capture_stream();
+                }
+            }
+            Err(DesktopError::PermissionDenied {
+                permission: TccPermission::ScreenRecording,
+                ..
+            })
+            | Err(DesktopError::Unsupported { .. }) => {
+                // Non-fatal: callers cleanly fall back to one-shot SCScreenshotManager.
+            }
+            Err(err) => {
+                tracing::debug!(
+                    chat = %chat_id,
+                    error = %err,
+                    "persistent SCStream failed to start; falling back to SCScreenshotManager"
+                );
+            }
+        }
+    }
+
+    fn ensure_capture_stream_started(&self, guard: &DesktopGuard) {
+        let already_active = lock(&self.lock_state)
+            .as_ref()
+            .filter(|a| a.lock_id == guard.lock_id())
+            .is_some_and(|a| a.stream_active);
+        if already_active {
+            return;
+        }
+        self.try_start_capture_stream(
+            guard.lock_id(),
+            guard.chat_id(),
+            guard.backend(),
+            guard.policy(),
+        );
+    }
+
     fn ensure_esc_monitor_for_accessibility(
         self: &Arc<Self>,
         guard: &DesktopGuard,
@@ -1998,6 +2280,12 @@ fn teardown_lock(mut active: ActiveDesktopLock, reason: ReleaseReason, from_esca
     active.ui_refs.invalidate();
     active.last_screenshot = None;
     active.backend.invalidate_refs();
+    if let Err(err) = active.backend.stop_capture_stream() {
+        tracing::debug!(error = %err, "persistent SCStream stop failed on lock release");
+    }
+    if let Err(err) = active.backend.hide_overlay() {
+        tracing::debug!(error = %err, "desktop virtual cursor overlay hide failed on lock release");
+    }
     if let Err(err) = active.backend.hide_hud() {
         tracing::debug!(error = %err, "desktop HUD hide failed on lock release");
     }

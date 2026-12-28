@@ -23,10 +23,9 @@ const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
 
 export const DESKTOP_CONTROL_PROMPT = `<computer_use>
 Local macOS desktop control is active for this session (\`desktop_windows\`, \`desktop_inspect_ui\`, \`desktop_screenshot\`, \`desktop_act\`).
-- Start by inspecting state: call \`desktop_windows\` and \`desktop_inspect_ui\` to discover visible windows and ephemeral AX element refs (\`e1..e150\`) before resorting to blind coordinate clicks.
-- Prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) over raw pointer coordinates whenever an element has an AX ref; re-inspect if a ref becomes stale after UI changes or focus switches.
-- Use \`desktop_screenshot\` when visual context is needed, and pass \`region\` (global logical screen points) to zoom into dense or small UI areas at native Retina clarity before the 1280px cap.
-- Batch related sequential steps in one \`desktop_act\` call (up to 8 actions per call) when predictable; pass \`coordinateSpace: "image"\` when supplying pixel coordinates read directly from the latest screenshot.
+- Minimize round trips: batch predictable sequential steps into one \`desktop_act\` call (up to 8 actions per call, e.g. click + type_text + hotkey).
+- \`desktop_act\` automatically returns a compact post-action JPEG screenshot (\`screenshotAfter: true\` by default) and updates the session coordinate space — do NOT call a redundant \`desktop_screenshot\` or \`desktop_windows\` after every action unless you need to switch windows or zoom into a dense \`region\` (global logical points).
+- Call \`desktop_windows\` or \`desktop_inspect_ui\` when you need a \`windowId\` or ephemeral AX refs (\`e1..e150\`); prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) when a ref is already known, or click directly using image pixel coordinates from the latest screenshot (\`coordinateSpace\` defaults to \`"image"\` once a screenshot is active, falling back to \`"screen"\` before any capture).
 - Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
 
@@ -163,78 +162,75 @@ const MouseButtonSchema = Type.Union([Type.Literal("left"), Type.Literal("right"
   description: 'Mouse button: "left" (default), "right", or "middle"',
 });
 
-const DesktopActionSchema = Type.Union(
+const ActionTypeSchema = Type.Union(
   [
-    Type.Object({
-      type: Type.Literal("ax_press"),
-      refId: Type.String({
+    Type.Literal("ax_press"),
+    Type.Literal("ax_set_value"),
+    Type.Literal("click"),
+    Type.Literal("move_mouse"),
+    Type.Literal("drag"),
+    Type.Literal("scroll"),
+    Type.Literal("type_text"),
+    Type.Literal("hotkey"),
+    Type.Literal("wait"),
+  ],
+  {
+    description:
+      'Action type: "ax_press" | "ax_set_value" | "click" | "move_mouse" | "drag" | "scroll" | "type_text" | "hotkey" | "wait"',
+  },
+);
+
+const DesktopActionSchema = Type.Object(
+  {
+    type: ActionTypeSchema,
+    refId: Type.Optional(
+      Type.String({
         minLength: 1,
-        description: 'Ephemeral AX element ref from desktop_inspect_ui (e.g. "e1")',
+        description: 'Ephemeral AX element ref from desktop_inspect_ui (e.g. "e1"), for ax_press / ax_set_value',
       }),
-    }),
-    Type.Object({
-      type: Type.Literal("ax_set_value"),
-      refId: Type.String({
+    ),
+    value: Type.Optional(Type.String({ description: "Text value to set on the AX element, for ax_set_value" })),
+    x: Type.Optional(
+      Type.Number({
+        description:
+          "Target X coordinate (image pixels when a screenshot is active or coordinateSpace='image', else global logical points), for click / move_mouse / scroll",
+      }),
+    ),
+    y: Type.Optional(
+      Type.Number({
+        description:
+          "Target Y coordinate (image pixels when a screenshot is active or coordinateSpace='image', else global logical points), for click / move_mouse / scroll",
+      }),
+    ),
+    button: Type.Optional(MouseButtonSchema),
+    clicks: Type.Optional(
+      Type.Integer({ minimum: 1, maximum: 3, description: "Click count 1..3 (default 1), for click" }),
+    ),
+    fromX: Type.Optional(Type.Number({ description: "Start X coordinate, for drag" })),
+    fromY: Type.Optional(Type.Number({ description: "Start Y coordinate, for drag" })),
+    toX: Type.Optional(Type.Number({ description: "End X coordinate, for drag" })),
+    toY: Type.Optional(Type.Number({ description: "End Y coordinate, for drag" })),
+    deltaX: Type.Optional(Type.Integer({ description: "Horizontal scroll delta (default 0), for scroll" })),
+    deltaY: Type.Optional(Type.Integer({ description: "Vertical scroll delta (default 0), for scroll" })),
+    text: Type.Optional(Type.String({ description: "Unicode text to type into the focused app, for type_text" })),
+    spec: Type.Optional(
+      Type.String({
         minLength: 1,
-        description: 'Ephemeral AX element ref from desktop_inspect_ui (e.g. "e2")',
+        description: 'Modifier + key chord (e.g. "cmd+shift+p", "cmd+b", "return", "escape"), for hotkey',
       }),
-      value: Type.String({ description: "Text value to set on the AX element" }),
-    }),
-    Type.Object({
-      type: Type.Literal("click"),
-      x: Type.Number({
-        description: 'Target X coordinate (global logical points, or screenshot pixels when coordinateSpace is "image")',
-      }),
-      y: Type.Number({
-        description: 'Target Y coordinate (global logical points, or screenshot pixels when coordinateSpace is "image")',
-      }),
-      button: Type.Optional(MouseButtonSchema),
-      clicks: Type.Optional(Type.Integer({ minimum: 1, maximum: 3, description: "Click count 1..3 (default 1)" })),
-    }),
-    Type.Object({
-      type: Type.Literal("move_mouse"),
-      x: Type.Number({ description: "Target X coordinate" }),
-      y: Type.Number({ description: "Target Y coordinate" }),
-    }),
-    Type.Object({
-      type: Type.Literal("drag"),
-      fromX: Type.Number({ description: "Start X coordinate" }),
-      fromY: Type.Number({ description: "Start Y coordinate" }),
-      toX: Type.Number({ description: "End X coordinate" }),
-      toY: Type.Number({ description: "End Y coordinate" }),
-      button: Type.Optional(MouseButtonSchema),
-      durationMs: Type.Optional(
-        Type.Integer({ minimum: 0, maximum: 5000, description: "Drag duration in ms (default 250, max 5000)" }),
-      ),
-    }),
-    Type.Object({
-      type: Type.Literal("scroll"),
-      x: Type.Number({ description: "Cursor X coordinate for the scroll event" }),
-      y: Type.Number({ description: "Cursor Y coordinate for the scroll event" }),
-      deltaX: Type.Integer({ description: "Horizontal scroll delta" }),
-      deltaY: Type.Integer({ description: "Vertical scroll delta" }),
-    }),
-    Type.Object({
-      type: Type.Literal("type_text"),
-      text: Type.String({ description: "Unicode text to type into the focused app" }),
-    }),
-    Type.Object({
-      type: Type.Literal("hotkey"),
-      spec: Type.String({
-        minLength: 1,
-        description: 'Modifier + key chord (e.g. "cmd+shift+p", "ctrl+c", "opt+left", "return", "escape")',
-      }),
-    }),
-    Type.Object({
-      type: Type.Literal("wait"),
-      durationMs: Type.Integer({
+    ),
+    durationMs: Type.Optional(
+      Type.Integer({
         minimum: 0,
         maximum: 5000,
-        description: "Cancellable wait duration in ms (max 5000; physical Esc cancels immediately)",
+        description: "Duration in ms (max 5000; cancellable by Esc), for wait or drag (drag default 250)",
       }),
-    }),
-  ],
-  { description: "One desktop action to execute" },
+    ),
+  },
+  {
+    description: "One desktop action to execute (supply the fields required by `type`)",
+    additionalProperties: true,
+  },
 );
 
 const TOOLS = [
@@ -265,10 +261,10 @@ const TOOLS = [
     label: "Inspect UI",
     exposure: "model-only" as const,
     description:
-      "Read a bounded macOS Accessibility (AX) tree for a window (defaulting to the frontmost eligible window) and assign compact ephemeral element refs (e1..e150) plus a generation number for semantic desktop_act actions. Secure password fields are always redacted. Requires per-session app approval.",
-    promptSnippet: "Inspect a window's bounded Accessibility tree and obtain ephemeral AX refs (e1..e150)",
+      "Read a bounded macOS Accessibility (AX) tree for a window (defaulting to the frontmost eligible window) and return a compact readable outline with ephemeral element refs (e1..e150) plus a generation number for semantic desktop_act actions. Pass verbose=true only if full structured node JSON is needed. Secure password fields are always redacted. Requires per-session app approval.",
+    promptSnippet: "Inspect a window's compact Accessibility outline and obtain ephemeral AX refs (e1..e150)",
     promptGuidelines: [
-      "Prefer desktop_windows + desktop_inspect_ui before blind coordinate clicks.",
+      "Prefer desktop_inspect_ui when you need semantic AX refs (e1..e150); default output is already compact.",
       "Use returned e1..e150 refs with ax_press / ax_set_value; re-inspect if a ref goes stale after UI changes, focus switches, or Esc abort.",
     ],
     parameters: Type.Object({
@@ -290,6 +286,11 @@ const TOOLS = [
       includeNonInteractive: Type.Optional(
         Type.Boolean({ description: "Include labeled non-interactive text/container nodes (default true)" }),
       ),
+      verbose: Type.Optional(
+        Type.Boolean({
+          description: "Include full structured AX node tree JSON in addition to compact outline (default false)",
+        }),
+      ),
     }),
   },
   {
@@ -297,11 +298,11 @@ const TOOLS = [
     label: "Desktop screenshot",
     exposure: "model-only" as const,
     description:
-      "Capture a redacted macOS screenshot of a single window (windowId) or display (displayId, or main display when both omitted) via ScreenCaptureKit, downscaled to <= 1280px with exact coordinateSpace metadata. Pass region (global logical screen points) to zoom into dense UI at native Retina resolution before the 1280px cap. Cypher and sensitive apps are excluded; images stay local-only. Requires per-session app or display approval.",
+      'Capture a redacted macOS screenshot of a single window (windowId) or display (displayId, or main display when both omitted) via ScreenCaptureKit, downscaled to <= 1280px with exact coordinateSpace metadata. Defaults to compact JPEG (quality 0.78) for full captures and lossless PNG for zoomed `region` captures. Note that `desktop_act` already captures a post-action screenshot by default, so call `desktop_screenshot` only for initial observation, window switches, or zoomed `region` views. Cypher and sensitive apps are excluded; images stay local-only. Requires per-session app or display approval.',
     promptSnippet: "Capture a local-only redacted window or display screenshot (supports logical region zoom)",
     promptGuidelines: [
-      "Use region (x, y, width, height in global logical screen points) to zoom in on dense or small UI elements at native Retina clarity.",
-      'Returned coordinateSpace maps screenshot pixels to logical screen points (or pass coordinateSpace: "image" to desktop_act).',
+      "Use region (x, y, width, height in global logical screen points) to zoom in on dense or small UI elements at native Retina clarity (defaults to lossless PNG).",
+      "After capturing a screenshot, desktop_act defaults coordinateSpace to \"image\" automatically so you can pass image pixel coordinates directly.",
     ],
     parameters: Type.Object({
       windowId: Type.Optional(
@@ -332,11 +333,12 @@ const TOOLS = [
       ),
       format: Type.Optional(
         Type.Union([Type.Literal("png"), Type.Literal("jpeg")], {
-          description: 'Image format: "png" (default) or "jpeg"',
+          description:
+            'Image format: defaults to "jpeg" (quality 0.78) for full window/display captures, or "png" when region zoom is requested',
         }),
       ),
       jpegQuality: Type.Optional(
-        Type.Number({ minimum: 0, maximum: 1, description: 'JPEG quality 0.0..1.0 when format is "jpeg" (default 0.85)' }),
+        Type.Number({ minimum: 0.05, maximum: 1, description: 'JPEG quality 0.05..1.0 when format is "jpeg" (default 0.78)' }),
       ),
       includeCursor: Type.Optional(
         Type.Boolean({ description: "Include the mouse cursor in the capture (default false)" }),
@@ -348,11 +350,12 @@ const TOOLS = [
     label: "Desktop action",
     exposure: "model-only" as const,
     description:
-      "Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and cancellable `wait` (<= 5000ms). Validates the full batch upfront and stops immediately on error, blocked target, or physical Esc abort. Blocked in read-only mode; requires per-session app approval.",
-    promptSnippet: "Run 1..8 sequential desktop actions (AX press/set_value, click/drag/scroll, type_text/hotkey, wait)",
+      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and cancellable `wait` (<= 5000ms). Validates the full batch upfront, stops immediately on error/blocked target/Esc, and automatically captures & returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) while updating the session coordinate space. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
+    promptSnippet:
+      "Run 1..8 sequential desktop actions (AX, pointer, keyboard, wait) and automatically return a post-action screenshot",
     promptGuidelines: [
-      "Prefer ax_press and ax_set_value using refs from desktop_inspect_ui over raw coordinate clicks whenever possible.",
-      "Batch related sequential steps into a single actions array (up to 8 actions) when the sequence is predictable.",
+      "Batch related sequential steps into a single actions array (up to 8 actions) and rely on the automatic post-action screenshot instead of calling desktop_screenshot separately.",
+      'When coordinateSpace is omitted, pointer coordinates default to "image" whenever a screenshot is active in the session (or pass "screen" explicitly for global logical points).',
       "Respect physical Esc aborts: if a call returns an Esc/abort error, stop immediately and check with the user before taking further desktop actions.",
     ],
     parameters: Type.Object({
@@ -367,13 +370,27 @@ const TOOLS = [
       coordinateSpace: Type.Optional(
         Type.Union([Type.Literal("screen"), Type.Literal("image")], {
           description:
-            'Coordinate space for pointer actions: "screen" (global logical screen points, default) or "image" (pixels in the latest desktop_screenshot)',
+            'Coordinate space for pointer actions: defaults to "image" (pixels in the latest screenshot) when a screenshot is active in this session, or "screen" (global logical points) before any screenshot has been captured',
         }),
       ),
       expectedGeneration: Type.Optional(
         Type.Integer({
           minimum: 0,
           description: "Optional AX snapshot generation from desktop_inspect_ui to guard against stale refs",
+        }),
+      ),
+      screenshotAfter: Type.Optional(
+        Type.Boolean({
+          description:
+            "Capture and return a compact post-action JPEG screenshot after the batch succeeds (default true for mutating batches; set false to skip)",
+        }),
+      ),
+      settleMs: Type.Optional(
+        Type.Integer({
+          minimum: 0,
+          maximum: 2000,
+          description:
+            "Wait time in ms before capturing the post-action screenshot (default 200, max 2000; cancellable by Esc)",
         }),
       ),
     }),

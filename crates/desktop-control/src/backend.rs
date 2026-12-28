@@ -8,7 +8,9 @@ use crate::error::DesktopResult;
 use crate::esc::EscMonitorGuard;
 use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
-use crate::types::{HitTestResult, HudState, SystemSettingsPane, TccStatus, WindowInfo};
+use crate::types::{
+    HitTestResult, HudState, OverlayEffect, SystemSettingsPane, TccStatus, WindowInfo,
+};
 
 /// Platform backend implementing macOS Computer Use primitives (or a mock / stub).
 pub trait DesktopBackend: Send + Sync {
@@ -60,9 +62,26 @@ pub trait DesktopBackend: Send + Sync {
         on_escape: Arc<dyn Fn() + Send + Sync>,
     ) -> DesktopResult<EscMonitorGuard>;
 
-    /// Display or update the click-through HUD overlay (`NSWindowSharingNone`).
+    /// Display or update the click-through HUD overlay (visible over Screen Sharing,
+    /// excluded from Cypher's own screenshots via `SCContentFilter` PID filtering).
     fn show_hud(&self, state: &HudState) -> DesktopResult<()>;
 
     /// Hide the click-through HUD overlay.
     fn hide_hud(&self) -> DesktopResult<()>;
+
+    /// Render visual feedback in the click-through virtual cursor / action overlay.
+    fn show_overlay_effect(&self, effect: &OverlayEffect) -> DesktopResult<()>;
+
+    /// Hide and clear the click-through virtual cursor / action overlay immediately.
+    fn hide_overlay(&self) -> DesktopResult<()>;
+
+    /// Start a lightweight persistent `SCStream` frame cache while a desktop lock is held.
+    ///
+    /// Keeps macOS's native Screen Recording menu-bar indicator visible and caches recent
+    /// display frames for fast redacted display capture. Callers treat `Unsupported` or
+    /// `PermissionDenied(ScreenRecording)` as non-fatal and fall back to one-shot capture.
+    fn start_capture_stream(&self, policy: &AccessPolicy) -> DesktopResult<()>;
+
+    /// Stop and tear down the persistent `SCStream` frame cache immediately.
+    fn stop_capture_stream(&self) -> DesktopResult<()>;
 }

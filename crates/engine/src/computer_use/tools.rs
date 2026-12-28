@@ -17,6 +17,13 @@ pub const COMPUTER_USE_APPROVE_OPTION: &str = "Allow for this session";
 /// Denial button label for per-session Computer Use approval.
 pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
 
+/// Default settle delay (ms) before capturing an automatic post-action screenshot.
+pub(crate) const DEFAULT_POST_ACTION_SETTLE_MS: u64 = 200;
+/// Maximum allowed settle delay (ms) before a post-action screenshot.
+pub(crate) const MAX_POST_ACTION_SETTLE_MS: u64 = 2_000;
+/// Default JPEG quality for automatic post-action screenshots in `desktop_act`.
+pub(crate) const POST_ACTION_JPEG_QUALITY: f32 = 0.75;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WindowsAction {
     List,
@@ -63,6 +70,7 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
 pub(crate) struct InspectUiArgs {
     pub window_id: Option<u32>,
     pub options: AxInspectOptions,
+    pub verbose: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -78,6 +86,8 @@ struct RawInspectUiArgs {
     max_refs: Option<usize>,
     #[serde(default, alias = "include_non_interactive")]
     include_non_interactive: Option<bool>,
+    #[serde(default)]
+    verbose: bool,
 }
 
 pub(crate) fn parse_inspect_ui_args(args: Value) -> Result<InspectUiArgs, DesktopError> {
@@ -95,6 +105,7 @@ pub(crate) fn parse_inspect_ui_args(args: Value) -> Result<InspectUiArgs, Deskto
     Ok(InspectUiArgs {
         window_id: raw.window_id,
         options,
+        verbose: raw.verbose,
     })
 }
 
@@ -140,11 +151,22 @@ pub(crate) fn parse_screenshot_args(args: Value) -> Result<ScreenshotRequest, De
             display_id: raw.display_id,
         },
     };
+    let default_format = || {
+        if raw.region.is_some() {
+            // Preserve crisp lossless PNG by default for zoomed sub-region captures.
+            ImageFormat::Png
+        } else {
+            ImageFormat::Jpeg {
+                quality: raw.jpeg_quality.unwrap_or(DEFAULT_JPEG_QUALITY),
+            }
+        }
+    };
     let format = match raw.format {
-        None => ImageFormat::Png,
+        None => default_format(),
         Some(RawImageFormat::Tagged(fmt)) => fmt,
         Some(RawImageFormat::String(name)) => match name.trim().to_ascii_lowercase().as_str() {
-            "" | "png" => ImageFormat::Png,
+            "" => default_format(),
+            "png" => ImageFormat::Png,
             "jpg" | "jpeg" => ImageFormat::Jpeg {
                 quality: raw.jpeg_quality.unwrap_or(DEFAULT_JPEG_QUALITY),
             },
@@ -170,7 +192,10 @@ pub(crate) fn parse_screenshot_args(args: Value) -> Result<ScreenshotRequest, De
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum CoordinateSpaceMode {
+    /// Omitted by caller: use `"image"` when `last_screenshot` is active in the session,
+    /// falling back to `"screen"` before any screenshot has been taken.
     #[default]
+    Auto,
     Screen,
     Image,
 }
@@ -180,6 +205,8 @@ pub(crate) struct ActArgs {
     pub actions: Vec<DesktopAction>,
     pub coordinate_space: CoordinateSpaceMode,
     pub expected_generation: Option<u64>,
+    pub screenshot_after: Option<bool>,
+    pub settle_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,12 +220,17 @@ struct RawActArgs {
     coordinate_space: Option<String>,
     #[serde(default, alias = "expected_generation")]
     expected_generation: Option<u64>,
+    #[serde(default, alias = "screenshot_after")]
+    screenshot_after: Option<bool>,
+    #[serde(default, alias = "settle_ms")]
+    settle_ms: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum RawHotkeySpec {
     String(String),
+    List(Vec<String>),
     Struct(HotkeySpec),
 }
 
@@ -206,11 +238,11 @@ enum RawHotkeySpec {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum RawDesktopAction {
     AxPress {
-        #[serde(alias = "refId")]
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
     },
     AxSetValue {
-        #[serde(alias = "refId")]
+        #[serde(alias = "refId", alias = "ref")]
         ref_id: String,
         value: String,
     },
@@ -237,26 +269,30 @@ enum RawDesktopAction {
         to_y: f64,
         #[serde(default)]
         button: MouseButton,
-        #[serde(default = "default_drag_ms", alias = "durationMs")]
+        #[serde(default = "default_drag_ms", alias = "durationMs", alias = "ms")]
         duration_ms: u64,
     },
     Scroll {
         x: f64,
         y: f64,
-        #[serde(alias = "deltaX")]
+        #[serde(default, alias = "deltaX")]
         delta_x: i32,
-        #[serde(alias = "deltaY")]
+        #[serde(default, alias = "deltaY")]
         delta_y: i32,
     },
+    #[serde(alias = "type")]
     TypeText {
+        #[serde(alias = "value")]
         text: String,
     },
     Hotkey {
-        #[serde(alias = "hotkey", alias = "keys")]
+        #[serde(alias = "hotkey", alias = "key", alias = "keys")]
         spec: RawHotkeySpec,
+        #[serde(default)]
+        modifiers: Option<Vec<String>>,
     },
     Wait {
-        #[serde(alias = "durationMs")]
+        #[serde(alias = "durationMs", alias = "ms")]
         duration_ms: u64,
     },
 }
@@ -267,6 +303,60 @@ const fn default_clicks() -> u32 {
 
 const fn default_drag_ms() -> u64 {
     250
+}
+
+fn parse_hotkey_spec(
+    raw: RawHotkeySpec,
+    extra_modifiers: Option<Vec<String>>,
+) -> Result<HotkeySpec, DesktopError> {
+    let mods_prefix: Vec<String> = extra_modifiers
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .collect();
+
+    let joined = match raw {
+        RawHotkeySpec::String(s) => {
+            let trimmed = s.trim();
+            if mods_prefix.is_empty() {
+                return HotkeySpec::parse(trimmed);
+            }
+            if trimmed.is_empty() {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "hotkey spec must not be empty".into(),
+                });
+            }
+            let mut parts = mods_prefix;
+            parts.push(trimmed.to_string());
+            parts.join("+")
+        }
+        RawHotkeySpec::List(items) => {
+            let mut parts = mods_prefix;
+            for item in items {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_string());
+                }
+            }
+            if parts.is_empty() {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "hotkey keys array must not be empty".into(),
+                });
+            }
+            parts.join("+")
+        }
+        RawHotkeySpec::Struct(spec) => {
+            spec.validate()?;
+            if mods_prefix.is_empty() {
+                return Ok(spec);
+            }
+            let mut parts = mods_prefix;
+            parts.push(spec.canonical_string());
+            parts.join("+")
+        }
+    };
+    HotkeySpec::parse(&joined)
 }
 
 impl RawDesktopAction {
@@ -313,19 +403,19 @@ impl RawDesktopAction {
                 delta_y,
             },
             Self::TypeText { text } => DesktopAction::TypeText { text },
-            Self::Hotkey { spec } => {
-                let parsed = match spec {
-                    RawHotkeySpec::String(s) => HotkeySpec::parse(&s)?,
-                    RawHotkeySpec::Struct(s) => {
-                        s.validate()?;
-                        s
-                    }
-                };
-                DesktopAction::Hotkey { spec: parsed }
-            }
+            Self::Hotkey { spec, modifiers } => DesktopAction::Hotkey {
+                spec: parse_hotkey_spec(spec, modifiers)?,
+            },
             Self::Wait { duration_ms } => DesktopAction::Wait { duration_ms },
         })
     }
+}
+
+/// True when a batch contains at least one pointer, keyboard, or AX action (not purely `wait`).
+pub(crate) fn batch_has_mutating_action(actions: &[DesktopAction]) -> bool {
+    actions
+        .iter()
+        .any(|action| !matches!(action, DesktopAction::Wait { .. }))
 }
 
 pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
@@ -356,8 +446,11 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
     {
-        None | Some("screen") | Some("logical") => CoordinateSpaceMode::Screen,
+        None => CoordinateSpaceMode::Auto,
+        Some("screen") | Some("logical") => CoordinateSpaceMode::Screen,
         Some("image") | Some("screenshot") => CoordinateSpaceMode::Image,
         Some(other) => {
             return Err(DesktopError::InvalidArgument {
@@ -367,10 +460,16 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
             });
         }
     };
+    let settle_ms = raw
+        .settle_ms
+        .unwrap_or(DEFAULT_POST_ACTION_SETTLE_MS)
+        .min(MAX_POST_ACTION_SETTLE_MS);
     Ok(ActArgs {
         actions,
         coordinate_space,
         expected_generation: raw.expected_generation,
+        screenshot_after: raw.screenshot_after,
+        settle_ms,
     })
 }
 

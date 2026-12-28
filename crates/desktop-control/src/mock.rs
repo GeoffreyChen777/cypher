@@ -13,7 +13,8 @@ use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 use crate::types::{
-    BlockedReason, HitTestResult, HudState, Point, Rect, SystemSettingsPane, TccStatus, WindowInfo,
+    BlockedReason, HitTestResult, HudState, OverlayEffect, Point, Rect, SystemSettingsPane,
+    TccStatus, WindowInfo,
 };
 
 /// Minimal valid 1x1 PNG bytes used as default mock screenshot payload.
@@ -71,6 +72,12 @@ struct MockState {
     recorded_screenshots: Vec<ScreenshotRequest>,
     hud_history: Vec<Option<HudState>>,
     current_hud: Option<HudState>,
+    overlay_history: Vec<Option<OverlayEffect>>,
+    overlay_visible: bool,
+    stream_active: bool,
+    stream_start_count: usize,
+    stream_stop_count: usize,
+    stream_start_error: Option<DesktopError>,
     esc_monitor: Option<ActiveEscMonitor>,
     next_esc_id: u64,
     injected_errors: VecDeque<DesktopError>,
@@ -96,6 +103,12 @@ impl Default for MockState {
             recorded_screenshots: Vec::new(),
             hud_history: Vec::new(),
             current_hud: None,
+            overlay_history: Vec::new(),
+            overlay_visible: false,
+            stream_active: false,
+            stream_start_count: 0,
+            stream_stop_count: 0,
+            stream_start_error: None,
             esc_monitor: None,
             next_esc_id: 1,
             injected_errors: VecDeque::new(),
@@ -214,6 +227,38 @@ impl MockDesktopBackend {
 
     pub fn hud_history(&self) -> Vec<Option<HudState>> {
         self.lock().hud_history.clone()
+    }
+
+    pub fn is_overlay_visible(&self) -> bool {
+        self.lock().overlay_visible
+    }
+
+    pub fn overlay_history(&self) -> Vec<Option<OverlayEffect>> {
+        self.lock().overlay_history.clone()
+    }
+
+    pub fn recorded_overlay_effects(&self) -> Vec<OverlayEffect> {
+        self.lock()
+            .overlay_history
+            .iter()
+            .filter_map(|item| item.clone())
+            .collect()
+    }
+
+    pub fn is_capture_stream_active(&self) -> bool {
+        self.lock().stream_active
+    }
+
+    pub fn capture_stream_start_count(&self) -> usize {
+        self.lock().stream_start_count
+    }
+
+    pub fn capture_stream_stop_count(&self) -> usize {
+        self.lock().stream_stop_count
+    }
+
+    pub fn set_stream_start_error(&self, err: Option<DesktopError>) {
+        self.lock().stream_start_error = err;
     }
 
     pub fn ref_generation(&self) -> u64 {
@@ -464,25 +509,57 @@ impl DesktopBackend for MockDesktopBackend {
         };
 
         let mut hit_test = None;
+        let mut overlay_effect: Option<OverlayEffect> = None;
 
         match action {
             DesktopAction::AxPress { ref_id } | DesktopAction::AxSetValue { ref_id, .. } => {
                 let guard = self.lock();
                 let entry = guard.ref_table.resolve(ref_id)?;
                 policy.check_target(entry.pid, entry.bundle_id.as_deref())?;
+                if let Some(bounds) = entry.bounds
+                    && bounds.is_valid()
+                {
+                    overlay_effect = Some(OverlayEffect::HighlightRect { bounds });
+                }
             }
-            DesktopAction::Click { x, y, .. }
-            | DesktopAction::MoveMouse { x, y }
-            | DesktopAction::Scroll { x, y, .. } => {
+            DesktopAction::Click { x, y, clicks, .. } => {
                 let hit = self.hit_test(*x, *y, policy)?;
                 enforce_hit_allowed(&hit)?;
                 hit_test = Some(hit);
+                overlay_effect = Some(OverlayEffect::Click {
+                    x: *x,
+                    y: *y,
+                    clicks: *clicks,
+                });
+            }
+            DesktopAction::MoveMouse { x, y } => {
+                let hit = self.hit_test(*x, *y, policy)?;
+                enforce_hit_allowed(&hit)?;
+                hit_test = Some(hit);
+                overlay_effect = Some(OverlayEffect::CursorMove { x: *x, y: *y });
+            }
+            DesktopAction::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+            } => {
+                let hit = self.hit_test(*x, *y, policy)?;
+                enforce_hit_allowed(&hit)?;
+                hit_test = Some(hit);
+                overlay_effect = Some(OverlayEffect::Scroll {
+                    x: *x,
+                    y: *y,
+                    delta_x: *delta_x,
+                    delta_y: *delta_y,
+                });
             }
             DesktopAction::Drag {
                 from_x,
                 from_y,
                 to_x,
                 to_y,
+                duration_ms,
                 ..
             } => {
                 let start_hit = self.hit_test(*from_x, *from_y, policy)?;
@@ -490,6 +567,13 @@ impl DesktopBackend for MockDesktopBackend {
                 let end_hit = self.hit_test(*to_x, *to_y, policy)?;
                 enforce_hit_allowed(&end_hit)?;
                 hit_test = Some(start_hit);
+                overlay_effect = Some(OverlayEffect::Drag {
+                    from_x: *from_x,
+                    from_y: *from_y,
+                    to_x: *to_x,
+                    to_y: *to_y,
+                    duration_ms: *duration_ms,
+                });
             }
             DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. } => {
                 let guard = self.lock();
@@ -509,7 +593,14 @@ impl DesktopBackend for MockDesktopBackend {
             }
         }
 
-        self.lock().recorded_actions.push(action.clone());
+        if let Some(effect) = overlay_effect {
+            let mut guard = self.lock();
+            guard.overlay_visible = true;
+            guard.overlay_history.push(Some(effect));
+            guard.recorded_actions.push(action.clone());
+        } else {
+            self.lock().recorded_actions.push(action.clone());
+        }
         if let Some(hook) = hook {
             hook(action);
         }
@@ -568,6 +659,48 @@ impl DesktopBackend for MockDesktopBackend {
         let mut guard = self.lock();
         guard.current_hud = None;
         guard.hud_history.push(None);
+        Ok(())
+    }
+
+    fn show_overlay_effect(&self, effect: &OverlayEffect) -> DesktopResult<()> {
+        let mut guard = self.lock();
+        guard.overlay_visible = true;
+        guard.overlay_history.push(Some(effect.clone()));
+        Ok(())
+    }
+
+    fn hide_overlay(&self) -> DesktopResult<()> {
+        let mut guard = self.lock();
+        guard.overlay_visible = false;
+        guard.overlay_history.push(None);
+        Ok(())
+    }
+
+    fn start_capture_stream(&self, _policy: &AccessPolicy) -> DesktopResult<()> {
+        let mut guard = self.lock();
+        if !guard.tcc_status.macos_supported {
+            return Err(DesktopError::Unsupported {
+                reason: "macOS 14.0+ is required for persistent SCStream".to_string(),
+            });
+        }
+        if !guard.tcc_status.screen_recording {
+            return Err(DesktopError::PermissionDenied {
+                permission: TccPermission::ScreenRecording,
+                detail: "Screen Recording permission not granted".to_string(),
+            });
+        }
+        if let Some(err) = guard.stream_start_error.clone() {
+            return Err(err);
+        }
+        guard.stream_active = true;
+        guard.stream_start_count += 1;
+        Ok(())
+    }
+
+    fn stop_capture_stream(&self) -> DesktopResult<()> {
+        let mut guard = self.lock();
+        guard.stream_active = false;
+        guard.stream_stop_count += 1;
         Ok(())
     }
 }

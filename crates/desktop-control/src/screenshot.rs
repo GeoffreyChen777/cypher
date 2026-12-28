@@ -8,7 +8,7 @@ use crate::types::{Point, Rect};
 /// Maximum output width or height (in pixels) for Computer Use v1 screenshots.
 pub const MAX_SCREENSHOT_DIMENSION: u32 = 1_280;
 /// Default JPEG compression quality when [`ImageFormat::Jpeg`] is requested.
-pub const DEFAULT_JPEG_QUALITY: f32 = 0.85;
+pub const DEFAULT_JPEG_QUALITY: f32 = 0.78;
 
 /// Output image encoding supported by the ImageIO pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]

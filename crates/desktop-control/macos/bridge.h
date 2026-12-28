@@ -188,6 +188,21 @@ void cypher_dc_esc_monitor_stop(void *handle);
 void cypher_dc_hud_show(const char *session_label, const char *status, const char *detail);
 void cypher_dc_hud_hide(void);
 
+CypherDcStatus cypher_dc_stream_start(
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+void cypher_dc_stream_stop(void);
+
+bool cypher_dc_overlay_move(double x, double y, uint32_t duration_ms);
+void cypher_dc_overlay_set_pos(double x, double y);
+void cypher_dc_overlay_click_ripple(double x, double y, uint32_t clicks);
+void cypher_dc_overlay_scroll_pulse(double x, double y, int32_t delta_x, int32_t delta_y);
+void cypher_dc_overlay_highlight_rect(double x, double y, double w, double h);
+void cypher_dc_overlay_hide(void);
+
 #ifdef __cplusplus
 }
 #endif

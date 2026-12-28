@@ -9,7 +9,9 @@ use crate::error::{DesktopError, DesktopResult};
 use crate::esc::EscMonitorGuard;
 use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
-use crate::types::{HitTestResult, HudState, SystemSettingsPane, TccStatus, WindowInfo};
+use crate::types::{
+    HitTestResult, HudState, OverlayEffect, SystemSettingsPane, TccStatus, WindowInfo,
+};
 
 /// Zero-dependency stub backend returning [`DesktopError::Unsupported`] for all operations.
 ///
@@ -92,6 +94,22 @@ impl DesktopBackend for UnsupportedDesktopBackend {
     }
 
     fn hide_hud(&self) -> DesktopResult<()> {
+        Err(unsupported())
+    }
+
+    fn show_overlay_effect(&self, _effect: &OverlayEffect) -> DesktopResult<()> {
+        Err(unsupported())
+    }
+
+    fn hide_overlay(&self) -> DesktopResult<()> {
+        Err(unsupported())
+    }
+
+    fn start_capture_stream(&self, _policy: &AccessPolicy) -> DesktopResult<()> {
+        Err(unsupported())
+    }
+
+    fn stop_capture_stream(&self) -> DesktopResult<()> {
         Err(unsupported())
     }
 }
