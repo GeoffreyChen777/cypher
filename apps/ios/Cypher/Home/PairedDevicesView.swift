@@ -6,27 +6,37 @@
 import SwiftUI
 
 struct PairedDevicesView: View {
+    var embedded = false
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let trust = model.config?.trust {
-                    content(trust)
-                } else {
-                    Text("Pairing needs a signed-in account.")
-                        .font(Theme.sans(13)).foregroundStyle(Theme.textMuted)
-                }
+        if embedded {
+            formBody
+        } else {
+            NavigationStack {
+                formBody
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                    }
             }
-            .navigationTitle("Paired devices")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
-            .task { await model.config?.trust?.sync() }
         }
+    }
+
+    private var formBody: some View {
+        Form {
+            if let trust = model.config?.trust {
+                content(trust)
+            } else {
+                Text("Pairing needs a signed-in account.")
+                    .font(Theme.sans(13)).foregroundStyle(Theme.textMuted)
+            }
+        }
+        .navigationTitle("Devices")
+        .navigationBarTitleDisplayMode(.inline)
+        .task { await model.config?.trust?.sync() }
     }
 
     @ViewBuilder

@@ -148,17 +148,69 @@ impl Shell {
                 self.titlebar_drag_region("chat-titlebar", bar, cx)
                     .into_any_element()
             }
-            Route::Settings(_) => {
+            Route::Settings(section) => {
+                let theme = Theme::of(cx).clone();
+                let searching = !self.pages.search_input.read(cx).text().trim().is_empty();
+                let scope_pill = if searching {
+                    None
+                } else {
+                    let host_name = self.pages.target.read(cx).label(cx);
+                    let host_available = self.pages.target.read(cx).unavailable(cx).is_none();
+                    let workspace_scope = self.state.read(cx).workspace_scope;
+                    let label = crate::settings::nav_model::scope_pill_label(
+                        section,
+                        &host_name,
+                        workspace_scope,
+                    );
+                    let dot_color = match section.group() {
+                        SettingsGroup::Host => {
+                            if host_available {
+                                Some(theme.success)
+                            } else {
+                                Some(theme.text_faint)
+                            }
+                        }
+                        SettingsGroup::App => None,
+                        SettingsGroup::AccountData => match workspace_scope {
+                            Some(WorkspaceScope::Synced) => Some(theme.success),
+                            _ => None,
+                        },
+                    };
+                    Some(
+                        div()
+                            .id("settings-scope-pill")
+                            .debug_selector(|| "settings-scope-pill".into())
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .rounded_full()
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.ink(0.03))
+                            .text_size(px(11.5))
+                            .text_color(theme.text_muted)
+                            .when_some(dot_color, |el, color| {
+                                el.child(div().size(px(5.0)).flex_none().rounded_full().bg(color))
+                            })
+                            .child(SharedString::from(label)),
+                    )
+                };
                 let inner = div()
                     .size_full()
                     .flex()
                     .items_center()
+                    .justify_end()
                     .pt(px(PANEL_EDGE_INSET))
                     .pl(px(self.title_bar_content_start()))
                     .pr(px(titlebar_right_padding(
                         cfg!(target_os = "windows"),
                         Theme::SPACE_LG,
-                    )));
+                    )))
+                    .children(scope_pill);
                 let bar = div().h(px(CHROME_BAND)).flex_none().child(inner);
                 self.titlebar_drag_region("settings-header-titlebar", bar, cx)
                     .into_any_element()
@@ -412,32 +464,16 @@ impl Shell {
             .into_any_element()
     }
 
-    /// Settings navigation has a pinned device selector, scrollable scope
-    /// groups, and a pinned Back row. Only Device settings follow the selector;
-    /// client preferences and workspace management keep their own scope.
+    /// Settings navigation has a sidebar quick search, 3 scope groups
+    /// (`Host` with its scoped device selector, `App`, and `Account & Data`),
+    /// and a pinned Back row. Only `Host` settings follow the device selector.
     fn render_settings_nav(
         &mut self,
         section: SettingsSection,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let section_icon = |item: SettingsSection| match item {
-            SettingsSection::Devices => icons::MONITOR,
-            SettingsSection::Encryption => icons::LOCK,
-            SettingsSection::Harnesses => icons::WIDGET,
-            SettingsSection::Providers => icons::KEY_MINIMALISTIC,
-            SettingsSection::Titles => icons::TUNING,
-            SettingsSection::Commands => icons::COMMAND,
-            SettingsSection::Mcp => icons::GLOBAL,
-            SettingsSection::Permissions => icons::SHIELD_CHECK,
-            SettingsSection::Subagents => icons::CHECKLIST,
-            SettingsSection::Github => icons::GITHUB_MARK,
-            SettingsSection::Appearance => icons::TUNING,
-            SettingsSection::Notifications => icons::BELL,
-            SettingsSection::Shortcuts => icons::KEYBOARD,
-            SettingsSection::Memory => icons::BOOK,
-            SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
-        };
+        let query_non_empty = !self.pages.search_input.read(cx).text().trim().is_empty();
         let mut groups = div()
             .id("settings-nav-groups")
             .flex_1()
@@ -445,12 +481,12 @@ impl Shell {
             .overflow_y_scroll()
             .px(px(8.0))
             .pb(px(16.0));
-        for (index, (title, sections)) in SettingsSection::NAV_GROUPS.into_iter().enumerate() {
+        for (index, (group, sections)) in SettingsSection::NAV_GROUPS.into_iter().enumerate() {
             let rows = sections
                 .iter()
                 .copied()
                 .map(|item| {
-                    let selected = item == section;
+                    let selected = !query_non_empty && item == section;
                     div()
                         .id(SharedString::from(format!("settings-nav-{}", item.label())))
                         .role(gpui::Role::Button)
@@ -483,43 +519,108 @@ impl Shell {
                             .text_color(theme.text)
                         })
                         .on_click(cx.listener(move |this, _, _, cx| this.open_settings(item, cx)))
-                        .child(
-                            icon(section_icon(item))
-                                .size(px(16.0))
-                                .text_color(if selected {
-                                    theme.text
-                                } else {
-                                    theme.text_muted
-                                }),
-                        )
+                        .child(icon(settings_section_icon(item)).size(px(16.0)).text_color(
+                            if selected {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            },
+                        ))
                         .child(SharedString::from(item.label()))
                         .into_any_element()
                 })
                 .collect::<Vec<_>>();
-            groups = groups.child(
-                div()
-                    .id(("settings-nav-group", index))
-                    .flex()
-                    .flex_col()
-                    .when(index > 0, |el| {
-                        el.mt(px(12.0))
-                            .pt(px(12.0))
-                            .border_t_1()
-                            .border_color(theme.border)
-                    })
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .pt(px(4.0))
-                            .pb(px(8.0))
-                            .text_size(px(11.0))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child(title),
-                    )
-                    .child(div().flex().flex_col().gap(px(2.0)).children(rows)),
-            );
+            let mut group_col = div()
+                .id(("settings-nav-group", index))
+                .flex()
+                .flex_col()
+                .when(index > 0, |el| {
+                    el.mt(px(12.0))
+                        .pt(px(12.0))
+                        .border_t_1()
+                        .border_color(theme.border)
+                })
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .pt(px(4.0))
+                        .pb(px(8.0))
+                        .text_size(px(11.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted)
+                        .child(group.label()),
+                );
+            if group == SettingsGroup::Host {
+                group_col = group_col.child(
+                    div()
+                        .px(px(4.0))
+                        .mb(px(8.0))
+                        .child(self.pages.target.clone()),
+                );
+            }
+            groups =
+                groups.child(group_col.child(div().flex().flex_col().gap(px(2.0)).children(rows)));
         }
+        let search_box = div()
+            .id("settings-search-box")
+            .w_full()
+            .h(px(32.0))
+            .px(px(8.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.ink(0.03))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && !this.pages.search_input.read(cx).text().is_empty()
+                {
+                    this.clear_settings_search(cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                icon(icons::MAGNIFER)
+                    .size(px(13.0))
+                    .text_color(theme.text_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(12.5))
+                    .child(self.pages.search_input.clone()),
+            )
+            .when(query_non_empty, |el| {
+                el.child(
+                    div()
+                        .id("settings-search-clear")
+                        .debug_selector(|| "settings-search-clear".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Clear settings search")
+                        .size(px(18.0))
+                        .flex_none()
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.element_hover))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clear_settings_search(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            icon(icons::CLOSE)
+                                .size(px(11.0))
+                                .text_color(theme.text_muted),
+                        ),
+                )
+            });
         // Follow the user-resized sidebar instead of imposing a header width.
         div()
             .w(px(self.settings.sidebar_width))
@@ -544,10 +645,10 @@ impl Shell {
                     .flex_none()
                     .px(px(12.0))
                     .pt(px(12.0))
-                    .pb(px(16.0))
+                    .pb(px(12.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .px(px(4.0))
@@ -556,10 +657,10 @@ impl Shell {
                             .text_color(theme.text)
                             .child(SharedString::from("Settings")),
                     )
-                    .child(self.pages.target.clone()),
+                    .child(search_box),
             )
             .child(groups)
-            // Neither the device selector nor Back scroll with the sections.
+            // Back stays pinned below the scrolling groups.
             .child(
                 div()
                     .flex_none()
@@ -1399,6 +1500,23 @@ fn nav_history_button(
     window_control_button(id, icon_path, theme, on_click).into_any_element()
 }
 
+pub(super) fn settings_section_icon(item: SettingsSection) -> &'static str {
+    match item {
+        SettingsSection::Providers => icons::KEY_MINIMALISTIC,
+        SettingsSection::Permissions => icons::SHIELD_CHECK,
+        SettingsSection::Behavior => icons::WIDGET,
+        SettingsSection::Workflows => icons::COMMAND,
+        SettingsSection::Integrations => icons::GLOBAL,
+        SettingsSection::Appearance => icons::TUNING,
+        SettingsSection::Notifications => icons::BELL,
+        SettingsSection::Shortcuts => icons::KEYBOARD,
+        SettingsSection::AccountDevices => icons::MONITOR,
+        SettingsSection::Encryption => icons::LOCK,
+        SettingsSection::Memory => icons::BOOK,
+        SettingsSection::Archived => icons::ARCHIVE_MINIMALISTIC,
+    }
+}
+
 /// A size-7 icon button for the main-panel header (zeron __root.tsx:
 /// `grid size-7 place-items-center rounded-md text-muted-foreground`).
 pub(super) fn header_icon_button(
@@ -1555,15 +1673,44 @@ impl Render for Shell {
             window.request_animation_frame();
         }
 
-        // Boot splash overlay: visible → crossfades out on Ready → removed.
+        // Boot splash overlay: decrypt wordmark → hold until decoded && Ready →
+        // crossfade out on Ready → removed.
         let root = match self.splash.phase {
             SplashPhase::Visible => {
+                let reduced = self.motion.reduced_motion;
+                if !reduced && !self.splash.clock.finished() {
+                    self.splash.clock.tick(std::time::Instant::now());
+                }
+                let decoded = reduced || self.splash.clock.finished();
+                if decoded {
+                    let state = self.state.clone();
+                    self.advance_splash(&state, cx);
+                }
                 let theme = Theme::of(cx).clone();
-                root.child(loaders::splash_overlay(&theme, false))
+                match self.splash.phase {
+                    SplashPhase::Visible => {
+                        if !decoded {
+                            window.request_animation_frame();
+                        }
+                        let ready =
+                            matches!(self.state.read(cx).connection, ConnectionStatus::Ready);
+                        let t = if decoded {
+                            f64::INFINITY
+                        } else {
+                            self.splash.clock.elapsed()
+                        };
+                        let show_loading = loaders::splash_shows_loading(decoded, ready);
+                        root.child(loaders::splash_overlay(&theme, t, show_loading, false))
+                    }
+                    SplashPhase::FadingOut => {
+                        root.child(loaders::splash_overlay(&theme, f64::INFINITY, false, true))
+                    }
+                    SplashPhase::Gone => root,
+                }
             }
             SplashPhase::FadingOut => {
                 let theme = Theme::of(cx).clone();
-                root.child(loaders::splash_overlay(&theme, true))
+                root.child(loaders::splash_overlay(&theme, f64::INFINITY, false, true))
             }
             SplashPhase::Gone => root,
         };
@@ -1692,6 +1839,14 @@ impl Shell {
             && (window.focused(cx).is_none() || std::mem::take(&mut self.tiles.focus_pending))
         {
             self.focus_landing(window, cx);
+        } else if !restart_required
+            && matches!(gate, GatePhase::Ready)
+            && self.showing_setup()
+            && self.sync.flow == SyncFlow::Idle
+            && window.focused(cx).is_none()
+            && let Some(page) = &self.pages.setup
+        {
+            page.read(cx).focus_handle().focus(window, cx);
         }
         // The find bar can close out from under the keyboard — selecting
         // another chat closes find inside the transcript, which unmounts the
@@ -1852,7 +2007,7 @@ impl Shell {
             })
             .on_action(
                 cx.listener(|this, _: &crate::shell::menus::OpenSettings, _, cx| {
-                    this.open_settings(SettingsSection::Harnesses, cx);
+                    this.open_settings(SettingsSection::DEFAULT, cx);
                 }),
             )
             .on_action(cx.listener(

@@ -7,93 +7,103 @@
 import SwiftUI
 
 struct MemorySettingsView: View {
+    var embedded = false
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var path: [BotPage] = []
 
     var body: some View {
         let listing = MemoryListing(stores: model.botRecords.memoryStores, spaces: model.spaces, bots: model.bots)
-        NavigationStack(path: $path) {
-            List {
-                Section {
-                    NavigationLink(value: BotPage.memory(.you)) {
+        if embedded {
+            listBody(listing)
+        } else {
+            NavigationStack(path: $path) {
+                listBody(listing)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Done") { dismiss() }
+                        }
+                    }
+            }
+            .task {
+                // Launch rig: `-sheet memory:you|project:<id>|workspace:<id>`
+                // opens on that store.
+                guard let spec = model.launchSheet, spec.hasPrefix("memory:") else { return }
+                model.launchSheet = nil
+                let rest = spec.dropFirst("memory:".count)
+                let parts = rest.split(separator: ":", maxSplits: 1).map(String.init)
+                switch (parts.first, parts.count > 1 ? parts[1] : nil) {
+                case ("you", _): path = [.memory(.you)]
+                case ("project", let id?): path = [.memory(.project(spaceId: id))]
+                case ("workspace", let id?): path = [.memory(.workspace(botId: id))]
+                default: break
+                }
+            }
+        }
+    }
+
+    private func listBody(_ listing: MemoryListing) -> some View {
+        List {
+            Section {
+                NavigationLink(value: BotPage.memory(.you)) {
+                    MemoryStoreRow(
+                        name: "Yours", store: listing.you,
+                        leading: AnyView(MemoryStoreGlyph(symbol: "person.crop.circle")))
+                }
+                .groupedRowStyle()
+                .accessibilityIdentifier("memory-store-you")
+            } header: {
+                Text(
+                    "What agents learn from working with you and keep between sessions, as files you can read and edit."
+                )
+                .font(Theme.sans(14, relativeTo: .footnote))
+                .foregroundStyle(Theme.textMuted)
+                .textCase(nil)
+                .padding(.bottom, 8)
+            } footer: {
+                Text("Every session and workspace reads it.")
+            }
+            Section {
+                if listing.projects.isEmpty {
+                    Text("None yet. Sessions keep what they learn about their project here.")
+                        .font(Theme.sans(14, relativeTo: .body))
+                        .foregroundStyle(Theme.textMuted)
+                        .groupedRowStyle()
+                }
+                ForEach(listing.projects) { listed in
+                    NavigationLink(value: BotPage.memory(listed.store.scope)) {
                         MemoryStoreRow(
-                            name: "Yours", store: listing.you,
-                            leading: AnyView(MemoryStoreGlyph(symbol: "person.crop.circle")))
+                            name: listed.name, store: listed.store,
+                            leading: AnyView(MemoryStoreGlyph(symbol: "folder")))
                     }
                     .groupedRowStyle()
-                    .accessibilityIdentifier("memory-store-you")
-                } header: {
-                    Text(
-                        "What agents learn from working with you and keep between sessions, as files you can read and edit."
-                    )
-                    .font(Theme.sans(14, relativeTo: .footnote))
-                    .foregroundStyle(Theme.textMuted)
-                    .textCase(nil)
-                    .padding(.bottom, 8)
-                } footer: {
-                    Text("Every session and workspace reads it.")
                 }
+            } header: {
+                ListSectionHeader(title: "Projects")
+            } footer: {
+                Text("Each read by the sessions in its project.")
+            }
+            if !listing.workspaces.isEmpty {
                 Section {
-                    if listing.projects.isEmpty {
-                        Text("None yet. Sessions keep what they learn about their project here.")
-                            .font(Theme.sans(14, relativeTo: .body))
-                            .foregroundStyle(Theme.textMuted)
-                            .groupedRowStyle()
-                    }
-                    ForEach(listing.projects) { listed in
+                    ForEach(listing.workspaces) { listed in
                         NavigationLink(value: BotPage.memory(listed.store.scope)) {
-                            MemoryStoreRow(
-                                name: listed.name, store: listed.store,
-                                leading: AnyView(MemoryStoreGlyph(symbol: "folder")))
+                            MemoryStoreRow(name: listed.name, store: listed.store, leading: workspaceAvatar(listed))
                         }
                         .groupedRowStyle()
                     }
                 } header: {
-                    ListSectionHeader(title: "Projects")
+                    ListSectionHeader(title: "Workspaces")
                 } footer: {
-                    Text("Each read by the sessions in its project.")
+                    Text("Each kept and read by its workspace.")
                 }
-                if !listing.workspaces.isEmpty {
-                    Section {
-                        ForEach(listing.workspaces) { listed in
-                            NavigationLink(value: BotPage.memory(listed.store.scope)) {
-                                MemoryStoreRow(name: listed.name, store: listed.store, leading: workspaceAvatar(listed))
-                            }
-                            .groupedRowStyle()
-                        }
-                    } header: {
-                        ListSectionHeader(title: "Workspaces")
-                    } footer: {
-                        Text("Each kept and read by its workspace.")
-                    }
-                }
-            }
-            .memoryPageStyle(title: "Memory")
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-            }
-            .navigationDestination(for: BotPage.self) { page in
-                // Only memory pages are pushed here; a store page names no
-                // workspace of its own.
-                BotPageView(botId: "", page: page)
             }
         }
-        .task {
-            // Launch rig: `-sheet memory:you|project:<id>|workspace:<id>`
-            // opens on that store.
-            guard let spec = model.launchSheet, spec.hasPrefix("memory:") else { return }
-            model.launchSheet = nil
-            let rest = spec.dropFirst("memory:".count)
-            let parts = rest.split(separator: ":", maxSplits: 1).map(String.init)
-            switch (parts.first, parts.count > 1 ? parts[1] : nil) {
-            case ("you", _): path = [.memory(.you)]
-            case ("project", let id?): path = [.memory(.project(spaceId: id))]
-            case ("workspace", let id?): path = [.memory(.workspace(botId: id))]
-            default: break
-            }
+        .memoryPageStyle(title: "Memory")
+        .navigationDestination(for: BotPage.self) { page in
+            // Only memory pages are pushed here; a store page names no
+            // workspace of its own.
+            BotPageView(botId: "", page: page)
         }
     }
 

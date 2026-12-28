@@ -108,14 +108,6 @@ pub struct TitlesPage {
 }
 
 impl TitlesPage {
-    pub fn new(
-        state: Entity<AppState>,
-        target: Entity<DeviceTarget>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::build(state, target, false, cx)
-    }
-
     pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
@@ -309,6 +301,17 @@ impl TitlesPage {
         cx.notify();
     }
 
+    pub fn summary_badge(&self) -> (SharedString, bool) {
+        match &self.settings {
+            Loadable::Ready(settings) => (
+                self.selected_label(settings).into(),
+                settings.model.is_some(),
+            ),
+            Loadable::Error(_) => ("Error".into(), false),
+            _ => ("Loading…".into(), false),
+        }
+    }
+
     fn selected_label(&self, settings: &TitleModelSettings) -> String {
         match &settings.model {
             None => "Automatic".into(),
@@ -482,7 +485,7 @@ impl TitlesPage {
 impl Render for TitlesPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
-        let picker: AnyElement = match self.settings.clone() {
+        let row: AnyElement = match self.settings.clone() {
             Loadable::Ready(settings) => {
                 let missing = settings.model.as_ref().is_some_and(|id| {
                     self.models
@@ -493,102 +496,147 @@ impl Render for TitlesPage {
                     .menu_open
                     .then(|| self.model_popup(&settings, &theme, cx));
                 let trigger_label = self.selected_label(&settings);
-                widgets::section_card(&theme)
+                let inner = div()
+                    .px(px(20.0))
+                    .py(px(14.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .px(px(20.0))
-                            .py(px(14.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(12.0))
+                            .flex_1()
+                            .min_w_0()
+                            .child(widgets::row_title(&theme, "Title & progress model"))
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(
+                                        "Names new sessions and estimates progress on long turns",
+                                    )),
+                            )
+                            .children(automatic_model_hint(&settings).map(|hint| {
+                                div()
+                                    .id("title-automatic-model")
+                                    .debug_selector(|| "title-automatic-model".into())
+                                    .mt(px(4.0))
+                                    .text_size(px(11.0))
+                                    // Neutral ink: a note, not an alarm
+                                    // (owner's rule; round 6 N6).
+                                    .text_color(theme.text_muted)
+                                    .child(hint)
+                            }))
+                            .when(missing, |el| {
+                                el.child(
+                                    div()
+                                        .mt(px(4.0))
+                                        .text_size(px(11.0))
+                                        .text_color(theme.warning_muted)
+                                        .child("Selected model is no longer in the catalog."),
+                                )
+                            }),
+                    )
+                    .child(
+                        widgets::ghost_action(&theme)
+                            .id("title-model-trigger")
+                            .aria_label("Title model")
+                            .track_focus(&self.trigger_focus)
+                            .relative()
+                            .w(px(220.0))
+                            .border_1()
+                            .border_color(theme.border)
+                            .hover(|s| widgets::ghost_hover(&theme, s))
+                            .on_click(cx.listener(|page, _, window, cx| {
+                                page.toggle_menu(window, cx);
+                            }))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(widgets::row_title(&theme, "Automatic titles"))
-                                    .child(
-                                        div()
-                                            .mt(px(3.0))
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_muted)
-                                            .child(SharedString::from(
-                                                "Names new sessions and estimates progress on long turns",
-                                            )),
-                                    )
-                                    .children(automatic_model_hint(&settings).map(|hint| {
-                                        div()
-                                            .id("title-automatic-model")
-                                            .debug_selector(|| "title-automatic-model".into())
-                                            .mt(px(4.0))
-                                            .text_size(px(11.0))
-                                            // Neutral ink: a note, not an alarm
-                                            // (owner's rule; round 6 N6).
-                                            .text_color(theme.text_muted)
-                                            .child(hint)
-                                    }))
-                                    .when(missing, |el| {
-                                        el.child(
-                                            div()
-                                                .mt(px(4.0))
-                                                .text_size(px(11.0))
-                                                .text_color(theme.warning_muted)
-                                                .child(
-                                                    "Selected model is no longer in the catalog.",
-                                                ),
-                                        )
-                                    }),
+                                    .truncate()
+                                    .text_color(theme.text)
+                                    .child(SharedString::from(trigger_label)),
                             )
                             .child(
-                                widgets::ghost_action(&theme)
-                                    .id("title-model-trigger")
-                                    .aria_label("Title model")
-                                    .track_focus(&self.trigger_focus)
-                                    .relative()
-                                    .w(px(220.0))
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .hover(|s| widgets::ghost_hover(&theme, s))
-                                    .on_click(cx.listener(|page, _, window, cx| {
-                                        page.toggle_menu(window, cx);
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(theme.text)
-                                            .child(SharedString::from(trigger_label)),
-                                    )
-                                    .child(
-                                        icons::icon(icons::ALT_ARROW_DOWN)
-                                            .size(px(12.0))
-                                            .text_color(theme.text_muted),
-                                    )
-                                    .children(popup),
-                            ),
-                    )
-                    .into_any_element()
+                                icons::icon(icons::ALT_ARROW_DOWN)
+                                    .size(px(12.0))
+                                    .text_color(theme.text_muted),
+                            )
+                            .children(popup),
+                    );
+                if self.embedded {
+                    inner.into_any_element()
+                } else {
+                    widgets::section_card(&theme)
+                        .child(inner)
+                        .into_any_element()
+                }
             }
-            Loadable::Error(error) => widgets::error_strip(&theme, error).into_any_element(),
-            _ => widgets::section_card(&theme)
-                .p(px(16.0))
-                .child(
+            Loadable::Error(error) => {
+                if self.embedded {
                     div()
-                        .text_size(px(13.0))
-                        .text_color(theme.text_muted)
-                        .child("Loading title settings…"),
-                )
-                .into_any_element(),
+                        .px(px(20.0))
+                        .py(px(14.0))
+                        .child(widgets::error_strip(&theme, error).mt(px(0.0)))
+                        .into_any_element()
+                } else {
+                    widgets::error_strip(&theme, error).into_any_element()
+                }
+            }
+            _ => {
+                let loading = div()
+                    .text_size(px(13.0))
+                    .text_color(theme.text_muted)
+                    .child("Loading title settings…");
+                if self.embedded {
+                    div()
+                        .px(px(20.0))
+                        .py(px(16.0))
+                        .child(loading)
+                        .into_any_element()
+                } else {
+                    widgets::section_card(&theme)
+                        .p(px(16.0))
+                        .child(loading)
+                        .into_any_element()
+                }
+            }
         };
+        if self.embedded {
+            return div()
+                .id("title-settings-page")
+                .border_t_1()
+                .border_color(theme.border)
+                .flex()
+                .flex_col()
+                .children(self.target.read(cx).unavailable(cx).map(|error| {
+                    div()
+                        .px(px(20.0))
+                        .child(widgets::error_strip(&theme, error))
+                }))
+                .children(self.error.clone().map(|error| {
+                    div()
+                        .px(px(20.0))
+                        .child(widgets::error_strip(&theme, error))
+                }))
+                .child(row)
+                .children(self.notice.clone().map(|notice| {
+                    div()
+                        .px(px(20.0))
+                        .pb(px(14.0))
+                        .text_size(px(12.0))
+                        .text_color(theme.success_muted)
+                        .child(SharedString::from(notice))
+                }))
+                .into_any_element();
+        }
         let column = widgets::page_column()
-            .when(self.embedded, |el| el.max_w(px(768.0)).px_0().pt_0().pb_0())
-            .when(!self.embedded, |el| {
-                el.child(widgets::page_header(&theme, "Automatic titles", None))
-                    .child(widgets::page_subtitle(
-                        &theme,
-                        "Choose the model that names new sessions and estimates progress on long turns.",
-                    ))
-            })
+            .child(widgets::page_header(&theme, "Automatic titles", None))
+            .child(widgets::page_subtitle(
+                &theme,
+                "Choose the model that names new sessions and estimates progress on long turns.",
+            ))
             .children(
                 self.target
                     .read(cx)
@@ -607,11 +655,13 @@ impl Render for TitlesPage {
                     .text_color(theme.success_muted)
                     .child(SharedString::from(notice))
             }))
-            .child(picker);
+            .child(row);
         div()
             .id("title-settings-page")
-            .when(!self.embedded, |el| el.size_full().overflow_y_scroll())
+            .size_full()
+            .overflow_y_scroll()
             .child(column)
+            .into_any_element()
     }
 }
 

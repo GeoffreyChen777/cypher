@@ -954,7 +954,7 @@ impl Shell {
 
     /// A bot palette that just created `bot`: show it on the Botboard (its
     /// row may trail the reply; the slot holds on to its chat meanwhile).
-    fn show_new_bot(&mut self, bot: Bot, cx: &mut Context<Self>) {
+    pub(super) fn show_new_bot(&mut self, bot: Bot, cx: &mut Context<Self>) {
         self.expect_chat(&bot.chat_id);
         self.settings.botboard_bot = Some(bot.id.clone());
         self.close_panel_now(cx);

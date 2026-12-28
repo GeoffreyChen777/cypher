@@ -158,12 +158,31 @@ pub struct SubagentsPage {
     dialog_focus: FocusHandle,
     /// Where focus returns when a dialog closes.
     page_focus: FocusHandle,
+    embedded: bool,
 }
 
 impl SubagentsPage {
+    #[cfg(test)]
     pub fn new(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, false, cx)
+    }
+
+    pub fn new_embedded(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        embedded: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let generation = target.read(cx).generation();
@@ -198,6 +217,7 @@ impl SubagentsPage {
             delete: None,
             dialog_focus: cx.focus_handle(),
             page_focus: cx.focus_handle(),
+            embedded,
         };
         page.load(cx);
         page
@@ -1778,6 +1798,82 @@ impl Render for SubagentsPage {
             _ => None,
         };
 
+        let new_button = popover::btn_primary(&theme, "New subagent")
+            .id("subagent-new")
+            .debug_selector(|| "subagent-new".into())
+            .when(!can_add, |el| el.opacity(0.45))
+            .when(can_add, |el| {
+                el.on_click(cx.listener(|page, _, window, cx| page.open_editor(None, window, cx)))
+            });
+
+        let header_row = if self.embedded {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    widgets::page_subtitle(
+                        &theme,
+                        "Specialists a chat can spawn on this host: each has its own system prompt, tool allowlist and model.",
+                    )
+                    .mt(px(0.0))
+                    .flex_1()
+                    .max_w(px(560.0))
+                    .line_height(px(20.0)),
+                )
+                .child(new_button)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(widgets::page_header(&theme, "Subagents", count))
+                        .child(new_button),
+                )
+                .child(
+                    widgets::page_subtitle(
+                        &theme,
+                        "Subagents are the specialists a chat can spawn. Each one is a profile on the selected device: its own system prompt, tool allowlist and model.",
+                    )
+                    .max_w(px(560.0))
+                    .line_height(px(20.0)),
+                )
+        };
+
+        let content = div()
+            .flex()
+            .flex_col()
+            .child(header_row)
+            .when_some(self.target.read(cx).unavailable(cx), |el, error| {
+                el.child(widgets::warning_strip(&theme, error))
+            })
+            .children(
+                self.error
+                    .clone()
+                    .map(|message| widgets::error_strip(&theme, message).into_any_element()),
+            )
+            .children(
+                self.notice
+                    .clone()
+                    .map(|notice| widgets::page_subtitle(&theme, notice)),
+            )
+            .child(body);
+
+        if self.embedded {
+            return div()
+                .id("subagents-page")
+                .track_focus(&self.page_focus)
+                .w_full()
+                .relative()
+                .children(modal)
+                .child(content);
+        }
+
         div()
             .id("subagents-page")
             .track_focus(&self.page_focus)
@@ -1785,49 +1881,7 @@ impl Render for SubagentsPage {
             .relative()
             .overflow_y_scroll()
             .children(modal)
-            .child(
-                widgets::page_column()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(widgets::page_header(&theme, "Subagents", count))
-                            .child(
-                                popover::btn_primary(&theme, "New subagent")
-                                    .id("subagent-new")
-                                    .debug_selector(|| "subagent-new".into())
-                                    .when(!can_add, |el| el.opacity(0.45))
-                                    .when(can_add, |el| {
-                                        el.on_click(cx.listener(|page, _, window, cx| {
-                                            page.open_editor(None, window, cx)
-                                        }))
-                                    }),
-                            ),
-                    )
-                    .child(
-                        widgets::page_subtitle(
-                            &theme,
-                            "Subagents are the specialists a chat can spawn. Each one is a profile on the selected device: its own system prompt, tool allowlist and model.",
-                        )
-                        .max_w(px(560.0))
-                        .line_height(px(20.0)),
-                    )
-                    .when_some(self.target.read(cx).unavailable(cx), |el, error| {
-                        el.child(widgets::warning_strip(&theme, error))
-                    })
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|message| widgets::error_strip(&theme, message).into_any_element()),
-                    )
-                    .children(
-                        self.notice
-                            .clone()
-                            .map(|notice| widgets::page_subtitle(&theme, notice)),
-                    )
-                    .child(body),
-            )
+            .child(widgets::page_column().child(content))
     }
 }
 

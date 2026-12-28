@@ -664,24 +664,7 @@ struct ProjectSidebarList<ComposeMenu: View>: View {
     // MARK: - Empty states
 
     private var emptyProjectsState: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("No Projects")
-                .font(Theme.sans(14, weight: .semibold, relativeTo: .subheadline))
-                .foregroundStyle(Theme.text)
-            Text("Connect Cypher on a Mac or Linux device, then add a project folder.")
-                .font(Theme.sans(12, relativeTo: .caption))
-                .foregroundStyle(Theme.textMuted)
-                .fixedSize(horizontal: false, vertical: true)
-            Button("Add Project", action: onNewSpace)
-                .font(Theme.sans(12.5, weight: .medium, relativeTo: .footnote))
-                .buttonStyle(.glass)
-                .padding(.top, 4)
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .sidebarCardPlate(isFocused: true)
-        .padding(10)
-        .frame(maxHeight: .infinity, alignment: .top)
+        SessionsEmptyStateView(devices: model.devices, compactSidebar: true, onAddProject: onNewSpace)
     }
 
     private func filteredOrSearchEmptyState(options: SessionListOptions) -> some View {

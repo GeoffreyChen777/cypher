@@ -22,13 +22,15 @@ use crate::{
 };
 
 mod dialogs;
-mod model;
+pub(crate) mod model;
 mod oauth;
 mod rows;
+mod runtime;
 
 use model::*;
+use runtime::{AgentRuntimeCard, AgentRuntimeEvent};
 
-const CLAUDE_CODE_INSTALL: &str = "https://code.claude.com/docs/en/quickstart";
+pub(crate) const CLAUDE_CODE_INSTALL: &str = "https://code.claude.com/docs/en/quickstart";
 
 fn status_color(theme: &Theme, state: &str) -> gpui::Hsla {
     match state {
@@ -234,6 +236,9 @@ pub struct ProvidersPage {
     /// The Antigravity row's Manage dialog is open.
     agy_dialog: bool,
     _agy_observer: Subscription,
+    /// Agent Runtime status & install card at the bottom of the page.
+    runtime: Entity<AgentRuntimeCard>,
+    _runtime_sub: Subscription,
 }
 
 impl ProvidersPage {
@@ -276,6 +281,12 @@ impl ProvidersPage {
         };
         let antigravity = cx.new(|cx| AntigravityControl::new(state.clone(), target.clone(), cx));
         let agy_observer = cx.observe(&antigravity, |_, _, cx| cx.notify());
+        let runtime = cx.new(|cx| AgentRuntimeCard::new(state.clone(), target.clone(), cx));
+        let runtime_sub = cx.subscribe(&runtime, |page: &mut Self, _, event, cx| {
+            if matches!(event, AgentRuntimeEvent::Installed) {
+                page.call(methods::LIST_PI_PROVIDERS, serde_json::json!({}), cx);
+            }
+        });
         let mut page = Self {
             state,
             target,
@@ -286,6 +297,8 @@ impl ProvidersPage {
             antigravity,
             agy_dialog: false,
             _agy_observer: agy_observer,
+            runtime,
+            _runtime_sub: runtime_sub,
             snapshot: Loadable::Idle,
             form: None,
             confirm: None,
@@ -690,6 +703,7 @@ impl Render for ProvidersPage {
                     )),
             );
         }
+        body = body.child(self.runtime.clone());
         let modal = self.render_modal(window, &theme, cx);
         div()
             .id("providers-page")
@@ -1476,5 +1490,149 @@ mod tests {
             }
             assert!(crate::kit::theme::contrast_ratio(theme.on_solid, theme.solid) >= 4.5);
         }
+    }
+
+    #[gpui::test]
+    fn runtime_install_progress_is_device_scoped_and_reloads_providers(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::settings::setup::tests::{RuntimeFixture, pump_until};
+        use gpui::AppContext as _;
+        use std::{
+            sync::{Arc, atomic::Ordering},
+            time::Duration,
+        };
+
+        cx.background_executor.allow_parking();
+        let data = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fixture = Arc::new(RuntimeFixture::default());
+        let engine_dir = data.path().to_path_buf();
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        std::fs::write(engine_dir.join("device-id"), "setup-test").unwrap();
+        let port = cypher_env::ipc_socket(&engine_dir).unwrap();
+        let listener = runtime
+            .block_on(cypher_rpc::LocalListener::bind(&port))
+            .unwrap();
+        runtime.spawn(listener.serve(fixture.clone()));
+        let state = cx.update(|cx| {
+            gpui_tokio::init(cx);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            let state = cx.new(|_| AppState::new());
+            AppState::bootstrap(
+                state.clone(),
+                data.path().join("preferences"),
+                crate::state::EngineBootConfig {
+                    data_dir: data.path().into(),
+                    ipc_socket: port.clone(),
+                    edge_url: "http://127.0.0.1:1".into(),
+                    edge_token: None,
+                    org_id: None,
+                    workos_client_id: None,
+                    default_harness: cypher_proto::HarnessId::Mock,
+                },
+                cx,
+            );
+            state
+        });
+        pump_until(cx, || cx.update(|cx| state.read(cx).engine().is_some()));
+        let target = cx.update(|cx| {
+            state.update(cx, |state, _| {
+                state.devices.push(
+                    serde_json::from_value(serde_json::json!({
+                        "id": "remote-test", "name": "Remote Linux", "platform": "linux",
+                        "lastSeenAt": chrono::Utc::now(),
+                    }))
+                    .unwrap(),
+                )
+            });
+            let target = cx.new(|cx| DeviceTarget::new(state.clone(), cx));
+            target.update(cx, |target, cx| {
+                target.select(Some("remote-test".into()), cx).unwrap()
+            });
+            target
+        });
+        let window = cx.open_window(gpui::size(px(960.0), px(900.0)), |_, cx| {
+            ProvidersPage::new(state, target.clone(), ProviderIntent::List, cx)
+        });
+        let page = window.root(cx).unwrap();
+        let runtime_card = cx.update(|cx| page.read(cx).runtime.clone());
+        pump_until(cx, || cx.update(|cx| runtime_card.read(cx).is_ready()));
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        let initial_provider_calls = fixture
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == methods::LIST_PI_PROVIDERS)
+            .count();
+        for attempt in 1..=2 {
+            visual.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear();
+            });
+            let button = visual.debug_bounds("providers-install-runtime").unwrap();
+            visual.simulate_click(button.center(), Default::default());
+            pump_until(cx, || fixture.installs.load(Ordering::SeqCst) == attempt);
+            assert!(
+                target
+                    .update(cx, |target, cx| target.select(None, cx))
+                    .is_err()
+            );
+            cx.background_executor
+                .advance_clock(Duration::from_millis(350));
+            pump_until(cx, || {
+                cx.update(|cx| runtime_card.read(cx).runtime_status().is_some())
+            });
+            cx.update(|cx| {
+                assert_eq!(
+                    super::super::setup::runtime_progress_label(
+                        runtime_card.read(cx).runtime_status()
+                    ),
+                    "Downloading… 50%"
+                )
+            });
+            fixture.finish.notify_one();
+            pump_until(cx, || cx.update(|cx| !runtime_card.read(cx).is_busy()));
+            cx.update(|cx| {
+                assert!(!runtime_card.read(cx).has_progress_task());
+                assert!(!target.read(cx).locked());
+                if attempt == 1 {
+                    assert!(
+                        runtime_card
+                            .read(cx)
+                            .error()
+                            .unwrap()
+                            .contains("Remote Linux")
+                    );
+                } else {
+                    assert!(runtime_card.read(cx).is_installed());
+                }
+            });
+        }
+        pump_until(cx, || {
+            fixture
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(m, _)| m == methods::LIST_PI_PROVIDERS)
+                .count()
+                > initial_provider_calls
+        });
+        let requests = fixture.requests.lock().unwrap();
+        for (method, params) in requests.iter().filter(|(method, _)| {
+            matches!(
+                method.as_str(),
+                methods::INSTALL_PI | methods::PI_RUNTIME_STATUS
+            )
+        }) {
+            assert_eq!(params["targetDeviceId"], "remote-test", "{method}");
+        }
+        drop(requests);
+        let polls = fixture.polls.load(Ordering::SeqCst);
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(fixture.polls.load(Ordering::SeqCst), polls);
     }
 }

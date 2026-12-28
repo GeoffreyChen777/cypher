@@ -29,6 +29,7 @@ struct HomeView: View {
     /// Tracks window size so `DuoVerticalBarMetricsProbe` re-reads on rotation.
     @State private var shellSize: CGSize = .zero
     @State private var showNewSpace = false
+    @State private var showSettings = false
     @State private var showNotifications = false
     @State private var showPermissions = false
     @State private var showProviders = false
@@ -804,6 +805,7 @@ struct HomeView: View {
                     open(.newSession(spaceId: spaceId))
                 }
             }
+            .sheet(isPresented: $showSettings) { SettingsSheet() }
             .sheet(isPresented: $showNotifications) { NotificationSettingsView() }
             .sheet(isPresented: $showPermissions) { PermissionSettingsView() }
             .sheet(isPresented: $showProviders) { ProvidersSettingsView() }
@@ -1000,7 +1002,10 @@ struct HomeView: View {
     /// with `-route bot:<id>` opens on the workspace's screen.)
     private func applyWorkspaceLaunchSheet() {
         guard model.demo != nil, let spec = model.launchSheet else { return }
-        if spec == "memory" {
+        if spec == "settings" {
+            model.launchSheet = nil
+            showSettings = true
+        } else if spec == "memory" {
             model.launchSheet = nil
             showMemory = true
         } else if spec == "encryption" {
@@ -1028,34 +1033,9 @@ struct HomeView: View {
 
     // MARK: Chrome
 
-    @ViewBuilder private var accountMenuItems: some View {
-        if let profile = model.profile, model.demo == nil {
-            // Who's signed in, as the desktop's account menu heads it.
-            Section {
-                Text(profile.name ?? profile.email ?? "Signed in")
-                if profile.name != nil, let email = profile.email { Text(email) }
-            }
-        }
-        if model.demo != nil {
-            Text("Demo mode")
-        }
-        AppearancePicker()
-        Button("Notifications") { showNotifications = true }
-        Button("Permissions") { showPermissions = true }
-            .disabled(model.devices.isEmpty)
-        Button("Providers") { showProviders = true }
-            .disabled(model.devices.isEmpty)
-        Button("Paired devices") { showPairing = true }
-            .disabled(model.config?.trust == nil)
-        Button("Encryption") { showEncryption = true }
-            .disabled(model.config?.e2e == nil && model.demo == nil)
-        Button("Memory") { showMemory = true }
-        Button("Sign out", role: .destructive) { model.signOut() }
-    }
-
     private var accountMenu: some View {
-        Menu {
-            accountMenuItems
+        Button {
+            showSettings = true
         } label: {
             if let profile = model.profile {
                 AccountAvatar(profile: profile)
@@ -1064,11 +1044,12 @@ struct HomeView: View {
             }
         }
         .accessibilityLabel("Account")
+        .accessibilityIdentifier("account-menu")
     }
 
     private var tabletAccountMenu: some View {
-        Menu {
-            accountMenuItems
+        Button {
+            showSettings = true
         } label: {
             if let profile = model.profile {
                 AccountAvatar(profile: profile, size: 26)
@@ -1077,6 +1058,7 @@ struct HomeView: View {
                     .font(.system(size: 18, weight: .regular))
             }
         }
+        .buttonStyle(.plain)
         .frame(width: 30, height: 30)
         .contentShape(Circle())
         .hoverEffect(.highlight)
@@ -1085,8 +1067,8 @@ struct HomeView: View {
     }
 
     private var duoRailAccountMenu: some View {
-        Menu {
-            accountMenuItems
+        Button {
+            showSettings = true
         } label: {
             Group {
                 if let profile = model.profile {
@@ -1241,15 +1223,8 @@ struct HomeView: View {
     }
 
     private var sessionsEmptyState: some View {
-        ContentUnavailableView {
-            Label("No Projects", systemImage: "folder.badge.plus")
-        } description: {
-            Text(
-                "Connect Cypher on a Mac or Linux device, then add a project folder. This phone is a remote control — no Runtime is needed here."
-            )
-        } actions: {
-            Button("Add Project") { showNewSpace = true }
-                .buttonStyle(.glass)
+        SessionsEmptyStateView(devices: model.devices) {
+            showNewSpace = true
         }
     }
 

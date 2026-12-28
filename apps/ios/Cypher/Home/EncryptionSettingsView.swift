@@ -7,51 +7,61 @@
 import SwiftUI
 
 struct EncryptionSettingsView: View {
+    var embedded = false
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
     @State private var sheet: RecoveryPassphraseSheet.Mode?
     @State private var actionError: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let keyring = model.config?.e2e {
-                    EncryptionSettingsContent(
-                        status: keyring.status, working: keyring.working, deviceName: deviceName,
-                        open: { sheet = $0 },
-                        setNewChats: { encrypted in
-                            Task { @MainActor in
-                                do {
-                                    actionError = nil
-                                    try await keyring.setNewChatsEncrypted(encrypted)
-                                } catch {
-                                    actionError = error.localizedDescription
-                                }
+        if embedded {
+            formBody
+        } else {
+            NavigationStack {
+                formBody
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
+                    }
+            }
+        }
+    }
+
+    private var formBody: some View {
+        Form {
+            if let keyring = model.config?.e2e {
+                EncryptionSettingsContent(
+                    status: keyring.status, working: keyring.working, deviceName: deviceName,
+                    open: { sheet = $0 },
+                    setNewChats: { encrypted in
+                        Task { @MainActor in
+                            do {
+                                actionError = nil
+                                try await keyring.setNewChatsEncrypted(encrypted)
+                            } catch {
+                                actionError = error.localizedDescription
                             }
-                        }, actionError: actionError)
-                } else if model.demo != nil {
-                    EncryptionSettingsContent(
-                        status: DemoDataset.e2eStatus, working: false, deviceName: deviceName,
-                        open: { sheet = $0 }, setNewChats: { _ in }, actionError: nil)
-                } else {
-                    Text("Encryption needs a signed-in account.")
-                        .font(Theme.sans(13)).foregroundStyle(Theme.textMuted)
-                }
+                        }
+                    }, actionError: actionError)
+            } else if model.demo != nil {
+                EncryptionSettingsContent(
+                    status: DemoDataset.e2eStatus, working: false, deviceName: deviceName,
+                    open: { sheet = $0 }, setNewChats: { _ in }, actionError: nil)
+            } else {
+                Text("Encryption needs a signed-in account.")
+                    .font(Theme.sans(13)).foregroundStyle(Theme.textMuted)
             }
-            .navigationTitle("Encryption")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } }
-            }
-            .task {
-                await model.config?.trust?.sync()
-                await model.config?.e2e?.sync()
-            }
-            .sheet(item: $sheet) { mode in
-                RecoveryPassphraseSheet(
-                    mode: mode, keyring: model.config?.e2e,
-                    demoOutcome: model.demo != nil ? E2EKeyring.text(.wrongPassphrase) : nil)
-            }
+        }
+        .navigationTitle("Encryption")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await model.config?.trust?.sync()
+            await model.config?.e2e?.sync()
+        }
+        .sheet(item: $sheet) { mode in
+            RecoveryPassphraseSheet(
+                mode: mode, keyring: model.config?.e2e,
+                demoOutcome: model.demo != nil ? E2EKeyring.text(.wrongPassphrase) : nil)
         }
     }
 

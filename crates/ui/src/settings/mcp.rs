@@ -36,12 +36,31 @@ pub struct McpPage {
     notice: Option<String>,
     delete: Option<DeleteConfirmation>,
     login: Option<login::LoginForm>,
+    embedded: bool,
 }
 
 impl McpPage {
+    #[cfg(test)]
     pub fn new(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, false, cx)
+    }
+
+    pub fn new_embedded(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        embedded: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let generation = target.read(cx).generation();
@@ -74,6 +93,7 @@ impl McpPage {
             notice: None,
             delete: None,
             login: None,
+            embedded,
         };
         page.load(cx);
         page
@@ -473,7 +493,7 @@ impl Render for McpPage {
                             .text_size(px(13.0))
                             .text_color(theme.text_muted)
                             .child(SharedString::from(
-                                "No MCP servers in Cypher's isolated Pi runtime yet.",
+                                "No MCP servers configured on this host yet.",
                             )),
                     )
                     .into_any_element()
@@ -484,7 +504,7 @@ impl Render for McpPage {
                     content = content.child(widgets::warning_strip(
                         &theme,
                         snapshot.unavailable.clone().unwrap_or_else(|| {
-                            "Update Cypher and the Pi Runtime on this device to manage MCP servers."
+                            "Update Cypher and the Agent Runtime on this host to manage MCP servers."
                                 .into()
                         }),
                     ));
@@ -520,48 +540,96 @@ impl Render for McpPage {
             .login
             .as_ref()
             .map(|_| self.render_mcp_login(&theme, cx));
+        let add_button = popover::btn_primary(&theme, "Add MCP")
+            .id("mcp-add")
+            .debug_selector(|| "mcp-add".into())
+            .when(!can_add, |el| el.opacity(0.45))
+            .when(can_add, |el| {
+                el.on_click(cx.listener(|page, _, window, cx| page.open_add(window, cx)))
+            });
+
+        let header = if self.embedded {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    widgets::page_subtitle(
+                        &theme,
+                        "MCP servers and credentials belong to the selected host. Local commands and paths run there.",
+                    )
+                    .mt(px(0.0))
+                    .flex_1()
+                    .max_w(px(560.0))
+                    .line_height(px(20.0)),
+                )
+                .child(add_button)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(widgets::page_header(
+                            &theme,
+                            "MCP",
+                            match &self.snapshot {
+                                Loadable::Ready(snapshot) => Some(snapshot.servers.len()),
+                                _ => None,
+                            },
+                        ))
+                        .child(add_button),
+                )
+                .child(
+                    widgets::page_subtitle(
+                        &theme,
+                        "MCP servers and credentials belong to the selected device. Local commands and paths run on that host.",
+                    )
+                    .max_w(px(560.0))
+                    .line_height(px(20.0)),
+                )
+        };
+
+        let content = div()
+            .flex()
+            .flex_col()
+            .child(header)
+            .when(!self.target.read(cx).is_local(), |el| {
+                el.child(widgets::page_subtitle(
+                    &theme,
+                    "Open the authorization link here, then paste the full callback URL. Credentials stay on the selected host.",
+                ))
+            })
+            .when_some(self.target.read(cx).unavailable(cx), |el, error| {
+                el.child(widgets::warning_strip(&theme, error))
+            })
+            .children(
+                self.error
+                    .clone()
+                    .map(|message| widgets::error_strip(&theme, message).into_any_element()),
+            )
+            .children(
+                self.notice
+                    .clone()
+                    .map(|notice| widgets::page_subtitle(&theme, notice)),
+            )
+            .children(form)
+            .children(delete)
+            .children(login)
+            .child(body);
+
+        if self.embedded {
+            return div().id("mcp-page").w_full().child(content);
+        }
+
         div()
             .id("mcp-page")
             .size_full()
             .overflow_y_scroll()
-            .child(
-                widgets::page_column()
-                    .child(div().flex().items_center().justify_between().child(widgets::page_header(
-                        &theme,
-                        "MCP",
-                        match &self.snapshot {
-                            Loadable::Ready(snapshot) => Some(snapshot.servers.len()),
-                            _ => None,
-                        },
-                    )).child(
-                        popover::btn_primary(&theme, "Add MCP")
-                            .id("mcp-add")
-                            .debug_selector(|| "mcp-add".into())
-                            .when(!can_add, |el| el.opacity(0.45))
-                            .when(can_add, |el| el.on_click(cx.listener(|page, _, window, cx| page.open_add(window, cx)))),
-                    ))
-                    .child(
-                        widgets::page_subtitle(
-                            &theme,
-                            "MCP servers and credentials belong to the selected device. Local commands and paths run on that host.",
-                        )
-                        .max_w(px(560.0))
-                        .line_height(px(20.0)),
-                    )
-                    .when(!self.target.read(cx).is_local(), |el| el.child(widgets::page_subtitle(
-                        &theme, "Open the authorization link here, then paste the full callback URL. Credentials stay on the selected host.")))
-                    .when_some(self.target.read(cx).unavailable(cx), |el, error|
-                        el.child(widgets::warning_strip(&theme, error)))
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|message| widgets::error_strip(&theme, message).into_any_element()),
-                    )
-                    .children(self.notice.clone().map(|notice| widgets::page_subtitle(&theme, notice)))
-                    .children(form)
-                    .children(delete)
-                    .children(login)
-                    .child(body),
-            )
+            .child(widgets::page_column().child(content))
     }
 }

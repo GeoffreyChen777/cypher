@@ -57,6 +57,7 @@ pub struct GithubPage {
     error: Option<String>,
     task: Option<Task<()>>,
     poll_task: Option<Task<()>>,
+    embedded: bool,
     _target_observer: Subscription,
 }
 
@@ -69,9 +70,18 @@ fn source_label(source: GithubCredentialSource) -> &'static str {
 }
 
 impl GithubPage {
-    pub fn new(
+    pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        embedded: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let generation = target.read(cx).generation();
@@ -96,6 +106,7 @@ impl GithubPage {
             error: None,
             task: None,
             poll_task: None,
+            embedded,
             _target_observer: observer,
         };
         page.load(cx);
@@ -578,14 +589,21 @@ impl Render for GithubPage {
                     .into_any_element(),
             }
         };
-        let column = widgets::page_column()
-            .child(widgets::page_header(&theme, "GitHub", None))
-            .child(widgets::page_subtitle(
-                &theme,
-                format!(
-                    "Sign in on each device that hosts your projects. {device} uses it to read the issues you reference with #; the token stays on {device}."
-                ),
-            ))
+        let content = div()
+            .flex()
+            .flex_col()
+            .when(!self.embedded, |el| {
+                el.child(widgets::page_header(&theme, "GitHub", None))
+            })
+            .child(
+                widgets::page_subtitle(
+                    &theme,
+                    format!(
+                        "Sign in on each host that serves your projects. {device} uses it to read the issues you reference with #; the token stays on {device}."
+                    ),
+                )
+                .when(self.embedded, |el| el.mt(px(0.0))),
+            )
             .children(
                 self.target
                     .read(cx)
@@ -598,10 +616,13 @@ impl Render for GithubPage {
                     .map(|error| widgets::error_strip(&theme, error)),
             )
             .child(card);
+        if self.embedded {
+            return div().id("github-settings-page").w_full().child(content);
+        }
         div()
             .id("github-settings-page")
             .size_full()
             .overflow_y_scroll()
-            .child(column)
+            .child(widgets::page_column().child(content))
     }
 }

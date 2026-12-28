@@ -675,7 +675,7 @@ impl Shell {
                     target.select(Some(target_device.clone()), cx)
                 });
                 match result {
-                    Ok(()) => self.open_settings(SettingsSection::Harnesses, cx),
+                    Ok(()) => self.open_settings(SettingsSection::Providers, cx),
                     Err(error) => {
                         composer.update(cx, |composer, cx| composer.report_error(error, cx))
                     }
@@ -697,7 +697,10 @@ impl Shell {
                     target.select(Some(target_device.clone()), cx)
                 });
                 match result {
-                    Ok(()) => self.open_settings(SettingsSection::Github, cx),
+                    Ok(()) => self.open_settings_target(
+                        SettingsTarget::integrations(IntegrationsTab::Github),
+                        cx,
+                    ),
                     Err(error) => {
                         composer.update(cx, |composer, cx| composer.report_error(error, cx))
                     }

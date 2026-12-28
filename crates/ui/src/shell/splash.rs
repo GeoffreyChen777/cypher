@@ -232,12 +232,19 @@ impl Shell {
         }
     }
 
-    /// Fade the boot splash out once connected (and drop it on a failed
-    /// connection so the gate card shows at once).
-    fn advance_splash(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
-        match state.read(cx).connection {
+    /// Fade the boot splash out once connected AND the ASCII decode animation
+    /// has finished (or immediately under reduced motion). A failed connection
+    /// drops the splash at once so the error gate shows without delay.
+    pub(super) fn advance_splash(&mut self, state: &Entity<AppState>, cx: &mut Context<Self>) {
+        let connection = &state.read(cx).connection;
+        match connection {
             ConnectionStatus::Ready => {
-                if self.splash.phase == SplashPhase::Visible {
+                if should_begin_splash_fade(
+                    self.splash.phase,
+                    connection,
+                    self.splash.clock.finished(),
+                    motion::reduced_motion(cx),
+                ) {
                     self.splash.phase = SplashPhase::FadingOut;
                     self.splash.task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor()
@@ -252,8 +259,82 @@ impl Shell {
                 }
             }
             // Reveal the gate card immediately; the splash never returns mid-session.
-            ConnectionStatus::Failed(_) => self.splash.phase = SplashPhase::Gone,
+            ConnectionStatus::Failed(_) => {
+                self.splash.phase = SplashPhase::Gone;
+                self.splash.task = None;
+            }
             ConnectionStatus::Connecting => {}
         }
+    }
+}
+
+/// Pure gate deciding whether a `SplashPhase::Visible` splash may begin its
+/// exit fade. Requires both a Ready engine and either a finished decode or
+/// reduced motion.
+pub(super) fn should_begin_splash_fade(
+    phase: SplashPhase,
+    connection: &ConnectionStatus,
+    decoded: bool,
+    reduced_motion: bool,
+) -> bool {
+    phase == SplashPhase::Visible
+        && matches!(connection, ConnectionStatus::Ready)
+        && (decoded || reduced_motion)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splash_holds_until_decoded_and_ready_unless_reduced_motion() {
+        assert!(!should_begin_splash_fade(
+            SplashPhase::Visible,
+            &ConnectionStatus::Connecting,
+            false,
+            false
+        ));
+        assert!(!should_begin_splash_fade(
+            SplashPhase::Visible,
+            &ConnectionStatus::Connecting,
+            true,
+            false
+        ));
+        assert!(!should_begin_splash_fade(
+            SplashPhase::Visible,
+            &ConnectionStatus::Ready,
+            false,
+            false
+        ));
+        assert!(should_begin_splash_fade(
+            SplashPhase::Visible,
+            &ConnectionStatus::Ready,
+            true,
+            false
+        ));
+        assert!(should_begin_splash_fade(
+            SplashPhase::Visible,
+            &ConnectionStatus::Ready,
+            false,
+            true
+        ));
+        assert!(!should_begin_splash_fade(
+            SplashPhase::FadingOut,
+            &ConnectionStatus::Ready,
+            true,
+            true
+        ));
+        assert!(!should_begin_splash_fade(
+            SplashPhase::Gone,
+            &ConnectionStatus::Ready,
+            true,
+            true
+        ));
+        assert!(!should_begin_splash_fade(
+            SplashPhase::Visible,
+            &ConnectionStatus::Failed("boom".into()),
+            true,
+            true
+        ));
     }
 }

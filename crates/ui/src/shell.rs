@@ -44,16 +44,19 @@ use crate::prefs::{
 };
 use crate::settings::appearance::AppearancePage;
 use crate::settings::archived::ArchivedPage;
-use crate::settings::commands::{CommandsEvent, CommandsPage};
+use crate::settings::behavior::BehaviorPage;
+use crate::settings::commands::CommandsEvent;
 use crate::settings::device_target::DeviceTarget;
-use crate::settings::devices::DevicesPage;
-use crate::settings::harnesses::HarnessesPage;
-use crate::settings::mcp::McpPage;
+use crate::settings::devices::{AccountSyncAction, DevicesEvent, DevicesPage};
+use crate::settings::integrations::IntegrationsPage;
+pub use crate::settings::nav_model::{
+    BehaviorCard, IntegrationsTab, SettingsGroup, SettingsSection, SettingsTarget, WorkflowsTab,
+};
 use crate::settings::notifications::{NotificationsEvent, NotificationsPage};
 use crate::settings::providers::ProvidersPage;
 use crate::settings::setup::{SetupEvent, SetupPage};
 use crate::settings::shortcuts::{ShortcutsEvent, ShortcutsPage};
-use crate::settings::subagents::SubagentsPage;
+use crate::settings::workflows::WorkflowsPage;
 use crate::state::{
     AppState, ConnectionStatus, EngineBootConfig, EngineMode, GatePhase, Indicator, OrgRow,
     OrgSetup, format_time_ago, org_setup, parse_orgs,
@@ -378,99 +381,6 @@ fn copy_surface_selection(cx: &mut App) -> bool {
     };
     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     true
-}
-
-/// The settings sections.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SettingsSection {
-    Devices,
-    /// End-to-end encrypted chats: keys, recovery passphrase, the default
-    /// for new chats (docs/design/e2e-chats.md §11).
-    Encryption,
-    /// Which harnesses the composer offers (enable/disable toggles).
-    Harnesses,
-    Providers,
-    Titles,
-    Commands,
-    Mcp,
-    /// What agents on the device may touch (the Runtime's permission extension).
-    Permissions,
-    /// The `agents/*.md` profiles a chat can spawn as children.
-    Subagents,
-    /// The device's GitHub sign-in (`#` issue references).
-    Github,
-    Appearance,
-    Notifications,
-    Shortcuts,
-    /// What agents remember: yours and every project's (memory.md §8).
-    Memory,
-    Archived,
-}
-
-impl SettingsSection {
-    pub const DEVICE_SETTINGS: [Self; 7] = [
-        Self::Harnesses,
-        Self::Providers,
-        Self::Subagents,
-        Self::Commands,
-        Self::Mcp,
-        Self::Permissions,
-        Self::Github,
-    ];
-    pub const CLIENT_SETTINGS: [Self; 3] = [Self::Appearance, Self::Notifications, Self::Shortcuts];
-    // Registry and archived conversations span the workspace, not the selected
-    // host. Keep them separate from both host configuration and UI preferences.
-    pub const WORKSPACE_SETTINGS: [Self; 4] = [
-        Self::Devices,
-        Self::Encryption,
-        Self::Memory,
-        Self::Archived,
-    ];
-    pub const NAV_GROUPS: [(&'static str, &'static [Self]); 3] = [
-        ("Device settings", &Self::DEVICE_SETTINGS),
-        ("Client settings", &Self::CLIENT_SETTINGS),
-        ("Account", &Self::WORKSPACE_SETTINGS),
-    ];
-
-    #[cfg(test)]
-    pub const ALL: [SettingsSection; 14] = [
-        SettingsSection::Devices,
-        SettingsSection::Encryption,
-        SettingsSection::Harnesses,
-        SettingsSection::Providers,
-        SettingsSection::Subagents,
-        SettingsSection::Commands,
-        SettingsSection::Mcp,
-        SettingsSection::Permissions,
-        SettingsSection::Github,
-        SettingsSection::Appearance,
-        SettingsSection::Notifications,
-        SettingsSection::Shortcuts,
-        SettingsSection::Memory,
-        SettingsSection::Archived,
-    ];
-
-    /// Sidebar + header label (zeron settings-sidebar.tsx SECTIONS / __root.tsx
-    /// `settingsTitle` — the same strings in both places).
-    pub fn label(self) -> &'static str {
-        match self {
-            SettingsSection::Devices => "Devices",
-            SettingsSection::Encryption => "Encryption",
-            SettingsSection::Harnesses => "Agents",
-            SettingsSection::Providers => "Providers",
-            SettingsSection::Titles => "Automatic titles",
-            SettingsSection::Commands => "Commands",
-            SettingsSection::Mcp => "MCP",
-            SettingsSection::Permissions => "Permissions",
-            SettingsSection::Subagents => "Subagents",
-            SettingsSection::Github => "GitHub",
-            SettingsSection::Appearance => "Appearance",
-            SettingsSection::Notifications => "Notifications",
-            SettingsSection::Shortcuts => "Shortcuts",
-            SettingsSection::Memory => "Memory",
-            SettingsSection::Archived => "Archived sessions",
-        }
-    }
 }
 
 /// What the main outlet shows.
@@ -1162,22 +1072,26 @@ struct ShellMenus {
 /// trip), their subscriptions, and the first-run setup overlay.
 struct SettingsPages {
     devices: Option<Entity<DevicesPage>>,
+    devices_sub: Option<Subscription>,
     encryption: Option<Entity<crate::settings::encryption::EncryptionPage>>,
     archived: Option<Entity<ArchivedPage>>,
     appearance: Option<Entity<AppearancePage>>,
     notifications: Option<Entity<NotificationsPage>>,
     shortcuts: Option<Entity<ShortcutsPage>>,
     providers: Option<Entity<ProvidersPage>>,
-    titles: Option<Entity<crate::settings::titles::TitlesPage>>,
     target: Entity<DeviceTarget>,
-    harnesses: Option<Entity<HarnessesPage>>,
-    commands: Option<Entity<CommandsPage>>,
-    commands_sub: Option<Subscription>,
-    mcp: Option<Entity<McpPage>>,
+    _target_observer: Subscription,
+    behavior: Option<Entity<BehaviorPage>>,
+    workflows: Option<Entity<WorkflowsPage>>,
+    workflows_sub: Option<Subscription>,
+    integrations: Option<Entity<IntegrationsPage>>,
     permissions: Option<Entity<crate::settings::permissions::PermissionsPage>>,
-    subagents: Option<Entity<SubagentsPage>>,
-    github: Option<Entity<crate::settings::github::GithubPage>>,
     memory: Option<Entity<crate::settings::memory::MemorySettingsPage>>,
+    search_input: Entity<TextInput>,
+    _search_sub: Subscription,
+    pending_behavior_card: Option<BehaviorCard>,
+    pending_workflows_tab: Option<WorkflowsTab>,
+    pending_integrations_tab: Option<IntegrationsTab>,
     setup: Option<Entity<SetupPage>>,
     setup_sub: Option<Subscription>,
     /// Continue/Skip dismissed the overlay for this process.
@@ -1417,9 +1331,10 @@ struct Attention {
     notification_activity: crate::shell::notification_activity::DesktopActivity,
 }
 
-/// The boot splash: its phase and the fade-out timer.
+/// The boot splash: its phase, frame-clamped decode clock, and fade-out timer.
 struct Splash {
     phase: SplashPhase,
+    clock: loaders::SplashClock,
     task: Option<Task<()>>,
 }
 
@@ -1655,6 +1570,13 @@ impl Shell {
         let comment_popup_events = Self::subscribe_comment_popup(&comment_popup, cx);
         let ticker = Self::spawn_heartbeat(cx);
         let settings_target = cx.new(|cx| DeviceTarget::new(state.clone(), cx));
+        let target_observer = cx.observe(&settings_target, |_, _, cx| cx.notify());
+        let search_input = cx.new(|cx| TextInput::settings_field("Search settings…", false, cx));
+        let search_sub = cx.subscribe(&search_input, |_: &mut Shell, _, event, cx| {
+            if matches!(event, TextInputEvent::Edited) {
+                cx.notify();
+            }
+        });
         let settings = UiSettings::load(&data_dir);
         // A project window's entry here is the file's; the main window's
         // live copy replaces it right after the window opens
@@ -1668,7 +1590,7 @@ impl Shell {
             // Bind the customizable shortcuts from the persisted keymap.
             apply_keymap(cx, &settings.keymap);
         }
-        let route = Self::boot_route(&state, main_window, cx);
+        let (route, boot_target) = Self::boot_route(&state, main_window, cx);
         let (debug_dialog, debug_setup, debug_gate) = debug_knobs(main_window);
         let whats_new_due = main_window
             && crate::whats_new::should_show(
@@ -1700,22 +1622,26 @@ impl Shell {
             nav,
             pages: SettingsPages {
                 devices: None,
+                devices_sub: None,
                 encryption: None,
                 archived: None,
                 appearance: None,
                 notifications: None,
                 shortcuts: None,
                 providers: None,
-                titles: None,
                 target: settings_target,
-                harnesses: None,
-                commands: None,
-                commands_sub: None,
-                mcp: None,
+                _target_observer: target_observer,
+                behavior: None,
+                workflows: None,
+                workflows_sub: None,
+                integrations: None,
                 permissions: None,
-                subagents: None,
-                github: None,
                 memory: None,
+                search_input,
+                _search_sub: search_sub,
+                pending_behavior_card: boot_target.and_then(|target| target.behavior_card),
+                pending_workflows_tab: boot_target.and_then(|target| target.workflows_tab),
+                pending_integrations_tab: boot_target.and_then(|target| target.integrations_tab),
                 setup: None,
                 setup_sub: None,
                 setup_dismissed: false,
@@ -1785,6 +1711,7 @@ impl Shell {
             titlebar: TitlebarState::default(),
             splash: Splash {
                 phase: SplashPhase::Visible,
+                clock: loaders::SplashClock::new(),
                 task: None,
             },
             save_task: None,
@@ -1897,37 +1824,29 @@ impl Shell {
         })
     }
 
-    /// Dev/testing knob: `CYPHER_OPEN_ROUTE=settings[/<section>]` boots
-    /// straight into a settings section — these pages have no deep link and
-    /// synthetic input can't reach them on headless compositors.
-    fn boot_route(state: &Entity<AppState>, main_window: bool, cx: &mut Context<Self>) -> Route {
-        match cypher_env::var("OPEN_ROUTE")
-            .filter(|_| main_window)
-            .as_deref()
-        {
-            Some("settings") => Route::Settings(SettingsSection::Harnesses),
-            Some("settings/devices") => Route::Settings(SettingsSection::Devices),
-            Some("settings/encryption") => Route::Settings(SettingsSection::Encryption),
-            Some("settings/providers") => Route::Settings(SettingsSection::Providers),
-            Some("settings/titles") => Route::Settings(SettingsSection::Titles),
-            Some("settings/harnesses") => Route::Settings(SettingsSection::Harnesses),
-            Some("settings/commands") => Route::Settings(SettingsSection::Commands),
-            Some("settings/mcp") => Route::Settings(SettingsSection::Mcp),
-            Some("settings/permissions") => Route::Settings(SettingsSection::Permissions),
-            Some("settings/subagents") => Route::Settings(SettingsSection::Subagents),
-            Some("settings/github") => Route::Settings(SettingsSection::Github),
-            Some("settings/appearance") => Route::Settings(SettingsSection::Appearance),
-            Some("settings/notifications") => Route::Settings(SettingsSection::Notifications),
-            Some("settings/shortcuts") => Route::Settings(SettingsSection::Shortcuts),
-            Some("settings/memory") => Route::Settings(SettingsSection::Memory),
-            Some("settings/archived") => Route::Settings(SettingsSection::Archived),
-            // `new` pins the new-chat canvas (suppresses boot auto-select).
-            Some("new") => {
-                state.update(cx, |s, _| s.auto_selected = true);
-                Route::Chat
+    /// Dev/testing knob: `CYPHER_OPEN_ROUTE=settings[/<section>]` (or
+    /// `CYPHER_ROUTE=…`) boots straight into a settings section — these pages
+    /// have no deep link and synthetic input can't reach them on headless
+    /// compositors.
+    fn boot_route(
+        state: &Entity<AppState>,
+        main_window: bool,
+        cx: &mut Context<Self>,
+    ) -> (Route, Option<SettingsTarget>) {
+        let raw = cypher_env::var("OPEN_ROUTE")
+            .or_else(|| cypher_env::var("ROUTE"))
+            .filter(|_| main_window);
+        if let Some(raw) = raw.as_deref() {
+            if let Some(target) = crate::settings::nav_model::parse_settings_route(raw) {
+                return (Route::Settings(target.section), Some(target));
             }
-            _ => Route::Chat,
+            // `new` pins the new-chat canvas (suppresses boot auto-select).
+            if raw == "new" {
+                state.update(cx, |s, _| s.auto_selected = true);
+                return (Route::Chat, None);
+            }
         }
+        (Route::Chat, None)
     }
 
     // ---- layout state ----

@@ -39,12 +39,32 @@ impl Shell {
         }
         let state = self.state.clone();
         let page = cx.new(|cx| SetupPage::new(state, cx));
-        self.pages.setup_sub = Some(cx.subscribe(&page, |this, _, event: &SetupEvent, cx| {
-            this.complete_setup(cx);
-            if matches!(event, SetupEvent::ConfigureProviders) {
-                this.open_providers(ProviderIntent::Add, cx);
-            }
-        }));
+        self.pages.setup_sub =
+            Some(
+                cx.subscribe(&page, |this, _, event: &SetupEvent, cx| match event {
+                    SetupEvent::Continue => {
+                        this.complete_setup(cx);
+                    }
+                    SetupEvent::ConfigureProviders => {
+                        this.complete_setup(cx);
+                        this.open_providers(ProviderIntent::List, cx);
+                    }
+                    SetupEvent::StartSyncSignIn => {
+                        this.start_sign_in(cx);
+                    }
+                    SetupEvent::StepChanged => {
+                        cx.notify();
+                    }
+                    SetupEvent::Finish { space_id, bot } => {
+                        this.complete_setup(cx);
+                        if let Some(bot) = bot.clone() {
+                            this.show_new_bot(bot, cx);
+                        } else if let Some(space_id) = space_id.clone() {
+                            this.land_in_space(space_id, cx);
+                        }
+                    }
+                }),
+            );
         self.pages.setup = Some(page);
     }
 
@@ -62,10 +82,43 @@ impl Shell {
     pub(super) fn render_setup_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_setup_page(cx);
         let theme = Theme::of(cx).clone();
+        let step_label = self
+            .pages
+            .setup
+            .as_ref()
+            .map(|page| page.read(cx).step().header_label())
+            .unwrap_or_default();
         let inner = match &self.pages.setup {
             Some(page) => page.clone().into_any_element(),
             None => Empty.into_any_element(),
         };
+        let fullscreen = self.titlebar.fullscreen.unwrap_or(false);
+        let left_inset: f32 = if cfg!(target_os = "macos") && !fullscreen {
+            84.0
+        } else {
+            16.0
+        };
+        let right_inset = titlebar_right_padding(cfg!(target_os = "windows"), 16.0);
+        let side_inset = left_inset.max(right_inset);
+        let titlebar = self.titlebar_drag_region(
+            "setup-titlebar",
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(42.0))
+                .px(px(side_inset))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted.opacity(0.75))
+                        .child(SharedString::from(step_label)),
+                ),
+            cx,
+        );
         div()
             .id("setup-overlay")
             .absolute()
@@ -76,12 +129,20 @@ impl Shell {
             .child(grid_backdrop(&theme))
             .child(
                 div()
-                    .id("setup-overlay-body")
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .min_h_0()
-                    .child(inner),
+                    .flex()
+                    .flex_col()
+                    .child(titlebar)
+                    .child(
+                        div()
+                            .id("setup-overlay-body")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(inner),
+                    ),
             )
             .into_any_element()
     }
@@ -124,6 +185,30 @@ impl Shell {
         }
     }
 
+    pub(super) fn clear_settings_search(&mut self, cx: &mut Context<Self>) {
+        if !self.pages.search_input.read(cx).text().is_empty() {
+            self.pages
+                .search_input
+                .update(cx, |input, cx| input.set_text("", cx));
+        }
+    }
+
+    pub(super) fn open_settings_target(&mut self, target: SettingsTarget, cx: &mut Context<Self>) {
+        if self.is_project_window() {
+            let device = self.pages.target.read(cx).id().map(str::to_string);
+            self.forward_to_main(cx, move |main, cx| {
+                main.aim_settings_target(device, cx);
+                main.open_settings_target(target, cx);
+            });
+            return;
+        }
+        self.clear_settings_search(cx);
+        self.pages.pending_behavior_card = target.behavior_card;
+        self.pages.pending_workflows_tab = target.workflows_tab;
+        self.pages.pending_integrations_tab = target.integrations_tab;
+        self.open_settings(target.section, cx);
+    }
+
     pub(super) fn open_settings(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         // Settings are app-wide: a project window opens them in the main
         // window, carrying over the device its composer aimed them at.
@@ -135,45 +220,33 @@ impl Shell {
             });
             return;
         }
+        self.clear_settings_search(cx);
         if let Some(page) = &self.pages.providers {
             page.update(cx, |page, cx| page.dismiss(cx));
         }
         if section == SettingsSection::Providers {
             self.pages.providers = None;
         }
-        if section == SettingsSection::Titles {
-            self.pages.titles = None;
-        }
         // Persisted chat preferences live in the global, not in this editor.
         // Re-enter without a stale font popup or an unfinished HEX draft.
         if section == SettingsSection::Appearance {
             self.pages.appearance = None;
         }
-        // Recreate per visit: the page's ListHarnesses load re-probes which
-        // CLIs are installed, so installing one shows up on the next open.
-        if section == SettingsSection::Harnesses {
-            self.pages.harnesses = None;
+        // Recreate host-scoped pages on each visit so freshly installed CLIs,
+        // updated profiles, sandbox status, or `gh auth login` changes appear
+        // without restarting.
+        if section == SettingsSection::Behavior {
+            self.pages.behavior = None;
         }
-        if section == SettingsSection::Commands {
-            self.pages.commands = None;
+        if section == SettingsSection::Workflows {
+            self.pages.workflows = None;
+            self.pages.workflows_sub = None;
         }
-        if section == SettingsSection::Mcp {
-            self.pages.mcp = None;
+        if section == SettingsSection::Integrations {
+            self.pages.integrations = None;
         }
-        // The device's sandbox status and MCP servers can change between
-        // visits: re-read them.
         if section == SettingsSection::Permissions {
             self.pages.permissions = None;
-        }
-        // Same reason as the pages above: the profiles are files on the target
-        // device, so a fresh visit re-reads them.
-        if section == SettingsSection::Subagents {
-            self.pages.subagents = None;
-        }
-        // Re-read the sign-in on every visit: a `gh auth login` in a terminal
-        // or an expired token should show without restarting.
-        if section == SettingsSection::Github {
-            self.pages.github = None;
         }
         self.dismiss_comment_popup(cx);
         self.route = Route::Settings(section);
@@ -198,6 +271,7 @@ impl Shell {
     }
 
     pub(super) fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.clear_settings_search(cx);
         if let Some(page) = &self.pages.providers {
             page.update(cx, |page, cx| page.dismiss(cx));
         }
@@ -268,21 +342,6 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match section {
-            SettingsSection::Titles => {
-                if self.pages.titles.is_none() {
-                    let state = self.state.clone();
-                    let target = self.pages.target.clone();
-                    self.pages.titles = Some(
-                        cx.new(|cx| crate::settings::titles::TitlesPage::new(state, target, cx)),
-                    );
-                }
-                self.pages
-                    .titles
-                    .as_ref()
-                    .unwrap()
-                    .clone()
-                    .into_any_element()
-            }
             SettingsSection::Providers => {
                 if self.pages.providers.is_none() {
                     let state = self.state.clone();
@@ -298,10 +357,104 @@ impl Shell {
                     .clone()
                     .into_any_element()
             }
-            SettingsSection::Devices => {
+            SettingsSection::Permissions => {
+                if self.pages.permissions.is_none() {
+                    let state = self.state.clone();
+                    let target = self.pages.target.clone();
+                    self.pages.permissions = Some(cx.new(|cx| {
+                        crate::settings::permissions::PermissionsPage::new(state, target, cx)
+                    }));
+                }
+                match &self.pages.permissions {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Behavior => {
+                if self.pages.behavior.is_none() {
+                    let state = self.state.clone();
+                    let target = self.pages.target.clone();
+                    self.pages.behavior = Some(cx.new(|cx| BehaviorPage::new(state, target, cx)));
+                }
+                if let (Some(page), Some(card)) = (
+                    &self.pages.behavior,
+                    self.pages.pending_behavior_card.take(),
+                ) {
+                    page.update(cx, |page, cx| page.expand(card, cx));
+                }
+                match &self.pages.behavior {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Workflows => {
+                let pending_tab = self.pages.pending_workflows_tab.take();
+                if self.pages.workflows.is_none() {
+                    let state = self.state.clone();
+                    let shown = self.settings.shown_slash_commands.clone();
+                    let target = self.pages.target.clone();
+                    let initial = pending_tab.unwrap_or(WorkflowsTab::Commands);
+                    let page = cx.new(|cx| WorkflowsPage::new(state, target, shown, initial, cx));
+                    self.pages.workflows_sub = Some(cx.subscribe(
+                        &page,
+                        |this: &mut Shell, _, event: &CommandsEvent, cx| {
+                            let CommandsEvent::Changed(shown) = event;
+                            this.settings.shown_slash_commands = shown.clone();
+                            crate::prefs::slash_commands::publish_shown(shown.clone(), cx);
+                            this.schedule_save(cx);
+                            cx.notify();
+                        },
+                    ));
+                    self.pages.workflows = Some(page);
+                } else if let (Some(page), Some(tab)) = (&self.pages.workflows, pending_tab) {
+                    page.update(cx, |page, cx| page.set_tab(tab, cx));
+                }
+                match &self.pages.workflows {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::Integrations => {
+                let pending_tab = self.pages.pending_integrations_tab.take();
+                if self.pages.integrations.is_none() {
+                    let state = self.state.clone();
+                    let target = self.pages.target.clone();
+                    let initial = pending_tab.unwrap_or(IntegrationsTab::Mcp);
+                    self.pages.integrations =
+                        Some(cx.new(|cx| IntegrationsPage::new(state, target, initial, cx)));
+                } else if let (Some(page), Some(tab)) = (&self.pages.integrations, pending_tab) {
+                    page.update(cx, |page, cx| page.set_tab(tab, cx));
+                }
+                match &self.pages.integrations {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::AccountDevices => {
                 if self.pages.devices.is_none() {
                     let state = self.state.clone();
-                    self.pages.devices = Some(cx.new(|cx| DevicesPage::new(state, cx)));
+                    let page = cx.new(|cx| DevicesPage::new(state, cx));
+                    self.pages.devices_sub = Some(cx.subscribe(
+                        &page,
+                        |this: &mut Shell, _, event: &DevicesEvent, cx| match event {
+                            DevicesEvent::EnableSync => this.start_sign_in(cx),
+                            DevicesEvent::ReopenSyncNotice => this.reopen_sync_notice(cx),
+                            DevicesEvent::SignOut => this.request_sign_out(cx),
+                        },
+                    ));
+                    self.pages.devices = Some(page);
+                }
+                let sync_action =
+                    account_menu_action(self.state.read(cx).workspace_scope, self.sync.flow).map(
+                        |action| match action {
+                            AccountMenuAction::EnableSync => AccountSyncAction::EnableSync,
+                            AccountMenuAction::SyncInProgress => AccountSyncAction::SyncInProgress,
+                            AccountMenuAction::RestartPending => AccountSyncAction::FinishSyncSetup,
+                            AccountMenuAction::SignOut => AccountSyncAction::SignOut,
+                        },
+                    );
+                if let Some(page) = &self.pages.devices {
+                    page.update(cx, |page, _| page.set_sync_action(sync_action));
                 }
                 match &self.pages.devices {
                     Some(page) => page.clone().into_any_element(),
@@ -320,88 +473,6 @@ impl Shell {
                     }
                 };
                 page.into_any_element()
-            }
-            SettingsSection::Harnesses => {
-                if self.pages.harnesses.is_none() {
-                    let state = self.state.clone();
-                    let target = self.pages.target.clone();
-                    self.pages.harnesses = Some(cx.new(|cx| HarnessesPage::new(state, target, cx)));
-                }
-                match &self.pages.harnesses {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
-            SettingsSection::Commands => {
-                if self.pages.commands.is_none() {
-                    let state = self.state.clone();
-                    let shown = self.settings.shown_slash_commands.clone();
-                    let target = self.pages.target.clone();
-                    let page = cx.new(|cx| CommandsPage::new(state, target, shown, cx));
-                    self.pages.commands_sub = Some(cx.subscribe(
-                        &page,
-                        |this: &mut Shell, _, event: &CommandsEvent, cx| {
-                            let CommandsEvent::Changed(shown) = event;
-                            this.settings.shown_slash_commands = shown.clone();
-                            crate::prefs::slash_commands::publish_shown(shown.clone(), cx);
-                            this.schedule_save(cx);
-                            cx.notify();
-                        },
-                    ));
-                    self.pages.commands = Some(page);
-                }
-                match &self.pages.commands {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
-            SettingsSection::Mcp => {
-                if self.pages.mcp.is_none() {
-                    let state = self.state.clone();
-                    let target = self.pages.target.clone();
-                    self.pages.mcp = Some(cx.new(|cx| McpPage::new(state, target, cx)));
-                }
-                match &self.pages.mcp {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
-            SettingsSection::Permissions => {
-                if self.pages.permissions.is_none() {
-                    let state = self.state.clone();
-                    let target = self.pages.target.clone();
-                    self.pages.permissions = Some(cx.new(|cx| {
-                        crate::settings::permissions::PermissionsPage::new(state, target, cx)
-                    }));
-                }
-                match &self.pages.permissions {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
-            SettingsSection::Subagents => {
-                if self.pages.subagents.is_none() {
-                    let state = self.state.clone();
-                    let target = self.pages.target.clone();
-                    self.pages.subagents = Some(cx.new(|cx| SubagentsPage::new(state, target, cx)));
-                }
-                match &self.pages.subagents {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
-            }
-            SettingsSection::Github => {
-                if self.pages.github.is_none() {
-                    let state = self.state.clone();
-                    let target = self.pages.target.clone();
-                    self.pages.github = Some(
-                        cx.new(|cx| crate::settings::github::GithubPage::new(state, target, cx)),
-                    );
-                }
-                match &self.pages.github {
-                    Some(page) => page.clone().into_any_element(),
-                    None => Empty.into_any_element(),
-                }
             }
             SettingsSection::Appearance => {
                 if self.pages.appearance.is_none() {
