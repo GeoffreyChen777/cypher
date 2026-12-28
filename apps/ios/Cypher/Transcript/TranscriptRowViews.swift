@@ -1106,6 +1106,8 @@ struct ToolChipRow: View {
         HStack(spacing: 6) {
             if failed {
                 ToolStatusIcon(status: .failed)
+            } else if let permission = tool.permission {
+                PermissionBadge(permission: permission)
             } else {
                 Image(systemName: tool.call.chipSymbol)
                     .font(.system(size: 10.5))
@@ -1147,10 +1149,7 @@ struct ToolChipRow: View {
             if let image = tool.call.imagePath, tool.status == .completed {
                 ImageThumbnail(src: image)
             }
-            if let permission = tool.permission {
-                PermissionBadge(permission: permission)
-            }
-            if tool.status != .completed && tool.status != .failed {
+            if tool.status == .running || tool.status == .started {
                 ToolStatusIcon(status: tool.status)
             }
             if expandable {
@@ -1452,41 +1451,19 @@ struct InputChipView: View {
 
 // MARK: - Permission badge (transcript render.rs `permission_badge`)
 
-/// Compact permission pill after the call's detail: running outside the
-/// sandbox takes a quiet amber pill (`"Outside"`), other outcomes stay muted;
-/// VoiceOver keeps the full semantic text from `PermissionBadge.text(_:)`.
+/// Leading 16pt permission shield icon: running outside the sandbox takes
+/// `Theme.warning`, other outcomes stay muted; VoiceOver keeps the full
+/// semantic text from `PermissionBadge.text(_:)`.
 struct PermissionBadge: View {
     let permission: ToolPermission
 
     var body: some View {
-        let isOutside = permission.outcome == .outside
-        let tint = isOutside ? Theme.warning : Theme.textMuted
-        HStack(spacing: 4) {
-            LineIconView(Self.icon(permission.outcome), size: 11, color: tint)
-            Text(Self.compactText(permission.outcome))
-                .font(Theme.sans(10.5, weight: isOutside ? .medium : .regular))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, isOutside ? 6 : 5)
-        .frame(height: 18)
-        .background(
-            isOutside ? Theme.warning.opacity(0.11) : whiteAlpha(0.05),
-            in: RoundedRectangle(cornerRadius: 5)
-        )
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Self.text(permission))
-        .accessibilityIdentifier("permission-badge")
-    }
-
-    private static func compactText(_ outcome: ToolPermission.Outcome) -> String {
-        switch outcome {
-        case .outside: return "Outside"
-        case .blocked: return "Blocked"
-        case .denied: return "Denied"
-        case .allowed: return "Allowed"
-        }
+        let tint = permission.outcome == .outside ? Theme.warning : Theme.textMuted
+        LineIconView(Self.icon(permission.outcome), size: 12, color: tint)
+            .frame(width: 16, height: 16)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.text(permission))
+            .accessibilityIdentifier("permission-badge")
     }
 
     /// render.rs `permission_badge_icon`.

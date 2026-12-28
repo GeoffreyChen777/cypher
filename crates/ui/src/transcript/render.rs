@@ -1794,20 +1794,30 @@ fn chip_header_row(
     } else {
         theme.text_muted
     };
+    let is_outside = tool
+        .permission
+        .as_ref()
+        .is_some_and(|p| p.outcome == PermissionOutcome::Outside);
     let icon_color = if failed {
         theme.danger
-    } else if open {
+    } else if is_outside {
+        theme.warning
+    } else if tool.permission.is_some() || open {
         theme.text_muted
     } else {
         theme.text_faint
     };
     let icon_hover = if failed {
         theme.danger
+    } else if is_outside {
+        theme.warning
     } else {
         theme.text_muted
     };
     let icon_path = if failed {
         crate::kit::icons::CROSS
+    } else if let Some(permission) = tool.permission.as_ref() {
+        permission_badge_icon(permission.outcome)
     } else {
         tool_icon_path(&tool.call)
     };
@@ -1817,6 +1827,27 @@ fn chip_header_row(
     if let Some(grp) = hover_group.clone() {
         icon_svg = icon_svg.group_hover(grp, move |s| s.text_color(icon_hover));
     }
+    let leading_slot: AnyElement = {
+        let base = div()
+            .size(px(16.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon_svg);
+        if let Some(permission) = tool.permission.as_ref() {
+            let tip = SharedString::from(permission_badge_text(permission));
+            base.id(badge_id)
+                .tooltip(move |_, cx| {
+                    cx.new(|_| MessageActionTooltip { text: tip.clone() })
+                        .into()
+                })
+                .tooltip_show_delay(Duration::from_millis(300))
+                .into_any_element()
+        } else {
+            base.into_any_element()
+        }
+    };
     let param_el = div()
         .flex_1()
         .min_w_0()
@@ -1849,15 +1880,7 @@ fn chip_header_row(
         .gap(px(6.0))
         .px(px(8.0))
         .text_size(px(12.0))
-        .child(
-            div()
-                .size(px(16.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(icon_svg),
-        )
+        .child(leading_slot)
         .child(
             // A generic tool's name can be long: it may take up to half the
             // line before it ellipsizes, leaving the rest to the parameter.
@@ -1876,11 +1899,6 @@ fn chip_header_row(
         )
         // The image the call read or wrote ([`super::images::tool_image`]).
         .children(thumb)
-        .children(
-            tool.permission
-                .as_ref()
-                .map(|permission| permission_badge(permission, badge_id, theme)),
-        )
         .children(tool_status_icon(ToolStatus::of(tool), theme, view))
         .when_some(chevron, |row, open| {
             // Disclosure affordance: hidden at rest when collapsed, revealed on
@@ -1972,63 +1990,6 @@ pub(super) fn permission_badge_icon(outcome: PermissionOutcome) -> &'static str 
     }
 }
 
-fn permission_badge_compact_text(outcome: PermissionOutcome) -> &'static str {
-    match outcome {
-        PermissionOutcome::Outside => "Outside",
-        PermissionOutcome::Blocked => "Blocked",
-        PermissionOutcome::Denied => "Denied",
-        PermissionOutcome::Allowed => "Allowed",
-    }
-}
-
-/// Compact permission pill after the call's parameter: running outside the
-/// sandbox takes a quiet amber pill (`"Outside"`), other outcomes stay muted;
-/// hovering reveals the full semantic text from [`permission_badge_text`].
-fn permission_badge(
-    permission: &ToolPermission,
-    id: SharedString,
-    theme: &Theme,
-) -> gpui::Stateful<gpui::Div> {
-    let is_outside = permission.outcome == PermissionOutcome::Outside;
-    let tint = if is_outside {
-        theme.warning
-    } else {
-        theme.text_muted
-    };
-    let bg = if is_outside {
-        theme.warning.opacity(0.10)
-    } else {
-        theme.text.opacity(0.05)
-    };
-    let tip = SharedString::from(permission_badge_text(permission));
-    div()
-        .id(id)
-        .flex_none()
-        .h(px(18.0))
-        .px(px(if is_outside { 6.0 } else { 5.0 }))
-        .rounded(px(5.0))
-        .bg(bg)
-        .flex()
-        .items_center()
-        .gap(px(4.0))
-        .text_size(px(10.5))
-        .when(is_outside, |el| el.font_weight(gpui::FontWeight::MEDIUM))
-        .text_color(tint)
-        .child(
-            crate::kit::icons::icon(permission_badge_icon(permission.outcome))
-                .size(px(11.0))
-                .text_color(tint),
-        )
-        .child(SharedString::from(permission_badge_compact_text(
-            permission.outcome,
-        )))
-        .tooltip(move |_, cx| {
-            cx.new(|_| MessageActionTooltip { text: tip.clone() })
-                .into()
-        })
-        .tooltip_show_delay(Duration::from_millis(300))
-}
-
 /// Where a tool call is in its lifecycle, shown as the chip's status icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ToolStatus {
@@ -2058,9 +2019,9 @@ impl ToolStatus {
     }
 }
 
-/// The chip's trailing status indicator: silent (`None`) once a call completed
-/// cleanly, and also `None` for `Failed` because failed rows show their red
-/// cross in the leading icon slot at the start of the row.
+/// The chip's trailing status indicator: silent (`None`) for `Completed`,
+/// `Failed` (red cross lives in the leading icon slot), and `Held` (the
+/// permission shield lives in the leading icon slot).
 pub(super) fn tool_status_icon(
     status: ToolStatus,
     theme: &Theme,
@@ -2072,13 +2033,8 @@ pub(super) fn tool_status_icon(
         .flex()
         .items_center()
         .justify_center();
-    let icon = |path| crate::kit::icons::icon(path).size(px(12.0));
     match status {
-        ToolStatus::Completed | ToolStatus::Failed => None,
-        ToolStatus::Held => Some(
-            slot.child(icon(crate::kit::icons::CROSS).text_color(theme.text_muted))
-                .into_any_element(),
-        ),
+        ToolStatus::Completed | ToolStatus::Failed | ToolStatus::Held => None,
         // Wider than the icon slot: the word, in neutral ink.
         ToolStatus::Started => Some(
             div()
