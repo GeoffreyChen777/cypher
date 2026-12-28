@@ -14,6 +14,9 @@ mod support;
 
 /// Computer Use v1: desktop controller, lock lifecycle, approvals, isolation, and RPCs.
 mod computer_use;
+/// Live macOS Computer Use E2E tests (Layer 2 GUI primitives + Layer 3 full-agent loop; `#[ignore]`).
+#[cfg(target_os = "macos")]
+mod computer_use_live;
 
 /// Agent bots: creation, coordination, routines, the bot network, memory.
 mod bots {

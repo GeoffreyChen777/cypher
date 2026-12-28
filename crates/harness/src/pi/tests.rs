@@ -1144,6 +1144,8 @@ fn desktop_control_prompt_in_rust_matches_typescript_verbatim() {
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("open_app"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("maxSettleMs"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("clickWarning"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("osascript"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("AppleScript"));
 
     let run_marker = "export const DESKTOP_RUN_PROMPT = `";
     let run_start = ts
@@ -1163,6 +1165,8 @@ fn desktop_control_prompt_in_rust_matches_typescript_verbatim() {
     );
     assert!(crate::DESKTOP_RUN_PROMPT.contains("desktop_run"));
     assert!(crate::DESKTOP_RUN_PROMPT.contains("Esc"));
+    assert!(crate::DESKTOP_RUN_PROMPT.contains("osascript"));
+    assert!(crate::DESKTOP_RUN_PROMPT.contains("AppleScript"));
 }
 
 #[test]

@@ -183,6 +183,10 @@ export function toolSplitNote(offered: readonly string[]): string {
 export const STOPPED_NOTE =
   "(Cypher: the user stopped your previous reply. That request is cancelled: do not continue, finish or answer it unless the message below asks for it again. Answer only the message below.)";
 
+/** Appended ONLY for Antigravity DesktopSubRunner runs so the model reads MCP screenshots saved to `.system_generated/steps/`. */
+export const AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE =
+  "Note: Antigravity saves MCP screenshot images from desktop_screenshot and desktop_act to .system_generated/steps/<N>/media_*; call read_file on that saved path whenever you need to visually inspect the screen or verify your actions.";
+
 /** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
 export const UNENFORCED =
   "Antigravity chats need Cypher's permission control, which is off or cannot sandbox on this device: Cypher decides every Antigravity tool call. Turn it on in Settings → Permissions.";
@@ -795,13 +799,25 @@ export class Driver {
     });
   }
 
+  private isDesktopSubRunner(): boolean {
+    const config = this.config;
+    if (!config || config.desktopMode !== "direct") return false;
+    return (
+      config.desktopImageWindow != null ||
+      (Array.isArray(config.tools) && config.tools.some((tool) => tool.startsWith("desktop_")))
+    );
+  }
+
   private addendum(): string {
     const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", AGY_CYPHER_PREFIX);
     const toolNotes = [toolSplitNote(this.tools.map((tool) => tool.name)), commandsNote(this.agyCommands), notes].filter((part) => part.trim()).join("\n\n");
     const parts = this.deps.modes?.promptParts(this);
+    const own = [this.config?.appendSystemPrompt, this.isDesktopSubRunner() ? AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE : ""]
+      .filter((part): part is string => typeof part === "string" && part.trim() !== "")
+      .join("\n\n");
     return claudeAppend({
       chatRendering: parts?.chatRendering,
-      own: this.config?.appendSystemPrompt,
+      own: own || undefined,
       toolNotes,
       delegation: this.deps.promptSection?.(this),
       explain: parts?.explain,

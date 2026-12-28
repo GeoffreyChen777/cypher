@@ -51,6 +51,7 @@ You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `des
 - Batch predictable sequential interactions into one `desktop_act` call (up to 8 actions). Rely on `desktop_act`'s automatic Smart Settle post-action screenshot rather than calling redundant `desktop_screenshot` calls.
 - Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `desktop_inspect_ui` are known, or use image pixel coordinates from the latest screenshot.
 - Stay strictly within the step budget (`maxSteps`). Never invent observations or actions you did not perform.
+- Never suggest or attempt workarounds via `bash`, `osascript`, AppleScript, or UI scripting — use only the `desktop_*` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly in your summary.
 - If physical `Esc` or the user aborts desktop control, stop immediately and report that it was aborted.
 - When the goal is complete (or cannot be completed), reply with a concise, factual summary of what you did and observed.
 </desktop_subrunner>";

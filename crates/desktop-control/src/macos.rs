@@ -1227,3 +1227,180 @@ fn map_status(status: i32, err_ptr: *mut c_char, ref_id: Option<&str>) -> Deskto
         _ => Err(DesktopError::Platform { detail: msg }),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn assert_window_json_booleans(win: &Value, context: &str) {
+        let on_screen = win
+            .get("isOnScreen")
+            .unwrap_or_else(|| panic!("{context}: missing isOnScreen in {win}"));
+        assert!(
+            on_screen.is_boolean(),
+            "{context}: isOnScreen must be a JSON boolean, got {on_screen}"
+        );
+        let focused = win
+            .get("isFocused")
+            .unwrap_or_else(|| panic!("{context}: missing isFocused in {win}"));
+        assert!(
+            focused.is_boolean(),
+            "{context}: isFocused must be a JSON boolean, got {focused}"
+        );
+    }
+
+    #[test]
+    fn native_hit_test_ffi_returns_strict_json_booleans_and_deserializes() {
+        let backend = NativeDesktopBackend::new();
+        let policy = AccessPolicy::current_process();
+
+        // Exercise both a normal on-screen origin and an off-screen miss coordinate so both
+        // `hit: true` and `hit: false` branches of `cypher_dc_hit_test` are verified.
+        for &(x, y, expect_hit_false) in
+            &[(0.0_f64, 0.0_f64, false), (-999_999.0, -999_999.0, true)]
+        {
+            let mut json_ptr: *mut c_char = ptr::null_mut();
+            let mut err_ptr: *mut c_char = ptr::null_mut();
+            let status = unsafe { cypher_dc_hit_test(x, y, &mut json_ptr, &mut err_ptr) };
+            map_status(status, err_ptr, None)
+                .unwrap_or_else(|e| panic!("cypher_dc_hit_test({x}, {y}) failed: {e}"));
+            let raw = take_c_string(json_ptr).expect("cypher_dc_hit_test returned non-empty JSON");
+            let parsed: Value = serde_json::from_str(&raw)
+                .unwrap_or_else(|e| panic!("invalid JSON from cypher_dc_hit_test: {e}\nraw={raw}"));
+
+            let hit_val = parsed
+                .get("hit")
+                .unwrap_or_else(|| panic!("missing `hit` field in {raw}"));
+            assert!(
+                hit_val.is_boolean(),
+                "cypher_dc_hit_test `hit` must be JSON true/false (never integer 0/1), got {hit_val} in {raw}"
+            );
+            if expect_hit_false {
+                assert_eq!(
+                    hit_val,
+                    &Value::Bool(false),
+                    "off-screen point must not hit: {raw}"
+                );
+            }
+            if let Some(window) = parsed.get("window") {
+                assert_window_json_booleans(window, "hit_test.window");
+            }
+            if let Some(candidates) = parsed.get("candidates").and_then(Value::as_array) {
+                for (i, cand) in candidates.iter().enumerate() {
+                    assert_window_json_booleans(cand, &format!("hit_test.candidates[{i}]"));
+                }
+            }
+
+            // Verify full Rust deserialization & policy classification succeed without error.
+            let res = backend
+                .hit_test(x, y, &policy)
+                .unwrap_or_else(|e| panic!("NativeDesktopBackend::hit_test({x}, {y}) failed: {e}"));
+            assert_eq!(res.point, Point::new(x, y));
+            if expect_hit_false {
+                assert!(
+                    res.window_id.is_none(),
+                    "off-screen hit_test must have no window"
+                );
+                assert!(res.allowed);
+            }
+        }
+    }
+
+    #[test]
+    fn native_list_windows_ffi_returns_strict_json_booleans_and_filters_self() {
+        let backend = NativeDesktopBackend::new();
+        let policy = AccessPolicy::current_process();
+        let blocked = BlockedCList::from_policy(&policy);
+
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_list_windows(
+                policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                &mut json_ptr,
+                &mut err_ptr,
+            )
+        };
+        map_status(status, err_ptr, None).expect("cypher_dc_list_windows should succeed");
+        let raw = take_c_string(json_ptr).unwrap_or_else(|| "[]".to_string());
+        let parsed: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON from cypher_dc_list_windows: {e}\nraw={raw}"));
+        let arr = parsed
+            .as_array()
+            .unwrap_or_else(|| panic!("expected array from cypher_dc_list_windows, got {raw}"));
+        for (i, win) in arr.iter().enumerate() {
+            assert_window_json_booleans(win, &format!("list_windows[{i}]"));
+        }
+
+        let windows = backend
+            .list_windows(&policy)
+            .expect("NativeDesktopBackend::list_windows should succeed");
+        assert!(
+            windows.iter().all(|w| w.pid != policy.exclude_pid()),
+            "list_windows must never include current process PID"
+        );
+    }
+
+    #[test]
+    fn native_tcc_status_app_identity_and_resolve_app_ffi_contract() {
+        let backend = NativeDesktopBackend::new();
+
+        // Requires no TCC grants: reports macOS 14+ support and boolean permission states.
+        let status = backend
+            .tcc_status()
+            .expect("NativeDesktopBackend::tcc_status should succeed");
+        let _ = (
+            status.accessibility,
+            status.screen_recording,
+            status.macos_supported,
+        );
+
+        // App identity lookup for current process PID must not fail (may be None for an
+        // unbundled cargo test binary, or Some with `is_running == true`).
+        let self_pid = std::process::id();
+        let self_identity = backend
+            .app_identity_for_pid(self_pid)
+            .expect("app_identity_for_pid(self) should succeed");
+        if let Some(info) = self_identity {
+            assert_eq!(info.pid, Some(self_pid));
+            assert!(info.is_running);
+        }
+
+        // Finder is always present on macOS and resolves without TCC grants; verify raw JSON
+        // boolean contract (`isRunning`) and Rust deserialization.
+        let c_name = CString::new("Finder").unwrap();
+        let c_bundle = CString::new("com.apple.finder").unwrap();
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_resolve_app(
+                c_name.as_ptr(),
+                c_bundle.as_ptr(),
+                &mut json_ptr,
+                &mut err_ptr,
+            )
+        };
+        map_status(status, err_ptr, None).expect("cypher_dc_resolve_app(Finder) should succeed");
+        let raw = take_c_string(json_ptr).expect("cypher_dc_resolve_app returned non-empty JSON");
+        let parsed: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid JSON from cypher_dc_resolve_app: {e}\nraw={raw}"));
+        let is_running = parsed
+            .get("isRunning")
+            .unwrap_or_else(|| panic!("missing isRunning in {raw}"));
+        assert!(
+            is_running.is_boolean(),
+            "cypher_dc_resolve_app `isRunning` must be a JSON boolean, got {is_running} in {raw}"
+        );
+
+        let resolved = backend
+            .resolve_app(&AppTargetQuery {
+                app_name: Some("Finder".into()),
+                bundle_id: Some("com.apple.finder".into()),
+            })
+            .expect("NativeDesktopBackend::resolve_app(Finder) should succeed");
+        assert_eq!(resolved.bundle_id.as_deref(), Some("com.apple.finder"));
+    }
+}

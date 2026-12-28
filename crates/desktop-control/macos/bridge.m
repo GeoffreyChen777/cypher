@@ -179,8 +179,8 @@ static NSDictionary *window_dict_from_cg_info(
         },
         @"displayId": @((uint32_t)displayId),
         @"backingScale": @(backingScale),
-        @"isOnScreen": @(YES),
-        @"isFocused": @(isFocused),
+        @"isOnScreen": @YES,
+        @"isFocused": isFocused ? @YES : @NO,
         @"layer": @(layer),
     }];
     if (bundleId.length > 0) {
@@ -302,6 +302,8 @@ CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
 // Windows, Focus & Frontmost App
 // ============================================================================
 
+static NSRunningApplication *live_frontmost_application(void);
+
 CypherDcStatus cypher_dc_list_windows(
     uint32_t exclude_pid,
     const char *const *blocked_bundle_ids,
@@ -321,7 +323,7 @@ CypherDcStatus cypher_dc_list_windows(
         }
         NSArray *windows = (__bridge_transfer NSArray *)rawList;
 
-        NSRunningApplication *frontmost = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        NSRunningApplication *frontmost = live_frontmost_application();
         pid_t frontmostPid = frontmost ? frontmost.processIdentifier : 0;
         BOOL seenFrontmost = NO;
 
@@ -441,11 +443,78 @@ static AXUIElementRef copy_ax_window_for_cg_window(
     return bestMatch;
 }
 
+static NSRunningApplication *live_frontmost_application(void) {
+    // 1. Query Accessibility's live focused application directly (uncached Mach IPC to
+    //    WindowServer; stays accurate on background threads and headless processes where
+    //    NSWorkspace.sharedWorkspace.frontmostApplication is cached on the main runloop).
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+        if (systemWide) {
+            AXUIElementSetMessagingTimeout(systemWide, 0.2f);
+            CFTypeRef focusedApp = NULL;
+            if (AXUIElementCopyAttributeValue(
+                    systemWide, kAXFocusedApplicationAttribute, &focusedApp) == kAXErrorSuccess &&
+                focusedApp && CFGetTypeID(focusedApp) == AXUIElementGetTypeID()) {
+                pid_t pid = 0;
+                if (AXUIElementGetPid((AXUIElementRef)focusedApp, &pid) == kAXErrorSuccess &&
+                    pid > 0) {
+                    NSRunningApplication *app =
+                        [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                    CFRelease(focusedApp);
+                    CFRelease(systemWide);
+                    if (app) {
+                        return app;
+                    }
+                }
+            }
+            if (focusedApp) {
+                CFRelease(focusedApp);
+            }
+            CFRelease(systemWide);
+        }
+    }
+
+    // 2. Fallback when AX is unavailable: probe top on-screen layer-0 window owners via
+    //    NSRunningApplication.isActive before falling back to NSWorkspace's cached value.
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (rawList) {
+        NSArray *windows = (__bridge_transfer NSArray *)rawList;
+        int checked = 0;
+        for (NSDictionary *info in windows) {
+            NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
+            if (layerNum && [layerNum intValue] != 0) {
+                continue;
+            }
+            NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
+            if (!pidNum) {
+                continue;
+            }
+            pid_t pid = (pid_t)[pidNum intValue];
+            if (pid <= 0) {
+                continue;
+            }
+            NSRunningApplication *app =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (app && app.isActive) {
+                return app;
+            }
+            if (++checked >= 8) {
+                break;
+            }
+        }
+    }
+
+    return [[NSWorkspace sharedWorkspace] frontmostApplication];
+}
+
 static BOOL is_app_focused(NSRunningApplication *app, pid_t pid) {
     if (app != nil && app.isActive) {
         return YES;
     }
-    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    NSRunningApplication *front = live_frontmost_application();
     return front != nil && front.processIdentifier == pid;
 }
 
@@ -622,7 +691,7 @@ CypherDcStatus cypher_dc_focus_window(
             set_error(err_out, @"target window has invalid geometry");
             return CYPHER_DC_ERR_NOT_FOUND;
         }
-        entry[@"isFocused"] = @(activated);
+        entry[@"isFocused"] = activated ? @YES : @NO;
         return serialize_json(entry, json_out, err_out);
     }
 }
@@ -634,7 +703,7 @@ CypherDcStatus cypher_dc_frontmost_app(
     char **err_out
 ) {
     @autoreleasepool {
-        NSRunningApplication *app = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        NSRunningApplication *app = live_frontmost_application();
         if (!app) {
             if (pid_out) *pid_out = 0;
             if (bundle_id_out) *bundle_id_out = NULL;
@@ -896,7 +965,7 @@ static NSDictionary *resolve_app_candidate(
     BOOL isRunning = (running != nil && !running.isTerminated);
     NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithDictionary:@{
         @"appName": resolvedName,
-        @"isRunning": [NSNumber numberWithBool:isRunning],
+        @"isRunning": isRunning ? @YES : @NO,
     }];
     if (resolvedBundleId.length > 0) {
         dict[@"bundleId"] = resolvedBundleId;
@@ -1052,7 +1121,7 @@ CypherDcStatus cypher_dc_open_app(
                        configuration:config
                    completionHandler:^(NSRunningApplication *opened, NSError *openErr) {
                        @synchronized(box) {
-                           box[@"done"] = @(YES);
+                           box[@"done"] = @YES;
                            if (opened) {
                                box[@"app"] = opened;
                            }
@@ -1120,7 +1189,7 @@ CypherDcStatus cypher_dc_open_app(
         }
         NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{
             @"appName": finalName,
-            @"launched": [NSNumber numberWithBool:!wasRunning],
+            @"launched": !wasRunning ? @YES : @NO,
             @"activated": @YES,
         }];
         if (finalBundle.length > 0) {
@@ -1227,7 +1296,7 @@ CypherDcStatus cypher_dc_hit_test(
         }
 
         NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
-            @"hit": @(candidates.count > 0),
+            @"hit": candidates.count > 0 ? @YES : @NO,
             @"candidates": candidates,
         }];
         if (candidates.count > 0) {
@@ -1368,8 +1437,8 @@ static NSDictionary *walk_ax_element(AXUIElementRef elem, uint32_t depth, AxWalk
 
     NSMutableDictionary *node = [NSMutableDictionary dictionaryWithDictionary:@{
         @"role": role,
-        @"enabled": @(enabled),
-        @"focused": @(focused),
+        @"enabled": enabled ? @YES : @NO,
+        @"focused": focused ? @YES : @NO,
         @"actions": actions,
         @"nativeToken": @(token),
         @"children": children,
@@ -2615,7 +2684,9 @@ CypherDcStatus cypher_dc_capture_screenshot(
 // ============================================================================
 
 static CGEventSourceRef create_tagged_source(void) {
-    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    // Use an isolated private event source so synthetic hotkeys never leak modifier
+    // flags into subsequent type_text or mouse events (or inherit physical HID flags).
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     if (source) {
         CGEventSourceSetUserData(source, CYPHER_DC_SYNTHETIC_EVENT_TAG);
     }
@@ -2869,6 +2940,8 @@ CypherDcStatus cypher_dc_type_utf16_chunk(
             set_error(err_out, @"CGEventCreateKeyboardEvent(unicode) failed");
             return CYPHER_DC_ERR_SYSTEM;
         }
+        CGEventSetFlags(down, (CGEventFlags)0);
+        CGEventSetFlags(up, (CGEventFlags)0);
         CGEventKeyboardSetUnicodeString(down, (UniCharCount)len, (const UniChar *)units);
         CGEventKeyboardSetUnicodeString(up, (UniCharCount)len, (const UniChar *)units);
         tag_and_post(down);

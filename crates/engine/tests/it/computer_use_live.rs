@@ -1,0 +1,1635 @@
+//! Real macOS Computer Use E2E tests (Layer 2 GUI primitives + Layer 3 full-agent loop).
+//!
+//! Both tests are `#[ignore]` by default so normal CI / sandboxed `cargo test` runs never
+//! require TCC grants or touch the live display. Run them via `scripts/test-computer-use-e2e.sh`
+//! (or `cargo test -p cypher-engine --test it computer_use_live -- --ignored --nocapture`).
+//!
+//! Safety & isolation:
+//! - Targets ONLY the disposable `CuTestTarget.app` fixture compiled into `/tmp`.
+//! - Auto-approver strictly permits ONLY `CuTestTarget` (`ai.mvp-lab.cypher.test.CuTestTarget`)
+//!   and display capture, denying any other app.
+//! - Uses an isolated `TempDir` for `EngineCore` data and Unix IPC sockets (never `~/.cypher`).
+//! - Terminates `CuTestTarget` and its overlay helper unconditionally on drop.
+
+#![allow(clippy::print_stdout, clippy::print_stderr)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use cypher_desktop_control::{AccessPolicy, DesktopBackend, NativeDesktopBackend, Point, Rect};
+use cypher_doc::SessionCommandPayload;
+use cypher_engine::{
+    DesktopHostConfig, EngineCore, HarnessRegistry,
+    computer_use::{COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION},
+    serve_ipc,
+};
+use cypher_harness::{
+    Harness, HarnessError, RunControls, RunProfile, agy::AgyHarness, claude::ClaudeHarness,
+};
+use cypher_proto::{
+    AgentEvent, ChatComputerUseConfig, ChatConfig, ComputerUseSettings, DesktopToolReply,
+    DoneStatus, HarnessId, Model, PermissionOutcome, ReasoningLevel, RunRequest, SandboxLevel,
+    SessionStatus, SlashCommand, SteeringMode, ToolCall, UserInputAnswer,
+};
+use cypher_rpc::{RpcClient, RpcError, memory_client, methods};
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use crate::support::{self, TestHarness, done_with, session_started};
+
+const TARGET_APP_NAME: &str = "CuTestTarget";
+const TARGET_BUNDLE_ID: &str = "ai.mvp-lab.cypher.test.CuTestTarget";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StyleRun {
+    text: String,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TargetState {
+    pid: u32,
+    window_id: u32,
+    overlay_pid: Option<u32>,
+    overlay_window_id: Option<u32>,
+    window_bounds: Rect,
+    submit_button_bounds: Rect,
+    text_view_bounds: Rect,
+    plain_text: String,
+    runs: Vec<StyleRun>,
+    submit_count: u32,
+    last_click_window_point: Option<Point>,
+    last_click_screen_point: Option<Point>,
+    last_click_inside_submit: Option<bool>,
+    last_key_modifier_flags: u64,
+    updated_at_ms: i64,
+}
+
+struct CuTestTargetBundle {
+    _tmp: Option<TempDir>,
+    app_exec: PathBuf,
+    overlay_exec: PathBuf,
+}
+
+impl CuTestTargetBundle {
+    fn build_or_reuse() -> Self {
+        if let Ok(prebuilt) = std::env::var("CYPHER_CU_TEST_TARGET_DIR") {
+            let root = PathBuf::from(prebuilt);
+            let app_exec = root.join("CuTestTarget.app/Contents/MacOS/CuTestTarget");
+            let overlay_exec = root.join("overlay-bin/NotificationCenter");
+            if app_exec.is_file() && overlay_exec.is_file() {
+                return Self {
+                    _tmp: None,
+                    app_exec,
+                    overlay_exec,
+                };
+            }
+        }
+
+        let tmp = tempfile::Builder::new()
+            .prefix("cu-e2e-bundle-")
+            .tempdir()
+            .expect("create temp dir for CuTestTarget.app");
+        let root = tmp.path();
+        let contents = root.join("CuTestTarget.app/Contents");
+        let macos_dir = contents.join("MacOS");
+        let overlay_dir = root.join("overlay-bin");
+        let modcache = root.join("modcache");
+        std::fs::create_dir_all(&macos_dir).expect("create MacOS dir");
+        std::fs::create_dir_all(&overlay_dir).expect("create overlay-bin dir");
+        std::fs::create_dir_all(&modcache).expect("create modcache dir");
+
+        let plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>{TARGET_APP_NAME}</string>
+    <key>CFBundleExecutable</key>
+    <string>{TARGET_APP_NAME}</string>
+    <key>CFBundleIdentifier</key>
+    <string>{TARGET_BUNDLE_ID}</string>
+    <key>CFBundleName</key>
+    <string>{TARGET_APP_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSUIElement</key>
+    <false/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+"#
+        );
+        std::fs::write(contents.join("Info.plist"), plist).expect("write Info.plist");
+
+        let swift_src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cu-e2e/CuTestTarget.swift");
+        assert!(
+            swift_src.is_file(),
+            "missing CuTestTarget.swift at {}",
+            swift_src.display()
+        );
+
+        let app_exec = macos_dir.join(TARGET_APP_NAME);
+        let status = Command::new("xcrun")
+            .args([
+                "swiftc",
+                "-Onone",
+                "-module-cache-path",
+                &modcache.display().to_string(),
+                "-framework",
+                "AppKit",
+                "-framework",
+                "CoreGraphics",
+                &swift_src.display().to_string(),
+                "-o",
+                &app_exec.display().to_string(),
+            ])
+            .status()
+            .expect("invoke xcrun swiftc for CuTestTarget");
+        assert!(
+            status.success(),
+            "swiftc failed to build CuTestTarget.swift"
+        );
+
+        // Unbundled sibling executable named `NotificationCenter` to simulate macOS's
+        // elevated click-through system overlay (different PID, no bundle ID).
+        let overlay_exec = overlay_dir.join("NotificationCenter");
+        std::fs::copy(&app_exec, &overlay_exec).expect("copy overlay helper binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&overlay_exec, std::fs::Permissions::from_mode(0o755));
+        }
+
+        Self {
+            _tmp: Some(tmp),
+            app_exec,
+            overlay_exec,
+        }
+    }
+}
+
+struct CuTestTargetGuard {
+    _state_dir: TempDir,
+    state_file: PathBuf,
+    child: Child,
+    pid: u32,
+    overlay_pid: Mutex<Option<u32>>,
+}
+
+impl CuTestTargetGuard {
+    fn spawn(bundle: &CuTestTargetBundle, start_unfocused: bool, with_overlay: bool) -> Self {
+        let state_dir = tempfile::Builder::new()
+            .prefix("cu-e2e-state-")
+            .tempdir()
+            .expect("create state dir");
+        let state_file = state_dir.path().join("state.json");
+
+        let mut cmd = Command::new(&bundle.app_exec);
+        cmd.arg("--state-file")
+            .arg(&state_file)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if start_unfocused {
+            cmd.arg("--start-unfocused");
+        }
+        if with_overlay {
+            cmd.arg("--with-overlay")
+                .arg("--overlay-helper")
+                .arg(&bundle.overlay_exec);
+        }
+        let child = cmd.spawn().expect("spawn CuTestTarget");
+        let pid = child.id();
+        Self {
+            _state_dir: state_dir,
+            state_file,
+            child,
+            pid,
+            overlay_pid: Mutex::new(None),
+        }
+    }
+
+    fn read_state(&self) -> Option<TargetState> {
+        let raw = std::fs::read_to_string(&self.state_file).ok()?;
+        let parsed: TargetState = serde_json::from_str(&raw).ok()?;
+        if let Some(opid) = parsed.overlay_pid {
+            *self.overlay_pid.lock().unwrap() = Some(opid);
+        }
+        Some(parsed)
+    }
+
+    async fn wait_ready(&self, require_overlay: bool) -> TargetState {
+        support::wait_for_some("CuTestTarget ready state", || {
+            let st = self.read_state()?;
+            if st.pid == 0 || st.window_id == 0 || !st.window_bounds.is_valid() {
+                return None;
+            }
+            if require_overlay && (st.overlay_pid.is_none() || st.overlay_window_id.is_none()) {
+                return None;
+            }
+            Some(st)
+        })
+        .await
+    }
+
+    fn tracked_pids(&self) -> (u32, Option<u32>) {
+        (self.pid, *self.overlay_pid.lock().unwrap())
+    }
+}
+
+fn pid_is_alive(pid: u32) -> bool {
+    // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+}
+
+fn terminate_pid_gracefully(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: terminating disposable test fixture process spawned by this test.
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+}
+
+fn force_kill_pid(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    // SAFETY: force-killing disposable test fixture process spawned by this test.
+    unsafe {
+        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+impl Drop for CuTestTargetGuard {
+    fn drop(&mut self) {
+        let overlay = *self.overlay_pid.lock().unwrap();
+        if let Some(opid) = overlay {
+            terminate_pid_gracefully(opid);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Some(opid) = overlay
+            && pid_is_alive(opid)
+        {
+            force_kill_pid(opid);
+        }
+    }
+}
+
+async fn call_desktop_tool(
+    agent_client: &RpcClient,
+    chat_id: &str,
+    tool: &str,
+    args: Value,
+) -> Result<DesktopToolReply, RpcError> {
+    agent_client
+        .call_as(
+            methods::DESKTOP_TOOL,
+            json!({
+                "chatId": chat_id,
+                "tool": tool,
+                "args": args,
+                "toolCallId": format!("live-{tool}"),
+            }),
+        )
+        .await
+}
+
+/// Strictly scoped auto-approver for live E2E runs: approves ONLY `CuTestTarget`
+/// (`ai.mvp-lab.cypher.test.CuTestTarget`) and display capture, denying everything else.
+fn spawn_cu_test_target_approver(
+    core: Arc<EngineCore>,
+    chat_id: &str,
+) -> tokio::task::JoinHandle<Vec<(String, bool)>> {
+    let (_replay, mut sub) = core.sessions.subscribe(chat_id, 0).unwrap();
+    let chat_id = chat_id.to_string();
+    tokio::spawn(async move {
+        let mut decisions = Vec::new();
+        while let Ok(je) = sub.recv().await {
+            if let AgentEvent::InputRequested {
+                request_id,
+                questions,
+            } = je.event
+                && let Some(q) = questions.into_iter().next()
+            {
+                let hay = format!(
+                    "{} {} {:?}",
+                    q.header,
+                    q.question,
+                    q.permission.as_ref().and_then(|p| p.card.as_ref())
+                );
+                let allow = hay.contains(TARGET_APP_NAME)
+                    || hay.contains(TARGET_BUNDLE_ID)
+                    || hay.to_ascii_lowercase().contains("screen")
+                    || hay.to_ascii_lowercase().contains("display");
+                let choice = if allow {
+                    COMPUTER_USE_APPROVE_OPTION
+                } else {
+                    COMPUTER_USE_DENY_OPTION
+                };
+                let _ = core.sessions.respond_input(
+                    &chat_id,
+                    &request_id,
+                    vec![UserInputAnswer {
+                        question_id: q.id.clone(),
+                        labels: vec![choice.to_string()],
+                    }],
+                );
+                decisions.push((q.question, allow));
+            }
+        }
+        decisions
+    })
+}
+
+fn assert_non_blank_image(bytes: &[u8], expected_mime: &str) {
+    match expected_mime {
+        "image/jpeg" => assert!(bytes.starts_with(&[0xFF, 0xD8]), "expected JPEG header"),
+        "image/png" => assert!(bytes.starts_with(b"\x89PNG"), "expected PNG header"),
+        other => panic!("unexpected mime {other}"),
+    }
+    let img = image::load_from_memory(bytes)
+        .expect("screenshot bytes must decode as a valid image")
+        .to_rgb8();
+    assert!(img.width() > 0 && img.height() > 0);
+    let first = *img.get_pixel(0, 0);
+    let has_variation = img.pixels().any(|p| *p != first);
+    assert!(
+        has_variation,
+        "screenshot ({}x{}) appears completely blank / solid color {:?}",
+        img.width(),
+        img.height(),
+        first
+    );
+}
+
+fn require_live_tcc(backend: &NativeDesktopBackend) {
+    let status = backend.tcc_status().expect("query macOS TCC status");
+    assert!(
+        status.all_granted(),
+        "Live Computer Use E2E requires macOS 14+ with Accessibility & Screen Recording granted \
+         (got macos_supported={}, accessibility={}, screen_recording={}). Run outside the Seatbelt sandbox.",
+        status.macos_supported,
+        status.accessibility,
+        status.screen_recording
+    );
+}
+
+// ============================================================================
+// Layer 2: Real macOS GUI Primitive E2E Closed Loop (no LLM)
+// ============================================================================
+
+#[tokio::test]
+#[ignore = "live macOS GUI E2E test; run via scripts/test-computer-use-e2e.sh"]
+async fn layer2_real_macos_gui_primitives_closed_loop() {
+    let backend = Arc::new(NativeDesktopBackend::new());
+    require_live_tcc(&backend);
+
+    let bundle = CuTestTargetBundle::build_or_reuse();
+    let target = CuTestTargetGuard::spawn(&bundle, true, true);
+    let initial = target.wait_ready(true).await;
+    let cu_pid = initial.pid;
+    let cu_wid = initial.window_id;
+    let overlay_pid = initial.overlay_pid.expect("overlay pid");
+    let overlay_wid = initial.overlay_window_id.expect("overlay window id");
+    assert_ne!(
+        cu_pid, overlay_pid,
+        "overlay helper must run in a separate process"
+    );
+
+    // Wait for WindowServer to register both CuTestTarget and its overlay window.
+    let policy = AccessPolicy::current_process();
+    support::wait_for(
+        || {
+            backend
+                .list_windows(&policy)
+                .ok()
+                .is_some_and(|ws| ws.iter().any(|w| w.window_id == cu_wid))
+        },
+        "CuTestTarget window visible in WindowServer",
+    )
+    .await;
+
+    let engine_dir = tempfile::Builder::new()
+        .prefix("cu-e2e-layer2-engine-")
+        .tempdir()
+        .expect("create isolated engine dir");
+    let (feed_tx, feed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let feed_rx = Arc::new(Mutex::new(Some(feed_rx)));
+    let reg = HarnessRegistry::new();
+    reg.register(Arc::new(TestHarness::new(
+        HarnessId::Mock,
+        "LiveLayer2Mock",
+        move |req, _| {
+            if req.prompt == "layer2-live-turn"
+                && let Some(rx) = feed_rx.lock().unwrap().take()
+            {
+                Ok(support::channel_stream(rx))
+            } else {
+                support::script(vec![done_with(DoneStatus::Completed, None)])
+            }
+        },
+    )));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            engine_dir.path(),
+            Arc::new(reg),
+            HarnessId::Mock,
+            None,
+            DesktopHostConfig::headless()
+                .with_local_desktop_mode(true)
+                .with_backend(backend.clone())
+                .with_host_pid(std::process::id())
+                .with_idle_timeout(Duration::from_secs(60)),
+        )
+        .expect("assemble EngineCore with native desktop backend"),
+    );
+
+    let chat_id = "cu-layer2-chat";
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
+            }),
+            Some(engine_dir.path().display().to_string()),
+        )
+        .unwrap();
+    core.workspace
+        .rename_chat(chat_id, "Layer 2 Live E2E")
+        .unwrap();
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let approver = spawn_cu_test_target_approver(Arc::clone(&core), chat_id);
+
+    // Start a live mock turn on `chat_id` so interactive approval cards can be dispatched.
+    core.sessions
+        .dispatch(
+            chat_id,
+            HarnessId::Mock,
+            RunRequest {
+                prompt: "layer2-live-turn".into(),
+                cwd: engine_dir.path().display().to_string(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                harness: Some(HarnessId::Mock),
+                resume: None,
+                auto_approve: false,
+                attachments: Vec::new(),
+                pending_attachments: Vec::new(),
+                worktree: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    feed_tx
+        .send(session_started(
+            HarnessId::Mock,
+            "mock-1",
+            &engine_dir.path().display().to_string(),
+            "sess-layer2",
+            "msg-layer2",
+        ))
+        .unwrap();
+    support::wait_for(
+        || {
+            core.sessions.has_run(chat_id)
+                && core
+                    .sessions
+                    .watch_sessions()
+                    .borrow()
+                    .iter()
+                    .any(|s| s.chat_id == chat_id && s.status == SessionStatus::Working)
+        },
+        "layer2 live turn becomes active",
+    )
+    .await;
+
+    // ------------------------------------------------------------------------
+    // 1. desktop_windows(open_app / focus) brings CuTestTarget frontmost
+    // ------------------------------------------------------------------------
+    let pre_frontmost = backend.frontmost_pid().unwrap();
+    let open_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_windows",
+        json!({
+            "action": "open_app",
+            "appName": TARGET_APP_NAME,
+            "bundleId": TARGET_BUNDLE_ID,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!open_reply.is_error, "open_app failed: {}", open_reply.text);
+    let open_json: Value = serde_json::from_str(&open_reply.text).unwrap();
+    assert_eq!(open_json["activated"], Value::Bool(true));
+    assert_eq!(open_json["pid"].as_u64(), Some(u64::from(cu_pid)));
+
+    let focus_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": cu_wid }),
+    )
+    .await
+    .unwrap();
+    assert!(!focus_reply.is_error, "focus failed: {}", focus_reply.text);
+    let focus_json: Value = serde_json::from_str(&focus_reply.text).unwrap();
+    assert_eq!(
+        focus_json["focused"]["isFocused"],
+        Value::Bool(true),
+        "focus must report isFocused=true: {focus_json}"
+    );
+    let actual_frontmost = support::wait_for_some("CuTestTarget becomes frontmost", || {
+        let pid = backend.frontmost_pid().ok()??;
+        (pid == cu_pid).then_some(pid)
+    })
+    .await;
+    assert_eq!(actual_frontmost, cu_pid);
+
+    // ------------------------------------------------------------------------
+    // 2. desktop_screenshot (window + region + persistent SCStream display)
+    // ------------------------------------------------------------------------
+    let win_shot = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_screenshot",
+        json!({ "windowId": cu_wid }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !win_shot.is_error,
+        "window screenshot failed: {}",
+        win_shot.text
+    );
+    assert_eq!(win_shot.images.len(), 1);
+    let win_shot_json: Value = serde_json::from_str(&win_shot.text).unwrap();
+    let cold_win_capture_ms = win_shot_json["timing"]["captureMs"].as_u64().unwrap();
+    assert!(
+        cold_win_capture_ms < 2_000,
+        "cold window captureMs={cold_win_capture_ms}ms exceeded 2000ms budget"
+    );
+    let win_shot_bytes = BASE64_STANDARD.decode(&win_shot.images[0].data).unwrap();
+    assert_non_blank_image(&win_shot_bytes, &win_shot.images[0].mime_type);
+
+    // Display screenshot via persistent SCStream
+    let disp_shot = call_desktop_tool(&agent, chat_id, "desktop_screenshot", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        !disp_shot.is_error,
+        "display screenshot failed: {}",
+        disp_shot.text
+    );
+    assert_eq!(disp_shot.images.len(), 1);
+    let disp_shot_json: Value = serde_json::from_str(&disp_shot.text).unwrap();
+    let disp_capture_ms = disp_shot_json["timing"]["captureMs"].as_u64().unwrap();
+    assert!(
+        disp_capture_ms < 500,
+        "display captureMs={disp_capture_ms}ms exceeded 500ms budget"
+    );
+    let disp_shot_bytes = BASE64_STANDARD.decode(&disp_shot.images[0].data).unwrap();
+    assert_non_blank_image(&disp_shot_bytes, &disp_shot.images[0].mime_type);
+
+    // Confirm persistent SCStream is actively producing frame signatures for Smart Settle.
+    support::wait_for(
+        || backend.latest_frame_signature().ok().flatten().is_some(),
+        "persistent SCStream frame signature",
+    )
+    .await;
+
+    // Re-capture CuTestTarget window (warm SCShareableContent) so active session coordinateSpace
+    // is CuTestTarget's window, and verify steady-state captureMs < 500ms.
+    let win_shot2 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_screenshot",
+        json!({ "windowId": cu_wid }),
+    )
+    .await
+    .unwrap();
+    assert!(!win_shot2.is_error);
+    let win_shot2_json: Value = serde_json::from_str(&win_shot2.text).unwrap();
+    let win_capture_ms = win_shot2_json["timing"]["captureMs"].as_u64().unwrap();
+    assert!(
+        win_capture_ms < 500,
+        "warm window captureMs={win_capture_ms}ms exceeded 500ms budget"
+    );
+    let coord_space = &win_shot2_json["coordinateSpace"];
+    let origin_x = coord_space["originX"].as_f64().unwrap();
+    let origin_y = coord_space["originY"].as_f64().unwrap();
+    let logical_w = coord_space["logicalWidth"].as_f64().unwrap();
+    let logical_h = coord_space["logicalHeight"].as_f64().unwrap();
+    let img_w = coord_space["imageWidth"].as_f64().unwrap();
+    let img_h = coord_space["imageHeight"].as_f64().unwrap();
+
+    // ------------------------------------------------------------------------
+    // 3. desktop_inspect_ui returns AXTextArea + "Submit" button with axMs < 500ms
+    // ------------------------------------------------------------------------
+    let inspect = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_inspect_ui",
+        json!({ "windowId": cu_wid }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !inspect.is_error,
+        "desktop_inspect_ui failed: {}",
+        inspect.text
+    );
+    let inspect_json: Value = serde_json::from_str(&inspect.text).unwrap();
+    let ax_ms = inspect_json["timing"]["axMs"].as_u64().unwrap();
+    assert!(ax_ms < 500, "axMs={ax_ms}ms exceeded 500ms budget");
+    let outline = inspect_json["outline"].as_str().unwrap_or_default();
+    assert!(
+        outline.contains("AXTextArea"),
+        "expected AXTextArea in AX outline:\n{outline}"
+    );
+    assert!(
+        outline.contains("Submit"),
+        "expected Submit button in AX outline:\n{outline}"
+    );
+
+    // ------------------------------------------------------------------------
+    // 4. Pointer click on "Submit" WITH transparent layer>0 overlay on top
+    // ------------------------------------------------------------------------
+    let state_before_click = target.read_state().expect("read CuTestTarget state");
+    let submit_center = state_before_click.submit_button_bounds.center();
+
+    // Verify direct hit_test resolves through the NotificationCenter layer>0 overlay to CuTestTarget!
+    let direct_hit = backend
+        .hit_test(submit_center.x, submit_center.y, &policy)
+        .expect("native hit_test must succeed without JSON boolean errors");
+    assert_eq!(
+        direct_hit.window_id,
+        Some(cu_wid),
+        "hit_test must skip transparent layer>0 overlay (#{overlay_wid}) and resolve to CuTestTarget (#{cu_wid}); got {direct_hit:?}"
+    );
+    assert_eq!(direct_hit.pid, Some(cu_pid));
+    assert!(direct_hit.allowed);
+
+    // Convert Submit button center to image pixel coordinates to exercise image->screen mapping too!
+    let submit_img_x = ((submit_center.x - origin_x) / logical_w) * img_w;
+    let submit_img_y = ((submit_center.y - origin_y) / logical_h) * img_h;
+    let click_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "coordinateSpace": "image",
+            "action": { "type": "click", "x": submit_img_x, "y": submit_img_y }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !click_reply.is_error,
+        "Submit click failed: {}",
+        click_reply.text
+    );
+    let click_json: Value = serde_json::from_str(&click_reply.text).unwrap();
+    assert!(
+        click_json.get("hitMismatch").is_none(),
+        "Submit click with transparent overlay produced false hitMismatch: {click_json}"
+    );
+    assert!(
+        click_json.get("clickWarning").is_none(),
+        "Submit click produced unexpected clickWarning: {click_json}"
+    );
+    assert_eq!(
+        click_json["completed"][0]["hitTest"]["windowId"].as_u64(),
+        Some(u64::from(cu_wid)),
+        "desktop_act hitTest must resolve to CuTestTarget: {click_json}"
+    );
+    let click_settle_mode = click_json["timing"]["settleMode"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_string();
+    let click_settle_ms = click_json["timing"]["settleMs"].as_u64().unwrap_or(0);
+
+    let after_submit = support::wait_for_some("CuTestTarget submitCount == 1", || {
+        let st = target.read_state()?;
+        (st.submit_count == 1).then_some(st)
+    })
+    .await;
+    assert_eq!(after_submit.submit_count, 1);
+    assert_eq!(after_submit.last_click_inside_submit, Some(true));
+    assert!(
+        after_submit.last_click_window_point.is_some(),
+        "CuTestTarget must record lastClickWindowPoint"
+    );
+    assert!(after_submit.updated_at_ms > 0);
+    let landed = after_submit
+        .last_click_screen_point
+        .expect("lastClickScreenPoint recorded");
+    let click_err_px =
+        ((landed.x - submit_center.x).powi(2) + (landed.y - submit_center.y).powi(2)).sqrt();
+    assert!(
+        click_err_px < 4.0,
+        "click coordinate error {click_err_px:.2}px too large (expected {submit_center:?}, landed {landed:?})"
+    );
+
+    // ------------------------------------------------------------------------
+    // 5. Focus text view + hotkeys + type_text (rich text + Smart Settle + Esc tag)
+    // ------------------------------------------------------------------------
+    let text_center = after_submit.text_view_bounds.center();
+    let focus_tv = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "action": { "type": "click", "x": text_center.x, "y": text_center.y }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !focus_tv.is_error,
+        "text view click failed: {}",
+        focus_tv.text
+    );
+
+    // Batch 1 (8 actions): Title\n + Cmd+B Bold Cmd+B + " plain " + Cmd+I Italic
+    let batch1 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "actions": [
+                { "type": "type_text", "text": "Title" },
+                { "type": "hotkey", "spec": "return" },
+                { "type": "hotkey", "spec": "cmd+b" },
+                { "type": "type_text", "text": "Bold" },
+                { "type": "hotkey", "spec": "cmd+b" },
+                { "type": "type_text", "text": " plain " },
+                { "type": "hotkey", "spec": "cmd+i" },
+                { "type": "type_text", "text": "Italic" }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!batch1.is_error, "rich-text batch1 failed: {}", batch1.text);
+    let batch1_json: Value = serde_json::from_str(&batch1.text).unwrap();
+    let batch1_settle_mode = batch1_json["timing"]["settleMode"]
+        .as_str()
+        .unwrap_or("unknown");
+    let batch1_settle_ms = batch1_json["timing"]["settleMs"].as_u64().unwrap_or(0);
+    assert_eq!(
+        batch1_settle_mode, "smart_settled",
+        "batch1 expected smart_settled (no bogus smart_timeout): {}",
+        batch1_json["timing"]
+    );
+
+    // Batch 2 (2 actions): Cmd+U + Under
+    let batch2 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "actions": [
+                { "type": "hotkey", "spec": "cmd+u" },
+                { "type": "type_text", "text": "Under" }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!batch2.is_error, "rich-text batch2 failed: {}", batch2.text);
+    let batch2_json: Value = serde_json::from_str(&batch2.text).unwrap();
+    let batch2_settle_mode = batch2_json["timing"]["settleMode"]
+        .as_str()
+        .unwrap_or("unknown");
+    let batch2_settle_ms = batch2_json["timing"]["settleMs"].as_u64().unwrap_or(0);
+    assert_eq!(
+        batch2_settle_mode, "smart_settled",
+        "batch2 expected smart_settled (no bogus smart_timeout): {}",
+        batch2_json["timing"]
+    );
+
+    // Verify synthetic Escape via kCGEventSourceStatePrivate still carries the synthetic tag
+    // and does NOT trigger the physical Esc kill switch!
+    let esc_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "hotkey", "spec": "escape" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !esc_reply.is_error,
+        "synthetic Escape must be ignored by physical Esc monitor: {}",
+        esc_reply.text
+    );
+
+    let final_state = support::wait_for_some("CuTestTarget final typed text", || {
+        let st = target.read_state()?;
+        (st.plain_text == "Title\nBold plain ItalicUnder").then_some(st)
+    })
+    .await;
+
+    assert_eq!(
+        final_state.plain_text, "Title\nBold plain ItalicUnder",
+        "typed text mismatch (sticky modifier leak?): runs={:?}",
+        final_state.runs
+    );
+
+    let find_run = |needle: &str| -> &StyleRun {
+        final_state
+            .runs
+            .iter()
+            .find(|r| r.text == needle)
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected exact style run {:?} in {:?}",
+                    needle, final_state.runs
+                )
+            })
+    };
+    let r_title = find_run("Title\n");
+    assert!(
+        !r_title.bold && !r_title.italic && !r_title.underline,
+        "Title run: {r_title:?}"
+    );
+    let r_bold = find_run("Bold");
+    assert!(
+        r_bold.bold && !r_bold.italic && !r_bold.underline,
+        "Bold run: {r_bold:?}"
+    );
+    let r_plain = find_run(" plain ");
+    assert!(
+        !r_plain.bold && !r_plain.italic && !r_plain.underline,
+        "plain run: {r_plain:?}"
+    );
+    let r_italic = find_run("Italic");
+    assert!(
+        !r_italic.bold && r_italic.italic && !r_italic.underline,
+        "Italic run: {r_italic:?}"
+    );
+    let r_under = find_run("Under");
+    assert!(r_under.underline && !r_under.bold, "Under run: {r_under:?}");
+    assert_eq!(
+        final_state.last_key_modifier_flags, 0,
+        "last typed key must arrive with 0 modifier flags (no sticky Cmd leak)"
+    );
+
+    println!(
+        "\n=== LAYER 2 REAL MACOS GUI E2E METRICS ===\n\
+         pre_frontmost={pre_frontmost:?} -> cu_pid={cu_pid} (overlay_pid={overlay_pid}, overlay_wid={overlay_wid})\n\
+         window_capture_ms={win_capture_ms}ms (cold {cold_win_capture_ms}ms), display_capture_ms={disp_capture_ms}ms, ax_ms={ax_ms}ms\n\
+         submit_click_error_px={click_err_px:.2}px, submit_count={}, click_settle={click_settle_mode} ({click_settle_ms}ms)\n\
+         batch1_settle={batch1_settle_mode} ({batch1_settle_ms}ms), batch2_settle={batch2_settle_mode} ({batch2_settle_ms}ms)\n\
+         plain_text={:?}\n\
+         runs={:?}\n\
+         ==========================================",
+        final_state.submit_count, final_state.plain_text, final_state.runs
+    );
+
+    // ------------------------------------------------------------------------
+    // 6. Clean teardown (zero orphan CuTestTarget / overlay processes)
+    // ------------------------------------------------------------------------
+    let _ = client.stop_desktop_control(None).await;
+    let _ = feed_tx.send(done_with(DoneStatus::Completed, Some("sess-layer2")));
+    approver.abort();
+    core.shutdown().await;
+
+    let (t_pid, o_pid) = target.tracked_pids();
+    drop(target);
+    support::wait_for(|| !pid_is_alive(t_pid), "CuTestTarget exits cleanly").await;
+    if let Some(opid) = o_pid {
+        support::wait_for(|| !pid_is_alive(opid), "overlay helper exits cleanly").await;
+    }
+}
+
+// ============================================================================
+// Layer 3: Real Full-Agent End-to-End Verification Against CuTestTarget
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct RecordedAgentEvent {
+    is_subrunner: bool,
+    event: AgentEvent,
+}
+
+struct SpyHarness {
+    inner: Arc<dyn Harness>,
+    events: Arc<Mutex<Vec<RecordedAgentEvent>>>,
+}
+
+impl SpyHarness {
+    fn new(inner: Arc<dyn Harness>, events: Arc<Mutex<Vec<RecordedAgentEvent>>>) -> Self {
+        Self { inner, events }
+    }
+}
+
+#[async_trait]
+impl Harness for SpyHarness {
+    fn id(&self) -> HarnessId {
+        self.inner.id()
+    }
+    fn display_name(&self) -> &str {
+        self.inner.display_name()
+    }
+    fn supports_steering(&self) -> bool {
+        self.inner.supports_steering()
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        self.inner.steering_mode()
+    }
+    fn reasoning_levels(&self) -> &[ReasoningLevel] {
+        self.inner.reasoning_levels()
+    }
+    fn installed(&self) -> bool {
+        self.inner.installed()
+    }
+    async fn models(&self) -> Result<Vec<Model>, HarnessError> {
+        self.inner.models().await
+    }
+    async fn commands(&self) -> Result<Vec<SlashCommand>, HarnessError> {
+        self.inner.commands().await
+    }
+    fn apply_level(&self, chat_id: &str, level: SandboxLevel) -> bool {
+        self.inner.apply_level(chat_id, level)
+    }
+    fn set_fast_mode(&self, chat_id: &str, enabled: bool) -> bool {
+        self.inner.set_fast_mode(chat_id, enabled)
+    }
+    fn pending_fast_mode(&self, chat_id: &str) -> Option<bool> {
+        self.inner.pending_fast_mode(chat_id)
+    }
+    fn has_background_activity(&self, chat_id: &str) -> bool {
+        self.inner.has_background_activity(chat_id)
+    }
+    fn invalidate_discovery(&self) {
+        self.inner.invalidate_discovery();
+    }
+    async fn run(
+        &self,
+        request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        let is_subrunner = matches!(controls.host.profile, RunProfile::DesktopSubRunner(_));
+        let log = Arc::clone(&self.events);
+        let inner_stream = self.inner.run(request, controls).await?;
+        let wrapped = inner_stream.map(move |item| {
+            if let Ok(ev) = &item {
+                log.lock().unwrap().push(RecordedAgentEvent {
+                    is_subrunner,
+                    event: ev.clone(),
+                });
+            }
+            item
+        });
+        Ok(Box::pin(wrapped))
+    }
+}
+
+#[derive(Debug)]
+struct Layer3Metrics {
+    harness: HarnessId,
+    model: String,
+    wall_ms: u64,
+    steps: u64,
+    tool_errors: usize,
+    hook_denials: usize,
+    bash_or_osascript_calls: usize,
+    agy_step_media_reads: usize,
+    warm_reused: bool,
+    warm_wall_ms: u64,
+    plain_text: String,
+    submit_count: u32,
+}
+
+fn is_bash_or_osascript_call(call: &ToolCall) -> bool {
+    match call {
+        ToolCall::Exec { .. } => true,
+        ToolCall::Mcp { tool, input, .. } => {
+            let lower = tool.to_ascii_lowercase();
+            lower == "bash"
+                || lower.contains("osascript")
+                || lower.contains("run_command")
+                || input
+                    .as_ref()
+                    .is_some_and(|v| v.to_string().to_ascii_lowercase().contains("osascript"))
+        }
+        ToolCall::Unknown { name, input } => {
+            let lower = name.to_ascii_lowercase();
+            lower == "bash"
+                || lower.contains("osascript")
+                || lower.contains("run_command")
+                || input
+                    .as_ref()
+                    .is_some_and(|v| v.to_string().to_ascii_lowercase().contains("osascript"))
+        }
+        _ => false,
+    }
+}
+
+fn desktop_tool_name(call: &ToolCall) -> Option<&str> {
+    match call {
+        ToolCall::Unknown { name, .. } if name.starts_with("desktop_") => Some(name.as_str()),
+        ToolCall::Mcp { tool, .. } if tool.starts_with("desktop_") => Some(tool.as_str()),
+        _ => None,
+    }
+}
+
+fn is_agy_step_media_read(call: &ToolCall) -> bool {
+    match call {
+        ToolCall::ReadFile { path } => {
+            path.contains(".system_generated/steps/") && path.contains("media_")
+        }
+        _ => false,
+    }
+}
+
+fn assert_world_bolded_in_state(state: &TargetState) {
+    assert!(
+        state.plain_text.contains("Hello World"),
+        "CuTestTarget plainText must contain 'Hello World', got {:?} (runs={:?})",
+        state.plain_text,
+        state.runs
+    );
+    // Check character-level bold coverage for the "World" slice inside "Hello World".
+    let mut bold_chars = Vec::new();
+    let mut chars_all = Vec::new();
+    for run in &state.runs {
+        for ch in run.text.chars() {
+            chars_all.push(ch);
+            bold_chars.push(run.bold);
+        }
+    }
+    let full: String = chars_all.iter().collect();
+    let start_byte = full.find("Hello World").expect("Hello World present");
+    let start_char = full[..start_byte].chars().count();
+    let hello_range = start_char..(start_char + "Hello".chars().count());
+    let world_start = start_char + "Hello ".chars().count();
+    let world_range = world_start..(world_start + "World".chars().count());
+
+    assert!(
+        world_range.clone().all(|i| bold_chars[i]),
+        "every character of 'World' must be bold; runs={:?}",
+        state.runs
+    );
+    assert!(
+        hello_range.clone().all(|i| !bold_chars[i]),
+        "'Hello' should not be bold; runs={:?}",
+        state.runs
+    );
+}
+
+async fn run_layer3_for_harness(
+    bundle: &CuTestTargetBundle,
+    runtime_dir: &Path,
+    harness_id: HarnessId,
+    model: &str,
+    allow_auth_skip: bool,
+) -> Option<Layer3Metrics> {
+    let backend = Arc::new(NativeDesktopBackend::new());
+    require_live_tcc(&backend);
+
+    let target = CuTestTargetGuard::spawn(bundle, false, true);
+    let initial = target.wait_ready(true).await;
+
+    let engine_dir = tempfile::Builder::new()
+        .prefix("cu-e2e-layer3-engine-")
+        .tempdir()
+        .expect("create isolated Layer 3 engine dir");
+    let data_root = engine_dir.path();
+    let agent_dir = data_root.join("pi-runtime/agent");
+    let support_dir = data_root.join("pi-runtime/support");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    std::fs::create_dir_all(&support_dir).unwrap();
+
+    let uid = unsafe { libc::geteuid() };
+    let ipc_hex = uuid::Uuid::new_v4().simple().to_string();
+    let agent_socket = PathBuf::from(format!("/tmp/cypher-ipc-{uid}/{ipc_hex}/agent.sock"));
+    let socket_str = agent_socket.display().to_string();
+
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedAgentEvent>::new()));
+    let reg = HarnessRegistry::new();
+
+    match harness_id {
+        HarnessId::Antigravity => {
+            let real = Arc::new(
+                AgyHarness::new(data_root.to_path_buf())
+                    .with_runtime(runtime_dir.to_path_buf(), agent_dir.clone())
+                    .with_support_dir(support_dir.clone())
+                    .with_engine_bridge(Some(socket_str.clone())),
+            );
+            assert!(
+                real.installed(),
+                "Antigravity harness not installed (runtime={}, agy={:?})",
+                runtime_dir.display(),
+                real.agy_path()
+            );
+            reg.register(Arc::new(SpyHarness::new(real, Arc::clone(&recorded))));
+        }
+        HarnessId::ClaudeCode => {
+            let real = Arc::new(
+                ClaudeHarness::new(data_root.to_path_buf())
+                    .with_runtime(runtime_dir.to_path_buf(), agent_dir.clone())
+                    .with_support_dir(support_dir.clone())
+                    .with_engine_bridge(Some(socket_str.clone())),
+            );
+            assert!(
+                real.installed(),
+                "Claude harness not installed (runtime={})",
+                runtime_dir.display()
+            );
+            reg.register(Arc::new(TestHarness::new(
+                HarnessId::Pi,
+                "PiPlaceholderForClaudeRoute",
+                |_, _| {
+                    Err(HarnessError::Unsupported(
+                        "unexpected Pi fallback for claude-bridge model".into(),
+                    ))
+                },
+            )));
+            reg.register(Arc::new(SpyHarness::new(real, Arc::clone(&recorded))));
+        }
+        other => panic!("unsupported Layer 3 harness {other:?}"),
+    }
+
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            data_root,
+            Arc::new(reg),
+            harness_id,
+            None,
+            DesktopHostConfig::headless()
+                .with_local_desktop_mode(true)
+                .with_backend(backend.clone())
+                .with_host_pid(std::process::id())
+                .with_idle_timeout(Duration::from_secs(60)),
+        )
+        .expect("assemble Layer 3 EngineCore"),
+    );
+
+    let ipc_task = serve_ipc(&agent_socket, core.agent_rpc_service())
+        .await
+        .expect("bind isolated Layer 3 AgentRpc IPC socket");
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let (parent_harness, parent_model) = match harness_id {
+        HarnessId::ClaudeCode => (HarnessId::Pi, format!("claude-bridge/{model}")),
+        other => (other, model.to_string()),
+    };
+
+    let chat_id = format!("cu-layer3-{harness_id:?}").to_ascii_lowercase();
+    let cu_cfg = ChatComputerUseConfig::dedicated(
+        Some(harness_id),
+        model.to_string(),
+        Some(ReasoningLevel::Low),
+    );
+    core.workspace
+        .create_chat(
+            &chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: parent_harness,
+                model: Some(parent_model.clone()),
+                reasoning: Some(ReasoningLevel::Low),
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(cu_cfg),
+            }),
+            Some(data_root.display().to_string()),
+        )
+        .unwrap();
+    core.workspace
+        .rename_chat(&chat_id, "Layer 3 Live E2E")
+        .unwrap();
+
+    let approver = spawn_cu_test_target_approver(Arc::clone(&core), &chat_id);
+    let (_replay, mut sub) = core.sessions.subscribe(&chat_id, 0).unwrap();
+
+    let prompt =
+        "Open CuTestTarget, type 'Hello World' with 'World' bolded, and click the Submit button.";
+    let started = Instant::now();
+    core.doc_host
+        .queue_command(
+            &chat_id,
+            SessionCommandPayload::Run {
+                request: RunRequest {
+                    prompt: prompt.to_string(),
+                    cwd: data_root.display().to_string(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    model: Some(parent_model),
+                    reasoning: Some(ReasoningLevel::Low),
+                    model_options: Default::default(),
+                    harness: Some(parent_harness),
+                    resume: None,
+                    auto_approve: false,
+                    attachments: Vec::new(),
+                    pending_attachments: Vec::new(),
+                    worktree: None,
+                },
+                message_id: format!("msg-layer3-{harness_id:?}"),
+                agent_prompt: None,
+            },
+        )
+        .expect("queue Layer 3 parent turn");
+
+    // Event-driven wait for parent turn completion (zero sleep calls).
+    let mut done_status = None;
+    let mut done_error = None;
+    let mut desktop_run_output: Option<String> = None;
+    let mut desktop_run_call_ids: Vec<String> = Vec::new();
+    let turn_res = tokio::time::timeout(Duration::from_secs(240), async {
+        while let Ok(je) = sub.recv().await {
+            match je.event {
+                AgentEvent::ToolCall { id, call } => {
+                    if desktop_tool_name(&call) == Some("desktop_run") {
+                        desktop_run_call_ids.push(id);
+                    }
+                }
+                AgentEvent::ToolResult {
+                    id,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    if desktop_run_call_ids.contains(&id) {
+                        assert!(
+                            !is_error,
+                            "desktop_run tool returned is_error=true: {output:?}"
+                        );
+                        desktop_run_output = output;
+                    }
+                }
+                AgentEvent::Done { status, error, .. } => {
+                    done_status = Some(status);
+                    done_error = error;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await;
+    let wall_ms = started.elapsed().as_millis() as u64;
+    let all_events = recorded.lock().unwrap().clone();
+    if desktop_run_call_ids.is_empty() || done_status != Some(DoneStatus::Completed) {
+        for rec in &all_events {
+            if matches!(
+                rec.event,
+                AgentEvent::ToolCall { .. }
+                    | AgentEvent::ToolResult { .. }
+                    | AgentEvent::Error { .. }
+                    | AgentEvent::Done { .. }
+            ) {
+                eprintln!("[Layer 3 trace sub={}] {:?}", rec.is_subrunner, rec.event);
+            }
+        }
+    }
+    if allow_auth_skip
+        && done_status == Some(DoneStatus::Errored)
+        && done_error.as_deref().is_some_and(|e| {
+            let lower = e.to_ascii_lowercase();
+            lower.contains("failed to authenticate")
+                || lower.contains("auth login")
+                || lower.contains("not signed in")
+                || lower.contains("sign in")
+        })
+    {
+        println!(
+            "\n=== LAYER 3 SKIPPED ({harness_id:?} / {model}): CLI auth unavailable on this host ({}) ===",
+            done_error.as_deref().unwrap_or("auth error")
+        );
+        let _ = client.stop_desktop_control(None).await;
+        approver.abort();
+        core.shutdown().await;
+        ipc_task.abort();
+        if let Some(sock_dir) = agent_socket.parent() {
+            let _ = std::fs::remove_dir_all(sock_dir);
+        }
+        let (t_pid, o_pid) = target.tracked_pids();
+        drop(target);
+        support::wait_for(
+            || !pid_is_alive(t_pid),
+            "CuTestTarget exits after auth skip",
+        )
+        .await;
+        if let Some(opid) = o_pid {
+            support::wait_for(|| !pid_is_alive(opid), "overlay exits after auth skip").await;
+        }
+        return None;
+    }
+
+    assert!(
+        turn_res.is_ok(),
+        "Layer 3 ({harness_id:?}/{model}) timed out after 240s"
+    );
+    assert_eq!(
+        done_status,
+        Some(DoneStatus::Completed),
+        "Layer 3 parent turn did not complete cleanly: status={done_status:?} error={done_error:?}"
+    );
+    assert!(
+        !desktop_run_call_ids.is_empty(),
+        "Parent model must delegate to desktop_run (called 0 times)"
+    );
+
+    // Inspect ALL events recorded across BOTH parent and sub-runner.
+    let mut call_map: HashMap<(bool, String), ToolCall> = HashMap::new();
+    let mut bash_or_osascript_calls = 0usize;
+    let mut tool_errors = 0usize;
+    let mut hook_denials = 0usize;
+    let mut agy_step_media_reads = 0usize;
+    let mut agy_media_read_ids: Vec<String> = Vec::new();
+    let mut subrunner_desktop_steps = 0u64;
+
+    for rec in &all_events {
+        match &rec.event {
+            AgentEvent::ToolCall { id, call } => {
+                if is_bash_or_osascript_call(call) {
+                    bash_or_osascript_calls += 1;
+                    eprintln!(
+                        "[Layer 3 VIOLATION] bash/osascript call (sub={}): {call:?}",
+                        rec.is_subrunner
+                    );
+                }
+                if rec.is_subrunner {
+                    if desktop_tool_name(call).is_some() {
+                        subrunner_desktop_steps += 1;
+                    }
+                    if is_agy_step_media_read(call) {
+                        agy_media_read_ids.push(id.clone());
+                    }
+                }
+                call_map.insert((rec.is_subrunner, id.clone()), call.clone());
+            }
+            AgentEvent::ToolResult {
+                id,
+                is_error,
+                output,
+                permission,
+                ..
+            } => {
+                let denied = permission
+                    .as_ref()
+                    .is_some_and(|p| p.outcome == PermissionOutcome::Denied);
+                if denied {
+                    hook_denials += 1;
+                    eprintln!(
+                        "[Layer 3 VIOLATION] hook denial (sub={}, id={id}, call={:?}): output={output:?}",
+                        rec.is_subrunner,
+                        call_map.get(&(rec.is_subrunner, id.clone()))
+                    );
+                }
+                if *is_error {
+                    tool_errors += 1;
+                    eprintln!(
+                        "[Layer 3 VIOLATION] tool error (sub={}, id={id}, call={:?}): output={output:?}",
+                        rec.is_subrunner,
+                        call_map.get(&(rec.is_subrunner, id.clone()))
+                    );
+                }
+                if rec.is_subrunner && agy_media_read_ids.contains(id) && !*is_error && !denied {
+                    agy_step_media_reads += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Parse step count from desktop_run output if available.
+    let steps = desktop_run_output
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|v| v["steps"].as_u64())
+        .unwrap_or(subrunner_desktop_steps);
+
+    // Read CuTestTarget ground-truth telemetry.
+    let final_state = target
+        .read_state()
+        .expect("read CuTestTarget final telemetry");
+
+    assert_eq!(
+        bash_or_osascript_calls, 0,
+        "Layer 3 ({harness_id:?}/{model}) must make 0 bash/osascript calls"
+    );
+    assert_eq!(
+        hook_denials, 0,
+        "Layer 3 ({harness_id:?}/{model}) must have 0 pre-tool hook denials"
+    );
+    assert_eq!(
+        tool_errors, 0,
+        "Layer 3 ({harness_id:?}/{model}) must have 0 tool errors"
+    );
+    if harness_id == HarnessId::Antigravity {
+        assert!(
+            agy_step_media_reads >= 1,
+            "Layer 3 Antigravity sub-runner must call read_file on .system_generated/steps/*/media_* and be allowed (observed {agy_step_media_reads} allowed reads)"
+        );
+    }
+    assert_world_bolded_in_state(&final_state);
+    assert!(
+        final_state.submit_count >= 1,
+        "CuTestTarget submitCount must be >= 1, got {}",
+        final_state.submit_count
+    );
+
+    // ------------------------------------------------------------------------
+    // 2nd follow-up desktop_run on the SAME chat proving warmReused == true!
+    // ------------------------------------------------------------------------
+    let warm_started = Instant::now();
+    let warm_reply = call_desktop_tool(
+        &agent,
+        &chat_id,
+        "desktop_run",
+        json!({
+            "goal": "Inspect CuTestTarget and report the current submit count in one short sentence.",
+            "app": TARGET_APP_NAME,
+            "maxSteps": 6,
+        }),
+    )
+    .await
+    .expect("2nd desktop_run RPC");
+    let warm_wall_ms = warm_started.elapsed().as_millis() as u64;
+    assert!(
+        !warm_reply.is_error,
+        "2nd follow-up desktop_run failed: {}",
+        warm_reply.text
+    );
+    let warm_json: Value = serde_json::from_str(&warm_reply.text).unwrap();
+    let warm_reused = warm_json["timing"]["warmReused"].as_bool().unwrap_or(false);
+    assert!(
+        warm_reused,
+        "2nd desktop_run on the same chat must reuse parked warm sub-runner (warmReused=true), got: {warm_json}"
+    );
+
+    let metrics = Layer3Metrics {
+        harness: harness_id,
+        model: model.to_string(),
+        wall_ms,
+        steps,
+        tool_errors,
+        hook_denials,
+        bash_or_osascript_calls,
+        agy_step_media_reads,
+        warm_reused,
+        warm_wall_ms,
+        plain_text: final_state.plain_text,
+        submit_count: final_state.submit_count,
+    };
+
+    println!(
+        "\n=== LAYER 3 REAL FULL-AGENT E2E METRICS ({:?} / {}) ===\n\
+         wall_ms={}ms, steps={}, tool_errors={}, hook_denials={}, bash_or_osascript={}\n\
+         agy_step_media_reads={}, warm_reused={} (2nd call {}ms)\n\
+         cu_pid={}, plain_text={:?}, submit_count={}\n\
+         ======================================================",
+        metrics.harness,
+        metrics.model,
+        metrics.wall_ms,
+        metrics.steps,
+        metrics.tool_errors,
+        metrics.hook_denials,
+        metrics.bash_or_osascript_calls,
+        metrics.agy_step_media_reads,
+        metrics.warm_reused,
+        metrics.warm_wall_ms,
+        initial.pid,
+        metrics.plain_text,
+        metrics.submit_count,
+    );
+
+    let _ = client.stop_desktop_control(None).await;
+    approver.abort();
+    core.shutdown().await;
+    ipc_task.abort();
+    if let Some(sock_dir) = agent_socket.parent() {
+        let _ = std::fs::remove_dir_all(sock_dir);
+    }
+
+    let (t_pid, o_pid) = target.tracked_pids();
+    drop(target);
+    support::wait_for(|| !pid_is_alive(t_pid), "CuTestTarget exits after Layer 3").await;
+    if let Some(opid) = o_pid {
+        support::wait_for(|| !pid_is_alive(opid), "overlay helper exits after Layer 3").await;
+    }
+
+    Some(metrics)
+}
+
+#[tokio::test]
+#[ignore = "live real-LLM Computer Use E2E test; run via scripts/test-computer-use-e2e.sh"]
+async fn layer3_real_llm_desktop_run_closed_loop() {
+    let runtime_dir = PathBuf::from(std::env::var("CYPHER_PI_RUNTIME_DIR").expect(
+        "CYPHER_PI_RUNTIME_DIR must point to a fresh staged v1.4 Pi Runtime (never ~/.cypher)",
+    ));
+    assert!(
+        runtime_dir.join("agy-driver/main.mjs").is_file(),
+        "staged runtime missing agy-driver/main.mjs at {}",
+        runtime_dir.display()
+    );
+    assert!(
+        runtime_dir.join("claude-driver/main.mjs").is_file(),
+        "staged runtime missing claude-driver/main.mjs at {}",
+        runtime_dir.display()
+    );
+
+    let mode = std::env::var("CYPHER_CU_E2E_HARNESS").unwrap_or_else(|_| "all".into());
+    let agy_model =
+        std::env::var("CYPHER_CU_E2E_AGY_MODEL").unwrap_or_else(|_| "gemini-4-hydrogen".into());
+    let claude_model =
+        std::env::var("CYPHER_CU_E2E_CLAUDE_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
+
+    let bundle = CuTestTargetBundle::build_or_reuse();
+    let mut ran_any = false;
+
+    if mode == "all" || mode == "agy" {
+        let res = run_layer3_for_harness(
+            &bundle,
+            &runtime_dir,
+            HarnessId::Antigravity,
+            &agy_model,
+            false,
+        )
+        .await;
+        assert!(res.is_some(), "Antigravity Layer 3 run must execute");
+        ran_any = true;
+    }
+
+    if mode == "all" || mode == "claude" {
+        let allow_skip = mode == "all";
+        if run_layer3_for_harness(
+            &bundle,
+            &runtime_dir,
+            HarnessId::ClaudeCode,
+            &claude_model,
+            allow_skip,
+        )
+        .await
+        .is_some()
+        {
+            ran_any = true;
+        }
+    }
+
+    assert!(ran_any, "Layer 3 must run at least one real LLM harness");
+}

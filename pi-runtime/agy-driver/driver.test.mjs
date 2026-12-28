@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
+import { AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE, Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
 import { sandboxProblem } from "../policy/sandbox-host.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
@@ -1900,4 +1900,90 @@ export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
   assert.equal(toolResults[2].message.content[1].type, "image");
   assert.equal(toolResults[2].message.content[1].data, "agy-img-3");
   await sub.close();
+});
+
+test("Computer Use v1.4 on agy: DesktopSubRunner appends read_file screenshot inspection note, while normal and Mode A/B chats do not", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const modPath = join(scratch, "agy-mock-desktop-v14-prompt.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: {} },
+    async handler() {
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  },
+];
+export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_run",
+    label: "Desktop run",
+    description: "Delegate desktop task",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { goal: { type: "string" } }, required: ["goal"] },
+    async handler() {
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  },
+];
+`,
+  );
+
+  const captureAppend = async (config) => {
+    const h = harness({ tools: async (cfg) => loadAppToolDescriptors(cfg) });
+    await h.start(config);
+    await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+    const created = h.acp().find((entry) => entry.in?.method === "session/new").in.params;
+    const append = created._meta?.antigravity?.systemPrompt?.append ?? "";
+    await h.close();
+    return append;
+  };
+
+  // 1. Antigravity DesktopSubRunner (desktopMode="direct" + desktopImageWindow + restricted desktop tools) gets the note.
+  const subAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+    desktopImageWindow: 2,
+    persistSession: false,
+    tools: ["desktop_screenshot"],
+    appendSystemPrompt: "<desktop_subrunner>You have ONLY the 4 desktop tools.</desktop_subrunner>",
+  });
+  assert.ok(
+    subAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE),
+    `expected DesktopSubRunner append to include media read_file note, got:\n${subAppend}`,
+  );
+  assert.match(subAppend, /\.system_generated\/steps\/<N>\/media_\*/);
+  assert.match(subAppend, /read_file/);
+
+  // 2. Restricted desktop tools without explicit desktopImageWindow still identifies DesktopSubRunner.
+  const subToolsOnlyAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+    persistSession: false,
+    tools: ["desktop_screenshot"],
+  });
+  assert.ok(subToolsOnlyAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
+
+  // 3. Normal chat (no Computer Use) does NOT get the note.
+  const normalAppend = await captureAppend({});
+  assert.ok(!normalAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
+
+  // 4. Normal Mode A direct chat (desktopMode="direct", unrestricted tools, no desktopImageWindow) does NOT get the note.
+  const modeAAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+  });
+  assert.ok(!modeAAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
+
+  // 5. Normal Mode B delegated chat (desktopMode="run") does NOT get the note.
+  const modeBAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "run",
+  });
+  assert.ok(!modeBAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
 });
