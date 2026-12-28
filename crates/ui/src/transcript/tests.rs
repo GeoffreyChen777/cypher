@@ -3109,7 +3109,6 @@ fn a_permission_prompt_without_a_call_is_a_permission_row_not_a_question() {
 
 #[test]
 fn resolved_question_chip_pairs_user_answers_and_bumps_version() {
-    let mut parse = parser();
     let q1 = cypher_proto::UserInputQuestion {
         id: "q1".into(),
         header: "Environment".into(),
