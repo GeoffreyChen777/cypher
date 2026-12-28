@@ -1806,7 +1806,12 @@ fn chip_header_row(
     } else {
         theme.text_muted
     };
-    let mut icon_svg = crate::kit::icons::icon(tool_icon_path(&tool.call))
+    let icon_path = if failed {
+        crate::kit::icons::CROSS
+    } else {
+        tool_icon_path(&tool.call)
+    };
+    let mut icon_svg = crate::kit::icons::icon(icon_path)
         .size(px(12.0))
         .text_color(icon_color);
     if let Some(grp) = hover_group.clone() {
@@ -2053,9 +2058,9 @@ impl ToolStatus {
     }
 }
 
-/// The chip's status indicator: silent (`None`) once a call completed cleanly
-/// so running, failed, held and background-started signals stand out without
-/// visual noise.
+/// The chip's trailing status indicator: silent (`None`) once a call completed
+/// cleanly, and also `None` for `Failed` because failed rows show their red
+/// cross in the leading icon slot at the start of the row.
 pub(super) fn tool_status_icon(
     status: ToolStatus,
     theme: &Theme,
@@ -2069,11 +2074,7 @@ pub(super) fn tool_status_icon(
         .justify_center();
     let icon = |path| crate::kit::icons::icon(path).size(px(12.0));
     match status {
-        ToolStatus::Completed => None,
-        ToolStatus::Failed => Some(
-            slot.child(icon(crate::kit::icons::CROSS).text_color(theme.danger))
-                .into_any_element(),
-        ),
+        ToolStatus::Completed | ToolStatus::Failed => None,
         ToolStatus::Held => Some(
             slot.child(icon(crate::kit::icons::CROSS).text_color(theme.text_muted))
                 .into_any_element(),

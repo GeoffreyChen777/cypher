@@ -1104,10 +1104,14 @@ struct ToolChipRow: View {
 
     private func header(expandable: Bool) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: tool.call.chipSymbol)
-                .font(.system(size: 10.5))
-                .foregroundStyle(failed ? Theme.danger : (open ? Theme.textMuted : Theme.textFaint))
-                .frame(width: 16, height: 16)
+            if failed {
+                ToolStatusIcon(status: .failed)
+            } else {
+                Image(systemName: tool.call.chipSymbol)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(open ? Theme.textMuted : Theme.textFaint)
+                    .frame(width: 16, height: 16)
+            }
             Text(tool.call.chipLabel)
                 .font(Theme.sans(12, weight: .medium))
                 .foregroundStyle(failed ? Theme.danger : Theme.textMuted)
@@ -1146,7 +1150,7 @@ struct ToolChipRow: View {
             if let permission = tool.permission {
                 PermissionBadge(permission: permission)
             }
-            if tool.status != .completed {
+            if tool.status != .completed && tool.status != .failed {
                 ToolStatusIcon(status: tool.status)
             }
             if expandable {
