@@ -895,10 +895,16 @@ pub(super) fn desktop_screenshot_key(scope: SharedString, path: &str) -> Key {
     }
 }
 
-/// Local `screenshotPath` carried by a completed `desktop_screenshot` tool
-/// chip (`None` for errored/unresolved/other tools).
+/// Local `screenshotPath` / `finalScreenshotPath` carried by a completed
+/// `desktop_screenshot` or `desktop_run` tool chip (`None` for unresolved or
+/// errored non-`desktop_run` tools; an aborted `desktop_run` may still carry
+/// its last local scratch screenshot).
 pub(super) fn desktop_screenshot_path(tool: &ToolItem) -> Option<&str> {
-    if !tool.resolved || tool.is_error {
+    if !tool.resolved
+        || (tool.is_error
+            && cypher_proto::view::desktop_tool_kind(&tool.call)
+                != Some(cypher_proto::view::DesktopToolKind::Run))
+    {
         return None;
     }
     match tool.detail.as_deref()? {
@@ -2024,6 +2030,392 @@ mod tests {
         let remote_chip = visual
             .debug_bounds("m2#g0#d1")
             .expect("remote desktop_screenshot chip header");
+        visual.simulate_click(remote_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-fallback").is_some()
+        });
+        assert!(visual.debug_bounds("desktop-screenshot-preview").is_none());
+    }
+
+    #[test]
+    fn desktop_run_builds_frameless_metadata_and_handles_aborted_and_no_screenshot() {
+        use super::super::{call_block, tool_detail_for_call};
+
+        let run_call = ToolCall::Unknown {
+            name: "desktop_run".into(),
+            input: Some(serde_json::json!({
+                "app": "Safari",
+                "goal": "Open example.com"
+            })),
+        };
+        // Header already shows App & Goal, so no redundant invocation block.
+        assert!(call_block(&run_call).is_none());
+
+        // Completed desktop_run with finalScreenshotPath produces DesktopScreenshot
+        // with step count, model, effort, and summary.
+        let ok_json = serde_json::json!({
+            "summary": "Opened Safari and loaded example.com.",
+            "steps": 3,
+            "maxSteps": 15,
+            "model": "openai-codex/gpt-6.1-terra",
+            "reasoning": "low",
+            "aborted": false,
+            "finalScreenshotPath": "/tmp/scratch/final-0003.png"
+        })
+        .to_string();
+        let detail = tool_detail_for_call(&run_call, false, Some(&ok_json), None, None)
+            .expect("desktop_run detail");
+        match detail {
+            ToolDetail::DesktopScreenshot {
+                screenshot_path,
+                summary_lines,
+            } => {
+                assert_eq!(
+                    screenshot_path.as_deref(),
+                    Some("/tmp/scratch/final-0003.png")
+                );
+                assert_eq!(
+                    summary_lines[0].as_ref(),
+                    "3/15 steps · openai-codex/gpt-6.1-terra · Low"
+                );
+                assert_eq!(
+                    summary_lines[1].as_ref(),
+                    "Opened Safari and loaded example.com."
+                );
+            }
+            other => panic!("expected DesktopScreenshot, got {other:?}"),
+        }
+
+        // Aborted desktop_run (is_error = true) still parses concise aborted status,
+        // metadata, and preserves its final local screenshot path.
+        let aborted_json = serde_json::json!({
+            "summary": "Desktop control aborted (Esc pressed).",
+            "steps": 2,
+            "maxSteps": 15,
+            "model": "gemini-4-flash",
+            "reasoning": "minimal",
+            "aborted": true,
+            "abortReason": "Esc pressed",
+            "finalScreenshotPath": "/tmp/scratch/aborted-0002.png"
+        })
+        .to_string();
+        let aborted = tool_detail_for_call(&run_call, true, Some(&aborted_json), None, None)
+            .expect("aborted desktop_run detail");
+        match aborted {
+            ToolDetail::DesktopScreenshot {
+                screenshot_path,
+                summary_lines,
+            } => {
+                assert_eq!(
+                    screenshot_path.as_deref(),
+                    Some("/tmp/scratch/aborted-0002.png")
+                );
+                assert_eq!(
+                    summary_lines[0].as_ref(),
+                    "Aborted (Esc pressed) · 2/15 steps · gemini-4-flash · Minimal"
+                );
+                assert_eq!(
+                    summary_lines[1].as_ref(),
+                    "Desktop control aborted (Esc pressed)."
+                );
+            }
+            other => panic!("expected DesktopScreenshot for aborted run, got {other:?}"),
+        }
+
+        // Completed desktop_run without a screenshot returns Output lines cleanly.
+        let no_shot_json = serde_json::json!({
+            "summary": "Verified window list.",
+            "steps": 1,
+            "model": "openai-codex/gpt-6.1-terra",
+            "reasoning": "medium",
+            "limitReached": false
+        })
+        .to_string();
+        let no_shot = tool_detail_for_call(&run_call, false, Some(&no_shot_json), None, None)
+            .expect("no-shot detail");
+        match no_shot {
+            ToolDetail::Output { lines, .. } => {
+                assert_eq!(
+                    lines[0].as_ref(),
+                    "1 step · openai-codex/gpt-6.1-terra · Medium"
+                );
+                assert_eq!(lines[1].as_ref(), "Verified window list.");
+            }
+            other => panic!("expected Output, got {other:?}"),
+        }
+
+        // Plain-text desktop_run error falls back to plain Output cleanly.
+        let plain_err = tool_detail_for_call(
+            &run_call,
+            true,
+            Some("desktop_run requires a dedicated Computer Use model."),
+            None,
+            None,
+        )
+        .expect("plain error detail");
+        assert!(matches!(plain_err, ToolDetail::Output { .. }));
+    }
+
+    #[gpui::test]
+    fn desktop_run_chip_renders_local_final_screenshot_lightbox_fallback_and_remote_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("desktop-scratch").join("c-run-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG_1X1)
+            .unwrap();
+        let ok_shot = scratch.join("final-ok.png");
+        std::fs::write(&ok_shot, &png_bytes).unwrap();
+        let aborted_shot = scratch.join("final-aborted.png");
+        std::fs::write(&aborted_shot, &png_bytes).unwrap();
+        let outside_shot = dir.path().join("outside-final.png");
+        std::fs::write(&outside_shot, &png_bytes).unwrap();
+
+        let make_entry =
+            |id: &str, ok_path: &str, aborted_path: &str, outside_path: &str| SessionMessageEntry {
+                id: id.into(),
+                role: MessageRole::Assistant,
+                created_at: 1_764_230_500_000,
+                completed_at: None,
+                status: Some(MessageStatus::Streaming),
+                parts: vec![
+                    MessagePart::Tool {
+                        id: "r-ok".into(),
+                        call: ToolCall::Unknown {
+                            name: "desktop_run".into(),
+                            input: Some(serde_json::json!({
+                                "app": "Notes",
+                                "goal": "Create checklist"
+                            })),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some(
+                            serde_json::json!({
+                                "summary": "Created release checklist note.",
+                                "steps": 3,
+                                "maxSteps": 10,
+                                "model": "openai-codex/gpt-6.1-terra",
+                                "reasoning": "low",
+                                "aborted": false,
+                                "finalScreenshotPath": ok_path
+                            })
+                            .to_string(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                        progress: None,
+                    },
+                    MessagePart::Tool {
+                        id: "r-aborted".into(),
+                        call: ToolCall::Unknown {
+                            name: "desktop_run".into(),
+                            input: Some(serde_json::json!({
+                                "app": "Safari",
+                                "goal": "Open docs"
+                            })),
+                        },
+                        is_error: true,
+                        resolved: true,
+                        output: Some(
+                            serde_json::json!({
+                                "summary": "Desktop control aborted (Esc pressed).",
+                                "steps": 1,
+                                "maxSteps": 10,
+                                "model": "openai-codex/gpt-6.1-terra",
+                                "reasoning": "low",
+                                "aborted": true,
+                                "abortReason": "Esc pressed",
+                                "finalScreenshotPath": aborted_path
+                            })
+                            .to_string(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                        progress: None,
+                    },
+                    MessagePart::Tool {
+                        id: "r-outside".into(),
+                        call: ToolCall::Unknown {
+                            name: "desktop_run".into(),
+                            input: Some(serde_json::json!({
+                                "app": "Finder",
+                                "goal": "Check folder"
+                            })),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some(
+                            serde_json::json!({
+                                "summary": "Checked folder.",
+                                "steps": 1,
+                                "model": "openai-codex/gpt-6.1-terra",
+                                "reasoning": "low",
+                                "finalScreenshotPath": outside_path
+                            })
+                            .to_string(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                        progress: None,
+                    },
+                ],
+                models: Vec::new(),
+                comments: Vec::new(),
+                continuation_of: None,
+                device_id: String::new(),
+                turn_changes: None,
+                recovery: None,
+            };
+
+        let ok_str = ok_shot.to_str().unwrap().to_owned();
+        let aborted_str = aborted_shot.to_str().unwrap().to_owned();
+        let outside_str = outside_shot.to_str().unwrap().to_owned();
+        let state = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            cx.new(|_| {
+                let mut s = crate::state::AppState::new();
+                s.local_device_id = Some("local-mac".into());
+                s.engine_data_dir = Some(dir.path().to_path_buf());
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-run-local".into(),
+                    device_id: "local-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-run-remote".into(),
+                    device_id: "remote-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.selected_chat = Some("c-run-local".into());
+                s.set_transcript(vec![make_entry("mr1", &ok_str, &aborted_str, &outside_str)]);
+                s
+            })
+        });
+        let window = cx.open_window(gpui::size(px(900.0), px(900.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        transcript.update(&mut visual, |t, cx| {
+            t.sync(cx);
+            t.set_viewport_size(900.0, 900.0, cx);
+        });
+
+        let wait_for =
+            |visual: &mut gpui::VisualTestContext,
+             pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    visual.run_until_parked();
+                    visual.update(|w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear();
+                    });
+                    visual.run_until_parked();
+                    if pred(visual) {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "desktop_run test timed out");
+                    std::thread::yield_now();
+                }
+            };
+
+        // Both completed and aborted local desktop_run chips get frameless header thumbnails;
+        // outside-scratch path does NOT.
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("mr1#g0#d0-thumb").is_some()
+                && v.debug_bounds("mr1#g0#d1-thumb").is_some()
+        });
+        assert!(visual.debug_bounds("mr1#g0#d2-thumb").is_none());
+
+        // Expand completed desktop_run chip -> local preview + click-to-lightbox works.
+        let ok_chip = visual
+            .debug_bounds("mr1#g0#d0")
+            .expect("completed desktop_run chip");
+        visual.simulate_click(ok_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-preview").is_some()
+        });
+        let preview = visual
+            .debug_bounds("desktop-screenshot-preview")
+            .expect("expanded desktop_run preview");
+        visual.simulate_click(preview.center(), Default::default());
+        visual.run_until_parked();
+        assert!(transcript.read_with(&visual, |t, _| t.image_viewer.is_some()));
+        transcript.update(&mut visual, |t, cx| {
+            t.image_viewer = None;
+            cx.notify();
+        });
+
+        // Collapse completed chip, expand outside-scratch chip -> calm neutral fallback.
+        let ok_chip = visual
+            .debug_bounds("mr1#g0#d0")
+            .expect("completed desktop_run chip");
+        visual.simulate_click(ok_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        let outside_chip = visual
+            .debug_bounds("mr1#g0#d2")
+            .expect("outside desktop_run chip");
+        visual.simulate_click(outside_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-fallback").is_some()
+        });
+        assert!(visual.debug_bounds("desktop-screenshot-preview").is_none());
+
+        // Remote chat referencing the SAME valid local scratch path refuses local read
+        // and renders calm neutral fallback.
+        state.update(&mut visual, |s, cx| {
+            s.selected_chat = Some("c-run-remote".into());
+            s.set_transcript(vec![make_entry("mr2", &ok_str, &aborted_str, &outside_str)]);
+            cx.notify();
+        });
+        transcript.update(&mut visual, |t, cx| t.sync(cx));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        let remote_key = desktop_screenshot_key("c-run-remote".into(), &ok_str);
+        wait_for(&mut visual, &|_| {
+            matches!(image::lookup(&remote_key), Shown::Failed(_))
+        });
+        assert!(visual.debug_bounds("mr2#g0#d0-thumb").is_none());
+        let remote_chip = visual
+            .debug_bounds("mr2#g0#d0")
+            .expect("remote desktop_run chip");
         visual.simulate_click(remote_chip.center(), Default::default());
         visual
             .background_executor

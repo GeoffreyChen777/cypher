@@ -59,6 +59,7 @@ const UNTYPED: &[(&str, &str, &str)] = &[
 /// account's text).
 const PLAIN_NESTED: &[(&str, &[&str])] = &[
     ("ChatConfig", &["model", "modelOptions"]),
+    ("ChatComputerUseConfig", &["model"]),
     ("BotChat", &["botId"]),
     ("BotThread", &["workId", "routineId", "connectionId"]),
     // `topic`: the id of the topic a close pass summarizes.

@@ -1886,6 +1886,7 @@ mod tests {
             reasoning: None,
             model_options: Default::default(),
             sandbox: None,
+            computer_use: None,
         };
         let mutate = |encrypted| {
             create_chat_mutation("c1", Some("s1"), "mac", None, None, &resolved, encrypted)
@@ -1895,6 +1896,25 @@ mod tests {
         // Nothing to say: the engine's own rule (inherited, or the default).
         assert!(mutate(None).get("encrypted").is_none());
         assert_eq!(mutate(None)["op"], "createChat");
+
+        let with_cu = crate::pickers::ResolvedRunConfig {
+            harness: Some(cypher_proto::HarnessId::Pi),
+            model: Some("claude-bridge/claude-opus-5-5".into()),
+            reasoning: Some(cypher_proto::ReasoningLevel::High),
+            model_options: Default::default(),
+            sandbox: None,
+            computer_use: Some(cypher_proto::ChatComputerUseConfig::dedicated(
+                Some(cypher_proto::HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                Some(cypher_proto::ReasoningLevel::Low),
+            )),
+        };
+        let cu_mutate = create_chat_mutation("c2", Some("s1"), "mac", None, None, &with_cu, None);
+        assert_eq!(
+            cu_mutate["config"]["computerUse"]["model"],
+            "openai-codex/gpt-6.1-terra"
+        );
+        assert_eq!(cu_mutate["config"]["computerUse"]["reasoning"], "low");
     }
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;

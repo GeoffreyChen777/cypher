@@ -1373,3 +1373,777 @@ fn a_selection_change_rereads_the_agy_status() {
     assert!(!Pickers::agy_control_reread_wanted(true, &a, &a));
     assert!(!Pickers::agy_control_reread_wanted(false, &a, &b));
 }
+
+fn eligible_computer_use_status(
+    platform_supported: bool,
+    desktop_host_active: bool,
+    enabled: bool,
+) -> cypher_proto::ComputerUseStatus {
+    cypher_proto::ComputerUseStatus {
+        platform_supported,
+        desktop_host_active,
+        enabled,
+        eligible: platform_supported && desktop_host_active && enabled,
+        screen_recording: cypher_proto::ComputerUsePermissionState::Granted,
+        accessibility: cypher_proto::ComputerUsePermissionState::Granted,
+        ready: platform_supported && desktop_host_active && enabled,
+        reason: None,
+        active_lock: None,
+    }
+}
+
+struct PickerHarnessView {
+    pickers: Entity<Pickers>,
+    width: f32,
+}
+
+impl gpui::Render for PickerHarnessView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_end()
+            .items_end()
+            .p(px(16.0))
+            .child(div().w(px(self.width)).child(self.pickers.clone()))
+    }
+}
+
+fn redraw_visual(visual: &mut gpui::VisualTestContext) {
+    visual.run_until_parked();
+    visual.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear();
+    });
+    visual.run_until_parked();
+}
+
+fn seed_cu_catalog(pickers: &mut Pickers, cx: &App) {
+    let descriptor = |id: HarnessId, name: &str| HarnessDescriptor {
+        id,
+        name: name.into(),
+        supports_steering: true,
+        steering_mode: cypher_proto::SteeringMode::StepBoundary,
+        reasoning_levels: Vec::new(),
+        installed: true,
+        enabled: Some(true),
+    };
+    pickers.catalog_owner = pickers
+        .space_target(cx)
+        .or_else(|| pickers.state.read(cx).local_device_id.clone());
+    pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Pi, "Pi")]);
+    let mut opus = bare_model("claude-bridge/claude-opus-5-5", "Claude Opus 5.5");
+    opus.reasoning_levels = vec![ReasoningLevel::Medium, ReasoningLevel::High];
+    let terra = bare_model("openai-codex/gpt-6.1-terra", "GPT-6.1 Terra");
+    let haiku = bare_model("claude-bridge/claude-haiku-5-5", "Claude Haiku 5.5");
+    pickers.store_models(HarnessId::Pi, Loadable::Ready(vec![opus, haiku, terra]));
+    let flash = bare_model("gemini-4-flash", "Gemini 4 Flash");
+    let neon = bare_model("gemini-4-neon", "Gemini 4 Neon");
+    pickers.store_models(HarnessId::Antigravity, Loadable::Ready(vec![flash, neon]));
+}
+
+#[test]
+fn computer_use_pure_helpers_summary_tooltip_fast_and_matching() {
+    let labels = |id: &str| match id {
+        "openai-codex/gpt-6.1-terra" => Some("GPT-6.1 Terra"),
+        "claude-haiku-5-5" => Some("Claude Haiku 5.5"),
+        "gemini-4-flash" => Some("Gemini 4 Flash"),
+        _ => None,
+    };
+
+    assert_eq!(computer_use_summary(None, labels), "Follow chat");
+    assert_eq!(
+        computer_use_tooltip(None, labels),
+        "Computer Use: Follow chat"
+    );
+    let off = ChatComputerUseConfig::disabled();
+    assert_eq!(computer_use_summary(Some(&off), labels), "Off");
+    assert_eq!(
+        computer_use_tooltip(Some(&off), labels),
+        "Computer Use: Off"
+    );
+
+    let dedicated =
+        ChatComputerUseConfig::dedicated(Some(HarnessId::Pi), "openai-codex/gpt-6.1-terra", None);
+    assert_eq!(
+        computer_use_summary(Some(&dedicated), labels),
+        "GPT-6.1 Terra · Low"
+    );
+    assert_eq!(
+        computer_use_tooltip(Some(&dedicated), labels),
+        "Computer Use: GPT-6.1 Terra · Low"
+    );
+    let med = ChatComputerUseConfig::dedicated(
+        Some(HarnessId::Antigravity),
+        "gemini-4-flash",
+        Some(ReasoningLevel::Medium),
+    );
+    assert_eq!(
+        computer_use_summary(Some(&med), labels),
+        "Gemini 4 Flash · Medium"
+    );
+
+    // Fallback when label is unknown strips provider prefix cleanly.
+    let unknown = ChatComputerUseConfig::dedicated(
+        Some(HarnessId::Pi),
+        "custom-gw/fast-vision-v2",
+        Some(ReasoningLevel::Minimal),
+    );
+    assert_eq!(
+        computer_use_summary(Some(&unknown), labels),
+        "fast-vision-v2 · Minimal"
+    );
+
+    // Fast model heuristic highlights fast models without flagging flagship rows.
+    assert!(is_fast_computer_use_model(&bare_model(
+        "openai-codex/gpt-6.1-terra",
+        "GPT-6.1 Terra"
+    )));
+    assert!(is_fast_computer_use_model(&bare_model(
+        "claude-bridge/claude-haiku-5-5",
+        "Claude Haiku 5.5"
+    )));
+    assert!(is_fast_computer_use_model(&bare_model(
+        "gemini-4-flash",
+        "Gemini 4 Flash"
+    )));
+    assert!(!is_fast_computer_use_model(&bare_model(
+        "claude-bridge/claude-opus-5-5",
+        "Claude Opus 5.5"
+    )));
+    assert!(!is_fast_computer_use_model(&bare_model(
+        "gemini-4-neon",
+        "Gemini 4 Neon"
+    )));
+
+    // Cross-harness & Claude subscription twin matching.
+    let cc = ChatComputerUseConfig::dedicated(
+        Some(HarnessId::ClaudeCode),
+        "claude-haiku-5-5",
+        Some(ReasoningLevel::Low),
+    );
+    assert!(computer_use_model_matches(
+        &cc,
+        HarnessId::Pi,
+        "claude-bridge/claude-haiku-5-5"
+    ));
+    let agy_prefixed = ChatComputerUseConfig::dedicated(None, "antigravity/gemini-4-flash", None);
+    assert!(computer_use_model_matches(
+        &agy_prefixed,
+        HarnessId::Antigravity,
+        "gemini-4-flash"
+    ));
+
+    // Normalization collapses enabled Follow chat to None, preserves disabled/dedicated.
+    assert_eq!(
+        normalize_computer_use_config(ChatComputerUseConfig::follow_chat()),
+        None
+    );
+    assert_eq!(
+        normalize_computer_use_config(ChatComputerUseConfig::disabled()),
+        Some(ChatComputerUseConfig::disabled())
+    );
+}
+
+#[gpui::test]
+fn computer_use_footer_visibility_follows_local_eligibility_and_global_toggle(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            s.spaces.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "space-local", "deviceId": "local-mac", "path": "/repo-local",
+                    "gitDetected": true, "createdAt": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+            s.spaces.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "space-remote", "deviceId": "remote-linux", "path": "/repo-remote",
+                    "gitDetected": true, "createdAt": chrono::Utc::now(),
+                }))
+                .unwrap(),
+            );
+            s.selected_space = Some("space-local".into());
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            seed_cu_catalog(&mut p, cx);
+            p
+        });
+        (state, pickers)
+    });
+
+    let window = cx.open_window(gpui::size(px(800.0), px(640.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 560.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // Open HarnessModel popover: eligible local host + global enabled -> footer visible.
+    let model_btn = visual.debug_bounds("picker-model").expect("model chip");
+    visual.simulate_click(model_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_some(),
+        "footer must render when local desktop eligible and global Computer Use is on"
+    );
+
+    // Turning global Computer Use OFF hides the footer live without restart.
+    state.update(&mut visual, |s, cx| {
+        s.apply_computer_use(eligible_computer_use_status(true, true, false));
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_none(),
+        "footer must hide immediately when global Computer Use is turned off"
+    );
+
+    // Headless host (`desktop_host_active = false`) hides the footer.
+    state.update(&mut visual, |s, cx| {
+        s.apply_computer_use(eligible_computer_use_status(true, false, true));
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_none(),
+        "footer must hide on headless host"
+    );
+
+    // Unsupported platform (`platform_supported = false`) hides the footer.
+    state.update(&mut visual, |s, cx| {
+        s.apply_computer_use(eligible_computer_use_status(false, true, true));
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_none(),
+        "footer must hide on unsupported platform"
+    );
+
+    // Restore global eligible, then target a remote device space -> footer hides.
+    state.update(&mut visual, |s, cx| {
+        s.apply_computer_use(eligible_computer_use_status(true, true, true));
+        s.selected_space = Some("space-remote".into());
+        cx.notify();
+    });
+    pickers.update(&mut visual, |p, cx| {
+        seed_cu_catalog(p, cx);
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_none(),
+        "footer must hide when targeting a remote device"
+    );
+
+    // Back to local space -> footer reappears live.
+    state.update(&mut visual, |s, cx| {
+        s.selected_space = Some("space-local".into());
+        cx.notify();
+    });
+    pickers.update(&mut visual, |p, cx| {
+        seed_cu_catalog(p, cx);
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_some(),
+        "footer must reappear when returning to local target"
+    );
+
+    // Non-interactive (bot / child / workspace-started) local chats and Side Chats are ineligible.
+    state.update(&mut visual, |s, cx| {
+        s.chats.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "bot-chat", "deviceId": "local-mac", "archived": false,
+                "createdAt": chrono::Utc::now(),
+                "bot": { "botId": "bot-1", "thread": { "kind": "main" } },
+                "config": {
+                    "harness": "pi", "model": "claude-bridge/claude-opus-5-5",
+                    "reasoning": "high", "sandbox": "workspace-write",
+                },
+            }))
+            .unwrap(),
+        );
+        s.selected_chat = Some("bot-chat".into());
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_none(),
+        "footer must hide for bot/workspace threads"
+    );
+    assert!(
+        visual
+            .debug_bounds("picker-model-computer-use-icon")
+            .is_none(),
+        "outer monitor icon must hide for bot/workspace threads"
+    );
+}
+
+#[gpui::test]
+fn computer_use_footer_toggle_drill_in_back_and_close_reset(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.data_dir = Some(dir.path().to_path_buf());
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            seed_cu_catalog(&mut p, cx);
+            p
+        });
+        (state, pickers)
+    });
+
+    let window = cx.open_window(gpui::size(px(800.0), px(640.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 560.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // Open HarnessModel popover.
+    let model_btn = visual.debug_bounds("picker-model").expect("model chip");
+    visual.simulate_click(model_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("model-cu-footer").is_some());
+    assert!(visual.debug_bounds("model-cu-subview").is_none());
+
+    // Clicking the right toggle switch turns draft Computer Use OFF in place
+    // WITHOUT drilling into the subview, and persists to ComposerDefaults.
+    let toggle = visual
+        .debug_bounds("model-cu-footer-toggle")
+        .expect("footer toggle");
+    visual.simulate_click(toggle.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-subview").is_none(),
+        "toggle click must not drill into subview"
+    );
+    assert!(visual.debug_bounds("model-cu-footer").is_some());
+    pickers.read_with(&visual, |p, cx| {
+        assert!(!p.effective_computer_use(cx).enabled);
+        assert_eq!(p.computer_use_summary(cx), "Off");
+        assert!(!p.computer_use_icon_visible(cx));
+        assert_eq!(
+            p.resolved(cx).chat_config().and_then(|c| c.computer_use),
+            Some(ChatComputerUseConfig::disabled())
+        );
+    });
+    assert_eq!(
+        ComposerDefaults::load(dir.path()).computer_use,
+        Some(ChatComputerUseConfig::disabled())
+    );
+
+    // Toggle back ON in place -> returns to Follow chat (None default).
+    let toggle = visual
+        .debug_bounds("model-cu-footer-toggle")
+        .expect("footer toggle");
+    visual.simulate_click(toggle.center(), Default::default());
+    redraw_visual(&mut visual);
+    pickers.read_with(&visual, |p, cx| {
+        assert!(p.effective_computer_use(cx).enabled);
+        assert_eq!(p.computer_use_summary(cx), "Follow chat");
+        assert!(p.computer_use_icon_visible(cx));
+    });
+    assert_eq!(ComposerDefaults::load(dir.path()).computer_use, None);
+
+    // Click the left region (`Computer Use ›`) to drill in-place into the subview.
+    let drill = visual
+        .debug_bounds("model-cu-footer-open")
+        .expect("footer open button");
+    visual.simulate_click(drill.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-subview").is_some(),
+        "clicking left region must open in-place Computer Use subview"
+    );
+    assert!(visual.debug_bounds("model-cu-footer").is_none());
+
+    // Click `← Computer Use` back button -> returns to main picker cleanly.
+    let back = visual.debug_bounds("model-cu-back").expect("back button");
+    visual.simulate_click(back.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("model-cu-subview").is_none());
+    assert!(visual.debug_bounds("model-cu-footer").is_some());
+
+    // Drill in again, press Escape -> steps back to main picker (keeping popover open).
+    let drill = visual
+        .debug_bounds("model-cu-footer-open")
+        .expect("footer open button");
+    visual.simulate_click(drill.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("model-cu-subview").is_some());
+    visual.simulate_keystrokes("escape");
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-subview").is_none(),
+        "Escape in subview returns to main picker"
+    );
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_some(),
+        "Escape in subview keeps main popover open"
+    );
+
+    // Drill in again, then close the popover directly -> logically closed, and
+    // reopening resets back to the main picker view.
+    let drill = visual
+        .debug_bounds("model-cu-footer-open")
+        .expect("footer open button");
+    visual.simulate_click(drill.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("model-cu-subview").is_some());
+    pickers.update(&mut visual, |p, cx| p.close(cx));
+    redraw_visual(&mut visual);
+    pickers.read_with(&visual, |p, _| {
+        assert_eq!(p.open_kind(), None, "popover is logically closed");
+    });
+
+    // Reopen popover (through `open_model_menu`, mirroring trigger click after exit):
+    // must land back on the main model picker view with footer visible.
+    visual.update(|window, cx| {
+        pickers.update(cx, |p, cx| p.open_model_menu(window, cx));
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-footer").is_some(),
+        "reopening popover after close must start on main view"
+    );
+    assert!(visual.debug_bounds("model-cu-subview").is_none());
+
+    // Existing local chat: toggling updates `ChatConfig.computer_use` on the chat row.
+    state.update(&mut visual, |s, cx| {
+        s.chats.push(
+            serde_json::from_value(serde_json::json!({
+                "id": "chat-local-1", "deviceId": "local-mac", "archived": false,
+                "createdAt": chrono::Utc::now(),
+                "config": {
+                    "harness": "pi", "model": "claude-bridge/claude-opus-5-5",
+                    "reasoning": "high", "sandbox": "workspace-write",
+                },
+            }))
+            .unwrap(),
+        );
+        s.selected_chat = Some("chat-local-1".into());
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    let toggle = visual
+        .debug_bounds("model-cu-footer-toggle")
+        .expect("footer toggle on existing chat");
+    visual.simulate_click(toggle.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        let cfg = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .expect("chat config");
+        assert_eq!(cfg.computer_use, Some(ChatComputerUseConfig::disabled()));
+    });
+}
+
+#[gpui::test]
+fn computer_use_subview_follow_chat_cross_harness_selection_and_effort_pills(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            s.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "chat-cu-sub", "deviceId": "local-mac", "archived": false,
+                    "createdAt": chrono::Utc::now(), "runtime": "claude-sdk",
+                    "config": {
+                        "harness": "claude-code", "model": "claude-opus-5-5",
+                        "reasoning": "high", "sandbox": "workspace-write",
+                    },
+                }))
+                .unwrap(),
+            );
+            s.selected_chat = Some("chat-cu-sub".into());
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            seed_cu_catalog(&mut p, cx);
+            p
+        });
+        (state, pickers)
+    });
+
+    let window = cx.open_window(gpui::size(px(800.0), px(640.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 560.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // Open model menu -> drill into Computer Use subview.
+    let model_btn = visual.debug_bounds("picker-model").expect("model chip");
+    visual.simulate_click(model_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    let drill = visual
+        .debug_bounds("model-cu-footer-open")
+        .expect("footer open");
+    visual.simulate_click(drill.center(), Default::default());
+    redraw_visual(&mut visual);
+
+    // Initially Follow chat is active and shows the subtle Default badge.
+    assert!(visual.debug_bounds("model-cu-follow-chat").is_some());
+    assert!(
+        visual
+            .debug_bounds("model-cu-follow-default-badge")
+            .is_some()
+    );
+    assert!(visual.debug_bounds("model-cu-effort-bar").is_some());
+
+    // Clicking an effort pill while in Follow chat mode is a no-op.
+    let med_pill = visual
+        .debug_bounds("model-cu-effort-medium")
+        .expect("medium pill");
+    visual.simulate_click(med_pill.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        assert_eq!(
+            s.selected_chat_row()
+                .and_then(|c| c.config.as_ref())
+                .and_then(|c| c.computer_use.as_ref()),
+            None
+        );
+    });
+
+    // Switch provider rail to `openai-codex` (cross-harness Pi model for a Claude chat!)
+    // and select `GPT-6.1 Terra`: sets enabled=true, (Pi, openai-codex/gpt-6.1-terra), Low.
+    let openai_tab = visual
+        .debug_bounds("cu-provider-tab-openai-codex")
+        .expect("openai-codex provider tab");
+    visual.simulate_click(openai_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let terra_row = visual
+        .debug_bounds("cu-model-row-0")
+        .expect("GPT-6.1 Terra row");
+    visual.simulate_click(terra_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("model-cu-follow-default-badge")
+            .is_none(),
+        "Default badge hides when a dedicated model is selected"
+    );
+    state.read_with(&visual, |s, _| {
+        let cfg = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .expect("chat config");
+        assert_eq!(
+            cfg.harness,
+            HarnessId::ClaudeCode,
+            "main chat harness untouched"
+        );
+        assert_eq!(
+            cfg.computer_use,
+            Some(ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                Some(ReasoningLevel::Low),
+            ))
+        );
+    });
+    pickers.read_with(&visual, |p, cx| {
+        assert_eq!(p.computer_use_summary(cx), "GPT-6.1 Terra · Low");
+        assert_eq!(
+            p.computer_use_tooltip(cx).as_deref(),
+            Some("Computer Use: GPT-6.1 Terra · Low")
+        );
+    });
+
+    // Click Minimal, then Medium effort pills.
+    let min_pill = visual
+        .debug_bounds("model-cu-effort-minimal")
+        .expect("minimal pill");
+    visual.simulate_click(min_pill.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("cu config");
+        assert_eq!(cu.reasoning, Some(ReasoningLevel::Minimal));
+    });
+
+    let med_pill = visual
+        .debug_bounds("model-cu-effort-medium")
+        .expect("medium pill");
+    visual.simulate_click(med_pill.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("cu config");
+        assert_eq!(cu.reasoning, Some(ReasoningLevel::Medium));
+    });
+
+    // Switch provider rail to Antigravity and pick Gemini 4 Flash across harnesses.
+    let agy_tab = visual
+        .debug_bounds("cu-provider-tab-antigravity")
+        .expect("antigravity provider tab");
+    visual.simulate_click(agy_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let flash_row = visual
+        .debug_bounds("cu-model-row-0")
+        .expect("Gemini 4 Flash row");
+    visual.simulate_click(flash_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("cu config");
+        assert_eq!(cu.harness, Some(HarnessId::Antigravity));
+        assert_eq!(cu.model.as_deref(), Some("gemini-4-flash"));
+        // Preserves existing valid effort choice when switching dedicated models.
+        assert_eq!(cu.reasoning, Some(ReasoningLevel::Medium));
+    });
+
+    // Click `Follow chat model` -> clears dedicated model back to default & restores Default badge.
+    let follow = visual
+        .debug_bounds("model-cu-follow-chat")
+        .expect("follow chat row");
+    visual.simulate_click(follow.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("model-cu-follow-default-badge")
+            .is_some()
+    );
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref());
+        assert_eq!(cu, None);
+    });
+}
+
+#[gpui::test]
+fn computer_use_outer_model_chip_indicator_tooltip_and_narrow_pane(cx: &mut gpui::TestAppContext) {
+    use gpui::AppContext;
+
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            seed_cu_catalog(&mut p, cx);
+            p.set_narrow(true, cx);
+            p
+        });
+        (state, pickers)
+    });
+
+    // Render in a narrow parallel-topic split-pane width (220px for picker cluster).
+    let window = cx.open_window(gpui::size(px(360.0), px(480.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 220.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // Subtle neutral monitor icon renders INSIDE `picker-model` with zero extra buttons.
+    let chip_bounds = visual.debug_bounds("picker-model").expect("model chip");
+    let icon_bounds = visual
+        .debug_bounds("picker-model-computer-use-icon")
+        .expect("monitor indicator inside model chip");
+    assert!(
+        icon_bounds.left() >= chip_bounds.left() && icon_bounds.right() <= chip_bounds.right(),
+        "monitor indicator ({icon_bounds:?}) must fit strictly inside model chip ({chip_bounds:?})"
+    );
+    assert!(
+        chip_bounds.size.width <= px(220.0),
+        "narrow model chip ({:?}) must not overflow container",
+        chip_bounds.size.width
+    );
+    assert!(
+        visual.debug_bounds("picker-permissions").is_none(),
+        "no extra outer buttons added"
+    );
+    pickers.read_with(&visual, |p, cx| {
+        assert_eq!(
+            p.computer_use_tooltip(cx).as_deref(),
+            Some("Computer Use: Follow chat")
+        );
+    });
+
+    // Disable for this session -> monitor icon hides, tooltip updates to Off.
+    pickers.update(&mut visual, |p, cx| p.toggle_computer_use_enabled(cx));
+    redraw_visual(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("picker-model-computer-use-icon")
+            .is_none()
+    );
+    pickers.read_with(&visual, |p, cx| {
+        assert_eq!(
+            p.computer_use_tooltip(cx).as_deref(),
+            Some("Computer Use: Off")
+        );
+    });
+
+    // Re-enable and turn global Computer Use off -> icon & tooltip both hide.
+    pickers.update(&mut visual, |p, cx| p.toggle_computer_use_enabled(cx));
+    state.update(&mut visual, |s, cx| {
+        s.apply_computer_use(eligible_computer_use_status(true, true, false));
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("picker-model-computer-use-icon")
+            .is_none()
+    );
+    pickers.read_with(&visual, |p, cx| {
+        assert_eq!(p.computer_use_tooltip(cx), None);
+    });
+}

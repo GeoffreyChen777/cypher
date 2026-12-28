@@ -21,7 +21,8 @@ use gpui::{
 
 use cypher_engine::registry::HarnessDescriptor;
 use cypher_proto::{
-    ChatConfig, FolderListing, HarnessId, Model, ReasoningLevel, RepoRef, SandboxLevel, Space,
+    ChatComputerUseConfig, ChatConfig, FolderListing, HarnessId, Model, ReasoningLevel, RepoRef,
+    SandboxLevel, Space,
 };
 use cypher_rpc::methods;
 
@@ -45,6 +46,7 @@ use crate::widgets::text_input::{TextInput, TextInputEvent};
 mod pure;
 pub use pure::*;
 mod checkout;
+mod computer_use;
 mod keyboard;
 mod loads;
 mod render;
@@ -84,6 +86,20 @@ impl gpui::Global for AgyControlChanged {}
 /// Notify all composers to re-read their host's agy status.
 pub fn bump_agy_control(cx: &mut App) {
     cx.set_global(AgyControlChanged);
+}
+
+/// Global Computer Use status changed in Settings → Computer Use: every open
+/// window (including project windows with their own `AppState`) refreshes its
+/// live `computer_use` status so the composer and model popover follow without
+/// restart.
+#[derive(Default)]
+pub struct ComputerUseStatusChanged;
+
+impl gpui::Global for ComputerUseStatusChanged {}
+
+/// Notify all composers/windows to refresh local Computer Use status.
+pub fn bump_computer_use_status(cx: &mut App) {
+    cx.set_global(ComputerUseStatusChanged);
 }
 
 #[derive(Clone)]
@@ -205,6 +221,15 @@ enum ModelRail {
     Provider,
 }
 
+/// Which page the 360px `HarnessModel` popover is showing (Scheme A in-place
+/// drill-in between the main model list and the Computer Use picker subview).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum ModelPopoverView {
+    #[default]
+    Main,
+    ComputerUse,
+}
+
 /// One row of the model list. Search and favorites mix providers; the
 /// subline names the provider (t3code ModelListRow `showProvider`).
 #[derive(Debug, Clone)]
@@ -267,6 +292,15 @@ pub struct Pickers {
     /// Provider id (`anthropic`, `openai-codex`, a custom gateway, or `mock`)
     /// shown when [`ModelRail::Provider`] is selected.
     selected_provider: Option<String>,
+    /// Active page inside the 360px `HarnessModel` popover (Main vs in-place
+    /// Computer Use subview).
+    model_view: ModelPopoverView,
+    /// Rail selection inside the Computer Use subview.
+    cu_model_rail: ModelRail,
+    /// Provider tab shown inside the Computer Use subview.
+    cu_selected_provider: Option<String>,
+    /// Scroll handle for the Computer Use subview's model list.
+    cu_model_scroll: gpui::ScrollHandle,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     /// Failed catalog loads and when each may run again on its own.
@@ -305,6 +339,7 @@ pub struct Pickers {
     _state_observe: Subscription,
     _catalog_observe: Subscription,
     _agy_control_observe: Subscription,
+    _cu_status_observe: Subscription,
     /// The chat selection the agy status was last re-read for.
     agy_control_chat: Option<String>,
 }
@@ -336,7 +371,14 @@ impl Pickers {
                     }
                     if this.open_kind() == Some(PickerKind::HarnessModel) {
                         this.active = 0;
-                        this.model_scroll.set_offset(gpui::Point::default());
+                        match this.model_view {
+                            ModelPopoverView::Main => {
+                                this.model_scroll.set_offset(gpui::Point::default());
+                            }
+                            ModelPopoverView::ComputerUse => {
+                                this.cu_model_scroll.set_offset(gpui::Point::default());
+                            }
+                        }
                     }
                 }
                 cx.notify();
@@ -381,6 +423,9 @@ impl Pickers {
                 this.clear_pinned_target();
             }
             this.sync_catalog_owner(cx);
+            if this.model_view == ModelPopoverView::ComputerUse && !this.computer_use_eligible(cx) {
+                this.model_view = ModelPopoverView::Main;
+            }
             if reread {
                 this.load_agy_control(cx);
             }
@@ -391,6 +436,15 @@ impl Pickers {
                 this.load_agy_control(cx);
             }
         });
+        let cu_status_observe =
+            cx.observe_global::<ComputerUseStatusChanged>(|this: &mut Self, cx| {
+                // Session contexts mirror `main`; only root window states
+                // (main window / project windows) fetch afresh.
+                if this.state.read(cx).parent().is_none() {
+                    this.state.update(cx, |s, cx| s.refresh_computer_use(cx));
+                }
+                cx.notify();
+            });
         // A Settings → Agents toggle changed some device's enabled set:
         // force-refresh the cached catalog so the rail/chips follow without a
         // restart (stale rows stay visible while the reload runs).
@@ -443,6 +497,10 @@ impl Pickers {
             open: popover::Popup::default(),
             model_rail: ModelRail::default(),
             selected_provider: None,
+            model_view: ModelPopoverView::default(),
+            cu_model_rail: ModelRail::default(),
+            cu_selected_provider: None,
+            cu_model_scroll: gpui::ScrollHandle::new(),
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             retries: loads::CatalogRetries::default(),
@@ -467,6 +525,7 @@ impl Pickers {
             _state_observe: state_observe,
             _catalog_observe: catalog_observe,
             _agy_control_observe: agy_control_observe,
+            _cu_status_observe: cu_status_observe,
             agy_control_chat: None,
         }
     }
@@ -729,6 +788,7 @@ impl Pickers {
                 options
             },
             sandbox: Some(self.effective_sandbox(cx)),
+            computer_use: self.effective_computer_use_raw(cx),
         }
     }
 
@@ -759,7 +819,24 @@ impl Pickers {
     /// Begin the exit animation (shared by every close path).
     fn animate_close(&mut self, cx: &mut Context<Self>) {
         if self.open.begin_close() {
-            popover::reap_popup(cx, |pickers: &mut Self| &mut pickers.open);
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(
+                        motion::MENU_OUT
+                            .total()
+                            .saturating_add(std::time::Duration::from_millis(20)),
+                    )
+                    .await;
+                view.update(cx, |pickers: &mut Self, cx| {
+                    pickers.open.finish_close();
+                    if pickers.open.get().is_none() {
+                        pickers.model_view = ModelPopoverView::Main;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
     }
 
@@ -810,6 +887,16 @@ impl Pickers {
         // t3 ModelPickerContent's initial selection — else the effective
         // harness. Locked chats stay on their own harness.
         if kind == PickerKind::HarnessModel {
+            self.model_view = ModelPopoverView::Main;
+            // Ensure local Computer Use status is populated on first open.
+            if self.state.read(cx).computer_use.is_none() {
+                let root = self
+                    .state
+                    .read(cx)
+                    .parent()
+                    .unwrap_or_else(|| self.state.clone());
+                root.update(cx, |s, cx| s.refresh_computer_use(cx));
+            }
             // A failure is not a permanent catalog: the remote device may
             // have installed its Runtime or connected a provider elsewhere.
             self.models

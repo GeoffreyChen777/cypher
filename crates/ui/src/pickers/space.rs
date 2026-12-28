@@ -327,14 +327,17 @@ impl Pickers {
         // The model search box submits the highlighted row (Enter reaches
         // here via the input's Submitted event while it holds focus).
         if self.open_kind() == Some(PickerKind::HarnessModel) {
-            self.activate_model_row(cx);
+            match self.model_view {
+                ModelPopoverView::Main => self.activate_model_row(cx),
+                ModelPopoverView::ComputerUse => self.cu_activate_model_index(self.active, cx),
+            }
         }
     }
 
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The frame stays mounted (and possibly focused) through the exit
@@ -343,8 +346,9 @@ impl Pickers {
             return;
         }
         // ⌘1…⌘9 jump-picks the Nth visible model row (t3 modelPickerKeys;
-        // the chips on the rows advertise these).
+        // the chips on the rows advertise these) on the main model list.
         if self.open_kind() == Some(PickerKind::HarnessModel)
+            && self.model_view == ModelPopoverView::Main
             && event.keystroke.modifiers.platform
             && let Ok(n) = event.keystroke.key.parse::<usize>()
             && (1..=9).contains(&n)
@@ -361,8 +365,14 @@ impl Pickers {
         let search_focused = self.search.read(cx).focus_handle(cx).is_focused(window);
         match key {
             MenuKey::Escape => {
-                self.animate_close(cx);
-                cx.notify();
+                if self.open_kind() == Some(PickerKind::HarnessModel)
+                    && self.model_view == ModelPopoverView::ComputerUse
+                {
+                    self.close_computer_use_subview(window, cx);
+                } else {
+                    self.animate_close(cx);
+                    cx.notify();
+                }
             }
             MenuKey::Up | MenuKey::Down => {
                 let delta = if key == MenuKey::Up { -1 } else { 1 };
@@ -372,7 +382,10 @@ impl Pickers {
                     // Keyboard nav walks the MODEL list only; the traits
                     // chips below (reasoning ladder, model options) are
                     // mouse-only.
-                    Some(PickerKind::HarnessModel) => self.model_rows_len(cx),
+                    Some(PickerKind::HarnessModel) => match self.model_view {
+                        ModelPopoverView::Main => self.model_rows_len(cx),
+                        ModelPopoverView::ComputerUse => self.cu_visible_model_rows(cx).len(),
+                    },
                     Some(PickerKind::Traits) => 0, // merged into HarnessModel
                     Some(PickerKind::Space) => self.filtered_space_rows(cx).len(),
                     Some(PickerKind::Device) => self.filtered_device_rows(cx).len(),
@@ -385,16 +398,29 @@ impl Pickers {
                 // scroll container's direct children, so indices map 1:1);
                 // the traits chips below live in the pinned tray and never
                 // need scrolling into view.
-                if self.open_kind() == Some(PickerKind::HarnessModel)
-                    && self.active < self.model_rows_len(cx)
-                {
-                    self.model_scroll.scroll_to_item(self.active);
+                if self.open_kind() == Some(PickerKind::HarnessModel) {
+                    match self.model_view {
+                        ModelPopoverView::Main if self.active < self.model_rows_len(cx) => {
+                            self.model_scroll.scroll_to_item(self.active);
+                        }
+                        ModelPopoverView::ComputerUse
+                            if self.active < self.cu_visible_model_rows(cx).len() =>
+                        {
+                            self.cu_model_scroll.scroll_to_item(self.active);
+                        }
+                        _ => {}
+                    }
                 }
                 cx.notify();
             }
             MenuKey::Enter if !search_focused => {
                 if self.open_kind() == Some(PickerKind::HarnessModel) {
-                    self.activate_model_row(cx);
+                    match self.model_view {
+                        ModelPopoverView::Main => self.activate_model_row(cx),
+                        ModelPopoverView::ComputerUse => {
+                            self.cu_activate_model_index(self.active, cx)
+                        }
+                    }
                 } else if self.open_kind() == Some(PickerKind::Permissions) {
                     if let Some(entry) = PERMISSION_LEVELS.get(self.active) {
                         self.pick_permission(entry.level, cx);

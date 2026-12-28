@@ -355,6 +355,7 @@ impl ComputerUsePage {
                                     cx.notify();
                                 }
                             });
+                            crate::pickers::bump_computer_use_status(cx);
                             page.snapshot = Loadable::Ready(LoadedSnapshot {
                                 settings: saved,
                                 status,

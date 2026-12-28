@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use cypher_proto::{HarnessId, ReasoningLevel};
+use cypher_proto::{ChatComputerUseConfig, HarnessId, ReasoningLevel};
 
 const FILE_NAME: &str = "composer-defaults.json";
 
@@ -62,6 +62,10 @@ pub struct ComposerDefaults {
     pub no_project: bool,
     /// Starred models (the picker's favorites rail), in starring order.
     pub favorites: Vec<FavoriteModel>,
+    /// Remembered per-session Computer Use selection for newly created eligible
+    /// local chats (`None` = inherit default Follow chat).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<ChatComputerUseConfig>,
 }
 
 impl ComposerDefaults {
@@ -214,5 +218,47 @@ mod tests {
             Some("m2")
         );
         assert!(defaults.model_for(HarnessId::Pi).is_none());
+    }
+
+    #[test]
+    fn computer_use_default_round_trip_and_legacy_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        // Default `None` is omitted from serialized JSON (backward-compatible).
+        let base = ComposerDefaults::default();
+        let raw = serde_json::to_string(&base).unwrap();
+        assert!(!raw.contains("computerUse"), "expected omission: {raw}");
+
+        // Legacy JSON without `computerUse` deserializes cleanly to `None`.
+        let legacy: ComposerDefaults =
+            serde_json::from_str(r#"{"harness":"pi","reasoning":"high"}"#).unwrap();
+        assert_eq!(legacy.computer_use, None);
+
+        // Dedicated cross-harness model + reasoning round-trips cleanly.
+        let dedicated = ComposerDefaults {
+            computer_use: Some(ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                Some(ReasoningLevel::Low),
+            )),
+            ..Default::default()
+        };
+        dedicated.save(dir.path()).unwrap();
+        assert_eq!(ComposerDefaults::load(dir.path()), dedicated);
+
+        // Disabled state round-trips cleanly.
+        let disabled = ComposerDefaults {
+            computer_use: Some(ChatComputerUseConfig::disabled()),
+            ..Default::default()
+        };
+        disabled.save(dir.path()).unwrap();
+        assert_eq!(ComposerDefaults::load(dir.path()), disabled);
+
+        // Follow-chat explicit state round-trips cleanly.
+        let follow = ComposerDefaults {
+            computer_use: Some(ChatComputerUseConfig::follow_chat()),
+            ..Default::default()
+        };
+        follow.save(dir.path()).unwrap();
+        assert_eq!(ComposerDefaults::load(dir.path()), follow);
     }
 }

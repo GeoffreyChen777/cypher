@@ -831,14 +831,20 @@ impl Transcript {
                 (detail.is_some() || invocation.is_some()) && fold.open.unwrap_or(false)
             })
             .collect();
-        // Queue local-only desktop_screenshot preview loads for visible chips
-        // so analytic heights (`screenshot_ready`) match the rendered body.
+        // Queue local-only desktop_screenshot / desktop_run preview loads for
+        // visible chips so analytic heights (`screenshot_ready`) match the
+        // rendered body.
         let screenshot_ready: Vec<bool> = tools
             .iter()
             .zip(&details)
             .enumerate()
             .map(|(ix, (tool, detail))| {
-                if ix < hidden || !tool.resolved || tool.is_error {
+                if ix < hidden
+                    || !tool.resolved
+                    || (tool.is_error
+                        && cypher_proto::view::desktop_tool_kind(&tool.call)
+                            != Some(cypher_proto::view::DesktopToolKind::Run))
+                {
                     return false;
                 }
                 let Some(ToolDetail::DesktopScreenshot {

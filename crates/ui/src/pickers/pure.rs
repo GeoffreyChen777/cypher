@@ -21,6 +21,9 @@ pub struct DraftConfig {
     /// The new chat's permission level; `None` is the default
     /// (`WorkspaceWrite`, the "Standard" level).
     pub sandbox: Option<SandboxLevel>,
+    /// Per-session Computer Use override for a new chat (`None` = inherit
+    /// `ComposerDefaults::computer_use`, then default Follow chat).
+    pub computer_use: Option<ChatComputerUseConfig>,
 }
 
 /// Where a new session runs (t3code's env-mode: `local | worktree`). "Current
@@ -82,6 +85,9 @@ pub struct ResolvedRunConfig {
     pub model_options: serde_json::Map<String, serde_json::Value>,
     /// The chat's permission level (`None` reads as `WorkspaceWrite`).
     pub sandbox: Option<SandboxLevel>,
+    /// Per-session Computer Use selection carried onto `createChat` for
+    /// eligible local chats (`None` = default Follow chat or ineligible host).
+    pub computer_use: Option<ChatComputerUseConfig>,
 }
 
 impl ResolvedRunConfig {
@@ -93,7 +99,7 @@ impl ResolvedRunConfig {
             reasoning: self.reasoning,
             model_options: self.model_options.clone(),
             sandbox: self.sandbox_level(),
-            computer_use: None,
+            computer_use: self.computer_use.clone(),
         })
     }
 
@@ -593,4 +599,137 @@ pub fn group_detail<'a>(rows: impl IntoIterator<Item = &'a Model>) -> Option<&'a
             .map(str::trim)
             .filter(|d| !d.is_empty())
     })
+}
+
+// ---------------------------------------------------------------------------
+// Pure: Computer Use picker helpers
+// ---------------------------------------------------------------------------
+
+/// Compact reasoning effort choices offered for a dedicated Computer Use model.
+pub const COMPUTER_USE_REASONING_LEVELS: [ReasoningLevel; 3] = [
+    ReasoningLevel::Minimal,
+    ReasoningLevel::Low,
+    ReasoningLevel::Medium,
+];
+
+/// Canonicalize a `ChatComputerUseConfig` before persisting: enabled Follow chat
+/// (`enabled: true, model: None`) normalizes to `None` (default), while
+/// disabled or dedicated-model selections stay `Some(...)`.
+pub fn normalize_computer_use_config(cfg: ChatComputerUseConfig) -> Option<ChatComputerUseConfig> {
+    let model = cfg.dedicated_model().map(str::to_owned);
+    if cfg.enabled && model.is_none() {
+        return None;
+    }
+    Some(ChatComputerUseConfig {
+        enabled: cfg.enabled,
+        harness: model.as_ref().and(cfg.harness),
+        reasoning: model.as_ref().and(cfg.reasoning),
+        model,
+    })
+}
+
+/// Whether `model` is a fast/low-latency model highlighted with a subtle
+/// neutral `Fast` tag in the Computer Use subview.
+pub fn is_fast_computer_use_model(model: &Model) -> bool {
+    const FAST_TOKENS: &[&str] = &[
+        "flash", "haiku", "mini", "nano", "fast", "lite", "spark", "terra", "instant",
+    ];
+    let has_token = |s: &str| {
+        s.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+            FAST_TOKENS
+                .iter()
+                .any(|fast| tok.eq_ignore_ascii_case(fast))
+        })
+    };
+    has_token(&model.id) || has_token(&model.label)
+}
+
+/// Whether a catalog row `(row_harness, row_model_id)` matches `cu`'s dedicated
+/// model selection (handling Claude subscription twins and `antigravity/`
+/// prefixes identically to the engine's `resolve_subrunner_target`).
+pub fn computer_use_model_matches(
+    cu: &ChatComputerUseConfig,
+    row_harness: HarnessId,
+    row_model_id: &str,
+) -> bool {
+    let Some(cu_model) = cu.dedicated_model() else {
+        return false;
+    };
+    if (cu.harness.is_none() || cu.harness == Some(row_harness)) && cu_model == row_model_id {
+        return true;
+    }
+    if cu.harness == Some(HarnessId::ClaudeCode)
+        && row_harness == HarnessId::Pi
+        && cypher_proto::claude_subscription_model(row_model_id) == Some(cu_model)
+    {
+        return true;
+    }
+    if row_harness == HarnessId::ClaudeCode
+        && matches!(cu.harness, None | Some(HarnessId::Pi))
+        && cypher_proto::claude_subscription_model(cu_model) == Some(row_model_id)
+    {
+        return true;
+    }
+    if row_harness == HarnessId::Antigravity
+        && matches!(cu.harness, None | Some(HarnessId::Antigravity))
+        && cu_model.strip_prefix("antigravity/").unwrap_or(cu_model) == row_model_id
+    {
+        return true;
+    }
+    false
+}
+
+/// Short display name for a dedicated Computer Use model id: resolved display
+/// label from the catalog/cache when known, else the bare model id after `/`.
+pub fn computer_use_short_model_label<'a>(
+    model_id: &str,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    if let Some(label) = lookup_label(model_id) {
+        return label.to_owned();
+    }
+    if let Some(bare) = cypher_proto::claude_subscription_model(model_id)
+        && let Some(label) = lookup_label(bare)
+    {
+        return label.to_owned();
+    }
+    if let Some(bare) = model_id.strip_prefix("antigravity/")
+        && let Some(label) = lookup_label(bare)
+    {
+        return label.to_owned();
+    }
+    model_id
+        .rsplit_once('/')
+        .map(|(_, bare)| bare)
+        .filter(|bare| !bare.is_empty())
+        .unwrap_or(model_id)
+        .to_owned()
+}
+
+/// Concise summary of a session's Computer Use state for the picker footer and
+/// outer trigger tooltip (`Off`, `Follow chat`, or `<ShortModel> · <Effort>`).
+pub fn computer_use_summary<'a>(
+    cu: Option<&ChatComputerUseConfig>,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let Some(cu) = cu else {
+        return "Follow chat".to_owned();
+    };
+    if !cu.enabled {
+        return "Off".to_owned();
+    }
+    let Some(model_id) = cu.dedicated_model() else {
+        return "Follow chat".to_owned();
+    };
+    let label = computer_use_short_model_label(model_id, lookup_label);
+    let effort = reasoning_label(cu.reasoning.unwrap_or(ReasoningLevel::Low));
+    format!("{label} · {effort}")
+}
+
+/// Outer model chip tooltip summarizing the session's Computer Use state.
+pub fn computer_use_tooltip<'a>(
+    cu: Option<&ChatComputerUseConfig>,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    format!("Computer Use: {}", computer_use_summary(cu, lookup_label))
 }

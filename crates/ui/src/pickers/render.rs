@@ -36,6 +36,7 @@ impl Pickers {
         // hover/open wash — no border, no caret; the actions row stays quiet.
         div()
             .id(id)
+            .debug_selector(move || id.to_owned())
             .h(px(32.0))
             .max_w(px(208.0))
             // Shrinkable under row pressure — four footer chips share one
@@ -873,6 +874,11 @@ impl Pickers {
             Loadable::Ready(_) => {}
         }
 
+        let cu_eligible = self.computer_use_eligible(cx);
+        if cu_eligible && self.model_view == ModelPopoverView::ComputerUse {
+            return self.render_computer_use_subview(cx);
+        }
+
         let locked = self.harness_locked(cx);
         let effective = self.effective_harness(cx);
         let model_scroll = self.model_scroll.clone();
@@ -966,14 +972,25 @@ impl Pickers {
             )
             .children(agy_control);
 
-        div()
+        let body = div()
             .h(px(MODEL_POPOVER_HEIGHT))
             .flex()
             .flex_row()
             .items_stretch()
             .children(rail)
-            .child(pane)
-            .into_any_element()
+            .child(pane);
+
+        if cu_eligible {
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(self.render_computer_use_footer(&theme, cx))
+                .into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
 
     /// The provider rail: the favorites star above one icon per provider,
@@ -1095,7 +1112,7 @@ impl Pickers {
 
     /// The search row: icon + borderless input, sitting directly on the pane
     /// (the old full-bleed hairline under it is gone).
-    fn model_search_row(&self, theme: &Theme) -> gpui::Div {
+    pub(super) fn model_search_row(&self, theme: &Theme) -> gpui::Div {
         div()
             .flex_none()
             .h(px(46.0))
@@ -1479,7 +1496,7 @@ struct ModelListView {
 /// The "Default" marker beside a section's default choice: a ghost badge —
 /// bare muted text, no border or fill (user request; t3code draws an outline
 /// pill here).
-fn default_badge(theme: &Theme) -> gpui::Div {
+pub(super) fn default_badge(theme: &Theme) -> gpui::Div {
     div()
         .flex_none()
         .text_size(px(10.0))
@@ -1492,7 +1509,12 @@ fn default_badge(theme: &Theme) -> gpui::Div {
 /// mark's real colour; a hovered idle mark fades the same way over
 /// [`motion::HOVER_FADE`], so pointing at a provider previews the colour that
 /// picking it would lock in.
-fn rail_mark_color(fade: &str, is_real: bool, real: gpui::Hsla, theme: &Theme) -> gpui::Hsla {
+pub(super) fn rail_mark_color(
+    fade: &str,
+    is_real: bool,
+    real: gpui::Hsla,
+    theme: &Theme,
+) -> gpui::Hsla {
     if is_real {
         return real;
     }
@@ -1501,18 +1523,18 @@ fn rail_mark_color(fade: &str, is_real: bool, real: gpui::Hsla, theme: &Theme) -
 
 /// The model rail's geometry — a session tile's right-hand button rail scaled
 /// to a popover: 3px card padding around uniform 28px buttons, 4px apart.
-const MODEL_RAIL_WIDTH: f32 = MODEL_RAIL_ITEM + 2.0 * MODEL_RAIL_PAD;
-const MODEL_RAIL_PAD: f32 = 6.0;
-const MODEL_RAIL_ITEM: f32 = 28.0;
-const MODEL_RAIL_GAP: f32 = 4.0;
-const MODEL_RAIL_RADIUS: f32 = 8.0;
+pub(super) const MODEL_RAIL_WIDTH: f32 = MODEL_RAIL_ITEM + 2.0 * MODEL_RAIL_PAD;
+pub(super) const MODEL_RAIL_PAD: f32 = 6.0;
+pub(super) const MODEL_RAIL_ITEM: f32 = 28.0;
+pub(super) const MODEL_RAIL_GAP: f32 = 4.0;
+pub(super) const MODEL_RAIL_RADIUS: f32 = 8.0;
 /// Air between the rail card and the popover's edges.
-const MODEL_RAIL_MARGIN: f32 = 8.0;
+pub(super) const MODEL_RAIL_MARGIN: f32 = 8.0;
 /// Rail icon size (one step up from the dock rail's 15: these are the only
 /// brand marks in the popover).
-const MODEL_RAIL_ICON: f32 = 17.0;
+pub(super) const MODEL_RAIL_ICON: f32 = 17.0;
 /// The rail card's own rounding (the dock rail's card: tab radius + 5).
-const MODEL_RAIL_CARD_RADIUS: f32 = 11.0;
+pub(super) const MODEL_RAIL_CARD_RADIUS: f32 = 11.0;
 /// The compact tag that distinguishes a generic (unbranded) provider: the
 /// first letter of its display name in a small rounded chip that sits on the
 /// icon's bottom-right corner (see [`generic_provider_mark`]).
@@ -1556,7 +1578,7 @@ fn provider_tag(id: &str, viewed: bool, color: gpui::Hsla, theme: &Theme) -> gpu
 
 /// A generic provider's mark: the globe with its one-letter tag overlapping
 /// the icon's bottom-right corner, so the two read as one mark.
-fn generic_provider_mark(
+pub(super) fn generic_provider_mark(
     icon_path: &'static str,
     id: &str,
     viewed: bool,
@@ -1591,7 +1613,7 @@ fn generic_provider_mark(
 }
 
 /// Centered muted note filling an empty model list ("No models found").
-fn empty_list_note(theme: &Theme, copy: &str) -> AnyElement {
+pub(super) fn empty_list_note(theme: &Theme, copy: &str) -> AnyElement {
     div()
         .px(px(8.0))
         .py(px(24.0))
@@ -1806,17 +1828,44 @@ impl Render for Pickers {
                     .into()
                 })
             });
-        let model_chip = self.trigger_chip(
-            TriggerChip {
-                kind: PickerKind::HarnessModel,
-                label: model_label,
-                set: true,
-                icon: Some(harness_icon),
-                suffix: None,
-            },
-            &theme,
-            cx,
-        );
+        let cu_icon = self.computer_use_icon_visible(cx);
+        let cu_tooltip = self
+            .computer_use_tooltip(cx)
+            .filter(|_| self.open_kind() != Some(PickerKind::HarnessModel));
+        let model_chip = self
+            .trigger_chip(
+                TriggerChip {
+                    kind: PickerKind::HarnessModel,
+                    label: model_label,
+                    set: true,
+                    icon: Some(harness_icon),
+                    suffix: None,
+                },
+                &theme,
+                cx,
+            )
+            .when(cu_icon, |el| {
+                el.child(
+                    div()
+                        .id("picker-model-computer-use-icon")
+                        .debug_selector(|| "picker-model-computer-use-icon".into())
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .pl(px(5.0))
+                        .border_l_1()
+                        .border_color(crate::kit::theme::hairline(0.14))
+                        .child(
+                            crate::kit::icons::icon(crate::kit::icons::MONITOR)
+                                .size(px(12.5))
+                                .text_color(theme.text_muted.opacity(0.75)),
+                        ),
+                )
+            })
+            .when_some(cu_tooltip, |el, tip| {
+                let tip: SharedString = tip.into();
+                el.tooltip(move |_, cx| cx.new(|_| PermissionHint(tip.clone())).into())
+            });
         let has_traits = !self.narrow && !self.trait_ladder(cx).is_empty()
             || self
                 .selected_model(cx)

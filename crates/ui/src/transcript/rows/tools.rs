@@ -107,10 +107,10 @@ pub fn tool_detail_for_call(
     diff: Option<&cypher_proto::ToolDiff>,
     diff_stats: Option<&[cypher_doc::ToolDiffStat]>,
 ) -> Option<ToolDetail> {
-    if !is_error
-        && diff.is_none()
+    if diff.is_none()
         && diff_stats.is_none_or(|s| s.is_empty())
         && let Some(kind) = cypher_proto::view::desktop_tool_kind(call)
+        && (!is_error || kind == cypher_proto::view::DesktopToolKind::Run)
         && let Some(output) = output
         && let Some(detail) = desktop_tool_detail(kind, call, output)
     {
@@ -136,62 +136,125 @@ fn desktop_tool_detail(
     }
 }
 
+fn format_desktop_reasoning(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" => "Minimal".to_owned(),
+        "low" => "Low".to_owned(),
+        "medium" => "Medium".to_owned(),
+        "high" => "High".to_owned(),
+        "xhigh" | "x-high" => "X-High".to_owned(),
+        "max" => "Max".to_owned(),
+        "ultra" => "Ultra".to_owned(),
+        "ultracode" => "Ultracode".to_owned(),
+        "ultrathink" => "Ultrathink".to_owned(),
+        _ => raw.trim().to_owned(),
+    }
+}
+
 fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Option<ToolDetail> {
     let summary = obj
         .get("summary")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let error_text = obj
+        .get("error")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let screenshot_path = obj
         .get("finalScreenshotPath")
+        .or_else(|| obj.get("final_screenshot_path"))
         .or_else(|| obj.get("screenshotPath"))
+        .or_else(|| obj.get("screenshot_path"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| SharedString::from(s.to_owned()));
-    let mut lines: Vec<String> = Vec::new();
     let model = obj
         .get("model")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let reasoning = obj
+        .get("reasoning")
+        .or_else(|| obj.get("effort"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_desktop_reasoning);
     let steps = obj.get("steps").and_then(serde_json::Value::as_u64);
-    let max_steps = obj.get("maxSteps").and_then(serde_json::Value::as_u64);
+    let max_steps = obj
+        .get("maxSteps")
+        .or_else(|| obj.get("max_steps"))
+        .and_then(serde_json::Value::as_u64);
+    let aborted = obj
+        .get("aborted")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let abort_reason = obj
+        .get("abortReason")
+        .or_else(|| obj.get("abort_reason"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let limit_reached = obj
+        .get("limitReached")
+        .or_else(|| obj.get("limit_reached"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+
     let mut meta = Vec::new();
-    if let Some(m) = model {
-        meta.push(m.to_string());
+    if aborted {
+        match abort_reason {
+            Some(reason) => meta.push(format!("Aborted ({reason})")),
+            None => meta.push("Aborted".to_owned()),
+        }
+    } else if limit_reached {
+        meta.push("Step limit reached".to_owned());
     }
     if let Some(s) = steps {
         match max_steps {
             Some(max) => meta.push(format!("{s}/{max} steps")),
+            None if s == 1 => meta.push("1 step".to_owned()),
             None => meta.push(format!("{s} steps")),
         }
     }
+    if let Some(m) = model {
+        meta.push(m.to_owned());
+    }
+    if let Some(effort) = reasoning {
+        meta.push(effort);
+    }
+
+    let mut lines: Vec<SharedString> = Vec::new();
     if !meta.is_empty() {
-        lines.push(meta.join(" · "));
+        lines.push(SharedString::from(meta.join(" · ")));
     }
     if let Some(text) = summary {
         for line in text.lines() {
-            lines.push(line.to_string());
+            lines.extend(wrap_cols(line, CALL_WRAP_COLS));
+        }
+    } else if let Some(err) = error_text {
+        for line in err.lines() {
+            lines.extend(wrap_cols(line, CALL_WRAP_COLS));
         }
     }
+
     if let Some(path) = screenshot_path {
+        lines.truncate(OUTPUT_DETAIL_MAX_LINES);
         return Some(ToolDetail::DesktopScreenshot {
             screenshot_path: Some(path),
-            summary_lines: lines.into_iter().map(SharedString::from).collect(),
+            summary_lines: lines,
         });
     }
     if lines.is_empty() {
         return None;
     }
     let truncated_by = lines.len().saturating_sub(OUTPUT_DETAIL_MAX_LINES);
-    let shown = lines
-        .into_iter()
-        .take(OUTPUT_DETAIL_MAX_LINES)
-        .map(SharedString::from)
-        .collect();
+    lines.truncate(OUTPUT_DETAIL_MAX_LINES);
     Some(ToolDetail::Output {
-        lines: shown,
+        lines,
         truncated_by,
     })
 }
