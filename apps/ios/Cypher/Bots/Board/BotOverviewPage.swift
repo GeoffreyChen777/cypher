@@ -54,12 +54,13 @@ struct BotOverviewPage: View {
     }
 
     private func content(_ data: any WorkspaceData, _ bot: Bot) -> some View {
-        List {
+        let tree = data.chatTree
+        return List {
             header(data, bot)
             switch selectedTab {
             case .topics:
-                needsYou(data, bot)
-                activeTopics(data, bot)
+                needsYou(data, bot, tree: tree)
+                activeTopics(data, bot, tree: tree)
             case .base:
                 standingRoutinesSection(data, bot)
                 projects(data, bot)
@@ -195,8 +196,8 @@ struct BotOverviewPage: View {
     // MARK: Upper Zone (`话题线`) — Needs you
 
     @ViewBuilder
-    private func needsYou(_ data: any WorkspaceData, _ bot: Bot) -> some View {
-        let rows = data.boardNeedRows(bot)
+    private func needsYou(_ data: any WorkspaceData, _ bot: Bot, tree: ChatTree) -> some View {
+        let rows = data.boardNeedRows(bot, tree: tree)
         if !rows.isEmpty {
             Section {
                 ForEach(rows) { row in
@@ -242,9 +243,9 @@ struct BotOverviewPage: View {
 
     // MARK: Upper Zone (`话题线`) — Open Topics + shallow 2-level child spine
 
-    private func activeTopics(_ data: any WorkspaceData, _ bot: Bot) -> some View {
+    private func activeTopics(_ data: any WorkspaceData, _ bot: Bot, tree: ChatTree) -> some View {
         let focusedChatId = model.focusedTopicChatId(for: bot)
-        let topics = data.openTopics(of: bot, primaryChat: focusedChatId)
+        let topics = data.openTopics(of: bot, primaryChat: focusedChatId, tree: tree)
         let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
         let displayedTopics: [BotSegment] =
             topics.isEmpty
@@ -254,7 +255,6 @@ struct BotOverviewPage: View {
                     openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
             ]
             : topics
-        let tree = data.chatTree
         let now = nowMs()
 
         return Section {

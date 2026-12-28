@@ -126,6 +126,16 @@ final class AppModel {
     /// Currently focused open topic chat id per workspace (local immediate
     /// selection synchronized with `FocusWorkspaceTopic` / `Bot.chatId`).
     var focusedTopicChatByBot: [String: String] = [:]
+    /// Currently active workspace id whose open topics are preloaded and
+    /// prioritized by `trimSessionStores()`. Non-observable so updating it
+    /// never invalidates views.
+    @ObservationIgnored var activeWorkspaceId: String?
+    /// Host-scoped Pi model catalog cache shared across topics/sessions on the
+    /// same host so switching topics never refetches models or flashes status.
+    @ObservationIgnored private var piCatalogCache: [String: RemotePiCatalog] = [:]
+    /// `(deviceId, harness)`-scoped slash command catalog cache shared across
+    /// topics/sessions on the same host and runtime.
+    @ObservationIgnored private var commandCatalogCache: [String: RemoteCommandCatalog] = [:]
     /// Non-blocking soft-cap notice returned by `OpenWorkspaceTopic`, by botId.
     var topicSoftCapNoticeByBot: [String: String] = [:]
     /// Returned drafts already put into a composer (`takeReturnedDraft`), by
@@ -144,6 +154,33 @@ final class AppModel {
     /// A host's `AgyStatus.permissionControl` when it offers Antigravity
     /// models (HarnessCatalog.antigravityControlNote), by device id.
     var antigravityControl: [String: String] = [:]
+
+    /// Shared device-scoped model catalog so switching between topics or
+    /// sessions on the same host reuses the loaded list without flashing or
+    /// re-issuing `ListChatModels`.
+    func piCatalog(for deviceId: String) -> RemotePiCatalog {
+        if let cached = piCatalogCache[deviceId] { return cached }
+        let catalog = RemotePiCatalog()
+        piCatalogCache[deviceId] = catalog
+        return catalog
+    }
+
+    /// Shared `(deviceId, harness)`-scoped slash command catalog so switching
+    /// between topics on the same host and harness reuses the loaded list.
+    func commandCatalog(for deviceId: String, harness: String) -> RemoteCommandCatalog {
+        let key = "\(deviceId)\u{1}\(harness)"
+        if let cached = commandCatalogCache[key] { return cached }
+        let catalog = RemoteCommandCatalog()
+        commandCatalogCache[key] = catalog
+        return catalog
+    }
+
+    /// Drops host-scoped model and command catalog caches (on sign-out,
+    /// reconnect, or switching into demo mode).
+    func resetCatalogCaches() {
+        piCatalogCache.removeAll()
+        commandCatalogCache.removeAll()
+    }
 
     func restore() {
         // Every window's root asks; the first restores (iPad windows share

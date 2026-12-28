@@ -186,14 +186,19 @@ struct DuoVerticalBarMetricsProbe: UIViewRepresentable {
 final class DuoVerticalRailHost {
     private(set) var owner: String?
     private(set) var primaryContent: AnyView?
+    /// Instrumentation counters for tests verifying rail stability across topic switches.
+    @ObservationIgnored private(set) var presentCount = 0
+    @ObservationIgnored private(set) var withdrawCount = 0
 
     func present(owner: String, content: AnyView) {
+        presentCount += 1
         self.owner = owner
         self.primaryContent = content
     }
 
     func withdraw(owner: String) {
         guard self.owner == owner else { return }
+        withdrawCount += 1
         self.owner = nil
         self.primaryContent = nil
     }

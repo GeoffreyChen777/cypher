@@ -127,7 +127,10 @@ extension DemoDataset: WorkspaceData {
     }
 
     func markSeen(chatId: String) {
-        if let ix = chats.firstIndex(where: { $0.id == chatId }) { chats[ix].lastSeenAt = nowMs() }
+        guard let ix = chats.firstIndex(where: { $0.id == chatId }), chats[ix].unseen else { return }
+        let at = max(nowMs(), chats[ix].lastMessageAt ?? 0)
+        if let current = chats[ix].lastSeenAt, current >= at { return }
+        chats[ix].lastSeenAt = at
     }
 
     // MARK: Host calls

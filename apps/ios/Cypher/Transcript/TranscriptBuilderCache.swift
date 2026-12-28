@@ -26,6 +26,52 @@ final class TranscriptBuilderCache {
     /// Round index by the id of the row that starts it.
     private(set) var roundIndex: [String: Int] = [:]
 
+    /// Bounded LRU caches of styled `NSAttributedString` row memos owned by the
+    /// store so switching back to a warm topic skips rebuilding attributed text.
+    static let maxTextMemoEntries = 128
+    private var textMemoStamp: UInt64 = 0
+    private var proseMemos: [String: (memo: ProseTextMemo, stamp: UInt64)] = [:]
+    private var userBubbleMemos: [String: (memo: UserBubbleTextMemo, stamp: UInt64)] = [:]
+
+    var proseMemoCount: Int { proseMemos.count }
+    var userBubbleMemoCount: Int { userBubbleMemos.count }
+
+    func proseMemo(for rowId: String) -> ProseTextMemo {
+        textMemoStamp &+= 1
+        let stamp = textMemoStamp
+        if var existing = proseMemos[rowId] {
+            existing.stamp = stamp
+            proseMemos[rowId] = existing
+            return existing.memo
+        }
+        if proseMemos.count >= Self.maxTextMemoEntries,
+            let oldest = proseMemos.min(by: { $0.value.stamp < $1.value.stamp })?.key
+        {
+            proseMemos.removeValue(forKey: oldest)
+        }
+        let memo = ProseTextMemo()
+        proseMemos[rowId] = (memo, stamp)
+        return memo
+    }
+
+    func userBubbleMemo(for rowId: String) -> UserBubbleTextMemo {
+        textMemoStamp &+= 1
+        let stamp = textMemoStamp
+        if var existing = userBubbleMemos[rowId] {
+            existing.stamp = stamp
+            userBubbleMemos[rowId] = existing
+            return existing.memo
+        }
+        if userBubbleMemos.count >= Self.maxTextMemoEntries,
+            let oldest = userBubbleMemos.min(by: { $0.value.stamp < $1.value.stamp })?.key
+        {
+            userBubbleMemos.removeValue(forKey: oldest)
+        }
+        let memo = UserBubbleTextMemo()
+        userBubbleMemos[rowId] = (memo, stamp)
+        return memo
+    }
+
     /// What the reader's taps fold and unfold in the built rows.
     private struct Folds: Equatable {
         var pins: [String: Bool]

@@ -12,6 +12,11 @@ protocol WorkspaceData: AnyObject {
     var chats: [Chat] { get }
     var sessions: [String: SessionRow] { get }
     var connected: Bool { get }
+    var chatTree: ChatTree { get }
+    /// Monotonic version counter bumped whenever `botRecords.segments` or
+    /// `botRecords.decisions` change, enabling O(1) cache validation in
+    /// `TopicLeadMemo`. Nil falls back to value equality.
+    var topicLeadVersion: UInt64? { get }
     func deviceOnline(_ deviceId: String) -> Bool
 
     // MARK: Writes
@@ -205,6 +210,8 @@ struct AntigravityModels: Equatable, Sendable {
 }
 
 extension WorkspaceData {
+    var topicLeadVersion: UInt64? { nil }
+
     /// A data source without hosts (demo) has no Antigravity.
     func antigravityModels(deviceId: String) async -> AntigravityModels { AntigravityModels() }
     func antigravityStatus(deviceId: String, probe: Bool) async throws -> AntigravityStatus {
