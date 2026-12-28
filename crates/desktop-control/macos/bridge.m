@@ -254,8 +254,27 @@ CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
     @autoreleasepool {
         NSString *urlString = nil;
         if (pane == CYPHER_DC_PANE_ACCESSIBILITY) {
+            if (!AXIsProcessTrusted()) {
+                NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+                (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+            }
             urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
         } else if (pane == CYPHER_DC_PANE_SCREEN_RECORDING) {
+            if (!CGPreflightScreenCaptureAccess()) {
+                (void)CGRequestScreenCaptureAccess();
+                if (@available(macOS 14.0, *)) {
+                    if ([SCShareableContent class] != nil) {
+                        [SCShareableContent
+                            getShareableContentExcludingDesktopWindows:YES
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent *content,
+                                                                         NSError *error) {
+                                                         (void)content;
+                                                         (void)error;
+                                                     }];
+                    }
+                }
+            }
             urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
         } else {
             set_error(err_out, @"unknown System Settings pane");
