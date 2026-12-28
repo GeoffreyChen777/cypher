@@ -851,6 +851,7 @@ mod tests {
                         false,
                     )],
                     resolved: true,
+                    answers: None,
                 }],
             ),
             said(
@@ -861,6 +862,7 @@ mod tests {
                     request_id: "r2".into(),
                     questions: vec![question("q1", &["Run once", "Deny"], true)],
                     resolved: true,
+                    answers: None,
                 }],
             ),
         ];
@@ -911,6 +913,7 @@ mod tests {
                     request_id: request.into(),
                     questions: vec![question("q1", options, false)],
                     resolved: true,
+                    answers: None,
                 }],
             )
         };

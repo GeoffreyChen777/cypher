@@ -61,6 +61,7 @@ async fn an_answer_to_a_question_whose_run_is_gone_runs_on_the_claude_runtime() 
             asked_by: None,
         }],
         resolved: false,
+        answers: None,
     });
     handle.doc().push_message(&asking).unwrap();
     assert!(!rig.core.sessions.has_run("asked"));

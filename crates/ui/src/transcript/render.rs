@@ -660,8 +660,17 @@ impl Transcript {
                 header,
                 resolved,
                 permission,
+                answers,
                 ..
-            } => input_chip(header.clone(), *resolved, *permission, theme),
+            } => self.render_input_chip(
+                &row.id,
+                header.clone(),
+                *resolved,
+                *permission,
+                answers,
+                theme,
+                cx,
+            ),
             RowKind::ErrorChip { message } => error_chip(message.clone(), theme),
             RowKind::BotPlan { .. } => self.render_bot_plan(&row.id, &row.kind, theme, cx),
             RowKind::BotDelegate { .. } => self.render_bot_delegate(&row.id, &row.kind, theme, cx),
@@ -1498,70 +1507,207 @@ fn worked_rule(label: SharedString, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A passive one-line frameless chip marking a question or permission prompt
-/// the agent asked — the interactive controls live in the composer: 34px row,
+/// A passive frameless chip marking a question or permission prompt the agent
+/// asked — the interactive controls live in the composer: 34px header row,
 /// `rounded-[10px]`, matching the summary capsules' borderless `0.055` fill.
-/// Neutral tones throughout; resolution never recolors the chip. A permission
-/// prompt with no call to file under says "Permission" with a shield.
-fn input_chip(header: SharedString, resolved: bool, permission: bool, theme: &Theme) -> AnyElement {
-    let value: SharedString = if resolved {
-        header
-    } else {
-        "Awaiting your answer…".into()
-    };
-    div()
-        .py(px(4.0))
-        .w_full()
-        .child(
-            div()
-                .h(px(34.0))
-                .w_full()
+/// When the user's answer was recorded, it rides cleanly on the right in a
+/// quiet neutral pill; multi-question or long Q&A chips expand in place on
+/// click to show every question and answer in full.
+impl Transcript {
+    #[allow(clippy::too_many_arguments)]
+    fn render_input_chip(
+        &self,
+        row_id: &SharedString,
+        header: SharedString,
+        resolved: bool,
+        permission: bool,
+        answers: &[InputAnswerPair],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let value: SharedString = if resolved {
+            header.clone()
+        } else {
+            "Awaiting your answer…".into()
+        };
+        let summary_answer: Option<SharedString> = if resolved && !answers.is_empty() {
+            let first = answers[0].answer.as_ref();
+            if answers.len() > 1 {
+                Some(format!("{first} · +{}", answers.len() - 1).into())
+            } else {
+                Some(answers[0].answer.clone())
+            }
+        } else {
+            None
+        };
+        let expandable = resolved && !answers.is_empty();
+        let open = expandable && self.toggle_pins.get(row_id).copied().unwrap_or(false);
+        let group_name: SharedString = format!("{row_id}-input-grp").into();
+        let hover_bg = theme.text.opacity(TIMELINE_ROW_HOVER_ALPHA);
+
+        let mut header_row = div()
+            .h(px(34.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .flex_none()
+                    .size(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        crate::kit::icons::icon(if permission {
+                            crate::kit::icons::SHIELD_CHECK
+                        } else {
+                            crate::kit::icons::CHAT_ROUND_LINE
+                        })
+                        .size(px(12.0))
+                        .text_color(theme.text_muted),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(if permission {
+                        "Permission"
+                    } else {
+                        "Question"
+                    })),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .text_color(if summary_answer.is_some() {
+                        theme.text.opacity(0.68)
+                    } else {
+                        theme.text.opacity(0.9)
+                    })
+                    .child(value),
+            );
+
+        if let Some(answer) = summary_answer {
+            header_row = header_row.child(
+                div()
+                    .flex_none()
+                    .max_w(gpui::relative(0.45))
+                    .h(px(22.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(theme.text.opacity(0.065))
+                    .flex()
+                    .items_center()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child(answer),
+                    ),
+            );
+        }
+
+        if expandable {
+            let chev = div()
+                .size(px(16.0))
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .overflow_hidden()
-                .rounded(px(10.0))
-                .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
-                .px(px(8.0))
-                .text_size(px(12.0))
+                .justify_center()
+                .text_size(px(10.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(if open { "▾" } else { "▸" }));
+            let chev = if open {
+                chev.opacity(0.85)
+            } else {
+                chev.opacity(0.45)
+                    .group_hover(group_name.clone(), |s| s.opacity(0.85))
+            };
+            header_row = header_row.child(chev);
+        }
+
+        let header_el: AnyElement = if expandable {
+            let key = row_id.clone();
+            div()
+                .id(SharedString::from(format!("{row_id}-input-hdr")))
+                .group(group_name)
+                .w_full()
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let next = !this.toggle_pins.get(&key).copied().unwrap_or(false);
+                    this.toggle_pins.insert(key.clone(), next);
+                    this.remeasure_row(&key, cx);
+                }))
+                .child(header_row)
+                .into_any_element()
+        } else {
+            header_row.into_any_element()
+        };
+
+        let mut card = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(px(10.0))
+            .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
+            .child(header_el);
+
+        if open {
+            card = card
                 .child(
                     div()
+                        .h(px(DETAIL_SEPARATOR))
                         .flex_none()
-                        .size(px(20.0))
+                        .bg(crate::kit::theme::hairline(0.06)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(8.0))
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            crate::kit::icons::icon(if permission {
-                                crate::kit::icons::SHIELD_CHECK
-                            } else {
-                                crate::kit::icons::CHAT_ROUND_LINE
-                            })
-                            .size(px(12.0))
-                            .text_color(theme.text_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .child(SharedString::from(if permission {
-                            "Permission"
-                        } else {
-                            "Question"
+                        .flex_col()
+                        .gap(px(8.0))
+                        .children(answers.iter().map(|pair| {
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_muted)
+                                        .child(pair.question.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px(12.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child(pair.answer.clone()),
+                                )
                         })),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_color(theme.text.opacity(0.9))
-                        .child(value),
-                ),
-        )
-        .into_any_element()
+                );
+        }
+
+        div().py(px(4.0)).w_full().child(card).into_any_element()
+    }
 }
 
 /// The desktop SVG asset path for a catalogue icon id

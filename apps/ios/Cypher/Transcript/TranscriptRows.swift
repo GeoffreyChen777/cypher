@@ -9,6 +9,12 @@
 
 import Foundation
 
+/// One question and the user's answer to it, shown on a resolved `.inputChip`.
+struct InputAnswerPair: Hashable {
+    var question: String
+    var answer: String
+}
+
 enum RowKind {
     /// `recovery`: sent again by the host after a failed turn, with
     /// supplementary context: captioned above the bubble. `comments`: the
@@ -38,7 +44,8 @@ enum RowKind {
     case runOverflow(run: String, tools: Int, thoughts: Int)
     /// `permission`: a permission prompt with no call to file it under (one
     /// from an older Runtime): a Permission row, not a Question.
-    case inputChip(header: String, resolved: Bool, permission: Bool = false)
+    case inputChip(
+        header: String, resolved: Bool, permission: Bool = false, answers: [InputAnswerPair] = [])
     case errorChip(message: String)
     /// The toggle over an append-mode translation's original answer. The
     /// `rows` that follow it — the original's blocks and the separator rule —
@@ -190,7 +197,7 @@ struct PermissionFold {
             if case .tool(let id, _, _, _) = part { toolIds.insert(id) }
         }
         for part in entry.parts {
-            if case .input(_, let requestId, let questions, true) = part,
+            if case .input(_, let requestId, let questions, true, _) = part,
                 let callId = questions.first?.permission?.toolCallId,
                 toolIds.contains(callId)
             {
@@ -759,7 +766,7 @@ enum TranscriptRowBuilder {
                     key: key, blocks: blocks, runs: runs,
                     liveTail: isLiveTail, muted: true)
 
-            case .input(let partId, let requestId, let questions, let resolved):
+            case .input(let partId, let requestId, let questions, let resolved, let answers):
                 // An answered prompt filed under its call: no row, no split.
                 if fold.filed.contains(requestId) {
                     if ix == lastPartIx { flushTools(lastIx: ix) }
@@ -772,12 +779,17 @@ enum TranscriptRowBuilder {
                     permission
                     ? questions.first.map { PermissionRequest.question(of: $0) } ?? "Permission request"
                     : questions.first.map { QuestionPresentation($0).header } ?? "Question"
+                let pairs = inputAnswerPairs(questions: questions, answers: answers)
+                var version = (fnv1a(header) << 2) | (permission ? 2 : 0) | (resolved ? 1 : 0)
+                for pair in pairs {
+                    version = (version << 7 | version >> 57) ^ fnv1a(pair.question) ^ fnv1a(pair.answer)
+                }
                 rows.append(
                     TranscriptRow(
                         id: "\(entry.id)#\(partId)",
-                        version: (fnv1a(header) << 2) | (permission ? 2 : 0) | (resolved ? 1 : 0),
+                        version: version,
                         turnStart: first,
-                        kind: .inputChip(header: header, resolved: resolved, permission: permission),
+                        kind: .inputChip(header: header, resolved: resolved, permission: permission, answers: pairs),
                         entryId: entry.id, timestamp: nil, partKey: nil))
                 first = false
 
@@ -1176,6 +1188,32 @@ enum TranscriptRowBuilder {
         }
         return hash << 1
     }
+}
+
+/// Pair each question in an input prompt with the user's answer (matched by
+/// `questionId`, falling back to position when lengths match).
+private func inputAnswerPairs(
+    questions: [UserInputQuestion],
+    answers: [UserInputAnswer]
+) -> [InputAnswerPair] {
+    guard !answers.isEmpty else { return [] }
+    var out: [InputAnswerPair] = []
+    for (ix, q) in questions.enumerated() {
+        let matched =
+            answers.first { $0.questionId == q.id }
+            ?? (questions.count == answers.count ? answers[ix] : nil)
+        guard let matched else { continue }
+        let joined = matched.labels
+            .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+            .filter { !$0.isEmpty }
+            .joined(separator: ", ")
+        guard !joined.isEmpty else { continue }
+        let promptText = QuestionPresentation(q).question
+        let cleanQ = promptText.isEmpty ? QuestionPresentation(q).header : promptText
+        let collapsedQ = cleanQ.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        out.append(InputAnswerPair(question: collapsedQ, answer: joined))
+    }
+    return out
 }
 
 /// The mark that closes an assistant segment (protocol/vectors/

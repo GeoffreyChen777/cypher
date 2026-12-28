@@ -1018,7 +1018,7 @@ impl<'r> RunLoop<'r> {
                 );
                 inner.set_status(chat_id, SessionStatus::AwaitingInput, false);
             }
-            AgentEvent::InputResolved { request_id } => {
+            AgentEvent::InputResolved { request_id, .. } => {
                 inner.close_ask(chat_id, request_id);
                 inner.set_status(chat_id, SessionStatus::Working, false);
             }

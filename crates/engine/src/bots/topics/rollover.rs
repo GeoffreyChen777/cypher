@@ -1328,6 +1328,7 @@ mod tests {
                     request_id: "req-1".into(),
                     questions: vec![],
                     resolved: false,
+                    answers: None,
                 }],
                 status: Some(MessageStatus::Complete),
                 device_id: "dev".into(),

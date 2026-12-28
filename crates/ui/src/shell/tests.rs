@@ -4378,6 +4378,7 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
                 request_id: request.into(),
                 questions,
                 resolved,
+                answers: None,
             }],
             ..crate::test_fixtures::entry()
         };

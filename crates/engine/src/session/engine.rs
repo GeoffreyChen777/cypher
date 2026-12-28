@@ -475,9 +475,9 @@ struct ForwardedInput {
 }
 
 impl ForwardedInput {
-    fn retire(self) {
+    fn retire(self, answers: Option<&[UserInputAnswer]>) {
         if let Some(inner) = self.inner.upgrade() {
-            inner.retire_forward(&self.mirror_id);
+            inner.retire_forward(&self.mirror_id, answers);
         }
     }
 }
@@ -1622,21 +1622,28 @@ impl SessionsEngine {
                 // longer exists — the model never sees it.
                 let pending = pending.clone();
                 let engine_tx = engine_tx.clone();
+                let mut forward = forward;
                 tokio::spawn(async move {
                     tokio::select! {
                         answers = rx => {
                             if let Ok(answers) = answers {
+                                if let Some(forward) = forward.take() {
+                                    forward.retire(Some(&answers));
+                                }
                                 let _ = answer_tx.send(answers);
                             }
                         }
                         () = answer_tx.closed() => {
                             if lock(&pending).remove(&request_id).is_some() {
-                                let _ = engine_tx.send(AgentEvent::InputResolved { request_id });
+                                let _ = engine_tx.send(AgentEvent::InputResolved {
+                                    request_id,
+                                    answers: None,
+                                });
                             }
                         }
                     }
                     if let Some(forward) = forward {
-                        forward.retire();
+                        forward.retire(None);
                     }
                 });
                 answer_rx
@@ -3195,9 +3202,11 @@ impl Inner {
         let Some(resolver) = lock(&pending).remove(request_id) else {
             return false;
         };
+        let stored = (!answers.is_empty()).then(|| answers.clone());
         let _ = resolver.send(answers);
         let _ = engine_tx.send(AgentEvent::InputResolved {
             request_id: request_id.to_string(),
+            answers: stored,
         });
         true
     }
@@ -3267,6 +3276,7 @@ impl Inner {
                 request_id: mirror_id.clone(),
                 questions,
                 resolved: false,
+                answers: None,
             }],
             created_at: now_ms(),
             device_id: self.device_id.clone(),
@@ -3328,15 +3338,16 @@ impl Inner {
         };
         // The child's settle retires the copy; a child that is already gone
         // never will, so retire it here.
+        let stored = answers.clone();
         if !self.respond_input(&from.child, &from.request_id, answers) {
-            self.retire_forward(request_id);
+            self.retire_forward(request_id, Some(&stored));
         }
         true
     }
 
     /// Close a forwarded copy (idempotent), and end the root's awaiting-input
     /// hold with its last copy.
-    fn retire_forward(&self, mirror_id: &str) {
+    fn retire_forward(&self, mirror_id: &str, answers: Option<&[UserInputAnswer]>) {
         let (from, last) = {
             let mut forwarded = lock(&self.forwarded);
             let Some(from) = forwarded.remove(mirror_id) else {
@@ -3346,7 +3357,7 @@ impl Inner {
             (from, last)
         };
         if let Some(handle) = self.doc_host().and_then(|host| host.open(&from.root).ok())
-            && let Err(err) = handle.doc().resolve_input(mirror_id)
+            && let Err(err) = handle.doc().resolve_input_with_answers(mirror_id, answers)
         {
             tracing::warn!(chat = %from.root, error = %err, "forwarded question resolve failed");
         }

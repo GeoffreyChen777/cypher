@@ -1162,6 +1162,10 @@ pub enum AgentEvent {
     #[serde(rename_all = "camelCase")]
     InputResolved {
         request_id: String,
+        /// The user's answers, when resolved by an explicit response rather
+        /// than a timeout/withdrawal (additive; absent on older records).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<UserInputAnswer>>,
     },
     #[serde(rename_all = "camelCase")]
     Steered {

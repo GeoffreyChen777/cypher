@@ -1419,9 +1419,64 @@ struct InputChipView: View {
     /// A permission prompt with no call to file it under: a shield and
     /// "Permission", never "Question".
     var permission = false
+    var answers: [InputAnswerPair] = []
+
+    @State private var open = false
+
+    private var summaryAnswer: String? {
+        guard resolved, let first = answers.first else { return nil }
+        if answers.count > 1 {
+            return "\(first.answer) · +\(answers.count - 1)"
+        }
+        return first.answer
+    }
+
+    private var expandable: Bool {
+        resolved && !answers.isEmpty
+    }
 
     var body: some View {
         // Neutral throughout — resolution never recolors.
+        VStack(alignment: .leading, spacing: 0) {
+            if expandable {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) { open.toggle() }
+                } label: {
+                    headerRow
+                }
+                .buttonStyle(PressWashButtonStyle(cornerRadius: 10))
+                .accessibilityValue(open ? "Expanded" : "Collapsed")
+                .accessibilityIdentifier("input-chip")
+            } else {
+                headerRow
+            }
+            if open, expandable {
+                Rectangle().fill(whiteAlpha(0.06)).frame(height: 1)
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(answers.enumerated()), id: \.offset) { _, pair in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(pair.question)
+                                .font(Theme.sans(11.5))
+                                .foregroundStyle(Theme.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(pair.answer)
+                                .font(Theme.sans(12, weight: .medium))
+                                .foregroundStyle(Theme.text)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            }
+        }
+        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha), in: RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var headerRow: some View {
         HStack(spacing: 8) {
             Group {
                 if permission {
@@ -1436,16 +1491,34 @@ struct InputChipView: View {
             .background(whiteAlpha(0.09), in: RoundedRectangle(cornerRadius: 6))
             Text(permission ? "Permission" : "Question")
                 .font(Theme.sans(12, weight: .medium))
-                .foregroundStyle(Theme.text)
+                .foregroundStyle(Theme.textMuted)
+                .fixedSize()
             Text(resolved ? (header == "Your input" ? "Answered" : header) : "Awaiting your answer…")
                 .font(Theme.sans(12))
-                .foregroundStyle(Theme.textMuted)
+                .foregroundStyle(summaryAnswer != nil ? Theme.text.opacity(0.68) : Theme.text.opacity(0.9))
                 .lineLimit(1)
+                .layoutPriority(-1)
             Spacer(minLength: 0)
+            if let answer = summaryAnswer {
+                Text(answer)
+                    .font(Theme.sans(11.5, weight: .medium))
+                    .foregroundStyle(Theme.text)
+                    .lineLimit(1)
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(whiteAlpha(0.065), in: RoundedRectangle(cornerRadius: 6))
+            }
+            if expandable {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(Theme.textFaint.opacity(open ? 0.85 : 0.45))
+                    .rotationEffect(.degrees(open ? 90 : 0))
+                    .frame(width: 16, height: 16)
+            }
         }
         .padding(.horizontal, 8)
         .frame(height: 34)
-        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha), in: RoundedRectangle(cornerRadius: 10))
+        .contentShape(Rectangle())
     }
 }
 

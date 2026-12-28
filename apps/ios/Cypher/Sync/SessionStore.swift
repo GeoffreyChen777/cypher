@@ -1299,9 +1299,17 @@ final class SessionStore {
             {
                 questions = decoded
             }
+            var answers: [UserInputAnswer] = []
+            if let list = m["answers"]?.listValue,
+                let data = try? JSONSerialization.data(withJSONObject: list.map(\.jsonObject)),
+                let decoded = try? JSONDecoder().decode([UserInputAnswer].self, from: data)
+            {
+                answers = decoded
+            }
             return .input(
                 id: id, requestId: id, questions: questions,
-                resolved: m["resolved"]?.boolValue ?? false)
+                resolved: m["resolved"]?.boolValue ?? false,
+                answers: answers)
         case "error":
             return .error(id: id, message: m["message"]?.stringValue ?? "")
         case "post":
@@ -1405,7 +1413,7 @@ final class SessionStore {
             for part in entry.parts.reversed() {
                 // An empty question list can't be answered, so it must not take
                 // the composer's place — leaving the user with no way to type.
-                if case .input(_, let requestId, let questions, let resolved) = part,
+                if case .input(_, let requestId, let questions, let resolved, _) = part,
                     !resolved, !questions.isEmpty, answeredInputs[requestId] == nil
                 {
                     return (entry.id, requestId, questions)
@@ -1420,7 +1428,7 @@ final class SessionStore {
         var ids = Set<String>()
         for entry in durableEntries {
             for part in entry.parts {
-                if case .input(_, let requestId, _, false) = part { ids.insert(requestId) }
+                if case .input(_, let requestId, _, false, _) = part { ids.insert(requestId) }
             }
         }
         return ids

@@ -856,6 +856,7 @@ async fn a_question_open_across_a_crash_is_still_asking_after_recovery() {
         request_id: "req-1".into(),
         questions: vec![question.clone()],
         resolved: false,
+        answers: None,
     });
     doc.push_message(&asking).unwrap();
     store

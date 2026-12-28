@@ -1261,8 +1261,8 @@ struct TranscriptView: View {
                     }
                 }
 
-            case .inputChip(let header, let resolved, let permission):
-                InputChipView(header: header, resolved: resolved, permission: permission)
+            case .inputChip(let header, let resolved, let permission, let answers):
+                InputChipView(header: header, resolved: resolved, permission: permission, answers: answers)
 
             case .errorChip(let message):
                 ErrorChipView(message: message)
