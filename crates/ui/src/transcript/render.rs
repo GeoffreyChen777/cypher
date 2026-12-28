@@ -378,7 +378,12 @@ impl Transcript {
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(div().h(px(top_gap)).flex().child(guide_rail()))
+                .child(
+                    div()
+                        .h(px(top_gap))
+                        .flex()
+                        .child(timeline_gutter(None, &theme)),
+                )
                 .child(inner)
                 .into_any_element();
             (0.0, spaced)
@@ -599,12 +604,12 @@ impl Transcript {
                     cx,
                 );
                 if *nested {
-                    // Under its chip, on the run's rail.
+                    // Under its thought beat, on the run's timeline rail.
                     div()
                         .w_full()
                         .flex()
                         .flex_row()
-                        .child(guide_rail())
+                        .child(timeline_gutter(None, theme))
                         .child(
                             div()
                                 .ml(px(NESTED_THOUGHT_INSET))
@@ -1591,8 +1596,8 @@ pub(super) fn fold_chevron(open: bool, color: gpui::Hsla) -> gpui::Div {
         .child(SharedString::from(if open { "▾" } else { "▸" }))
 }
 
-/// The hairline a tool group's chips hang off, centered under its header's
-/// chevron. Unsized: it stretches to its row in a flex row.
+/// The hairline a turn-changes card's file rows hang off, centered under its
+/// header's chevron. Unsized: it stretches to its row in a flex row.
 pub(super) fn guide_rail() -> gpui::Div {
     div()
         .ml(px(CHEVRON_BOX / 2.0 - 0.5))
@@ -1601,16 +1606,65 @@ pub(super) fn guide_rail() -> gpui::Div {
         .bg(crate::kit::theme::ink(0.08))
 }
 
-/// Left inset of a work run's thought text from its rail: the text lines up
-/// with the icons of the chips above and below it (card inset 12px + card
-/// border 1px + header padding 8px).
-const NESTED_THOUGHT_INSET: f32 = 21.0;
+/// Optional circular node drawn on the activity timeline rail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimelineNode {
+    /// Hollow circular marker anchored to a narrative Thought beat.
+    Thought,
+    /// Solid muted dot anchored to a currently running tool call.
+    Running,
+}
 
-/// Left inset of a nested chip's guide rail from the rail before it: the
-/// rail lands under the caller chip's icon (rail 1px + card inset 12px +
-/// card border 1px + header padding 8px + half the 18px icon box − the
-/// rail's own pixel), so a script's calls hang off the script's glyph.
-const NESTED_RAIL_INSET: f32 = 30.0;
+/// Unified 8px timeline gutter centered under the summary header's chevron:
+/// a continuous 1px vertical rail, optionally punctuated by a 6×6 node aligned
+/// to the row's header line. Unsized vertically so it stretches cleanly across
+/// expanded tool cards and nested thought blocks.
+pub(super) fn timeline_gutter(node: Option<TimelineNode>, theme: &Theme) -> gpui::Div {
+    let rail = div()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(px(CHEVRON_BOX / 2.0 - 0.5))
+        .w(px(1.0))
+        .bg(crate::kit::theme::ink(0.10));
+    let mut gutter = div().w(px(CHEVRON_BOX)).flex_none().relative().child(rail);
+    if let Some(kind) = node {
+        let dot_left = (CHEVRON_BOX - 6.0) / 2.0;
+        let dot = match kind {
+            TimelineNode::Thought => div()
+                .absolute()
+                .top(px(THOUGHT_TOP_PAD + THOUGHT_CARD_HEIGHT / 2.0 - 3.0))
+                .left(px(dot_left))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(theme.bg)
+                .border_1()
+                .border_color(theme.text_faint.opacity(0.75)),
+            TimelineNode::Running => div()
+                .absolute()
+                .top(px((CHIP_HEIGHT - CHIP_CARD_HEIGHT) / 2.0
+                    + CHIP_CARD_HEIGHT / 2.0
+                    - 3.0))
+                .left(px(dot_left))
+                .size(px(6.0))
+                .rounded_full()
+                .bg(theme.text_muted),
+        };
+        gutter = gutter.child(dot);
+    }
+    gutter
+}
+
+/// Left inset of a work run's expanded thought text from the 8px timeline
+/// gutter: matches the thought beat row's text start (ml 6px + px 8px = 14px,
+/// so gutter 8px + 14px = 22px).
+const NESTED_THOUGHT_INSET: f32 = 14.0;
+
+/// Left inset of a nested tool row's vertical rail from the rail/gutter before
+/// it: lands dead center under the caller tool's 16px icon (card inset 10px +
+/// header padding 8px + half the 16px icon box − half the 1px rail = 25.5px),
+/// so a script's calls hang cleanly off the script's glyph at every depth.
+const NESTED_RAIL_INSET: f32 = 25.5;
 
 /// The extra guide rails in front of a chip `depth` levels deep — one per
 /// level, each full row height so consecutive nested chips draw one
@@ -1623,7 +1677,7 @@ pub(super) fn nested_rails(depth: u8) -> impl Iterator<Item = gpui::Div> {
             .ml(px(NESTED_RAIL_INSET))
             .w(px(1.0))
             .flex_none()
-            .bg(crate::kit::theme::ink(0.08))
+            .bg(crate::kit::theme::ink(0.10))
     })
 }
 
@@ -1716,14 +1770,16 @@ pub(super) fn detail_body(
     }
 }
 
-/// The chip's content row: icon + label + parameter, then the status icon
-/// (+ chevron when the chip expands). Shared between the plain chip and the
-/// header of an expandable chip card. `view` is the transcript that keeps a
-/// running spinner turning.
+/// The chip's content row: icon + label + parameter, then optional permission
+/// badge, non-silent status icon, and hover-revealed disclosure chevron. Shared
+/// between the plain row and the header of an expandable tool card. `view` is
+/// the transcript that keeps a running spinner turning.
 fn chip_header_row(
     tool: &ToolItem,
+    badge_id: SharedString,
     thumb: Option<AnyElement>,
     chevron: Option<bool>,
+    hover_group: Option<SharedString>,
     theme: &Theme,
     view: EntityId,
 ) -> gpui::Div {
@@ -1731,10 +1787,52 @@ fn chip_header_row(
     // A call permission control held back did not fail: it reads calm, and
     // its badge says what happened.
     let failed = tool.is_error && !held(tool);
+    let open = chevron.unwrap_or(false);
+    let is_code = cypher_proto::view::tool_param_is_code(&tool.call);
     let tint = if failed {
         theme.danger
     } else {
         theme.text_muted
+    };
+    let icon_color = if failed {
+        theme.danger
+    } else if open {
+        theme.text_muted
+    } else {
+        theme.text_faint
+    };
+    let icon_hover = if failed {
+        theme.danger
+    } else {
+        theme.text_muted
+    };
+    let mut icon_svg = crate::kit::icons::icon(tool_icon_path(&tool.call))
+        .size(px(12.0))
+        .text_color(icon_color);
+    if let Some(grp) = hover_group.clone() {
+        icon_svg = icon_svg.group_hover(grp, move |s| s.text_color(icon_hover));
+    }
+    let param_el = div()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_ellipsis_middle();
+    let param_el = if is_code {
+        param_el
+            .mono(theme)
+            .text_size(px(11.2))
+            .text_color(if failed {
+                theme.danger
+            } else {
+                theme.text.opacity(0.80)
+            })
+    } else {
+        param_el.text_size(px(12.0)).text_color(if failed {
+            theme.danger
+        } else {
+            theme.text.opacity(0.85)
+        })
     };
     div()
         .h(px(CHIP_CARD_HEIGHT))
@@ -1743,23 +1841,17 @@ fn chip_header_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .px(px(8.0))
         .text_size(px(12.0))
         .child(
-            // Bare icon (size-3), centered in the tile's former 18px box so
-            // the chip's text columns stay where they were.
             div()
-                .size(px(18.0))
+                .size(px(16.0))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    crate::kit::icons::icon(tool_icon_path(&tool.call))
-                        .size(px(12.0))
-                        .text_color(theme.text_muted),
-                ),
+                .child(icon_svg),
         )
         .child(
             // A generic tool's name can be long: it may take up to half the
@@ -1775,41 +1867,36 @@ fn chip_header_row(
         .child(
             // Cut in the middle, as iOS's chip does (`truncationMode(.middle)`):
             // a long absolute path keeps its file name (audit A15).
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis_middle()
-                .text_color(if failed {
-                    theme.danger
-                } else {
-                    theme.text.opacity(0.85)
-                })
-                .child(SharedString::from(parameter)),
+            param_el.child(SharedString::from(parameter)),
         )
         // The image the call read or wrote ([`super::images::tool_image`]).
         .children(thumb)
         .children(
             tool.permission
                 .as_ref()
-                .map(|permission| permission_badge(permission, theme)),
+                .map(|permission| permission_badge(permission, badge_id, theme)),
         )
-        .child(tool_status_icon(ToolStatus::of(tool), theme, view))
+        .children(tool_status_icon(ToolStatus::of(tool), theme, view))
         .when_some(chevron, |row, open| {
-            // Output/diff affordance: a bare chevron in the tile's former
-            // 18px box, flipped while the detail body is open.
-            row.child(
-                div()
-                    .size(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.0))
-                    .text_color(theme.text_muted.opacity(0.8))
-                    .child(SharedString::from(if open { "▾" } else { "▸" })),
-            )
+            // Disclosure affordance: hidden at rest when collapsed, revealed on
+            // row hover; stays visible when expanded.
+            let chev = div()
+                .size(px(16.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(10.0))
+                .text_color(theme.text_muted)
+                .child(SharedString::from(if open { "▾" } else { "▸" }));
+            let chev = if open {
+                chev.opacity(0.8)
+            } else if let Some(grp) = hover_group.clone() {
+                chev.opacity(0.0).group_hover(grp, |s| s.opacity(0.8))
+            } else {
+                chev.opacity(0.8)
+            };
+            row.child(chev)
         })
 }
 
@@ -1880,28 +1967,61 @@ pub(super) fn permission_badge_icon(outcome: PermissionOutcome) -> &'static str 
     }
 }
 
-/// A quiet status after the call's text: an icon for what permission control
-/// did, and its words, on no background. Running outside the sandbox is the
-/// one worth noticing, so it takes the warning tint; the rest stay muted.
-fn permission_badge(permission: &ToolPermission, theme: &Theme) -> gpui::Div {
-    let tint = if permission.outcome == PermissionOutcome::Outside {
+fn permission_badge_compact_text(outcome: PermissionOutcome) -> &'static str {
+    match outcome {
+        PermissionOutcome::Outside => "Outside",
+        PermissionOutcome::Blocked => "Blocked",
+        PermissionOutcome::Denied => "Denied",
+        PermissionOutcome::Allowed => "Allowed",
+    }
+}
+
+/// Compact permission pill after the call's parameter: running outside the
+/// sandbox takes a quiet amber pill (`"Outside"`), other outcomes stay muted;
+/// hovering reveals the full semantic text from [`permission_badge_text`].
+fn permission_badge(
+    permission: &ToolPermission,
+    id: SharedString,
+    theme: &Theme,
+) -> gpui::Stateful<gpui::Div> {
+    let is_outside = permission.outcome == PermissionOutcome::Outside;
+    let tint = if is_outside {
         theme.warning
     } else {
         theme.text_muted
     };
+    let bg = if is_outside {
+        theme.warning.opacity(0.10)
+    } else {
+        theme.text.opacity(0.05)
+    };
+    let tip = SharedString::from(permission_badge_text(permission));
     div()
+        .id(id)
         .flex_none()
+        .h(px(18.0))
+        .px(px(if is_outside { 6.0 } else { 5.0 }))
+        .rounded(px(5.0))
+        .bg(bg)
         .flex()
         .items_center()
         .gap(px(4.0))
-        .text_size(px(11.0))
+        .text_size(px(10.5))
+        .when(is_outside, |el| el.font_weight(gpui::FontWeight::MEDIUM))
         .text_color(tint)
         .child(
             crate::kit::icons::icon(permission_badge_icon(permission.outcome))
                 .size(px(11.0))
                 .text_color(tint),
         )
-        .child(SharedString::from(permission_badge_text(permission)))
+        .child(SharedString::from(permission_badge_compact_text(
+            permission.outcome,
+        )))
+        .tooltip(move |_, cx| {
+            cx.new(|_| MessageActionTooltip { text: tip.clone() })
+                .into()
+        })
+        .tooltip_show_delay(Duration::from_millis(300))
 }
 
 /// Where a tool call is in its lifecycle, shown as the chip's status icon.
@@ -1933,60 +2053,99 @@ impl ToolStatus {
     }
 }
 
-/// The chip's status: a check once the call completed, a cross when it
-/// failed, and a rotating arc while it runs (on the pulse clock, leased for
-/// `view` unless a live layer paints it; under reduced motion the arc holds
-/// still). Same 18px slot as the other icons.
-pub(super) fn tool_status_icon(status: ToolStatus, theme: &Theme, view: EntityId) -> AnyElement {
+/// The chip's status indicator: silent (`None`) once a call completed cleanly
+/// so running, failed, held and background-started signals stand out without
+/// visual noise.
+pub(super) fn tool_status_icon(
+    status: ToolStatus,
+    theme: &Theme,
+    view: EntityId,
+) -> Option<AnyElement> {
     let slot = div()
-        .size(px(18.0))
+        .size(px(16.0))
         .flex_none()
         .flex()
         .items_center()
         .justify_center();
     let icon = |path| crate::kit::icons::icon(path).size(px(12.0));
     match status {
-        ToolStatus::Completed => {
-            slot.child(icon(crate::kit::icons::CHECK).text_color(theme.success))
-        }
-        ToolStatus::Failed => slot.child(icon(crate::kit::icons::CROSS).text_color(theme.danger)),
-        ToolStatus::Held => slot.child(icon(crate::kit::icons::CROSS).text_color(theme.text_muted)),
+        ToolStatus::Completed => None,
+        ToolStatus::Failed => Some(
+            slot.child(icon(crate::kit::icons::CROSS).text_color(theme.danger))
+                .into_any_element(),
+        ),
+        ToolStatus::Held => Some(
+            slot.child(icon(crate::kit::icons::CROSS).text_color(theme.text_muted))
+                .into_any_element(),
+        ),
         // Wider than the icon slot: the word, in neutral ink.
-        ToolStatus::Started => div()
-            .flex_none()
-            .h(px(18.0))
-            .flex()
-            .items_center()
-            .text_size(px(11.0))
-            .text_color(theme.text_muted)
-            .child("Started"),
-        ToolStatus::Running => slot.child(crate::kit::loaders::status_arc(
-            theme.text_muted,
-            12.0,
-            view,
-        )),
+        ToolStatus::Started => Some(
+            div()
+                .flex_none()
+                .h(px(16.0))
+                .flex()
+                .items_center()
+                .text_size(px(11.0))
+                .text_color(theme.text_muted)
+                .child("Started")
+                .into_any_element(),
+        ),
+        ToolStatus::Running => Some(
+            slot.child(crate::kit::loaders::status_arc(
+                theme.text_muted,
+                12.0,
+                view,
+            ))
+            .into_any_element(),
+        ),
     }
-    .into_any_element()
 }
 
 /// The header row of an expandable chip card.
 pub(super) fn chip_header(
     tool: &ToolItem,
+    badge_id: SharedString,
     thumb: Option<AnyElement>,
     open: bool,
+    hover_group: SharedString,
     theme: &Theme,
     view: EntityId,
 ) -> gpui::Div {
-    chip_header_row(tool, thumb, Some(open), theme, view)
+    chip_header_row(
+        tool,
+        badge_id,
+        thumb,
+        Some(open),
+        Some(hover_group),
+        theme,
+        view,
+    )
 }
 
-/// A plain (non-expandable) chip: guide rail + frameless card.
+/// A plain (non-expandable) tool row: timeline gutter + transparent compact row
+/// (taking a quiet danger wash only if the call failed).
 pub(super) fn tool_chip(
     tool: &ToolItem,
+    badge_id: SharedString,
     thumb: Option<AnyElement>,
     theme: &Theme,
     view: EntityId,
 ) -> AnyElement {
+    let failed = tool.is_error && !held(tool);
+    let running = ToolStatus::of(tool) == ToolStatus::Running;
+    let card = div()
+        .ml(px(10.0))
+        .h(px(CHIP_CARD_HEIGHT))
+        .min_w_0()
+        .flex_1()
+        .overflow_hidden()
+        .rounded(px(7.0))
+        .when(failed, |el| {
+            el.bg(theme.danger.opacity(TOOL_FAILED_SURFACE_ALPHA))
+        })
+        .child(chip_header_row(
+            tool, badge_id, thumb, None, None, theme, view,
+        ));
     div()
         .h(px(CHIP_HEIGHT))
         .w_full()
@@ -1994,20 +2153,9 @@ pub(super) fn tool_chip(
         .flex()
         .flex_row()
         .items_center()
-        // Guide rail: hairline centered under the header's chevron.
-        .child(guide_rail().h_full())
+        .child(timeline_gutter(running.then_some(TimelineNode::Running), theme).h_full())
         .children(nested_rails(tool.depth).map(|rail| rail.h_full()))
-        .child(
-            div()
-                .ml(px(12.0))
-                .h(px(CHIP_CARD_HEIGHT))
-                .min_w_0()
-                .flex_1()
-                .overflow_hidden()
-                .rounded(px(9.0))
-                .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
-                .child(chip_header_row(tool, thumb, None, theme, view)),
-        )
+        .child(card)
         .into_any_element()
 }
 

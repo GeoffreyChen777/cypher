@@ -117,13 +117,18 @@ pub const GAP_BLOCK: f32 = 8.0;
 /// Transcript column max width (zeron 46rem).
 pub const MAX_CONTENT_WIDTH: f32 = crate::appearance::chat_style::CONTENT_WIDTH;
 /// Tool chip row height / gap — analytic, so fold heights need no measurement.
-/// A row is the guide rail + a 30px chip card centered in it (zeron
-/// tool-chip.tsx: `TOOL_CHIP_HEIGHT = 38`, card `h-[30px]`); rows stack with no
-/// gap so the rail reads continuous.
-pub const CHIP_HEIGHT: f32 = 38.0;
+/// A row is the timeline gutter + a 27px compact tool row centered in it (1px
+/// top/bottom margin); rows stack with no gap so the vertical rail reads
+/// continuous.
+pub const CHIP_HEIGHT: f32 = 29.0;
 pub const CHIP_GAP: f32 = 0.0;
-pub const CHIP_CARD_HEIGHT: f32 = 30.0;
+pub const CHIP_CARD_HEIGHT: f32 = 27.0;
 const CHIPS_TOP_PAD: f32 = 2.0;
+/// Frameless narrative thought row inside a work run: 3px top breathing space +
+/// 26px line + 1px bottom = 30px total so each thought opens a new beat cleanly.
+const THOUGHT_ROW_HEIGHT: f32 = 30.0;
+const THOUGHT_CARD_HEIGHT: f32 = 26.0;
+const THOUGHT_TOP_PAD: f32 = 3.0;
 /// How long a user fold toggle keeps its height tween armed: the RESIZE
 /// spec's 200ms plus margin. Past this the fold renders statically — an armed
 /// tween replays on remount, i.e. on every scroll-back-into-view.

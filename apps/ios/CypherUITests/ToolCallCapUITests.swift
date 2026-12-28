@@ -39,7 +39,7 @@ final class ToolCallCapUITests: XCTestCase {
         // Twelve calls: the last five, the ones the agent just ran.
         var row = overflow(app, reading: "Show 7 earlier tool calls")
         XCTAssertEqual(row.value as? String, "Collapsed")
-        XCTAssertEqual(count(app, "tool-status"), 5)
+        XCTAssertEqual(count(app, "tool-row"), 5)
         XCTAssertTrue(text(app, containing: "cargo test --locked").exists)
         XCTAssertTrue(text(app, containing: "cargo fmt --all --check").exists)
         XCTAssertFalse(text(app, containing: "edge/package.json").exists, "the sixth call is folded")
@@ -50,19 +50,19 @@ final class ToolCallCapUITests: XCTestCase {
         XCTAssertEqual(row.value as? String, "Expanded")
         XCTAssertTrue(text(app, containing: "git log --oneline").exists, "the first call shows")
         XCTAssertTrue(text(app, containing: "edge/package.json").exists)
-        XCTAssertGreaterThan(count(app, "tool-status"), 5)
+        XCTAssertGreaterThan(count(app, "tool-row"), 5)
         capture(app, "group-revealed")
 
         // The same row folds them back.
         row.tap()
         _ = overflow(app, reading: "Show 7 earlier tool calls")
-        XCTAssertEqual(count(app, "tool-status"), 5)
+        XCTAssertEqual(count(app, "tool-row"), 5)
         XCTAssertFalse(text(app, containing: "git log --oneline").exists)
 
         // Closed, the group draws neither.
         group.tap()
         XCTAssertTrue(app.buttons["tool-overflow"].waitForNonExistence(timeout: 5))
-        XCTAssertEqual(count(app, "tool-status"), 0)
+        XCTAssertEqual(count(app, "tool-row"), 0)
     }
 
     func testAWorkRunFoldsItsStartBehindOneRow() {
@@ -75,7 +75,7 @@ final class ToolCallCapUITests: XCTestCase {
         // Nine calls between three thoughts: the last five calls and the
         // thought among them.
         var row = overflow(app, reading: "Show 4 earlier tool calls and 2 thoughts")
-        XCTAssertEqual(count(app, "tool-status"), 5)
+        XCTAssertEqual(count(app, "tool-row"), 5)
         XCTAssertEqual(count(app, "thought-chip"), 1)
         XCTAssertTrue(text(app, containing: "Tag the platforms").exists)
         XCTAssertTrue(text(app, containing: "git push origin main").exists, "the first shown call")
@@ -91,7 +91,7 @@ final class ToolCallCapUITests: XCTestCase {
 
         row.tap()
         _ = overflow(app, reading: "Show 4 earlier tool calls and 2 thoughts")
-        XCTAssertEqual(count(app, "tool-status"), 5)
+        XCTAssertEqual(count(app, "tool-row"), 5)
         XCTAssertEqual(count(app, "thought-chip"), 1)
     }
 }
