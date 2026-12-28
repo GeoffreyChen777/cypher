@@ -1413,112 +1413,76 @@ struct ErrorChipView: View {
     }
 }
 
+/// A frameless inline Q&A row marking a resolved question or permission prompt
+/// (`render.rs` `input_chip`): no outer card, nested pill, type label, or
+/// expand toggle. A quiet leading icon distinguishes permission vs. question,
+/// and every recorded `question · answer` pair renders inline so multi-question
+/// answers read directly with natural wrapping.
 struct InputChipView: View {
     let header: String
     let resolved: Bool
-    /// A permission prompt with no call to file it under: a shield and
-    /// "Permission", never "Question".
+    /// A permission prompt with no call to file it under: a shield instead of
+    /// the question bubble.
     var permission = false
     var answers: [InputAnswerPair] = []
 
-    @State private var open = false
-
-    private var summaryAnswer: String? {
-        guard resolved, let first = answers.first else { return nil }
-        if answers.count > 1 {
-            return "\(first.answer) · +\(answers.count - 1)"
-        }
-        return first.answer
-    }
-
-    private var expandable: Bool {
-        resolved && !answers.isEmpty
-    }
-
     var body: some View {
         // Neutral throughout — resolution never recolors.
-        VStack(alignment: .leading, spacing: 0) {
-            if expandable {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) { open.toggle() }
-                } label: {
-                    headerRow
-                }
-                .buttonStyle(PressWashButtonStyle(cornerRadius: 10))
-                .accessibilityValue(open ? "Expanded" : "Collapsed")
-                .accessibilityIdentifier("input-chip")
-            } else {
-                headerRow
-            }
-            if open, expandable {
-                Rectangle().fill(whiteAlpha(0.06)).frame(height: 1)
-                VStack(alignment: .leading, spacing: 8) {
-                    ForEach(Array(answers.enumerated()), id: \.offset) { _, pair in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(pair.question)
-                                .font(Theme.sans(11.5))
-                                .foregroundStyle(Theme.textMuted)
-                                .fixedSize(horizontal: false, vertical: true)
-                            Text(pair.answer)
-                                .font(Theme.sans(12, weight: .medium))
-                                .foregroundStyle(Theme.text)
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-            }
-        }
-        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha), in: RoundedRectangle(cornerRadius: 10))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var headerRow: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Group {
                 if permission {
-                    LineIconView(.shieldCheck, size: 12, color: Theme.textMuted)
+                    LineIconView(.shieldCheck, size: 12, color: Theme.textFaint)
                 } else {
                     Image(systemName: "bubble.left.and.text.bubble.right")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.textMuted)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textFaint)
                 }
             }
-            .frame(width: 20, height: 20)
-            .background(whiteAlpha(0.09), in: RoundedRectangle(cornerRadius: 6))
-            Text(permission ? "Permission" : "Question")
-                .font(Theme.sans(12, weight: .medium))
-                .foregroundStyle(Theme.textMuted)
-                .fixedSize()
-            Text(resolved ? (header == "Your input" ? "Answered" : header) : "Awaiting your answer…")
-                .font(Theme.sans(12))
-                .foregroundStyle(summaryAnswer != nil ? Theme.text.opacity(0.68) : Theme.text.opacity(0.9))
-                .lineLimit(1)
-                .layoutPriority(-1)
-            Spacer(minLength: 0)
-            if let answer = summaryAnswer {
-                Text(answer)
-                    .font(Theme.sans(11.5, weight: .medium))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                    .padding(.horizontal, 8)
-                    .frame(height: 22)
-                    .background(whiteAlpha(0.065), in: RoundedRectangle(cornerRadius: 6))
+            .frame(width: 16, height: 19)
+            .accessibilityLabel(permission ? "Permission" : "Question")
+
+            VStack(alignment: .leading, spacing: 4) {
+                if resolved, !answers.isEmpty {
+                    ForEach(Array(answers.enumerated()), id: \.offset) { _, pair in
+                        Text(answerLine(pair))
+                            .font(Theme.sans(12.5))
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(resolved ? (header == "Your input" ? "Answered" : header) : "Awaiting your answer…")
+                        .font(Theme.sans(12.5))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            if expandable {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.textFaint.opacity(open ? 0.85 : 0.45))
-                    .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 16, height: 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 3)
+        .accessibilityIdentifier("input-chip")
+    }
+
+    private func answerLine(_ pair: InputAnswerPair) -> AttributedString {
+        var result = AttributedString()
+        if !pair.question.isEmpty {
+            var question = AttributedString(pair.question)
+            question.foregroundColor = Theme.textMuted
+            result += question
+            if !pair.answer.isEmpty {
+                var sep = AttributedString(" · ")
+                sep.foregroundColor = Theme.textFaint
+                result += sep
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 34)
-        .contentShape(Rectangle())
+        if !pair.answer.isEmpty {
+            var answer = AttributedString(pair.answer)
+            answer.foregroundColor = Theme.text
+            answer.font = Theme.sans(12.5, weight: .medium)
+            result += answer
+        }
+        return result
     }
 }
 

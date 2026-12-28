@@ -662,15 +662,7 @@ impl Transcript {
                 permission,
                 answers,
                 ..
-            } => self.render_input_chip(
-                &row.id,
-                header.clone(),
-                *resolved,
-                *permission,
-                answers,
-                theme,
-                cx,
-            ),
+            } => input_chip(header.clone(), *resolved, *permission, answers, theme),
             RowKind::ErrorChip { message } => error_chip(message.clone(), theme),
             RowKind::BotPlan { .. } => self.render_bot_plan(&row.id, &row.kind, theme, cx),
             RowKind::BotDelegate { .. } => self.render_bot_delegate(&row.id, &row.kind, theme, cx),
@@ -1507,207 +1499,112 @@ fn worked_rule(label: SharedString, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A passive frameless chip marking a question or permission prompt the agent
-/// asked — the interactive controls live in the composer: 34px header row,
-/// `rounded-[10px]`, matching the summary capsules' borderless `0.055` fill.
-/// When the user's answer was recorded, it rides cleanly on the right in a
-/// quiet neutral pill; multi-question or long Q&A chips expand in place on
-/// click to show every question and answer in full.
-impl Transcript {
-    #[allow(clippy::too_many_arguments)]
-    fn render_input_chip(
-        &self,
-        row_id: &SharedString,
-        header: SharedString,
-        resolved: bool,
-        permission: bool,
-        answers: &[InputAnswerPair],
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let value: SharedString = if resolved {
-            header.clone()
+/// A frameless inline Q&A row marking a resolved question or permission prompt
+/// the agent asked — no outer card, nested pill, type label, or expand toggle.
+/// A quiet leading icon identifies permission vs. question, and every recorded
+/// `question · answer` pair renders inline so multi-question answers read at a
+/// glance with natural wrapping.
+fn input_chip(
+    header: SharedString,
+    resolved: bool,
+    permission: bool,
+    answers: &[InputAnswerPair],
+    theme: &Theme,
+) -> AnyElement {
+    let lead_icon = div()
+        .flex_none()
+        .w(px(16.0))
+        .h(px(19.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            crate::kit::icons::icon(if permission {
+                crate::kit::icons::SHIELD_CHECK
+            } else {
+                crate::kit::icons::CHAT_ROUND_LINE
+            })
+            .size(px(12.0))
+            .text_color(theme.text_faint),
+        );
+
+    let mut body = div()
+        .min_w_0()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .text_size(px(12.5))
+        .line_height(px(19.0));
+
+    if resolved && !answers.is_empty() {
+        body = body.children(answers.iter().map(|pair| input_qa_line(pair, theme)));
+    } else {
+        let fallback: SharedString = if resolved {
+            header
         } else {
             "Awaiting your answer…".into()
         };
-        let summary_answer: Option<SharedString> = if resolved && !answers.is_empty() {
-            let first = answers[0].answer.as_ref();
-            if answers.len() > 1 {
-                Some(format!("{first} · +{}", answers.len() - 1).into())
-            } else {
-                Some(answers[0].answer.clone())
-            }
-        } else {
-            None
-        };
-        let expandable = resolved && !answers.is_empty();
-        let open = expandable && self.toggle_pins.get(row_id).copied().unwrap_or(false);
-        let group_name: SharedString = format!("{row_id}-input-grp").into();
-        let hover_bg = theme.text.opacity(TIMELINE_ROW_HOVER_ALPHA);
-
-        let mut header_row = div()
-            .h(px(34.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .text_size(px(12.0))
-            .child(
-                div()
-                    .flex_none()
-                    .size(px(20.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        crate::kit::icons::icon(if permission {
-                            crate::kit::icons::SHIELD_CHECK
-                        } else {
-                            crate::kit::icons::CHAT_ROUND_LINE
-                        })
-                        .size(px(12.0))
-                        .text_color(theme.text_muted),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(if permission {
-                        "Permission"
-                    } else {
-                        "Question"
-                    })),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .text_color(if summary_answer.is_some() {
-                        theme.text.opacity(0.68)
-                    } else {
-                        theme.text.opacity(0.9)
-                    })
-                    .child(value),
-            );
-
-        if let Some(answer) = summary_answer {
-            header_row = header_row.child(
-                div()
-                    .flex_none()
-                    .max_w(gpui::relative(0.45))
-                    .h(px(22.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(theme.text.opacity(0.065))
-                    .flex()
-                    .items_center()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child(answer),
-                    ),
-            );
-        }
-
-        if expandable {
-            let chev = div()
-                .size(px(16.0))
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.0))
-                .text_color(theme.text_muted)
-                .child(SharedString::from(if open { "▾" } else { "▸" }));
-            let chev = if open {
-                chev.opacity(0.85)
-            } else {
-                chev.opacity(0.45)
-                    .group_hover(group_name.clone(), |s| s.opacity(0.85))
-            };
-            header_row = header_row.child(chev);
-        }
-
-        let header_el: AnyElement = if expandable {
-            let key = row_id.clone();
+        body = body.child(
             div()
-                .id(SharedString::from(format!("{row_id}-input-hdr")))
-                .group(group_name)
+                .min_w_0()
                 .w_full()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    let next = !this.toggle_pins.get(&key).copied().unwrap_or(false);
-                    this.toggle_pins.insert(key.clone(), next);
-                    this.remeasure_row(&key, cx);
-                }))
-                .child(header_row)
-                .into_any_element()
-        } else {
-            header_row.into_any_element()
-        };
-
-        let mut card = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(px(10.0))
-            .bg(theme.text.opacity(CHIP_SURFACE_BG_ALPHA))
-            .child(header_el);
-
-        if open {
-            card = card
-                .child(
-                    div()
-                        .h(px(DETAIL_SEPARATOR))
-                        .flex_none()
-                        .bg(crate::kit::theme::hairline(0.06)),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(12.0))
-                        .py(px(8.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .children(answers.iter().map(|pair| {
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.text_muted)
-                                        .child(pair.question.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .text_size(px(12.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child(pair.answer.clone()),
-                                )
-                        })),
-                );
-        }
-
-        div().py(px(4.0)).w_full().child(card).into_any_element()
+                .text_color(theme.text_muted)
+                .child(fallback),
+        );
     }
+
+    div()
+        .py(px(4.0))
+        .w_full()
+        .flex()
+        .items_start()
+        .gap(px(8.0))
+        .child(lead_icon)
+        .child(body)
+        .into_any_element()
+}
+
+/// One inline `question · answer` paragraph rendered via [`StyledText`] so the
+/// muted question and medium-weight answer flow and wrap as one continuous line.
+fn input_qa_line(pair: &InputAnswerPair, theme: &Theme) -> AnyElement {
+    let base_font = gpui::font(theme.font_sans.clone());
+    let run = |len: usize, color: gpui::Hsla, weight: gpui::FontWeight| TextRun {
+        len,
+        font: gpui::Font {
+            weight,
+            ..base_font.clone()
+        },
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        font_size: None,
+    };
+
+    let mut full = String::new();
+    let mut runs = Vec::with_capacity(3);
+
+    if !pair.question.is_empty() {
+        full.push_str(pair.question.as_ref());
+        runs.push(run(
+            pair.question.len(),
+            theme.text_muted,
+            gpui::FontWeight::NORMAL,
+        ));
+        if !pair.answer.is_empty() {
+            const SEP: &str = " · ";
+            full.push_str(SEP);
+            runs.push(run(SEP.len(), theme.text_faint, gpui::FontWeight::NORMAL));
+        }
+    }
+    if !pair.answer.is_empty() {
+        full.push_str(pair.answer.as_ref());
+        runs.push(run(pair.answer.len(), theme.text, gpui::FontWeight::MEDIUM));
+    }
+
+    let styled = StyledText::new(full).with_runs(runs);
+    div().min_w_0().w_full().child(styled).into_any_element()
 }
 
 /// The desktop SVG asset path for a catalogue icon id

@@ -61,8 +61,8 @@ pub(super) const SUMMARY_PILL_PX_ICON_ONLY: f32 = 5.0;
 pub(super) const SUMMARY_PILL_BG_ALPHA: f32 = 0.055;
 pub(super) const SUMMARY_PILL_HOVER_BG_ALPHA: f32 = 0.09;
 /// Shared frameless fill alpha for passive transcript history bars
-/// (Question/Permission, Saved to memory) — matches the summary overview
-/// capsules so passive history rows share one quiet surface.
+/// (Saved to memory) — matches the summary overview capsules so passive
+/// history rows share one quiet surface.
 pub(super) const CHIP_SURFACE_BG_ALPHA: f32 = SUMMARY_PILL_BG_ALPHA;
 /// Subtle hover wash on frameless narrative timeline rows (nested thoughts,
 /// expandable tool headers, and overflow toggles).
