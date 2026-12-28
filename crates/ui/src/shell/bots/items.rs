@@ -69,6 +69,52 @@ pub(super) fn trailing(text: String, color: gpui::Hsla) -> gpui::Div {
         .child(SharedString::from(text))
 }
 
+/// Bounded thread-local parse cache for [`panel_markdown`] so sliding
+/// `panel_tween` frames and panel re-renders never re-run `pulldown-cmark` on
+/// unchanged markdown text.
+const PANEL_MARKDOWN_CACHE_CAPACITY: usize = 64;
+
+#[derive(Default)]
+struct PanelMarkdownCache {
+    entries: std::collections::HashMap<String, std::rc::Rc<crate::markdown::parser::BlockTree>>,
+    order: std::collections::VecDeque<String>,
+    #[cfg(test)]
+    parses: usize,
+}
+
+thread_local! {
+    static PANEL_MARKDOWN_CACHE: std::cell::RefCell<PanelMarkdownCache> =
+        std::cell::RefCell::new(PanelMarkdownCache::default());
+}
+
+fn cached_panel_tree(text: &str) -> std::rc::Rc<crate::markdown::parser::BlockTree> {
+    PANEL_MARKDOWN_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(hit) = cache.entries.get(text) {
+            return std::rc::Rc::clone(hit);
+        }
+        #[cfg(test)]
+        {
+            cache.parses += 1;
+        }
+        let tree = std::rc::Rc::new(crate::markdown::parser::parse_full(text));
+        let key = text.to_string();
+        cache.entries.insert(key.clone(), std::rc::Rc::clone(&tree));
+        cache.order.push_back(key);
+        while cache.order.len() > PANEL_MARKDOWN_CACHE_CAPACITY {
+            if let Some(evicted) = cache.order.pop_front() {
+                cache.entries.remove(&evicted);
+            }
+        }
+        tree
+    })
+}
+
+#[cfg(test)]
+pub(in crate::shell) fn panel_markdown_parse_count() -> usize {
+    PANEL_MARKDOWN_CACHE.with(|cache| cache.borrow().parses)
+}
+
 /// Agent-written text in a panel (a request, a note, a result) as markdown
 /// at the panel's reading size: code, emphasis, lists and session links
 /// drawn as the chat draws them. `size` is the body size (the line height
@@ -92,13 +138,8 @@ pub(super) fn panel_markdown(
     compact.text = tone;
     let mut opts = crate::markdown::render::RenderOptions::settled(key.into());
     opts.justify = true;
-    crate::markdown::render::render_tree(
-        &crate::markdown::parser::parse_full(text),
-        &opts,
-        &compact,
-        window,
-        &|_| None,
-    )
+    let tree = cached_panel_tree(text);
+    crate::markdown::render::render_tree(&tree, &opts, &compact, window, &|_| None)
 }
 
 /// Markdown an agent wrote, read as plain text for a panel or a row: a

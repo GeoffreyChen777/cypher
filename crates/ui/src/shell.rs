@@ -1356,6 +1356,10 @@ struct ShellMotion {
     /// Set by [`Shell::eval_tween`] when any tween is mid-flight this frame;
     /// render schedules the next animation frame off it.
     active: std::cell::Cell<bool>,
+    /// Deterministic test clock for tween evaluation so parallel test load
+    /// never turns a 200ms tween into a wall-clock race.
+    #[cfg(test)]
+    clock_override: Option<std::time::Instant>,
 }
 
 /// What the titlebar tracks: fullscreen (the traffic-light inset) and a
@@ -1470,6 +1474,9 @@ pub struct Shell {
     sidebar: SidebarUi,
     /// The sidebar column's content as a cached view (see [`sidebar_pane`]).
     sidebar_pane: Entity<sidebar_pane::SidebarPane>,
+    /// The Botboard right detail panel's content as a cached view (see
+    /// [`bots::BotPanelPane`]).
+    panel_pane: Entity<bots::BotPanelPane>,
     /// Leases the pulse clock for loaders the shell renders itself, so pulses
     /// don't notify the shell (and through it the cached sidebar).
     pulse_ticker: Entity<sidebar_pane::PulseTicker>,
@@ -1636,7 +1643,8 @@ impl Shell {
         // hold a weak handle to it.
         let comment_popup = cx.new(crate::comment_popup::CommentPopup::new);
         let shell = cx.weak_entity();
-        let sidebar_pane = cx.new(|_| sidebar_pane::SidebarPane::new(shell));
+        let sidebar_pane = cx.new(|_| sidebar_pane::SidebarPane::new(shell.clone()));
+        let panel_pane = cx.new(|_| bots::BotPanelPane::new(shell));
         let pulse_ticker = cx.new(|_| sidebar_pane::PulseTicker);
         if main_window {
             crate::prefs::slash_commands::publish_shown(Vec::new(), cx);
@@ -1753,6 +1761,7 @@ impl Shell {
                 time_press: None,
             },
             sidebar_pane,
+            panel_pane,
             pulse_ticker,
             space_boot_applied: false,
             attention,
@@ -1949,6 +1958,7 @@ impl Shell {
         self.settings.sidebar_width = x.clamp(SIDEBAR_MIN, SIDEBAR_MAX);
         self.settings.sidebar_collapsed = false;
         self.motion.sidebar_tween = None; // live drag tracks the pointer directly
+        self.clear_all_horizontal_holds();
         self.schedule_save(cx);
         cx.notify();
     }

@@ -30,20 +30,37 @@ impl Transcript {
         }
     }
 
+    #[cfg(test)]
+    pub fn viewport_size(&self) -> Option<(f32, f32)> {
+        self.viewport_size
+    }
+
+    #[cfg(test)]
+    pub fn viewport_width_updates(&self) -> usize {
+        self.viewport_width_updates
+    }
+
     /// Shell-driven: the tile's chat column size. A layout change or tile
     /// resize moves the viewport under a list anchored for the old size —
     /// the pinned tail could sit off screen (blank until the next commit),
     /// so re-anchor: a pinned list snaps back to its end, a held own-turn
     /// prompt re-sizes its runway.
     pub fn set_viewport_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
-        let changed = self
+        let width_changed = self
             .viewport_size
-            .is_none_or(|(w, h)| (w - width).abs() > 0.5 || (h - height).abs() > 0.5);
-        if !changed {
+            .is_none_or(|(w, _)| (w - width).abs() > 0.5);
+        let height_changed = self
+            .viewport_size
+            .is_none_or(|(_, h)| (h - height).abs() > 0.5);
+        if !width_changed && !height_changed {
             return;
         }
         let first = self.viewport_size.is_none();
         self.viewport_size = Some((width, height));
+        #[cfg(test)]
+        if !first && width_changed {
+            self.viewport_width_updates += 1;
+        }
         if first || self.rows.is_empty() {
             return;
         }

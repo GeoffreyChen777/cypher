@@ -325,6 +325,10 @@ pub struct Transcript {
     /// re-anchors the list ([`Self::set_viewport_size`]). `None` until the
     /// first report.
     viewport_size: Option<(f32, f32)>,
+    /// Number of times `set_viewport_size` applied a width change (after the
+    /// initial report), exposed to tests to verify zero mid-tween reflows.
+    #[cfg(test)]
+    viewport_width_updates: usize,
     /// `(state revision, selected chat)` the rows were last built from —
     /// [`Self::sync`] skips the transcript clone and row rebuild when a
     /// notify changed neither.
@@ -627,6 +631,8 @@ impl Transcript {
             embedded,
             bottom_clearance: 0.0,
             viewport_size: None,
+            #[cfg(test)]
+            viewport_width_updates: 0,
             synced_revision: None,
             synced_roots_revision: None,
             rail_hover: None,
