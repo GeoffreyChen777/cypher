@@ -138,16 +138,29 @@ impl SessionsEngine {
         wanted: &LaunchConfig,
         want_desktop: Option<&DesktopRunConfig>,
     ) -> Result<(), EngineError> {
-        let target = lock(&self.inner.runs).get(chat_id).and_then(|h| {
-            let desktop_changed = want_desktop.is_some_and(|desired| h.desktop_config != *desired);
-            (h.launch != *wanted || desktop_changed).then(|| {
-                (
-                    h.run_id.clone(),
-                    h.interrupt_token.clone(),
-                    h.launch.clone(),
-                )
-            })
-        });
+        let (target, desktop_changed_from) = {
+            let runs = lock(&self.inner.runs);
+            match runs.get(chat_id) {
+                Some(h) => {
+                    let desktop_changed =
+                        want_desktop.is_some_and(|desired| h.desktop_config != *desired);
+                    let prev_mode = desktop_changed.then_some(h.desktop_config.mode);
+                    let target = (h.launch != *wanted || desktop_changed).then(|| {
+                        (
+                            h.run_id.clone(),
+                            h.interrupt_token.clone(),
+                            h.launch.clone(),
+                        )
+                    });
+                    (target, prev_mode)
+                }
+                None => (None, None),
+            }
+        };
+        if let Some(prev_mode) = desktop_changed_from {
+            self.inner.ensure_last_desktop_mode(chat_id, prev_mode);
+            self.inner.notify_desktop_config_changed(chat_id);
+        }
         let Some((run_id, token, launched)) = target else {
             return Ok(());
         };

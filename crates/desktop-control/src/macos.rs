@@ -359,6 +359,20 @@ impl DesktopBackend for NativeDesktopBackend {
         Ok(win)
     }
 
+    fn frontmost_pid(&self) -> DesktopResult<Option<u32>> {
+        let mut pid: u32 = 0;
+        let mut bundle_ptr: *mut c_char = ptr::null_mut();
+        let mut name_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_frontmost_app(&mut pid, &mut bundle_ptr, &mut name_ptr, &mut err_ptr)
+        };
+        let _bundle_id = take_c_string(bundle_ptr);
+        let _app_name = take_c_string(name_ptr);
+        map_status(status, err_ptr, None)?;
+        Ok((pid != 0).then_some(pid))
+    }
+
     fn inspect_ui(
         &self,
         window_id: u32,
@@ -529,7 +543,12 @@ impl DesktopBackend for NativeDesktopBackend {
             serde_json::from_str(&json).map_err(|e| DesktopError::Platform {
                 detail: format!("failed to parse hit_test JSON: {e}"),
             })?;
-        Ok(policy.classify_hit(point, payload.window.as_ref()))
+        let result = if !payload.candidates.is_empty() {
+            policy.classify_hit_candidates(point, &payload.candidates, payload.ax_pid)
+        } else {
+            policy.classify_hit(point, payload.window.as_ref())
+        };
+        Ok(result)
     }
 
     fn perform_action(
@@ -1121,6 +1140,10 @@ struct RawHitTestPayload {
     #[allow(dead_code)]
     hit: bool,
     window: Option<WindowInfo>,
+    #[serde(default)]
+    candidates: Vec<WindowInfo>,
+    #[serde(default)]
+    ax_pid: Option<u32>,
 }
 
 fn button_to_c(button: MouseButton) -> c_int {

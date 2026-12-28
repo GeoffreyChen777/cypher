@@ -27,6 +27,13 @@ pub trait DesktopBackend: Send + Sync {
     /// Focus and raise a window, rejecting self PID and blocked apps.
     fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo>;
 
+    /// Return the process ID of the currently frontmost application (including the host
+    /// Cypher process itself, if frontmost) so the engine can cooperatively refocus an
+    /// approved target window before sending keyboard input.
+    fn frontmost_pid(&self) -> DesktopResult<Option<u32>> {
+        Ok(None)
+    }
+
     /// Inspect a window's bounded Accessibility UI tree and issue ephemeral refs `e1..e150`.
     fn inspect_ui(
         &self,

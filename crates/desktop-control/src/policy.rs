@@ -31,6 +31,63 @@ pub const DEFAULT_BLOCKED_APP_NAMES: &[&str] = &[
     "SecurityAgent",
 ];
 
+/// Known macOS elevated-layer (`layer > 0`) system overlay bundle IDs whose full-screen
+/// or tall backdrop windows (`alpha == 1.0`) pass clicks through to underlying windows
+/// outside their active interactive chrome.
+///
+/// NEVER includes security/auth UI (`com.apple.SecurityAgent`, `com.apple.CoreServicesUIAgent`),
+/// password managers, or normal application windows.
+pub const TRANSPARENT_SYSTEM_OVERLAY_BUNDLE_IDS: &[&str] = &[
+    "com.apple.notificationcenterui",
+    "com.apple.WindowManager",
+    "com.apple.controlcenter",
+    "com.apple.Spotlight",
+    "com.apple.WindowServer",
+    "com.apple.dock",
+    "com.apple.SystemUIServer",
+    "com.apple.wallpaper.agent",
+];
+
+/// Display-name fallback for [`TRANSPARENT_SYSTEM_OVERLAY_BUNDLE_IDS`] when a macOS
+/// system overlay window has no bundle ID (e.g., `Window Server`).
+pub const TRANSPARENT_SYSTEM_OVERLAY_APP_NAMES: &[&str] = &[
+    "Window Server",
+    "WindowServer",
+    "Notification Center",
+    "Notification Centre",
+    "NotificationCenter",
+    "Control Center",
+    "Control Centre",
+    "ControlCenter",
+    "WindowManager",
+    "Spotlight",
+    "Dock",
+    "SystemUIServer",
+];
+
+/// Returns true if `(bundle_id, app_name)` identifies a known macOS click-through system
+/// overlay surface that may sit above normal app windows at `layer > 0`.
+pub fn is_transparent_system_overlay(bundle_id: Option<&str>, app_name: &str) -> bool {
+    if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if TRANSPARENT_SYSTEM_OVERLAY_BUNDLE_IDS
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(bid))
+        {
+            return true;
+        }
+        // When a bundle ID is present and not a known overlay surface, do not match by
+        // display name alone so spoofed or security-sensitive apps cannot match.
+        return false;
+    }
+    let normalized = normalize_app_name(app_name);
+    if normalized.is_empty() {
+        return false;
+    }
+    TRANSPARENT_SYSTEM_OVERLAY_APP_NAMES
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(normalized))
+}
+
 /// Strip whitespace and an optional trailing `.app` suffix for normalized app-name matching.
 pub fn normalize_app_name(app_name: &str) -> &str {
     let trimmed = app_name.trim();
@@ -248,6 +305,53 @@ impl AccessPolicy {
             .collect()
     }
 
+    /// Whether an elevated-layer (`layer > 0`) candidate window at a hit-test point
+    /// should be skipped as a click-through macOS system overlay.
+    ///
+    /// Fail-safe guarantees:
+    /// - NEVER skips windows owned by `self.exclude_pid` or any blocked app (`SecurityAgent`,
+    ///   password managers, etc.);
+    /// - NEVER skips normal windows (`layer <= 0`) or non-overlay apps (`CoreServicesUIAgent`,
+    ///   normal apps);
+    /// - Requires positive macOS Accessibility hit-test confirmation (`ax_pid > 0` and
+    ///   `ax_pid != window.pid`) that the click actually passes through to a different process
+    ///   underneath. When clicking a real notification banner or Control Center control,
+    ///   `ax_pid == window.pid` so the overlay is NOT skipped.
+    pub fn should_skip_transparent_overlay(
+        &self,
+        window: &WindowInfo,
+        ax_pid: Option<u32>,
+    ) -> bool {
+        if self.is_self_pid(window.pid)
+            || self.is_blocked_bundle_id(window.bundle_id.as_deref())
+            || self.is_blocked_app_name(Some(&window.app_name))
+        {
+            return false;
+        }
+        if window.layer <= 0 {
+            return false;
+        }
+        if !is_transparent_system_overlay(window.bundle_id.as_deref(), &window.app_name) {
+            return false;
+        }
+        matches!(ax_pid, Some(pid) if pid > 0 && pid != window.pid)
+    }
+
+    /// Resolve the effective hit-test window from front-to-back overlapping `candidates`
+    /// using optional macOS Accessibility `ax_pid` confirmation to skip click-through
+    /// system overlay surfaces while preserving all self/blocklist/real-banner hits.
+    pub fn classify_hit_candidates(
+        &self,
+        point: Point,
+        candidates: &[WindowInfo],
+        ax_pid: Option<u32>,
+    ) -> HitTestResult {
+        let resolved = candidates
+            .iter()
+            .find(|win| !self.should_skip_transparent_overlay(win, ax_pid));
+        self.classify_hit(point, resolved)
+    }
+
     /// Classify the top-most window at `point` into a [`HitTestResult`].
     pub fn classify_hit(&self, point: Point, top_window: Option<&WindowInfo>) -> HitTestResult {
         match top_window {
@@ -283,5 +387,164 @@ impl AccessPolicy {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::Rect;
+
+    fn win(
+        window_id: u32,
+        pid: u32,
+        app_name: &str,
+        bundle_id: Option<&str>,
+        layer: i32,
+    ) -> WindowInfo {
+        WindowInfo {
+            window_id,
+            pid,
+            app_name: app_name.into(),
+            bundle_id: bundle_id.map(str::to_string),
+            title: String::new(),
+            bounds: Rect::new(0.0, 0.0, 1_920.0, 1_080.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer,
+        }
+    }
+
+    #[test]
+    fn skips_transparent_notification_center_overlay_when_ax_confirms_underlying_app() {
+        let policy = AccessPolicy::with_exclude_pid(9_999);
+        let nc = win(
+            28,
+            500,
+            "Notification Centre",
+            Some("com.apple.notificationcenterui"),
+            25,
+        );
+        let notes = win(101, 800, "Notes", Some("com.apple.Notes"), 0);
+        let pt = Point::new(1_569.0, 432.0);
+
+        // AX reports Notes (800) underneath -> Notification Center overlay is skipped!
+        let hit = policy.classify_hit_candidates(pt, &[nc.clone(), notes.clone()], Some(800));
+        assert!(hit.allowed);
+        assert_eq!(hit.window_id, Some(101));
+        assert_eq!(hit.pid, Some(800));
+        assert_eq!(hit.bundle_id.as_deref(), Some("com.apple.Notes"));
+
+        // Clicking an actual notification banner: AX reports Notification Center (500) -> NOT skipped!
+        let banner_hit =
+            policy.classify_hit_candidates(pt, &[nc.clone(), notes.clone()], Some(500));
+        assert!(banner_hit.allowed);
+        assert_eq!(banner_hit.window_id, Some(28));
+        assert_eq!(
+            banner_hit.bundle_id.as_deref(),
+            Some("com.apple.notificationcenterui")
+        );
+
+        // When Accessibility is unavailable (ax_pid = None or Some(0)) -> fail safe, do NOT skip!
+        let no_ax_hit = policy.classify_hit_candidates(pt, &[nc.clone(), notes.clone()], None);
+        assert_eq!(no_ax_hit.window_id, Some(28));
+        let zero_ax_hit = policy.classify_hit_candidates(pt, &[nc, notes], Some(0));
+        assert_eq!(zero_ax_hit.window_id, Some(28));
+    }
+
+    #[test]
+    fn skips_stacked_system_overlays_including_window_server_without_bundle_id() {
+        let policy = AccessPolicy::with_exclude_pid(9_999);
+        let wm = win(
+            10,
+            410,
+            "WindowManager",
+            Some("com.apple.WindowManager"),
+            100,
+        );
+        let ws = win(11, 411, "Window Server", None, 25);
+        let cc = win(
+            12,
+            412,
+            "Control Center",
+            Some("com.apple.controlcenter"),
+            24,
+        );
+        let spot = win(13, 413, "Spotlight", Some("com.apple.Spotlight"), 23);
+        let safari = win(200, 810, "Safari", Some("com.apple.Safari"), 0);
+        let pt = Point::new(800.0, 400.0);
+
+        let hit = policy.classify_hit_candidates(pt, &[wm, ws, cc, spot, safari], Some(810));
+        assert!(hit.allowed);
+        assert_eq!(hit.window_id, Some(200));
+        assert_eq!(hit.bundle_id.as_deref(), Some("com.apple.Safari"));
+    }
+
+    #[test]
+    fn never_skips_security_agent_core_services_self_pid_or_normal_windows() {
+        let policy = AccessPolicy::with_exclude_pid(4_242);
+        let notes = win(101, 800, "Notes", Some("com.apple.Notes"), 0);
+        let pt = Point::new(500.0, 500.0);
+
+        // SecurityAgent on elevated layer is ALWAYS blocked, never skipped even if ax_pid differs.
+        let sec = win(
+            900,
+            900,
+            "SecurityAgent",
+            Some("com.apple.SecurityAgent"),
+            1000,
+        );
+        let sec_hit = policy.classify_hit_candidates(pt, &[sec, notes.clone()], Some(800));
+        assert!(!sec_hit.allowed);
+        assert_eq!(
+            sec_hit.blocked_reason,
+            Some(BlockedReason::BlockedApp {
+                bundle_id: "com.apple.SecurityAgent".into()
+            })
+        );
+
+        // CoreServicesUIAgent is NEVER skipped.
+        let csui = win(
+            901,
+            901,
+            "CoreServicesUIAgent",
+            Some("com.apple.CoreServicesUIAgent"),
+            100,
+        );
+        let csui_hit = policy.classify_hit_candidates(pt, &[csui, notes.clone()], Some(800));
+        assert_eq!(csui_hit.window_id, Some(901));
+
+        // Self PID on elevated layer (even with spoofed overlay bundle ID) is NEVER skipped.
+        let self_win = win(
+            902,
+            4_242,
+            "Notification Centre",
+            Some("com.apple.notificationcenterui"),
+            25,
+        );
+        let self_hit = policy.classify_hit_candidates(pt, &[self_win, notes.clone()], Some(800));
+        assert!(!self_hit.allowed);
+        assert_eq!(
+            self_hit.blocked_reason,
+            Some(BlockedReason::SelfPid { pid: 4_242 })
+        );
+
+        // Normal layer == 0 window is NEVER skipped even if bundle matches an overlay name.
+        let layer0_nc = win(
+            903,
+            500,
+            "Notification Centre",
+            Some("com.apple.notificationcenterui"),
+            0,
+        );
+        let l0_hit = policy.classify_hit_candidates(pt, &[layer0_nc, notes.clone()], Some(800));
+        assert_eq!(l0_hit.window_id, Some(903));
+
+        // Normal app floating palette at layer > 0 is NEVER skipped.
+        let floating_safari = win(904, 810, "Safari", Some("com.apple.Safari"), 3);
+        let float_hit = policy.classify_hit_candidates(pt, &[floating_safari, notes], Some(800));
+        assert_eq!(float_hit.window_id, Some(904));
     }
 }

@@ -14,9 +14,53 @@ use super::*;
 /// main model popover.
 pub(super) const CU_FOOTER_HEIGHT: f32 = 42.0;
 
-/// Fixed height of the subview's middle rail + search + model list pane so the
-/// in-place subview matches the main popover + footer height (`40 + 43 + 263 + 42 = 388px`).
-const CU_LIST_PANE_HEIGHT: f32 = 263.0;
+/// Total fixed height of the in-place `Computer Use` subview, matching the main
+/// model popover + footer height (`346 + 42 = 388px`; `40 + 43 + 263 + 42`
+/// without the Antigravity hint).
+const CU_SUBVIEW_HEIGHT: f32 = 388.0;
+
+/// Neutral muted helper line shown inside the Scheme A `Computer Use` subview
+/// when a dedicated model's effective harness is `HarnessId::Antigravity`.
+pub(super) const CU_ANTIGRAVITY_HINT_TEXT: &str =
+    "Antigravity reads screenshots via a second step; Pi or Claude models run faster inline.";
+
+/// Resolve the effective sub-runner [`HarnessId`] for an enabled dedicated
+/// Computer Use configuration, mirroring `cypher_engine::computer_use::runner`.
+pub(super) fn effective_dedicated_cu_harness(
+    parent_harness: Option<HarnessId>,
+    cu: &ChatComputerUseConfig,
+) -> Option<HarnessId> {
+    if !cu.enabled {
+        return None;
+    }
+    let model_id = cu.dedicated_model()?;
+    match cu.harness {
+        Some(HarnessId::Pi) => {
+            if cypher_proto::claude_subscription_model(model_id)
+                .is_some_and(|bare| !bare.is_empty())
+            {
+                Some(HarnessId::ClaudeCode)
+            } else {
+                Some(HarnessId::Pi)
+            }
+        }
+        Some(harness) => Some(harness),
+        None => {
+            if cypher_proto::claude_subscription_model(model_id)
+                .is_some_and(|bare| !bare.is_empty())
+            {
+                Some(HarnessId::ClaudeCode)
+            } else if model_id
+                .strip_prefix("antigravity/")
+                .is_some_and(|bare| !bare.is_empty())
+            {
+                Some(HarnessId::Antigravity)
+            } else {
+                Some(parent_harness.unwrap_or(HarnessId::Pi))
+            }
+        }
+    }
+}
 
 impl Pickers {
     /// Whether this chat or new-session canvas is eligible for Scheme A
@@ -138,6 +182,15 @@ impl Pickers {
         Some(computer_use_tooltip(Some(&cu), |id| {
             self.lookup_cu_model_label(id)
         }))
+    }
+
+    /// Whether the Scheme A `Computer Use` subview should display the neutral
+    /// Antigravity speed note (only when an enabled dedicated model's effective
+    /// harness is `HarnessId::Antigravity`).
+    pub(super) fn computer_use_antigravity_hint_visible(&self, cx: &App) -> bool {
+        let cu = self.effective_computer_use(cx);
+        effective_dedicated_cu_harness(self.effective_harness(cx), &cu)
+            == Some(HarnessId::Antigravity)
     }
 
     /// Every harness configured on this local host that can back a dedicated
@@ -817,6 +870,7 @@ impl Pickers {
         let list_pane = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(search_row)
@@ -837,7 +891,11 @@ impl Pickers {
             );
 
         let body = div()
-            .h(px(CU_LIST_PANE_HEIGHT))
+            .id("model-cu-body")
+            .debug_selector(|| "model-cu-body".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_stretch()
@@ -845,18 +903,41 @@ impl Pickers {
             .children(rail)
             .child(list_pane);
 
-        // ── 4. Bottom compact reasoning effort pills: Minimal / Low / Medium
+        // ── 4. Optional neutral helper note for dedicated Antigravity sub-runners
+        let agy_hint = self.computer_use_antigravity_hint_visible(cx).then(|| {
+            div()
+                .id("model-cu-antigravity-hint")
+                .debug_selector(|| "model-cu-antigravity-hint".into())
+                .flex_none()
+                .w_full()
+                .px(px(12.0))
+                .py(px(6.0))
+                .border_t_1()
+                .border_color(crate::kit::theme::hairline(0.08))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(11.0))
+                        .line_height(px(14.5))
+                        .text_color(theme.text_muted)
+                        .child(CU_ANTIGRAVITY_HINT_TEXT),
+                )
+        });
+
+        // ── 5. Bottom compact reasoning effort pills: Minimal / Low / Medium
         let effort_bar = self.cu_effort_bar(dedicated_active, active_effort, &theme, cx);
 
         div()
             .id("model-cu-subview")
             .debug_selector(|| "model-cu-subview".into())
             .w_full()
+            .h(px(CU_SUBVIEW_HEIGHT))
             .flex()
             .flex_col()
             .child(header)
             .child(follow_section)
             .child(body)
+            .children(agy_hint)
             .child(effort_bar)
             .into_any_element()
     }

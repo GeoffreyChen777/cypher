@@ -336,6 +336,13 @@ struct Inner {
     /// Report whether local Computer Use desktop control is active on this host
     /// (`DesktopController::is_active()`; wired by `DesktopController::attach_runtime`).
     desktop_active: Mutex<Option<DesktopActiveHook>>,
+    /// Notify [`crate::DesktopController`] when a chat's Computer Use configuration
+    /// changes so any parked warm `desktop_run` sub-runner is evicted immediately.
+    desktop_config_changed: Mutex<Option<DesktopConfigChangedHook>>,
+    /// Last `DesktopControlMode` observed on a dispatched turn per chat so switching
+    /// between `Direct`, `DelegatedRun`, and `Off` mid-conversation injects a one-shot
+    /// `<system-reminder>` on the next user prompt.
+    last_desktop_mode: Mutex<HashMap<String, cypher_harness::DesktopControlMode>>,
     /// Temporary Side Chat ids: in-memory status + harness-session
     /// continuity ONLY. Everything that would make a chat observable or durable
     /// — the public `sessions_tx` watch, workspace session rows, the run
@@ -589,6 +596,39 @@ pub(crate) type DesktopReleaseHook =
 /// Computer Use active-eligibility hook queried when building `RunHostContext`.
 pub(crate) type DesktopActiveHook = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Computer Use config-change hook fired when a chat's desktop config changes.
+pub(crate) type DesktopConfigChangedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Build a concise one-shot `<system-reminder>` explaining the active tool set when an
+/// existing chat switches Computer Use mode between `Direct`, `DelegatedRun`, and `Off`.
+pub(crate) fn desktop_mode_switch_reminder(
+    from: cypher_harness::DesktopControlMode,
+    to: cypher_harness::DesktopControlMode,
+) -> Option<&'static str> {
+    use cypher_harness::DesktopControlMode as M;
+    if from == to {
+        return None;
+    }
+    match (from, to) {
+        (M::Direct, M::DelegatedRun) => Some(
+            "<system-reminder>\nComputer Use mode changed to delegated mode: direct desktop_windows/desktop_inspect_ui/desktop_screenshot/desktop_act tools are no longer available in this session. Use desktop_run(...) for all desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::Off, M::DelegatedRun) => Some(
+            "<system-reminder>\nComputer Use is now enabled in delegated mode for this session: use desktop_run(...) for local macOS desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::DelegatedRun, M::Direct) => Some(
+            "<system-reminder>\nComputer Use mode changed to direct mode: desktop_run is no longer available in this session. Use desktop_windows, desktop_inspect_ui, desktop_screenshot, and desktop_act directly for desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::Off, M::Direct) => Some(
+            "<system-reminder>\nComputer Use is now enabled in direct mode for this session: use desktop_windows, desktop_inspect_ui, desktop_screenshot, and desktop_act for local macOS desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::Direct | M::DelegatedRun, M::Off) => Some(
+            "<system-reminder>\nComputer Use is now turned off for this session: desktop GUI tools (desktop_run, desktop_windows, desktop_inspect_ui, desktop_screenshot, desktop_act) are no longer available.\n</system-reminder>",
+        ),
+        _ => None,
+    }
+}
+
 /// The input bridge a run asks its questions through.
 type InputBridge =
     Box<dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync>;
@@ -647,6 +687,8 @@ impl SessionsEngine {
             unattended_listeners: Mutex::new(Vec::new()),
             desktop_release: Mutex::new(None),
             desktop_active: Mutex::new(None),
+            desktop_config_changed: Mutex::new(None),
+            last_desktop_mode: Mutex::new(HashMap::new()),
             ephemeral: Mutex::new(HashSet::new()),
             ephemeral_tx: Mutex::new(HashMap::new()),
             plugin_epoch: AtomicU64::new(0),
@@ -979,6 +1021,16 @@ impl SessionsEngine {
     /// Clear the Computer Use active-eligibility hook on shutdown.
     pub(crate) fn clear_desktop_active_hook(&self) {
         *lock(&self.inner.desktop_active) = None;
+    }
+
+    /// Wire the Computer Use config-change hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_config_changed_hook(&self, hook: DesktopConfigChangedHook) {
+        *lock(&self.inner.desktop_config_changed) = Some(hook);
+    }
+
+    /// Clear the Computer Use config-change hook on shutdown.
+    pub(crate) fn clear_desktop_config_changed_hook(&self) {
+        *lock(&self.inner.desktop_config_changed) = None;
     }
 
     /// Resolved Computer Use wiring mode and dedicated sub-runner config for
@@ -1612,9 +1664,6 @@ impl SessionsEngine {
         // Visible prompt = the doc/user entry truth; the harness gets the
         // augmented effective prompt when `agent_prompt` is present.
         let visible_prompt = request.prompt.clone();
-        let effective = agent_prompt
-            .clone()
-            .unwrap_or_else(|| visible_prompt.clone());
         // Every dispatched prompt is a turn — routed steer or fresh run alike.
         self.note_turn_start(chat_id, &request.cwd);
         // The chat's permission level is its launch config's (the row's, or
@@ -1635,6 +1684,24 @@ impl SessionsEngine {
             Some(&want_desktop),
         )
         .await?;
+        let effective_desktop_mode = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| h.desktop_config.mode)
+            .unwrap_or(want_desktop.mode);
+        if !is_command
+            && let Some(reminder) = self
+                .inner
+                .take_desktop_mode_switch_reminder(chat_id, effective_desktop_mode)
+        {
+            let base = agent_prompt
+                .as_deref()
+                .unwrap_or(&request.prompt)
+                .to_owned();
+            agent_prompt = Some(format!("{reminder}\n\n{base}"));
+        }
+        let effective = agent_prompt
+            .clone()
+            .unwrap_or_else(|| visible_prompt.clone());
         let routed = {
             let mut runs = lock(&self.inner.runs);
             runs.get_mut(chat_id).map(|h| {
@@ -2235,6 +2302,38 @@ impl Inner {
     fn is_desktop_active(&self) -> bool {
         let hook = lock(&self.desktop_active).clone();
         hook.is_some_and(|check| check())
+    }
+
+    /// Notify [`crate::DesktopController`] that `chat_id`'s desktop configuration changed
+    /// so any parked warm sub-runner is evicted immediately.
+    pub(super) fn notify_desktop_config_changed(&self, chat_id: &str) {
+        let hook = lock(&self.desktop_config_changed).clone();
+        if let Some(hook) = hook {
+            hook(chat_id);
+        }
+    }
+
+    /// Record `mode` as the last known desktop mode for `chat_id` if none is recorded yet.
+    pub(super) fn ensure_last_desktop_mode(
+        &self,
+        chat_id: &str,
+        mode: cypher_harness::DesktopControlMode,
+    ) {
+        lock(&self.last_desktop_mode)
+            .entry(chat_id.to_string())
+            .or_insert(mode);
+    }
+
+    /// Update `chat_id`'s last observed `DesktopControlMode` and return a one-shot
+    /// `<system-reminder>` when the mode changed from a previously observed turn.
+    fn take_desktop_mode_switch_reminder(
+        &self,
+        chat_id: &str,
+        next_mode: cypher_harness::DesktopControlMode,
+    ) -> Option<&'static str> {
+        let mut modes = lock(&self.last_desktop_mode);
+        let prev = modes.insert(chat_id.to_string(), next_mode)?;
+        desktop_mode_switch_reminder(prev, next_mode)
     }
 
     /// The recycle epoch a run on `harness` watches: every recycle, plus the

@@ -404,7 +404,8 @@ test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards 
   assert.deepEqual(Object.keys(runDesc.parameters.properties).sort(), ["app", "goal", "maxSteps"]);
   assert.deepEqual(runDesc.parameters.required, ["goal"]);
   assert.equal(runDesc.parameters.properties.maxSteps.minimum, 1);
-  assert.equal(runDesc.parameters.properties.maxSteps.maximum, 30);
+  assert.equal(runDesc.parameters.properties.maxSteps.maximum, 40);
+  assert.match(runDesc.parameters.properties.maxSteps.description, /default 25, max 40/);
   assert.match(DESKTOP_RUN_PROMPT, /desktop_run/);
   assert.match(DESKTOP_RUN_PROMPT, /Esc/);
 

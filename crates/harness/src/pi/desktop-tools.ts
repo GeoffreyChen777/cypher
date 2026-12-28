@@ -22,7 +22,7 @@ const CALL_TIMEOUT_MS = 11 * 60_000;
 const SESSION_CONTEXT_SYMBOL = Symbol.for("cypher.pi.sessionContext.v1");
 
 export const DESKTOP_RUN_PROMPT = `<computer_use>
-Local macOS desktop control is available via the dedicated \`desktop_run\` tool (\`goal\`, optional \`app\`, optional \`maxSteps\`).
+Local macOS desktop control is available via the dedicated \`desktop_run\` tool (\`goal\`, optional \`app\`, optional \`maxSteps\` default 25, max 40).
 - Delegate GUI or macOS app tasks to \`desktop_run\` with a clear, self-contained \`goal\` (and \`app\` when targeting a specific application) instead of running sandboxed \`bash open -a\` or asking the user to click manually.
 - \`desktop_run\` runs a dedicated fast desktop actor that shares this session's desktop lock, per-session app/display approvals (prompted directly to the user), and physical \`Esc\` abort, and returns a concise factual summary plus the final local screenshot.
 - Cypher and sensitive credential/auth apps are blocked, mutating desktop actions are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
@@ -595,8 +595,8 @@ const RUN_TOOLS = [
       maxSteps: Type.Optional(
         Type.Integer({
           minimum: 1,
-          maximum: 30,
-          description: "Maximum desktop tool steps allowed for the sub-runner (default 12, max 30)",
+          maximum: 40,
+          description: "Maximum desktop tool steps allowed for the sub-runner (default 25, max 40)",
         }),
       ),
     }),

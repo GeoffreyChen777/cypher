@@ -50,6 +50,10 @@ impl DesktopBackend for UnsupportedDesktopBackend {
         Err(unsupported())
     }
 
+    fn frontmost_pid(&self) -> DesktopResult<Option<u32>> {
+        Err(unsupported())
+    }
+
     fn inspect_ui(
         &self,
         _window_id: u32,

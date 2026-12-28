@@ -2147,3 +2147,268 @@ fn computer_use_outer_model_chip_indicator_tooltip_and_narrow_pane(cx: &mut gpui
         assert_eq!(p.computer_use_tooltip(cx), None);
     });
 }
+
+#[test]
+fn computer_use_effective_dedicated_harness_resolves_antigravity_pi_claude_and_follow_chat() {
+    use super::computer_use::effective_dedicated_cu_harness;
+
+    // Follow-chat (no dedicated model) -> None even when parent chat uses Antigravity.
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::Antigravity),
+            &ChatComputerUseConfig::follow_chat()
+        ),
+        None
+    );
+
+    // Disabled config -> None even if a dedicated Antigravity model is preserved.
+    let mut disabled_agy =
+        ChatComputerUseConfig::dedicated(Some(HarnessId::Antigravity), "gemini-4-flash", None);
+    disabled_agy.enabled = false;
+    assert_eq!(
+        effective_dedicated_cu_harness(Some(HarnessId::Pi), &disabled_agy),
+        None
+    );
+
+    // Explicit Antigravity, `antigravity/` prefix, and inherited Antigravity parent.
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::Pi),
+            &ChatComputerUseConfig::dedicated(Some(HarnessId::Antigravity), "gemini-4-flash", None)
+        ),
+        Some(HarnessId::Antigravity)
+    );
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::ClaudeCode),
+            &ChatComputerUseConfig::dedicated(None, "antigravity/gemini-4-flash", None)
+        ),
+        Some(HarnessId::Antigravity)
+    );
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::Antigravity),
+            &ChatComputerUseConfig::dedicated(None, "gemini-4-flash", None)
+        ),
+        Some(HarnessId::Antigravity)
+    );
+
+    // Dedicated Pi & Claude (explicit or `claude-bridge/`).
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::Antigravity),
+            &ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                None
+            )
+        ),
+        Some(HarnessId::Pi)
+    );
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::Antigravity),
+            &ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "claude-bridge/claude-haiku-5-5",
+                None
+            )
+        ),
+        Some(HarnessId::ClaudeCode)
+    );
+    assert_eq!(
+        effective_dedicated_cu_harness(
+            Some(HarnessId::Pi),
+            &ChatComputerUseConfig::dedicated(
+                Some(HarnessId::ClaudeCode),
+                "claude-haiku-5-5",
+                None
+            )
+        ),
+        Some(HarnessId::ClaudeCode)
+    );
+}
+
+#[gpui::test]
+fn computer_use_subview_antigravity_hint_visibility_and_360x388_layout_bounds(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            // Parent chat is on Antigravity to confirm Follow-chat mode still hides the
+            // dedicated-model Antigravity hint.
+            s.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "chat-cu-agy-hint", "deviceId": "local-mac", "archived": false,
+                    "createdAt": chrono::Utc::now(), "runtime": "antigravity",
+                    "config": {
+                        "harness": "antigravity", "model": "gemini-4-neon",
+                        "reasoning": "high", "sandbox": "workspace-write",
+                    },
+                }))
+                .unwrap(),
+            );
+            s.selected_chat = Some("chat-cu-agy-hint".into());
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            seed_cu_catalog(&mut p, cx);
+            p
+        });
+        (state, pickers)
+    });
+
+    let window = cx.open_window(gpui::size(px(800.0), px(640.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 560.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // Open model popover -> drill into Computer Use subview.
+    let model_btn = visual.debug_bounds("picker-model").expect("model chip");
+    visual.simulate_click(model_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    let drill = visual
+        .debug_bounds("model-cu-footer-open")
+        .expect("footer open");
+    visual.simulate_click(drill.center(), Default::default());
+    redraw_visual(&mut visual);
+
+    // 1. Follow-chat mode (even on an Antigravity parent chat): hint must NOT render.
+    let subview_follow = visual
+        .debug_bounds("model-cu-subview")
+        .expect("subview bounds");
+    assert!(
+        visual.debug_bounds("model-cu-antigravity-hint").is_none(),
+        "Follow-chat mode must not show dedicated Antigravity hint"
+    );
+    assert!(
+        subview_follow.size.width >= px(356.0)
+            && subview_follow.size.width <= px(360.0)
+            && (subview_follow.size.height - px(388.0)).abs() <= px(1.0),
+        "subview must fit inside 360x388px popover in Follow-chat mode: {:?}",
+        subview_follow.size
+    );
+
+    // 2. Dedicated Pi model (`openai-codex/gpt-6.1-terra`): hint must NOT render.
+    let openai_tab = visual
+        .debug_bounds("cu-provider-tab-openai-codex")
+        .expect("openai-codex tab");
+    visual.simulate_click(openai_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let terra_row = visual.debug_bounds("cu-model-row-0").expect("Terra row");
+    visual.simulate_click(terra_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-antigravity-hint").is_none(),
+        "dedicated Pi model must not show Antigravity hint"
+    );
+
+    // 3. Dedicated Claude model (`claude-bridge/claude-haiku-5-5`): hint must NOT render.
+    let claude_tab = visual
+        .debug_bounds("cu-provider-tab-claude-bridge")
+        .expect("claude-bridge tab");
+    visual.simulate_click(claude_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let claude_row = visual.debug_bounds("cu-model-row-0").expect("Claude row");
+    visual.simulate_click(claude_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-antigravity-hint").is_none(),
+        "dedicated Claude model must not show Antigravity hint"
+    );
+
+    // 4. Dedicated Antigravity model (`gemini-4-flash`): hint renders cleanly inside 360x388px.
+    let agy_tab = visual
+        .debug_bounds("cu-provider-tab-antigravity")
+        .expect("antigravity tab");
+    visual.simulate_click(agy_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let flash_row = visual.debug_bounds("cu-model-row-0").expect("Flash row");
+    visual.simulate_click(flash_row.center(), Default::default());
+    redraw_visual(&mut visual);
+
+    let subview = visual
+        .debug_bounds("model-cu-subview")
+        .expect("subview bounds with hint");
+    let body = visual
+        .debug_bounds("model-cu-body")
+        .expect("body bounds with hint");
+    let hint = visual
+        .debug_bounds("model-cu-antigravity-hint")
+        .expect("dedicated Antigravity hint must be visible");
+    let effort = visual
+        .debug_bounds("model-cu-effort-bar")
+        .expect("effort bar bounds with hint");
+
+    assert!(
+        (subview.size.width - subview_follow.size.width).abs() <= px(0.5)
+            && subview.size.width <= px(360.0)
+            && (subview.size.height - px(388.0)).abs() <= px(1.0),
+        "subview with Antigravity hint must stay within 360x388px without overflow or size jump: {:?}",
+        subview.size
+    );
+    assert!(
+        hint.size.height > px(14.0),
+        "Antigravity hint must have positive height: {:?}",
+        hint.size
+    );
+    assert!(
+        hint.left() >= subview.left() - px(0.5)
+            && hint.right() <= subview.right() + px(0.5)
+            && hint.top() >= body.bottom() - px(0.5)
+            && hint.bottom() <= effort.top() + px(0.5),
+        "hint ({hint:?}) must sit cleanly between body ({body:?}) and effort bar ({effort:?}) inside subview ({subview:?})"
+    );
+    assert!(
+        effort.bottom() <= subview.bottom() + px(0.5) && effort.size.height >= px(41.0),
+        "effort bar ({effort:?}) must remain unclipped inside subview ({subview:?})"
+    );
+    assert!(
+        body.size.height >= px(180.0),
+        "model list body ({body:?}) must keep generous scrollable height above hint"
+    );
+    assert_eq!(
+        super::computer_use::CU_ANTIGRAVITY_HINT_TEXT,
+        "Antigravity reads screenshots via a second step; Pi or Claude models run faster inline."
+    );
+
+    // 5. Toggling session Computer Use off hides the hint; toggling back on restores it.
+    let sub_toggle = visual
+        .debug_bounds("model-cu-subview-toggle")
+        .expect("subview toggle");
+    visual.simulate_click(sub_toggle.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-antigravity-hint").is_none(),
+        "hint must hide when session Computer Use is toggled off"
+    );
+    visual.simulate_click(sub_toggle.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-antigravity-hint").is_some(),
+        "hint must reappear when session Computer Use is re-enabled with dedicated Antigravity"
+    );
+
+    // 6. Returning to Follow chat model hides the hint again.
+    let follow_row = visual
+        .debug_bounds("model-cu-follow-chat")
+        .expect("follow chat row");
+    visual.simulate_click(follow_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-cu-antigravity-hint").is_none(),
+        "hint must hide after switching back to Follow chat model"
+    );
+    let _ = state;
+}

@@ -20,6 +20,8 @@
  *   execution, as on Claude. Owner MCP tools (`mcp_<server>_<tool>`) go through Pi's tool gate
  *   under their Claude name (`mcp__<server>__<tool>`), so settings name them once for both.
  */
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ClaudePolicy } from "../claude-driver/claude-host.ts";
 import type { ClaudeHostInit } from "../claude-driver/claude-host.ts";
 import type { ToolPermission } from "../claude-driver/mapper.ts";
@@ -220,6 +222,56 @@ export type HookOptions = {
 
 const first = (input: Input, keys: string[]): unknown => keys.map((key) => input[key]).find((value) => value !== undefined && value !== "");
 
+const DESKTOP_STEP_MEDIA_READ_TOOLS = new Set(["read_file", "view_file"]);
+
+/**
+ * Canonicalize an absolute path via `realpathSync` on the target or nearest existing ancestor,
+ * rejecting empty strings, NUL bytes, relative paths, explicit `..` traversal segments, and
+ * dangling symlinks.
+ */
+function canonicalizeSafeAbsolutePath(target: string): string | undefined {
+  if (typeof target !== "string" || !target || target.includes("\0") || !isAbsolute(target)) return undefined;
+  if (target.split(/[\\/]/).includes("..")) return undefined;
+  const normalized = resolve(target);
+  const tail: string[] = [];
+  let cur = normalized;
+  while (true) {
+    try {
+      const real = realpathSync(cur);
+      return tail.length ? join(real, ...tail.reverse()) : real;
+    } catch (err: any) {
+      if (err?.code !== "ENOENT" && err?.code !== "ENOTDIR") return undefined;
+      // Reject dangling symlinks rather than falling through to their parent directory.
+      try {
+        if (lstatSync(cur).isSymbolicLink()) return undefined;
+      } catch {
+        // Not a symlink; keep walking up to nearest existing parent.
+      }
+      const parent = dirname(cur);
+      if (parent === cur) return undefined;
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/**
+ * True ONLY when `rawPath` canonicalizes strictly inside `<canonicalArtifactDir>/.system_generated/steps/`.
+ * Used exclusively to let a desktop-locked Antigravity sub-runner (`DesktopSubRunner`) read the
+ * screenshots / truncated tool outputs `agy` itself wrote from Cypher's MCP tool results.
+ */
+export function isDesktopStepMediaPath(rawPath: string, artifactDir: string): boolean {
+  const canonArtifact = canonicalizeSafeAbsolutePath(artifactDir);
+  if (!canonArtifact) return false;
+  const expectedStepsDir = join(canonArtifact, ".system_generated", "steps");
+  const canonStepsDir = canonicalizeSafeAbsolutePath(join(artifactDir, ".system_generated", "steps"));
+  if (!canonStepsDir || canonStepsDir !== expectedStepsDir) return false;
+  const canonTarget = canonicalizeSafeAbsolutePath(rawPath);
+  if (!canonTarget) return false;
+  const rel = relative(expectedStepsDir, canonTarget);
+  return Boolean(rel && rel !== "." && !rel.startsWith("..") && !isAbsolute(rel) && canonTarget.startsWith(`${expectedStepsDir}${sep}`));
+}
+
 export interface AgyHostInit extends ClaudeHostInit {
   /** The current conversation's artifact folder (agy's own scratch; generate_image writes there). */
   artifactDir?: () => string | undefined;
@@ -315,6 +367,7 @@ export class AgyPolicy extends ClaudePolicy {
     // as Pi's `--tools` gives it nothing else: denied with the tools it does have.
     const only = this.init.only;
     if (only && !agyProfileAllows(name, only, this.init.servers ?? [])) {
+      if (this.allowsDesktopStepMediaRead(name, input, only)) return { ok: true };
       const reason = outsideProfileReason(name, agyProfileTools(only, this.init.cypherTools?.() ?? []), this.init.agent);
       return { ok: false, reason, permission: { outcome: "denied", scope: "rule" } };
     }
@@ -363,6 +416,24 @@ export class AgyPolicy extends ClaudePolicy {
         return this.tool(`mcp__${server}__${name}`, input, host);
       }
     }
+  }
+
+  /**
+   * Narrow exception for desktop-locked runs (`DesktopSubRunner`): `agy` writes MCP image results
+   * and truncated tool outputs to `<artifactDir>/.system_generated/steps/<N>/...` and inspects them
+   * with `read_file` / `view_file`. Allow read-only inspection strictly inside this conversation's
+   * own `.system_generated/steps/` directory without opening an approval card.
+   */
+  private allowsDesktopStepMediaRead(name: string, input: Input, only: readonly string[]): boolean {
+    if (!DESKTOP_STEP_MEDIA_READ_TOOLS.has(name)) return false;
+    if (!only.some((tool) => tool.startsWith("desktop_"))) return false;
+    const row = AGY_POLICY_TOOLS[name];
+    if (!row || row.as !== "files" || row.capability !== "read") return false;
+    const artifactDir = this.init.artifactDir?.();
+    if (typeof artifactDir !== "string" || !artifactDir) return false;
+    const rawPath = first(input, row.path);
+    if (typeof rawPath !== "string" || !rawPath) return false;
+    return isDesktopStepMediaPath(rawPath, artifactDir);
   }
 
   /**

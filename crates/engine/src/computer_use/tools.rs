@@ -36,9 +36,9 @@ pub(crate) const OPEN_APP_POLL_INTERVAL_MS: u64 = 100;
 /// Default JPEG quality for automatic post-action screenshots in `desktop_act`.
 pub(crate) const POST_ACTION_JPEG_QUALITY: f32 = 0.75;
 /// Default maximum desktop tool steps for a delegated `desktop_run` sub-run.
-pub(crate) const DEFAULT_DESKTOP_RUN_MAX_STEPS: u32 = 12;
+pub(crate) const DEFAULT_DESKTOP_RUN_MAX_STEPS: u32 = 25;
 /// Upper bound on `desktop_run` `maxSteps`.
-pub(crate) const MAX_DESKTOP_RUN_MAX_STEPS: u32 = 30;
+pub(crate) const MAX_DESKTOP_RUN_MAX_STEPS: u32 = 40;
 
 /// Parsed arguments for Mode B's delegated `desktop_run` tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -871,18 +871,19 @@ mod run_args_tests {
         assert_eq!(parsed.goal, "Open Safari and check title");
         assert_eq!(parsed.app, None);
         assert_eq!(parsed.max_steps, DEFAULT_DESKTOP_RUN_MAX_STEPS);
+        assert_eq!(parsed.max_steps, 25);
 
         let full = parse_run_args(serde_json::json!({
             "goal": "Create a note",
             "app": "Notes",
-            "maxSteps": 30
+            "maxSteps": 40
         }))
         .expect("valid full args");
         assert_eq!(full.app.as_deref(), Some("Notes"));
-        assert_eq!(full.max_steps, 30);
+        assert_eq!(full.max_steps, 40);
 
         assert!(parse_run_args(serde_json::json!({ "goal": "   " })).is_err());
         assert!(parse_run_args(serde_json::json!({ "goal": "x", "maxSteps": 0 })).is_err());
-        assert!(parse_run_args(serde_json::json!({ "goal": "x", "maxSteps": 31 })).is_err());
+        assert!(parse_run_args(serde_json::json!({ "goal": "x", "maxSteps": 41 })).is_err());
     }
 }

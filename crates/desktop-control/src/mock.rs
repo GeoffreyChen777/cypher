@@ -142,6 +142,8 @@ struct MockState {
     next_esc_id: u64,
     injected_errors: VecDeque<DesktopError>,
     action_hook: Option<ActionHook>,
+    ax_hit_pid: Option<u32>,
+    focus_fails: bool,
 }
 
 impl Default for MockState {
@@ -181,6 +183,8 @@ impl Default for MockState {
             next_esc_id: 1,
             injected_errors: VecDeque::new(),
             action_hook: None,
+            ax_hit_pid: None,
+            focus_fails: false,
         }
     }
 }
@@ -251,6 +255,17 @@ impl MockDesktopBackend {
     /// (useful for simulating a mid-batch physical `Esc` keypress).
     pub fn set_action_hook(&self, hook: Option<ActionHook>) {
         self.lock().action_hook = hook;
+    }
+
+    /// Configure the simulated macOS Accessibility hit-test PID returned by
+    /// `AXUIElementCopyElementAtPosition` during `hit_test`.
+    pub fn set_ax_hit_pid(&self, pid: Option<u32>) {
+        self.lock().ax_hit_pid = pid;
+    }
+
+    /// Simulate `focus_window` failing to move frontmost activation to the target window.
+    pub fn set_focus_fails(&self, fails: bool) {
+        self.lock().focus_fails = fails;
     }
 
     /// Simulate a physical `Esc` keypress on the active monitor.
@@ -438,6 +453,12 @@ impl DesktopBackend for MockDesktopBackend {
             })?;
         policy.check_window(&guard.windows[pos])?;
 
+        if guard.focus_fails {
+            let mut win = guard.windows[pos].clone();
+            win.is_focused = false;
+            return Ok(win);
+        }
+
         // Move window to front of Z-order and mark focused.
         let mut win = guard.windows.remove(pos);
         for other in &mut guard.windows {
@@ -451,6 +472,15 @@ impl DesktopBackend for MockDesktopBackend {
             guard.ref_table.invalidate();
         }
         Ok(win)
+    }
+
+    fn frontmost_pid(&self) -> DesktopResult<Option<u32>> {
+        Ok(self
+            .lock()
+            .windows
+            .iter()
+            .find(|w| w.is_focused)
+            .map(|w| w.pid))
     }
 
     fn inspect_ui(
@@ -613,11 +643,16 @@ impl DesktopBackend for MockDesktopBackend {
             });
         }
         let guard = self.lock();
-        let top_window = guard
-            .windows
-            .iter()
-            .find(|w| w.is_on_screen && w.layer >= 0 && w.bounds.contains_point(point));
-        Ok(policy.classify_hit(point, top_window))
+        let mut candidates = Vec::new();
+        for w in &guard.windows {
+            if w.is_on_screen && w.layer >= 0 && w.bounds.contains_point(point) {
+                candidates.push(w.clone());
+                if w.layer == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(policy.classify_hit_candidates(point, &candidates, guard.ax_hit_pid))
     }
 
     fn perform_action(

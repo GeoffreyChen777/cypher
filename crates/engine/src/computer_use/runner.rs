@@ -21,14 +21,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cypher_harness::{
-    DEFAULT_DESKTOP_IMAGE_WINDOW, DesktopControlMode, DesktopSubRunnerEnv, RunControls,
-    RunHostContext, RunProfile,
+    DEFAULT_DESKTOP_IMAGE_WINDOW, DesktopControlMode, DesktopSubRunnerEnv, HarnessError,
+    RunControls, RunHostContext, RunProfile, SteerMessage,
 };
 use cypher_proto::{
     AgentEvent, ChatComputerUseConfig, DesktopToolImage, DesktopToolReply, DoneStatus, HarnessId,
     ReasoningLevel, RunRequest, SandboxLevel,
 };
-use futures::StreamExt;
+use futures::stream::BoxStream;
+use futures::{FutureExt, StreamExt};
 use serde_json::Value;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken as AsyncCancellationToken;
@@ -38,17 +39,92 @@ use crate::util::{lock, new_id};
 use super::controller::{DesktopController, DesktopInner, DesktopToolError};
 use super::tools::DesktopRunArgs;
 
+/// Default inactivity window before a parked warm `desktop_run` sub-runner process is torn down.
+pub const DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Tight system prompt for the dedicated ephemeral `desktop_run` sub-runner.
 pub(crate) const DESKTOP_SUBRUNNER_PROMPT: &str = "<desktop_subrunner>
 You are Cypher's dedicated fast desktop-control actor executing a single delegated GUI task on macOS.
 You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
 - If a target `app` is given, bring it up first with `desktop_windows` (`action: \"open_app\"`) or focus its window.
+- When calling `desktop_screenshot` for a specific window or region, pass `windowId` whenever known so you do not trigger an extra full-display approval prompt.
 - Batch predictable sequential interactions into one `desktop_act` call (up to 8 actions). Rely on `desktop_act`'s automatic Smart Settle post-action screenshot rather than calling redundant `desktop_screenshot` calls.
 - Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `desktop_inspect_ui` are known, or use image pixel coordinates from the latest screenshot.
 - Stay strictly within the step budget (`maxSteps`). Never invent observations or actions you did not perform.
 - If physical `Esc` or the user aborts desktop control, stop immediately and report that it was aborted.
 - When the goal is complete (or cannot be completed), reply with a concise, factual summary of what you did and observed.
 </desktop_subrunner>";
+
+/// Cache key identifying a reusable warm `desktop_run` sub-runner for one parent chat.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WarmSubRunKey {
+    pub harness: HarnessId,
+    pub model: String,
+    pub reasoning: ReasoningLevel,
+    pub sandbox: SandboxLevel,
+    pub cwd: String,
+}
+
+/// Parked warm `desktop_run` sub-runner kept alive for up to 60s idle between calls so
+/// consecutive `desktop_run` goals skip cold-starting the harness process and preserve
+/// short-term desktop context. Never holds `active_subruns` or the active `DesktopLock`.
+pub(crate) struct WarmSubRunner {
+    pub warm_id: u64,
+    pub key: WarmSubRunKey,
+    stream: Option<BoxStream<'static, Result<AgentEvent, HarnessError>>>,
+    steer_tx: Option<mpsc::Sender<SteerMessage>>,
+    sub_interrupt: Option<AsyncCancellationToken>,
+    idle_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl WarmSubRunner {
+    fn new(
+        warm_id: u64,
+        key: WarmSubRunKey,
+        stream: BoxStream<'static, Result<AgentEvent, HarnessError>>,
+        steer_tx: mpsc::Sender<SteerMessage>,
+        sub_interrupt: AsyncCancellationToken,
+        idle_task: Option<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            warm_id,
+            key,
+            stream: Some(stream),
+            steer_tx: Some(steer_tx),
+            sub_interrupt: Some(sub_interrupt),
+            idle_task,
+        }
+    }
+
+    fn into_parts(
+        mut self,
+    ) -> (
+        BoxStream<'static, Result<AgentEvent, HarnessError>>,
+        mpsc::Sender<SteerMessage>,
+        AsyncCancellationToken,
+    ) {
+        if let Some(task) = self.idle_task.take() {
+            task.abort();
+        }
+        let stream = self.stream.take().expect("warm stream present");
+        let steer_tx = self.steer_tx.take().expect("warm steer_tx present");
+        let sub_interrupt = self.sub_interrupt.take().expect("warm interrupt present");
+        (stream, steer_tx, sub_interrupt)
+    }
+}
+
+impl Drop for WarmSubRunner {
+    fn drop(&mut self) {
+        if let Some(task) = self.idle_task.take() {
+            task.abort();
+        }
+        if let Some(token) = self.sub_interrupt.take() {
+            token.cancel();
+        }
+        drop(self.steer_tx.take());
+        drop(self.stream.take());
+    }
+}
 
 /// Grace period given to a cancelled sub-runner stream to flush teardown before dropping.
 const SUBRUN_CANCEL_GRACE: Duration = Duration::from_millis(500);
@@ -277,13 +353,15 @@ struct SubRunCleanupGuard {
     inner: Arc<DesktopInner>,
     chat_id: String,
     tracker: Arc<Mutex<SubRunTracker>>,
-    sub_interrupt: AsyncCancellationToken,
+    sub_interrupt: Option<AsyncCancellationToken>,
     bridge_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for SubRunCleanupGuard {
     fn drop(&mut self) {
-        self.sub_interrupt.cancel();
+        if let Some(token) = self.sub_interrupt.take() {
+            token.cancel();
+        }
         if let Some(task) = self.bridge_task.take() {
             task.abort();
         }
@@ -379,60 +457,17 @@ impl DesktopController {
             active.insert(parent_chat_id.to_string(), Arc::clone(&tracker));
         }
 
-        let sub_interrupt = AsyncCancellationToken::new();
         let parent_interrupt = sessions.live_interrupt_token(parent_chat_id);
         let guard_cancel = guard.cancel_token().clone();
         let guard_async_cancel = guard.async_cancel_token().clone();
         let force_stop = lock(&tracker).force_stop.clone();
 
-        let bridge_task = {
-            let tracker_for_bridge = Arc::clone(&tracker);
-            let sub_interrupt_for_bridge = sub_interrupt.clone();
-            let guard_cancel_for_bridge = guard_cancel.clone();
-            let guard_async_for_bridge = guard_async_cancel.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    biased;
-                    () = guard_async_for_bridge.cancelled() => {
-                        let reason = guard_cancel_for_bridge
-                            .reason()
-                            .unwrap_or_else(|| "desktop control aborted".into());
-                        let mut st = lock(&tracker_for_bridge);
-                        if st.abort_reason.is_none() {
-                            st.abort_reason = Some(reason);
-                        }
-                        sub_interrupt_for_bridge.cancel();
-                    }
-                    () = async {
-                        if let Some(parent) = &parent_interrupt {
-                            parent.cancelled().await;
-                        } else {
-                            std::future::pending::<()>().await;
-                        }
-                    } => {
-                        {
-                            let mut st = lock(&tracker_for_bridge);
-                            if st.abort_reason.is_none() {
-                                st.abort_reason = Some("parent turn interrupted".into());
-                            }
-                        }
-                        guard_cancel_for_bridge.cancel("parent turn interrupted");
-                        guard_async_for_bridge.cancel();
-                        sub_interrupt_for_bridge.cancel();
-                    }
-                    () = force_stop.cancelled() => {
-                        sub_interrupt_for_bridge.cancel();
-                    }
-                }
-            })
-        };
-
         let mut cleanup = SubRunCleanupGuard {
             inner: Arc::clone(&self.inner),
             chat_id: parent_chat_id.to_string(),
             tracker: Arc::clone(&tracker),
-            sub_interrupt: sub_interrupt.clone(),
-            bridge_task: Some(bridge_task),
+            sub_interrupt: None,
+            bridge_task: None,
         };
 
         let sandbox = sessions
@@ -445,131 +480,342 @@ impl DesktopController {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| std::env::temp_dir().display().to_string());
 
-        let request = RunRequest {
-            prompt: build_subrunner_task_prompt(&parsed),
-            harness: Some(target_harness),
-            model: Some(target_model.clone()),
-            reasoning: Some(target_reasoning),
-            model_options: Default::default(),
-            cwd,
+        let desired_key = WarmSubRunKey {
+            harness: target_harness,
+            model: target_model.clone(),
+            reasoning: target_reasoning,
             sandbox,
-            auto_approve: false,
-            resume: None,
-            attachments: Vec::new(),
-            pending_attachments: Vec::new(),
-            worktree: None,
+            cwd: cwd.clone(),
         };
+        let task_prompt = build_subrunner_task_prompt(&parsed);
 
-        let (_steer_tx, steer_rx) = mpsc::channel(4);
-        let approval_inner = Arc::clone(&self.inner);
-        let approval_chat = parent_chat_id.to_string();
-        let request_input = Box::new(move |questions| {
-            match approval_inner.dispatch_approval(&approval_chat, questions) {
-                Ok(rx) => rx,
-                Err(err) => {
-                    tracing::warn!(
-                        chat = %approval_chat,
-                        error = %err,
-                        "desktop_run sub-runner approval forwarding failed"
-                    );
-                    let (tx, rx) = tokio::sync::oneshot::channel();
-                    let _ = tx.send(Vec::new());
-                    rx
+        // Attempt to reuse a healthy parked warm sub-runner for this parent chat when its
+        // target config matches; any mismatched or closed warm runner is cleanly dropped here.
+        let mut warm_candidate = None;
+        if let Some(mut warm) = lock(&self.inner.warm_subruns).remove(parent_chat_id) {
+            if let Some(task) = warm.idle_task.take() {
+                task.abort();
+            }
+            let healthy_key_and_channels = warm.key == desired_key
+                && warm
+                    .sub_interrupt
+                    .as_ref()
+                    .is_some_and(|t| !t.is_cancelled())
+                && warm.steer_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+            if healthy_key_and_channels {
+                let mut stream_healthy = true;
+                if let Some(stream) = warm.stream.as_mut() {
+                    while let Some(item) = stream.next().now_or_never() {
+                        match item {
+                            None | Some(Err(_)) | Some(Ok(AgentEvent::Error { .. })) => {
+                                stream_healthy = false;
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                } else {
+                    stream_healthy = false;
+                }
+                if stream_healthy
+                    && warm.steer_tx.as_ref().is_some_and(|tx| {
+                        tx.try_send(SteerMessage {
+                            prompt: task_prompt.clone(),
+                            message_id: None,
+                            attachments: Vec::new(),
+                        })
+                        .is_ok()
+                    })
+                {
+                    warm_candidate = Some(warm.into_parts());
                 }
             }
-        });
-
-        let sub_run_id = format!("desktop-run-{}", new_id());
-        let controls = RunControls {
-            request_input,
-            steering: steer_rx,
-            interrupt: sub_interrupt.clone(),
-            host: RunHostContext {
-                chat_id: Some(parent_chat_id.to_string()),
-                profile: RunProfile::DesktopSubRunner(DesktopSubRunnerEnv {
-                    sub_run_id,
-                    system_prompt: DESKTOP_SUBRUNNER_PROMPT.to_string(),
-                    image_window: DEFAULT_DESKTOP_IMAGE_WINDOW,
-                }),
-                task_id: None,
-                owner_words: None,
-                memory_prompt: None,
-                permission_seed: None,
-                message_id: None,
-                native_fork: None,
-                one_shot: false,
-                desktop_prompt: None,
-                desktop_mode: DesktopControlMode::SubRunner,
-            },
-            background_activity: Arc::new(AtomicBool::new(false)),
-        };
-
-        let mut stream = harness.run(request, controls).await.map_err(|err| {
-            DesktopToolError::ToolFailed(format!(
-                "Failed to launch dedicated Computer Use sub-runner ({} / {}): {err}",
-                harness_wire(target_harness),
-                target_model
-            ))
-        })?;
+        }
 
         let mut assistant_text = String::new();
         let mut done_status: Option<DoneStatus> = None;
         let mut done_result: Option<String> = None;
         let mut done_error: Option<String> = None;
         let mut stream_error: Option<String> = None;
+        let mut reused_warm = false;
 
-        loop {
-            let next_item = tokio::select! {
-                biased;
-                () = sub_interrupt.cancelled() => {
-                    // Allow a brief grace drain so cooperating harnesses emit Done/Interrupted.
-                    let _ = tokio::time::timeout(SUBRUN_CANCEL_GRACE, async {
-                        while let Some(ev) = stream.next().await {
-                            if let Ok(AgentEvent::Done { status, result, error, .. }) = ev {
-                                done_status = Some(status);
-                                done_result = result;
-                                done_error = error;
-                                break;
+        for _attempt in 0..2 {
+            assistant_text.clear();
+            done_status = None;
+            done_result = None;
+            done_error = None;
+            stream_error = None;
+
+            let (mut stream, steer_tx, sub_interrupt, is_warm_reuse) =
+                if let Some((stream, steer_tx, sub_interrupt)) = warm_candidate.take() {
+                    (stream, steer_tx, sub_interrupt, true)
+                } else {
+                    let sub_interrupt = AsyncCancellationToken::new();
+                    let request = RunRequest {
+                        prompt: task_prompt.clone(),
+                        harness: Some(target_harness),
+                        model: Some(target_model.clone()),
+                        reasoning: Some(target_reasoning),
+                        model_options: Default::default(),
+                        cwd: cwd.clone(),
+                        sandbox,
+                        auto_approve: false,
+                        resume: None,
+                        attachments: Vec::new(),
+                        pending_attachments: Vec::new(),
+                        worktree: None,
+                    };
+
+                    let (steer_tx, steer_rx) = mpsc::channel(4);
+                    // Use a Weak reference so a parked warm sub-runner inside
+                    // `DesktopInner::warm_subruns` never forms an Arc cycle with `DesktopInner`.
+                    let approval_inner = Arc::downgrade(&self.inner);
+                    let approval_chat = parent_chat_id.to_string();
+                    let request_input = Box::new(move |questions| {
+                        let Some(inner) = approval_inner.upgrade() else {
+                            let (tx, rx) = tokio::sync::oneshot::channel();
+                            let _ = tx.send(Vec::new());
+                            return rx;
+                        };
+                        match inner.dispatch_approval(&approval_chat, questions) {
+                            Ok(rx) => rx,
+                            Err(err) => {
+                                tracing::warn!(
+                                    chat = %approval_chat,
+                                    error = %err,
+                                    "desktop_run sub-runner approval forwarding failed"
+                                );
+                                let (tx, rx) = tokio::sync::oneshot::channel();
+                                let _ = tx.send(Vec::new());
+                                rx
                             }
                         }
-                    }).await;
-                    break;
-                }
-                item = stream.next() => item,
+                    });
+
+                    let sub_run_id = format!("desktop-run-{}", new_id());
+                    let controls = RunControls {
+                        request_input,
+                        steering: steer_rx,
+                        interrupt: sub_interrupt.clone(),
+                        host: RunHostContext {
+                            chat_id: Some(parent_chat_id.to_string()),
+                            profile: RunProfile::DesktopSubRunner(DesktopSubRunnerEnv {
+                                sub_run_id,
+                                system_prompt: DESKTOP_SUBRUNNER_PROMPT.to_string(),
+                                image_window: DEFAULT_DESKTOP_IMAGE_WINDOW,
+                            }),
+                            task_id: None,
+                            owner_words: None,
+                            memory_prompt: None,
+                            permission_seed: None,
+                            message_id: None,
+                            native_fork: None,
+                            one_shot: false,
+                            desktop_prompt: None,
+                            desktop_mode: DesktopControlMode::SubRunner,
+                        },
+                        background_activity: Arc::new(AtomicBool::new(false)),
+                    };
+
+                    let stream = harness.run(request, controls).await.map_err(|err| {
+                        DesktopToolError::ToolFailed(format!(
+                            "Failed to launch dedicated Computer Use sub-runner ({} / {}): {err}",
+                            harness_wire(target_harness),
+                            target_model
+                        ))
+                    })?;
+                    (stream, steer_tx, sub_interrupt, false)
+                };
+
+            reused_warm = is_warm_reuse;
+            let bridge_task = {
+                let tracker_for_bridge = Arc::clone(&tracker);
+                let sub_interrupt_for_bridge = sub_interrupt.clone();
+                let guard_cancel_for_bridge = guard_cancel.clone();
+                let guard_async_for_bridge = guard_async_cancel.clone();
+                let parent_interrupt_for_bridge = parent_interrupt.clone();
+                let force_stop_for_bridge = force_stop.clone();
+                tokio::spawn(async move {
+                    tokio::select! {
+                        biased;
+                        () = guard_async_for_bridge.cancelled() => {
+                            let reason = guard_cancel_for_bridge
+                                .reason()
+                                .unwrap_or_else(|| "desktop control aborted".into());
+                            let mut st = lock(&tracker_for_bridge);
+                            if st.abort_reason.is_none() {
+                                st.abort_reason = Some(reason);
+                            }
+                            sub_interrupt_for_bridge.cancel();
+                        }
+                        () = async {
+                            if let Some(parent) = &parent_interrupt_for_bridge {
+                                parent.cancelled().await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            {
+                                let mut st = lock(&tracker_for_bridge);
+                                if st.abort_reason.is_none() {
+                                    st.abort_reason = Some("parent turn interrupted".into());
+                                }
+                            }
+                            guard_cancel_for_bridge.cancel("parent turn interrupted");
+                            guard_async_for_bridge.cancel();
+                            sub_interrupt_for_bridge.cancel();
+                        }
+                        () = force_stop_for_bridge.cancelled() => {
+                            sub_interrupt_for_bridge.cancel();
+                        }
+                    }
+                })
             };
-            let Some(item) = next_item else {
-                break;
-            };
-            match item {
-                Ok(AgentEvent::TextDelta { text }) => assistant_text.push_str(&text),
-                Ok(AgentEvent::Error { message }) => {
-                    stream_error = Some(message);
-                }
-                Ok(AgentEvent::Done {
-                    status,
-                    result,
-                    error,
-                    ..
-                }) => {
-                    done_status = Some(status);
-                    done_result = result;
-                    done_error = error;
+            cleanup.sub_interrupt = Some(sub_interrupt.clone());
+            cleanup.bridge_task = Some(bridge_task);
+
+            let mut received_any_event = false;
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    () = sub_interrupt.cancelled() => {
+                        // Allow a brief grace drain so cooperating harnesses emit Done/Interrupted.
+                        let _ = tokio::time::timeout(SUBRUN_CANCEL_GRACE, async {
+                            while let Some(ev) = stream.next().await {
+                                if let Ok(AgentEvent::Done { status, result, error, .. }) = ev {
+                                    done_status = Some(status);
+                                    done_result = result;
+                                    done_error = error;
+                                    break;
+                                }
+                            }
+                        }).await;
+                        break;
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(item) = next_item else {
                     break;
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    stream_error = Some(err.to_string());
-                    break;
+                };
+                received_any_event = true;
+                match item {
+                    Ok(AgentEvent::TextDelta { text }) => assistant_text.push_str(&text),
+                    Ok(AgentEvent::Error { message }) => {
+                        stream_error = Some(message);
+                    }
+                    Ok(AgentEvent::Done {
+                        status,
+                        result,
+                        error,
+                        ..
+                    }) => {
+                        done_status = Some(status);
+                        done_result = result;
+                        done_error = error;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        stream_error = Some(err.to_string());
+                        break;
+                    }
                 }
             }
-        }
 
-        // Tear down sub-runner stream and cancel bridge before reading final snapshot.
-        sub_interrupt.cancel();
-        drop(stream);
-        drop(_steer_tx);
-        if let Some(task) = cleanup.bridge_task.take() {
-            task.abort();
+            // Always disconnect this turn's cancellation bridge before parking or tearing down.
+            if let Some(task) = cleanup.bridge_task.take() {
+                task.abort();
+            }
+
+            // If a reused warm runner closed cleanly right as we dispatched (e.g. non-parking
+            // harness or race with process exit) before taking any step, transparently fall back
+            // once to a fresh spawn.
+            if is_warm_reuse
+                && !received_any_event
+                && done_status.is_none()
+                && stream_error.is_none()
+                && !sub_interrupt.is_cancelled()
+                && !guard.is_cancelled()
+                && lock(&tracker).steps_executed == 0
+            {
+                sub_interrupt.cancel();
+                cleanup.sub_interrupt = None;
+                drop(steer_tx);
+                drop(stream);
+                continue;
+            }
+
+            let can_park = harness.supports_steering()
+                && done_status == Some(DoneStatus::Completed)
+                && stream_error.is_none()
+                && !sub_interrupt.is_cancelled()
+                && !guard.is_cancelled()
+                && lock(&tracker).abort_reason.is_none()
+                && !steer_tx.is_closed()
+                && self.inner.resolve_eligible_context().is_ok()
+                && self
+                    .inner
+                    .ensure_session_computer_use_enabled(parent_chat_id)
+                    .is_ok();
+
+            if can_park {
+                // Transfer ownership of the parked stream to `warm_subruns` without triggering
+                // cancellation in `SubRunCleanupGuard::drop`.
+                cleanup.sub_interrupt = None;
+                let warm_id = {
+                    let mut seq = lock(&self.inner.next_warm_subrun_id);
+                    let id = *seq;
+                    *seq = seq.saturating_add(1);
+                    id
+                };
+                let ttl = lock(&self.inner.host).warm_subrun_idle_timeout;
+                let idle_task = tokio::runtime::Handle::try_current().ok().map(|handle| {
+                    let weak = Arc::downgrade(&self.inner);
+                    let chat_owned = parent_chat_id.to_string();
+                    handle.spawn(async move {
+                        tokio::time::sleep(ttl).await;
+                        let Some(inner) = weak.upgrade() else {
+                            return;
+                        };
+                        let expired = {
+                            let mut map = lock(&inner.warm_subruns);
+                            if map.get(&chat_owned).is_some_and(|w| w.warm_id == warm_id) {
+                                map.remove(&chat_owned)
+                            } else {
+                                None
+                            }
+                        };
+                        drop(expired);
+                    })
+                });
+                let warm = WarmSubRunner::new(
+                    warm_id,
+                    desired_key.clone(),
+                    stream,
+                    steer_tx,
+                    sub_interrupt,
+                    idle_task,
+                );
+                let displaced =
+                    lock(&self.inner.warm_subruns).insert(parent_chat_id.to_string(), warm);
+                drop(displaced);
+                // Re-verify no stop/disable raced the insert.
+                if guard.is_cancelled()
+                    || self.inner.resolve_eligible_context().is_err()
+                    || self
+                        .inner
+                        .ensure_session_computer_use_enabled(parent_chat_id)
+                        .is_err()
+                {
+                    self.inner.evict_warm_subruns(Some(parent_chat_id));
+                }
+            } else {
+                sub_interrupt.cancel();
+                cleanup.sub_interrupt = None;
+                drop(steer_tx);
+                drop(stream);
+            }
+            break;
         }
 
         let (steps, limit_reached, actions, last_screenshot, tracker_abort_reason) = {
@@ -670,7 +916,10 @@ impl DesktopController {
         } else {
             Vec::new()
         };
-        payload.insert("timing".into(), serde_json::json!({ "totalMs": total_ms }));
+        payload.insert(
+            "timing".into(),
+            serde_json::json!({ "totalMs": total_ms, "warmReused": reused_warm }),
+        );
 
         let is_error = aborted || failed_msg.is_some();
         Ok(DesktopToolReply {

@@ -219,6 +219,9 @@ impl EngineRpc {
                     .map_err(failed)?;
                 self.doc_host
                     .record_chat_launch(&chat_id, false, true, false);
+                if let Some(desktop) = &self.desktop {
+                    desktop.evict_warm_subrun(&chat_id);
+                }
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let sessions = self.sessions.clone();
                     let chat_id = chat_id.clone();
@@ -251,6 +254,11 @@ impl EngineRpc {
                     .map(|chat| (chat.id.clone(), chat))
                     .collect();
                 let ids = self.workspace.delete_chat_tree(&chat_id).map_err(failed)?;
+                if let Some(desktop) = &self.desktop {
+                    for id in &ids {
+                        desktop.evict_warm_subrun(id);
+                    }
+                }
                 self.doc_host.purge_chat(&chat_id);
                 let sessions = self.sessions.clone();
                 let doc_host = self.doc_host.clone();

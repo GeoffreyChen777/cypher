@@ -42,7 +42,9 @@ pub use esc::EscMonitorGuard;
 pub use mock::{ActionHook, FrameSignatureHook, MockDesktopBackend, MockDisplay, MockInstalledApp};
 pub use policy::{
     AccessPolicy, DEFAULT_BLOCKED_APP_NAMES, DEFAULT_BLOCKED_BUNDLE_IDS,
-    is_default_blocked_app_name, is_default_blocked_bundle_id, normalize_app_name,
+    TRANSPARENT_SYSTEM_OVERLAY_APP_NAMES, TRANSPARENT_SYSTEM_OVERLAY_BUNDLE_IDS,
+    is_default_blocked_app_name, is_default_blocked_bundle_id, is_transparent_system_overlay,
+    normalize_app_name,
 };
 pub use screenshot::{
     DEFAULT_JPEG_QUALITY, ImageFormat, MAX_SCREENSHOT_DIMENSION, ScreenshotCoordinateSpace,

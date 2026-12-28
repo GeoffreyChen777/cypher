@@ -30,7 +30,10 @@ use crate::host::workspace_host::WorkspaceHost;
 use crate::session::engine::SessionsEngine;
 use crate::util::{lock, now_ms};
 
-use super::runner::{CapturedScreenshot, SubRunTracker, summarize_desktop_tool_action};
+use super::runner::{
+    CapturedScreenshot, DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT, SubRunTracker, WarmSubRunner,
+    summarize_desktop_tool_action,
+};
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
     COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, DEFAULT_FALLBACK_SETTLE_MS,
@@ -106,6 +109,8 @@ pub struct DesktopHostConfig {
     pub host_pid: u32,
     /// Idle lock expiry duration (default 60 seconds).
     pub idle_timeout: Duration,
+    /// Idle TTL for a parked warm `desktop_run` sub-runner process (default 60 seconds).
+    pub warm_subrun_idle_timeout: Duration,
 }
 
 impl std::fmt::Debug for DesktopHostConfig {
@@ -114,6 +119,7 @@ impl std::fmt::Debug for DesktopHostConfig {
             .field("local_desktop_mode", &self.local_desktop_mode)
             .field("host_pid", &self.host_pid)
             .field("idle_timeout", &self.idle_timeout)
+            .field("warm_subrun_idle_timeout", &self.warm_subrun_idle_timeout)
             .finish_non_exhaustive()
     }
 }
@@ -132,6 +138,7 @@ impl DesktopHostConfig {
             backend: Arc::new(cypher_desktop_control::native_backend()),
             host_pid: std::process::id(),
             idle_timeout: DEFAULT_DESKTOP_IDLE_TIMEOUT,
+            warm_subrun_idle_timeout: DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT,
         }
     }
 
@@ -160,6 +167,11 @@ impl DesktopHostConfig {
 
     pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
         self.idle_timeout = idle_timeout;
+        self
+    }
+
+    pub fn with_warm_subrun_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.warm_subrun_idle_timeout = timeout;
         self
     }
 }
@@ -221,6 +233,16 @@ struct ActiveDesktopLock {
     rt_handle: Option<tokio::runtime::Handle>,
 }
 
+impl Drop for ActiveDesktopLock {
+    fn drop(&mut self) {
+        if let Some(task) = self.idle_task.take() {
+            task.abort();
+        }
+        self.cancel.cancel("desktop controller dropped");
+        self.async_cancel.cancel();
+    }
+}
+
 pub(super) struct RuntimeLinks {
     pub(super) sessions: SessionsEngine,
     pub(super) workspace: WorkspaceHost,
@@ -229,13 +251,15 @@ pub(super) struct RuntimeLinks {
 pub(super) struct DesktopInner {
     settings: ComputerUseSettingsStore,
     scratch_root: PathBuf,
-    host: Mutex<DesktopHostConfig>,
+    pub(super) host: Mutex<DesktopHostConfig>,
     runtime: Mutex<Option<RuntimeLinks>>,
     approval_override: Mutex<Option<ApprovalBridge>>,
     lock_state: Mutex<Option<ActiveDesktopLock>>,
     next_lock_id: Mutex<u64>,
     approvals: Mutex<HashMap<String, SessionApprovals>>,
     pub(super) active_subruns: Mutex<HashMap<String, Arc<Mutex<SubRunTracker>>>>,
+    pub(super) warm_subruns: Mutex<HashMap<String, WarmSubRunner>>,
+    pub(super) next_warm_subrun_id: Mutex<u64>,
 }
 
 /// Engine-owned controller for Computer Use v1: eligibility gating, settings,
@@ -378,6 +402,8 @@ impl DesktopController {
                 next_lock_id: Mutex::new(1),
                 approvals: Mutex::new(HashMap::new()),
                 active_subruns: Mutex::new(HashMap::new()),
+                warm_subruns: Mutex::new(HashMap::new()),
+                next_warm_subrun_id: Mutex::new(1),
             }),
         }
     }
@@ -409,6 +435,12 @@ impl DesktopController {
             weak_active
                 .upgrade()
                 .is_some_and(|inner| inner.resolve_eligible_context().is_ok())
+        }));
+        let weak_config_changed = Arc::downgrade(&self.inner);
+        sessions.set_desktop_config_changed_hook(Arc::new(move |chat_id| {
+            if let Some(inner) = weak_config_changed.upgrade() {
+                inner.evict_warm_subruns(Some(chat_id));
+            }
         }));
         *lock(&self.inner.runtime) = Some(RuntimeLinks {
             sessions,
@@ -627,6 +659,16 @@ impl DesktopController {
             stopped: released.is_some(),
             released_chat_id: released,
         }
+    }
+
+    /// Tear down any parked warm `desktop_run` sub-runner for `chat_id` (e.g., on `SetChatConfig`).
+    pub fn evict_warm_subrun(&self, chat_id: &str) {
+        self.inner.evict_warm_subruns(Some(chat_id));
+    }
+
+    /// Whether a parked warm `desktop_run` sub-runner is currently held for `chat_id`.
+    pub fn has_warm_subrun(&self, chat_id: &str) -> bool {
+        lock(&self.inner.warm_subruns).contains_key(chat_id)
     }
 
     /// Release desktop control if currently held by `chat_id` (turn completion/error/interrupt).
@@ -878,6 +920,7 @@ impl DesktopController {
         if let Some(links) = lock(&self.inner.runtime).take() {
             links.sessions.clear_desktop_release_hook();
             links.sessions.clear_desktop_active_hook();
+            links.sessions.clear_desktop_config_changed_hook();
         }
         sweep_stale_scratch(&self.inner.scratch_root);
     }
@@ -1472,13 +1515,14 @@ impl DesktopController {
         let requested_settle_ms = parsed.settle_ms;
 
         // Pre-flight defense-in-depth policy & per-session app approval checks for all actions.
-        self.preflight_actions(
-            guard,
-            &actions,
-            parsed.expected_generation,
-            tool_call_id.clone(),
-        )
-        .await?;
+        let preflight_focused_window = self
+            .preflight_actions(
+                guard,
+                &actions,
+                parsed.expected_generation,
+                tool_call_id.clone(),
+            )
+            .await?;
         guard.ensure_not_cancelled()?;
 
         // Snapshot expected target window before the batch mutates active_window_id, so we
@@ -1522,6 +1566,7 @@ impl DesktopController {
         let policy = guard.policy().clone();
         let cancel = guard.cancel_token().clone();
         let chat_id = guard.chat_id().to_string();
+        let lock_id = guard.lock_id();
         let inner = Arc::clone(&self.inner);
         let actions_for_exec = actions;
 
@@ -1539,9 +1584,69 @@ impl DesktopController {
                     });
                 }
 
-                // Re-verify focused window before mid-batch keyboard input in case an
-                // earlier click/press shifted focus into a blocked or unapproved app.
+                // Re-verify focused window before keyboard input. If Cypher itself is
+                // frontmost (for example right after the user clicked Allow on an approval
+                // card), cooperatively refocus this lock's previously approved, policy-allowed
+                // target window when still on-screen; otherwise fail closed with SelfBlocked.
                 if matches!(action, DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }) {
+                    if backend
+                        .frontmost_pid()?
+                        .is_some_and(|pid| policy.is_self_pid(pid))
+                    {
+                        let candidate_ids = {
+                            let slot = lock(&inner.lock_state);
+                            let (active_wid, shot_wid) = slot
+                                .as_ref()
+                                .filter(|a| a.lock_id == lock_id)
+                                .map(|active| {
+                                    (
+                                        active.active_window_id,
+                                        active.last_screenshot.and_then(|s| s.window_id),
+                                    )
+                                })
+                                .unwrap_or((None, None));
+                            [active_wid, preflight_focused_window, shot_wid]
+                        };
+                        let listed = backend.list_windows(&policy)?;
+                        let refocus_target = candidate_ids.into_iter().flatten().find_map(|wid| {
+                            listed.iter().find(|w| {
+                                w.window_id == wid
+                                    && policy.check_window(w).is_ok()
+                                    && inner.is_approved(
+                                        &chat_id,
+                                        &ApprovalKey::for_window(
+                                            w.pid,
+                                            &w.app_name,
+                                            w.bundle_id.as_deref(),
+                                        ),
+                                    )
+                            })
+                        });
+                        if let Some(target) = refocus_target {
+                            tracing::debug!(
+                                chat = %chat_id,
+                                window_id = target.window_id,
+                                app = %target.app_name,
+                                "Cypher is frontmost before keyboard action; auto-refocusing approved target window"
+                            );
+                            if backend.focus_window(target.window_id, &policy).is_ok() {
+                                let mut slot = lock(&inner.lock_state);
+                                if let Some(active) =
+                                    slot.as_mut().filter(|a| a.lock_id == lock_id)
+                                    && active.active_window_id.is_none()
+                                {
+                                    active.active_window_id = Some(target.window_id);
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(front_pid) = backend.frontmost_pid()?
+                        && policy.is_self_pid(front_pid)
+                    {
+                        return Err(DesktopError::SelfBlocked { pid: front_pid });
+                    }
+
                     let listed = backend.list_windows(&policy)?;
                     if let Some(focused) = listed.iter().find(|w| w.is_focused) {
                         policy.check_window(focused)?;
@@ -2114,7 +2219,7 @@ impl DesktopController {
         actions: &[DesktopAction],
         expected_generation: Option<u64>,
         tool_call_id: Option<String>,
-    ) -> Result<(), DesktopToolError> {
+    ) -> Result<Option<u32>, DesktopToolError> {
         let mut keyboard_seen_without_prior_focus_target = false;
         let mut saw_pointer_or_ax = false;
 
@@ -2188,6 +2293,7 @@ impl DesktopController {
             }
         }
 
+        let mut preflight_focused_window = None;
         if keyboard_seen_without_prior_focus_target {
             let backend = Arc::clone(guard.backend());
             let policy = guard.policy().clone();
@@ -2212,9 +2318,10 @@ impl DesktopController {
                     tool_call_id,
                 )
                 .await?;
+                preflight_focused_window = Some(focused.window_id);
             }
         }
-        Ok(())
+        Ok(preflight_focused_window)
     }
 
     async fn preflight_point(
@@ -2429,7 +2536,7 @@ impl DesktopController {
 }
 
 impl DesktopInner {
-    fn resolve_eligible_context(
+    pub(super) fn resolve_eligible_context(
         &self,
     ) -> Result<(Arc<dyn DesktopBackend>, AccessPolicy, Duration), DesktopToolError> {
         let host = lock(&self.host).clone();
@@ -2530,7 +2637,10 @@ impl DesktopInner {
             .map(|r| (r.sessions.clone(), r.workspace.clone()))
     }
 
-    fn ensure_session_computer_use_enabled(&self, chat_id: &str) -> Result<(), DesktopToolError> {
+    pub(super) fn ensure_session_computer_use_enabled(
+        &self,
+        chat_id: &str,
+    ) -> Result<(), DesktopToolError> {
         let Some((_, workspace)) = self.runtime_links() else {
             return Ok(());
         };
@@ -2784,6 +2894,9 @@ impl DesktopInner {
                         Some(deadline)
                     }
                 };
+                // Drop the strong Arc before awaiting so the idle watchdog never keeps
+                // `DesktopInner` alive after the last `DesktopController` is dropped.
+                drop(inner);
                 match wait_until {
                     None => idle_reset.notified().await,
                     Some(deadline) => {
@@ -2860,12 +2973,30 @@ impl DesktopInner {
         }
     }
 
+    pub(super) fn evict_warm_subruns(&self, only_chat_id: Option<&str>) {
+        let removed: Vec<WarmSubRunner> = {
+            let mut map = lock(&self.warm_subruns);
+            match only_chat_id {
+                Some(chat_id) => map.remove(chat_id).into_iter().collect(),
+                None => map.drain().map(|(_, runner)| runner).collect(),
+            }
+        };
+        drop(removed);
+    }
+
     fn release_lock(
         &self,
         only_chat_id: Option<&str>,
         reason: ReleaseReason,
         from_escape_callback: bool,
     ) -> Option<String> {
+        let should_evict_warm = !matches!(
+            reason,
+            ReleaseReason::TurnCompleted | ReleaseReason::IdleTimeout
+        );
+        if should_evict_warm {
+            self.evict_warm_subruns(only_chat_id);
+        }
         let removed = {
             let mut slot = lock(&self.lock_state);
             let matches = match (slot.as_ref(), only_chat_id) {
@@ -2876,6 +3007,9 @@ impl DesktopInner {
             if matches { slot.take() } else { None }
         }?;
         let chat_id = removed.chat_id.clone();
+        if should_evict_warm && only_chat_id.is_none() {
+            self.evict_warm_subruns(Some(&chat_id));
+        }
         teardown_lock(removed, reason, from_escape_callback);
         Some(chat_id)
     }
@@ -2895,6 +3029,12 @@ impl DesktopInner {
             }
         }?;
         let chat_id = removed.chat_id.clone();
+        if !matches!(
+            reason,
+            ReleaseReason::TurnCompleted | ReleaseReason::IdleTimeout
+        ) {
+            self.evict_warm_subruns(Some(&chat_id));
+        }
         teardown_lock(removed, reason, from_escape_callback);
         Some(chat_id)
     }

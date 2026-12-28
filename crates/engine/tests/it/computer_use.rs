@@ -5466,3 +5466,1027 @@ async fn desktop_run_propagates_stop_desktop_control_physical_esc_and_parent_int
         core.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_security_agent_blocked() {
+    const WIN_NC: u32 = 28;
+    const NC_PID: u32 = 500;
+    const WIN_SEC: u32 = 999;
+    const SEC_PID: u32 = 999;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut windows = Vec::new();
+    // Notification Centre's full-height elevated transparent overlay sits ABOVE Notes!
+    windows.push(WindowInfo {
+        window_id: WIN_NC,
+        pid: NC_PID,
+        app_name: "Notification Centre".into(),
+        bundle_id: Some("com.apple.notificationcenterui".into()),
+        title: "".into(),
+        bounds: Rect::new(700.0, 0.0, 740.0, 900.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 25,
+    });
+    windows.extend(sample_windows());
+
+    let mock = Arc::new(
+        MockDesktopBackend::new()
+            .with_displays(vec![MockDisplay::default()])
+            .with_windows(windows),
+    );
+    let (harness, senders) = multi_chat_feed_harness(&["chat-overlay"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-overlay",
+        "Overlay Filter",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-overlay",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-overlay"],
+    )
+    .await;
+
+    let approvals = Arc::new(Mutex::new(Vec::<String>::new()));
+    let approvals_task = Arc::clone(&approvals);
+    let (_replay, mut events) = core.sessions.subscribe("chat-overlay", 0).unwrap();
+    let core_for_approver = Arc::clone(&core);
+    let approver = tokio::spawn(async move {
+        loop {
+            let q = answer_next_approval(
+                &core_for_approver,
+                "chat-overlay",
+                &mut events,
+                COMPUTER_USE_APPROVE_OPTION,
+            )
+            .await;
+            approvals_task.lock().unwrap().push(q.question);
+        }
+    });
+
+    // Focus Notes (approves Notes once).
+    let foc = call_desktop_tool(
+        &agent,
+        "chat-overlay",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_NOTES }),
+    )
+    .await
+    .unwrap();
+    assert!(!foc.is_error, "{foc:?}");
+
+    // 1. Clicking inside Notes underneath transparent Notification Centre overlay:
+    //    macOS AX reports NOTES_PID -> overlay skipped, NO Notification Centre approval, NO hitMismatch!
+    mock.set_ax_hit_pid(Some(NOTES_PID));
+    let click_notes = call_desktop_tool(
+        &agent,
+        "chat-overlay",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 850.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!click_notes.is_error, "{click_notes:?}");
+    let notes_json: Value = serde_json::from_str(&click_notes.text).unwrap();
+    assert!(
+        notes_json.get("hitMismatch").is_none(),
+        "transparent overlay must not cause bogus hitMismatch: {notes_json}"
+    );
+    assert!(notes_json.get("clickWarning").is_none());
+    assert_eq!(
+        notes_json["completed"][0]["hitTest"]["windowId"], WIN_NOTES,
+        "click must resolve to Notes underneath Notification Centre"
+    );
+    {
+        let seen = approvals.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            1,
+            "only Notes should have been approved: {seen:?}"
+        );
+        assert!(seen[0].contains("Notes"));
+    }
+
+    // 2. Clicking an ACTUAL notification banner (AX reports NC_PID == overlay owner):
+    //    must NOT be skipped -> hits Notification Centre and requests approval for it.
+    mock.set_ax_hit_pid(Some(NC_PID));
+    let click_banner = call_desktop_tool(
+        &agent,
+        "chat-overlay",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 850.0, "y": 50.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!click_banner.is_error, "{click_banner:?}");
+    let banner_json: Value = serde_json::from_str(&click_banner.text).unwrap();
+    assert_eq!(banner_json["completed"][0]["hitTest"]["windowId"], WIN_NC);
+    {
+        let seen = approvals.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "real banner hit should prompt for Notification Centre: {seen:?}"
+        );
+        assert!(seen[1].contains("Notification Centre"));
+    }
+
+    // 3. SecurityAgent elevated sheet above Notes MUST remain strictly blocked even if AX reports NOTES_PID.
+    let mut with_sec = vec![WindowInfo {
+        window_id: WIN_SEC,
+        pid: SEC_PID,
+        app_name: "SecurityAgent".into(),
+        bundle_id: Some("com.apple.SecurityAgent".into()),
+        title: "Authentication".into(),
+        bounds: Rect::new(700.0, 200.0, 500.0, 400.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 1000,
+    }];
+    with_sec.extend(sample_windows());
+    mock.set_windows(with_sec);
+    mock.set_ax_hit_pid(Some(NOTES_PID));
+    let blocked = call_desktop_tool(
+        &agent,
+        "chat-overlay",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "actions": [{ "type": "click", "x": 850.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        blocked.is_error && blocked.text.contains("sensitive-app blocklist"),
+        "SecurityAgent must never be skipped: {blocked:?}"
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmost_and_fails_closed_otherwise()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-refocus"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-refocus",
+        "Auto Refocus",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-refocus",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-refocus"],
+    )
+    .await;
+    let approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-refocus",
+        COMPUTER_USE_APPROVE_OPTION,
+    );
+
+    let focus_self = |mock: &Arc<MockDesktopBackend>, include_notes: bool| {
+        let mut wins = sample_windows();
+        if !include_notes {
+            wins.retain(|w| w.window_id != WIN_NOTES);
+        }
+        for w in &mut wins {
+            w.is_focused = w.window_id == WIN_SELF;
+        }
+        mock.set_windows(wins);
+    };
+
+    // 1. Fail-closed when NO approved target window exists yet and Cypher is frontmost.
+    focus_self(&mock, true);
+    let no_target = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "hotkey", "spec": "cmd+a" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        no_target.is_error && no_target.text.contains("current Cypher process"),
+        "without approved target window, keyboard act must fail closed: {no_target:?}"
+    );
+    assert!(mock.recorded_actions().is_empty());
+
+    // 1b. Preflight-approved focused window auto-refocus: Safari is focused with NO prior
+    //     focus_window or desktop_screenshot; when the user clicks Allow on the approval
+    //     card (bringing Cypher frontmost), keyboard desktop_act auto-refocuses Safari!
+    {
+        let mut wins = sample_windows();
+        for w in &mut wins {
+            w.is_focused = w.window_id == WIN_SAFARI;
+        }
+        mock.set_windows(wins);
+    }
+    let mock_for_bridge = mock.clone();
+    core.desktop
+        .set_approval_bridge(Some(Arc::new(move |_chat, qs| {
+            // Simulate clicking "Allow" in Cypher bringing Cypher frontmost.
+            let mut wins = sample_windows();
+            for w in &mut wins {
+                w.is_focused = w.window_id == WIN_SELF;
+            }
+            mock_for_bridge.set_windows(wins);
+            let answers = qs
+                .into_iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id,
+                    labels: vec![COMPUTER_USE_APPROVE_OPTION.into()],
+                })
+                .collect();
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = tx.send(answers);
+            Ok(rx)
+        })));
+    let preflight_kbd = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "type_text", "text": "preflight-ok" }]
+        }),
+    )
+    .await
+    .unwrap();
+    core.desktop.set_approval_bridge(None);
+    assert!(
+        !preflight_kbd.is_error,
+        "preflight-approved focused window must auto-refocus when Cypher steals focus: {preflight_kbd:?}"
+    );
+    assert_eq!(
+        mock.frontmost_pid().unwrap(),
+        Some(SAFARI_PID),
+        "auto-refocus must restore Safari frontmost after approval click"
+    );
+    assert_eq!(mock.recorded_actions().len(), 1);
+
+    // 2. Capture screenshot of Notes (approves Notes and records it as active target window),
+    //    then simulate Cypher staying frontmost right after clicking Allow on the approval card.
+    let shot = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_NOTES }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot.is_error, "{shot:?}");
+    focus_self(&mock, true);
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(HOST_PID));
+
+    // Keyboard desktop_act must auto-refocus Notes and succeed!
+    let kbd_ok = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [
+                { "type": "hotkey", "spec": "cmd+a" },
+                { "type": "type_text", "text": "formatted" }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !kbd_ok.is_error,
+        "expected auto-refocus to succeed: {kbd_ok:?}"
+    );
+    assert_eq!(
+        mock.frontmost_pid().unwrap(),
+        Some(NOTES_PID),
+        "auto-refocus must bring Notes frontmost"
+    );
+    assert_eq!(mock.recorded_actions().len(), 3);
+
+    // 3. Fail-closed if refocus attempt cannot move focus off Cypher (`focus_fails = true`).
+    focus_self(&mock, true);
+    mock.set_focus_fails(true);
+    let refocus_failed = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "hotkey", "spec": "cmd+b" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        refocus_failed.is_error && refocus_failed.text.contains("current Cypher process"),
+        "failed refocus must fail closed with SelfBlocked: {refocus_failed:?}"
+    );
+    assert_eq!(mock.recorded_actions().len(), 3);
+    mock.set_focus_fails(false);
+
+    // 4. Fail-closed if the previously approved target window closed (no longer on screen).
+    focus_self(&mock, false);
+    let target_gone = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [{ "type": "type_text", "text": "nope" }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        target_gone.is_error && target_gone.text.contains("current Cypher process"),
+        "closed target window must fail closed with SelfBlocked: {target_gone:?}"
+    );
+    assert_eq!(mock.recorded_actions().len(), 3);
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_run_warm_subrunner_reuses_process_and_tears_down_on_config_stop_esc_and_ttl() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+    let spawn_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let cancel_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prompts_received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let parent_harness =
+        TestHarness::new(HarnessId::Mock, "ParentWarmMock", move |_req, controls| {
+            let mut steering = controls.steering;
+            let interrupt = controls.interrupt;
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let _ = tx.send(session_started(
+                    HarnessId::Mock,
+                    "mock-1",
+                    "/tmp/cu-warm",
+                    "parent-warm-sess",
+                    "parent-warm-msg-0",
+                ));
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = interrupt.cancelled() => break,
+                        maybe = steering.recv() => {
+                            let Some(msg) = maybe else { break; };
+                            if msg.prompt == "__END_TURN__" {
+                                let _ = tx.send(done_with(DoneStatus::Completed, None));
+                            } else {
+                                let _ = tx.send(AgentEvent::Steered {
+                                    assistant_message_id: Some("parent-warm-msg-next".into()),
+                                    next_assistant_message_id: None,
+                                });
+                            }
+                        }
+                    }
+                }
+            });
+            Ok(support::channel_stream(rx))
+        })
+        .steering();
+
+    let sub_desktop = Arc::clone(&desktop_slot);
+    let spawns = Arc::clone(&spawn_count);
+    let cancels = Arc::clone(&cancel_count);
+    let prompts_log = Arc::clone(&prompts_received);
+    let sub_harness = TestHarness::new(HarnessId::Pi, "WarmSubRunner", move |req, controls| {
+        let idx = spawns.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let cancels = Arc::clone(&cancels);
+        let prompts_log = Arc::clone(&prompts_log);
+        let desktop_slot_task = Arc::clone(&sub_desktop);
+        let parent_chat = controls.host.chat_id.clone().expect("parent chat_id");
+        let mut steering = controls.steering;
+        let interrupt = controls.interrupt;
+        let initial_prompt = req.prompt.clone();
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                req.model.as_deref().unwrap_or("fast"),
+                &req.cwd,
+                &format!("warm-sub-{idx}"),
+                &format!("warm-msg-{idx}-0"),
+            ));
+            prompts_log.lock().unwrap().push(initial_prompt);
+            let desktop = desktop_slot_task.lock().unwrap().clone();
+            if let Some(desktop) = desktop {
+                let _ = desktop
+                    .execute_tool(&parent_chat, "desktop_windows", json!({}), None)
+                    .await;
+            }
+            let _ = tx.send(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: Some(format!("spawn-{idx}-turn-1")),
+                error: None,
+                session_id: None,
+            });
+
+            let mut turn = 1usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = interrupt.cancelled() => {
+                        cancels.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        break;
+                    }
+                    maybe = steering.recv() => {
+                        let Some(msg) = maybe else { break; };
+                        turn += 1;
+                        prompts_log.lock().unwrap().push(msg.prompt);
+                        let desktop = desktop_slot_task.lock().unwrap().clone();
+                        if let Some(desktop) = desktop {
+                            let _ = desktop
+                                .execute_tool(&parent_chat, "desktop_windows", json!({}), None)
+                                .await;
+                        }
+                        let _ = tx.send(AgentEvent::Done {
+                            status: DoneStatus::Completed,
+                            result: Some(format!("spawn-{idx}-turn-{turn}")),
+                            error: None,
+                            session_id: None,
+                        });
+                    }
+                }
+            }
+        });
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent_harness));
+    registry.register(Arc::new(sub_harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Mock,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock.clone())
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let chat_id = "chat-warm-reuse";
+    let make_cfg = |reasoning: ReasoningLevel| ChatConfig {
+        harness: HarnessId::Mock,
+        model: Some("mock-1".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use: Some(ChatComputerUseConfig::dedicated(
+            Some(HarnessId::Pi),
+            "openai-codex/gpt-6.1-terra",
+            Some(reasoning),
+        )),
+    };
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(make_cfg(ReasoningLevel::Low)),
+            Some("/tmp/cu-warm".into()),
+        )
+        .unwrap();
+
+    core.sessions
+        .dispatch(
+            chat_id,
+            HarnessId::Mock,
+            RunRequest {
+                prompt: "parent turn 1".into(),
+                cwd: "/tmp/cu-warm".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                harness: Some(HarnessId::Mock),
+                resume: None,
+                auto_approve: false,
+                attachments: vec![],
+                pending_attachments: vec![],
+                worktree: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    wait_for(
+        || {
+            core.sessions
+                .watch_sessions()
+                .borrow()
+                .iter()
+                .any(|s| s.chat_id == chat_id && s.status == SessionStatus::Working)
+        },
+        "parent turn 1 working",
+    )
+    .await;
+
+    // 1. First desktop_run cold-spawns with default maxSteps == 25 and parks warm runner.
+    let r1 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "First desktop goal" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r1.is_error, "{r1:?}");
+    let b1: Value = serde_json::from_str(&r1.text).unwrap();
+    assert_eq!(b1["summary"], "spawn-1-turn-1");
+    assert_eq!(b1["maxSteps"], 25, "default maxSteps must be raised to 25");
+    assert_eq!(b1["timing"]["warmReused"], false);
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(core.desktop.has_warm_subrun(chat_id));
+
+    // Completing parent turn releases active desktop lock while keeping warm runner parked.
+    core.sessions
+        .steer(chat_id, "__END_TURN__", None)
+        .await
+        .unwrap();
+    wait_for(
+        || core.desktop.active_lock_holder().is_none(),
+        "lock released on parent turn completion",
+    )
+    .await;
+    assert!(
+        core.desktop.has_warm_subrun(chat_id),
+        "warm sub-runner stays parked across parent turns"
+    );
+    assert_eq!(cancel_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. Second desktop_run reuses the EXACT same parked warm sub-runner (zero second spawn!).
+    let r2 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Second desktop goal" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r2.is_error, "{r2:?}");
+    let b2: Value = serde_json::from_str(&r2.text).unwrap();
+    assert_eq!(b2["summary"], "spawn-1-turn-2");
+    assert_eq!(b2["timing"]["warmReused"], true);
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 3. Changing ChatConfig.computer_use via SetChatConfig RPC evicts warm runner -> Call 3 respawns.
+    let _: Value = client
+        .call_as(
+            methods::MUTATE,
+            json!({
+                "op": "setChatConfig",
+                "chatId": chat_id,
+                "config": make_cfg(ReasoningLevel::Medium),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!core.desktop.has_warm_subrun(chat_id));
+    wait_for(
+        || cancel_count.load(std::sync::atomic::Ordering::SeqCst) == 1,
+        "warm runner #1 cancelled on SetChatConfig",
+    )
+    .await;
+
+    let r3 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Third desktop goal after config change" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r3.is_error, "{r3:?}");
+    let b3: Value = serde_json::from_str(&r3.text).unwrap();
+    assert_eq!(b3["summary"], "spawn-2-turn-1");
+    assert_eq!(b3["timing"]["warmReused"], false);
+    assert_eq!(spawn_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(core.desktop.has_warm_subrun(chat_id));
+
+    // 4. StopDesktopControl immediately tears down warm sub-runner!
+    let stop: StopDesktopControlReply = client
+        .call_as(methods::STOP_DESKTOP_CONTROL, json!({ "chatId": chat_id }))
+        .await
+        .unwrap();
+    assert!(stop.stopped);
+    assert!(!core.desktop.has_warm_subrun(chat_id));
+    wait_for(
+        || cancel_count.load(std::sync::atomic::Ordering::SeqCst) == 2,
+        "warm runner #2 cancelled on StopDesktopControl",
+    )
+    .await;
+
+    // 5. Physical Esc tears down warm sub-runner immediately too!
+    let r4 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Fourth desktop goal before Esc" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r4.is_error, "{r4:?}");
+    assert!(core.desktop.has_warm_subrun(chat_id));
+    assert!(mock.trigger_escape());
+    wait_for(
+        || {
+            !core.desktop.has_warm_subrun(chat_id)
+                && cancel_count.load(std::sync::atomic::Ordering::SeqCst) == 3
+        },
+        "warm runner #3 cancelled on physical Esc",
+    )
+    .await;
+
+    // 6. Idle TTL automatically tears down a parked warm sub-runner after timeout expires.
+    core.desktop.configure(
+        DesktopHostConfig::local_desktop()
+            .with_backend(mock.clone())
+            .with_host_pid(HOST_PID)
+            .with_warm_subrun_idle_timeout(Duration::from_millis(60)),
+    );
+    let r5 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Fifth desktop goal for TTL" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r5.is_error, "{r5:?}");
+    assert!(core.desktop.has_warm_subrun(chat_id));
+    wait_for(
+        || {
+            !core.desktop.has_warm_subrun(chat_id)
+                && cancel_count.load(std::sync::atomic::Ordering::SeqCst) == 4
+        },
+        "warm runner #4 auto-evicted after idle TTL",
+    )
+    .await;
+
+    // 7. Disabling Computer Use in Settings immediately evicts parked warm sub-runner.
+    core.desktop.configure(
+        DesktopHostConfig::local_desktop()
+            .with_backend(mock.clone())
+            .with_host_pid(HOST_PID)
+            .with_warm_subrun_idle_timeout(Duration::from_secs(60)),
+    );
+    let r6 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Sixth desktop goal before SettingsDisabled" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r6.is_error, "{r6:?}");
+    assert!(core.desktop.has_warm_subrun(chat_id));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!core.desktop.has_warm_subrun(chat_id));
+    wait_for(
+        || cancel_count.load(std::sync::atomic::Ordering::SeqCst) == 5,
+        "warm runner #5 cancelled on SettingsDisabled",
+    )
+    .await;
+
+    // 8. Dropping EngineCore / DesktopController without calling shutdown() tears down parked
+    //    warm sub-runner immediately (proves zero Arc cycle via request_input closure).
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let r7 = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Seventh desktop goal before Drop" }),
+    )
+    .await
+    .unwrap();
+    assert!(!r7.is_error, "{r7:?}");
+    assert!(core.desktop.has_warm_subrun(chat_id));
+    assert_eq!(prompts_received.lock().unwrap().len(), 7);
+
+    // Release external test clones so dropping `core` drops `DesktopInner` directly.
+    *desktop_slot.lock().unwrap() = None;
+    let weak_core = Arc::downgrade(&core);
+    drop(client);
+    drop(agent);
+    drop(core);
+    assert!(weak_core.upgrade().is_none(), "core itself must drop");
+    wait_for(
+        || cancel_count.load(std::sync::atomic::Ordering::SeqCst) == 6,
+        "warm runner #6 cancelled immediately on DesktopController Drop without shutdown()",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn desktop_mode_switch_injects_one_shot_system_reminder_without_polluting_visible_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let received_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let prompts_h = Arc::clone(&received_prompts);
+    let harness = TestHarness::new(HarnessId::Pi, "ReminderPi", move |req, controls| {
+        if controls.host.one_shot {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(done_with(DoneStatus::Completed, None));
+            return Ok(support::channel_stream(rx));
+        }
+        prompts_h.lock().unwrap().push(req.prompt.clone());
+        let prompts_steer = Arc::clone(&prompts_h);
+        let mut steering = controls.steering;
+        let interrupt = controls.interrupt;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                "pi-main",
+                "/tmp/cu-rem",
+                "rem-sess",
+                "rem-msg-0",
+            ));
+            let _ = tx.send(done_with(DoneStatus::Completed, Some("ok")));
+            let mut turn = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = interrupt.cancelled() => break,
+                    maybe = steering.recv() => {
+                        let Some(msg) = maybe else { break; };
+                        turn += 1;
+                        prompts_steer.lock().unwrap().push(msg.prompt);
+                        let _ = tx.send(AgentEvent::Steered {
+                            assistant_message_id: Some(format!("rem-msg-{turn}")),
+                            next_assistant_message_id: None,
+                        });
+                        let _ = tx.send(done_with(DoneStatus::Completed, Some("ok")));
+                    }
+                }
+            }
+        });
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock)
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    let client = memory_client(core.rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let chat_id = "chat-mode-reminder";
+    let base_cfg = |computer_use: Option<ChatComputerUseConfig>| ChatConfig {
+        harness: HarnessId::Pi,
+        model: Some("pi-main".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use,
+    };
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(base_cfg(None)),
+            Some("/tmp/cu-rem".into()),
+        )
+        .unwrap();
+
+    let send_turn = |core: Arc<EngineCore>, prompt: &'static str| async move {
+        let (_replay, mut sub) = core.sessions.subscribe(chat_id, 0).unwrap();
+        core.sessions
+            .dispatch(
+                chat_id,
+                HarnessId::Pi,
+                RunRequest {
+                    prompt: prompt.into(),
+                    cwd: "/tmp/cu-rem".into(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    model: Some("pi-main".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    harness: Some(HarnessId::Pi),
+                    resume: None,
+                    auto_approve: false,
+                    attachments: vec![],
+                    pending_attachments: vec![],
+                    worktree: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        loop {
+            let je = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .expect("turn done timeout")
+                .expect("broadcast");
+            if matches!(je.event, AgentEvent::Done { .. }) {
+                break;
+            }
+        }
+        wait_for(
+            || {
+                core.sessions
+                    .watch_sessions()
+                    .borrow()
+                    .iter()
+                    .any(|s| s.chat_id == chat_id && s.status == SessionStatus::Idle)
+            },
+            "session parks idle",
+        )
+        .await;
+    };
+
+    // Turn 1 (Direct): no reminder.
+    send_turn(Arc::clone(&core), "turn-1").await;
+
+    // Switch Direct -> DelegatedRun: Turn 2 gets one-shot delegated-mode <system-reminder>.
+    core.workspace
+        .set_chat_config(
+            chat_id,
+            &base_cfg(Some(ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                None,
+            ))),
+        )
+        .unwrap();
+    send_turn(Arc::clone(&core), "turn-2").await;
+
+    // Turn 3 (still DelegatedRun): NO repeated reminder.
+    send_turn(Arc::clone(&core), "turn-3").await;
+
+    // Switch DelegatedRun -> Direct: Turn 4 gets direct-mode <system-reminder>.
+    core.workspace
+        .set_chat_config(chat_id, &base_cfg(None))
+        .unwrap();
+    send_turn(Arc::clone(&core), "turn-4").await;
+
+    // Switch Direct -> Off: Turn 5 gets turned-off <system-reminder>.
+    core.workspace
+        .set_chat_config(chat_id, &base_cfg(Some(ChatComputerUseConfig::disabled())))
+        .unwrap();
+    send_turn(Arc::clone(&core), "turn-5").await;
+
+    let got = received_prompts.lock().unwrap().clone();
+    assert_eq!(got.len(), 5, "{got:?}");
+    assert_eq!(got[0], "turn-1");
+    assert!(
+        got[1].starts_with("<system-reminder>")
+            && got[1].contains("delegated mode")
+            && got[1].contains("desktop_run")
+            && got[1].ends_with("turn-2"),
+        "Direct -> DelegatedRun must inject reminder: {}",
+        got[1]
+    );
+    assert_eq!(got[2], "turn-3", "reminder must be one-shot");
+    assert!(
+        got[3].starts_with("<system-reminder>")
+            && got[3].contains("direct mode")
+            && got[3].contains("desktop_run is no longer available")
+            && got[3].ends_with("turn-4"),
+        "DelegatedRun -> Direct must inject reminder: {}",
+        got[3]
+    );
+    assert!(
+        got[4].starts_with("<system-reminder>")
+            && got[4].contains("turned off")
+            && got[4].ends_with("turn-5"),
+        "Direct -> Off must inject reminder: {}",
+        got[4]
+    );
+
+    // Persisted user transcript entries must stay completely clean (no <system-reminder> leaked!).
+    let doc_handle = core.doc_host.open(chat_id).unwrap();
+    let user_texts: Vec<String> = doc_handle
+        .doc()
+        .read_entries()
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.role == cypher_doc::MessageRole::User)
+        .filter_map(|e| {
+            e.parts.into_iter().find_map(|p| match p {
+                cypher_doc::MessagePart::Text { text, .. } => Some(text),
+                _ => None,
+            })
+        })
+        .collect();
+    assert_eq!(
+        user_texts,
+        vec!["turn-1", "turn-2", "turn-3", "turn-4", "turn-5"]
+    );
+
+    core.shutdown().await;
+}

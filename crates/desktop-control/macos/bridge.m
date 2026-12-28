@@ -441,6 +441,110 @@ static AXUIElementRef copy_ax_window_for_cg_window(
     return bestMatch;
 }
 
+static BOOL is_app_focused(NSRunningApplication *app, pid_t pid) {
+    if (app != nil && app.isActive) {
+        return YES;
+    }
+    NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+    return front != nil && front.processIdentifier == pid;
+}
+
+static void yield_activation_if_self_active(NSRunningApplication *app) {
+    if (!app || NSApp == nil) {
+        return;
+    }
+    if (@available(macOS 14.0, *)) {
+        if (![NSRunningApplication currentApplication].isActive) {
+            return;
+        }
+        if (![NSApp respondsToSelector:@selector(yieldActivationToApplication:)]) {
+            return;
+        }
+        if ([NSThread isMainThread]) {
+            [NSApp yieldActivationToApplication:app];
+        } else {
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([NSRunningApplication currentApplication].isActive) {
+                    [NSApp yieldActivationToApplication:app];
+                }
+                dispatch_semaphore_signal(sem);
+            });
+            // Bounded wait prevents deadlocks when called without an active main runloop
+            // while completing in <1ms inside headed Cypher.app.
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC));
+        }
+    }
+}
+
+static BOOL poll_for_app_focus(NSRunningApplication *app, pid_t pid, double timeout_seconds) {
+    if (is_app_focused(app, pid)) {
+        return YES;
+    }
+    if (timeout_seconds <= 0.0) {
+        return NO;
+    }
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:timeout_seconds];
+    BOOL onMain = [NSThread isMainThread];
+    while ([[NSDate date] compare:deadline] == NSOrderedAscending) {
+        if (onMain) {
+            [[NSRunLoop currentRunLoop]
+                runMode:NSDefaultRunLoopMode
+             beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+        } else {
+            usleep(10000);
+        }
+        if (is_app_focused(app, pid)) {
+            return YES;
+        }
+    }
+    return is_app_focused(app, pid);
+}
+
+static BOOL activate_running_app_compat(NSRunningApplication *app) {
+    if (!app) {
+        return NO;
+    }
+    pid_t pid = app.processIdentifier;
+    [app unhide];
+    if (@available(macOS 14.0, *)) {
+        yield_activation_if_self_active(app);
+        [app activateWithOptions:0];
+        if (poll_for_app_focus(app, pid, 0.10)) {
+            return YES;
+        }
+        // Fallback to NSWorkspace openApplicationAtURL when cooperative activateWithOptions:0
+        // did not switch frontmost activation within 100ms.
+        NSURL *bundleUrl = app.bundleURL;
+        if (bundleUrl != nil) {
+            yield_activation_if_self_active(app);
+            NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+            config.activates = YES;
+            config.createsNewApplicationInstance = NO;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            [[NSWorkspace sharedWorkspace]
+                openApplicationAtURL:bundleUrl
+                       configuration:config
+                   completionHandler:^(NSRunningApplication *opened, NSError *openErr) {
+                       (void)opened;
+                       (void)openErr;
+                       dispatch_semaphore_signal(sem);
+                   }];
+            if (![NSThread isMainThread]) {
+                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 100LL * NSEC_PER_MSEC));
+            }
+            return poll_for_app_focus(app, pid, 0.15);
+        }
+        return is_app_focused(app, pid);
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+        return poll_for_app_focus(app, pid, 0.10);
+    }
+}
+
 CypherDcStatus cypher_dc_focus_window(
     uint32_t window_id,
     uint32_t exclude_pid,
@@ -491,14 +595,7 @@ CypherDcStatus cypher_dc_focus_window(
             return CYPHER_DC_ERR_NOT_FOUND;
         }
 
-        if (@available(macOS 14.0, *)) {
-            [app activateWithOptions:0];
-        } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-        }
+        BOOL activated = activate_running_app_compat(app);
 
         if (AXIsProcessTrusted()) {
             CGRect bounds = CGRectZero;
@@ -515,13 +612,17 @@ CypherDcStatus cypher_dc_focus_window(
             }
         }
 
+        if (!activated) {
+            activated = is_app_focused(app, pid);
+        }
+
         BOOL seen = NO;
-        NSMutableDictionary *entry = [window_dict_from_cg_info(found, pid, &seen) mutableCopy];
+        NSMutableDictionary *entry = [window_dict_from_cg_info(found, activated ? pid : 0, &seen) mutableCopy];
         if (!entry) {
             set_error(err_out, @"target window has invalid geometry");
             return CYPHER_DC_ERR_NOT_FOUND;
         }
-        entry[@"isFocused"] = @(YES);
+        entry[@"isFocused"] = @(activated);
         return serialize_json(entry, json_out, err_out);
     }
 }
@@ -567,21 +668,6 @@ static NSString *normalize_app_name_ns(NSString *raw) {
             stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     }
     return trimmed;
-}
-
-static void activate_running_app_compat(NSRunningApplication *app) {
-    if (!app) {
-        return;
-    }
-    [app unhide];
-    if (@available(macOS 14.0, *)) {
-        [app activateWithOptions:0];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
-#pragma clang diagnostic pop
-    }
 }
 
 static NSString *bundle_display_name(NSBundle *bundle, NSURL *url) {
@@ -949,6 +1035,9 @@ CypherDcStatus cypher_dc_open_app(
         NSRunningApplication *finalApp = running;
 
         if (appUrl != nil) {
+            if (running != nil && !running.isTerminated) {
+                yield_activation_if_self_active(running);
+            }
             NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
             config.activates = YES;
             config.createsNewApplicationInstance = NO;
@@ -1073,6 +1162,11 @@ CypherDcStatus cypher_dc_hit_test(
         // Walk front-to-back across all layers >= 0 (including SecurityAgent sheets on
         // elevated layers) while skipping only desktop elements (layer < 0), invisible
         // windows (alpha <= 0), and our own click-through HUD & virtual cursor overlays.
+        // Collect overlapping elevated-layer candidates up through the first normal
+        // (`layer == 0`) window so Rust's `AccessPolicy::classify_hit_candidates` can
+        // skip transparent click-through macOS system overlays using AX confirmation
+        // while keeping SecurityAgent / self-PID / real banner hits fail-safe.
+        NSMutableArray *candidates = [NSMutableArray array];
         for (NSDictionary *info in windows) {
             NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
             int layer = layerNum ? [layerNum intValue] : 0;
@@ -1101,12 +1195,48 @@ CypherDcStatus cypher_dc_hit_test(
                 BOOL seen = NO;
                 NSDictionary *winJson = window_dict_from_cg_info(info, 0, &seen);
                 if (winJson) {
-                    return serialize_json(@{@"hit": @(YES), @"window": winJson}, json_out, err_out);
+                    [candidates addObject:winJson];
+                    if (layer == 0) {
+                        break;
+                    }
                 }
             }
         }
 
-        return serialize_json(@{@"hit": @(NO)}, json_out, err_out);
+        // Only query macOS Accessibility's real hit-tester when the topmost hit is an
+        // elevated-layer (`layer > 0`) window that could be a transparent system overlay.
+        pid_t axPid = 0;
+        if (candidates.count > 0 && AXIsProcessTrusted()) {
+            NSNumber *topLayer = candidates[0][@"layer"];
+            if (topLayer && [topLayer intValue] > 0) {
+                AXUIElementRef systemWide = AXUIElementCreateSystemWide();
+                if (systemWide) {
+                    AXUIElementSetMessagingTimeout(systemWide, 0.25f);
+                    AXUIElementRef hitElem = NULL;
+                    if (AXUIElementCopyElementAtPosition(systemWide, (float)x, (float)y, &hitElem) == kAXErrorSuccess &&
+                        hitElem != NULL) {
+                        pid_t resolvedPid = 0;
+                        if (AXUIElementGetPid(hitElem, &resolvedPid) == kAXErrorSuccess && resolvedPid > 0) {
+                            axPid = resolvedPid;
+                        }
+                        CFRelease(hitElem);
+                    }
+                    CFRelease(systemWide);
+                }
+            }
+        }
+
+        NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"hit": @(candidates.count > 0),
+            @"candidates": candidates,
+        }];
+        if (candidates.count > 0) {
+            payload[@"window"] = candidates[0];
+        }
+        if (axPid > 0) {
+            payload[@"axPid"] = @((uint32_t)axPid);
+        }
+        return serialize_json(payload, json_out, err_out);
     }
 }
 
