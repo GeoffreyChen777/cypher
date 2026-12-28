@@ -1241,15 +1241,8 @@ struct HomeView: View {
     }
 
     private var sessionsEmptyState: some View {
-        ContentUnavailableView {
-            Label("No Projects", systemImage: "folder.badge.plus")
-        } description: {
-            Text(
-                "Connect Cypher on a Mac or Linux device, then add a project folder. This phone is a remote control — no Runtime is needed here."
-            )
-        } actions: {
-            Button("Add Project") { showNewSpace = true }
-                .buttonStyle(.glass)
+        SessionsEmptyStateView(devices: model.devices) {
+            showNewSpace = true
         }
     }
 
