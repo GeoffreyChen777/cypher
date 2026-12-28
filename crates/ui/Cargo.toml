@@ -15,6 +15,7 @@ dev-capture = ["gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
 cypher-env.workspace = true
+cypher-harness.workspace = true
 cypher-proto.workspace = true
 similar.workspace = true
 cypher-doc.workspace = true
@@ -56,6 +57,5 @@ block.workspace = true
 raw-window-handle.workspace = true
 
 [dev-dependencies]
-cypher-harness.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true

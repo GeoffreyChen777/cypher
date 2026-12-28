@@ -1417,9 +1417,10 @@ struct Attention {
     notification_activity: crate::shell::notification_activity::DesktopActivity,
 }
 
-/// The boot splash: its phase and the fade-out timer.
+/// The boot splash: its phase, frame-clamped decode clock, and fade-out timer.
 struct Splash {
     phase: SplashPhase,
+    clock: loaders::SplashClock,
     task: Option<Task<()>>,
 }
 
@@ -1785,6 +1786,7 @@ impl Shell {
             titlebar: TitlebarState::default(),
             splash: Splash {
                 phase: SplashPhase::Visible,
+                clock: loaders::SplashClock::new(),
                 task: None,
             },
             save_task: None,

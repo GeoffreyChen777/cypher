@@ -393,6 +393,30 @@ impl AntigravityControl {
         self.status.ready()
     }
 
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    pub(crate) fn is_waiting_sign_in(&self) -> bool {
+        self.waiting_sign_in
+    }
+
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub(crate) fn connect(&mut self, cx: &mut Context<Self>) {
+        self.act(AgyAction::Connect, cx);
+    }
+
+    pub(crate) fn sign_in(&mut self, cx: &mut Context<Self>) {
+        self.act(AgyAction::SignIn, cx);
+    }
+
+    pub(crate) fn check(&mut self, cx: &mut Context<Self>) {
+        self.act(AgyAction::Check, cx);
+    }
+
     #[cfg(test)]
     pub(crate) fn waiting_sign_in(&self) -> bool {
         self.waiting_sign_in

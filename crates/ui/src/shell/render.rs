@@ -1555,15 +1555,44 @@ impl Render for Shell {
             window.request_animation_frame();
         }
 
-        // Boot splash overlay: visible → crossfades out on Ready → removed.
+        // Boot splash overlay: decrypt wordmark → hold until decoded && Ready →
+        // crossfade out on Ready → removed.
         let root = match self.splash.phase {
             SplashPhase::Visible => {
+                let reduced = self.motion.reduced_motion;
+                if !reduced && !self.splash.clock.finished() {
+                    self.splash.clock.tick(std::time::Instant::now());
+                }
+                let decoded = reduced || self.splash.clock.finished();
+                if decoded {
+                    let state = self.state.clone();
+                    self.advance_splash(&state, cx);
+                }
                 let theme = Theme::of(cx).clone();
-                root.child(loaders::splash_overlay(&theme, false))
+                match self.splash.phase {
+                    SplashPhase::Visible => {
+                        if !decoded {
+                            window.request_animation_frame();
+                        }
+                        let ready =
+                            matches!(self.state.read(cx).connection, ConnectionStatus::Ready);
+                        let t = if decoded {
+                            f64::INFINITY
+                        } else {
+                            self.splash.clock.elapsed()
+                        };
+                        let show_loading = loaders::splash_shows_loading(decoded, ready);
+                        root.child(loaders::splash_overlay(&theme, t, show_loading, false))
+                    }
+                    SplashPhase::FadingOut => {
+                        root.child(loaders::splash_overlay(&theme, f64::INFINITY, false, true))
+                    }
+                    SplashPhase::Gone => root,
+                }
             }
             SplashPhase::FadingOut => {
                 let theme = Theme::of(cx).clone();
-                root.child(loaders::splash_overlay(&theme, true))
+                root.child(loaders::splash_overlay(&theme, f64::INFINITY, false, true))
             }
             SplashPhase::Gone => root,
         };
@@ -1692,6 +1721,14 @@ impl Shell {
             && (window.focused(cx).is_none() || std::mem::take(&mut self.tiles.focus_pending))
         {
             self.focus_landing(window, cx);
+        } else if !restart_required
+            && matches!(gate, GatePhase::Ready)
+            && self.showing_setup()
+            && self.sync.flow == SyncFlow::Idle
+            && window.focused(cx).is_none()
+            && let Some(page) = &self.pages.setup
+        {
+            page.read(cx).focus_handle().focus(window, cx);
         }
         // The find bar can close out from under the keyboard — selecting
         // another chat closes find inside the transcript, which unmounts the

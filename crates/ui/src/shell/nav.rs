@@ -39,12 +39,32 @@ impl Shell {
         }
         let state = self.state.clone();
         let page = cx.new(|cx| SetupPage::new(state, cx));
-        self.pages.setup_sub = Some(cx.subscribe(&page, |this, _, event: &SetupEvent, cx| {
-            this.complete_setup(cx);
-            if matches!(event, SetupEvent::ConfigureProviders) {
-                this.open_providers(ProviderIntent::Add, cx);
-            }
-        }));
+        self.pages.setup_sub =
+            Some(
+                cx.subscribe(&page, |this, _, event: &SetupEvent, cx| match event {
+                    SetupEvent::Continue => {
+                        this.complete_setup(cx);
+                    }
+                    SetupEvent::ConfigureProviders => {
+                        this.complete_setup(cx);
+                        this.open_providers(ProviderIntent::List, cx);
+                    }
+                    SetupEvent::StartSyncSignIn => {
+                        this.start_sign_in(cx);
+                    }
+                    SetupEvent::StepChanged => {
+                        cx.notify();
+                    }
+                    SetupEvent::Finish { space_id, bot } => {
+                        this.complete_setup(cx);
+                        if let Some(bot) = bot.clone() {
+                            this.show_new_bot(bot, cx);
+                        } else if let Some(space_id) = space_id.clone() {
+                            this.land_in_space(space_id, cx);
+                        }
+                    }
+                }),
+            );
         self.pages.setup = Some(page);
     }
 
@@ -62,10 +82,43 @@ impl Shell {
     pub(super) fn render_setup_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.ensure_setup_page(cx);
         let theme = Theme::of(cx).clone();
+        let step_label = self
+            .pages
+            .setup
+            .as_ref()
+            .map(|page| page.read(cx).step().header_label())
+            .unwrap_or_default();
         let inner = match &self.pages.setup {
             Some(page) => page.clone().into_any_element(),
             None => Empty.into_any_element(),
         };
+        let fullscreen = self.titlebar.fullscreen.unwrap_or(false);
+        let left_inset: f32 = if cfg!(target_os = "macos") && !fullscreen {
+            84.0
+        } else {
+            16.0
+        };
+        let right_inset = titlebar_right_padding(cfg!(target_os = "windows"), 16.0);
+        let side_inset = left_inset.max(right_inset);
+        let titlebar = self.titlebar_drag_region(
+            "setup-titlebar",
+            div()
+                .flex_none()
+                .w_full()
+                .h(px(42.0))
+                .px(px(side_inset))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text_muted.opacity(0.75))
+                        .child(SharedString::from(step_label)),
+                ),
+            cx,
+        );
         div()
             .id("setup-overlay")
             .absolute()
@@ -76,12 +129,20 @@ impl Shell {
             .child(grid_backdrop(&theme))
             .child(
                 div()
-                    .id("setup-overlay-body")
                     .absolute()
                     .inset_0()
                     .size_full()
-                    .min_h_0()
-                    .child(inner),
+                    .flex()
+                    .flex_col()
+                    .child(titlebar)
+                    .child(
+                        div()
+                            .id("setup-overlay-body")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(inner),
+                    ),
             )
             .into_any_element()
     }

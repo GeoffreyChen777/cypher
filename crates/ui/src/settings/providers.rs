@@ -22,13 +22,13 @@ use crate::{
 };
 
 mod dialogs;
-mod model;
+pub(crate) mod model;
 mod oauth;
 mod rows;
 
 use model::*;
 
-const CLAUDE_CODE_INSTALL: &str = "https://code.claude.com/docs/en/quickstart";
+pub(crate) const CLAUDE_CODE_INSTALL: &str = "https://code.claude.com/docs/en/quickstart";
 
 fn status_color(theme: &Theme, state: &str) -> gpui::Hsla {
     match state {

@@ -41,21 +41,21 @@ impl CustomProviderKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Field {
+pub(crate) enum Field {
     Name,
     Url,
     Key,
 }
 
 #[derive(Default)]
-pub(super) struct FieldErrors {
-    pub(super) name: Option<&'static str>,
-    pub(super) url: Option<&'static str>,
-    pub(super) key: Option<&'static str>,
+pub(crate) struct FieldErrors {
+    pub(crate) name: Option<&'static str>,
+    pub(crate) url: Option<&'static str>,
+    pub(crate) key: Option<&'static str>,
 }
 
 impl FieldErrors {
-    pub(super) fn first(&self) -> Option<Field> {
+    pub(crate) fn first(&self) -> Option<Field> {
         if self.name.is_some() {
             Some(Field::Name)
         } else if self.url.is_some() {
@@ -91,7 +91,7 @@ pub(super) fn normalized_url(value: &str) -> Option<String> {
     Some(url.to_string().trim_end_matches('/').into())
 }
 
-pub(super) fn validate_form(
+pub(crate) fn validate_form(
     name: &str,
     url: &str,
     key: &str,
@@ -141,15 +141,15 @@ pub(super) fn status_label(provider: &PiProviderInfo) -> &'static str {
     }
 }
 
-pub(super) fn is_oauth(provider: &PiProviderInfo) -> bool {
+pub(crate) fn is_oauth(provider: &PiProviderInfo) -> bool {
     provider.provider_type == "oauth"
 }
 
-pub(super) fn is_claude_cli(provider: &PiProviderInfo) -> bool {
+pub(crate) fn is_claude_cli(provider: &PiProviderInfo) -> bool {
     provider.provider_type == "claude-cli"
 }
 
-pub(super) fn is_subscription(provider: &PiProviderInfo) -> bool {
+pub(crate) fn is_subscription(provider: &PiProviderInfo) -> bool {
     is_oauth(provider) || is_claude_cli(provider)
 }
 
@@ -203,7 +203,7 @@ pub(super) fn connection_groups(providers: &[PiProviderInfo]) -> ConnectionGroup
     }
 }
 
-pub(super) fn provider_title(provider: &PiProviderInfo) -> String {
+pub(crate) fn provider_title(provider: &PiProviderInfo) -> String {
     provider
         .title
         .clone()

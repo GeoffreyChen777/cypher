@@ -622,24 +622,28 @@ impl Shell {
             overlays.push(overlay);
         }
 
-        if let Some(sync) = self.render_sync_overlay(viewport, cx) {
-            overlays.push(sync);
-        }
-
         // Every layer but the Comment pill floats over the whole window,
         // where a native HTML preview would cover it.
         let mut covering = !overlays.is_empty();
 
-        // The shared Comment pill/editor, LAST so it paints above every
-        // clipped surface (transcript, diff panes, terminal).
+        // The shared Comment pill/editor, painted above every clipped surface
+        // (transcript, diff panes, terminal).
         self.comments.popup.update(cx, |popup, cx| {
             if let Some(ui) = popup.render(window, cx) {
                 overlays.push(ui);
             }
         });
 
+        // First-run onboarding wizard sits below the sync/org dialogs so that
+        // triggering "Sign in & enable sync" from Step 1 never hides the
+        // sign-in, organization picker, or local-to-synced switch cards.
         if self.showing_setup() {
             overlays.push(self.render_setup_overlay(cx));
+            covering = true;
+        }
+
+        if let Some(sync) = self.render_sync_overlay(viewport, cx) {
+            overlays.push(sync);
             covering = true;
         }
 
