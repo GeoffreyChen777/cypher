@@ -1208,8 +1208,8 @@ private func inputAnswerPairs(
             .filter { !$0.isEmpty }
             .joined(separator: ", ")
         guard !joined.isEmpty else { continue }
-        let promptText = QuestionPresentation(q).question
-        let cleanQ = promptText.isEmpty ? QuestionPresentation(q).header : promptText
+        let presentation = QuestionPresentation(q)
+        let cleanQ = presentation.prompt.isEmpty ? presentation.header : presentation.prompt
         let collapsedQ = cleanQ.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         out.append(InputAnswerPair(question: collapsedQ, answer: joined))
     }

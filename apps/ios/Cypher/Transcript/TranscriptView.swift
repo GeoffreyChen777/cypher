@@ -1160,7 +1160,7 @@ struct TranscriptView: View {
         _ row: TranscriptRow, lastEntryId: String?, earlierRounds: Int, revealAnchor: String?
     ) -> some View {
         let nestedRailGap = row.nested && row.topGap > 0
-        VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             if nestedRailGap {
                 // Keep a work run's vertical timeline rail unbroken across
                 // inter-row gaps (desktop `render.rs` `is_nested` gap bridge).
