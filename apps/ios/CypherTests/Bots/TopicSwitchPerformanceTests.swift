@@ -12,6 +12,7 @@ import Loro
 import Observation
 import SwiftUI
 import XCTest
+import os
 @testable import Cypher
 
 @MainActor
@@ -347,43 +348,43 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         _ = store.chatTree
 
         // 1. No-op re-projection (e.g. ack or unchanged rows) invalidates ZERO observable collections.
-        var devicesChanged = false
-        var spacesChanged = false
-        var chatsChanged = false
-        var sessionsChanged = false
-        var botRecordsChanged = false
+        let devicesChanged = OSAllocatedUnfairLock(initialState: false)
+        let spacesChanged = OSAllocatedUnfairLock(initialState: false)
+        let chatsChanged = OSAllocatedUnfairLock(initialState: false)
+        let sessionsChanged = OSAllocatedUnfairLock(initialState: false)
+        let botRecordsChanged = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
             _ = store.devices
         } onChange: {
-            devicesChanged = true
+            devicesChanged.withLock { $0 = true }
         }
         withObservationTracking {
             _ = store.spaces
         } onChange: {
-            spacesChanged = true
+            spacesChanged.withLock { $0 = true }
         }
         withObservationTracking {
             _ = store.chats
         } onChange: {
-            chatsChanged = true
+            chatsChanged.withLock { $0 = true }
         }
         withObservationTracking {
             _ = store.sessions
         } onChange: {
-            sessionsChanged = true
+            sessionsChanged.withLock { $0 = true }
         }
         withObservationTracking {
             _ = store.botRecords
         } onChange: {
-            botRecordsChanged = true
+            botRecordsChanged.withLock { $0 = true }
         }
 
         store.project()
-        XCTAssertFalse(devicesChanged)
-        XCTAssertFalse(spacesChanged)
-        XCTAssertFalse(chatsChanged)
-        XCTAssertFalse(sessionsChanged)
-        XCTAssertFalse(botRecordsChanged)
+        XCTAssertFalse(devicesChanged.withLock { $0 })
+        XCTAssertFalse(spacesChanged.withLock { $0 })
+        XCTAssertFalse(chatsChanged.withLock { $0 })
+        XCTAssertFalse(sessionsChanged.withLock { $0 })
+        XCTAssertFalse(botRecordsChanged.withLock { $0 })
         XCTAssertEqual(onProjectCalls, 0)
         XCTAssertEqual(store.topicLeadVersion, initialLeadVersion)
 
@@ -396,11 +397,11 @@ final class TopicSwitchPerformanceTests: XCTestCase {
                 "seq": .int(1), "state": .string("open"), "reason": .string("first"), "openedAt": .int(1_000),
             ])
         store.project()
-        XCTAssertFalse(devicesChanged, "botSegments change must not invalidate devices")
-        XCTAssertFalse(spacesChanged, "botSegments change must not invalidate spaces")
-        XCTAssertFalse(chatsChanged, "botSegments change must not invalidate chats")
-        XCTAssertFalse(sessionsChanged, "botSegments change must not invalidate sessions")
-        XCTAssertTrue(botRecordsChanged)
+        XCTAssertFalse(devicesChanged.withLock { $0 }, "botSegments change must not invalidate devices")
+        XCTAssertFalse(spacesChanged.withLock { $0 }, "botSegments change must not invalidate spaces")
+        XCTAssertFalse(chatsChanged.withLock { $0 }, "botSegments change must not invalidate chats")
+        XCTAssertFalse(sessionsChanged.withLock { $0 }, "botSegments change must not invalidate sessions")
+        XCTAssertTrue(botRecordsChanged.withLock { $0 })
         XCTAssertEqual(onProjectCalls, 1)
         XCTAssertNotEqual(store.topicLeadVersion, initialLeadVersion)
 
@@ -419,7 +420,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         let openTopics = data.allOpenTopics(of: bot.id)
         XCTAssertGreaterThanOrEqual(openTopics.count, 2, "Demo Atlas workspace should have multiple open topics")
 
-        var nonTopicInvalidated = false
+        let nonTopicInvalidated = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
             let tree = data.chatTree
             _ = model.allChats
@@ -428,7 +429,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
             _ = data.boardNeedRows(bot, tree: tree)
             _ = data.openTopics(of: bot, primaryChat: nil, tree: tree)
         } onChange: {
-            nonTopicInvalidated = true
+            nonTopicInvalidated.withLock { $0 = true }
         }
 
         // Host ActiveViewedChatBridge and switch focused topic; bridge updates notifications
@@ -444,7 +445,7 @@ final class TopicSwitchPerformanceTests: XCTestCase {
             model.notifications.currentChat == targetChatId
         }
         XCTAssertFalse(
-            nonTopicInvalidated,
+            nonTopicInvalidated.withLock { $0 },
             "Switching focusedTopicChatByBot must not invalidate Home/non-topic sidebar reads")
     }
 
@@ -661,15 +662,21 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         coordinator.updateInsetTop(740)
         coordinator.setStatusRowTrailing(true)
 
-        let scrollA = coordinator.state(for: "topic-a")
+        let (scrollA, mountA1) = coordinator.activeTranscript(for: "topic-a")
         XCTAssertEqual(scrollA.insetTopGlobalY, 740)
         XCTAssertEqual(scrollA.insetTopChangedAt, 0, "Carried inset must not trigger 120ms movement delay")
         XCTAssertTrue(scrollA.statusRowTrailing)
         scrollA.pinned = false
         scrollA.visibleRowIds = ["entry-42"]
 
-        let scrollB = coordinator.state(for: "topic-b")
+        // Re-reading the active topic preserves both ScrollState and MountID.
+        let (scrollAAgain, mountA1Again) = coordinator.activeTranscript(for: "topic-a")
+        XCTAssertTrue(scrollAAgain === scrollA)
+        XCTAssertEqual(mountA1Again, mountA1)
+
+        let (scrollB, mountB) = coordinator.activeTranscript(for: "topic-b")
         XCTAssertFalse(scrollA === scrollB)
+        XCTAssertNotEqual(mountB, mountA1)
         XCTAssertEqual(scrollB.insetTopGlobalY, 740)
         XCTAssertEqual(scrollB.insetTopChangedAt, 0)
         XCTAssertTrue(scrollB.pinned)
@@ -679,6 +686,13 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         XCTAssertTrue(savedA === scrollA)
         XCTAssertEqual(savedA?.visibleRowIds, ["entry-42"])
         XCTAssertNil(coordinator.takeStateForSaving(chatId: "topic-a"))
+
+        // Returning A -> B -> A allocates a strictly new MountID so SwiftUI never
+        // revives a still-departing TranscriptView(A) with an unwired ScrollState.
+        let (scrollA2, mountA2) = coordinator.activeTranscript(for: "topic-a")
+        XCTAssertFalse(scrollA2 === scrollA)
+        XCTAssertNotEqual(mountA2, mountA1)
+        XCTAssertEqual(mountA2.chatId, "topic-a")
     }
 
     func testSameWorkspaceTopicSwitchReusesSessionShellComposerAndDuoVerticalRail() async throws {
@@ -751,7 +765,9 @@ final class TopicSwitchPerformanceTests: XCTestCase {
         // Switch back to topic 1: draft restored, same ComposerUITextView, zero rail churn.
         store1.hasRevealed = false
         model.selectWorkspaceTopic(botId: bot.id, chatId: topic1)
-        try await waitUntil("topic1 restored with draft and balanced tracking") {
+        try await waitUntil(
+            "topic1 restored with draft and balanced tracking (onScreen=\(model.onScreenSessions), focused=\(model.focusedTopicChatByBot[bot.id] ?? "nil"), store1Revealed=\(store1.hasRevealed), editorText=\(String(describing: firstSubview(ComposerUITextView.self, in: hosted.window)?.text)))"
+        ) {
             model.onScreenSessions[topic1] == 1
                 && model.onScreenSessions[topic2] == nil
                 && store1.hasRevealed

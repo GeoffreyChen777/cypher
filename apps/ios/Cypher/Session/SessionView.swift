@@ -19,7 +19,17 @@ import SwiftUI
 /// without letting a disappearing `TranscriptView` clobber the incoming one.
 @MainActor
 final class SessionScrollCoordinator {
+    /// Strictly monotonic identity for each `TranscriptView` mount so a fast
+    /// `A -> B -> A` topic switch never collides with an outgoing `TranscriptView`
+    /// that SwiftUI hasn't finished removing yet (which would revive the old view
+    /// with a fresh, unwired `ScrollState` and skip `.task` / `settleToBottom()`).
+    struct MountID: Hashable {
+        let chatId: String
+        let generation: UInt64
+    }
+
     private var currentChatId: String?
+    private var currentGeneration: UInt64 = 0
     private var current = ScrollState()
     private var retired: [String: ScrollState] = [:]
     private var insetTopGlobalY: CGFloat = 0
@@ -33,6 +43,7 @@ final class SessionScrollCoordinator {
         if let previousId = currentChatId {
             retired[previousId] = current
         }
+        currentGeneration &+= 1
         let next = ScrollState()
         next.insetTopGlobalY = insetTopGlobalY
         next.insetTopChangedAt = 0
@@ -41,6 +52,11 @@ final class SessionScrollCoordinator {
         currentChatId = chatId
         current = next
         return next
+    }
+
+    func activeTranscript(for chatId: String) -> (scroll: ScrollState, mountId: MountID) {
+        let scroll = state(for: chatId)
+        return (scroll, MountID(chatId: chatId, generation: currentGeneration))
     }
 
     func takeStateForSaving(chatId: String) -> ScrollState? {
@@ -1754,7 +1770,7 @@ struct SessionView: View {
     private func content(chat: Chat, store: SessionStore) -> some View {
         let status = liveStatus(chat: chat)
         let encryption = model.encryptionNotice(for: chat, store: store)
-        let activeScroll = scrollCoordinator.state(for: chat.id)
+        let (activeScroll, transcriptMountId) = scrollCoordinator.activeTranscript(for: chat.id)
         let catalog = model.piCatalog(for: chat.deviceId)
         // The composer is a bottom SAFE-AREA BAR on the transcript, not a
         // VStack sibling: the scroll view then spans the full height down to
@@ -1762,13 +1778,17 @@ struct SessionView: View {
         // keyboard-dismiss (scrollDismissesKeyboard(.interactively) in
         // TranscriptView) track a downward drag — with a sibling composer the
         // scroll view ends above the keyboard and the pan never engages it.
-        // `.id(chat.id)` is scoped ONLY to `TranscriptView` inside a stable
-        // `ZStack` container so `.safeAreaBar(edge: .bottom)` (which hosts
-        // `ComposerView` and `ComposerUITextView`) keeps its identity across
-        // same-workspace parallel topic switches without tearing down.
+        // `.id(transcriptMountId)` is scoped ONLY to `TranscriptView` inside a
+        // stable `ZStack` container so `.safeAreaBar(edge: .bottom)` (which
+        // hosts `ComposerView` and `ComposerUITextView`) keeps its identity
+        // across same-workspace parallel topic switches without tearing down,
+        // while the monotonic generation prevents a rapid `A -> B -> A` switch
+        // from reviving a still-departing `TranscriptView(A)` with an unwired
+        // `ScrollState`.
         return ZStack {
             TranscriptView(store: store, chatId: chat.id, scroll: activeScroll)
-                .id(chat.id)
+                .id(transcriptMountId)
+                .transition(.identity)
         }
         .padding(.leading, duoOcclusionInsets.leading)
         .padding(.trailing, duoOcclusionInsets.trailing)
