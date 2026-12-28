@@ -236,12 +236,15 @@ impl EngineHandle {
             config.ipc_socket == cypher_env::ipc_socket(&config.data_dir)?,
             "Engine IPC socket does not match the selected data directory"
         );
-        // Invariant: at most one bootstrap in this process runs probe+embed at
-        // a time. The winner binds the deferred IPC listener before releasing
-        // the gate, so a concurrent viewport's probe finds it and attaches as
-        // Remote instead of racing it for the data dir.
-        static BOOTSTRAP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _gate = BOOTSTRAP_GATE.lock().await;
+        // Invariant: at most one bootstrap per data directory (identified by
+        // its canonical IPC socket) runs probe+embed at a time. The winner
+        // binds the deferred IPC listener before releasing the gate, so a
+        // concurrent viewport's probe finds it and attaches as Remote instead
+        // of racing it for the data dir. Keying per socket also prevents
+        // independent data dirs (for example parallel unit tests) from queuing
+        // behind each other.
+        let gate = bootstrap_gate_for(&config.ipc_socket);
+        let _gate = gate.lock().await;
 
         if let Some(handle) =
             Self::attach_to_daemon(&config.ipc_socket, &config.data_dir, handshake_timeout).await?
@@ -481,6 +484,25 @@ impl EngineHandle {
     pub async fn shutdown(&self) {
         self.inner.shutdown().await;
     }
+}
+
+/// Per-IPC-socket bootstrap mutex, pruned automatically once idle.
+fn bootstrap_gate_for(ipc_socket: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut map = GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(ipc_socket).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(ipc_socket.to_path_buf(), Arc::downgrade(&gate));
+    gate
 }
 
 /// Query the current protocol first, with a conservative fallback for daemons
