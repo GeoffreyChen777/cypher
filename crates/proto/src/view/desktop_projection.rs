@@ -73,8 +73,24 @@ fn target(v: &Value) -> Value {
     json!({"windowId":v["windowId"].as_u64(),"isFocused":v["isFocused"].as_bool()})
 }
 
+fn project_route(source: &Value, out: &mut Value) {
+    if matches!(
+        source["deliveryRoute"].as_str(),
+        Some("background_ax" | "background_pid" | "foreground" | "mixed")
+    ) {
+        out["deliveryRoute"] = source["deliveryRoute"].clone();
+    }
+}
+
 pub fn desktop_safe_output(v: &Value) -> Value {
     let mut out = json!({});
+    project_route(v, &mut out);
+    if matches!(
+        v["status"].as_str(),
+        Some("dispatched_unverified" | "waited")
+    ) {
+        out["status"] = v["status"].clone();
+    }
     for k in [
         "windowId",
         "displayId",
@@ -99,6 +115,8 @@ pub fn desktop_safe_output(v: &Value) -> Value {
         "launched",
         "activated",
         "requestedActivation",
+        "effectVerified",
+        "goalVerified",
     ] {
         if let Some(b) = v[k].as_bool() {
             out[k] = json!(b);
@@ -114,7 +132,12 @@ pub fn desktop_safe_output(v: &Value) -> Value {
     }
     if let Some(items) = v["completed"].as_array() {
         out["completed"] = Value::Array(items.iter().take(8).map(|item| {
-            json!({"actionKind":item["actionKind"].as_str().and_then(desktop_action_name).unwrap_or("action")})
+            let mut step = json!({"actionKind":item["actionKind"].as_str().and_then(desktop_action_name).unwrap_or("action")});
+            project_route(item,&mut step);
+            if let Some(b) = item["requiresObservation"].as_bool() {
+                step["requiresObservation"] = json!(b);
+            }
+            step
         }).collect());
     }
     let shot = v.get("screenshot").filter(|s| s.is_object()).unwrap_or(v);
@@ -176,6 +199,24 @@ pub fn desktop_safe_progress(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_route_is_allowlisted_without_receipt_or_error_text() {
+        let value = json!({"status":"dispatched_unverified","effectVerified":false,
+            "deliveryRoute":"mixed","guidance":"secret","completed":[
+                {"actionKind":"ax_press","deliveryRoute":"background_ax","requiresObservation":true,"title":"secret"},
+                {"actionKind":"click","deliveryRoute":"background_pid","point":"secret"}]});
+        let out = desktop_safe_output(&value);
+        assert_eq!(out["deliveryRoute"], "mixed");
+        assert_eq!(out["completed"][0]["deliveryRoute"], "background_ax");
+        assert_eq!(out["completed"][1]["deliveryRoute"], "background_pid");
+        assert_eq!(out["effectVerified"], false);
+        assert!(!out.to_string().contains("secret"));
+        assert_eq!(
+            desktop_safe_output(&json!({"deliveryRoute":"secret","status":"secret",
+            "completed":[{"actionKind":"secret","deliveryRoute":"secret","requiresObservation":"secret"}]})),
+            json!({"completed":[{"actionKind":"action"}]})
+        );
+    }
     #[test]
     fn no_free_text_or_paths_survive_desktop_projection() {
         let data = json!({"goal":"secret","summary":"secret","outline":"secret","error":"secret",

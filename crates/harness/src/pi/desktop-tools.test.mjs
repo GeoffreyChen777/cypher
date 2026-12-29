@@ -412,6 +412,27 @@ test("forwards desktop_windows open_app and desktop_act maxSettleMs cleanly", as
   });
 });
 
+test("AX generation and uncertain-result guidance reach the model without replay", async () => {
+  const calls = [];
+  const dispatch = JSON.stringify({
+    deliveryRoute: "background_ax", status: "dispatched_unverified", effectVerified: false,
+  });
+  const refused = "[effect.unobserved] Inspect the bound window. Do not replay.";
+  globalThis.desktopEngine = async (_, params) => {
+    calls.push(params);
+    return { text: calls.length === 1 ? dispatch : refused, images: [], isError: calls.length > 1 };
+  };
+  const tool = registerWithEnv({}).get("desktop_act");
+  const args = { action: { type: "ax_press", refId: "e5" }, expectedGeneration: 173, screenshotAfter: false };
+  const sent = await tool.execute("press-once", args);
+  assert.deepEqual(calls.map(c => c.args), [args]);
+  assert.equal(sent.content[0].text, dispatch);
+  const denied = await tool.execute("no-dependent-step", { action: { type: "hotkey", key: "return" } });
+  assert.equal(denied.isError, true);
+  assert.equal(denied.content[0].text, refused);
+  assert.equal(calls.length, 2);
+});
+
 test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards DesktopTool RPC", async () => {
   assert.deepEqual(
     DESKTOP_RUN_TOOL_DESCRIPTORS.map((t) => t.name),
