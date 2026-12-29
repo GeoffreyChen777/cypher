@@ -83,6 +83,71 @@ fn pinned_fixture() -> tempfile::TempDir {
     dir
 }
 
+struct Witness(std::process::Child);
+impl Witness {
+    fn start(dir: &std::path::Path) -> Self {
+        use std::{
+            io::Read,
+            process::{Command, Stdio},
+        };
+        let exe = dir.join("watch");
+        assert!(
+            Command::new("/usr/bin/swiftc")
+                .args(["-j", "2"])
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../scripts/cu-e2e/ChromeWatch.swift"
+                ))
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut witness = Self(
+            Command::new(exe)
+                .env_clear()
+                .current_dir(dir)
+                .env("HOME", dir)
+                .env("CFFIXED_USER_HOME", dir)
+                .env("TMPDIR", dir)
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut ready = [0];
+        witness
+            .0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut ready)
+            .unwrap();
+        assert_eq!(ready, [1]);
+        witness
+    }
+    fn finish(mut self, dir: &std::path::Path) {
+        use std::io::Read;
+        std::fs::write(dir.join("finished"), []).unwrap();
+        let status = self.0.wait().unwrap();
+        let mut report = String::new();
+        self.0
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_to_string(&mut report)
+            .unwrap();
+        print!("{report}");
+        assert!(status.success());
+    }
+}
+impl Drop for Witness {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn host() -> (
     tempfile::TempDir,
     DesktopController,
@@ -296,8 +361,63 @@ async fn browser_scope_never_inherits_native_approval_or_arguments() {
     assert!(mock.recorded_actions().is_empty());
 }
 
+#[tokio::test]
+async fn browser_requires_esc_and_respects_blocklist_before_prompting() {
+    for deny_esc in [true, false] {
+        let (_dir, desktop, mock) = host();
+        desktop.set_approval_bridge(Some(Arc::new(|_, _| panic!("policy precedes approval"))));
+        if deny_esc {
+            mock.set_esc_unavailable(true);
+        } else {
+            let mut settings = desktop.settings().unwrap();
+            settings.blocked_bundle_ids.push("com.google.Chrome".into());
+            desktop.set_settings(&settings).unwrap();
+        }
+        let result = desktop
+            .execute_tool(
+                "fixture",
+                "desktop_windows",
+                json!({"action":"open_browser","url":URL}),
+                None,
+            )
+            .await;
+        assert!(result.is_err());
+        assert!(mock.recorded_actions().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn isolated_subrun_forbids_native_and_mismatched_page_before_approval() {
+    let (_dir, desktop, mock) = host();
+    let guard = desktop.acquire_guard("fixture").unwrap();
+    let mut tracker = super::super::SubRunTracker::new(4, None, None, guard.cancel_token().clone());
+    tracker.browser_url = Some(URL.into());
+    let tracker = Arc::new(std::sync::Mutex::new(tracker));
+    lock(&desktop.inner.active_subruns).insert("fixture".into(), tracker.clone());
+    desktop.set_approval_bridge(Some(Arc::new(|_, _| {
+        panic!("wrong target must never prompt")
+    })));
+    for (tool, args) in [
+        ("desktop_screenshot", json!({})),
+        (
+            "desktop_windows",
+            json!({"action":"open_browser","url":format!("{URL}different")}),
+        ),
+    ] {
+        let err = desktop
+            .execute_tool("fixture", tool, args, None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("target mismatch"));
+    }
+    let state = lock(&tracker);
+    assert_eq!(state.steps_executed, 2);
+    assert!(!state.actions.join(" ").contains("different"));
+    assert!(mock.recorded_screenshots().is_empty());
+}
+
 async fn exercise_interrupts() {
-    for mode in ["escape", "stop", "revoke", "drop"] {
+    for mode in ["escape", "stop", "revoke", "drop", "actor_end"] {
         let (_dir, desktop, mock) = host();
         let (s, _) = run(
             &desktop,
@@ -338,6 +458,11 @@ async fn exercise_interrupts() {
                     .unwrap();
             }
             "drop" => task.abort(),
+            "actor_end" => {
+                let guard = desktop.acquire_guard("fixture").unwrap();
+                desktop.retire_browser_run(&guard);
+                assert!(guard.is_cancelled());
+            }
             _ => unreachable!(),
         }
         if mode == "drop" {
@@ -360,10 +485,37 @@ async fn exercise_interrupts() {
     }
 }
 
+async fn exercise_tab_and_button() {
+    let (_dir, desktop, _mock) = host();
+    let (state, _) = run(&desktop, json!({"action":"open_browser","url":URL})).await;
+    let child = identity(&desktop);
+    let text = json!({"type":"type_text","text":"按钮🙂"});
+    let refused = desktop
+        .execute_tool("fixture", "desktop_act", act(&state, text.clone()), None)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("No key sent"));
+    let (s, _) = run(&desktop, act(&state, json!({"type":"hotkey","spec":"tab"}))).await;
+    assert_eq!(s["focusedRole"], "textbox");
+    let (s, _) = run(&desktop, act(&s, text)).await;
+    let (s, _) = run(&desktop, act(&s, json!({"type":"click","x":250,"y":40}))).await;
+    assert_eq!(
+        receipt(&s),
+        "result=按钮🙂; submits=1; down=1; held=0; up=1; bad=0; ink=0; dx=0; keys=0; y=0"
+    );
+    desktop.release_for_chat("fixture", crate::computer_use::ReleaseReason::TurnCompleted);
+    cleaned(child);
+    println!(
+        "confirmed Tab focus and exactly one trusted pointer submit after refused unfocused typing"
+    );
+}
+
 async fn exercise_denials() {
     for path in [
         "upload",
         "download",
+        "popup",
+        "permission",
         "sensitive",
         "redirect",
         "hash",
@@ -372,7 +524,7 @@ async fn exercise_denials() {
     ] {
         let (_dir, desktop, mock) = host();
         let open = json!({"action":"open_browser","url":format!("{URL}{path}")});
-        if matches!(path, "upload" | "download") {
+        if matches!(path, "upload" | "download" | "popup") {
             let err = desktop
                 .execute_tool("fixture", "desktop_windows", open, None)
                 .await
@@ -381,6 +533,13 @@ async fn exercise_denials() {
         } else {
             let (s, _) = run(&desktop, open).await;
             let child = identity(&desktop);
+            if path == "permission" {
+                mock.set_tcc_status(cypher_desktop_control::TccStatus {
+                    accessibility: false,
+                    screen_recording: true,
+                    macos_supported: true,
+                });
+            }
             if matches!(path, "timeout" | "exit") {
                 let mut slot = lock(&desktop.inner.lock_state);
                 let pipe = &mut slot.as_mut().unwrap().browser.as_mut().unwrap().pipe;
@@ -397,6 +556,7 @@ async fn exercise_denials() {
                 .unwrap_err()
                 .to_string();
             let expected = match path {
+                "permission" => "Accessibility",
                 "exit" => "pipe closed",
                 "timeout" => "timed out",
                 "sensitive" => "Sensitive",
@@ -422,9 +582,10 @@ async fn exercise_denials() {
 }
 
 #[tokio::test]
-#[ignore = "real signed-by-archive isolated Chrome, no live model, no real web"]
+#[ignore = "real SHA-256-pinned isolated Chrome, no live model, no real web"]
 async fn real_isolated_chrome() {
-    let _chrome = pinned_fixture();
+    let chrome = pinned_fixture();
+    let witness = Witness::start(chrome.path());
     let rounds: usize = std::env::var("CU_ROUNDS")
         .unwrap_or_else(|_| "1".into())
         .parse()
@@ -552,6 +713,8 @@ async fn real_isolated_chrome() {
         assert!(mock.recorded_actions().is_empty() && mock.recorded_screenshots().is_empty());
         println!("round={i} openMs={cold} {result} clean");
     }
+    exercise_tab_and_button().await;
     exercise_interrupts().await;
     exercise_denials().await;
+    witness.finish(chrome.path());
 }

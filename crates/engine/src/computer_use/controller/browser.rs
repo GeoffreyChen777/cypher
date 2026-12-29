@@ -150,12 +150,34 @@ impl Request {
 }
 
 impl DesktopController {
-    pub(in crate::computer_use) fn close_browser(&self, guard: &DesktopGuard) {
+    // Called after unregistering the actor. A driver could end its stream
+    // while a primitive owns the page (and the slot temporarily looks empty).
+    // In that case revoke the worker's admission token, not just the slot.
+    pub(in crate::computer_use) fn retire_browser_run(&self, guard: &DesktopGuard) {
+        let Some(serial) = lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|s| s.lock_id == guard.lock_id)
+            .map(|s| s.serial.clone())
+        else {
+            return;
+        };
+        if let Ok(_exclusive) = serial.try_lock() {
+            self.close_browser(guard);
+        } else {
+            self.inner.release_lock_by_id(
+                guard.lock_id,
+                super::ReleaseReason::TurnInterrupted,
+                false,
+            );
+        }
+    }
+
+    fn close_browser(&self, guard: &DesktopGuard) -> bool {
         let owned = lock(&self.inner.lock_state)
             .as_mut()
             .filter(|s| s.lock_id == guard.lock_id)
             .and_then(|s| s.browser.take());
-        drop(owned);
+        owned.is_some()
     }
 
     fn check_browser(&self, guard: &DesktopGuard, tool: &str, grant: Option<&str>) -> Result<()> {
@@ -168,9 +190,21 @@ impl DesktopController {
         if self.inner.is_read_only_session(guard.chat_id()) {
             return Err(error("Isolated Chrome blocked in read-only mode."));
         }
+        // A retained Esc guard is not itself proof that Accessibility is
+        // still granted after the user tightens OS permissions.
+        if !guard
+            .backend
+            .tcc_status()
+            .is_ok_and(|s| s.macos_supported && s.accessibility)
+        {
+            self.close_browser(guard);
+            return Err(error(
+                "Isolated Chrome requires active Accessibility for physical Esc. Page closed.",
+            ));
+        }
         for id in [
             "com.google.Chrome",
-            "com.google.Chrome.forTesting",
+            "com.google.chrome.for.testing",
             "com.google.Chrome.helper",
             "com.google.Chrome.helper.renderer",
         ] {
@@ -265,7 +299,9 @@ impl DesktopController {
                 })
             }
             Request::Close => {
-                self.close_browser(guard);
+                if !self.close_browser(guard) {
+                    return Err(error(ABSENT));
+                }
                 return Ok(DesktopToolReply::ok(
                     r#"{"deliveryRoute":"isolated_chrome","closed":true}"#,
                 ));
@@ -278,10 +314,11 @@ impl DesktopController {
                         .filter(|s| s.lock_id == guard.lock_id)
                         .ok_or_else(|| error(ABSENT))?;
                     let page = state.browser.as_ref().ok_or_else(|| error(ABSENT))?;
-                    if let Request::Input(generation, _) = request
-                        && generation != page.generation
-                    {
-                        return Err(error(STALE));
+                    if let Request::Input(generation, action) = &request {
+                        if *generation != page.generation {
+                            return Err(error(STALE));
+                        }
+                        page.check_focus(action)?;
                     }
                     state.browser.take().unwrap()
                 };

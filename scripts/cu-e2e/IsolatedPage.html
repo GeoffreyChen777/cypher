@@ -60,5 +60,6 @@ if (typeof window.open!=="undefined" || typeof document.execCommand!=="undefined
     bad++;
 if (location.pathname==="/upload") q.type="file";
 if (location.pathname==="/download") document.querySelector("button").setAttribute("download","file");
+if (location.pathname==="/popup") form.target="_blank";
 report();
 </script>

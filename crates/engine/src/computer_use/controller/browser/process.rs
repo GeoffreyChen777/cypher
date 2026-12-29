@@ -1,5 +1,5 @@
 //! One child, two anonymous pipes. No websocket listener, DevToolsActivePort
-//! discovery, inherited environment, shell, profile reuse, or target discovery.
+//! discovery, inherited environment, shell, profile reuse, or shared targets.
 use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;

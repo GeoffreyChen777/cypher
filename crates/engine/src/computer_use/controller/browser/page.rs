@@ -88,6 +88,7 @@ pub(in crate::computer_use::controller) struct Browser {
     loaded: bool,
     pub(super) generation: u64,
     previous: Option<[u8; 32]>,
+    observed_focus: Option<String>,
 }
 
 pub(super) struct Observation {
@@ -115,6 +116,7 @@ impl Browser {
             loaded: false,
             generation: 0,
             previous: None,
+            observed_focus: None,
         };
         page.call(
             "Browser.setDownloadBehavior",
@@ -126,6 +128,12 @@ impl Browser {
             json!({"url":"about:blank","background":true}),
         )?;
         page.target = string(&blank["targetId"])?.to_owned();
+        // Watch for unexpected extra pages, never select one from the list.
+        // CSP disallows popups independently of these notifications.
+        page.call(
+            "Target.setDiscoverTargets",
+            json!({"discover":true,"filter":[{"type":"page"}]}),
+        )?;
         let attach = page.call(
             "Target.attachToTarget",
             json!({"targetId":page.target,"flatten":true}),
@@ -204,6 +212,12 @@ impl Browser {
         }
         let params = &msg["params"];
         match msg["method"].as_str().unwrap_or_default() {
+            "Target.targetCreated" | "Target.targetInfoChanged"
+                if params["targetInfo"]["targetId"] != self.target =>
+            {
+                return Err(error(DENIED));
+            }
+            "Target.targetDestroyed" | "Target.targetCrashed" => return Err(error(DENIED)),
             "Fetch.requestPaused" => {
                 let request = &params["request"];
                 if params["frameId"] != self.frame
@@ -316,6 +330,8 @@ impl Browser {
                     && matches!(value.as_str(), "password" | "file" | "email" | "tel"))
                     || (name == "autocomplete" && !matches!(value.as_str(), "off" | "on"))
                     || name == "download"
+                    || (matches!(name, "target" | "formtarget")
+                        && !matches!(value.as_str(), "" | "_self"))
                     || (matches!(name, "href" | "formaction" | "action")
                         && value.contains(':')
                         && !value.starts_with("https://"))
@@ -397,7 +413,19 @@ impl Browser {
         Ok(())
     }
 
-    fn dispatch(&mut self, action: &Action, focused: Option<&str>) -> Result<()> {
+    // A preflight refusal is not an uncertain delivery. Leave the observed
+    // page intact so the caller can establish focus with a separate action.
+    pub(super) fn check_focus(&self, action: &Action) -> Result<()> {
+        let focused = self.observed_focus.as_deref();
+        let ok = match action {
+            Action::TypeText { .. } => matches!(focused, Some("textbox" | "searchbox")),
+            Action::Hotkey { spec } => focused.is_some() || spec.key == "tab",
+            _ => true,
+        };
+        ok.then_some(()).ok_or_else(|| error("No verified focused control. No key sent. Inspect the isolated page; use a separate click or Tab and check focusedRole first."))
+    }
+
+    fn dispatch(&mut self, action: &Action) -> Result<()> {
         match action {
             Action::Click { x, y, .. } => {
                 self.mouse("mousePressed", *x, *y, 1)?;
@@ -441,10 +469,10 @@ impl Browser {
                     "deltaX":delta_x,"deltaY":delta_y}),
                 )?;
             }
-            Action::TypeText { text, .. } if matches!(focused, Some("textbox" | "searchbox")) => {
+            Action::TypeText { text, .. } => {
                 self.call("Input.insertText", json!({"text":text}))?;
             }
-            Action::Hotkey { spec } if focused.is_some() || spec.key == "tab" => {
+            Action::Hotkey { spec } => {
                 let (key, code, vk, text) = key(&spec.key).ok_or_else(|| error(UNSUPPORTED))?;
                 for down in [true, false] {
                     self.call(
@@ -456,11 +484,7 @@ impl Browser {
                     )?;
                 }
             }
-            _ => {
-                return Err(error(
-                    "No verified focused control. Isolated page closed; no key sent.",
-                ));
-            }
+            _ => return Err(error(UNSUPPORTED)),
         }
         Ok(())
     }
@@ -469,10 +493,12 @@ impl Browser {
         self.pipe.begin();
         if let Some(action) = &action {
             let state = self.snapshot()?;
-            if Some(state.signature) != self.previous.take() {
+            if Some(state.signature) != self.previous.take() || state.focused != self.observed_focus
+            {
                 return Err(error(DENIED));
             }
-            self.dispatch(action, state.focused.as_deref())?;
+            self.check_focus(action)?;
+            self.dispatch(action)?;
             self.pipe.wait(120)?;
         }
         let before = self.snapshot()?;
@@ -487,7 +513,9 @@ impl Browser {
             return Err(error(DENIED));
         }
         self.previous = Some(after.signature);
-        self.generation = (uuid::Uuid::new_v4().as_u128() as u64) & ((1 << 52) - 1);
+        self.observed_focus.clone_from(&after.focused);
+        // Distinct from native AX generations while exactly representable in JS.
+        self.generation = (1 << 52) | ((uuid::Uuid::new_v4().as_u128() as u64) & ((1 << 52) - 1));
         let mut payload = json!({
             "target":"isolated_browser","deliveryRoute":"isolated_chrome",
             "generation":self.generation,"effectVerified":false,

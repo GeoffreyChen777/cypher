@@ -1126,6 +1126,9 @@ impl DesktopController {
         let browser_request = args.get("target").is_some()
             || args.get("url").is_some()
             || args.get("browserUrl").is_some()
+            || ["expectedGeneration", "expected_generation"]
+                .iter()
+                .any(|k| args[*k].as_u64().is_some_and(|n| n >= (1 << 52)))
             || args["action"]
                 .as_str()
                 .is_some_and(|s| s.ends_with("_browser"));

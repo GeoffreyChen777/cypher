@@ -994,7 +994,7 @@ impl DesktopController {
         drop(cleanup);
         #[cfg(target_os = "macos")]
         if parsed.browser_url.is_some() {
-            self.close_browser(&guard);
+            self.retire_browser_run(&guard);
         }
 
         let guard_reason = guard.cancel_token().reason();
