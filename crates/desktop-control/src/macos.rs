@@ -808,7 +808,13 @@ impl DesktopBackend for NativeDesktopBackend {
             }
             Ok(Some(hit))
         };
-        let frontmost = self.frontmost_pid().ok().flatten();
+        // Background operations neither need the identity of the user's
+        // frontmost app nor an overlay on their active workspace.
+        let frontmost = if t.focus_mode == FocusMode::Foreground {
+            self.frontmost_pid().ok().flatten()
+        } else {
+            None
+        };
         let mut hit_test = None;
         let mut end_hit_test = None;
         let mut delivery_route = None;
