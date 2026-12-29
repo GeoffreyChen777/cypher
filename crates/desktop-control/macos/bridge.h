@@ -128,7 +128,8 @@ CypherDcStatus cypher_dc_inspect_ui(
     char **err_out
 );
 
-CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, char **err_out);
+CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids, size_t blocked_len, char **err_out);
 CypherDcStatus cypher_dc_ax_set_value(
     uint64_t generation,
     uint64_t native_token,

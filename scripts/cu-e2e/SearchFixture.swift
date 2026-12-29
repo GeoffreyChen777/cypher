@@ -11,12 +11,19 @@ private let page = """
 <button id=find>Find locally</button></form>
 <p id=result>No results yet</p><textarea id=notes aria-label="Notes"></textarea>
 <input id=locked type=password aria-label="Locked" value="NEVER-EXPOSE" autocomplete=off>
+<button id=off disabled>Unavailable</button>
+<div id=pad style="position:absolute;top:210px;left:8px;width:180px;height:40px;user-select:none">Drag surface</div>
 <script>
-let submits=0, downs=0;
+let submits=0, downs=0, padDown=0, padUp=0, distance=0, start=0, offClicks=0, moves=0, buttons=-1, lastX=0, upX=0;
 addEventListener('mousedown',()=>{downs++;report()});
+pad.onmousedown=e=>{start=e.clientX;padDown++;report()};
+pad.onmousemove=e=>{moves++;buttons=e.buttons;lastX=e.clientX;if(e.buttons===1)distance=e.clientX-start;report()};
+pad.onmouseup=e=>{padUp++;upX=e.clientX;report()};
+off.onclick=()=>{offClicks++;report()};
 const report=()=>webkit.messageHandlers.receipt.postMessage({
   query:q.value, notes:notes.value, result:result.textContent, submits,
-  active:document.activeElement.id, scroll:scrollY, downs
+  active:document.activeElement.id, scroll:scrollY, downs, padDown, padUp, distance, offClicks,
+  moves, buttons, lastX, upX
 });
 document.querySelector('form').onsubmit=e=>{
   e.preventDefault(); submits++; result.textContent='Found: '+q.value; report();
@@ -42,6 +49,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     var moved = false
     var opens = 0, submissions = 0, keys = 0, clicks = 0, activations = 0
     var scrolls = 0
+    var drags = 0, dragX = 0
     var mouse: [String: Any] = [:]
     var loaded = 0.0
     var submitted = ""
@@ -69,7 +77,8 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             "keys": keys, "clicks": clicks, "activations": activations, "dom": dom,
             "second": second?.windowNumber ?? 0, "other": other.stringValue,
             "nextFocused": next.currentEditor() != nil, "next": next.stringValue,
-            "scrolls": scrolls, "moved": moved, "mouse": mouse, "loaded": loaded
+            "scrolls": scrolls, "moved": moved, "mouse": mouse, "loaded": loaded,
+            "drags": drags, "dragX": dragX
         ]
         let data = try! JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         if data != last {
@@ -84,9 +93,12 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             window?.title = "Inactive cover"
             window?.orderBack(nil)
         }
-        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown, .scrollWheel]) { [weak self] event in
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .keyDown, .scrollWheel]) { [weak self] event in
             switch event.type {
             case .keyDown: self?.keys += 1
+            case .leftMouseDragged:
+                self?.drags += 1
+                self?.dragX = Int(event.locationInWindow.x)
             case .scrollWheel: self?.scrolls += 1
             default:
                 self?.clicks += 1

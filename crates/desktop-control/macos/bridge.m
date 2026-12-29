@@ -1881,12 +1881,18 @@ static BOOL ax_link(AXUIElementRef elem, CFStringRef attribute, AXUIElementRef e
 // A hit or focused element obtained independently of a tree traversal needs
 // the reverse proof: walk live parent edges back to a real host element. Do
 // not trust AXWindow alone. This is also the final check after a focus scan.
-static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, NSSet *blocked) {
+static CGRect ax_rect(NSDictionary *r) {
+    return CGRectMake([r[@"x"] doubleValue],[r[@"y"] doubleValue],
+                      [r[@"width"] doubleValue],[r[@"height"] doubleValue]);
+}
+
+static BOOL embedded_chain(AXUIElementRef elem, pid_t pid, CGWindowID wid, NSSet *blocked,
+                           const CGRect *button, pid_t exclude) {
     const CypherSpiTable *spi = cypher_spi();
     pid_t logical = 0, renderer = 0;
     if (!elem || pid <= 0 || pid == getpid() || !spi->AXUIElementGetActualPid ||
         AXUIElementGetPid(elem,&logical) || logical != pid ||
-        spi->AXUIElementGetActualPid(elem,&renderer) || renderer == pid ||
+        spi->AXUIElementGetActualPid(elem,&renderer) || renderer == pid || renderer == exclude ||
         !trusted_renderer(renderer,blocked)) return NO;
     uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 120000000;
     CFTypeRef value = NULL;
@@ -1895,6 +1901,7 @@ static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, N
     AXUIElementRef root = (__bridge AXUIElementRef)window;
     if (!exact_ax_window(root,pid,wid)) return NO;
     id current = (__bridge id)elem;
+    BOOL webArea = NO;
     for (unsigned depth = 0; depth < 24 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline; depth++) {
         AXUIElementRef child = (__bridge AXUIElementRef)current;
         if (!ax_link(child,kAXWindowAttribute,root)) return NO;
@@ -1909,10 +1916,20 @@ static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, N
         AXUIElementSetMessagingTimeout(parent,0.04f);
         if (actual == pid && !exact_ax_window(parent,pid,wid)) return NO;
         if (![ax_copy_children_array(parent) containsObject:current]) return NO;
-        if (actual == pid) return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline;
+        if (button && actual != pid && [copy_ax_string_attr(parent,kAXRoleAttribute) isEqual:@"AXWebArea"])
+            webArea = YES;
+        if (actual == pid) {
+            if (button && (!webArea || !CGRectContainsRect(ax_rect(copy_ax_bounds(parent)),*button)))
+                return NO;
+            return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline;
+        }
         current = next;
     }
     return NO;
+}
+
+static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, NSSet *blocked) {
+    return embedded_chain(elem,pid,wid,blocked,NULL,0);
 }
 
 // Called only for a child enumerated by its verified parent. Crossing into
@@ -2013,6 +2030,19 @@ static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
     BOOL focused = copy_ax_bool_attr(elem, kAXFocusedAttribute, NO);
     NSDictionary *bounds = copy_ax_bounds(elem);
     NSArray<NSString *> *actions = token ? copy_ax_actions(elem) : @[];
+    // Not a general renderer handle. Only a named, enabled button may
+    // advertise a candidate for an explicit, one-shot semantic press.
+    // Never use a coordinate as a substitute for this AX element identity.
+    BOOL pressOnly = !secure && host != (pid_t)op.target.pid && [role isEqual:@"AXButton"] &&
+        (title.length || label.length) && bounds && copy_ax_bool_attr(elem,kAXEnabledAttribute,NO) &&
+        CGRectContainsRect(CGRectMake(op.target.origin_x,op.target.origin_y,op.target.width,op.target.height),
+                           ax_rect(bounds)) && [copy_ax_actions(elem) containsObject:@"AXPress"];
+    if (pressOnly) {
+        token = ctx->next_token++;
+        ctx->elements[@(token)] = @{@"button":(__bridge id)elem, @"renderer":@(host), @"bounds":bounds,
+            @"title":title ?: @"", @"label":label ?: @"", @"window":(__bridge id)ctx->scope.root};
+        actions = @[@"AXPress"];
+    }
 
     NSMutableArray *children = [NSMutableArray array];
     if (!secure && depth < ctx->max_depth && ctx->visited < ctx->max_nodes) {
@@ -2043,6 +2073,7 @@ static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
         @"nativeToken": @(token),
         @"children": children,
     }];
+    if (pressOnly) node[@"pressOnly"] = @YES;
     if (subrole.length > 0) node[@"subrole"] = subrole;
     if (title.length > 0) node[@"title"] = title;
     if (label.length > 0) node[@"label"] = label;
@@ -2434,7 +2465,52 @@ CypherDcStatus cypher_dc_inspect_ui(
     }
 }
 
-CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, char **err_out) {
+static CypherDcStatus validate_bg_target_policy(pid_t pid, uint32_t exclude_pid,
+                                                NSSet<NSString *> *blocked, char **err_out);
+
+static CypherDcStatus press_embedded_button(NSDictionary *ref, uint64_t generation, uint64_t token,
+    pid_t exclude, NSSet *blocked, char **err_out) {
+    pid_t pid = op.target.pid, renderer = 0;
+    CGWindowID wid = op.target.window_id;
+    AXUIElementRef elem = (__bridge AXUIElementRef)ref[@"button"];
+    CGRect rect = ax_rect(ref[@"bounds"]);
+    AXUIElementSetMessagingTimeout(elem,0.08f);
+    if (!window_matches(pid,wid,YES) || !cypher_spi()->AXUIElementGetActualPid ||
+        cypher_spi()->AXUIElementGetActualPid(elem,&renderer) || renderer != [ref[@"renderer"] intValue] ||
+        !embedded_chain(elem,pid,wid,blocked,&rect,exclude) ||
+        !ax_link(elem,kAXWindowAttribute,(__bridge AXUIElementRef)ref[@"window"]) ||
+        ![copy_ax_string_attr(elem,kAXRoleAttribute) isEqual:@"AXButton"] ||
+        !unprotected_control(elem,@"AXButton") || !copy_ax_bool_attr(elem,kAXEnabledAttribute,NO) ||
+        ![copy_ax_actions(elem) containsObject:@"AXPress"] ||
+        ![(copy_ax_string_attr(elem,kAXTitleAttribute) ?: @"") isEqual:ref[@"title"]] ||
+        ![(copy_ax_string_attr(elem,kAXDescriptionAttribute) ?: @"") isEqual:ref[@"label"]] ||
+        ![copy_ax_bounds(elem) isEqual:ref[@"bounds"]] ||
+        !input_geometry_matches(pid,wid) || !window_matches(pid,wid,YES)) {
+        set_error(err_out,@"Button identity, visibility or capability changed. No press sent; inspect again.");
+        return CYPHER_DC_ERR_STALE_REF;
+    }
+    // Consume inside the cancellation gate, before the one potentially
+    // asynchronous action. An IPC timeout is not permission to try again.
+    __block BOOL current = NO;
+    __block AXError err = kAXErrorFailure;
+    if (!deliver(^{
+        os_unfair_lock_lock(&g_ax_lock);
+        current = generation && generation == g_ax_generation && g_ax_elements[@(token)] == ref;
+        if (current) [g_ax_elements removeObjectForKey:@(token)];
+        os_unfair_lock_unlock(&g_ax_lock);
+        if (current) err = AXUIElementPerformAction(elem,kAXPressAction);
+    })) return CYPHER_DC_ERR_ABORTED;
+    if (!current) return CYPHER_DC_ERR_STALE_REF;
+    if (err) {
+        set_error(err_out,@"[ax.press-unconfirmed] AXPress attempted; outcome unknown. "
+            "Do not repeat or switch routes. Inspect the result or stop.");
+        return CYPHER_DC_ERR_INVALID_ARGUMENT;
+    }
+    return CYPHER_DC_OK;
+}
+
+CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids, size_t blocked_len, char **err_out) {
     @autoreleasepool {
         if (!AXIsProcessTrusted()) {
             set_error(err_out, @"Accessibility permission is not granted");
@@ -2446,11 +2522,17 @@ CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, ch
             set_error(err_out, @"AX element handle was invalidated");
             return CYPHER_DC_ERR_STALE_REF;
         }
+        NSSet *blocked = build_blocked_set(blocked_bundle_ids,blocked_len);
+        CypherDcStatus pol = validate_bg_target_policy(op.target.pid,exclude_pid,blocked,err_out);
+        if (pol) return pol;
+        if ([obj isKindOfClass:NSDictionary.class])
+            return press_embedded_button(obj,generation,native_token,exclude_pid,blocked,err_out);
         AXUIElementRef elem = (__bridge AXUIElementRef)obj;
         // Prefer AXPick when advertised (common for tabs, pickers, sidebar rows),
         // transparently falling back to kAXPressAction.
         if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-        if (!unprotected_control(elem,copy_ax_string_attr(elem,kAXRoleAttribute)))
+        if (!unprotected_control(elem,copy_ax_string_attr(elem,kAXRoleAttribute)) ||
+            !copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         NSArray<NSString *> *actions = copy_ax_actions(elem);
         AXUIElementSetMessagingTimeout(elem, 0.5f);
@@ -2494,6 +2576,7 @@ CypherDcStatus cypher_dc_ax_set_value(
             set_error(err_out, @"AX element handle was invalidated");
             return CYPHER_DC_ERR_STALE_REF;
         }
+        if ([obj isKindOfClass:NSDictionary.class]) return CYPHER_DC_ERR_INVALID_ARGUMENT;
         NSString *valStr = value_utf8 ? [NSString stringWithUTF8String:value_utf8] : @"";
         if (!valStr) {
             set_error(err_out, @"value is not valid UTF-8");

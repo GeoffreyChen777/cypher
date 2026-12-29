@@ -17,7 +17,7 @@ static _Atomic bool interrupted;
 static bool escaped;
 static int failures, posts, directed, rejected;
 static CypherDcTargetWindow target;
-static BOOL coldOnly;
+static BOOL coldOnly, rawButton, keyboardButton;
 
 static BOOL check(BOOL ok, const char *name) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -156,6 +156,13 @@ static int click(double x, double y) {
     return status;
 }
 
+static int press(uint64_t generation, uint64_t token) {
+    char *err = NULL;
+    int status = cypher_dc_ax_press(generation,token,getpid(),NULL,0,&err);
+    if (err) { puts(err); free(err); }
+    return status;
+}
+
 static void on_escape(void *ctx) { escaped = true; }
 
 static void negative_cases(CGWindowID primary, CGWindowID cover) {
@@ -286,8 +293,11 @@ static void run(void) {
     usleep(300000);
     NSDictionary *warm = inspect(2);
     NSDictionary *find = node(warm,@"Find locally");
-    check(find && ![find[@"nativeToken"] unsignedLongLongValue] && ![find[@"actions"] count],
-          "warm web button visible without action handle");
+    check([find[@"nativeToken"] unsignedLongLongValue] && [find[@"pressOnly"] boolValue] &&
+          [find[@"actions"] isEqual:@[@"AXPress"]],"warm web button has press-only reference");
+    NSDictionary *off = node(warm,@"Unavailable");
+    check(off && ![off[@"enabled"] boolValue] && ![off[@"nativeToken"] unsignedLongLongValue] &&
+          ![off[@"actions"] count],"disabled button has no action or reference");
     AXUIElementRef root = copy_ax_window_for_cg_window(pid,primary,CGRectZero,nil);
     if (!check(root != NULL,"window AX root")) return;
     CFTypeRef order = NULL;
@@ -306,7 +316,7 @@ static void run(void) {
     check(node(walk_ax_element(root,NULL,0,0,&walk),@"Find locally") != nil,"live walk sees embedded controls");
     CFRelease(root);
     check(cypher_dc_ax_set_value(1,address,"INVALID",NULL) == CYPHER_DC_ERR_STALE_REF &&
-          cypher_dc_ax_press(2,0,NULL) == CYPHER_DC_ERR_STALE_REF && posts == 1,
+          press(2,0) == CYPHER_DC_ERR_STALE_REF && posts == 1,
           "stale and observation-only tokens refused");
     uint64_t current = [node(warm,@"Local address")[@"nativeToken"] unsignedLongLongValue];
     check(!cypher_dc_ax_set_value(2,current,"local",NULL) && until(^BOOL {
@@ -357,21 +367,56 @@ static void run(void) {
     NSString *result = [@"Found: " stringByAppendingString:query];
     if (!check(!key(36,0) && until(^BOOL { return [dom()[@"result"] isEqual:result] &&
         [dom()[@"submits"] intValue] == 1; }),"web Return actually submitted")) return;
-    check(node(inspect(4),result) != nil,"result readable via production AX");
-    diagnose_hit(295,245);
-    check(!click(295,245) && until(^BOOL { return [dom()[@"submits"] intValue] == 2; }),
-          "web button mouse submission");
-    printf("AppKit mouse %s\n",[state()[@"mouse"] description].UTF8String);
-    printf("DOM mouseDown=%d submits=%d\n",[dom()[@"downs"] intValue],[dom()[@"submits"] intValue]);
-    if ([dom()[@"active"] isEqual:@"q"]) {
+    NSDictionary *page = inspect(4);
+    check(node(page,result) != nil,"result readable via production AX");
+    int down = [dom()[@"downs"] intValue], events = directed;
+    if (rawButton) {
+        diagnose_hit(295,245);
+        check(!click(295,245) && until(^BOOL { return [dom()[@"submits"] intValue] == 2 &&
+            [dom()[@"downs"] intValue] == down+1; }),"web button mouse submission");
+        printf("AppKit mouse %s\n",[state()[@"mouse"] description].UTF8String);
+    } else if (keyboardButton) {
         if (!check(!key(48,kCGEventFlagMaskAlternate) && until(^BOOL {
             return [dom()[@"active"] isEqual:@"find"];
         }),"Option-Tab focuses button")) return;
         int count = [dom()[@"submits"] intValue];
         if (!check(!key(49,0) && until(^BOOL { return [dom()[@"submits"] intValue] == count+1 &&
             [dom()[@"result"] isEqual:result]; }),"Space activates focused button")) return;
+    } else {
+        uint64_t button = [node(page,@"Find locally")[@"nativeToken"] unsignedLongLongValue];
+        int before = posts;
+        const char *deny[] = {bundle.UTF8String};
+        check(press(2,[find[@"nativeToken"] unsignedLongLongValue]) == CYPHER_DC_ERR_STALE_REF &&
+            cypher_dc_ax_set_value(4,button,"INVALID",NULL) == CYPHER_DC_ERR_INVALID_ARGUMENT &&
+            cypher_dc_ax_press(4,button,getpid(),deny,1,NULL) == CYPHER_DC_ERR_APP_BLOCKED &&
+            cypher_dc_ax_press(4,button,pid,NULL,0,NULL) == CYPHER_DC_ERR_SELF_BLOCKED && posts == before,
+            "stale / write / blocked / self denied before press");
+        check(!press(4,button) && until(^BOOL { return [dom()[@"submits"] intValue] == 2; }),
+              "web button AXPress submission");
+        check(press(4,button) == CYPHER_DC_ERR_STALE_REF && posts == before+1 && directed == events,
+              "one-shot press cannot replay, zero CG events");
     }
-    BOOL viaKey = [dom()[@"active"] isEqual:@"find"];
+    printf("button=%s events=%d downsDelta=%d submits=%d queryFocus=%d buttonFocus=%d\n",
+        rawButton?"mouse":keyboardButton?"keyboard":"AXPress",directed-events,
+        [dom()[@"downs"] intValue]-down,[dom()[@"submits"] intValue],
+        [dom()[@"active"] isEqual:@"q"],[dom()[@"active"] isEqual:@"find"]);
+    if (!check([dom()[@"submits"] intValue] == 2 && [dom()[@"result"] isEqual:result],
+               "exactly one button submit with correct result")) return;
+    if (rawButton) {
+        double x = target.origin_x+30, y = target.origin_y+target.height-35;
+        int before = directed;
+        check(!cypher_dc_mouse_drag_bg(&target,x,y,x+100,y,CYPHER_DC_MOUSE_LEFT,128,
+            getpid(),NULL,0,stop,NULL,NULL) && until(^BOOL {
+                return [dom()[@"padDown"] intValue] == 1 && [dom()[@"padUp"] intValue] == 1 &&
+                       [dom()[@"distance"] intValue] == 100;
+            }) && directed-before > 2, "mouse-only surface gets down, drag to exact end and up");
+        printf("drag events=%d padDown=%d padUp=%d distance=%d\n",directed-before,
+            [dom()[@"padDown"] intValue],[dom()[@"padUp"] intValue],[dom()[@"distance"] intValue]);
+        printf("AppKit drags=%d x=%d DOM moves=%d lastX=%d upX=%d buttons=%d\n",
+            [state()[@"drags"] intValue],[state()[@"dragX"] intValue],[dom()[@"moves"] intValue],
+            [dom()[@"lastX"] intValue],[dom()[@"upX"] intValue],[dom()[@"buttons"] intValue]);
+    }
+    BOOL viaKey = !rawButton;
     NSDictionary *notesBounds = node(inspect(5),@"Notes")[@"bounds"];
     double notesY = target.origin_y+target.height-[notesBounds[@"y"] doubleValue]-[notesBounds[@"height"] doubleValue]/2;
     printf("textarea y=%.1f\n",notesY);
@@ -390,6 +435,9 @@ static void run(void) {
           "Tab reaches protected control");
     int before = posts;
     check(type(@"BLOCKED") != 0 && posts == before,"password input denied");
+    check([dom()[@"submits"] intValue] == 2 && [dom()[@"query"] isEqual:query] &&
+        ![dom()[@"offClicks"] intValue] && [dom()[@"result"] isEqual:result],
+        "no late or disabled submit and no cross-write");
     negative_cases(primary,cover);
     cypher_dc_leave();
     check([state()[@"submissions"] intValue] == 1 && [state()[@"address"] isEqual:@"abc"] &&
@@ -411,6 +459,8 @@ int main(int argc, char **argv) {
         if (argc < 2 || !AXIsProcessTrusted()) { puts("BLOCKED: AX"); return 2; }
         bundle = @(argv[1]);
         coldOnly = argc == 3 && !strcmp(argv[2],"--cold-only");
+        rawButton = argc == 3 && (!strcmp(argv[2],"--raw") || !strcmp(argv[2],"--accept-first"));
+        keyboardButton = argc == 3 && !strcmp(argv[2],"--keyboard");
         [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
             object:nil queue:nil usingBlock:^(NSNotification *note) { interrupted = true; }];
         double x,y;

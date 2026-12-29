@@ -245,7 +245,14 @@ unsafe extern "C" {
         err_out: *mut *mut c_char,
     ) -> i32;
 
-    fn cypher_dc_ax_press(generation: u64, native_token: u64, err_out: *mut *mut c_char) -> i32;
+    fn cypher_dc_ax_press(
+        generation: u64,
+        native_token: u64,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
     fn cypher_dc_ax_set_value(
         generation: u64,
         native_token: u64,
@@ -832,7 +839,17 @@ impl DesktopBackend for NativeDesktopBackend {
                     }
                 }
                 let mut err_ptr: *mut c_char = ptr::null_mut();
-                let status = unsafe { cypher_dc_ax_press(entry.generation, token, &mut err_ptr) };
+                let blocked = BlockedCList::from_policy(policy);
+                let status = unsafe {
+                    cypher_dc_ax_press(
+                        entry.generation,
+                        token,
+                        policy.exclude_pid(),
+                        blocked.as_ptr(),
+                        blocked.len(),
+                        &mut err_ptr,
+                    )
+                };
                 map_status(status, err_ptr, Some(ref_id))?;
                 delivery_route = Some(DeliveryRoute::BackgroundAx);
             }
@@ -1091,7 +1108,7 @@ impl DesktopBackend for NativeDesktopBackend {
             hit_test,
             end_hit_test,
             delivery_route: delivery_route.map(|route| {
-                if t.focus_mode == FocusMode::Foreground {
+                if t.focus_mode == FocusMode::Foreground && route != DeliveryRoute::BackgroundAx {
                     DeliveryRoute::Foreground
                 } else {
                     route
