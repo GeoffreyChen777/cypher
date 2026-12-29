@@ -95,14 +95,7 @@ func writeJSONAtomically<T: Encodable>(_ value: T, to path: String) {
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     guard let data = try? encoder.encode(value) else { return }
     let url = URL(fileURLWithPath: path)
-    let tmpUrl = URL(fileURLWithPath: "\(path).tmp.\(getpid())")
-    do {
-        try data.write(to: tmpUrl, options: .atomic)
-        _ = try? FileManager.default.removeItem(at: url)
-        try FileManager.default.moveItem(at: tmpUrl, to: url)
-    } catch {
-        try? data.write(to: url)
-    }
+    try? data.write(to: url, options: .atomic)
 }
 
 func parseArgs() -> [String: String] {
@@ -195,6 +188,10 @@ final class OverlayHelperDelegate: NSObject, NSApplicationDelegate {
 // ============================================================================
 
 final class CuRichTextView: NSTextView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func cut(_ sender: Any?) {}
+    override func copy(_ sender: Any?) {}
+    override func paste(_ sender: Any?) {}
     var onTelemetryChange: (() -> Void)?
     var lastKeyModifierFlags: UInt = 0
 
@@ -325,7 +322,8 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
     var overlayPollTimer: Timer?
 
     init(args: [String: String]) {
-        self.stateFile = args["--state-file"] ?? "/tmp/cu-test-target-state.json"
+        guard let file = args["--state-file"] else { fatalError("Expected private telemetry path") }
+        self.stateFile = file
         self.requestedX = Double(args["--x"] ?? "") ?? 1100.0
         self.requestedY = Double(args["--y"] ?? "") ?? 260.0
         self.requestedW = Double(args["--w"] ?? "") ?? 560.0
@@ -435,6 +433,10 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
         }
+        let parent = getppid()
+        Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { _ in
+            if parent <= 1 || getppid() != parent { NSApp.terminate(nil) }
+        }
 
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown]) { [weak self] event in
             self?.recordMouseDown(event)
@@ -497,9 +499,6 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
         let editMenu = NSMenu(title: "Edit")
         editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
         editMenu.addItem(NSMenuItem.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editMenuItem.submenu = editMenu
 

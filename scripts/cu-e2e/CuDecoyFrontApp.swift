@@ -24,6 +24,11 @@ struct DecoyStateJSON: Codable {
     let keyDownCount: Int
     let typedText: String
     let isActive: Bool
+    let resignations: Int
+    let orderViolations: Int
+    let samples: Int
+    let maxCursorDrift: Double
+    let maxSampleGapMs: Double
     let updatedAtMs: Int64
 }
 
@@ -59,14 +64,7 @@ func decoyWriteJSONAtomically<T: Encodable>(_ value: T, to path: String) {
     encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
     guard let data = try? encoder.encode(value) else { return }
     let url = URL(fileURLWithPath: path)
-    let tmpUrl = URL(fileURLWithPath: "\(path).tmp.\(getpid())")
-    do {
-        try data.write(to: tmpUrl, options: .atomic)
-        _ = try? FileManager.default.removeItem(at: url)
-        try FileManager.default.moveItem(at: tmpUrl, to: url)
-    } catch {
-        try? data.write(to: url)
-    }
+    try? data.write(to: url, options: .atomic)
 }
 
 func decoyParseArgs() -> [String: String] {
@@ -103,9 +101,22 @@ final class DecoyAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelega
     var clickCount = 0
     var keyDownCount = 0
     var eventMonitor: Any?
+    let targetWindow: Int
+    let parentPid = getppid()
+    var resignations = 0
+    var orderViolations = 0
+    var samples = 0
+    var maxCursorDrift = 0.0
+    var maxSampleGapMs = 0.0
+    var startPoint: CGPoint?
+    var lastSample: TimeInterval?
 
     init(args: [String: String]) {
-        self.stateFile = args["--state-file"] ?? "/tmp/cu-decoy-front-state.json"
+        guard let file = args["--state-file"], let target = Int(args["--target-window"] ?? ""), target > 0 else {
+            fatalError("Expected private telemetry and target window")
+        }
+        self.stateFile = file
+        self.targetWindow = target
         self.requestedX = Double(args["--x"] ?? "") ?? 1100.0
         self.requestedY = Double(args["--y"] ?? "") ?? 260.0
         self.requestedW = Double(args["--w"] ?? "") ?? 560.0
@@ -123,7 +134,6 @@ final class DecoyAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelega
         let editItem = NSMenuItem()
         mainMenu.addItem(editItem)
         let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
         NSApp.mainMenu = mainMenu
@@ -191,6 +201,10 @@ final class DecoyAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelega
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.makeFirstResponder(tf)
+        let timer = Timer(timeInterval: 0.016, repeats: true) { [weak self] _ in
+            self?.sample()
+        }
+        RunLoop.main.add(timer, forMode: .common)
         writeTelemetry()
     }
 
@@ -199,6 +213,31 @@ final class DecoyAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelega
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        resignations += 1
+        writeTelemetry()
+    }
+
+    // Measure both order and movement throughout the loop, not just at its endpoints.
+    private func sample() {
+        if getppid() != parentPid || parentPid <= 1 { NSApp.terminate(nil); return }
+        guard startPoint != nil || NSApp.isActive else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        maxSampleGapMs = max(maxSampleGapMs, (now - (lastSample ?? now)) * 1000)
+        lastSample = now
+        guard let point = CGEvent(source: nil)?.location else { orderViolations += 1; return }
+        if startPoint == nil { startPoint = point }
+        if let origin = startPoint {
+            maxCursorDrift = max(maxCursorDrift, hypot(point.x - origin.x, point.y - origin.y))
+        }
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                              kCGNullWindowID) as? [[String: Any]] ?? []
+        let ids = rows.compactMap { $0[kCGWindowNumber as String] as? Int }
+        if let front = ids.firstIndex(of: window.windowNumber),
+           let back = ids.firstIndex(of: targetWindow), front < back, NSApp.isActive {
+            samples += 1
+        } else {
+            orderViolations += 1
+        }
         writeTelemetry()
     }
 
@@ -225,6 +264,11 @@ final class DecoyAppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelega
             keyDownCount: keyDownCount,
             typedText: textField?.stringValue ?? "",
             isActive: NSApp.isActive,
+            resignations: resignations,
+            orderViolations: orderViolations,
+            samples: samples,
+            maxCursorDrift: maxCursorDrift,
+            maxSampleGapMs: maxSampleGapMs,
             updatedAtMs: Int64(Date().timeIntervalSince1970 * 1000.0)
         )
         decoyWriteJSONAtomically(state, to: stateFile)

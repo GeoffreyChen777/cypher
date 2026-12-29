@@ -61,6 +61,11 @@ struct DecoyState {
     key_down_count: u32,
     typed_text: String,
     is_active: bool,
+    resignations: u32,
+    order_violations: u32,
+    samples: u64,
+    max_cursor_drift: f64,
+    max_sample_gap_ms: f64,
     #[allow(dead_code)]
     updated_at_ms: i64,
 }
@@ -104,22 +109,12 @@ struct CuTestTargetBundle {
 }
 
 impl CuTestTargetBundle {
-    fn build_or_reuse() -> Self {
-        if let Ok(prebuilt) = std::env::var("CYPHER_CU_TEST_TARGET_DIR") {
-            let root = PathBuf::from(prebuilt);
-            let app_exec = root.join("CuTestTarget.app/Contents/MacOS/CuTestTarget");
-            let decoy_exec = root.join("CuDecoyFrontApp.app/Contents/MacOS/CuDecoyFrontApp");
-            let overlay_exec = root.join("overlay-bin/NotificationCenter");
-            if app_exec.is_file() && decoy_exec.is_file() && overlay_exec.is_file() {
-                return Self {
-                    _tmp: None,
-                    app_exec,
-                    decoy_exec,
-                    overlay_exec,
-                };
-            }
-        }
-
+    fn build_fresh() -> Self {
+        assert_eq!(
+            std::env::var("CYPHER_CU_ISOLATED_DESKTOP").as_deref(),
+            Ok("1"),
+            "Live fixtures require an explicit isolated GUI login"
+        );
         let tmp = tempfile::Builder::new()
             .prefix("cu-e2e-bundle-")
             .tempdir()
@@ -285,7 +280,7 @@ struct CuDecoyFrontGuard {
 }
 
 impl CuDecoyFrontGuard {
-    fn spawn_occluding(bundle: &CuTestTargetBundle, rect: Rect) -> Self {
+    fn spawn_occluding(bundle: &CuTestTargetBundle, rect: Rect, target_window: u32) -> Self {
         let state_dir = tempfile::Builder::new()
             .prefix("cu-e2e-decoy-state-")
             .tempdir()
@@ -293,6 +288,8 @@ impl CuDecoyFrontGuard {
         let state_file = state_dir.path().join("decoy-state.json");
 
         let child = Command::new(&bundle.decoy_exec)
+            .arg("--target-window")
+            .arg(target_window.to_string())
             .arg("--state-file")
             .arg(&state_file)
             .arg("--x")
@@ -325,7 +322,12 @@ impl CuDecoyFrontGuard {
         let expected_pid = self.pid;
         support::wait_for_some("CuDecoyFrontApp active & frontmost", || {
             let st = self.read_state()?;
-            if st.pid == 0 || st.window_id == 0 || !st.window_bounds.is_valid() || !st.is_active {
+            if st.pid != self.pid
+                || st.samples == 0
+                || st.window_id == 0
+                || !st.window_bounds.is_valid()
+                || !st.is_active
+            {
                 return None;
             }
             let front = backend.frontmost_pid().ok()??;
@@ -402,7 +404,7 @@ impl CuTestTargetGuard {
     async fn wait_ready(&self, require_overlay: bool) -> TargetState {
         support::wait_for_some("CuTestTarget ready state", || {
             let st = self.read_state()?;
-            if st.pid == 0 || st.window_id == 0 || !st.window_bounds.is_valid() {
+            if st.pid != self.pid || st.window_id == 0 || !st.window_bounds.is_valid() {
                 return None;
             }
             if require_overlay && (st.overlay_pid.is_none() || st.overlay_window_id.is_none()) {
@@ -423,40 +425,32 @@ fn pid_is_alive(pid: u32) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
-fn terminate_pid_gracefully(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
-    // SAFETY: terminating disposable test fixture process spawned by this test.
-    unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
-}
-
-fn force_kill_pid(pid: u32) {
-    if pid <= 1 {
-        return;
-    }
-    // SAFETY: force-killing disposable test fixture process spawned by this test.
-    unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGKILL);
-    }
-}
-
+// Only terminate a Child we own; telemetry is not authority to signal a PID.
 impl Drop for CuTestTargetGuard {
     fn drop(&mut self) {
-        let overlay = *self.overlay_pid.lock().unwrap();
-        if let Some(opid) = overlay {
-            terminate_pid_gracefully(opid);
-        }
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if let Some(opid) = overlay
-            && pid_is_alive(opid)
-        {
-            force_kill_pid(opid);
-        }
     }
+}
+
+fn assert_sampled_invariants(initial: &DecoyState, current: &DecoyState) {
+    assert_eq!(initial.pid, current.pid);
+    assert_eq!(initial.window_id, current.window_id);
+    assert!(
+        current.samples > initial.samples && current.max_sample_gap_ms <= 500.0,
+        "missing or stalled order/cursor sampling"
+    );
+    assert_eq!(current.resignations, 0);
+    assert_eq!(current.order_violations, 0);
+    assert!(current.max_cursor_drift <= 0.01);
+    println!(
+        "samples={} max_gap_ms={:.1} resignations={} order_violations={} max_cursor_drift_px={:.2}",
+        current.samples,
+        current.max_sample_gap_ms,
+        current.resignations,
+        current.order_violations,
+        current.max_cursor_drift
+    );
 }
 
 async fn call_desktop_tool(
@@ -572,6 +566,10 @@ fn assert_non_blank_image(bytes: &[u8], expected_mime: &str) {
 }
 
 fn require_live_tcc(backend: &NativeDesktopBackend) {
+    assert_eq!(
+        std::env::var("CYPHER_CU_ISOLATED_DESKTOP").as_deref(),
+        Ok("1")
+    );
     let status = backend.tcc_status().expect("query macOS TCC status");
     assert!(
         status.all_granted(),
@@ -596,11 +594,13 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     // Confirm all required macOS private SPIs resolve cleanly on this host.
     let spi = backend.spi_capabilities().expect("query SPI capabilities");
     assert!(
-        spi.all_available(),
-        "expected all core Computer Use v2 macOS SPIs to resolve: {spi:?}"
+        spi.core_graphics_window_location
+            && spi.hi_services_get_window
+            && spi.hi_services_get_actual_pid,
+        "required route dependencies unavailable (not an ABI check): {spi:?}"
     );
 
-    let bundle = CuTestTargetBundle::build_or_reuse();
+    let bundle = CuTestTargetBundle::build_fresh();
     let target = CuTestTargetGuard::spawn(&bundle, true, false);
     let initial = target.wait_ready(false).await;
     let cu_pid = initial.pid;
@@ -608,7 +608,8 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
 
     // Position CuDecoyFrontApp directly IN FRONT OF & FULLY OCCLUDING CuTestTarget
     // at the exact same screen rect, active & frontmost with focus in its NSTextField!
-    let decoy = CuDecoyFrontGuard::spawn_occluding(&bundle, initial.window_bounds);
+    let decoy =
+        CuDecoyFrontGuard::spawn_occluding(&bundle, initial.window_bounds, initial.window_id);
     let decoy_initial = decoy.wait_ready_and_frontmost(&backend).await;
     let decoy_pid = decoy_initial.pid;
     let decoy_wid = decoy_initial.window_id;
@@ -739,7 +740,8 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         .unwrap();
     support::wait_for(
         || {
-            core.sessions.has_run(chat_id)
+            support::desktop_grant(chat_id).is_some()
+                && core.sessions.has_run(chat_id)
                 && core
                     .sessions
                     .watch_sessions()
@@ -946,6 +948,20 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     assert_background_invariants("step 3b (disabled background ax_menu)");
 
     // ------------------------------------------------------------------------
+    // A failed command revokes coordinates. Acquire a fresh image before using pixels.
+    let refreshed = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_screenshot",
+        json!({"windowId":cu_wid}),
+    )
+    .await
+    .unwrap();
+    assert!(!refreshed.is_error);
+    assert_eq!(
+        serde_json::from_str::<Value>(&refreshed.text).unwrap()["coordinateSpace"],
+        serde_json::from_str::<Value>(&win_shot.text).unwrap()["coordinateSpace"]
+    );
     // 3. Background PID-targeted click on OCCLUDED CuTestTarget's Submit button
     //    (physically covered by CuDecoyFrontApp!)
     // ------------------------------------------------------------------------
@@ -978,8 +994,8 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         "background Submit click must not produce clickWarning: {click_json}"
     );
     assert_eq!(
-        click_json["timing"]["settleMode"], "background_settled",
-        "occluded background window must use bounded background_settled: {}",
+        click_json["timing"]["settleMode"], "background_delay",
+        "occluded background window must use bounded background_delay: {}",
         click_json["timing"]
     );
     let click_settle_mode = click_json["timing"]["settleMode"]
@@ -1066,7 +1082,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         .as_str()
         .unwrap_or("unknown");
     let batch1_settle_ms = batch1_json["timing"]["settleMs"].as_u64().unwrap_or(0);
-    assert_eq!(batch1_settle_mode, "background_settled");
+    assert_eq!(batch1_settle_mode, "background_delay");
     assert_background_invariants("step 5b (background rich-text batch1)");
 
     // Batch 2 (2 actions): Cmd+U + Under
@@ -1094,7 +1110,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         .as_str()
         .unwrap_or("unknown");
     let batch2_settle_ms = batch2_json["timing"]["settleMs"].as_u64().unwrap_or(0);
-    assert_eq!(batch2_settle_mode, "background_settled");
+    assert_eq!(batch2_settle_mode, "background_delay");
     assert_background_invariants("step 5c (background rich-text batch2)");
 
     // Synthetic Escape via CGEventPostToPid must NOT trigger the physical Esc kill switch!
@@ -1161,7 +1177,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         "last typed key must arrive with 0 modifier flags (no sticky Cmd leak)"
     );
 
-    // Clear document via background Cmd+N and test multiline Chinese Unicode Unicode input!
+    // Clear document via background Cmd+N and test multiline Chinese Unicode input!
     let clear_doc = call_desktop_tool(
         &agent,
         chat_id,
@@ -1188,35 +1204,35 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     )
     .await;
 
-    const PASTE_SAMPLE: &str = "第一行：后台定向输入🚀测试\n第二行：Hello Computer Use v2!";
-    let paste_start = Instant::now();
-    let paste_reply = call_desktop_tool(
+    const UNICODE_SAMPLE: &str = "第一行：后台定向输入🚀测试\n第二行：Hello Computer Use v2!";
+    let unicode_start = Instant::now();
+    let unicode_reply = call_desktop_tool(
         &agent,
         chat_id,
         "desktop_act",
         json!({
             "screenshotAfter": false,
-            "action": { "type": "type_text", "text": PASTE_SAMPLE }
+            "action": { "type": "type_text", "text": UNICODE_SAMPLE }
         }),
     )
     .await
     .unwrap();
-    let unicode_ms = paste_start.elapsed().as_millis() as u64;
+    let unicode_ms = unicode_start.elapsed().as_millis() as u64;
     assert!(
-        !paste_reply.is_error,
+        !unicode_reply.is_error,
         "background Unicode type_text failed: {}",
-        paste_reply.text
+        unicode_reply.text
     );
 
-    let pasted_state = support::wait_for_some(
+    let typed_state = support::wait_for_some(
         "CuTestTarget received exact background Unicode input text",
         || {
             let st = target.read_state()?;
-            (st.plain_text == PASTE_SAMPLE).then_some(st)
+            (st.plain_text == UNICODE_SAMPLE).then_some(st)
         },
     )
     .await;
-    assert_eq!(pasted_state.plain_text, PASTE_SAMPLE);
+    assert_eq!(typed_state.plain_text, UNICODE_SAMPLE);
 
     assert_background_invariants("step 5e (background Unicode input)");
 
@@ -1240,10 +1256,11 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         .read_state()
         .expect("read final CuDecoyFrontApp state");
 
+    assert_sampled_invariants(&decoy_initial, &decoy_final);
     println!(
-        "\n=== LAYER 2 OCCLUDED-BACKGROUND MACOS GUI E2E METRICS ===\n\
-         frontmost_preserved=true (decoy_pid={decoy_pid}, decoy_wid={decoy_wid}, cu_pid={cu_pid}, cu_wid={cu_wid})\n\
-         cursor_drift_px={total_cursor_drift:.2}px, decoy_clicks={}, decoy_keys={}, decoy_text={:?}\n\
+        "\n=== PASS LAYER 2 OCCLUDED-BACKGROUND MACOS GUI E2E METRICS ===\n\
+         frontmost_at_checkpoints=true (decoy_pid={decoy_pid}, decoy_wid={decoy_wid}, cu_pid={cu_pid}, cu_wid={cu_wid})\n\
+         endpoint_cursor_drift_px={total_cursor_drift:.2}px, decoy_clicks={}, decoy_keys={}, decoy_text={:?}\n\
          modifying_keyboard_taps_0x1c00={tap_count_after}\n\
          open_app(activate=false,observe=true): ax_ms={open_obs_ax_ms}ms, capture_ms={open_obs_capture_ms}ms\n\
          occluded_window_capture_ms={win_capture_ms}ms, bulk_ax_ms={ax_ms}ms\n\
@@ -1287,6 +1304,68 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
 struct RecordedAgentEvent {
     is_subrunner: bool,
     event: AgentEvent,
+}
+
+fn auth_unavailable(error: &str) -> bool {
+    matches!(
+        error.trim(),
+        "authentication_required" | "oauth_token_expired" | "Not logged in · Please run /login"
+    )
+}
+
+fn clean_terminal(v: &Value) -> bool {
+    v["completed"] == true
+        && v["limitReached"] == false
+        && v["aborted"] == false
+        && v.get("error").is_none()
+        && v["steps"].as_u64().is_some_and(|s| s > 0)
+        && v["parentImageCount"] == 0
+        && v["screenshotPath"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("cu-preview:"))
+}
+
+fn clean_event(rec: &RecordedAgentEvent) -> bool {
+    match &rec.event {
+        AgentEvent::Error { .. } => false,
+        AgentEvent::Done { status, error, .. } => {
+            *status == DoneStatus::Completed && error.is_none()
+        }
+        AgentEvent::ToolCall { call, .. } => !is_bash_or_osascript_call(call),
+        AgentEvent::ToolResult {
+            is_error,
+            permission,
+            ..
+        } => {
+            !is_error
+                && !permission
+                    .as_ref()
+                    .is_some_and(|p| p.outcome == PermissionOutcome::Denied)
+        }
+        _ => true,
+    }
+}
+
+#[test]
+fn live_gate_requires_positive_evidence_and_never_skips_on_prose() {
+    assert!(!auth_unavailable("please sign in after a failed click"));
+    assert!(auth_unavailable("oauth_token_expired"));
+    let ok = json!({"completed":true,"limitReached":false,"aborted":false,"steps":1,
+        "parentImageCount":0,"screenshotPath":"cu-preview:fixture"});
+    assert!(clean_terminal(&ok));
+    for (field, bad) in [
+        ("completed", json!(false)),
+        ("steps", json!(0)),
+        ("limitReached", json!(true)),
+        ("aborted", json!(true)),
+        ("error", json!("unknown")),
+        ("parentImageCount", json!(1)),
+    ] {
+        let mut v = ok.clone();
+        v[field] = bad;
+        assert!(!clean_terminal(&v));
+    }
+    assert!(!clean_terminal(&json!({"summary":"done"})));
 }
 
 struct SpyHarness {
@@ -1475,7 +1554,8 @@ async fn run_layer3_for_harness(
 
     // Keep CuDecoyFrontApp active directly IN FRONT OF & FULLY OCCLUDING CuTestTarget
     // throughout the entire real-LLM Layer 3 run!
-    let decoy = CuDecoyFrontGuard::spawn_occluding(bundle, initial.window_bounds);
+    let decoy =
+        CuDecoyFrontGuard::spawn_occluding(bundle, initial.window_bounds, initial.window_id);
     let decoy_initial = decoy.wait_ready_and_frontmost(&backend).await;
     let decoy_pid = decoy_initial.pid;
     let cursor_before = backend
@@ -1563,7 +1643,6 @@ async fn run_layer3_for_harness(
         .expect("bind isolated Layer 3 AgentRpc IPC socket");
 
     let client = memory_client(core.rpc_service());
-    let agent = memory_client(core.agent_rpc_service());
     client
         .set_computer_use_settings(&ComputerUseSettings {
             enabled: true,
@@ -1618,7 +1697,7 @@ async fn run_layer3_for_harness(
                     prompt: prompt.to_string(),
                     cwd: data_root.display().to_string(),
                     sandbox: SandboxLevel::WorkspaceWrite,
-                    model: Some(parent_model),
+                    model: Some(parent_model.clone()),
                     reasoning: Some(ReasoningLevel::Low),
                     model_options: Default::default(),
                     harness: Some(parent_harness),
@@ -1679,33 +1758,13 @@ async fn run_layer3_for_harness(
     .await;
     let wall_ms = started.elapsed().as_millis() as u64;
     let all_events = recorded.lock().unwrap().clone();
-    if desktop_run_call_ids.is_empty() || done_status != Some(DoneStatus::Completed) {
-        for rec in &all_events {
-            if matches!(
-                rec.event,
-                AgentEvent::ToolCall { .. }
-                    | AgentEvent::ToolResult { .. }
-                    | AgentEvent::Error { .. }
-                    | AgentEvent::Done { .. }
-            ) {
-                eprintln!("[Layer 3 trace sub={}] {:?}", rec.is_subrunner, rec.event);
-            }
-        }
-    }
     if allow_auth_skip
+        && desktop_run_call_ids.is_empty()
+        && turn_res.is_ok()
         && done_status == Some(DoneStatus::Errored)
-        && done_error.as_deref().is_some_and(|e| {
-            let lower = e.to_ascii_lowercase();
-            lower.contains("failed to authenticate")
-                || lower.contains("auth login")
-                || lower.contains("not signed in")
-                || lower.contains("sign in")
-        })
+        && done_error.as_deref().is_some_and(auth_unavailable)
     {
-        println!(
-            "\n=== LAYER 3 SKIPPED ({harness_id:?} / {model}): CLI auth unavailable on this host ({}) ===",
-            done_error.as_deref().unwrap_or("auth error")
-        );
+        println!("SKIP Layer 3 {harness_id:?}: CLI authentication unavailable");
         let _ = client.stop_desktop_control(None).await;
         approver.abort();
         core.shutdown().await;
@@ -1742,9 +1801,15 @@ async fn run_layer3_for_harness(
         Some(DoneStatus::Completed),
         "Layer 3 parent turn did not complete cleanly: status={done_status:?} error={done_error:?}"
     );
+    assert!(done_error.is_none());
+    assert_eq!(
+        desktop_run_call_ids.len(),
+        1,
+        "expected one delegated parent operation"
+    );
     assert!(
-        !desktop_run_call_ids.is_empty(),
-        "Parent model must delegate to desktop_run (called 0 times)"
+        all_events.iter().all(clean_event),
+        "Layer 3 contains an error or interrupted run"
     );
 
     // Inspect ALL events recorded across BOTH parent and sub-runner.
@@ -1810,20 +1875,15 @@ async fn run_layer3_for_harness(
         }
     }
 
-    // Parse step count & verify finalScreenshotPath from desktop_run output.
-    let desktop_run_json = desktop_run_output
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok());
-    let steps = desktop_run_json
-        .as_ref()
-        .and_then(|v| v["steps"].as_u64())
-        .unwrap_or(subrunner_desktop_steps);
-    if let Some(ref run_json) = desktop_run_json {
-        assert!(
-            run_json["finalScreenshotPath"].is_string(),
-            "clean desktop_run JSON must retain finalScreenshotPath for UI chip: {run_json}"
-        );
-    }
+    let desktop_run_json: Value = serde_json::from_str(
+        desktop_run_output
+            .as_deref()
+            .expect("missing structured desktop result"),
+    )
+    .expect("malformed desktop result");
+    assert!(clean_terminal(&desktop_run_json));
+    let steps = desktop_run_json["steps"].as_u64().unwrap();
+    assert_eq!(steps, subrunner_desktop_steps);
     assert!(
         !live_progress_updates.is_empty(),
         "desktop_run must stream live ToolProgress sub-step updates to parent chat"
@@ -1853,12 +1913,7 @@ async fn run_layer3_for_harness(
         );
     }
     assert_world_bolded_in_state(&final_state);
-    assert!(
-        final_state.submit_count >= 1,
-        "CuTestTarget submitCount must be >= 1, got {}",
-        final_state.submit_count
-    );
-
+    assert_eq!(final_state.submit_count, 1);
     // Verify occluded-background invariants after the primary real-LLM run!
     let front_after_main = backend.frontmost_pid().unwrap().expect("frontmost pid");
     let cursor_after_main = backend.current_cursor_position().unwrap().unwrap();
@@ -1892,34 +1947,67 @@ async fn run_layer3_for_harness(
     // 2nd follow-up desktop_run on the SAME chat proving warmReused == true!
     // ------------------------------------------------------------------------
     let warm_started = Instant::now();
-    let warm_reply = call_desktop_tool(
-        &agent,
-        &chat_id,
-        "desktop_run",
-        json!({
-            "goal": "Inspect CuTestTarget and report the current submit count in one short sentence.",
-            "app": TARGET_APP_NAME,
-            "maxSteps": 6,
-        }),
-    )
+    // A parked root has no RPC authority. Dispatch a real follow-up through the
+    // same local interactive parent instead of impersonating it on agent.sock.
+    let warm_start_index = recorded.lock().unwrap().len();
+    core.doc_host.queue_command(&chat_id, SessionCommandPayload::Run {
+        request:RunRequest{
+            prompt:"Use desktop_run once to inspect CuTestTarget without changes. Ask it to take a fresh window screenshot and report the current submit count as exactly submit_count=N.".into(),
+            cwd:data_root.display().to_string(),sandbox:SandboxLevel::WorkspaceWrite,model:Some(parent_model),
+            reasoning:Some(ReasoningLevel::Low),model_options:Default::default(),harness:Some(parent_harness),
+            resume:None,auto_approve:false,attachments:vec![],pending_attachments:vec![],worktree:None,
+        }, message_id:format!("msg-layer3-warm-{harness_id:?}"), agent_prompt:None,
+    }).unwrap();
+    tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            let event = sub.recv().await.expect("warm parent stream closed").event;
+            if let AgentEvent::Done { status, error, .. } = event {
+                assert_eq!(status, DoneStatus::Completed);
+                assert!(error.is_none());
+                break;
+            }
+        }
+    })
     .await
-    .expect("2nd desktop_run RPC");
+    .expect("warm parent terminal event");
     let warm_wall_ms = warm_started.elapsed().as_millis() as u64;
+    let warm = recorded.lock().unwrap()[warm_start_index..].to_vec();
     assert!(
-        !warm_reply.is_error,
-        "2nd follow-up desktop_run failed: {}",
-        warm_reply.text
+        warm.iter().all(clean_event),
+        "warm run failed, denied or used a shell"
     );
-    let warm_json: Value = serde_json::from_str(&warm_reply.text).unwrap();
-    assert!(
-        warm_reply.images.is_empty(),
-        "clean desktop_run completion must omit inline parent image, got {} image(s)",
-        warm_reply.images.len()
+    let root_ids: Vec<_> = warm
+        .iter()
+        .filter_map(|rec| match &rec.event {
+            AgentEvent::ToolCall { id, call }
+                if !rec.is_subrunner && desktop_tool_name(call) == Some("desktop_run") =>
+            {
+                Some(id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(root_ids.len(), 1);
+    let warm_json: Value = warm
+        .iter()
+        .find_map(|rec| match &rec.event {
+            AgentEvent::ToolResult {
+                id,
+                output: Some(output),
+                is_error: false,
+                ..
+            } if !rec.is_subrunner && id == root_ids[0] => serde_json::from_str(output).ok(),
+            _ => None,
+        })
+        .expect("missing structured warm result");
+    assert!(clean_terminal(&warm_json));
+    assert_eq!(warm_json["parentImageCount"], 0);
+    assert_eq!(
+        warm_json["summary"].as_str().map(str::trim),
+        Some("submit_count=1")
     );
-    assert!(
-        warm_json["finalScreenshotPath"].is_string(),
-        "clean desktop_run completion must keep finalScreenshotPath for UI chip: {warm_json}"
-    );
+    assert_eq!(target.read_state().unwrap().submit_count, 1);
+    assert!(warm.iter().any(|rec|rec.is_subrunner && matches!(&rec.event,AgentEvent::ToolCall{call,..} if desktop_tool_name(call).is_some())));
     let warm_reused = warm_json["timing"]["warmReused"].as_bool().unwrap_or(false);
     assert!(
         warm_reused,
@@ -1945,6 +2033,7 @@ async fn run_layer3_for_harness(
     assert_eq!(decoy_final.key_down_count, 0);
     assert!(decoy_final.typed_text.is_empty());
 
+    assert_sampled_invariants(&decoy_initial, &decoy_final);
     let metrics = Layer3Metrics {
         harness: harness_id,
         model: model.to_string(),
@@ -1965,9 +2054,9 @@ async fn run_layer3_for_harness(
     };
 
     println!(
-        "\n=== LAYER 3 OCCLUDED-BACKGROUND FULL-AGENT E2E METRICS ({:?} / {}) ===\n\
+        "\n=== PASS LAYER 3 OCCLUDED-BACKGROUND FULL-AGENT E2E METRICS ({:?} / {}) ===\n\
          wall_ms={}ms, steps={}, tool_errors={}, hook_denials={}, bash_or_osascript={}\n\
-         frontmost_preserved={}, cursor_drift_px={:.2}px, decoy_clicks={}, decoy_keys={}\n\
+         frontmost_at_checkpoints={}, endpoint_cursor_drift_px={:.2}px, decoy_clicks={}, decoy_keys={}\n\
          agy_step_media_reads={}, live_progress_updates={}, warm_reused={} (2nd call {}ms, images_empty={})\n\
          cu_pid={}, decoy_pid={}, plain_text={:?}, submit_count={}\n\
          ======================================================================",
@@ -1986,7 +2075,7 @@ async fn run_layer3_for_harness(
         live_progress_updates.len(),
         metrics.warm_reused,
         metrics.warm_wall_ms,
-        warm_reply.images.is_empty(),
+        warm_json["parentImageCount"] == 0,
         initial.pid,
         decoy_pid,
         metrics.plain_text,
@@ -2027,8 +2116,17 @@ async fn run_layer3_for_harness(
 #[ignore = "live real-LLM Computer Use E2E test; run via scripts/test-computer-use-e2e.sh"]
 async fn layer3_real_llm_desktop_run_closed_loop() {
     let runtime_dir = PathBuf::from(std::env::var("CYPHER_PI_RUNTIME_DIR").expect(
-        "CYPHER_PI_RUNTIME_DIR must point to a fresh staged v1.4 Pi Runtime (never ~/.cypher)",
+        "CYPHER_PI_RUNTIME_DIR must point to a fresh staged Computer Use v2 Pi Runtime (never ~/.cypher)",
     ));
+    let root = PathBuf::from(std::env::var("CYPHER_CU_RUN_ROOT").expect("use isolated runner"));
+    assert_eq!(runtime_dir, root.join("pi-runtime-stage"));
+    assert_eq!(runtime_dir.canonicalize().unwrap(), runtime_dir);
+    assert!(
+        root.file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("cu-e2e-run-")
+    );
     assert!(
         runtime_dir.join("agy-driver/main.mjs").is_file(),
         "staged runtime missing agy-driver/main.mjs at {}",
@@ -2046,7 +2144,7 @@ async fn layer3_real_llm_desktop_run_closed_loop() {
     let claude_model =
         std::env::var("CYPHER_CU_E2E_CLAUDE_MODEL").unwrap_or_else(|_| "claude-haiku-5-5".into());
 
-    let bundle = CuTestTargetBundle::build_or_reuse();
+    let bundle = CuTestTargetBundle::build_fresh();
     let mut ran_any = false;
 
     if mode == "all" || mode == "agy" {
