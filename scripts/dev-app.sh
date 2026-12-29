@@ -15,10 +15,19 @@ export CYPHER_PROFILE=local
 # The UI attaches to the existing engine by private IPC. Never embed a new
 # engine by accident or pass the cloud secret into the UI environment.
 test -d "$CYPHER_ENGINE_DATA_DIR" || { echo 'Start dev-engine.sh first' >&2; exit 1; }
-CYPHER_DATA_DIR="$CYPHER_ENGINE_DATA_DIR" target/debug/cypher status --verbose | grep -q 'IPC:      listening' \
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
+binary=target/debug/cypher
+if cypher_cache_enabled rust; then
+  cypher_snapshot_owned "$CYPHER_ENGINE_DATA_DIR" || exit 1
+  binary="$CYPHER_ENGINE_DATA_DIR/bin/cypher"
+fi
+unset CYPHER_PAIR_BUILT
+CYPHER_DATA_DIR="$CYPHER_ENGINE_DATA_DIR" "$binary" status --verbose | grep -q 'IPC:      listening' \
   || { echo "No engine listening for $CYPHER_ENGINE_DATA_DIR; start dev-engine.sh first" >&2; exit 1; }
 umask 077
 mkdir -p "$CYPHER_DATA_DIR"
 # exec keeps this pid: dev-instance.sh stops the UI by this file.
 echo "$$" >"$CYPHER_DATA_DIR/dev.pid"
-exec target/debug/cypher
+if [[ "$binary" == /* ]]; then cd "$CYPHER_DATA_DIR"; fi
+exec "$binary"

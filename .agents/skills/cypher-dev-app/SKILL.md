@@ -30,7 +30,12 @@ and report. Repository layout, checks and conventions:
 
 ## Layout
 
-- Binary: `target/debug/cypher` (`apps/cypher`); `cypher headless` is the engine.
+- Binary: `target/debug/cypher` by default. When local build pools are enabled
+  (`docs/development/build-cache.md`), the pair runs the engine directory's
+  `bin/cypher` snapshot, with each process in its own data directory. Never
+  run a live app out of a shared target pool. For an independent, offline
+  non-mock preview use `scripts/build.sh launch <unique-name>` on macOS;
+  this creates a separate launchd Interactive instance, not a capture pair.
 - `scripts/dev-engine.sh [local|dev]` builds
   (`cargo build --locked -p cypher --features development`, or the features in
   `CYPHER_DEV_FEATURES`) and execs the engine with `CYPHER_HARNESS=mock`,

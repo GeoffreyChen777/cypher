@@ -10,6 +10,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=cache-env.sh
+source scripts/ci/cache-env.sh
+if cypher_cache_enabled ios; then
+  exec python3 scripts/ci/build_cache.py run ios bash scripts/ci/ios-unit-tests.sh
+fi
 simulator="${IOS_SIMULATOR:-}"
 if [[ -z "$simulator" ]]; then
   simulator="$(xcrun simctl list devices available --json | python3 -c '
@@ -36,6 +41,9 @@ common=(
   -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile
   CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-
 )
+if [[ -n "${CYPHER_SPM_CACHE:-}" ]]; then
+  common+=(-clonedSourcePackagesDirPath "$CYPHER_SPM_CACHE")
+fi
 # Manual full CI also compiles unit tests against the non-DEBUG Dev app.
 if [[ "${CYPHER_STRESS_TESTS:-0}" == 1 ]]; then
   xcodebuild "${common[@]}" -scheme CypherDev -only-testing:CypherTests build-for-testing
