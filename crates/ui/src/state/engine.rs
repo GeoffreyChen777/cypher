@@ -390,9 +390,8 @@ impl EngineHandle {
         Ok(handle)
     }
 
-    /// Probe the IPC socket and, if a live engine answers, attach as a remote
-    /// viewport. `None` means embed: nothing listening, a non-engine listener,
-    /// or a listener without an identity.
+    /// Embed only if no listener is present. A failed handshake or missing
+    /// identity is an error, never permission to start a second engine.
     async fn attach_to_daemon(
         ipc_socket: &std::path::Path,
         data_dir: &std::path::Path,
@@ -486,7 +485,7 @@ impl EngineHandle {
     }
 }
 
-/// Per-IPC-socket bootstrap mutex, pruned automatically once idle.
+/// Per-IPC-socket bootstrap mutex. The next lookup prunes idle entries.
 fn bootstrap_gate_for(ipc_socket: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, Weak};
@@ -553,4 +552,26 @@ pub(super) async fn query_engine_info(client: &RpcClient) -> Result<EngineInfo, 
     )
     .await
     .map_err(|_| RpcError::Transport("Engine identity check timed out".into()))?
+}
+
+#[tokio::test]
+async fn bootstrap_gates_isolate_sockets_and_survive_a_cancelled_waiter() {
+    use futures::FutureExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("first");
+    let gate = bootstrap_gate_for(&socket);
+    let held = gate.lock().await;
+    let other = bootstrap_gate_for(&dir.path().join("second"));
+    assert!(
+        other.try_lock().is_ok(),
+        "an unrelated socket must not wait"
+    );
+
+    // Poll once while held, then cancel by dropping the pending lock future.
+    assert!(bootstrap_gate_for(&socket).lock().now_or_never().is_none());
+    let next = bootstrap_gate_for(&socket);
+    assert!(Arc::ptr_eq(&gate, &next));
+    drop(held);
+    assert!(next.try_lock().is_ok(), "cancelled waiter kept the gate");
 }

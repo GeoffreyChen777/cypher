@@ -4,21 +4,6 @@
 use super::*;
 
 impl Transcript {
-    #[cfg(not(test))]
-    pub(super) fn scroll_now(&self) -> Instant {
-        Instant::now()
-    }
-
-    #[cfg(test)]
-    pub(super) fn scroll_now(&self) -> Instant {
-        Instant::now() + self.test_clock_offset
-    }
-
-    #[cfg(test)]
-    pub(super) fn advance_test_clock(&mut self, delta: Duration) {
-        self.test_clock_offset += delta;
-    }
-
     /// Shell-driven width gate: the rail hides below 48rem of container width.
     pub fn set_rail_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.rail_enabled != enabled {
@@ -129,8 +114,9 @@ impl Transcript {
         if self.attachment_preview.is_some() {
             return;
         }
+        // Use the executor's clock for both frame timestamps and timers.
         let glide = motion::SCROLL_GLIDE.total();
-        let now = self.scroll_now();
+        let now = cx.background_executor().now();
         let in_flight = self
             .prompt_nav
             .filter(|(_, started)| now.saturating_duration_since(*started) < glide)
@@ -163,7 +149,7 @@ impl Transcript {
         match crate::transcript::rail::prompt_step(&rows, top, forward) {
             Some(target) => {
                 self.scroll_to_row(target, cx);
-                self.prompt_nav = Some((target, self.scroll_now()));
+                self.prompt_nav = Some((target, cx.background_executor().now()));
             }
             None if forward => {
                 self.scroll_anim = None;
@@ -654,7 +640,7 @@ impl Transcript {
             match self.list.bounds_for_item(anchor_ix) {
                 Some(b) => {
                     let err = f32::from(b.top()) - (f32::from(viewport.top()) + inset);
-                    let now = self.scroll_now();
+                    let now = cx.background_executor().now();
                     let frames = match self.own_turn_last_tick {
                         Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
                             / SPRING_FRAME_MS)
@@ -695,7 +681,7 @@ impl Transcript {
             inset,
             ..
         } = *frame;
-        let now = self.scroll_now();
+        let now = cx.background_executor().now();
         let frames = match self.own_turn_last_tick {
             Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
                 / SPRING_FRAME_MS)
@@ -852,7 +838,7 @@ impl Transcript {
             self.spring_last_tick = None;
             return;
         }
-        let now = self.scroll_now();
+        let now = cx.background_executor().now();
         let frames = match self.spring_last_tick {
             Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
                 / SPRING_FRAME_MS)

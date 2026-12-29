@@ -75,10 +75,13 @@ impl Rig {
         rig
     }
 
-    /// One display-link tick: the frame callbacks (spring / own-turn step),
-    /// then the draw that lays their result out.
+    /// One clock for every simulated display tick. Advancing only in selected
+    /// tests leaves other glides frozen at their first frame.
     fn frames(&mut self, n: usize) {
         for _ in 0..n {
+            self.visual
+                .executor()
+                .advance_clock(Duration::from_millis(16));
             self.visual.update(|w, cx| {
                 w.simulate_next_frame(cx);
             });
@@ -91,20 +94,7 @@ impl Rig {
         }
     }
 
-    /// Advance `n` 16 ms frames (virtual-clock eased scroll animations) without
-    /// sleeping on wall-clock time.
-    fn realtime_frames(&mut self, n: usize) {
-        let step = Duration::from_millis(16);
-        for _ in 0..n {
-            self.transcript
-                .update(&mut self.visual, |t, _| t.advance_test_clock(step));
-            self.visual.executor().advance_clock(step);
-            self.frames(1);
-        }
-    }
-
-    /// Real-time frames until the own-send glide (wall-clock eased) lands the
-    /// prompt at its hold.
+    /// Virtual frames until the own-send glide lands the prompt at its hold.
     fn land_hold(&mut self) {
         for _ in 0..300 {
             let positioned = self.transcript.read_with(&self.visual, |t, _| {
@@ -114,7 +104,7 @@ impl Rig {
                 self.frames(2);
                 return;
             }
-            self.realtime_frames(1);
+            self.frames(1);
         }
         panic!("the own-send glide never landed");
     }
@@ -458,7 +448,7 @@ fn held_arrow_keeps_stepping_mid_glide(cx: &mut gpui::TestAppContext) {
         if rig.prompt_at_top() == Some(first - 1) {
             return;
         }
-        rig.realtime_frames(1);
+        rig.frames(1);
     }
     panic!("the glide never landed u{}", first - 1);
 }
@@ -703,7 +693,7 @@ fn a_card_after_the_column_resized_under_a_held_prompt_leaves_it_visible(
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -728,11 +718,11 @@ fn a_card_under_a_released_reservation_at_the_bottom_leaves_content_visible(
             t.set_scroll_task(gpui::Task::ready(()));
             t.jump_to_bottom(cx);
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -778,11 +768,11 @@ fn a_card_under_a_hold_armed_before_the_first_column_size_leaves_the_prompt_visi
             assert!(t.viewport_size.is_none(), "no column size yet");
             t.set_viewport_size(800.0, first_height, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
