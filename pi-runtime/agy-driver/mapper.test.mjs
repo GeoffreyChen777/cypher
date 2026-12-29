@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { AgyMapper, commandOutput } from "./mapper.ts";
+import { AgyMapper, commandOutput, withoutCodemodeHeader } from "./mapper.ts";
 import { AGY_PLAN_TOOLS, agyToolCall, agyToolRow } from "./tool-kinds.ts";
 import { AGY_POLICY_TOOLS } from "./policy-host.ts";
 import { LIVE_PLAN_TOOL_ID, piTypedCall } from "../claude-driver/tool-kinds.ts";
@@ -306,5 +306,115 @@ test("call_mcp_tool drops agy's toolSummary label inside Arguments as well as on
   assert.deepEqual(
     agyToolCall("call_mcp_tool", { ServerName: "github", ToolName: "create_issue", Arguments: { title: "bug", toolSummary: "Create" } }, ["github"]),
     { kind: "mcp", server: "github", tool: "create_issue", input: { title: "bug" } },
+  );
+});
+
+test("codemode results drop their status header (eager mcp_cypher_codemode and lazy call_mcp_tool; multi-part, concatenated, rawOutput, silent, failed); non-codemode tools are untouched", () => {
+  // Direct helper checks.
+  assert.equal(withoutCodemodeHeader("Script completed\nWall time 0.1 seconds\nOutput:\n\nversion 1"), "version 1");
+  assert.equal(withoutCodemodeHeader("Script completed\nWall time 0.1 seconds\nOutput:\nversion 1"), "version 1");
+  assert.equal(withoutCodemodeHeader("Script completed\nWall time 0.0 seconds\nOutput:\n"), null);
+  assert.equal(withoutCodemodeHeader("Script completed\nWall time 0.0 seconds\nOutput:"), null);
+  assert.equal(withoutCodemodeHeader("Script failed\nWall time 0.0 seconds\nOutput:\n\nScript error:\nTypeError: not a function"), "Script error:\nTypeError: not a function");
+  assert.equal(withoutCodemodeHeader("Script completed\nWall time 0.1 seconds\nOutput:\n\nfoo\nOutput:\n"), "foo\nOutput:\n");
+  assert.equal(withoutCodemodeHeader("Script completed\nall good"), "Script completed\nall good");
+
+  const m = mapper();
+  const textPart = (text) => ({ type: "content", content: { type: "text", text } });
+  const runCase = (id, name, args, resultUpdate) => {
+    m.update({ sessionUpdate: "tool_call", toolCallId: id, name, args, status: "in_progress" });
+    return m.update({ sessionUpdate: "tool_call_update", toolCallId: id, name, args, ...resultUpdate }).find((line) => line.event.type === "toolResult").event;
+  };
+
+  // 1. Eager mcp_cypher_codemode: multi-part content (header is part 0).
+  assert.deepEqual(
+    runCase("cm_multi", "mcp_cypher_codemode", { code: "return 1" }, {
+      status: "completed",
+      content: [textPart("Script completed\nWall time 0.1 seconds\nOutput:\n"), textPart("version 1")],
+    }),
+    { type: "toolResult", id: "cm_multi", isError: false, output: "version 1" },
+  );
+
+  // 2. Eager mcp_cypher_codemode: single concatenated text (agy joins parts with \n -> Output:\n\n...).
+  assert.deepEqual(
+    runCase("cm_concat", "mcp_cypher_codemode", { code: "return 1" }, {
+      status: "completed",
+      content: [textPart("Script completed\nWall time 0.2 seconds\nOutput:\n\nversion 2")],
+      rawOutput: "Script completed\nWall time 0.2 seconds\nOutput:\n\nversion 2",
+    }),
+    { type: "toolResult", id: "cm_concat", isError: false, output: "version 2" },
+  );
+
+  // 3. Eager mcp_cypher_codemode: rawOutput string only (no content array).
+  assert.deepEqual(
+    runCase("cm_raw", "mcp_cypher_codemode", { code: "return 3" }, {
+      status: "completed",
+      rawOutput: "Script completed\nWall time 0.3 seconds\nOutput:\n\nversion 3",
+    }),
+    { type: "toolResult", id: "cm_raw", isError: false, output: "version 3" },
+  );
+
+  // 4. Silent script (multi-part header-only AND single rawOutput header-only) -> output: null.
+  assert.deepEqual(
+    runCase("cm_silent_multi", "mcp_cypher_codemode", { code: "" }, {
+      status: "completed",
+      content: [textPart("Script completed\nWall time 0.0 seconds\nOutput:\n")],
+      rawOutput: "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    }),
+    { type: "toolResult", id: "cm_silent_multi", isError: false, output: null },
+  );
+  assert.deepEqual(
+    runCase("cm_silent_raw", "mcp_cypher_codemode", { code: "" }, {
+      status: "completed",
+      rawOutput: "Script completed\nWall time 0.0 seconds\nOutput:\n",
+    }),
+    { type: "toolResult", id: "cm_silent_raw", isError: false, output: null },
+  );
+
+  // 5. Failed script keeps Script error:... (both multi-part and single concatenated).
+  assert.deepEqual(
+    runCase("cm_fail_multi", "mcp_cypher_codemode", { code: "x()" }, {
+      status: "failed",
+      content: [textPart("Script failed\nWall time 0.0 seconds\nOutput:\n"), textPart("Script error:\nTypeError: not a function")],
+    }),
+    { type: "toolResult", id: "cm_fail_multi", isError: true, output: "Script error:\nTypeError: not a function" },
+  );
+  assert.deepEqual(
+    runCase("cm_fail_concat", "mcp_cypher_codemode", { code: "x()" }, {
+      status: "failed",
+      content: [textPart("Script failed\nWall time 0.1 seconds\nOutput:\n\npartial\nScript error:\nError: boom")],
+    }),
+    { type: "toolResult", id: "cm_fail_concat", isError: true, output: "partial\nScript error:\nError: boom" },
+  );
+
+  // 6. Lazy call_mcp_tool codemode: strips header identically.
+  assert.deepEqual(
+    runCase("cm_lazy_concat", "call_mcp_tool", { ServerName: "cypher", ToolName: "codemode", Arguments: { code: "return 'ok'" } }, {
+      status: "completed",
+      content: [textPart("Script completed\nWall time 0.1 seconds\nOutput:\n\nok")],
+    }),
+    { type: "toolResult", id: "cm_lazy_concat", isError: false, output: "ok" },
+  );
+  assert.deepEqual(
+    runCase("cm_lazy_silent", "call_mcp_tool", { ServerName: "cypher", ToolName: "codemode", Arguments: { code: "" } }, {
+      status: "completed",
+      content: [textPart("Script completed\nWall time 0.0 seconds\nOutput:\n")],
+    }),
+    { type: "toolResult", id: "cm_lazy_silent", isError: false, output: null },
+  );
+
+  // 7. Non-codemode tools (native read_file, Cypher bash, owner MCP tool named codemode) are left untouched!
+  const headerLike = "Script completed\nWall time 0.1 seconds\nOutput:\n\nversion 1";
+  assert.deepEqual(
+    runCase("read_1", "read_file", { Path: "/w/log.txt" }, { status: "completed", content: [textPart(headerLike)] }),
+    { type: "toolResult", id: "read_1", isError: false, output: headerLike },
+  );
+  assert.deepEqual(
+    runCase("bash_1", "mcp_cypher_bash", { command: "cat log.txt" }, { status: "completed", content: [textPart(headerLike)] }),
+    { type: "toolResult", id: "bash_1", isError: false, output: headerLike },
+  );
+  assert.deepEqual(
+    runCase("owner_cm", "mcp_github_codemode", {}, { status: "completed", content: [textPart(headerLike)] }),
+    { type: "toolResult", id: "owner_cm", isError: false, output: headerLike },
   );
 });

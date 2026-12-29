@@ -226,6 +226,7 @@ const CAP = `${AGY_MCP_CALL_CAP_MS / 60_000} minutes`;
 export const AGY_CAP_NOTES: Readonly<Record<string, string>> = {
   bash: `On Antigravity a single call is cut at ${CAP}: run longer work in the background with \`&\` (output to a file) and poll it with later calls, or split it into shorter steps.`,
   subagent: `On Antigravity a single call is cut at ${CAP}: a subagent run with async=false must finish within that; leave longer work in the background (the default).`,
+  codemode: `On Antigravity a single call is cut at ${CAP}: keep scripts focused and split long-running commands or waits across calls.`,
 };
 /** A Cypher tool's description as agy's model reads it. */
 export function agyToolDescription(name: string, description: string | undefined): string {

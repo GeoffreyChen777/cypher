@@ -79,3 +79,29 @@ test("item 6: request_permission only while permission control is on, as on Pi (
     else process.env.PI_CODING_AGENT_DIR = before;
   }
 });
+
+test("agyCodemodeTools returns read/ls/grep/find (absent from agyTools) and Pi's real read runs with agy-driver's piToolModel/factoryContext", async () => {
+  const { writeFileSync } = await import("node:fs");
+  const { createReadToolDefinition } = await import("@earendil-works/pi-coding-agent");
+  const { AGY_CODEMODE_EXTRA_TOOLS, agyCodemodeTools, agyTools } = await import("./runtime.ts");
+  const { piToolModel } = await import("./driver.ts");
+
+  assert.deepEqual([...AGY_CODEMODE_EXTRA_TOOLS], ["read", "ls", "grep", "find"]);
+  const extraNames = agyCodemodeTools().map((tool) => tool.name).sort();
+  assert.deepEqual(extraNames, ["find", "grep", "ls", "read"]);
+  const topNames = (await agyTools({ cwd: scratch })).map((tool) => tool.name);
+  for (const name of extraNames) assert.ok(!topNames.includes(name), `${name} must not be in top-level agyTools: ${topNames.join(",")}`);
+
+  // Pi's real read checks `ctx.model?.input.includes("image")` on every read.
+  const file = join(scratch, "staged-read.txt");
+  writeFileSync(file, "alpha\nbeta\n");
+  const read = createReadToolDefinition(scratch);
+  const withModel = await read.execute("toolu_agy_read", { path: "staged-read.txt" }, undefined, undefined, { cwd: scratch, model: piToolModel("gemini-4-hydrogen") });
+  assert.match(withModel.content[0].text, /alpha\nbeta/);
+  const withoutModel = await read.execute("toolu_agy_read_nomodel", { path: "staged-read.txt" }, undefined, undefined, { cwd: scratch });
+  assert.match(withoutModel.content[0].text, /alpha\nbeta/);
+  await assert.rejects(
+    read.execute("toolu_agy_read_bad", { path: "staged-read.txt" }, undefined, undefined, { cwd: scratch, model: { provider: "antigravity", id: "gemini-4-hydrogen" } }),
+    /includes/,
+  );
+});

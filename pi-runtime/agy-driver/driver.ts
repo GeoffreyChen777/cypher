@@ -104,6 +104,8 @@ export interface DriverDeps {
   spawnAgy?(path: string, args: string[], env: NodeJS.ProcessEnv, cwd: string): ChildProcess;
   /** The Cypher tools offered through the MCP bridge (runtimes.md §6 minus the file and shell tools). */
   tools?(config: StartConfig, driver: Driver): Promise<CypherTool<any, any>[]>;
+  /** Extra Cypher tools callable ONLY inside `codemode` scripts (never exposed in top-level MCP `tools/list`). */
+  codemodeTools?(config: StartConfig, driver: Driver): Promise<CypherTool<any, any>[]> | CypherTool<any, any>[];
   permissions(config: StartConfig): Permissions;
   complete?: (system: string, prompt: string, signal: AbortSignal) => Promise<string | undefined>;
   /** Absolute paths the plugin's gate and agy's MCP config need (in the Runtime bundle). */
@@ -167,6 +169,7 @@ export function toolSplitNote(offered: readonly string[]): string {
     has("bash") ? `run shell commands with ${tool("bash")} (Antigravity's run_command and manage_task are turned off; for a background job use \`&\` and \`kill\`; ${AGY_CAP_NOTES.bash.replace(/^On Antigravity a/, "a").replace(/\.$/, "")})` : "",
     has("subagent") ? `delegate with ${tool("subagent")}, not Antigravity's subagents, swarm or run_workflow` : "",
     has("request_permission") ? `ask for file access with ${tool("request_permission")}` : "",
+    has(CODEMODE_TOOL) ? `batch or filter multiple tool calls in one JS script with ${tool(CODEMODE_TOOL)} (including \`read\`, \`ls\`, \`grep\`, \`find\`, \`bash\`, and other Cypher tools when offered)` : "",
     offered.some((name) => /memory|history/.test(name)) ? `memory and past conversations are Cypher's tools (${offered.filter((name) => /memory|history/.test(name)).map(tool).join(", ")})` : "",
   ].filter(Boolean);
   // The same words as the schedule deny reason (policy-host.ts AGY_POINTERS.schedule): routines, never goal tools.
@@ -248,6 +251,15 @@ export function acpServers(servers: Record<string, any>): any[] {
 }
 
 const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+
+/**
+ * The chat's model as Pi's tool factories read it from their context (`ctx.model`): Pi's `read`
+ * checks `model.input.includes("image")` on every call and `bash` exports `PI_PROVIDER`/`PI_MODEL`.
+ * Every Antigravity model takes text and images.
+ */
+export function piToolModel(id: string): { provider: string; id: string; input: string[] } {
+  return { provider: "antigravity", id, input: ["text", "image"] };
+}
 /** The permission kinds the proto and every shipped client accept (cypher_proto::PermissionPromptKind); file asks are `access`. */
 export const PERMISSION_KINDS: Record<string, string> = { escalate: "escalate", access: "access", network: "network", tool: "tool", read: "access", write: "access" };
 
@@ -620,7 +632,17 @@ export class Driver {
       // offered only the Cypher tools it names; the hook denies the rest too (policy-host.ts `agyProfileAllows`).
       const filtered = Array.isArray(config.tools) ? tools.filter((tool) => config.tools!.includes(tool.name)) : [...tools];
       const scripts = Boolean(this.deps.codemode && (!Array.isArray(config.tools) || config.tools.includes(CODEMODE_TOOL)));
-      if (scripts) filtered.push(this.codemodeTool(this.deps.codemode!, filtered));
+      if (scripts) {
+        const extra = (await this.deps.codemodeTools?.(config, this)) ?? [];
+        const seen = new Set(filtered.map((tool) => tool.name));
+        const extraFiltered = extra.filter((tool) => {
+          if (Array.isArray(config.tools) && !config.tools.includes(tool.name)) return false;
+          if (seen.has(tool.name)) return false;
+          seen.add(tool.name);
+          return true;
+        });
+        filtered.push(this.codemodeTool(this.deps.codemode!, [...filtered, ...extraFiltered]));
+      }
       this.deps.modes?.scriptsOffered(scripts);
       this.tools = filtered;
     } catch (error) {
@@ -994,6 +1016,7 @@ export class Driver {
   /** The chat a Cypher tool's handler gets (as the Claude driver's `checkedChat`). */
   toolChat(): any {
     const cwd = this.config!.cwd;
+    const id = this.config?.model || this.sessionModel;
     return {
       cwd,
       permissions: () => this.traced("permissions", this.permissions()),
@@ -1003,7 +1026,12 @@ export class Driver {
       // A call returns when its shell exits; what it started with `cmd &` keeps running (pgroups.ts).
       bashOperations: (toolUseId: string) => this.traced("bashOperations", this.groups.operations(toolUseId, existsSync("/bin/bash") ? "/bin/bash" : "bash")),
       predecided: (toolUseId: string) => this.policy?.takePredecided(toolUseId),
-      factoryContext: { cwd, sessionManager: { getSessionId: () => this.sessionId ?? "", getSessionFile: () => undefined, getBranch: () => this.conversation }, thinkingLevel: this.config?.reasoning ?? undefined },
+      factoryContext: {
+        cwd,
+        sessionManager: { getSessionId: () => this.sessionId ?? "", getSessionFile: () => undefined, getBranch: () => this.conversation },
+        ...(id ? { model: piToolModel(id) } : {}),
+        thinkingLevel: this.config?.reasoning ?? undefined,
+      },
       dialogs: (toolUseId: string) => dialogUi(this.ask, toolUseId || null),
       agentDir: this.deps.agentDir,
     };
