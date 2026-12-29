@@ -668,6 +668,11 @@ static AXUIElementRef copy_ax_window_for_cg_window(
     CGRect targetBounds,
     NSString *targetTitle
 ) {
+    // Calling AXUIElement APIs on our own PID bypasses Mach IPC and invokes AppKit
+    // synchronously on the calling thread, tripping main-thread assertions off-main.
+    if (pid <= 0 || (pid == getpid() && ![NSThread isMainThread])) {
+        return NULL;
+    }
     AXUIElementRef appElem = AXUIElementCreateApplication(pid);
     if (!appElem) {
         return NULL;
@@ -1394,7 +1399,11 @@ static CGWindowID focused_window_id_for_pid(pid_t pid) {
         return 0;
     }
     const CypherSpiTable *spi = cypher_spi();
-    if (AXIsProcessTrusted() && spi->AXUIElementGetWindow != NULL) {
+    // Skip AXUIElement queries against our own PID: HIServices short-circuits Mach IPC
+    // for self-PID and synchronously invokes AppKit on the calling (background) thread.
+    // CoreGraphics CGWindowListCopyWindowInfo below is thread-safe and returns our
+    // frontmost layer-0 window directly.
+    if (pid != getpid() && AXIsProcessTrusted() && spi->AXUIElementGetWindow != NULL) {
         AXUIElementRef appElem = AXUIElementCreateApplication(pid);
         if (appElem) {
             AXUIElementSetMessagingTimeout(appElem, 0.2f);
@@ -1435,8 +1444,51 @@ static CGWindowID focused_window_id_for_pid(pid_t pid) {
     return 0;
 }
 
+static void restore_activate_app_safely(NSRunningApplication *app) {
+    if (!app || app.isTerminated) {
+        return;
+    }
+    if (app.processIdentifier == getpid()) {
+        if (NSApp != nil) {
+            void (^activateSelf)(void) = ^{
+                [app activateWithOptions:0];
+            };
+            if ([NSThread isMainThread]) {
+                activateSelf();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), activateSelf);
+            }
+        }
+        return;
+    }
+    [app activateWithOptions:0];
+}
+
 static void raise_window_by_ax(pid_t pid, CGWindowID wid) {
-    if (pid <= 0 || wid == 0 || !AXIsProcessTrusted()) {
+    if (pid <= 0 || wid == 0) {
+        return;
+    }
+    // Never invoke AXUIElement APIs targeting our own process off the main thread:
+    // HIServices short-circuits IPC for self-PID and calls AppKit's
+    // -[NSWindow makeKeyAndOrderFront:] synchronously on the calling thread,
+    // crashing with SIGTRAP ("Must only be used from the main thread").
+    if (pid == getpid()) {
+        if (NSApp != nil) {
+            void (^raiseSelf)(void) = ^{
+                NSWindow *win = [NSApp windowWithWindowNumber:(NSInteger)wid];
+                if (win != nil) {
+                    [win orderFront:nil];
+                }
+            };
+            if ([NSThread isMainThread]) {
+                raiseSelf();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), raiseSelf);
+            }
+        }
+        return;
+    }
+    if (!AXIsProcessTrusted()) {
         return;
     }
     AXUIElementRef axWin = copy_ax_window_for_cg_window(pid, wid, CGRectZero, nil);
@@ -1445,6 +1497,27 @@ static void raise_window_by_ax(pid_t pid, CGWindowID wid) {
         (void)AXUIElementPerformAction(axWin, kAXRaiseAction);
         CFRelease(axWin);
     }
+}
+
+// Internal verification entry point used by Rust unit tests to assert that
+// self-PID helper paths never invoke AXUIElement APIs off the main thread.
+bool cypher_dc_test_self_pid_off_main_guards(void) {
+    if ([NSThread isMainThread]) {
+        return false;
+    }
+    pid_t selfPid = getpid();
+    // 1. copy_ax_window_for_cg_window must refuse self-PID off the main thread.
+    AXUIElementRef axWin = copy_ax_window_for_cg_window(selfPid, 1, CGRectZero, nil);
+    if (axWin != NULL) {
+        CFRelease(axWin);
+        return false;
+    }
+    // 2. focused_window_id_for_pid must bypass self-AX and use CGWindowList safely.
+    (void)focused_window_id_for_pid(selfPid);
+    // 3. raise_window_by_ax and restore_activate_app_safely must not invoke self-AX.
+    raise_window_by_ax(selfPid, 1);
+    restore_activate_app_safely([NSRunningApplication currentApplication]);
+    return true;
 }
 
 CypherDcStatus cypher_dc_open_app(
@@ -1535,7 +1608,7 @@ CypherDcStatus cypher_dc_open_app(
                             }
                             if (isTarget) {
                                 suppress_dock_attention_for_pid(activatedApp.processIdentifier);
-                                [priorFrontApp activateWithOptions:0];
+                                restore_activate_app_safely(priorFrontApp);
                                 if (priorFrontWid != 0) {
                                     raise_window_by_ax(priorFrontPid, priorFrontWid);
                                 }
@@ -1645,7 +1718,7 @@ CypherDcStatus cypher_dc_open_app(
                 finalApp.processIdentifier != priorFrontPid) {
                 NSRunningApplication *nowFront = live_frontmost_application();
                 if (nowFront && nowFront.processIdentifier == finalApp.processIdentifier) {
-                    [priorFrontApp activateWithOptions:0];
+                    restore_activate_app_safely(priorFrontApp);
                     if (priorFrontWid != 0) {
                         raise_window_by_ax(priorFrontPid, priorFrontWid);
                     }
@@ -4354,7 +4427,7 @@ static void restore_user_front_window_order(pid_t userPid, CGWindowID userWid) {
             break;
         }
         if (!frontOk) {
-            [userApp activateWithOptions:0];
+            restore_activate_app_safely(userApp);
         }
         if (userWid != 0 && !orderOk) {
             raise_window_by_ax(userPid, userWid);
@@ -4700,7 +4773,7 @@ CypherDcStatus cypher_dc_enforce_bg_focus(
                 NSRunningApplication *nowFront = live_frontmost_application();
                 if (nowFront && nowFront.processIdentifier != userFrontPid) {
                     displaced = YES;
-                    [userFront activateWithOptions:0];
+                    restore_activate_app_safely(userFront);
                     if (userFocusedWid != 0) {
                         raise_window_by_ax(userFrontPid, userFocusedWid);
                     }
@@ -4886,7 +4959,7 @@ static CypherDcStatus guarded_brief_bring_forward_click(
     usleep(20000);
 
     if (userFront != nil && userFrontPid > 0 && userFrontPid != (pid_t)target->pid) {
-        [userFront activateWithOptions:0];
+        restore_activate_app_safely(userFront);
         if (userFocusedWid != 0) {
             raise_window_by_ax(userFrontPid, userFocusedWid);
         }

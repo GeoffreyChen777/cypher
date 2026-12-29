@@ -2070,4 +2070,20 @@ mod tests {
             "Computer Use v2 must install ZERO modifying keyboard CGEventTaps (found {taps})"
         );
     }
+
+    #[test]
+    fn native_self_pid_window_restore_guards_bypass_self_ax_off_main_thread() {
+        unsafe extern "C" {
+            fn cypher_dc_test_self_pid_off_main_guards() -> bool;
+        }
+        // Spawn an explicit non-main thread to exercise the exact off-main-thread
+        // condition hit by WindowOrderingObserver when Cypher itself is frontmost.
+        let ok = std::thread::spawn(|| unsafe { cypher_dc_test_self_pid_off_main_guards() })
+            .join()
+            .expect("background guard thread must not panic or trap");
+        assert!(
+            ok,
+            "self-PID background helpers must bypass AXUIElement off the main thread"
+        );
+    }
 }
