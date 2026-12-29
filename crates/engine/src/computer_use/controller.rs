@@ -47,6 +47,7 @@ use super::tools::{
 
 #[cfg(target_os = "macos")]
 mod browser;
+mod visual;
 
 /// Default inactivity window before an idle desktop control lock is released.
 pub const DEFAULT_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -269,6 +270,9 @@ struct ActiveDesktopLock {
     awaiting_observation: Option<(u32, u32)>,
     serial: Arc<tokio::sync::Mutex<()>>,
     last_screenshot: Option<SessionScreenshotSpace>,
+    visual: Option<cypher_desktop_control::system::VisualFrame>,
+    system_target: Option<(u32, u32)>,
+    yielded: bool,
     scratch_dir: PathBuf,
     next_screenshot_seq: u64,
     rt_handle: Option<tokio::runtime::Handle>,
@@ -978,6 +982,9 @@ impl DesktopController {
                     awaiting_observation: None,
                     serial: Arc::new(tokio::sync::Mutex::new(())),
                     last_screenshot: None,
+                    visual: None,
+                    system_target: None,
+                    yielded: false,
                     scratch_dir,
                     next_screenshot_seq: 1,
                     rt_handle: tokio::runtime::Handle::try_current().ok(),
@@ -1292,7 +1299,7 @@ impl DesktopController {
                 if let Some((step, max_steps)) = subrun_step {
                     guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
                 }
-                self.run_act(&guard, parsed, tool_call_id).await
+                self.run_act(&guard, parsed, tool_call_id, grant).await
             }
             other => Err(DesktopToolError::ToolFailed(format!(
                 "unknown desktop tool '{other}'"
@@ -1817,6 +1824,7 @@ impl DesktopController {
 
         let cap_backend = Arc::clone(guard.backend());
         let cap_policy = guard.policy().clone();
+        let epoch = self.inner.system_epoch(guard.chat_id(), win);
         let cap_fut = async move {
             let start = std::time::Instant::now();
             let req = ScreenshotRequest {
@@ -1830,9 +1838,14 @@ impl DesktopController {
             };
             let res = tokio::task::spawn_blocking(move || {
                 verify_window(cap_backend.as_ref(), &cap_policy, &cap_target)?;
-                approved_operation(&cap_cancel, Some(&cap_target), None, || {
-                    cap_backend.capture_screenshot(&req, &cap_policy)
-                })
+                visual::capture(
+                    cap_backend.as_ref(),
+                    &cap_policy,
+                    &cap_cancel,
+                    Some(&cap_target),
+                    req,
+                    epoch,
+                )
             })
             .await;
             (res, elapsed_ms(start))
@@ -1894,19 +1907,21 @@ impl DesktopController {
             }
 
             match cap_res {
-                Ok(Ok(output)) => match self.persist_screenshot_output(guard, &output, Some(win)) {
-                    Ok((shot_meta, encoded, mime_type)) => {
-                        obs.screenshot = Some(shot_meta);
-                        obs.image = Some(DesktopToolImage {
-                            data: encoded,
-                            mime_type,
-                        });
-                        obs.capture_ms = Some(capture_ms);
+                Ok(Ok((output, frame))) => {
+                    match self.persist_screenshot_output(guard, &output, Some(win), frame) {
+                        Ok((shot_meta, encoded, mime_type)) => {
+                            obs.screenshot = Some(shot_meta);
+                            obs.image = Some(DesktopToolImage {
+                                data: encoded,
+                                mime_type,
+                            });
+                            obs.capture_ms = Some(capture_ms);
+                        }
+                        Err(_) => {
+                            tracing::debug!(window_id, "observe_window screenshot persist skipped");
+                        }
                     }
-                    Err(_) => {
-                        tracing::debug!(window_id, "observe_window screenshot persist skipped");
-                    }
-                },
+                }
                 Ok(Err(_)) => {
                     tracing::debug!(window_id, "observe_window screenshot capture skipped");
                 }
@@ -2129,13 +2144,21 @@ impl DesktopController {
         let req_clone = request.clone();
         let cancel = guard.cancel.clone();
         let capture_target = expected.clone();
-        let output = tokio::task::spawn_blocking(move || {
+        let epoch = expected
+            .as_ref()
+            .and_then(|w| self.inner.system_epoch(guard.chat_id(), w));
+        let (output, frame) = tokio::task::spawn_blocking(move || {
             if let Some(win) = &capture_target {
                 verify_window(backend.as_ref(), &policy, win)?;
             }
-            approved_operation(&cancel, capture_target.as_ref(), None, || {
-                backend.capture_screenshot(&req_clone, &policy)
-            })
+            visual::capture(
+                backend.as_ref(),
+                &policy,
+                &cancel,
+                capture_target.as_ref(),
+                req_clone,
+                epoch,
+            )
         })
         .await
         .map_err(|err| {
@@ -2151,7 +2174,7 @@ impl DesktopController {
             return Err(failed(stale_window()));
         }
         let (mut metadata, encoded, mime_type) =
-            self.persist_screenshot_output(guard, &output, expected.as_ref())?;
+            self.persist_screenshot_output(guard, &output, expected.as_ref(), frame)?;
         let total_ms = elapsed_ms(call_start);
         if let Some(obj) = metadata.as_object_mut() {
             obj.insert(
@@ -2184,6 +2207,7 @@ impl DesktopController {
         guard: &DesktopGuard,
         output: &ScreenshotOutput,
         expected: Option<&WindowInfo>,
+        frame: Option<cypher_desktop_control::system::VisualFrame>,
     ) -> Result<(Value, String, String), DesktopToolError> {
         guard.ensure_not_cancelled()?;
         if output.window_id != expected.map(|w| w.window_id) {
@@ -2206,6 +2230,7 @@ impl DesktopController {
 
         let screenshot_path = save_scratch_screenshot(&scratch_dir, &file_name, &output.bytes)
             .map_err(|_| DesktopToolError::ToolFailed("Cannot save the local screenshot".into()))?;
+        let generation = frame.as_ref().map(|f| f.generation);
         let preview = {
             let mut slot = lock(&self.inner.lock_state);
             let Some(active) = slot
@@ -2216,6 +2241,7 @@ impl DesktopController {
                 return Err(failed(stale_window()));
             };
             active.bound = expected.cloned();
+            active.visual = frame;
             if let Some(win) = expected {
                 active.observed(win);
             }
@@ -2239,7 +2265,7 @@ impl DesktopController {
             mime_type.clone(),
         );
 
-        let metadata = serde_json::json!({
+        let mut metadata = serde_json::json!({
             "screenshotPath": preview,
             "mimeType": mime_type,
             "bytesLen": output.bytes.len(),
@@ -2248,6 +2274,9 @@ impl DesktopController {
             "excludedWindowCount": output.excluded_window_count,
             "coordinateSpace": output.coordinate_space,
         });
+        if let Some(generation) = generation {
+            metadata["visualGeneration"] = generation.into();
+        }
         Ok((metadata, encoded, mime_type))
     }
 
@@ -2256,6 +2285,7 @@ impl DesktopController {
         guard: &DesktopGuard,
         parsed: super::tools::ActArgs,
         tool_call_id: Option<String>,
+        grant: Option<&str>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         let call_start = std::time::Instant::now();
         guard.ensure_not_cancelled()?;
@@ -2303,6 +2333,33 @@ impl DesktopController {
             let win = bound_window
                 .as_ref()
                 .ok_or_else(|| failed(stale_window()))?;
+            if lock(&self.inner.lock_state)
+                .as_ref()
+                .is_some_and(|s| s.yielded)
+            {
+                return Err(DesktopToolError::ToolFailed("[system.yielded] Control yielded. No input sent. Stop and ask the user before continuing.".into()));
+            }
+            if parsed.automatic
+                && let Some(epoch) = self.inner.system_epoch(guard.chat_id(), win)
+                && self.plan_visual(guard, win, &actions).await?
+            {
+                if actions.len() != 1
+                    || parsed.coordinate_space == CoordinateSpaceMode::Screen
+                    || parsed.screenshot_after == Some(false)
+                {
+                    return Err(DesktopToolError::ToolFailed("[system.not-sent] Use one action, latest window image coordinates and automatic post-observation.".into()));
+                }
+                return self
+                    .run_visual(
+                        guard,
+                        win,
+                        &actions[0],
+                        epoch,
+                        parsed.expected_generation,
+                        grant,
+                    )
+                    .await;
+            }
             for (index, action) in actions.iter().enumerate() {
                 if let DesktopAction::AxPress { ref_id }
                 | DesktopAction::AxSetValue { ref_id, .. } = action
@@ -2380,6 +2437,13 @@ impl DesktopController {
             )
             .await?;
             self.inner.bind(guard, Some(win), false)?;
+            // Even targeted actions invalidate any prior system-input ticket.
+            if let Some(active) = lock(&self.inner.lock_state)
+                .as_mut()
+                .filter(|a| a.lock_id == guard.lock_id)
+            {
+                active.visual = None;
+            }
         }
         guard.ensure_not_cancelled()?;
         let expected_window = bound_window.clone();
@@ -2636,11 +2700,17 @@ impl DesktopController {
             let policy = guard.policy().clone();
             let expected = win.clone();
             let cancel = guard.cancel.clone();
+            let epoch = self.inner.system_epoch(guard.chat_id(), win);
             let capture_res = tokio::task::spawn_blocking(move || {
                 verify_window(backend.as_ref(), &policy, &expected)?;
-                let result = approved_operation(&cancel, Some(&expected), None, || {
-                    backend.capture_screenshot(&req, &policy)
-                })?;
+                let result = visual::capture(
+                    backend.as_ref(),
+                    &policy,
+                    &cancel,
+                    Some(&expected),
+                    req,
+                    epoch,
+                )?;
                 verify_window(backend.as_ref(), &policy, &expected)?;
                 Ok(result)
             })
@@ -2651,9 +2721,11 @@ impl DesktopController {
 
             guard.ensure_not_cancelled()?;
             match capture_res {
-                Ok(mut output) => {
+                Ok((mut output, frame)) => {
                     let mut marker_applied = false;
-                    if let Some(marker) = last_marker {
+                    if frame.is_none()
+                        && let Some(marker) = last_marker
+                    {
                         match output.apply_marker(marker) {
                             Ok(applied) => marker_applied = applied,
                             Err(err) => {
@@ -2666,7 +2738,7 @@ impl DesktopController {
                         }
                     }
                     let (mut shot_meta, encoded, mime_type) =
-                        self.persist_screenshot_output(guard, &output, Some(win))?;
+                        self.persist_screenshot_output(guard, &output, Some(win), frame)?;
                     if marker_applied && let Some(obj) = shot_meta.as_object_mut() {
                         obj.insert("clickMarker".into(), serde_json::json!(true));
                     }
@@ -3642,6 +3714,7 @@ impl DesktopInner {
             .filter(|a| a.lock_id == guard.lock_id)
         {
             active.last_screenshot = None;
+            active.visual = None;
         }
     }
 
@@ -3666,6 +3739,7 @@ impl DesktopInner {
         {
             active.ui_refs.invalidate();
             active.last_screenshot = None;
+            active.visual = None;
             active.backend.invalidate_refs();
             if active.bound.is_some() {
                 let _ = active.backend.release_background_focus();

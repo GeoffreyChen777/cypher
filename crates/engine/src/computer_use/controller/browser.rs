@@ -290,6 +290,7 @@ impl DesktopController {
                     state.bound = None;
                     state.ui_refs.invalidate();
                     state.last_screenshot = None;
+                    state.visual = None;
                 }
                 guard.backend.invalidate_refs();
                 tokio::task::spawn_blocking(move || -> Result<_> {

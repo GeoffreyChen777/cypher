@@ -90,7 +90,14 @@ fn target(v: &Value) -> Value {
 fn project_route(source: &Value, out: &mut Value) {
     if matches!(
         source["deliveryRoute"].as_str(),
-        Some("background_ax" | "background_pid" | "foreground" | "mixed" | "isolated_chrome")
+        Some(
+            "background_ax"
+                | "background_pid"
+                | "foreground"
+                | "mixed"
+                | "isolated_chrome"
+                | "system_input"
+        )
     ) {
         out["deliveryRoute"] = source["deliveryRoute"].clone();
     }
@@ -101,7 +108,7 @@ pub fn desktop_safe_output(v: &Value) -> Value {
     project_route(v, &mut out);
     if matches!(
         v["status"].as_str(),
-        Some("dispatched_unverified" | "waited" | "observed")
+        Some("dispatched_unverified" | "waited" | "observed" | "not_sent_reobserve")
     ) {
         out["status"] = v["status"].clone();
     }

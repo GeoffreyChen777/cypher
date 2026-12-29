@@ -40,6 +40,9 @@ const DEV_CYPHER_PID: u32 = 5003;
 const ONEPASS_PID: u32 = 6001;
 const EXTRA_BLOCKED_PID: u32 = 6002;
 
+#[path = "computer_use_visual.rs"]
+mod visual;
+
 #[tokio::test]
 async fn dropping_a_unary_rpc_sends_cancel_and_withdraws_approval_without_capture() {
     let dir = tempfile::tempdir().unwrap();
