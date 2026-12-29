@@ -1,5 +1,5 @@
-//! Opt-in engine → native backend → disposable inactive WKWebView. No model,
-//! global window list, HUD, screenshots, system settings or foreground paths.
+//! Opt-in engine → native backend → disposable inactive fixtures. No model,
+//! global window list, HUD, display capture, settings or foreground paths.
 use cypher_desktop_control::*;
 use cypher_engine::{DesktopController, DesktopHostConfig, computer_use::COMPUTER_USE_DENY_OPTION};
 use cypher_proto::{ComputerUseSettings, UserInputAnswer};
@@ -91,7 +91,7 @@ impl App {
 struct Restricted {
     native: NativeDesktopBackend,
     app: App,
-    cover: App,
+    cover: Option<App>,
 }
 
 fn denied() -> DesktopError {
@@ -102,9 +102,16 @@ fn denied() -> DesktopError {
 
 impl Restricted {
     fn window(&self) -> DesktopResult<u32> {
-        let s = self.cover.state().ok_or_else(denied)?;
-        if s["clicks"] != 0 || s["keys"] != 0 || s["scrolls"] != 0 || s["drags"] != 0 {
-            return Err(denied());
+        if let Some(cover) = &self.cover {
+            let s = cover.state().ok_or_else(denied)?;
+            if s["clicks"] != 0 || s["keys"] != 0 || s["scrolls"] != 0 || s["drags"] != 0 {
+                return Err(denied());
+            }
+        } else {
+            let s = self.app.state().ok_or_else(denied)?;
+            if s["wrong"] != 0 || s["permissionClicks"] != 0 {
+                return Err(denied());
+            }
         }
         self.app.state().ok_or_else(denied)?["window"]
             .as_u64()
@@ -114,9 +121,32 @@ impl Restricted {
 }
 
 impl DesktopBackend for Restricted {
-    fn await_window_content(&self, budget_ms: u64) {
+    fn process_epoch(&self, pid: u32) -> Option<u64> {
+        (pid == self.app.pid && self.window().is_ok()).then(|| self.native.process_epoch(pid))?
+    }
+    fn resolve_surface(
+        &self,
+        win: &WindowInfo,
+        p: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<Option<WindowSurface>> {
+        let w = self.resolve_window(win.window_id, p)?;
+        if win.pid != self.app.pid || win.bundle_id != w.bundle_id {
+            return Err(denied());
+        }
+        self.native.resolve_surface(win, p, cancel)
+    }
+    fn await_window_content(&self, budget_ms: u64, policy: &AccessPolicy) {
         assert!(self.window().is_ok());
-        self.native.await_window_content(budget_ms);
+        let started = Instant::now();
+        self.native.await_window_content(budget_ms, policy);
+        if self.cover.is_some() {
+            println!(
+                "AX attachment budget={budget_ms} elapsed={}ms pageReady={}",
+                started.elapsed().as_millis(),
+                self.app.state().is_some_and(|s| s["dom"]["submits"] == 0)
+            );
+        }
     }
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
         self.native.tcc_status()
@@ -134,7 +164,24 @@ impl DesktopBackend for Restricted {
         {
             return Err(denied());
         }
-        Ok(vec![w])
+        let mut result = vec![w];
+        if self.cover.is_none() {
+            let s = self.app.state().ok_or_else(denied)?;
+            let child =
+                u32::try_from(s["child"].as_u64().ok_or_else(denied)?).map_err(|_| denied())?;
+            if child != 0 {
+                let c = self.native.resolve_window(child, p)?;
+                if c.pid != self.app.pid
+                    || c.bundle_id.as_ref() != Some(&self.app.bundle)
+                    || c.window_id != child
+                    || !c.is_on_screen
+                {
+                    return Err(denied());
+                }
+                result.push(c);
+            }
+        }
+        Ok(result)
     }
     fn resolve_app(&self, q: &AppTargetQuery) -> DesktopResult<ResolvedAppInfo> {
         self.window()?;
@@ -156,7 +203,18 @@ impl DesktopBackend for Restricted {
         if activate {
             return Err(denied());
         }
-        self.resolve_app(q)?;
+        let resolved = self.resolve_app(q)?;
+        if self.cover.is_none() {
+            // Fixture already running. Don't enumerate other on-screen
+            // windows or send a reopen to test an attachment.
+            return Ok(OpenAppOutcome {
+                app_name: resolved.app_name,
+                bundle_id: resolved.bundle_id,
+                pid: resolved.pid,
+                launched: false,
+                activated: false,
+            });
+        }
         self.native.open_app_with_options(q, false, p)
     }
     fn inspect_ui(
@@ -193,6 +251,9 @@ impl DesktopBackend for Restricted {
         c: CancellationToken,
         f: Arc<dyn Fn() + Send + Sync>,
     ) -> DesktopResult<EscMonitorGuard> {
+        if self.cover.is_none() {
+            return Ok(EscMonitorGuard::new(|| {}));
+        }
         self.native.start_esc_monitor(c, f)
     }
     fn app_identity_for_pid(&self, _: u32) -> DesktopResult<Option<ResolvedAppInfo>> {
@@ -217,10 +278,28 @@ impl DesktopBackend for Restricted {
     }
     fn capture_screenshot(
         &self,
-        _: &ScreenshotRequest,
-        _: &AccessPolicy,
+        request: &ScreenshotRequest,
+        policy: &AccessPolicy,
     ) -> DesktopResult<ScreenshotOutput> {
-        Err(denied())
+        let ScreenshotTarget::Window { window_id } = request.target else {
+            return Err(denied());
+        };
+        if self.cover.is_some() || !self.tcc_status()?.screen_recording || request.include_cursor {
+            return Err(denied());
+        }
+        let win = self.resolve_window(window_id, policy)?;
+        let shot = self.native.capture_screenshot(request, policy)?;
+        let space = shot.coordinate_space;
+        if shot.window_id != Some(window_id)
+            || request.region.is_none()
+                && (space.origin_x != win.bounds.x
+                    || space.origin_y != win.bounds.y
+                    || space.logical_width != win.bounds.width
+                    || space.logical_height != win.bounds.height)
+        {
+            return Err(denied());
+        }
+        Ok(shot)
     }
     fn start_capture_stream(&self, _: &AccessPolicy) -> DesktopResult<()> {
         Err(denied())
@@ -270,6 +349,244 @@ async fn act(d: &DesktopController, action: Value, generation: Option<u64>) {
     assert_eq!(r["completed"][0]["deliveryRoute"], route);
 }
 
+async fn fixture_mode(b: &Restricted, mode: &str) {
+    let path = b.app.receipt.with_file_name("command");
+    fs::write(path.with_extension("tmp"), mode).unwrap();
+    fs::rename(path.with_extension("tmp"), path).unwrap();
+    b.app.until(|s| s["mode"] == mode).await;
+    // Let AppKit finish attaching/detaching before the single observation.
+    tokio::time::sleep(Duration::from_millis(380)).await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in: prohibited inactive AppKit child, existing AX; no activation, global events or display captures"]
+async fn isolated_engine_surfaces() {
+    assert_eq!(std::env::var("CYPHER_CU_SURFACES").as_deref(), Ok("1"));
+    let dir = tempfile::tempdir().unwrap();
+    let native = native_backend();
+    let tcc = native.tcc_status().unwrap();
+    assert!(tcc.accessibility);
+    assert!(
+        Command::new("/usr/bin/clang")
+            .args(["-fobjc-arc", "-Wall", "-Werror", "-framework", "Cocoa"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../scripts/cu-e2e/SurfaceFixture.m"
+            ))
+            .arg("-o")
+            .arg(dir.path().join("Search"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let app = App::start(dir.path(), false);
+    app.until(|s| s["mode"] == "ordinary").await;
+    let b = Arc::new(Restricted {
+        native,
+        app,
+        cover: None,
+    });
+    let d = DesktopController::new(
+        &dir.path().join("data"),
+        DesktopHostConfig::local_desktop()
+            .with_backend(b.clone())
+            .with_host_pid(std::process::id()),
+    );
+    d.set_settings(&ComputerUseSettings {
+        enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let allowed = b.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    d.set_approval_bridge(Some(Arc::new(move |chat, qs| {
+        let (answer, wait) = tokio::sync::oneshot::channel();
+        assert_eq!(chat, "fixture");
+        assert_eq!(qs.len(), 1);
+        assert!(allowed.window().is_ok());
+        let q = &qs[0];
+        if q.id.starts_with(cypher_proto::CU_RESUME_PREFIX) {
+            assert_eq!(q.options, ["Continue", "Stop"]);
+            assert!(q.question.contains("notification permission"));
+            tx.send((q.id.clone(), answer)).unwrap();
+        } else {
+            assert!(q.id.starts_with("computer-use-app-"));
+            let card = q.permission.as_ref().unwrap().card.as_ref().unwrap();
+            assert!(
+                matches!(card.targets.as_slice(),[t] if t.kind=="app" && t.value==allowed.app.bundle
+                && t.mark.as_deref()==Some(format!("pid:{}",allowed.app.pid).as_str()))
+            );
+            answer
+                .send(vec![UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: vec![cypher_proto::CU_BACKGROUND_OPTION.into()],
+                }])
+                .unwrap();
+        }
+        Ok(wait)
+    })));
+    let host = b.window().unwrap();
+    let open = json!({"action":"open_app","bundleId":b.app.bundle,"activate":false,"observe":true});
+    for (i, (mode, kind)) in [
+        ("ordinary", "sheet"),
+        ("dialog", "dialog"),
+        ("popover", "popover"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        fixture_mode(&b, mode).await;
+        let id = b.app.state().unwrap()["child"].as_u64().unwrap();
+        let attached = d
+            .execute_tool("fixture", "desktop_windows", open.clone(), None)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&attached.text).unwrap();
+        assert_eq!(
+            result["window"]["windowId"],
+            if mode == "popover" {
+                json!(host)
+            } else {
+                json!(id)
+            }
+        );
+        let listing = call(&d, "desktop_windows", json!({})).await;
+        assert_eq!(listing["count"], 2);
+        let target = if mode == "popover" {
+            json!(id)
+        } else {
+            json!(host)
+        };
+        let before = call(&d, "desktop_inspect_ui", json!({"windowId":target})).await;
+        assert_eq!(before["surface"]["kind"], kind);
+        assert_eq!(before["windowId"], id);
+        assert_eq!(before["surface"]["rootId"], host);
+        assert_eq!(before["surface"]["blocking"], mode != "popover");
+        assert_eq!(
+            before["surface"]["focusedId"],
+            if mode == "popover" {
+                json!(host)
+            } else {
+                json!(id)
+            }
+        );
+        let outline = before["outline"].as_str().unwrap();
+        assert!(!outline.contains("Parent trap"));
+        let line = outline
+            .lines()
+            .find(|l| l.contains("Confirm"))
+            .expect("missing child button")
+            .trim_start();
+        let button = line.strip_prefix('[').unwrap().split_once(']').unwrap().0;
+        if tcc.screen_recording {
+            let shot = d
+                .execute_tool(
+                    "fixture",
+                    "desktop_screenshot",
+                    json!({"windowId":target}),
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(shot.images.len(), 1);
+            let meta: Value = serde_json::from_str(&shot.text).unwrap();
+            assert_eq!(meta["windowId"], id);
+            assert!(meta["imageGeneration"].is_u64());
+            assert!(meta["visualGeneration"].is_null());
+            println!(
+                "{kind} exact single-window pixels={}×{}",
+                meta["coordinateSpace"]["imageWidth"], meta["coordinateSpace"]["imageHeight"]
+            );
+        }
+        let action = json!({"type":"ax_press","refId":button});
+        act(&d, action.clone(), before["generation"].as_u64()).await;
+        b.app.until(|s| s["confirms"] == i + 1).await;
+        assert!(
+            d.execute_tool(
+                "fixture",
+                "desktop_act",
+                json!({"action":action,
+            "expectedGeneration":before["generation"],"screenshotAfter":false}),
+                None
+            )
+            .await
+            .is_err()
+        );
+        println!("{kind} confirmed once; stale ref rejected");
+        d.release_for_chat(
+            "fixture",
+            cypher_engine::computer_use::ReleaseReason::TurnCompleted,
+        );
+    }
+    fixture_mode(&b, "multi").await;
+    let multi = call(&d, "desktop_windows", open.clone()).await;
+    assert_eq!(multi["windowStatus"], "multiple_windows");
+    fixture_mode(&b, "permission").await;
+    let (resumed, ()) = tokio::join!(
+        d.execute_tool("fixture", "desktop_windows", open, None),
+        async {
+            for attempt in 0..2 {
+                let (id, answer) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(d.active_coordinate_space("fixture").is_none());
+                assert_eq!(b.app.state().unwrap()["permissionClicks"], 0);
+                if attempt == 1 {
+                    fixture_mode(&b, "ready").await;
+                }
+                answer
+                    .send(vec![UserInputAnswer {
+                        question_id: id,
+                        labels: vec![cypher_proto::CU_CONTINUE_ACK.into()],
+                    }])
+                    .unwrap();
+            }
+        }
+    );
+    let resumed: Value = serde_json::from_str(&resumed.unwrap().text).unwrap();
+    assert_eq!(resumed["status"], "resumed_reobserve");
+    assert_eq!(resumed["dispatch"], "not_sent");
+    assert_eq!(resumed["window"]["windowId"], host);
+    assert_eq!(resumed["completed"], false);
+    assert!(resumed["outline"].as_str().unwrap().contains("*focused*"));
+    for (action, observation) in [
+        (json!({"type":"type_text","text":"fixture"}), Some(resumed)),
+        (json!({"type":"hotkey","key":"return"}), None),
+    ] {
+        let obs = match observation {
+            Some(v) => v,
+            None => call(&d, "desktop_inspect_ui", json!({"windowId":host})).await,
+        };
+        let reply = call(
+            &d,
+            "desktop_act",
+            json!({"action":action,"focusMode":"background",
+            "expectedGeneration":obs["generation"],"screenshotAfter":false}),
+        )
+        .await;
+        assert_eq!(reply["deliveryRoute"], "background_pid");
+    }
+    b.app
+        .until(|s| s["searches"] == 1 && s["query"] == "fixture")
+        .await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let s = b.app.state().unwrap();
+    for (key, n) in [
+        ("confirms", 3),
+        ("searches", 1),
+        ("permissionClicks", 0),
+        ("wrong", 0),
+        ("activations", 0),
+    ] {
+        assert_eq!(s[key], n, "{key}");
+    }
+    println!(
+        "multi unbound; permission recheck + fixture dismissal; query and Return once; traps, permission clicks, activations zero"
+    );
+    d.shutdown();
+}
+
 #[tokio::test]
 #[ignore = "opt-in: requires an isolated macOS WindowServer with existing AX permission"]
 async fn isolated_engine_search() {
@@ -293,7 +610,11 @@ async fn isolated_engine_search() {
     cover.until(|s| s["window"].as_u64().unwrap() > 0).await;
     let app = App::start(dir.path(), false);
     app.until(|s| s["window"] == 0).await;
-    let b = Arc::new(Restricted { native, app, cover });
+    let b = Arc::new(Restricted {
+        native,
+        app,
+        cover: Some(cover),
+    });
     let d = DesktopController::new(
         &dir.path().join("data"),
         DesktopHostConfig::local_desktop()
@@ -353,7 +674,15 @@ async fn isolated_engine_search() {
             start.elapsed().as_millis(),
             b.app.state().unwrap()["dom"]["submits"] == 0
         );
-        assert!(seen, "initial open_app observation omitted the local form");
+        if !seen {
+            // Timing evidence only. A late receipt never passes first-observation acceptance.
+            b.app.until(|s| s["dom"]["submits"] == 0).await;
+            panic!(
+                "initial open_app observation omitted the local form; load receipt at {}ms, outline present={}",
+                start.elapsed().as_millis(),
+                result["outline"].is_string()
+            );
+        }
     }
     let id = b.window().unwrap();
     b.app.until(|s| s["dom"]["submits"] == 0).await;

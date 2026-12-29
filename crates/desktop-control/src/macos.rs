@@ -126,7 +126,7 @@ impl Drop for OperationScope<'_> {
 unsafe extern "C" {
     fn cypher_dc_process_epoch(pid: u32) -> u64;
     fn cypher_dc_resolve_surface(json: *mut *mut c_char, err: *mut *mut c_char) -> i32;
-    fn cypher_dc_await_window_content(budget_ms: u64);
+    fn cypher_dc_await_window_content(budget_ms: u64, deny: *const *const c_char, count: usize);
     fn cypher_dc_enter(
         target: CypherDcTargetWindow,
         bundle: *const c_char,
@@ -479,8 +479,9 @@ impl NativeDesktopBackend {
 }
 
 impl DesktopBackend for NativeDesktopBackend {
-    fn await_window_content(&self, budget_ms: u64) {
-        unsafe { cypher_dc_await_window_content(budget_ms) }
+    fn await_window_content(&self, budget_ms: u64, policy: &AccessPolicy) {
+        let blocked = BlockedCList::from_policy(policy);
+        unsafe { cypher_dc_await_window_content(budget_ms, blocked.as_ptr(), blocked.len()) }
     }
 
     fn system_environment(&self, window: &WindowInfo) -> Option<Environment> {

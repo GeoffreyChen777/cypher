@@ -2015,7 +2015,36 @@ static CFTypeRef copy_inspection_children(AXUIElementRef elem, pid_t host, NSStr
     return NULL;
 }
 
-void cypher_dc_await_window_content(uint64_t budget_ms) {
+// A nonempty first group can be only the host wrapper. Follow the verified
+// group/scroll-area chain to its document, not arbitrary page controls.
+// Reconcile only missing edges and an explicitly loading document within the
+// original shared budget. Never repeat the user's launch, action or snapshot.
+static void await_document_edge(AxWalkCtx *ctx, AXUIElementRef elem, pid_t host, unsigned depth) {
+    if (depth > 5 || cancelled() || ++ctx->visited > 48 ||
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= ctx->attachment_deadline) return;
+    AXUIElementSetMessagingTimeout(elem,0.04f);
+    NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+    if ([role isEqual:@"AXWebArea"]) {
+        while (!cancelled() && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < ctx->attachment_deadline) {
+            id loaded = surface_attr(elem,CFSTR("AXLoaded"));
+            if (![loaded isEqual:@NO]) break;
+            if (!window_matches(op.target.pid,op.target.window_id,YES) ||
+                !embedded_in_window(elem,op.target.pid,op.target.window_id,ctx->scope.blocked)) break;
+            usleep(3000);
+        }
+        return;
+    }
+    if (![role isEqual:@"AXGroup"] && ![role isEqual:@"AXScrollArea"]) return;
+    NSArray *children = CFBridgingRelease(copy_inspection_children(elem,host,role,ctx));
+    if (![children isKindOfClass:NSArray.class] || children.count > 48) return;
+    for (id child in children) {
+        if (cancelled() || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= ctx->attachment_deadline) return;
+        pid_t actual = element_host(ctx->scope,as_ax(child),elem,host);
+        if (actual) await_document_edge(ctx,as_ax(child),actual,depth+1);
+    }
+}
+
+void cypher_dc_await_window_content(uint64_t budget_ms, const char *const *deny, size_t count) {
     @autoreleasepool {
         pid_t pid = op.target.pid;
         if (!budget_ms || NSThread.isMainThread || !window_matches(pid,op.target.window_id,YES)) return;
@@ -2023,16 +2052,13 @@ void cypher_dc_await_window_content(uint64_t budget_ms) {
             MIN(budget_ms,600) * 1000000ULL};
         AXUIElementRef window = copy_ax_window_for_cg_window(pid,op.target.window_id,CGRectZero,nil);
         if (!window) return;
+        ctx.scope = (AxScope){window,build_blocked_set(deny,count)};
         NSArray *children = ax_copy_children_array(window);
         for (id child in children) {
             if (cancelled() || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= ctx.attachment_deadline) break;
             AXUIElementRef elem = (__bridge AXUIElementRef)child;
             if (!owns_element(elem,pid,YES)) continue;
-            AXUIElementSetMessagingTimeout(elem,0.04f);
-            NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
-            if (![role isEqual:@"AXGroup"]) continue;
-            CFTypeRef edge = copy_inspection_children(elem,pid,role,&ctx);
-            if (edge) CFRelease(edge);
+            await_document_edge(&ctx,elem,pid,0);
         }
         CFRelease(window);
     }

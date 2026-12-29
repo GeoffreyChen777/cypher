@@ -2121,14 +2121,19 @@ impl SessionsEngine {
 
     /// Only the local, human command path may consume a live CU checkpoint.
     pub(crate) fn respond_desktop_checkpoint(
-        &self, chat_id: &str, request_id: &str, answers: &[UserInputAnswer],
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        answers: &[UserInputAnswer],
     ) -> bool {
         request_id.starts_with(cypher_proto::CU_RESUME_PREFIX)
             && matches!(answers, [a] if a.question_id == request_id &&
                 matches!(a.labels.as_slice(), [choice] if matches!(choice.as_str(),
                     cypher_proto::CU_CONTINUE_ACK | cypher_proto::CU_STOP_OPTION)))
             && self.desktop_principal(chat_id).is_some()
-            && self.inner.respond_input(chat_id, request_id, answers.to_vec())
+            && self
+                .inner
+                .respond_input(chat_id, request_id, answers.to_vec())
     }
 
     /// Session Fork quiesce: cancel a PARKED (Idle) attached run so the fork
