@@ -1042,6 +1042,7 @@ pub fn runtime_worker_launcher(
             "CYPHER_MEMORY",
             "CYPHER_DESKTOP_CONTROL",
             "CYPHER_DESKTOP_GRANT",
+            "CYPHER_DESKTOP_GRANT_FD",
             "CYPHER_DESKTOP_IMAGE_WINDOW",
             "PI_SUBAGENT_ROLE",
             "PI_SUBAGENT_CHANNEL_ROOT",

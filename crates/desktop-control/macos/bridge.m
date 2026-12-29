@@ -288,7 +288,7 @@ static CypherDcStatus serialize_json(id obj, char **json_out, char **err_out) {
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:obj options:0 error:&error];
     if (!data) {
-        set_error(err_out, error.localizedDescription ?: @"failed to serialize JSON");
+        set_error(err_out, @"failed to serialize native response");
         return CYPHER_DC_ERR_SYSTEM;
     }
     NSString *jsonStr = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
@@ -1411,6 +1411,7 @@ CypherDcStatus cypher_dc_open_app(
         }
 
         BOOL wasRunning = (running != nil && !running.isTerminated);
+        BOOL alreadyFront = wasRunning && verified_front(running.processIdentifier,0);
         NSRunningApplication *finalApp = running;
 
         if (!approved_bundle(resolvedBundleId) || op.target.pid != resolvedPidNum.unsignedIntValue ||
@@ -1446,6 +1447,10 @@ CypherDcStatus cypher_dc_open_app(
             !approved_bundle(finalApp.bundleIdentifier)) return CYPHER_DC_ERR_NOT_FOUND;
         BOOL actual = verified_front(finalApp.processIdentifier,0);
         if (activate && !actual) return CYPHER_DC_ERR_SYSTEM;
+        if (!activate && actual && !alreadyFront) {
+            set_error(err_out, @"Application activated itself. Stopping without restoring or sending input.");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
 
         NSString *finalName = finalApp.localizedName;
         if (finalName.length == 0) {
@@ -1777,13 +1782,17 @@ static BOOL bulk_snapshot_is_incomplete(CFDictionaryRef snap, CFStringRef incomp
 static BOOL valid_bulk_array(CFDictionaryRef snap, CFStringRef key, const CypherSpiTable *spi,
                              uint32_t limit) {
     CFTypeRef wrapper = CFDictionaryGetValue(snap, key);
-    if (!wrapper) return YES;
+    if (!wrapper) return !CFEqual(key, kAXChildrenAttribute);
     if (CFGetTypeID(wrapper) != CFDictionaryGetTypeID() ||
         bulk_snapshot_is_incomplete(wrapper, spi->kIncompleteResultKey)) return NO;
     CFTypeRef value = CFDictionaryGetValue(wrapper, spi->kResultValueKey);
     CFTypeRef count = CFDictionaryGetValue(wrapper, spi->kResultCountKey);
     if (!value) return !count;
     if (CFGetTypeID(value) != CFArrayGetTypeID() || CFArrayGetCount(value) > limit) return NO;
+    CFTypeID expected = CFEqual(key, kAXChildrenAttribute) ? AXUIElementGetTypeID() : CFStringGetTypeID();
+    for (CFIndex i = 0; i < CFArrayGetCount(value); i++) {
+        if (CFGetTypeID(CFArrayGetValueAtIndex(value, i)) != expected) return NO;
+    }
     CFIndex n = 0;
     return !count || (CFGetTypeID(count) == CFNumberGetTypeID() &&
         CFNumberGetValue(count, kCFNumberCFIndexType, &n) && n == CFArrayGetCount(value));
@@ -1821,7 +1830,7 @@ static NSDictionary *walk_bulk_ax_hierarchy(
     CFTypeRef subroleValue = bulk_attr_value(snap, kAXSubroleAttribute, valKey);
     if (!roleValue || CFGetTypeID(roleValue) != CFStringGetTypeID() || !CFStringGetLength(roleValue) ||
         (subroleValue && CFGetTypeID(subroleValue) != CFStringGetTypeID()) ||
-        !valid_bulk_array(snap, kAXChildrenAttribute, spi, ctx->max_nodes) ||
+        (depth < ctx->max_depth && !valid_bulk_array(snap, kAXChildrenAttribute, spi, ctx->max_nodes)) ||
         !valid_bulk_array(snap, CFSTR("AXActions"), spi, 128))
         return walk_ax_element(elem, depth, ctx);
 
@@ -2561,9 +2570,6 @@ static void stream_start_async(
                                     break;
                                 }
                             }
-                            if (!targetDisplay && content.displays.count > 0) {
-                                targetDisplay = content.displays.firstObject;
-                            }
                             if (!targetDisplay) {
                                 return;
                             }
@@ -3179,6 +3185,88 @@ static NSData *encode_cgimage(CGImageRef image, bool is_jpeg, float jpeg_quality
     return ok ? data : nil;
 }
 
+// A failed crop is never a request for the entire image. Round inward so
+// fractional coordinates cannot reveal a neighboring pixel.
+static CGImageRef copy_region(CGImageRef source, CGRect frame, CGRect *region, double sx, double sy) {
+    if (!source || !region || !isfinite(sx) || !isfinite(sy) || sx <= 0 || sy <= 0 ||
+        !CGRectContainsRect(frame, *region)) return NULL;
+    double left = ceil((CGRectGetMinX(*region) - frame.origin.x) * sx);
+    double top = ceil((CGRectGetMinY(*region) - frame.origin.y) * sy);
+    double width = floor((CGRectGetMaxX(*region) - frame.origin.x) * sx) - left;
+    double height = floor((CGRectGetMaxY(*region) - frame.origin.y) * sy) - top;
+    if (width <= 0 || height <= 0 || left < 0 || top < 0 ||
+        left + width > CGImageGetWidth(source) || top + height > CGImageGetHeight(source)) return NULL;
+    CGImageRef result = CGImageCreateWithImageInRect(source, CGRectMake(left, top, width, height));
+    if (!result || CGImageGetWidth(result) != width || CGImageGetHeight(result) != height) {
+        if (result) CGImageRelease(result);
+        return NULL;
+    }
+    *region = CGRectMake(frame.origin.x + left / sx, frame.origin.y + top / sy, width / sx, height / sy);
+    return result;
+}
+
+static BOOL complete_capture(NSMutableDictionary *box, CGImageRef image) {
+    @synchronized(box) {
+        if (box[@"done"]) return NO;
+        box[@"done"] = @YES;
+        if (image) box[@"image"] = (__bridge id)image;
+        return YES;
+    }
+}
+
+static CGImageRef take_capture(NSMutableDictionary *box, BOOL ready) {
+    @synchronized(box) {
+        box[@"done"] = @YES;
+        CGImageRef result = ready && box[@"image"] ? CGImageRetain((__bridge CGImageRef)box[@"image"]) : NULL;
+        [box removeObjectForKey:@"image"];
+        return result;
+    }
+}
+
+// No WindowServer, AX request, application, or TCC interaction. Exercise the
+// production validators and both ownership orders using a synthetic bitmap.
+bool cypher_dc_test_offline_contracts(void) {
+    @autoreleasepool {
+        CypherSpiTable spi = {0};
+        spi.kResultValueKey = CFSTR("v");
+        spi.kResultCountKey = CFSTR("n");
+        spi.kIncompleteResultKey = CFSTR("bad");
+        NSDictionary *partial = @{@"v": @[], @"bad": @YES};
+        NSDictionary *mismatch = @{@"AXActions": @{@"v": @[@"AXPress"], @"n": @2}};
+        NSDictionary *good = @{@"AXActions": @{@"v": @[@"AXPress"], @"n": @1}};
+        if (!bulk_snapshot_is_incomplete((__bridge CFDictionaryRef)partial, spi.kIncompleteResultKey) ||
+            valid_bulk_array((__bridge CFDictionaryRef)mismatch, CFSTR("AXActions"), &spi, 2) ||
+            valid_bulk_array((__bridge CFDictionaryRef)good, CFSTR("AXActions"), &spi, 0) ||
+            !valid_bulk_array((__bridge CFDictionaryRef)good, CFSTR("AXActions"), &spi, 2)) return false;
+        CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(NULL, 16, 16, 8, 64, space,
+                                                     (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(space);
+        if (!context) return false;
+        CGImageRef source = CGBitmapContextCreateImage(context);
+        CGContextRelease(context);
+        if (!source) return false;
+        CGRect frame = CGRectMake(-20, 10, 8, 8);
+        CGRect region = CGRectMake(-19.9, 10.1, 2, 2);
+        CGImageRef cropped = copy_region(source, frame, &region, 2, 2);
+        BOOL ok = cropped && CGImageGetWidth(cropped) == 3 && CGImageGetHeight(cropped) == 3 &&
+            CGRectEqualToRect(region, CGRectMake(-19.5, 10.5, 1.5, 1.5));
+        if (cropped) CGImageRelease(cropped);
+        region = CGRectMake(-19.9, 10.1, 0.1, 0.1);
+        CGImageRef invalid = copy_region(source, frame, &region, 2, 2);
+        if (invalid) { ok = NO; CGImageRelease(invalid); }
+        NSMutableDictionary *late = [NSMutableDictionary dictionary];
+        NSMutableDictionary *ready = [NSMutableDictionary dictionary];
+        ok = ok && !take_capture(late, NO) && !complete_capture(late, source) &&
+             complete_capture(ready, source) && !complete_capture(ready, source);
+        CGImageRelease(source);
+        CGImageRef first = take_capture(ready, YES);
+        ok = ok && first && !take_capture(ready, YES);
+        if (first) CGImageRelease(first);
+        return ok;
+    }
+}
+
 CypherDcStatus cypher_dc_capture_screenshot(
     bool is_window,
     uint32_t target_id,
@@ -3352,9 +3440,6 @@ CypherDcStatus cypher_dc_capture_screenshot(
                         break;
                     }
                 }
-                if (!targetDisplay && target_id == 0 && content.displays.count > 0) {
-                    targetDisplay = content.displays.firstObject;
-                }
                 if (!targetDisplay) {
                     set_error(err_out, [NSString stringWithFormat:@"display %u not found", target_id]);
                     return CYPHER_DC_ERR_NOT_FOUND;
@@ -3420,7 +3505,7 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 uint32_t slsOpts = (1u << 11) | (1u << 8) | (1u << 19);
                 if (!cid || !window_matches(op.target.pid, wid, NO)) return CYPHER_DC_ERR_NOT_FOUND;
                 CFArrayRef images = spi->SLSHWCaptureWindowListInRect(cid, &wid, 1, CGRectNull, slsOpts);
-                if (images && CFGetTypeID(images) == CFArrayGetTypeID() && CFArrayGetCount(images) > 0) {
+                if (images && CFGetTypeID(images) == CFArrayGetTypeID() && CFArrayGetCount(images) == 1) {
                     CFTypeRef first = CFArrayGetValueAtIndex(images, 0);
                     if (first && CFGetTypeID(first) == CGImageGetTypeID()) {
                         capturedImage = CGImageRetain((CGImageRef)first);
@@ -3442,23 +3527,13 @@ CypherDcStatus cypher_dc_capture_screenshot(
                     return CYPHER_DC_ERR_SYSTEM;
                 }
                 if (has_region) {
-                    // Round inward, never expose pixels outside the approved region.
-                    double left = ceil((CGRectGetMinX(captureBounds) - targetBounds.origin.x) * sx);
-                    double top = ceil((CGRectGetMinY(captureBounds) - targetBounds.origin.y) * sy);
-                    CGRect crop = CGRectMake(left, top,
-                        floor((CGRectGetMaxX(captureBounds) - targetBounds.origin.x) * sx) - left,
-                        floor((CGRectGetMaxY(captureBounds) - targetBounds.origin.y) * sy) - top);
-                    CGImageRef cropped = CGRectIsEmpty(crop) ? NULL : CGImageCreateWithImageInRect(capturedImage, crop);
+                    CGImageRef cropped = copy_region(capturedImage, targetBounds, &captureBounds, sx, sy);
                     CGImageRelease(capturedImage);
-                    if (!cropped || CGImageGetWidth(cropped) != crop.size.width ||
-                        CGImageGetHeight(cropped) != crop.size.height) {
-                        if (cropped) CGImageRelease(cropped);
+                    if (!cropped) {
                         set_error(err_out, @"Cannot safely crop offscreen region");
                         return CYPHER_DC_ERR_SYSTEM;
                     }
                     capturedImage = cropped;
-                    captureBounds = CGRectMake(targetBounds.origin.x + left / sx, targetBounds.origin.y + top / sy,
-                                               crop.size.width / sx, crop.size.height / sy);
                 }
                 backingScale = sx;
                 nativeW = (uint32_t)CGImageGetWidth(capturedImage);
@@ -3491,12 +3566,7 @@ CypherDcStatus cypher_dc_capture_screenshot(
                     return CYPHER_DC_ERR_ABORTED;
                 [SCScreenshotManager captureImageWithFilter:filter configuration:config
                     completionHandler:^(CGImageRef image, NSError *err) {
-                        @synchronized(box) {
-                            if (box[@"done"]) return;
-                            box[@"done"] = @YES;
-                            if (image && !err) box[@"image"] = (__bridge id)image;
-                        }
-                        dispatch_semaphore_signal(capSem);
+                        if (complete_capture(box, err ? NULL : image)) dispatch_semaphore_signal(capSem);
                     }];
                 BOOL ready = NO;
                 for (int i = 0; i < 300 && !cancelled(); ++i) {
@@ -3504,10 +3574,7 @@ CypherDcStatus cypher_dc_capture_screenshot(
                         ready = YES; break;
                     }
                 }
-                @synchronized(box) {
-                    box[@"done"] = @YES;
-                    if (ready && box[@"image"]) capturedImage = CGImageRetain((__bridge CGImageRef)box[@"image"]);
-                }
+                capturedImage = take_capture(box, ready);
                 if (!capturedImage) {
                     set_error(err_out, @"ScreenCaptureKit capture failed or timed out");
                     return CYPHER_DC_ERR_SYSTEM;

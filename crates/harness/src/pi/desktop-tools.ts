@@ -13,6 +13,7 @@
 // not the Runtime, so it keeps its own copy of the few lines it needs instead
 // of importing the Runtime's module: neither depends on the other's version.
 import { pathToFileURL } from "node:url";
+import { closeSync, readSync } from "node:fs";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -302,8 +303,22 @@ function createDesktopCaller(sessionCtx?: SessionContextView) {
 }
 
 // Consume the standalone handoff once; multiplexed sessions never borrow ambient authority.
-const standaloneGrant = process.env.CYPHER_DESKTOP_GRANT;
-delete process.env.CYPHER_DESKTOP_GRANT;
+function consumeGrant(): string | undefined {
+  const fd = Number(process.env.CYPHER_DESKTOP_GRANT_FD);
+  delete process.env.CYPHER_DESKTOP_GRANT_FD;
+  if (!Number.isSafeInteger(fd) || fd < 3 || currentSessionCtx()) return;
+  const bytes = Buffer.alloc(36);
+  try {
+    if (readSync(fd, bytes, 0, bytes.length, null) !== bytes.length) return;
+    return bytes.toString("ascii");
+  } catch {
+    return;
+  } finally {
+    bytes.fill(0);
+    try { closeSync(fd); } catch { /* missing/closed descriptor fails closed */ }
+  }
+}
+const standaloneGrant = consumeGrant();
 const standaloneDesktopTool = createDesktopCaller();
 
 function buildResult(answer: Answer): ToolResult {

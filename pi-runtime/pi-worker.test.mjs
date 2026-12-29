@@ -531,7 +531,8 @@ test("session-context: isolates CYPHER_DESKTOP_CONTROL and CYPHER_DESKTOP_IMAGE_
       sessionKey: "desktop-on",
       cwd: "/tmp/a",
       agentDir: "/tmp/agent",
-      env: { CYPHER_CHAT_ID: "chat-local", CYPHER_DESKTOP_CONTROL: "1" },
+      env: { CYPHER_CHAT_ID: "chat-local", CYPHER_DESKTOP_CONTROL: "1", CYPHER_DESKTOP_GRANT: "invalid" },
+      desktopGrant: "mock-private",
     });
     const delegatedRun = createSessionContext({
       sessionKey: "desktop-run",
@@ -556,6 +557,10 @@ test("session-context: isolates CYPHER_DESKTOP_CONTROL and CYPHER_DESKTOP_IMAGE_
       env: { CYPHER_CHAT_ID: "chat-remote" },
     });
     assert.equal(localDesktop.desktopControlEnabled, true);
+    assert.equal(localDesktop.desktopGrant, "mock-private");
+    assert.equal(localDesktop.env.CYPHER_DESKTOP_GRANT, undefined);
+    assert.equal(localDesktop.sessionEnvOverlay.CYPHER_DESKTOP_GRANT, undefined);
+    assert.equal(remoteOrOff.desktopGrant, undefined);
     assert.equal(localDesktop.desktopControlMode, "direct");
     assert.equal(localDesktop.desktopImageWindow, undefined);
     assert.equal(localDesktop.env.CYPHER_DESKTOP_CONTROL, "1");

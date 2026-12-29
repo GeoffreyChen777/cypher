@@ -1887,6 +1887,14 @@ mod tests {
     }
 
     #[test]
+    fn native_offline_crop_bulk_and_completion_contracts() {
+        unsafe extern "C" {
+            fn cypher_dc_test_offline_contracts() -> bool;
+        }
+        assert!(unsafe { cypher_dc_test_offline_contracts() });
+    }
+
+    #[test]
     fn native_self_pid_window_restore_guards_bypass_self_ax_off_main_thread() {
         unsafe extern "C" {
             fn cypher_dc_test_self_pid_off_main_guards() -> bool;

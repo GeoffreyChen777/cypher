@@ -1050,6 +1050,7 @@ fn worker_open_spec_gates_desktop_tools_extension_and_env() {
     let enabled = crate::RunHostContext {
         chat_id: Some("chat-local".into()),
         desktop_prompt: Some(crate::DESKTOP_CONTROL_PROMPT.into()),
+        desktop_grant: Some(crate::DesktopGrant::from_nonce("mock-secret-grant".into())),
         ..Default::default()
     };
     let spec = harness
@@ -1071,6 +1072,9 @@ fn worker_open_spec_gates_desktop_tools_extension_and_env() {
         spec.env.get("CYPHER_DESKTOP_CONTROL").map(String::as_str),
         Some("1")
     );
+    assert_eq!(spec.desktop_grant, enabled.desktop_grant);
+    assert!(!format!("{spec:?}").contains("mock-secret-grant"));
+    assert!(!spec.env.contains_key("CYPHER_DESKTOP_GRANT_FD"));
     assert_eq!(
         spec.append_system_prompt_text.as_deref(),
         Some(crate::DESKTOP_CONTROL_PROMPT)

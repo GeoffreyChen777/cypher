@@ -3032,10 +3032,17 @@ async fn bootstrap_embeds_local_desktop_host_config() {
 
     let mut state = AppState::new();
     state.engine_data_dir = Some(dir.path().to_path_buf());
-    assert_eq!(state.engine_data_dir.as_deref(),Some(dir.path()));
-    assert!(cypher_engine::computer_use::preview::lookup(
-        dir.path().join("desktop-scratch").to_str().unwrap(), "chat", "local", "entry"
-    ).is_none(), "local engine paths must not grant screenshot access");
+    assert_eq!(state.engine_data_dir.as_deref(), Some(dir.path()));
+    assert!(
+        cypher_engine::computer_use::preview::lookup(
+            dir.path().join("desktop-scratch").to_str().unwrap(),
+            "chat",
+            "local",
+            "entry"
+        )
+        .is_none(),
+        "local engine paths must not grant screenshot access"
+    );
 
     handle.shutdown().await;
 }

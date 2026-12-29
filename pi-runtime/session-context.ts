@@ -43,6 +43,7 @@ export const PER_SESSION_ENV_KEYS = [
   "CYPHER_MEMORY",
   "CYPHER_DESKTOP_CONTROL",
   "CYPHER_DESKTOP_GRANT",
+  "CYPHER_DESKTOP_GRANT_FD",
   "CYPHER_DESKTOP_IMAGE_WINDOW",
   "PI_SUBAGENT_ROLE",
   "PI_SUBAGENT_CHANNEL_ROOT",
@@ -183,6 +184,7 @@ export function overlaySessionBashEnv(baseEnv: NodeJS.ProcessEnv, ctx?: PiSessio
   if (!resolved) {
     const out = { ...baseEnv };
     delete out.CYPHER_DESKTOP_GRANT;
+    delete out.CYPHER_DESKTOP_GRANT_FD;
     return out;
   }
   const out: NodeJS.ProcessEnv = { ...baseEnv };
@@ -208,6 +210,7 @@ export function createSessionContext(init: SessionContextInit): PiSessionContext
     }
   }
   delete overlay.CYPHER_DESKTOP_GRANT;
+  delete overlay.CYPHER_DESKTOP_GRANT_FD;
   overlay.PI_CODING_AGENT_DIR = init.agentDir;
   if (init.packageDir) overlay.PI_PACKAGE_DIR = init.packageDir;
 

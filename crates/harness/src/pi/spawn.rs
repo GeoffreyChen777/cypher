@@ -194,8 +194,9 @@ pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 14] = [
+const PROFILE_ENV: [&str; 15] = [
     "CYPHER_DESKTOP_GRANT",
+    "CYPHER_DESKTOP_GRANT_FD",
     ENV_ACCESS,
     ENV_CYPHER_MEMORY,
     ENV_CYPHER_DESKTOP_CONTROL,
@@ -232,11 +233,6 @@ fn profile_launch(
     let mut env = Vec::new();
     if memory {
         env.push((ENV_CYPHER_MEMORY, "1".to_string()));
-    }
-    if host.desktop_control_enabled()
-        && let Some(grant) = &host.desktop_grant
-    {
-        env.push(("CYPHER_DESKTOP_GRANT", grant.expose_to_driver().to_owned()));
     }
     match host.effective_desktop_mode() {
         crate::DesktopControlMode::Off => {}
@@ -378,6 +374,71 @@ pub(crate) fn clear_profile_env(cmd: &mut Command) {
     }
 }
 
+// Do not put bearer material in argv, the environment, a file or Debug output.
+// Only the spawned driver inherits this read end. The worker path instead uses
+// a private field on its existing per-session stdin frame.
+fn attach_desktop_grant(cmd: &mut Command, host: &RunHostContext) {
+    #[cfg(unix)]
+    if host.desktop_control_enabled()
+        && let Some(grant) = &host.desktop_grant
+    {
+        use std::{io::Write, os::fd::AsRawFd};
+        let Ok((reader, mut writer)) = std::io::pipe() else {
+            return;
+        };
+        if reader.as_raw_fd() < 3
+            || writer
+                .write_all(grant.expose_to_driver().as_bytes())
+                .is_err()
+        {
+            return; // unavailable handoff: the RPC refuses a missing credential
+        }
+        drop(writer);
+        cmd.env("CYPHER_DESKTOP_GRANT_FD", reader.as_raw_fd().to_string());
+        // SAFETY: reader is owned by this command. After fork, only fcntl
+        // (async-signal-safe) is used, and only the child's descriptor changes.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::fcntl(reader.as_raw_fd(), libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (cmd, host);
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn desktop_grant_reaches_only_the_driver_through_the_pipe() {
+    let token = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let host = RunHostContext {
+        chat_id: Some("local".into()),
+        desktop_prompt: Some(crate::DESKTOP_CONTROL_PROMPT.into()),
+        desktop_grant: Some(crate::DesktopGrant::from_nonce(token.into())),
+        ..Default::default()
+    };
+    let mut cmd = Command::new("node");
+    cmd.env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap());
+    cmd.arg("-e").arg(
+        r#"const fs = require("node:fs");
+        const fd = Number(process.env.CYPHER_DESKTOP_GRANT_FD);
+        const buf = Buffer.alloc(36);
+        if (fs.readSync(fd,buf,0,36,null) !== 36) process.exit(1);
+        fs.closeSync(fd);
+        if (Object.values(process.env).includes(buf.toString())) process.exit(2);
+        process.stdout.write(buf);"#,
+    );
+    attach_desktop_grant(&mut cmd, &host);
+    assert!(!format!("{cmd:?}").contains(token));
+    let out = cmd.output().await.unwrap();
+    assert!(out.status.success());
+    assert_eq!(out.stdout, token.as_bytes());
+}
+
 /// The run profile's env (bot id, name and roots, memory switch, child role)
 /// and the engine client module, on another runtime's process: the Claude
 /// driver loads the same app-shipped bot/memory tool files Pi does, and
@@ -385,6 +446,7 @@ pub(crate) fn clear_profile_env(cmd: &mut Command) {
 /// the checked support folder ([`support_dir`]).
 pub(crate) fn apply_profile_env(cmd: &mut Command, host: &RunHostContext, support: &Path) {
     clear_profile_env(cmd);
+    attach_desktop_grant(cmd, host);
     for (key, value) in profile_launch(host, None, support).env {
         cmd.env(key, value);
     }
@@ -698,6 +760,7 @@ impl PiHarness {
         for (key, value) in profile.env {
             cmd.env(key, value);
         }
+        attach_desktop_grant(&mut cmd, host);
         Ok(cmd)
     }
 
@@ -842,9 +905,7 @@ impl PiHarness {
             );
         }
         for (key, value) in profile.env {
-            if key != "CYPHER_DESKTOP_GRANT" {
-                env.insert(key.to_string(), value);
-            }
+            env.insert(key.to_string(), value);
         }
         let mut permission_level_file = None;
         if !host.is_ephemeral_sub_runner()

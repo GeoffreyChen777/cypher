@@ -3724,18 +3724,9 @@ fn find_window_for_opened_app(
                 .is_some_and(|b| b.eq_ignore_ascii_case(bundle))
     });
     let first = candidates.next()?;
-    if candidates.next().is_none() {
-        return Some(first.clone());
-    }
-    let mut focused = windows.iter().filter(|w| {
-        w.is_focused
-            && w.pid == pid
-            && w.bundle_id
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case(bundle))
-    });
-    let win = focused.next()?;
-    focused.next().is_none().then(|| win.clone())
+    // CG list order cannot establish which of two same-process windows a
+    // launch intended. The caller must choose a window explicitly.
+    candidates.next().is_none().then(|| first.clone())
 }
 
 fn last_pointer_marker(actions: &[DesktopAction]) -> Option<ScreenshotMarker> {

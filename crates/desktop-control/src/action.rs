@@ -629,8 +629,11 @@ impl CancellationToken {
 pub fn validate_action(action: &DesktopAction) -> DesktopResult<()> {
     match action {
         DesktopAction::AxPress { ref_id } | DesktopAction::AxSetValue { ref_id, .. } => {
-            if !ref_id.strip_prefix('e').and_then(|n|n.parse::<usize>().ok())
-                .is_some_and(|id| (1..=crate::MAX_AX_REFS).contains(&id)) {
+            if !ref_id
+                .strip_prefix('e')
+                .and_then(|n| n.parse::<usize>().ok())
+                .is_some_and(|id| (1..=crate::MAX_AX_REFS).contains(&id))
+            {
                 return Err(DesktopError::InvalidArgument {
                     detail: "Expected an AX ref from the current inspection (e1..e150)".into(),
                 });
