@@ -8,14 +8,15 @@ private let page = """
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <style>body{height:1600px}input,button,textarea{font-size:18px}</style>
 <form><input id=q type=search aria-label="Page query" autocomplete=off>
-<button>Find locally</button></form>
+<button id=find>Find locally</button></form>
 <p id=result>No results yet</p><textarea id=notes aria-label="Notes"></textarea>
-<input type=password aria-label="Locked" value="NEVER-EXPOSE" autocomplete=off>
+<input id=locked type=password aria-label="Locked" value="NEVER-EXPOSE" autocomplete=off>
 <script>
-let submits=0;
+let submits=0, downs=0;
+addEventListener('mousedown',()=>{downs++;report()});
 const report=()=>webkit.messageHandlers.receipt.postMessage({
   query:q.value, notes:notes.value, result:result.textContent, submits,
-  active:document.activeElement.id, scroll:scrollY
+  active:document.activeElement.id, scroll:scrollY, downs
 });
 document.querySelector('form').onsubmit=e=>{
   e.preventDefault(); submits++; result.textContent='Found: '+q.value; report();
@@ -24,36 +25,68 @@ for (const name of ['focusin','focusout','input','scroll','load']) addEventListe
 </script>
 """
 
+// An additional opt-in comparison, never a substitute for stock WKWebView.
+final class FirstMouseWeb: WKWebView {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 @MainActor
 final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     let parent = getppid()
+    let shield = CommandLine.arguments.contains("--shield")
     let address = NSTextField(frame: NSRect(x: 12, y: 278, width: 410, height: 28))
     var window: NSWindow?
+    var second: NSWindow?
+    let other = NSTextField(frame: NSRect(x: 12, y: 278, width: 410, height: 28))
+    let next = NSTextField(frame: NSRect(x: 12, y: 220, width: 410, height: 28))
+    var moved = false
     var opens = 0, submissions = 0, keys = 0, clicks = 0, activations = 0
+    var scrolls = 0
     var submitted = ""
-    var lastPoint = ""
     var dom: [String: Any] = [:]
     var last: Data?
 
     func publish() {
+        if !shield {
+            if second == nil && FileManager.default.fileExists(atPath: "add-window") {
+                let extra = makeWindow()
+                extra.contentView!.addSubview(other)
+                extra.contentView!.addSubview(next)
+                other.nextKeyView = next
+                extra.orderBack(nil)
+                second = extra
+            }
+            if !moved && FileManager.default.fileExists(atPath: "move-window") {
+                window?.setFrameOrigin(NSPoint(x: 120, y: 140))
+                moved = window?.frame.origin == NSPoint(x: 120, y: 140)
+            }
+        }
         let state: [String: Any] = [
             "pid": getpid(), "window": window?.windowNumber ?? 0, "opens": opens,
             "address": address.stringValue, "submitted": submitted, "submissions": submissions,
             "keys": keys, "clicks": clicks, "activations": activations, "dom": dom,
-            "point": lastPoint, "responder": String(describing: type(of: window?.firstResponder as AnyObject))
+            "second": second?.windowNumber ?? 0, "other": other.stringValue,
+            "nextFocused": next.currentEditor() != nil, "next": next.stringValue,
+            "scrolls": scrolls, "moved": moved
         ]
         let data = try! JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         if data != last {
-            try! data.write(to: URL(fileURLWithPath: "state.json"), options: .atomic)
+            try! data.write(to: URL(fileURLWithPath: shield ? "shield.json" : "state.json"), options: .atomic)
             last = data
         }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown]) { [weak self] event in
-            if event.type == .keyDown { self?.keys += 1 } else {
-                self?.clicks += 1
-                self?.lastPoint = NSStringFromPoint(event.locationInWindow)
+        if shield {
+            window = makeWindow()
+            window?.title = "Inactive cover"
+            window?.orderBack(nil)
+        }
+        NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .keyDown, .scrollWheel]) { [weak self] event in
+            switch event.type {
+            case .keyDown: self?.keys += 1
+            case .scrollWheel: self?.scrolls += 1
+            default: self?.clicks += 1
             }
             return event
         }
@@ -67,16 +100,21 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
 
     func applicationDidBecomeActive(_ notification: Notification) { activations += 1 }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        opens += 1
-        guard window == nil else { return false }
+    func makeWindow() -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 440, height: 320),
                          styleMask: [.titled], backing: .buffered, defer: false)
-        window = w
         w.title = "Local search"
         w.animationBehavior = .none
         w.ignoresMouseEvents = true
         w.isRestorable = false
+        return w
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        opens += 1
+        guard window == nil else { return false }
+        let w = makeWindow()
+        window = w
         address.setAccessibilityLabel("Local address")
         address.target = self
         address.action = #selector(submit)
@@ -84,7 +122,9 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "receipt")
-        let web = WKWebView(frame: NSRect(x: 0, y: 0, width: 440, height: 265), configuration: config)
+        let frame = NSRect(x: 0, y: 0, width: 440, height: 265)
+        let web = CommandLine.arguments.contains("--accept-first") ?
+            FirstMouseWeb(frame: frame, configuration: config) : WKWebView(frame: frame, configuration: config)
         web.navigationDelegate = self
         w.contentView!.addSubview(web)
         w.orderBack(nil)
