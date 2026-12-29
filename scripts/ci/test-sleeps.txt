@@ -60,7 +60,6 @@
 1 crates/engine/tests/it/turns/crash_outbox_recovery.rs
 4 crates/engine/tests/it/turns/e2e.rs
 1 crates/engine/tests/it/turns/follow_up_attachments.rs
-2 crates/engine/tests/it/turns/goals.rs
 1 crates/engine/tests/it/turns/lost_runs.rs
 1 crates/engine/tests/it/turns/model_switch.rs
 1 crates/engine/tests/it/turns/refused_start.rs

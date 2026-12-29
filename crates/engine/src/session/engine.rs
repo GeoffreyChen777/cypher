@@ -300,9 +300,6 @@ struct Inner {
     pi_package_epoch: AtomicU64,
     /// Fixed watchdog windows; unset reads [`QuiesceWindows::from_env`] per run.
     quiesce: OnceLock<QuiesceWindows>,
-    /// Test seam: override the parked-session self-continuation resume gate
-    /// (production default: 1s).
-    resume_gate: OnceLock<std::time::Duration>,
     /// The native Claude runtime's per-chat fork/handoff state (§8, §9).
     native: OnceLock<Arc<crate::session::native::NativeStore>>,
     /// How long a finished native Claude CHILD chat stays parked before its
@@ -588,7 +585,6 @@ impl SessionsEngine {
             plugin_epoch: AtomicU64::new(0),
             pi_package_epoch: AtomicU64::new(0),
             quiesce: OnceLock::new(),
-            resume_gate: OnceLock::new(),
             native: OnceLock::new(),
             native_child_idle: OnceLock::new(),
             focused_tx,
@@ -651,12 +647,6 @@ impl SessionsEngine {
     /// Test seam: fix the watchdog windows instead of reading the env per run.
     pub fn set_quiesce_windows(&self, windows: QuiesceWindows) {
         let _ = self.inner.quiesce.set(windows);
-    }
-
-    /// Test seam: override the parked-session self-continuation resume gate
-    /// (production default: 1s).
-    pub fn set_resume_gate(&self, gate: std::time::Duration) {
-        let _ = self.inner.resume_gate.set(gate);
     }
 
     /// Wire the native runtime's state store (called once at assembly).
@@ -2382,13 +2372,6 @@ impl Inner {
             .get()
             .copied()
             .unwrap_or_else(QuiesceWindows::from_env)
-    }
-
-    fn resume_gate(&self) -> std::time::Duration {
-        self.resume_gate
-            .get()
-            .copied()
-            .unwrap_or(std::time::Duration::from_secs(1))
     }
 
     /// Journal + broadcast one event (the two unconditional legs of the pipeline).

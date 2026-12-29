@@ -38,10 +38,18 @@ enum Act {
 type Prompts = Arc<Mutex<Vec<(HarnessId, String)>>>;
 type Plan = Arc<Mutex<Vec<Act>>>;
 
+/// Observe dispatch at the harness boundary, not after a potentially slow turn.
+#[derive(Default)]
+struct GoalTiming {
+    sent_at: Vec<i64>,
+    timed_wait: Option<ChatGoal>,
+}
+
 struct Rig {
     core: EngineCore,
     client: cypher_rpc::RpcClient,
     prompts: Prompts,
+    timing: Arc<Mutex<GoalTiming>>,
     held: Arc<Mutex<Vec<mpsc::UnboundedSender<AgentEvent>>>>,
 }
 
@@ -61,16 +69,22 @@ fn is_goal_prompt(prompt: &str) -> bool {
 
 fn rig_at(dir: &Path, plan: Plan) -> Rig {
     let prompts: Prompts = Arc::default();
+    let timing = Arc::new(Mutex::new(GoalTiming::default()));
     let held: Arc<Mutex<Vec<mpsc::UnboundedSender<AgentEvent>>>> = Arc::default();
     let sessions: Arc<OnceLock<SessionsEngine>> = Arc::default();
     let record = |id: HarnessId| {
         let prompts = prompts.clone();
+        let timing = timing.clone();
         let plan = plan.clone();
         let held = held.clone();
         let sessions = sessions.clone();
         move |request: RunRequest, controls: cypher_harness::RunControls| {
             if controls.host.one_shot || request.prompt.contains("concise 3-5 word title") {
                 return support::reply(id, &request, "title", "Title");
+            }
+            if is_goal_prompt(&request.prompt) {
+                let sent = chrono::Utc::now().timestamp_millis();
+                timing.lock().unwrap().sent_at.push(sent);
             }
             prompts.lock().unwrap().push((id, request.prompt.clone()));
             let chat = controls.host.chat_id.clone().unwrap_or_default();
@@ -135,11 +149,13 @@ fn rig_at(dir: &Path, plan: Plan) -> Rig {
                     },
                 })
                 .unwrap();
-                let reply = sessions
-                    .get()
-                    .expect("engine wired")
-                    .goal_tool(&chat, name, &args)
-                    .expect("GoalTool");
+                let sessions = sessions.get().expect("engine wired");
+                let reply = sessions.goal_tool(&chat, name, &args).expect("GoalTool");
+                if matches!(act, Act::Wait(Some(_))) {
+                    // Capture the tool's write before Done can update the clock
+                    // or the timer can clear the waiting state between polls.
+                    timing.lock().unwrap().timed_wait = sessions.chat_goal(&chat);
+                }
                 tx.send(AgentEvent::ToolResult {
                     id: format!("t-{name}"),
                     is_error: false,
@@ -184,6 +200,7 @@ fn rig_at(dir: &Path, plan: Plan) -> Rig {
         core,
         client,
         prompts,
+        timing,
         held,
     }
 }
@@ -267,13 +284,7 @@ impl Rig {
         what: &str,
         mut done: impl FnMut(&ChatGoal) -> bool,
     ) -> ChatGoal {
-        support::wait_for_within(
-            || self.goal(chat).as_ref().is_some_and(&mut done),
-            what,
-            Duration::from_secs(30),
-        )
-        .await;
-        self.goal(chat).unwrap()
+        support::wait_for_some(what, || self.goal(chat).filter(&mut done)).await
     }
 
     /// The goal prompts the harness got, in order (kickoff, continuations, resumes).
@@ -301,8 +312,17 @@ impl Rig {
             .collect()
     }
 
-    async fn settle(&self) {
-        tokio::time::sleep(Duration::from_millis(250)).await;
+    async fn settle(&self, chat: &str) {
+        // A tool can set the goal's final status before the turn has
+        // finished. Wait for the turn and any queued goal intent to drain.
+        support::wait_for(
+            || {
+                support::status(&self.core, chat) != Some(cypher_proto::SessionStatus::Working)
+                    && self.goal(chat).is_none_or(|g| g.pending.is_none())
+            },
+            "the goal turn to settle",
+        )
+        .await;
     }
 }
 
@@ -334,7 +354,7 @@ async fn a_goal_continues_until_goal_complete_on_both_runtimes() {
         let goal = rig
             .wait_goal(&chat, "goal complete", |g| g.status == "complete")
             .await;
-        rig.settle().await;
+        rig.settle(&chat).await;
         assert_eq!(goal.summary.as_deref(), Some("Built and verified"));
         assert_eq!(goal.iteration, 1, "{harness}: one continuation");
         // The kickoff's response; the completing turn ends the goal before
@@ -384,7 +404,7 @@ async fn goal_blocked_stops_the_goal() {
         let goal = rig
             .wait_goal("blocked", "blocked", |g| g.status == "blocked")
             .await;
-        rig.settle().await;
+        rig.settle("blocked").await;
         assert_eq!(
             goal.stopped_reason.as_deref(),
             Some("Needs an API key"),
@@ -423,7 +443,7 @@ async fn a_blocked_goal_asks_the_owner_and_an_answer_resumes_it() {
             Duration::from_secs(20),
         )
         .await;
-        rig.settle().await;
+        rig.settle("asks").await;
         let ask = asking().expect("the blocked goal asks");
         assert_eq!(ask.request_id, format!("goal:{}", blocked.id), "{harness}");
         let goal = ask.goal.expect("a goal ask");
@@ -451,7 +471,7 @@ async fn a_blocked_goal_asks_the_owner_and_an_answer_resumes_it() {
             })
             .await;
         assert_ne!(done.id, blocked.id, "{harness}: resumed under a new id");
-        rig.settle().await;
+        rig.settle("asks").await;
         assert_eq!(asking(), None, "{harness}: nothing asks any more");
         // The answer reached the agent as the owner's message, with the
         // resumed goal's contract; no resume prompt was sent.
@@ -581,7 +601,7 @@ async fn a_routine_sessions_blocked_goal_stays_in_needs_you_until_settled() {
             Duration::from_secs(20),
         )
         .await;
-        rig.settle().await;
+        rig.settle("rs").await;
         // The run is over (the goal stopped it); the item stays.
         assert_eq!(
             rig.needs_you(),
@@ -621,7 +641,7 @@ async fn a_routine_sessions_blocked_goal_stays_in_needs_you_until_settled() {
         } else {
             assert_eq!(rig.goal("rs"), None, "{harness}: cleared");
         }
-        rig.settle().await;
+        rig.settle("rs").await;
         assert!(rig.needs_you().is_empty(), "{harness}");
     }
 }
@@ -698,7 +718,7 @@ async fn a_blocked_goal_still_asks_after_a_restart() {
             Duration::from_secs(20),
         )
         .await;
-        rig.settle().await;
+        rig.settle("kept").await;
         rig.core.shutdown().await;
         goal.id
     };
@@ -709,7 +729,7 @@ async fn a_blocked_goal_still_asks_after_a_restart() {
         Duration::from_secs(20),
     )
     .await;
-    rig.settle().await;
+    rig.settle("kept").await;
     let ask = asking(&rig).expect("still asks");
     assert_eq!(ask.request_id, format!("goal:{id}"));
     // Clearing it from the strip (or the card) ends the ask.
@@ -746,26 +766,25 @@ async fn goal_wait_is_quiet_until_woken_or_due() {
             .wait_goal("waits", "waiting", |g| g.waiting.is_some())
             .await;
         assert_eq!(goal.waiting.as_ref().unwrap().reason, "Waiting for CI");
-        rig.settle().await;
+        rig.settle("waits").await;
         assert_eq!(rig.goal_prompts().len(), 1, "quiet: no continuation");
         // The owner's message wakes it; after that turn the goal continues.
         rig.send("waits", "CI is green now");
-        let goal = rig
-            .wait_goal("waits", "waiting with a deadline", |g| {
-                g.waiting.as_ref().is_some_and(|w| w.resume_at.is_some())
-            })
-            .await;
-        // Clamp verified end-to-end: 10 ms → 1 s test floor.
-        let waiting = goal.waiting.unwrap();
-        assert!(waiting.resume_at.unwrap() - goal.updated_at >= 500);
-        assert_eq!(rig.goal_prompts().len(), 2);
         let goal = rig
             .wait_goal("waits", "complete after the deadline", |g| {
                 g.status == "complete"
             })
             .await;
         assert_eq!(goal.iteration, 2);
-        assert_eq!(rig.goal_prompts().len(), 3);
+        let timing = rig.timing.lock().unwrap();
+        let wait = timing.timed_wait.as_ref().expect("timed goal_wait");
+        let deadline = wait.waiting.as_ref().unwrap().resume_at.unwrap();
+        assert_eq!(deadline - wait.updated_at, 1_000, "10 ms clamped to 1 s");
+        assert_eq!(timing.sent_at.len(), 3);
+        assert!(
+            timing.sent_at[2] >= deadline,
+            "continued before the deadline"
+        );
     }
 }
 
@@ -789,7 +808,7 @@ async fn pause_interrupts_and_resume_continues() {
             .wait_goal("pausing", "paused", |g| g.status == "paused")
             .await;
         assert_eq!(goal.stopped_reason.as_deref(), Some("Paused by you"));
-        rig.settle().await;
+        rig.settle("pausing").await;
         assert_eq!(rig.goal_prompts().len(), 1);
         rig.send("pausing", "/goal resume");
         let goal = rig
@@ -821,7 +840,7 @@ async fn the_automatic_work_limit_pauses_the_goal() {
         let goal = rig
             .wait_goal("limited", "safety pause", |g| g.status == "paused")
             .await;
-        rig.settle().await;
+        rig.settle("limited").await;
         assert_eq!(goal.safety_pause.as_deref(), Some("continuation_limit"));
         assert_eq!(goal.automatic_responses, 3);
         assert_eq!(rig.goal_prompts().len(), 3, "kickoff + 2 continuations");
@@ -1066,7 +1085,7 @@ async fn a_pi_goal_goal_is_carried_over_paused() {
         Duration::from_secs(20),
     )
     .await;
-    rig.settle().await;
+    rig.settle("carry-1").await;
     let sessions = rig.core.sessions.clone();
     let carried = tokio::task::spawn_blocking(move || sessions.carry_over_pi_goals())
         .await
@@ -1085,7 +1104,7 @@ async fn a_pi_goal_goal_is_carried_over_paused() {
             .unwrap(),
         0
     );
-    rig.settle().await;
+    rig.settle("carry-1").await;
     assert!(rig.goal_prompts().is_empty(), "nothing resumes on its own");
     // The next message carries the inactive contract (pi-goal's active one
     // is still in the Pi session).
@@ -1130,10 +1149,14 @@ async fn a_pi_goal_goal_is_carried_over_paused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_goal_waits_while_the_owner_types() {
     let (rig, _dir) = rig(&[Act::Complete]);
+    const LEASE_MS: i64 = 600;
     rig.core
         .sessions
-        .set_goal_typing_lease(Duration::from_millis(600));
+        .set_goal_typing_lease(Duration::from_millis(LEASE_MS as u64));
     rig.create_chat("typing", "pi").await;
+    // The engine starts the lease inside the RPC. Use its wall-clock units
+    // and a lower bound from before the call, never the RPC return time.
+    let typed_at = chrono::Utc::now().timestamp_millis();
     rig.client
         .call(
             cypher_rpc::methods::NOTE_COMPOSING,
@@ -1141,16 +1164,14 @@ async fn the_goal_waits_while_the_owner_types() {
         )
         .await
         .expect("NoteComposing");
-    let typed_at = std::time::Instant::now();
     rig.send("typing", "/goal Tidy the README");
-    rig.wait_goal("typing", "the goal", |g| g.is_active()).await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    assert!(rig.goal_prompts().is_empty(), "held while the owner types");
     rig.wait_goal("typing", "complete", |g| g.status == "complete")
         .await;
+    let timing = rig.timing.lock().unwrap();
+    assert_eq!(timing.sent_at.len(), 1);
+    let elapsed = timing.sent_at[0] - typed_at;
     assert!(
-        typed_at.elapsed() >= Duration::from_millis(550),
-        "sent after the 600 ms test lease: {:?}",
-        typed_at.elapsed()
+        elapsed >= LEASE_MS,
+        "first goal dispatch after {elapsed} ms"
     );
 }

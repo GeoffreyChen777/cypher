@@ -1115,8 +1115,8 @@ impl<'r> RunLoop<'r> {
     /// step (as "self-continued", on the short window) and auto-declined its
     /// questions.
     fn parked_gate(&mut self, event: &AgentEvent) -> Gate {
+        const RESUME_GATE: std::time::Duration = std::time::Duration::from_secs(1);
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
-        let resume_gate = inner.resume_gate();
         if self.idle_since.is_none() {
             return Gate::Pass;
         }
@@ -1137,7 +1137,7 @@ impl<'r> RunLoop<'r> {
         }
         let self_continued = self
             .idle_since
-            .is_some_and(|parked_at| parked_at.elapsed() >= resume_gate)
+            .is_some_and(|parked_at| parked_at.elapsed() >= RESUME_GATE)
             && (matches!(
                 event,
                 AgentEvent::TextDelta { text } if !text.is_empty()
