@@ -1826,6 +1826,7 @@ typedef struct {
     uint32_t max_nodes;
     uint32_t visited;
     uint64_t next_token;
+    uint64_t attachment_deadline;
     __unsafe_unretained NSMutableDictionary<NSNumber *, id> *elements;
 } AxWalkCtx;
 
@@ -1953,6 +1954,44 @@ static BOOL unprotected_control(AXUIElementRef elem, NSString *role) {
         (!err && [subrole isKindOfClass:NSString.class] && !secure_role(role,subrole));
 }
 
+// A host group may advertise children but return NoValue until a remote
+// accessibility tree attaches, even after the page load event. Reconcile
+// only that missing edge, never repeat the snapshot or issue any input.
+// One budget shared by the entire walk, not one delay per empty group.
+static CFTypeRef copy_inspection_children(AXUIElementRef elem, pid_t host, NSString *role,
+                                          AxWalkCtx *ctx) CF_RETURNS_RETAINED {
+    CFTypeRef children = NULL;
+    AXError err = AXUIElementCopyAttributeValue(elem,kAXChildrenAttribute,&children);
+    if (!err) return children;
+    if (children) CFRelease(children);
+    if (err != kAXErrorNoValue || host != (pid_t)op.target.pid || ![role isEqual:@"AXGroup"] ||
+        NSThread.isMainThread || cancelled()) return NULL;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (ctx->attachment_deadline && now >= ctx->attachment_deadline) return NULL;
+    CFArrayRef names = NULL;
+    if (AXUIElementCopyAttributeNames(elem,&names) || !names) return NULL;
+    NSArray *attrs = CFBridgingRelease(names);
+    if (![attrs containsObject:(__bridge NSString *)kAXChildrenAttribute] ||
+        ![attrs containsObject:@"AXChildrenInNavigationOrder"]) return NULL;
+    if (!ctx->attachment_deadline) ctx->attachment_deadline = now + 80000000;
+    AXUIElementSetMessagingTimeout(elem,0.04f);
+    while (!cancelled() && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < ctx->attachment_deadline) {
+        CFIndex count = 0;
+        err = AXUIElementGetAttributeValueCount(elem,kAXChildrenAttribute,&count);
+        if (err && err != kAXErrorNoValue) break;
+        if (!err && count > 0) {
+            if (!owns_element(elem,host,YES) || !window_matches(host,op.target.window_id,NO)) break;
+            // The caller must still check every child's complete identity chain.
+            children = NULL;
+            if (!AXUIElementCopyAttributeValue(elem,kAXChildrenAttribute,&children)) return children;
+            if (children) CFRelease(children);
+            break;
+        }
+        usleep(3000);
+    }
+    return NULL;
+}
+
 static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
                                      pid_t parentHost, uint32_t depth, AxWalkCtx *ctx) {
     pid_t host = element_host(ctx->scope,elem,parent,parentHost);
@@ -1977,9 +2016,8 @@ static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
 
     NSMutableArray *children = [NSMutableArray array];
     if (!secure && depth < ctx->max_depth && ctx->visited < ctx->max_nodes) {
-        CFTypeRef childrenRef = NULL;
-        if (AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess &&
-            childrenRef && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
+        CFTypeRef childrenRef = copy_inspection_children(elem,host,role,ctx);
+        if (childrenRef && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
             CFArrayRef arr = (CFArrayRef)childrenRef;
             CFIndex count = CFArrayGetCount(arr);
             for (CFIndex i = 0; i < count && ctx->visited < ctx->max_nodes; i++) {
@@ -2110,7 +2148,11 @@ static NSDictionary *walk_bulk_ax_hierarchy(
 
     NSString *role = cf_value_to_string(bulk_attr_value(snap, kAXRoleAttribute, valKey)) ?: @"AXUnknown";
     NSString *subrole = cf_value_to_string(bulk_attr_value(snap, kAXSubroleAttribute, valKey));
-    if (secure_role(role,subrole) || (text_role(role) && !subrole.length)) {
+    CFTypeRef groupChildren = bulk_attr_value(snap,kAXChildrenAttribute,valKey);
+    if (secure_role(role,subrole) || (text_role(role) && !subrole.length) ||
+        ([role isEqual:@"AXGroup"] && depth < ctx->max_depth &&
+         (!groupChildren || CFGetTypeID(groupChildren) != CFArrayGetTypeID() ||
+          !CFArrayGetCount(groupChildren)))) {
         return walk_ax_element(elem,parent,op.target.pid,depth,ctx);
     }
     ctx->visited += 1;
