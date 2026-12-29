@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
+import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, piToolModel, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
 import { sandboxProblem } from "../policy/sandbox-host.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
@@ -1598,21 +1598,59 @@ test("A21: every hook deny reads as Cypher's decision for the model; the owner's
   assert.equal(agyDenyUnwrap("plain"), "plain");
 });
 
-test("A6: the 3-minute cap is told up front: bash's and subagent's descriptions over tools/list, and the prompt note", async () => {
+test("A6: the 3-minute cap is told up front: bash's, subagent's, and codemode's descriptions over tools/list, and the prompt note", async () => {
   assert.equal(AGY_MCP_CALL_CAP_MS, 180_000);
-  const h = harness({ tools: async () => [{ ...echoTool, name: "bash", description: "Run a command." }, { ...echoTool, name: "subagent", description: "Delegate." }, echoTool] });
+  const h = harness({
+    tools: async () => [
+      { ...echoTool, name: "bash", description: "Run a command." },
+      { ...echoTool, name: "subagent", description: "Delegate." },
+      { ...echoTool, name: "codemode", description: "Run a JS script." },
+      echoTool,
+    ],
+  });
   await h.start();
   await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
   const listed = (await h.driver.socketRequest({ type: "tools/list" })).tools;
   const description = (name) => listed.find((tool) => tool.name === name).description;
   assert.match(description("bash"), /^Run a command\.\n\nOn Antigravity a single call is cut at 3 minutes: run longer work in the background with `&`/);
   assert.match(description("subagent"), /cut at 3 minutes: a subagent run with async=false must finish within that/);
+  assert.match(description("codemode"), /^Run a JS script\.\n\nOn Antigravity a single call is cut at 3 minutes: keep scripts focused/);
   assert.equal(description(echoTool.name), echoTool.description, "a tool the cap does not bite is unchanged");
   const append = h.acp().find((entry) => entry.in?.method === "session/new").in.params._meta.antigravity.systemPrompt.append;
   assert.match(append, /a single call is cut at 3 minutes: run longer work in the background/);
+  assert.match(append, /mcp_cypher_codemode.*`read`, `ls`, `grep`, `find`, `bash`/);
   await h.close();
   assert.ok(!toolSplitNote(["request_permission"]).includes("3 minutes"), "no bash, no cap line");
+  assert.ok(!toolSplitNote(["request_permission"]).includes("mcp_cypher_codemode"), "no codemode, no script clause");
+  const cmNote = toolSplitNote(["codemode"]);
+  assert.match(cmNote, /mcp_cypher_codemode/);
+  assert.match(cmNote, /`read`, `ls`, `grep`, `find`, `bash`/);
+  assert.ok(!cmNote.includes("3 minutes"), "codemode split note stays concise; cap note lives in AGY_CAP_NOTES");
+  assert.ok(!cmNote.includes("goal"), "no goal tools for scheduling");
   assert.ok(AGY_CAP_NOTES.bash.includes(`${AGY_MCP_CALL_CAP_MS / 60_000} minutes`));
+  assert.ok(AGY_CAP_NOTES.codemode.includes(`${AGY_MCP_CALL_CAP_MS / 60_000} minutes`));
+});
+
+test("piToolModel and toolChat().factoryContext.model carry input: [text, image] for Pi's read tool (explicit, session fallback, and absent)", async () => {
+  assert.deepEqual(piToolModel("gemini-4-hydrogen"), { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text", "image"] });
+
+  const explicit = harness();
+  await explicit.start({ model: "gemini-4-hydrogen" });
+  await explicit.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  assert.deepEqual(explicit.driver.toolChat().factoryContext.model, { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text", "image"] });
+  await explicit.close();
+
+  // No explicit config.model: falls back to sessionModel reported by agy's session/new.
+  const inferred = harness();
+  await inferred.start({ model: null });
+  await inferred.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  assert.deepEqual(inferred.driver.toolChat().factoryContext.model, { provider: "antigravity", id: "gemini-4-hydrogen", input: ["text", "image"] });
+  // When neither config.model nor sessionModel is set, model is omitted (never a partial object missing `input`).
+  inferred.driver.config.model = undefined;
+  inferred.driver.sessionModel = undefined;
+  assert.equal(inferred.driver.toolChat().factoryContext.model, undefined);
+  assert.equal("model" in inferred.driver.toolChat().factoryContext, false);
+  await inferred.close();
 });
 
 test("A19: the subagent pointer says image generation is not turned off; the schedule pointer names Cypher's Routines", () => {

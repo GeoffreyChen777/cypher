@@ -8,6 +8,7 @@
  */
 import { HIDDEN_TOOLS, agyDenyUnwrap, agyToolRow } from "./tool-kinds.ts";
 import { LIVE_PLAN_TOOL_ID } from "../claude-driver/tool-kinds.ts";
+import { CODEMODE_TOOL } from "../tools/codemode.ts";
 
 type Json = Record<string, any>;
 export type Line = Record<string, unknown>;
@@ -50,15 +51,41 @@ export function commandOutput(raw: { output?: unknown; exit_code?: unknown }): s
   return capped(`exit ${raw.exit_code ?? "?"}\n${kept.join("\n\n")}`);
 }
 
+const CODEMODE_HEADER = /^Script (?:completed|failed)\nWall time [^\n]*\nOutput:(?:\n\n?|$)/;
+const CODEMODE_HEADER_BLOCK = /^Script (?:completed|failed)\nWall time [^\n]*\nOutput:\n$/;
+
+/**
+ * A codemode result without its status block (`Script completed`/`Script failed`, `Wall time …`,
+ * `Output:`): the chip shows the status, the transcript keeps the script's own output (mirrors
+ * claude-driver/mapper.ts `withoutCodemodeHeader` and Pi harness wire.rs `without_codemode_header`).
+ * Handles both multi-part `update.content` (part 0 header) and single concatenated text/`rawOutput`.
+ */
+export function withoutCodemodeHeader(text: string): string | null {
+  const stripped = text.replace(CODEMODE_HEADER, "");
+  if (stripped === text) return text;
+  return stripped.length ? stripped : null;
+}
+
 /** A tool_call_update's text: the command form for commands, `content[].text` otherwise, else a string rawOutput. */
-function resultText(update: Json): string | null {
+function resultText(update: Json, script = false): string | null {
   const raw = update.rawOutput;
   if (raw && typeof raw === "object" && "exit_code" in raw) return commandOutput(raw);
   const texts = (Array.isArray(update.content) ? update.content : [])
     .filter((part: Json) => part?.type === "content" && part.content?.type === "text")
     .map((part: Json) => String(part.content.text));
-  if (texts.length) return capped(texts.join("\n"));
-  if (typeof raw === "string" && raw) return capped(raw);
+  if (texts.length) {
+    if (!script) return capped(texts.join("\n"));
+    if (CODEMODE_HEADER_BLOCK.test(texts[0]!)) {
+      const rest = texts.slice(1).join("\n");
+      return rest ? capped(rest) : null;
+    }
+    const text = withoutCodemodeHeader(texts.join("\n"));
+    return text ? capped(text) : null;
+  }
+  if (typeof raw === "string" && raw) {
+    const text = script ? withoutCodemodeHeader(raw) : raw;
+    return text ? capped(text) : null;
+  }
   return null;
 }
 
@@ -75,6 +102,8 @@ export class AgyMapper {
    * Without it the row stays unresolved, a spinner after the turn has ended (seen live 2026-12-11).
    */
   private planCalls = new Set<string>();
+  /** Cypher `codemode` calls: their result's status block is dropped (claude-driver/mapper.ts `withoutCodemodeHeader`). */
+  private scriptIds = new Set<string>();
   private turnText = "";
   /** The open turn's kind: a `/compact` turn holds its context reading until its reply (vector `turns`). */
   private compacting = false;
@@ -225,6 +254,7 @@ export class AgyMapper {
     this.shown.add(id);
     const row = agyToolRow(id, String(update.name ?? ""), update.args ?? update.rawInput, this.options.servers ?? []);
     if (row.id !== id) this.planCalls.add(id);
+    if (row.call.kind === "unknown" && row.call.name === CODEMODE_TOOL) this.scriptIds.add(id);
     return [event({ type: "toolCall", id: row.id, call: row.call })];
   }
 
@@ -233,7 +263,7 @@ export class AgyMapper {
     if (this.hidden.has(id)) return [];
     if (this.planCalls.has(id)) return [event({ type: "toolResult", id: LIVE_PLAN_TOOL_ID, isError: update.status === "failed", output: null })];
     const failed = update.status === "failed";
-    let output = resultText(update);
+    let output = resultText(update, this.scriptIds.has(id));
     if (failed && output?.startsWith(HOOK_DENY_PREFIX)) output = agyDenyUnwrap(output.slice(HOOK_DENY_PREFIX.length));
     const diffPart = (Array.isArray(update.content) ? update.content : []).find((part: Json) => part?.type === "diff");
     const diff = diffPart ? { path: diffPart.path, ...(typeof diffPart.oldText === "string" ? { oldText: diffPart.oldText } : {}), newText: diffPart.newText } : undefined;
