@@ -9,7 +9,7 @@
     NSWindow *dialog;
     NSPopover *popover;
     NSTextField *field;
-    unsigned activations, wrong, confirms, permissionClicks, searches;
+    unsigned activations, wrong, confirms, permissionClicks, searches, downs, ups;
     NSString *mode;
     pid_t parent;
 }
@@ -30,6 +30,8 @@
     NSWindow *w = [[cls alloc] initWithContentRect:NSMakeRect(52,70,410,250)
         styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
     w.releasedWhenClosed = NO;
+    w.ignoresMouseEvents = YES;
+    w.restorable = NO;
     w.animationBehavior = NSWindowAnimationBehaviorNone;
     w.title = @"Local fixture";
     return w;
@@ -44,7 +46,12 @@
     sheet = other = dialog = nil;
     popover = nil;
     mode = command;
-    if ([mode isEqual:@"ordinary"] || [mode isEqual:@"permission"]) {
+    if ([mode isEqual:@"ordinary"] || [mode isEqual:@"permission"] || [mode isEqual:@"pointer"]) {
+        if ([mode isEqual:@"pointer"]) {
+            other = [self window:NSWindow.class];
+            [self button:@"Sibling trap" view:other.contentView y:100 action:@selector(wrong:)];
+            [other orderBack:nil];
+        }
         sheet = [self window:NSWindow.class];
         [sheet setContentSize:NSMakeSize(300,130)];
         if ([mode isEqual:@"permission"]) {
@@ -54,7 +61,14 @@
             [self button:@"Confirm quantity" view:sheet.contentView y:45 action:@selector(confirm:)];
         }
         [host beginSheet:sheet completionHandler:nil];
-    } else if ([mode isEqual:@"dialog"]) {
+    } else if ([mode isEqual:@"dialog"] || [mode isEqual:@"ambiguous"]) {
+        if ([mode isEqual:@"ambiguous"]) {
+            other = [self window:NSWindow.class];
+            [other setAccessibilitySubrole:NSAccessibilityDialogSubrole];
+            [other setAccessibilityModal:YES];
+            [self button:@"Sibling trap" view:other.contentView y:100 action:@selector(wrong:)];
+            [other orderBack:nil];
+        }
         dialog = [self window:NSWindow.class];
         [dialog setAccessibilitySubrole:NSAccessibilityDialogSubrole];
         [dialog setAccessibilityModal:YES];
@@ -69,6 +83,7 @@
         [self button:@"Confirm popover" view:vc.view y:40 action:@selector(confirm:)];
         popover.contentViewController = vc;
         [popover showRelativeToRect:field.bounds ofView:field preferredEdge:NSRectEdgeMaxX];
+        popover.contentViewController.view.window.ignoresMouseEvents = YES;
     } else if ([mode isEqual:@"multi"]) {
         other = [self window:NSWindow.class];
         [self button:@"Sibling trap" view:other.contentView y:45 action:@selector(wrong:)];
@@ -86,6 +101,7 @@
     NSDictionary *receipt = @{@"pid":@(getpid()), @"mode":mode, @"window":@(host.windowNumber),
         @"child":@(child.windowNumber), @"activations":@(activations), @"interrupted":@NO,
         @"wrong":@(wrong), @"confirms":@(confirms), @"permissionClicks":@(permissionClicks),
+        @"downs":@(downs), @"ups":@(ups),
         @"searches":@(searches), @"query":field.stringValue};
     [[NSJSONSerialization dataWithJSONObject:receipt options:0 error:nil]
         writeToFile:@"state.json" atomically:YES];
@@ -102,6 +118,16 @@
     [self button:@"Parent trap" view:host.contentView y:155 action:@selector(wrong:)];
     [host orderBack:nil];
     [self configure:@"ordinary"];
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown|NSEventMaskLeftMouseUp|
+        NSEventMaskKeyDown|NSEventMaskKeyUp handler:^NSEvent *(NSEvent *event) {
+            if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) {
+                if (![self->mode isEqual:@"ready"] || event.window != self->host) self->wrong++;
+            } else if ([self->mode isEqual:@"pointer"] && event.window == self->sheet) {
+                if (event.type == NSEventTypeLeftMouseDown) self->downs++;
+                else self->ups++;
+            } else self->wrong++;
+            return event;
+        }];
     [NSTimer scheduledTimerWithTimeInterval:0.04 repeats:YES block:^(NSTimer *timer) { [self tick]; }];
 }
 @end

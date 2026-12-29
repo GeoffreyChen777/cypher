@@ -39,12 +39,31 @@ static BOOL surface_frame(id element, pid_t pid, NSDictionary **frame) {
     return YES;
 }
 
+// AXWindow and AXTopLevelUIElement are not interchangeable. On a popover
+// both can even refer to the document. For independent ref/hit queries
+// prove the actual live chain back to this distinct, verified CG surface.
+static BOOL surface_member(NSDictionary *resolved, AXUIElementRef elem, pid_t pid) {
+    if ([resolved[@"kind"] isEqual:@"window"]) return YES;
+    id cursor = (__bridge id)elem;
+    id root = resolved[@"element"];
+    for (unsigned n = 0; n < 24 && !cancelled(); ++n) {
+        if ([cursor isEqual:root]) return YES;
+        if (surface_id(cursor,pid) != [resolved[@"windowId"] unsignedIntValue]) return NO;
+        id parent = surface_attr(as_ax(cursor),kAXParentAttribute);
+        if (!direct_ax_owner(as_ax(parent),pid)) return NO;
+        id children = surface_attr(as_ax(parent),kAXChildrenAttribute);
+        if (![children isKindOfClass:NSArray.class] || ![children containsObject:cursor]) return NO;
+        cursor = parent;
+    }
+    return NO;
+}
+
 // Keep only bounded AX identities and geometry, never labels, values or
 // pixels. Equal numeric window IDs do not imply equal accessibility objects.
 static os_unfair_lock surface_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary *surface_handles;
 static uint64_t surface_serial;
-static uint64_t surface_stamp(CGWindowID wid, NSArray *identity) {
+static uint64_t surface_stamp(uint64_t wid, NSArray *identity) {
     os_unfair_lock_lock(&surface_lock);
     if (!surface_handles) surface_handles = [NSMutableDictionary dictionary];
     NSArray *previous = surface_handles[@(wid)];
@@ -60,11 +79,30 @@ static uint64_t surface_stamp(CGWindowID wid, NSArray *identity) {
 
 static BOOL system_decision_active(void) {
     // Process metadata only. Never inspect a foreign agent's AX tree.
+    // Clicking Continue makes Cypher active; loss of foreground alone is
+    // not proof that a previously observed security broker has gone away.
+    static _Atomic int32_t pendingBroker;
     for (NSString *bundle in @[@"com.apple.SecurityAgent",@"com.apple.CoreServicesUIAgent",
             @"com.apple.UserNotificationCenter",@"com.apple.usernotifications.UserNotificationsUI",
             @"com.apple.LocalAuthentication.UIAgent",@"com.apple.TCCUIService"]) {
-        for (NSRunningApplication *agent in [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle])
-            if (agent.active && !agent.terminated) return YES;
+        for (NSRunningApplication *agent in [NSRunningApplication runningApplicationsWithBundleIdentifier:bundle]) {
+            if (agent.terminated || agent.processIdentifier <= 0) continue;
+            if (agent.active) {
+                atomic_store(&pendingBroker,agent.processIdentifier);
+                return YES;
+            }
+            if (agent.processIdentifier != atomic_load(&pendingBroker)) continue;
+            NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,0));
+            if (!rows) return YES;
+            for (NSDictionary *row in rows) {
+                if ([row[(__bridge id)kCGWindowOwnerPID] intValue] == agent.processIdentifier &&
+                    [row[(__bridge id)kCGWindowLayer] intValue] >= 0 &&
+                    [row[(__bridge id)kCGWindowAlpha] doubleValue] > 0) return YES;
+            }
+            int32_t pid = agent.processIdentifier;
+            atomic_compare_exchange_strong(&pendingBroker,&pid,0);
+        }
     }
     return NO;
 }
@@ -84,7 +122,11 @@ static NSString *decision_signal(NSString *label) {
             @"screen recording",@"accessibility",@"tracking",@"password",@"touch id",@"权限",@"許可",
             @"许可",@"允許",@"允许",@"授权",@"授權",@"访问",@"存取",@"隐私",@"隱私",@"通讯录",
             @"相机",@"麦克风",@"密码",@"アクセス",@"허용",@"erlaub",@"autoriser",@"autorizar",
-            @"permitir",@"consenti",@"разреш",@"toestaan"])
+            @"permitir",@"consenti",@"разреш",@"toestaan",@"доступ",@"دخول",
+            @"السماح",@"السماحيات",@"अनुमति",@"izin ver",@"acceso",
+            @"files and folders",@"bluetooth",@"local network",@"calendar access",@"full disk",
+            @"authorization",@"authorisation",@"authrequest",@"privacyprompt",@"tccservice",
+            @"录屏",@"屏幕录制",@"相册",@"照片权限",@"本地网络",@"蓝牙",@"跟踪"])
         if ([s containsString:part]) return @"sensitive";
     return nil;
 }
@@ -121,6 +163,8 @@ static BOOL collect_surface(SurfaceWalk *walk, id element, NSMutableDictionary *
     NSString *role = copy_ax_string_attr(ax,kAXRoleAttribute);
     if (!role.length) return NO;
     BOOL attached = ![surface[@"kind"] isEqual:@"window"];
+    if (attached && [copy_ax_string_attr(ax,kAXSubroleAttribute) isEqual:@"AXSystemDialog"])
+        surface[@"decision"] = @"system";
     if ([role isEqual:@"AXSecureTextField"] ||
         [copy_ax_string_attr(ax,kAXSubroleAttribute) isEqual:@"AXSecureTextField"]) {
         if (attached) surface[@"decision"] = @"sensitive";
@@ -132,6 +176,9 @@ static BOOL collect_surface(SurfaceWalk *walk, id element, NSMutableDictionary *
         NSArray *labels = @[copy_ax_string_attr(ax,kAXTitleAttribute) ?: @"",
             copy_ax_string_attr(ax,kAXDescriptionAttribute) ?: @"",
             [role isEqual:@"AXStaticText"] ? (copy_ax_string_attr(ax,kAXValueAttribute) ?: @"") : @""];
+        NSString *identifier = copy_ax_string_attr(ax,kAXIdentifierAttribute);
+        NSString *idSignal = decision_signal(identifier);
+        if (idSignal && (attached || [idSignal isEqual:@"sensitive"])) surface[@"decision"] = idSignal;
         for (NSString *label in labels) {
             if (button && label.length) surface[@"named"] = @YES;
             NSString *signal = decision_signal(label);
@@ -146,7 +193,19 @@ static BOOL collect_surface(SurfaceWalk *walk, id element, NSMutableDictionary *
     NSArray *children = CFBridgingRelease(value);
     if (status == kAXErrorNoValue || status == kAXErrorAttributeUnsupported) return YES;
     if (status || ![children isKindOfClass:NSArray.class] || children.count > walk->left) return NO;
+    // AppKit inserts AXSheet amongst the host's document controls. Once
+    // present, don't require the obscured document (a map, web page, etc.)
+    // to be traversable, and don't classify its buttons as the decision.
+    BOOL hasSheet = NO;
+    if (!depth) for (id child in children) {
+        if (direct_ax_owner(as_ax(child),walk->pid) &&
+            [copy_ax_string_attr(as_ax(child),kAXRoleAttribute) isEqual:@"AXSheet"]) {
+            hasSheet = YES;
+            break;
+        }
+    }
     for (id child in children) {
+        if (cancelled() || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= walk->deadline) return NO;
         AXUIElementRef item = as_ax(child);
         if (!direct_ax_owner(item,walk->pid)) {
             // Embedded content still has to pass the independent renderer
@@ -157,6 +216,7 @@ static BOOL collect_surface(SurfaceWalk *walk, id element, NSMutableDictionary *
         }
         CGWindowID wid = surface_id(child,walk->pid);
         NSString *kind = surface_kind(item,copy_ax_string_attr(item,kAXRoleAttribute));
+        if (hasSheet && !kind) continue;
         if (!wid) return NO;
         if (wid == [surface[@"windowId"] unsignedIntValue]) {
             if (kind || !collect_surface(walk,child,surface,depth+1)) return NO;
@@ -199,11 +259,15 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
     if (!app) return nil;
     AXUIElementSetMessagingTimeout(as_ax(app),0.15f);
     NSArray *windows = surface_attr(as_ax(app),kAXWindowsAttribute);
-    id focus = surface_attr(as_ax(app),kAXFocusedWindowAttribute);
+    CFTypeRef focusValue = NULL;
+    AXError focusStatus = AXUIElementCopyAttributeValue(as_ax(app),kAXFocusedWindowAttribute,&focusValue);
+    id focus = CFBridgingRelease(focusValue);
     CGWindowID focused = surface_id(focus,pid);
+    BOOL foreignFocus = focus && !direct_ax_owner(as_ax(focus),pid);
     if (![windows isKindOfClass:NSArray.class] || !windows.count || windows.count > 40 ||
-        (focus && !focused)) return nil;
+        (focusStatus && focusStatus != kAXErrorNoValue) || (focus && !focused && !foreignFocus)) return nil;
     NSMutableDictionary *nodes = [NSMutableDictionary dictionary];
+    NSMutableDictionary *enumeratedChildren = [NSMutableDictionary dictionary];
     SurfaceWalk walk = {pid,focused,clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+650000000,600,nodes};
     NSMutableDictionary *modal = nil;
     for (id window in windows) {
@@ -212,10 +276,17 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         if (![window_info(wid)[@"isOnScreen"] boolValue]) continue;
         AXUIElementRef ax = as_ax(window);
         NSString *kind = surface_kind(ax,copy_ax_string_attr(ax,kAXRoleAttribute));
-        if (!kind || (![kind isEqual:@"window"] && ![kind isEqual:@"dialog"])) return nil;
+        if (!kind) return nil;
+        if (!ax_link(ax,kAXParentAttribute,as_ax(app))) {
+            // Some apps also enumerate the attached AX object. It is not
+            // a new root; require rediscovery via a real parent below.
+            if ([kind isEqual:@"window"] || enumeratedChildren[@(wid)]) return nil;
+            enumeratedChildren[@(wid)] = window;
+            continue;
+        }
+        if (![kind isEqual:@"window"] && ![kind isEqual:@"dialog"]) return nil;
         NSDictionary *frame = nil;
-        if (nodes[@(wid)] || !ax_link(ax,kAXParentAttribute,as_ax(app)) ||
-            !surface_frame(window,pid,&frame)) return nil;
+        if (nodes[@(wid)] || !surface_frame(window,pid,&frame)) return nil;
         BOOL blocks = copy_ax_bool_attr(ax,kAXModalAttribute,NO);
         NSMutableDictionary *node = [@{@"element":window,@"root":window,@"rootId":@(wid),
             @"windowId":@(wid),@"kind":kind,@"frame":frame,@"blocking":@(blocks)} mutableCopy];
@@ -226,16 +297,21 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         }
     }
     NSArray *roots = nodes.allValues;
-    for (NSMutableDictionary *node in roots)
+    for (NSMutableDictionary *node in roots) {
+        if (modal && modal != node) continue;
         if (!collect_surface(&walk,node[@"element"],node,0)) return nil;
-    if (!nodes[@(requested)] || (focus && ![nodes[@(focused)][@"element"] isEqual:focus])) return nil;
+    }
+    for (NSNumber *key in enumeratedChildren)
+        if (![nodes[key][@"element"] isEqual:enumeratedChildren[key]]) return nil;
+    if (!nodes[@(requested)] || (focused && ![nodes[@(focused)][@"element"] isEqual:focus])) return nil;
     NSMutableDictionary *choice = modal ?: nodes[@(requested)];
     NSMutableDictionary *decision = nil;
     NSMutableArray *identity = [NSMutableArray arrayWithObject:@(epoch)];
     NSArray *ids = [nodes.allKeys sortedArrayUsingSelector:@selector(compare:)];
     for (NSNumber *key in ids) {
         NSMutableDictionary *node = nodes[key];
-        if (![node[@"kind"] isEqual:@"window"] && !node[@"named"] && !node[@"decision"])
+        if ((!modal || modal==node || node[@"parent"]) && ![node[@"kind"] isEqual:@"window"] &&
+            !node[@"named"] && !node[@"decision"])
             node[@"decision"] = @"uncertain";
         if (node[@"decision"]) {
             if (decision) return nil;
@@ -247,28 +323,38 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
             parent[@"blockedBy"] = key;
         }
     }
-    if (decision) choice = decision;
+    if (decision) {
+        // A permission sheet on another document is a veto, not permission
+        // to resume on that document after the user dismisses it.
+        if (decision != modal && ![decision[@"rootId"] isEqual:choice[@"rootId"]]) return nil;
+        choice = decision;
+    }
     else {
         while (choice[@"blockedBy"]) choice = nodes[choice[@"blockedBy"]];
-        if ([choice[@"blocking"] boolValue] && ![choice[@"element"] isEqual:focus]) return nil;
+        if (!foreignFocus && [choice[@"blocking"] boolValue] && ![choice[@"element"] isEqual:focus]) return nil;
     }
-    if (system_decision_active() || [bundle_id_for_pid(pid) isEqual:@"com.apple.systempreferences"])
+    if (foreignFocus || system_decision_active() || [bundle_id_for_pid(pid) isEqual:@"com.apple.systempreferences"])
         choice[@"decision"] = @"system";
     // An independent app-modal dialog has no document parent. Only resume a
     // document when the app has precisely one other verified root.
     if (choice == modal && roots.count == 2)
         for (NSDictionary *node in roots) if (node != modal) choice[@"rootId"] = node[@"windowId"];
+    NSMutableArray *occlusions = [NSMutableArray array];
     for (NSNumber *key in ids) {
         NSDictionary *node = nodes[key];
+        if (node != choice && [node[@"kind"] isEqual:@"popover"] &&
+            [node[@"rootId"] isEqual:choice[@"rootId"]] && ![node[@"blocking"] boolValue])
+            [occlusions addObject:node[@"frame"]];
         if ([node[@"rootId"] isEqual:choice[@"rootId"]] || node == choice)
             [identity addObject:@[key,node[@"element"],node[@"frame"],node[@"kind"],node[@"blocking"]]];
     }
     if (cancelled() || epoch != cypher_dc_process_epoch(pid) ||
         focused_window_id_for_pid(pid) != focused) return nil;
     choice[@"epoch"] = @(epoch);
+    choice[@"occlusions"] = occlusions;
     choice[@"focusedId"] = @(focused);
     choice[@"stamp"] = @(surface_stamp([choice[@"windowId"] unsignedIntValue],identity));
-    choice[@"rootStamp"] = @(surface_stamp([choice[@"rootId"] unsignedIntValue] ^ 0x80000000u,
+    choice[@"rootStamp"] = @(surface_stamp([choice[@"rootId"] unsignedIntValue] | (1ULL<<32),
         @[@(epoch),nodes[choice[@"rootId"]][@"element"]]));
     return choice;
 }
@@ -282,6 +368,14 @@ static BOOL surface_matches(NSDictionary *resolved) {
 static BOOL live_input_surface(void) {
     return surface_matches(resolve_surface(op.target.pid,op.target.window_id)) &&
         window_matches(op.target.pid,op.target.window_id,YES);
+}
+
+static BOOL live_surface_point(CGPoint point) {
+    NSDictionary *surface = resolve_surface(op.target.pid,op.target.window_id);
+    if (!surface_matches(surface) || !CGRectContainsPoint(ax_rect(surface[@"frame"]),point)) return NO;
+    for (NSDictionary *occlusion in surface[@"occlusions"])
+        if (CGRectContainsPoint(ax_rect(occlusion),point)) return NO;
+    return YES;
 }
 
 CypherDcStatus cypher_dc_resolve_surface(char **json_out, char **err_out) {

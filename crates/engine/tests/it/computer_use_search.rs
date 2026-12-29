@@ -138,15 +138,7 @@ impl DesktopBackend for Restricted {
     }
     fn await_window_content(&self, budget_ms: u64, policy: &AccessPolicy) {
         assert!(self.window().is_ok());
-        let started = Instant::now();
         self.native.await_window_content(budget_ms, policy);
-        if self.cover.is_some() {
-            println!(
-                "AX attachment budget={budget_ms} elapsed={}ms pageReady={}",
-                started.elapsed().as_millis(),
-                self.app.state().is_some_and(|s| s["dom"]["submits"] == 0)
-            );
-        }
     }
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
         self.native.tcc_status()
@@ -452,6 +444,33 @@ async fn isolated_engine_surfaces() {
         );
         let listing = call(&d, "desktop_windows", json!({})).await;
         assert_eq!(listing["count"], 2);
+        if mode == "popover" {
+            // The popover extends outside its anchor's bounds and overlaps
+            // the host. A host point underneath it must not even be planned.
+            let policy = AccessPolicy::with_exclude_pid(std::process::id());
+            let parent = b.resolve_window(host, &policy).unwrap();
+            let child = b.resolve_window(id as u32, &policy).unwrap();
+            let overlap = parent
+                .bounds
+                .intersect(child.bounds)
+                .expect("fixture overlap")
+                .center();
+            assert!(
+                b.native
+                    .needs_system_input(
+                        &parent,
+                        &DesktopAction::Click {
+                            x: overlap.x,
+                            y: overlap.y,
+                            button: MouseButton::Left,
+                            clicks: 1
+                        },
+                        &policy,
+                        &CancellationToken::new()
+                    )
+                    .is_err()
+            );
+        }
         let target = if mode == "popover" {
             json!(id)
         } else {
@@ -518,6 +537,78 @@ async fn isolated_engine_surfaces() {
             cypher_engine::computer_use::ReleaseReason::TurnCompleted,
         );
     }
+    if tcc.screen_recording {
+        // A separate sheet and separate user intent, not a fallback or a
+        // replay of the preceding semantic presses.
+        fixture_mode(&b, "pointer").await;
+        let id = b.app.state().unwrap()["child"].as_u64().unwrap() as u32;
+        let policy = AccessPolicy::with_exclude_pid(std::process::id());
+        let win = b.resolve_window(id, &policy).unwrap();
+        let x = win.bounds.x + 145.;
+        let y = win.bounds.y + win.bounds.height - 61.;
+        assert!(
+            !b.native
+                .needs_system_input(
+                    &win,
+                    &DesktopAction::Click {
+                        x,
+                        y,
+                        button: MouseButton::Left,
+                        clicks: 1
+                    },
+                    &policy,
+                    &CancellationToken::new()
+                )
+                .unwrap()
+        );
+        let shot = d
+            .execute_tool(
+                "fixture",
+                "desktop_screenshot",
+                json!({"windowId":id,
+            "region":{"x":x-50.,"y":y-20.,"width":100.,"height":40.}}),
+                None,
+            )
+            .await
+            .unwrap();
+        let meta: Value = serde_json::from_str(&shot.text).unwrap();
+        let space: ScreenshotCoordinateSpace =
+            serde_json::from_value(meta["coordinateSpace"].clone()).unwrap();
+        assert_eq!((space.logical_width, space.logical_height), (100., 40.));
+        let point = space.screen_to_image(x, y);
+        let reply = call(
+            &d,
+            "desktop_act",
+            json!({"action":{"type":"click","x":point.x,"y":point.y},
+            "expectedGeneration":meta["imageGeneration"],"coordinateSpace":"image",
+            "focusMode":"background","screenshotAfter":false}),
+        )
+        .await;
+        assert_eq!(reply["deliveryRoute"], "background_pid");
+        b.app
+            .until(|s| s["confirms"] == 4 && s["downs"] == 1 && s["ups"] == 1)
+            .await;
+        println!(
+            "native sheet plan=targeted; cropped pixels={}×{}; one directed pair and one confirmation",
+            space.image_width, space.image_height
+        );
+        d.release_for_chat(
+            "fixture",
+            cypher_engine::computer_use::ReleaseReason::TurnCompleted,
+        );
+    }
+    fixture_mode(&b, "ambiguous").await;
+    let ambiguous = d
+        .execute_tool(
+            "fixture",
+            "desktop_inspect_ui",
+            json!({"windowId":host}),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(ambiguous.to_string().contains("[surface.unverified]"));
+    assert!(d.active_coordinate_space("fixture").is_none());
     fixture_mode(&b, "multi").await;
     let multi = call(&d, "desktop_windows", open.clone()).await;
     assert_eq!(multi["windowStatus"], "multiple_windows");
@@ -573,7 +664,7 @@ async fn isolated_engine_surfaces() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let s = b.app.state().unwrap();
     for (key, n) in [
-        ("confirms", 3),
+        ("confirms", if tcc.screen_recording { 4 } else { 3 }),
         ("searches", 1),
         ("permissionClicks", 0),
         ("wrong", 0),

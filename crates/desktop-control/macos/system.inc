@@ -113,6 +113,9 @@ static BOOL verified_input_window(void) {
         normal = status == kAXErrorNoValue || (!status && [items isKindOfClass:NSArray.class] && items.count <= 400);
         if (normal && !status) for (id child in items) {
             AXUIElementRef elem = (__bridge AXUIElementRef)child;
+            if ([surface[@"occlusions"] count] && direct_ax_owner(elem,op.target.pid) &&
+                surface_id(child,op.target.pid) != op.target.window_id &&
+                [copy_ax_string_attr(elem,kAXRoleAttribute) isEqual:@"AXPopover"]) continue;
             if (!owns_element(elem,op.target.pid,YES)) { normal = NO; break; }
             NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
             if (!role.length || [role isEqual:@"AXSheet"] || [role isEqual:@"AXPopover"] ||
@@ -214,6 +217,7 @@ int32_t cypher_dc_system_plan(double x, double y, const char *const *deny, size_
         AXUIElementRef root = copy_ax_window_for_cg_window(pid,op.target.window_id,CGRectZero,nil);
         if (!root) return -1;
         CGPoint pt = CGPointMake(x,y);
+        if (!live_surface_point(pt)) { CFRelease(root); return -1; }
         NSMutableArray *matches = [NSMutableArray array];
         ReceiverSearch search = {{root,build_blocked_set(deny,count)},
             clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,400,matches,&pt,NO,YES,NO,NO};
@@ -297,7 +301,7 @@ bool cypher_dc_system_activate(SystemEnvironment env, SystemCheck check, const v
             live_frontmost_application().processIdentifier != (pid_t)env.front ||
             live_key(env.front) != env.focused_window || !window_matches(pid,wid,YES)) return false;
         __block BOOL accepted = NO;
-        if (!deliver(^{
+        if (!admit_verified(^{
             if (env.activity == atomic_load(&g_input_activity) && !app.terminated)
                 accepted = [app activateWithOptions:0];
         }) || !accepted) return false;
@@ -322,7 +326,7 @@ static BOOL safe_point(CGPoint point, CGDirectDisplayID display, double scale, N
         CGGetDisplaysWithPoint(point,2,ids,&n) || n != 1 || ids[0] != display ||
         display_backing_scale(display) != scale ||
         !CGRectContainsPoint(CGRectMake(op.target.origin_x,op.target.origin_y,
-            op.target.width,op.target.height),point)) return NO;
+            op.target.width,op.target.height),point) || !live_surface_point(point)) return NO;
     // Both WindowServer ordering and the real AX hit must agree. A verified
     // AXWindow / AXGroup / web area may itself be the drawing surface.
     if (!op.foreground) {
@@ -440,7 +444,10 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
                                                                kCGMouseButtonLeft)) return false;
             if (e.kind < SysKeyDown && !op.hit(op.policy,e.x,e.y,pid,wid)) return false;
             __block BOOL posted = NO;
-            sent = deliver(^{
+            // input_geometry_matches already re-resolved the complete AX
+            // surface above. Don't insert another slow IPC walk after the
+            // final CG hit/authorization check.
+            sent = admit_verified(^{
                 // Last, non-blocking fence inside the cancellation gate.
                 if (atomic_load(&g_input_activity) == env.activity && !physical_modifiers() &&
                     !atomic_load(&g_keys_held) && atomic_load(&g_esc_monitors) == 1) {

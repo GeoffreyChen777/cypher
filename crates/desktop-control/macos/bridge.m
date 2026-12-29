@@ -301,11 +301,7 @@ static CypherDcStatus serialize_json(id obj, char **json_out, char **err_out) {
     return CYPHER_DC_OK;
 }
 
-static NSDictionary *window_dict_from_cg_info(
-    NSDictionary *info,
-    pid_t frontmost_pid,
-    BOOL *seen_frontmost_normal
-) {
+static NSDictionary *window_dict_from_cg_info(NSDictionary *info) {
     NSNumber *widNum = info[(__bridge NSString *)kCGWindowNumber];
     NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
     NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
@@ -334,12 +330,6 @@ static NSDictionary *window_dict_from_cg_info(
     CGDirectDisplayID displayId = display_for_point(center);
     double backingScale = display_backing_scale(displayId);
 
-    BOOL isFocused = NO;
-    if (frontmost_pid > 0 && pid == frontmost_pid && layer == 0 && seen_frontmost_normal && !*seen_frontmost_normal) {
-        isFocused = YES;
-        *seen_frontmost_normal = YES;
-    }
-
     NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{
         @"windowId": @((uint32_t)[widNum unsignedIntValue]),
         @"pid": @((uint32_t)pid),
@@ -354,7 +344,9 @@ static NSDictionary *window_dict_from_cg_info(
         @"displayId": @((uint32_t)displayId),
         @"backingScale": @(backingScale),
         @"isOnScreen": [info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] ? @YES : @NO,
-        @"isFocused": isFocused ? @YES : @NO,
+        // Z-order is not focus evidence. Only authorized AX resolution or
+        // the verified result of a focus operation can set this flag.
+        @"isFocused": @NO,
         @"layer": @(layer),
     }];
     if (bundleId.length > 0) {
@@ -661,11 +653,14 @@ static void invoke_post(void *block) {
 }
 
 static BOOL live_input_surface(void);
+static BOOL admit_verified(dispatch_block_t block) {
+    return !cancelled() && op.admit(op.ctx, invoke_post, (__bridge void *)block);
+}
 static BOOL deliver(dispatch_block_t block) {
     // Includes AX, activation, menus, directed and system events. An existing
     // coordinate, valid CG ID or AX ref cannot bypass a newly attached sheet.
     return !cancelled() && (!op.target.window_id || live_input_surface()) &&
-        !cancelled() && op.admit(op.ctx, invoke_post, (__bridge void *)block);
+        admit_verified(block);
 }
 
 static NSDictionary *window_info(CGWindowID wid) {
@@ -674,7 +669,7 @@ static NSDictionary *window_info(CGWindowID wid) {
         kCGWindowListOptionIncludingWindow, wid));
     NSDictionary *row = rows.count == 1 ? rows.firstObject : nil;
     if ([row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid) return nil;
-    return window_dict_from_cg_info(row, 0, NULL);
+    return window_dict_from_cg_info(row);
 }
 
 CypherDcStatus cypher_dc_resolve_window(uint32_t wid, char **json_out, char **err_out) {
@@ -716,6 +711,7 @@ static BOOL window_matches(pid_t pid, CGWindowID wid, BOOL requireVisible) {
 }
 
 static BOOL input_geometry_matches(pid_t pid, CGWindowID wid);
+static BOOL live_surface_point(CGPoint point);
 
 static BOOL pointer_matches(pid_t pid, CGWindowID wid, CGPoint pt) {
     if (!cypher_spi()->CGEventSetWindowLocation ||
@@ -724,7 +720,9 @@ static BOOL pointer_matches(pid_t pid, CGWindowID wid, CGPoint pt) {
     // Re-query with exactly the preflight policy, including every drag point,
     // before acquiring the delivery gate. Raw CG z-order alone is insufficient.
     if (op.foreground && (!op.hit || !op.policy || !op.hit(op.policy,pt.x,pt.y,pid,wid))) return NO;
-    return input_geometry_matches(pid,wid) && window_matches(pid, wid, YES);
+    // The full surface proof includes AX/CG geometry as well as independent
+    // popovers that can extend far outside their anchor's AX bounds.
+    return live_surface_point(pt) && window_matches(pid,wid,YES);
 }
 
 CypherDcStatus cypher_dc_list_windows(
@@ -746,10 +744,6 @@ CypherDcStatus cypher_dc_list_windows(
         }
         NSArray *windows = (__bridge_transfer NSArray *)rawList;
 
-        NSRunningApplication *frontmost = live_frontmost_application();
-        pid_t frontmostPid = frontmost ? frontmost.processIdentifier : 0;
-        BOOL seenFrontmost = NO;
-
         NSMutableArray *result = [NSMutableArray arrayWithCapacity:windows.count];
         for (NSDictionary *info in windows) {
             NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
@@ -768,7 +762,7 @@ CypherDcStatus cypher_dc_list_windows(
             if (is_bundle_blocked(bundleId, blocked)) {
                 continue;
             }
-            NSDictionary *entry = window_dict_from_cg_info(info, frontmostPid, &seenFrontmost);
+            NSDictionary *entry = window_dict_from_cg_info(info);
             if (entry) {
                 [result addObject:entry];
             }
@@ -895,8 +889,7 @@ CypherDcStatus cypher_dc_focus_window(
     @autoreleasepool {
         NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
         CFArrayRef rawList = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID
+            kCGWindowListOptionIncludingWindow, window_id
         );
         if (!rawList) {
             set_error(err_out, @"CGWindowListCopyWindowInfo returned NULL");
@@ -949,8 +942,7 @@ CypherDcStatus cypher_dc_focus_window(
             return CYPHER_DC_ERR_SYSTEM;
         }
 
-        BOOL seen = NO;
-        NSMutableDictionary *entry = [window_dict_from_cg_info(found, activated ? pid : 0, &seen) mutableCopy];
+        NSMutableDictionary *entry = [window_dict_from_cg_info(found) mutableCopy];
         if (!entry) {
             set_error(err_out, @"target window has invalid geometry");
             return CYPHER_DC_ERR_NOT_FOUND;
@@ -1463,6 +1455,19 @@ CypherDcStatus cypher_dc_open_app(
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
         if (wasRunning) {
+            if (activate) {
+                pid_t pid = running.processIdentifier;
+                CGWindowID key = focused_window_id_for_pid(pid);
+                NSDictionary *surface = key ? resolve_surface(pid,key) : nil;
+                if (system_decision_active() || (key && !surface)) {
+                    set_error(err_out,@"[surface.unverified] Activation refused. Inspect without activation.");
+                    return CYPHER_DC_ERR_INVALID_ARGUMENT;
+                }
+                if (surface[@"decision"]) {
+                    set_error(err_out,@"[decision.required] No activation sent. Let the user handle this decision.");
+                    return CYPHER_DC_ERR_INVALID_ARGUMENT;
+                }
+            }
             CypherDcStatus status = reopen_if_windowless(running, activate, err_out);
             if (status != CYPHER_DC_OK) return status;
             if (activate && !activate_running_app_compat(running)) {
@@ -1668,8 +1673,7 @@ CypherDcStatus cypher_dc_hit_test(
                 continue;
             }
             if (CGRectContainsPoint(bounds, pt)) {
-                BOOL seen = NO;
-                NSDictionary *winJson = window_dict_from_cg_info(info, 0, &seen);
+                NSDictionary *winJson = window_dict_from_cg_info(info);
                 if (winJson) {
                     [candidates addObject:winJson];
                     if (layer == 0) {
@@ -1818,8 +1822,16 @@ static BOOL owns_element(AXUIElementRef elem, pid_t pid, BOOL requireWindow) {
 }
 
 static BOOL valid_ax_action(AXUIElementRef elem) {
-    return cypher_spi()->AXUIElementGetActualPid && owns_element(elem, op.target.pid, YES) &&
-        window_matches(op.target.pid, op.target.window_id, YES);
+    if (!cypher_spi()->AXUIElementGetActualPid || !owns_element(elem,op.target.pid,YES) ||
+        !window_matches(op.target.pid,op.target.window_id,YES)) return NO;
+    NSDictionary *resolved = resolve_surface(op.target.pid,op.target.window_id);
+    if ([resolved[@"occlusions"] count]) {
+        NSDictionary *bounds = copy_ax_bounds(elem);
+        if (!bounds) return NO;
+        for (NSDictionary *occlusion in resolved[@"occlusions"])
+            if (CGRectIntersectsRect(ax_rect(bounds),ax_rect(occlusion))) return NO;
+    }
+    return surface_matches(resolved) && surface_member(resolved,elem,op.target.pid);
 }
 
 static NSArray *ax_copy_children_array(AXUIElementRef elem);
@@ -3692,6 +3704,12 @@ static CGImageRef take_capture(NSMutableDictionary *box, BOOL ready) {
 // production validators and both ownership orders using a synthetic bitmap.
 bool cypher_dc_test_offline_contracts(void) {
     @autoreleasepool {
+        if (![decision_signal(@"Enable Notifications") isEqual:@"notifications"] ||
+            ![decision_signal(@"开启通知") isEqual:@"notifications"] ||
+            ![decision_signal(@"位置情報を許可") isEqual:@"location"] ||
+            ![decision_signal(@"Autoriser la caméra") isEqual:@"sensitive"] ||
+            ![decision_signal(@"Standort verwenden") isEqual:@"location"] ||
+            decision_signal(@"Confirm quantity") || decision_signal(@"保存副本")) return false;
         NSArray *visible = @[@{(__bridge id)kCGWindowOwnerPID: @42, (__bridge id)kCGWindowLayer: @0}];
         AXError (^empty)(CFIndex *) = ^AXError(CFIndex *n) { *n = 0; return kAXErrorSuccess; };
         AXError (^minimized)(CFIndex *) = ^AXError(CFIndex *n) { *n = 1; return kAXErrorSuccess; };
@@ -3872,6 +3890,11 @@ CypherDcStatus cypher_dc_capture_screenshot(
                         return CYPHER_DC_ERR_APP_BLOCKED;
                     }
                     targetBounds = targetWin.frame;
+                    if (fabs(targetBounds.origin.x-op.target.origin_x) >= 1 ||
+                        fabs(targetBounds.origin.y-op.target.origin_y) >= 1 ||
+                        fabs(targetBounds.size.width-op.target.width) >= 1 ||
+                        fabs(targetBounds.size.height-op.target.height) >= 1)
+                        return CYPHER_DC_ERR_NOT_FOUND;
                     displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
                     capturedWindowId = target_id;
                     excludedCount = 0;
@@ -4298,8 +4321,19 @@ static BOOL post_bg_mouse_event_raw(
         CFRelease(ev);
         return NO;
     }
-    BOOL posted = cleanup || deliver(^{ CGEventPostToPid(targetPid, ev); });
-    if (cleanup) CGEventPostToPid(targetPid, ev);
+    BOOL posted = NO;
+    if (cleanup) {
+        // An up may bypass cancellation, never PID/CG ownership. Don't
+        // redirect the release to a replacement app or newly focused sheet.
+        NSDictionary *win = window_info(wid);
+        if ([win[@"pid"] intValue] == targetPid && approved_bundle(win[@"bundleId"]) &&
+            (!op.target.epoch || cypher_dc_process_epoch(targetPid) == op.target.epoch)) {
+            CGEventPostToPid(targetPid,ev);
+            posted = YES;
+        }
+    } else {
+        posted = deliver(^{ CGEventPostToPid(targetPid, ev); });
+    }
     CFRelease(ev);
     return posted;
 }
@@ -4391,7 +4425,8 @@ static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElem
         // Detached nonmodal popovers have a separate pixel space. Never
         // attribute one of their controls to the underlying host. The
         // surface resolver has already proved both edges and non-modality.
-        if (surface_id(child,op.target.pid) && surface_id(child,op.target.pid) != op.target.window_id &&
+        CGWindowID childID = surface_id(child,op.target.pid);
+        if (childID && childID != op.target.window_id &&
             [copy_ax_string_attr(as_ax(child),kAXRoleAttribute) isEqual:@"AXPopover"]) {
             NSDictionary *r = copy_ax_bounds(as_ax(child));
             if (!r || (search->click && CGRectContainsPoint(ax_rect(r),*search->click))) return NO;
