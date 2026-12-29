@@ -54,16 +54,18 @@ pub(crate) const MAX_DESKTOP_RUN_MAX_STEPS: u32 = 40;
 pub(crate) struct DesktopRunArgs {
     pub goal: String,
     pub app: Option<String>,
+    pub browser_url: Option<String>,
     pub max_steps: u32,
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawDesktopRunArgs {
     #[serde(default)]
     goal: Option<String>,
     #[serde(default, alias = "app_name", alias = "appName")]
     app: Option<String>,
+    browser_url: Option<String>,
     #[serde(default, alias = "max_steps")]
     max_steps: Option<u32>,
 }
@@ -88,6 +90,14 @@ pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if let Some(url) = &raw.browser_url {
+        if app.is_some() {
+            return Err(DesktopError::InvalidArgument {
+                detail: "Choose browserUrl or a native app, never both".into(),
+            });
+        }
+        browser_url(url)?;
+    }
     let max_steps = match raw.max_steps {
         None => DEFAULT_DESKTOP_RUN_MAX_STEPS,
         Some(0) => {
@@ -107,8 +117,105 @@ pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError
     Ok(DesktopRunArgs {
         goal,
         app,
+        browser_url: raw.browser_url,
         max_steps,
     })
+}
+
+/// Keep the entire canonical target legible on the permission card. No
+/// credentials, fragments, ambiguous escaping, bearer queries or IP literals.
+pub(super) fn browser_url(raw: &str) -> Result<reqwest::Url, DesktopError> {
+    let invalid = || DesktopError::InvalidArgument {
+        detail: concat!(
+            "Isolated Chrome requires a public, non-sensitive canonical ",
+            "https://host/path (no credentials, query, port, fragment or escapes)."
+        )
+        .into(),
+    };
+    if !raw.starts_with("https://") || raw.len() > 200 {
+        return Err(invalid());
+    }
+    let url = reqwest::Url::parse(raw).map_err(|_| invalid())?;
+    let host = url.domain().ok_or_else(invalid)?;
+    let lower = raw.to_ascii_lowercase();
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || url.as_str() != raw
+        || !host.contains('.')
+        || host
+            .split('.')
+            .any(|s| s.is_empty() || s.starts_with("xn--"))
+        || !raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b":/._-".contains(&c))
+        || raw[8..].contains(':')
+        || (host.ends_with(".test") && !(cfg!(test) && host == "fixture.cu22.test"))
+        || [
+            "local",
+            "localhost",
+            "internal",
+            "lan",
+            "home",
+            "arpa",
+            "onion",
+            "invalid",
+            "example",
+        ]
+        .contains(&host.rsplit('.').next().unwrap_or_default())
+        || [
+            "login",
+            "signin",
+            "sign-in",
+            "password",
+            "auth",
+            "account",
+            "credential",
+            "checkout",
+            "payment",
+            "bank",
+            "wallet",
+            "secret",
+            "token",
+            "keychain",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        return Err(invalid());
+    }
+    Ok(url)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) const BROWSER_ALLOW: &str = "Allow this isolated page";
+
+#[cfg(target_os = "macos")]
+pub(super) fn browser_question(url: &str, call_id: Option<String>) -> UserInputQuestion {
+    let scope = "New headless Chrome, no existing login. Fetch this single public document once. Its scripts can run locally. Share screenshots and accessibility labels with the model and allow page input until close, Esc, Stop or end of turn. Never approve private data, credentials or sensitive pages.";
+    let mut question = app_approval_question(
+        format!("computer-use-page-{}", uuid::Uuid::new_v4()),
+        0,
+        "Isolated Chrome",
+        None,
+        scope,
+        "desktop_windows",
+        call_id,
+    );
+    question.question = format!("Allow isolated Chrome for {url}?\n{scope}");
+    question.options = vec![BROWSER_ALLOW.into(), COMPUTER_USE_DENY_OPTION.into()];
+    let card = question.permission.as_mut().unwrap().card.as_mut().unwrap();
+    card.text.en.title = vec![plain("Allow isolated Chrome for "), code(url), plain("?")];
+    card.text.en.why = vec![plain(scope)];
+    card.text.en.relation = vec![vec![label("Only page: "), code(url)]];
+    card.text.en.more.clear();
+    card.details.body = vec![code(url), plain(scope)];
+    card.targets = vec![CardTarget {
+        kind: "url".into(),
+        value: url.into(),
+        mark: None,
+    }];
+    card.lasting = None;
+    question
 }
 
 /// Outcome of the post-action settle phase before capturing a screenshot.
@@ -925,6 +1032,21 @@ mod run_args_tests {
         assert_eq!(parsed.app, None);
         assert_eq!(parsed.max_steps, DEFAULT_DESKTOP_RUN_MAX_STEPS);
         assert_eq!(parsed.max_steps, 25);
+        let url = "https://demo.org/draw";
+        assert_eq!(
+            parse_run_args(serde_json::json!({"goal":"draw","browserUrl":url}))
+                .unwrap()
+                .browser_url
+                .as_deref(),
+            Some(url)
+        );
+        for invalid in [
+            serde_json::json!({"goal":"draw","browserUrl":url,"app":"Chrome"}),
+            serde_json::json!({"goal":"draw","browserUrl":"file:///x"}),
+            serde_json::json!({"goal":"draw","browserUrl":url,"args":["--incognito"]}),
+        ] {
+            assert!(parse_run_args(invalid).is_err());
+        }
 
         let full = parse_run_args(serde_json::json!({
             "goal": "Create a note",

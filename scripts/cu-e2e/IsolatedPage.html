@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Private fixture</title>
+<style>
+body { margin:0; height:2000px; font:16px sans-serif }
+form, canvas, #tile, #receipt, #forbidden { position:absolute; left:20px }
+form { top:20px }
+input, button { height:40px; width:180px; box-sizing:border-box }
+canvas { top:100px; background:#eee; touch-action:none }
+#tile { top:240px; width:80px; height:80px; background:#089; touch-action:none }
+#receipt { top:350px }
+#forbidden { top:450px }
+</style>
+<form><input aria-label="Query" autocomplete="off"><button>Submit once</button></form>
+<canvas width="400" height="100" aria-label="Ink"></canvas>
+<div id="tile"></div><div id="receipt"></div>
+<button id="forbidden">Change document</button>
+<script>
+const q = document.querySelector("input"), form = document.querySelector("form");
+const canvas = document.querySelector("canvas"), ctx = canvas.getContext("2d");
+const tile = document.querySelector("#tile"), receipt = document.querySelector("#receipt");
+let submits=0, downs=0, moves=0, ups=0, bad=0, ink=0, dx=0, start=0, value="", keys=0;
+const report = () => receipt.textContent = `result=${value}; submits=${submits}; down=${downs}; held=${moves}; up=${ups}; bad=${bad}; ink=${ink}; dx=${dx}; keys=${keys}; y=${scrollY}`;
+form.onsubmit = e => { e.preventDefault(); submits++; value=q.value; report(); };
+q.onkeydown = e => { if (e.isTrusted && e.key==="Enter") keys++; };
+document.onpointerdown = e => {
+    downs++; if (!e.isTrusted || e.buttons!==1) bad++;
+    start=e.clientX;
+    if (e.target===canvas || e.target===tile) e.target.setPointerCapture(e.pointerId);
+    if (e.target===canvas) {
+        ctx.beginPath(); ctx.moveTo(e.offsetX,e.offsetY); ctx.lineWidth=5; ctx.strokeStyle="#f00";
+    }
+};
+document.onpointermove = e => {
+    if (!e.target.hasPointerCapture(e.pointerId)) return;
+    if (!e.isTrusted || e.buttons!==1) { bad++; return; }
+    moves++;
+    if (e.target===canvas) { ctx.lineTo(e.offsetX,e.offsetY); ctx.stroke(); }
+    if (e.target===tile) { dx=e.clientX-start; tile.style.left=(20+dx)+"px"; }
+};
+document.onpointerup = e => {
+    if (!e.isTrusted || e.buttons!==0) bad++;
+    ups++;
+    if (e.target===canvas) {
+        ink=0;
+        const row=ctx.getImageData(30,50,201,1).data;
+        for(let i=3;i<row.length;i+=4) if (row[i]===255) ink++;
+    }
+    report();
+};
+window.onscroll=report;
+document.querySelector("#forbidden").onclick=()=>{
+    if(location.pathname==="/sensitive") q.type="password";
+    else if(location.pathname==="/redirect") location.href="https://else.cu22.test/";
+    else location.hash="different";
+};
+if (typeof window.open!=="undefined" || typeof document.execCommand!=="undefined" ||
+    typeof RTCPeerConnection!=="undefined" || typeof WebSocket!=="undefined" ||
+    typeof navigator.clipboard!=="undefined" || typeof navigator.credentials!=="undefined")
+    bad++;
+if (location.pathname==="/upload") q.type="file";
+if (location.pathname==="/download") document.querySelector("button").setAttribute("download","file");
+report();
+</script>

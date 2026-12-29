@@ -45,6 +45,9 @@ use super::tools::{
     parse_inspect_ui_args, parse_run_args, parse_screenshot_args, parse_windows_args,
 };
 
+#[cfg(target_os = "macos")]
+mod browser;
+
 /// Default inactivity window before an idle desktop control lock is released.
 pub const DEFAULT_DESKTOP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -244,6 +247,8 @@ struct ActiveDesktopLock {
     stream_active: bool,
     ui_refs: UiRefTable,
     bound: Option<WindowInfo>,
+    #[cfg(target_os = "macos")]
+    browser: Option<browser::Browser>,
     // A dispatch without editor proof or a one-shot press needs a new
     // observation, not another input. Rebinding alone cannot satisfy it.
     awaiting_observation: Option<(u32, u32)>,
@@ -953,6 +958,8 @@ impl DesktopController {
                     stream_active: false,
                     ui_refs: UiRefTable::new(),
                     bound: None,
+                    #[cfg(target_os = "macos")]
+                    browser: None,
                     awaiting_observation: None,
                     serial: Arc::new(tokio::sync::Mutex::new(())),
                     last_screenshot: None,
@@ -1104,14 +1111,28 @@ impl DesktopController {
         if tool == cypher_proto::DESKTOP_RUN_TOOL {
             let parsed = parse_run_args(args)
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+            if parsed.browser_url.is_some() && self.inner.is_read_only_session(chat_id) {
+                return Err(DesktopToolError::ToolFailed(
+                    "Isolated Chrome blocked in read-only mode.".into(),
+                ));
+            }
             return self
                 .run_delegated(chat_id, parsed, tool_call_id, grant)
                 .await;
         }
 
+        // A browser request must never fall through to a real window,
+        // display capture or native input, even after teardown.
+        let browser_request = args.get("target").is_some()
+            || args.get("url").is_some()
+            || args.get("browserUrl").is_some()
+            || args["action"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("_browser"));
         // Reject write requests before allocating the lock, HUD or Esc listener.
         if self.inner.is_read_only_session(chat_id)
-            && (tool == "desktop_act"
+            && (browser_request
+                || tool == "desktop_act"
                 || (tool == "desktop_windows"
                     && !matches!(parse_windows_args(args.clone()), Ok(WindowsAction::List))))
         {
@@ -1133,15 +1154,18 @@ impl DesktopController {
         {
             return Err(DesktopToolError::ToolFailed(err.to_string()));
         }
-        let actionable = act.as_ref().is_some_and(|parsed| match parsed {
-            Err(_) => true,
-            Ok(p) => p.actions.iter().any(|action| {
-                !matches!(
-                    action,
-                    DesktopAction::Wait { .. } | DesktopAction::MoveMouse { .. }
-                )
-            }),
-        });
+        let actionable = (browser_request
+            && args["action"] != "observe_browser"
+            && args["action"] != "close_browser")
+            || act.as_ref().is_some_and(|parsed| match parsed {
+                Err(_) => true,
+                Ok(p) => p.actions.iter().any(|action| {
+                    !matches!(
+                        action,
+                        DesktopAction::Wait { .. } | DesktopAction::MoveMouse { .. }
+                    )
+                }),
+            });
         // Serialize only primitives: delegated runs call these re-entrantly.
         let guard = self.acquire_guard(chat_id)?;
         let serial = lock(&self.inner.lock_state)
@@ -1173,6 +1197,26 @@ impl DesktopController {
             None
         };
         let is_read_only = self.inner.is_read_only_session(chat_id);
+
+        if let Some(tracker) = &tracker {
+            let st = lock(tracker);
+            if st.browser_url.is_some() != browser_request
+                || (args["action"] == "open_browser" && args["url"].as_str() != st.browser_url.as_deref())
+            {
+                return Err(DesktopToolError::ToolFailed(
+                    "Desktop run target mismatch. Only the selected browserUrl or native mode is authorized.".into()));
+            }
+        }
+        if browser_request {
+            #[cfg(target_os = "macos")]
+            return self.run_browser(&guard, tool, args, tool_call_id, grant).await;
+            #[cfg(not(target_os = "macos"))]
+            return Err(DesktopToolError::Ineligible("Isolated Chrome requires macOS.".into()));
+        }
+        #[cfg(target_os = "macos")]
+        if lock(&self.inner.lock_state).as_ref().is_some_and(|s| s.browser.is_some()) {
+            return Err(DesktopToolError::ToolFailed("Isolated Chrome is active. Use target=isolated_browser or observe_browser; no native access until close_browser.".into()));
+        }
 
         match tool {
             "desktop_windows" => {
@@ -3662,6 +3706,8 @@ fn teardown_lock(mut active: ActiveDesktopLock, reason: ReleaseReason, from_esca
     );
     active.cancel.cancel(reason.message());
     active.async_cancel.cancel();
+    #[cfg(target_os = "macos")]
+    drop(active.browser.take());
     if let Some(task) = active.idle_task.take() {
         task.abort();
     }

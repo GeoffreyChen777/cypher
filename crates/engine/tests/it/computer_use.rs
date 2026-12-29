@@ -1929,6 +1929,16 @@ async fn read_only_session_allows_observe_tools_and_blocks_act_and_focus() {
     )
     .await;
     let approver = spawn_auto_approver(Arc::clone(&core), "chat-ro", COMPUTER_USE_APPROVE_OPTION);
+    let browser = call_desktop_tool(
+        &agent,
+        "chat-ro",
+        "desktop_windows",
+        json!({"action":"open_browser","url":"https://fixture.cu22.test/"}),
+    )
+    .await
+    .unwrap();
+    assert!(browser.is_error && browser.text.contains("read-only"));
+    assert!(core.desktop.active_lock_holder().is_none());
 
     // Mutating desktop_act is blocked BEFORE even acquiring the lock!
     let act_blocked = call_desktop_tool(
