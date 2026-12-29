@@ -105,7 +105,11 @@ impl DesktopController {
                 ) {
                     continue;
                 }
-                if continuing
+                if (continuing
+                    && matches!(
+                        action,
+                        DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }
+                    ))
                     || cypher_desktop_control::is_chromium_family_bundle_id(
                         win.bundle_id.as_deref(),
                     )
@@ -197,7 +201,13 @@ impl DesktopController {
         let result = tokio::task::spawn_blocking(move || {
             let _worker = worker;
             let inner = &controller.inner;
+            let started = std::time::Instant::now();
             let authorized = || {
+                if started.elapsed() >= Duration::from_secs(8)
+                    || frame.observed.elapsed() >= Duration::from_secs(45)
+                {
+                    return false;
+                }
                 let principal = match &grant {
                     Some(token) => controller
                         .verify_rpc(&chat, "desktop_act", token)
@@ -238,7 +248,7 @@ impl DesktopController {
             })
         })
         .await;
-        guard.update_hud("System input stopped", None);
+        guard.update_hud("System input ended", None);
         let result = {
             let mut slot = lock(&self.inner.lock_state);
             let s = slot

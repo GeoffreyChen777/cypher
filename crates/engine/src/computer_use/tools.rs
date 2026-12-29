@@ -746,7 +746,12 @@ impl RawDesktopAction {
             },
             Self::TypeText { text, paste } => DesktopAction::TypeText { text, paste },
             Self::Hotkey { spec, modifiers } => DesktopAction::Hotkey {
-                spec: parse_hotkey_spec(spec, modifiers)?,
+                spec: parse_hotkey_spec(spec, modifiers).map_err(|_| {
+                    DesktopError::InvalidArgument {
+                        detail: "Invalid hotkey. No key sent; use a supported chord or stop."
+                            .into(),
+                    }
+                })?,
             },
             Self::Wait { duration_ms } => DesktopAction::Wait { duration_ms },
         })

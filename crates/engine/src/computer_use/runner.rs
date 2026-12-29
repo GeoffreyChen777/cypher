@@ -185,6 +185,13 @@ struct Refusal {
 const REPEATED_REFUSAL_LIMIT: u8 = 3;
 
 fn refusal_code(error: &str) -> &'static str {
+    // A re-localization carries a fresh screenshot handle each time. Do
+    // not let varying observation text bypass the repeated refusal bound.
+    if error.starts_with('{')
+        && serde_json::from_str::<Value>(error).is_ok_and(|v| v["status"] == "not_sent_reobserve")
+    {
+        return "system.reobserve";
+    }
     let detail = error.strip_prefix("invalid argument: ").unwrap_or(error);
     let tag = detail
         .strip_prefix('[')

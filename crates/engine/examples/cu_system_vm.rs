@@ -40,6 +40,12 @@ mod vm {
         fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
     }
 
+    fn notice(message: &str) {
+        let mut terminal = std::io::stdout().lock();
+        writeln!(terminal, "{message}").expect("interactive terminal closed");
+        terminal.flush().expect("cannot display confirmation");
+    }
+
     pub fn run() {
         assert_eq!(
             std::env::args().nth(1).as_deref(),
@@ -50,9 +56,9 @@ mod vm {
             Ok("disposable-no-user-apps")
         );
         assert!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
-        writeln!(std::io::stderr(),
-            "REAL GLOBAL INPUT. Confirm this is a dedicated disposable GUI login or VM, NOT a daily desktop. Type ISOLATED-GUI-ONLY to continue."
-        ).unwrap();
+        notice(
+            "REAL GLOBAL INPUT. Confirm this is a dedicated disposable GUI login or VM, NOT a daily desktop. Type ISOLATED-GUI-ONLY to continue.",
+        );
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).unwrap();
         assert_eq!(line.trim(), "ISOLATED-GUI-ONLY");
@@ -339,9 +345,9 @@ mod vm {
         assert_eq!(dom["result"], text);
         assert_eq!(cover.state().unwrap()["events"], 0);
         assert_eq!(n.load(Ordering::SeqCst), 1);
-        writeln!(std::io::stdout(),
-            "PASS receipt: ordinary click, exact text, one submit, continuous ink, held moves and tile displacement"
-        ).unwrap();
+        notice(
+            "PASS receipt: ordinary click, exact text, one submit, continuous ink, held moves and tile displacement",
+        );
 
         let action = f.drag(PAD, 380., 220., 3000);
         let args = json!({"action":action,"expectedGeneration":f.generation});
@@ -361,10 +367,6 @@ mod vm {
         );
         assert_eq!(cover.state().unwrap()["events"], 0);
         d.shutdown();
-        writeln!(
-            std::io::stdout(),
-            "PASS interruption: one release, no residual session hold, no decoy input"
-        )
-        .unwrap();
+        notice("PASS interruption: one release, no residual session hold, no decoy input");
     }
 }

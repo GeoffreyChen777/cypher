@@ -443,7 +443,76 @@ async fn real_agent_rpc_principal_app_card_and_native_event_sink() {
             "desktop_screenshot",
             json!({"windowId":WIN_SAFARI})
         ),
-        answer_next_approval(&core, chat, &mut sub, CU_SYSTEM_ACK)
+        async {
+            use cypher_doc::{SessionCommandEntry, SessionCommandPayload, SessionCommandStatus};
+            let (request_id, question) = loop {
+                let event = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let AgentEvent::InputRequested {
+                    request_id,
+                    questions,
+                } = event.event
+                {
+                    break (request_id, questions.into_iter().next().unwrap());
+                }
+            };
+            let handle = core.doc_host.open(chat).unwrap();
+            for (id, remote, author) in [
+                ("remote", true, None),
+                ("routine", false, Some("routine")),
+                ("person", false, None),
+            ] {
+                let now = chrono::Utc::now().timestamp_millis();
+                handle
+                    .doc()
+                    .queue_command(&SessionCommandEntry {
+                        id: id.into(),
+                        payload: SessionCommandPayload::RespondInput {
+                            request_id: request_id.clone(),
+                            answers: vec![UserInputAnswer {
+                                question_id: question.id.clone(),
+                                labels: vec![CU_SYSTEM_ACK.into()],
+                            }],
+                        },
+                        issued_by: if remote {
+                            "remote-phone".into()
+                        } else {
+                            core.device_id.clone()
+                        },
+                        issued_at: now,
+                        based_on: None,
+                        expires_at: None,
+                        status: SessionCommandStatus::Pending,
+                        resolution: None,
+                        sent_at: Some(now),
+                        dismissed: false,
+                        author: author.map(str::to_owned),
+                        forwarded_from: None,
+                    })
+                    .unwrap();
+                core.doc_host.drain_commands(&handle).await;
+                let status = handle
+                    .doc()
+                    .read_commands()
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.id == id)
+                    .unwrap()
+                    .status;
+                assert_eq!(
+                    status,
+                    if remote || author.is_some() {
+                        SessionCommandStatus::Rejected
+                    } else {
+                        SessionCommandStatus::Applied
+                    }
+                );
+                assert!(m.sink.lock().unwrap().events.is_empty());
+            }
+            question
+        }
     );
     assert_eq!(q.options.last().unwrap(), CU_SYSTEM_OPTION);
     let g = serde_json::from_str::<Value>(&reply.unwrap().text).unwrap()["visualGeneration"]

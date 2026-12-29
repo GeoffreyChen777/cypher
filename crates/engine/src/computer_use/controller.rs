@@ -1744,8 +1744,10 @@ impl DesktopController {
             guard.update_hud("Opened application", Some(win.app_name.clone()));
         }
 
-        let should_observe =
-            observe.unwrap_or_else(|| self.inner.has_active_subrun(guard.chat_id()));
+        let should_observe = observe.unwrap_or_else(|| {
+            self.inner.has_active_subrun(guard.chat_id())
+                || matches!(scope, AppScope::System(_)) && !prohibit_activation
+        });
         let obs = if should_observe && let Some(ref win) = matched_window {
             let remaining = wait_ms.saturating_sub(elapsed_ms(settle_start));
             if remaining > 0 {
@@ -2385,7 +2387,12 @@ impl DesktopController {
             }
             if parsed.automatic
                 && let Some(epoch) = self.inner.system_epoch(guard.chat_id(), win)
-                && self.plan_visual(guard, win, &actions).await?
+                && self
+                    .plan_visual(guard, win, &actions)
+                    .await
+                    .inspect_err(|_| {
+                        self.inner.clear_screenshot(guard);
+                    })?
             {
                 if actions.len() != 1
                     || parsed.coordinate_space == CoordinateSpaceMode::Screen
@@ -3869,6 +3876,9 @@ impl DesktopInner {
                 self.retiring
                     .store(true, std::sync::atomic::Ordering::Release);
                 if let Some(active) = slot.as_ref() {
+                    if active.yielded {
+                        lock(&self.approvals).remove(&active.chat_id);
+                    }
                     active.cancel.cancel(reason.message());
                     active.async_cancel.cancel();
                 }
@@ -3900,10 +3910,12 @@ impl DesktopInner {
                     .store(true, std::sync::atomic::Ordering::Release);
                 active.cancel.cancel(reason.message());
                 active.async_cancel.cancel();
-                if !matches!(
-                    reason,
-                    ReleaseReason::IdleTimeout | ReleaseReason::TurnCompleted
-                ) {
+                if active.yielded
+                    || !matches!(
+                        reason,
+                        ReleaseReason::IdleTimeout | ReleaseReason::TurnCompleted
+                    )
+                {
                     lock(&self.approvals).remove(&active.chat_id);
                 }
                 slot.take()

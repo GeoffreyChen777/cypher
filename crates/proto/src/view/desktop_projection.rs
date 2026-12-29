@@ -235,6 +235,23 @@ mod tests {
         assert!(desktop_safe_progress("Step 1/25 · Isolated Chrome").is_some());
     }
     #[test]
+    fn desktop_system_input_does_not_persist_the_observation_or_ticket() {
+        let out = desktop_safe_output(&json!({
+            "deliveryRoute":"system_input","status":"dispatched_unverified","effectVerified":false,
+            "guidance":"private", "outline":"private", "visualGeneration":123,
+            "completed":[{"actionKind":"click","deliveryRoute":"system_input","point":"private"}]
+        }));
+        assert_eq!(out["deliveryRoute"], "system_input");
+        assert_eq!(out["completed"][0]["deliveryRoute"], "system_input");
+        assert_eq!(out["effectVerified"], false);
+        assert!(!out.to_string().contains("private"));
+        assert!(out.get("visualGeneration").is_none());
+        assert_eq!(
+            desktop_safe_output(&json!({"status":"not_sent_reobserve"})),
+            json!({"status":"not_sent_reobserve"})
+        );
+    }
+    #[test]
     fn desktop_route_is_allowlisted_without_receipt_or_error_text() {
         let value = json!({"status":"dispatched_unverified","effectVerified":false,
             "deliveryRoute":"mixed","guidance":"secret","completed":[
