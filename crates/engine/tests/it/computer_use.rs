@@ -40,6 +40,8 @@ const DEV_CYPHER_PID: u32 = 5003;
 const ONEPASS_PID: u32 = 6001;
 const EXTRA_BLOCKED_PID: u32 = 6002;
 
+#[path = "computer_use_surface.rs"]
+mod surfaces;
 #[path = "computer_use_visual.rs"]
 mod visual;
 
@@ -6214,6 +6216,23 @@ async fn exercise_run_cap(rejections: Option<usize>) {
         assert_eq!(body["refusal"]["count"], attempts.min(3));
         assert_eq!(body["refusal"]["repeated"], attempts >= 3);
         assert!(!reply.text.contains("PRIVATE_PROBE"));
+        for _ in 0..2 {
+            let retry = call_desktop_tool(
+                &agent,
+                chat_id,
+                "desktop_run",
+                json!({"goal":"Inspect windows repeatedly","maxSteps":20}),
+            )
+            .await
+            .unwrap();
+            let halted: Value = serde_json::from_str(&retry.text).unwrap();
+            assert!(retry.is_error);
+            assert_eq!(halted["steps"], 0);
+            assert_eq!(halted["dispatch"], "not_sent");
+            assert_eq!(halted["refusal"]["code"], "window.unbound");
+            assert_eq!(halted["refusal"]["repeated"], true);
+        }
+        assert_eq!(recorded_errs.len(), step_errors.lock().unwrap().len());
     } else {
         assert_eq!(body["steps"], 2);
         assert_eq!(body["maxSteps"], 2);
