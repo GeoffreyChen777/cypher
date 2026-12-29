@@ -536,6 +536,9 @@ pub mod methods {
     pub const OPEN_COMPUTER_USE_SYSTEM_SETTINGS: &str = "OpenComputerUseSystemSettings";
     /// Immediately abort and release active desktop control (`{chatId?}` → `StopDesktopControlReply`).
     pub const STOP_DESKTOP_CONTROL: &str = "StopDesktopControl";
+    /// Bring the occluded target app of an active Computer Use pause card to front for the local user
+    /// without dismissing or resolving the pause wait (`{chatId, requestId}` → `PresentDesktopPauseWindowReply`).
+    pub const PRESENT_DESKTOP_PAUSE_WINDOW: &str = "PresentDesktopPauseWindow";
 
     /// How one method is answered and routed. The engine derives its routing
     /// predicates from [`SPECS`], so adding a method means adding its constant
@@ -958,6 +961,7 @@ pub mod methods {
         MethodSpec::unary(GET_COMPUTER_USE_STATUS).local(),
         MethodSpec::unary(OPEN_COMPUTER_USE_SYSTEM_SETTINGS).local(),
         MethodSpec::unary(STOP_DESKTOP_CONTROL).local(),
+        MethodSpec::unary(PRESENT_DESKTOP_PAUSE_WINDOW).local(),
     ];
 
     /// Methods that carry no chat content: device-local files, terminals and
@@ -1109,6 +1113,7 @@ pub mod methods {
         GET_COMPUTER_USE_STATUS,
         OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
         STOP_DESKTOP_CONTROL,
+        PRESENT_DESKTOP_PAUSE_WINDOW,
     ];
 
     /// The spec for `name`, or `None` for an unknown method.
@@ -1672,6 +1677,7 @@ mod tests {
             methods::GET_COMPUTER_USE_STATUS,
             methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
             methods::STOP_DESKTOP_CONTROL,
+            methods::PRESENT_DESKTOP_PAUSE_WINDOW,
         ] {
             let spec = methods::spec(method).unwrap();
             assert!(spec.local && !spec.forwardable && !spec.stream && !spec.chat_content);
@@ -1733,6 +1739,14 @@ mod tests {
                                 .map(str::to_owned),
                         })
                     }
+                    methods::PRESENT_DESKTOP_PAUSE_WINDOW => {
+                        let chat_id = params.get("chatId").and_then(serde_json::Value::as_str);
+                        let request_id = params.get("requestId").and_then(serde_json::Value::as_str);
+                        assert!(chat_id.is_some() && request_id.is_some());
+                        RpcReply::value(&cypher_proto::PresentDesktopPauseWindowReply {
+                            presented: true,
+                        })
+                    }
                     other => Err(RpcError::UnknownMethod(other.into())),
                 }
             }
@@ -1766,5 +1780,10 @@ mod tests {
         let stopped = client.stop_desktop_control(Some("chat-1")).await.unwrap();
         assert!(stopped.stopped);
         assert_eq!(stopped.released_chat_id.as_deref(), Some("chat-1"));
+        let presented = client
+            .present_desktop_pause_window("chat-1", "computer-use-resume-1")
+            .await
+            .unwrap();
+        assert!(presented.presented);
     }
 }

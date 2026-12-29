@@ -1,7 +1,10 @@
-//! Computer Use v1 RPC handlers (`DesktopTool`, settings, status, System Settings deep-link,
-//! and `StopDesktopControl`).
+//! Computer Use RPC handlers (`DesktopTool`, settings, status, System Settings deep-link,
+//! `StopDesktopControl`, and `PresentDesktopPauseWindow`).
 
-use cypher_proto::{ComputerUseSettings, ComputerUseSystemSettingsPane, DesktopToolReply};
+use cypher_proto::{
+    ComputerUseSettings, ComputerUseSystemSettingsPane, DesktopToolReply,
+    PresentDesktopPauseWindowReply,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -33,6 +36,13 @@ struct OpenSystemSettingsParams {
 struct StopDesktopControlParams {
     #[serde(default)]
     chat_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PresentDesktopPauseWindowParams {
+    chat_id: String,
+    request_id: String,
 }
 
 /// Agent-facing `DesktopTool` RPC (`{ chatId, tool, args?, toolCallId? }` → `{ text, images?, isError? }`).
@@ -108,4 +118,24 @@ pub(super) fn stop_desktop_control(rpc: &EngineRpc, params: Value) -> Result<Rpc
     };
     let reply = rpc.desktop()?.stop_desktop_control(p.chat_id.as_deref());
     RpcReply::value(&reply)
+}
+
+pub(super) fn present_desktop_pause_window(
+    rpc: &EngineRpc,
+    params: Value,
+) -> Result<RpcReply, RpcError> {
+    let body = strip_target(params);
+    let p: PresentDesktopPauseWindowParams = parse_params(body)?;
+    if p.chat_id.trim().is_empty()
+        || p.chat_id.chars().count() > 256
+        || !p.request_id.starts_with(cypher_proto::CU_RESUME_PREFIX)
+        || p.request_id.chars().count() > 256
+    {
+        return Err(RpcError::BadParams("invalid chatId or requestId".into()));
+    }
+    let presented = rpc
+        .desktop()?
+        .present_paused_window(&p.chat_id, &p.request_id)
+        .map_err(failed)?;
+    RpcReply::value(&PresentDesktopPauseWindowReply { presented })
 }

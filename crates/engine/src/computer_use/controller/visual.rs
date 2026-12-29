@@ -1,7 +1,19 @@
-//! A visual ticket belongs to a single approved window observation, never to
-//! a display, preview handle, AX ref, browser generation or caller-supplied PID.
+//! Visual frame capture and Tier 3 foreground system mouse/keyboard driver glue.
+//!
+//! A `VisualFrame` belongs to a single approved window observation, never to
+//! a display, preview handle, AX ref, browser generation, or caller-supplied PID.
 use super::*;
 use cypher_desktop_control::system::{SystemInput, SystemResult, VisualFrame};
+
+pub(super) fn clone_visual_frame(frame: &VisualFrame) -> VisualFrame {
+    VisualFrame {
+        generation: frame.generation,
+        observed: frame.observed,
+        environment: frame.environment,
+        request: frame.request.clone(),
+        image: frame.image.clone(),
+    }
+}
 
 pub(super) fn capture(
     backend: &dyn DesktopBackend,
@@ -29,29 +41,37 @@ pub(super) fn capture(
         backend.capture_screenshot(&request, policy)
     })?;
     unchanged()?;
+    let after = target.and_then(|w| backend.system_environment(w));
     let frame = before
-        .filter(|e| {
-            Some(e.process) == epoch && target.and_then(|w| backend.system_environment(w)) == before
+        .filter(|b| {
+            Some(b.process) == epoch
+                && after.is_some_and(|a| a.process == b.process && a.layout == b.layout)
         })
         .map(|environment| VisualFrame {
             // JS-safe and disjoint from the isolated browser namespace.
             generation: (1 << 51) | (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 51) - 1)),
             observed,
-            environment,
+            environment: after.unwrap_or(environment),
             request,
             image: image.clone(),
         });
     Ok((image, frame))
 }
 
-fn fresh_required() -> DesktopToolError {
-    DesktopToolError::ToolFailed("[system.not-sent] No input sent. Capture this window (not display) without cursor, locate the target again and pass its visualGeneration as expectedGeneration. If unavailable, stop.".into())
+/// Outcome of a single Tier 3 system-input dispatch attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tier3Outcome {
+    /// Action events dispatched cleanly to the bound window.
+    Dispatched,
+    /// Bound window geometry moved/resized on activation; zero action events sent.
+    Reobserve,
+    /// User is actively using mouse/keyboard; recoverable without poisoning session state.
+    UserActive,
 }
 
 impl DesktopController {
-    /// An input can legitimately open/close a sheet. Carry the original
-    /// physical-activity fence across that transition, but never refresh it
-    /// from a new screenshot or silently acquire a sibling app/window.
+    /// Carry system-target tracking across legitimate sheet/dialog transitions without
+    /// poisoning the session when user activity occurred between tool calls.
     pub(super) async fn transition_system_target(
         &self,
         guard: &DesktopGuard,
@@ -62,7 +82,7 @@ impl DesktopController {
             .as_ref()
             .filter(|s| s.lock_id == guard.lock_id)
             .and_then(|s| s.system_target.clone());
-        let Some((old, activity)) = prior else {
+        let Some((old, _activity)) = prior else {
             return Ok(());
         };
         if !same_window(&old, previous) {
@@ -79,166 +99,124 @@ impl DesktopController {
             .as_mut()
             .filter(|s| s.lock_id == guard.lock_id)
             .ok_or_else(unauthorized)?;
-        if !active.yielded
-            && actual.is_some_and(|e| {
-                e.activity == activity
-                    && e.front == selected.pid
-                    && e.focused_window == selected.window_id
-                    && Some(e.process) == selected.surface.as_ref().map(|s| s.epoch)
-            })
-        {
-            active.system_target = Some((selected.clone(), activity));
-            return Ok(());
+        if active.yielded {
+            return Err(DesktopToolError::ToolFailed(
+                "[system.yielded] Previous system input was interrupted by user activity. Observe and start a fresh step.".into(),
+            ));
         }
-        active.yielded = true;
-        Err(DesktopToolError::ToolFailed("[system.yielded] User activity or focus changed during surface transition. No further input; stop.".into()))
-    }
-
-    /// Do not turn a later screenshot into permission to take control back
-    /// from a user who intervened between tools. This includes explicit focus.
-    pub(super) async fn check_handoff(&self, guard: &DesktopGuard) -> Result<(), DesktopToolError> {
-        let yielded = || {
-            DesktopToolError::ToolFailed(
-            "[system.yielded] User activity or focus changed. No further input; stop and ask the user.".into())
-        };
-        let target = {
-            let slot = lock(&self.inner.lock_state);
-            let s = slot
-                .as_ref()
-                .filter(|s| s.lock_id == guard.lock_id && !s.yielded)
-                .ok_or_else(yielded)?;
-            s.system_target.clone()
-        };
-        if let Some((win, activity)) = target {
-            let backend = guard.backend.clone();
-            let epoch = self.inner.system_epoch(guard.chat_id(), &win);
-            let ok = tokio::task::spawn_blocking(move || {
-                backend.system_environment(&win).is_some_and(|env| {
-                    env.activity == activity
-                        && env.front == win.pid
-                        && env.focused_window == win.window_id
-                        && Some(env.process) == epoch
-                })
-            })
-            .await
-            .unwrap_or(false);
-            if !ok {
-                if let Some(s) = lock(&self.inner.lock_state)
-                    .as_mut()
-                    .filter(|s| s.lock_id == guard.lock_id)
-                {
-                    s.yielded = true;
-                }
-                return Err(yielded());
-            }
+        if let Some(env) = actual {
+            active.system_target = Some((selected.clone(), env.activity));
+        } else {
+            active.system_target = None;
         }
         Ok(())
     }
 
-    pub(super) async fn plan_visual(
-        &self,
-        guard: &DesktopGuard,
-        win: &WindowInfo,
-        actions: &[DesktopAction],
-    ) -> Result<bool, DesktopToolError> {
-        let continuing = lock(&self.inner.lock_state)
+    /// Block blind follow-up actions only if a mid-dispatch interruption (`SystemResult::Interrupted`)
+    /// previously yielded this lock. Normal between-turn cursor movement is handled recoverably
+    /// by `system.rs`'s pre-dispatch idle wait (`UserActive`).
+    pub(super) async fn check_handoff(&self, guard: &DesktopGuard) -> Result<(), DesktopToolError> {
+        let yielded = lock(&self.inner.lock_state)
             .as_ref()
-            .and_then(|s| s.system_target.as_ref())
-            .is_some_and(|(w, _)| same_window(w, win));
-        let backend = guard.backend.clone();
-        let win = win.clone();
-        let policy = guard.policy.clone();
-        let cancel = guard.cancel.clone();
-        let actions = actions.to_vec();
-        tokio::task::spawn_blocking(move || {
-            verify_window(backend.as_ref(), &policy, &win)?;
-            for action in &actions {
-                if matches!(
-                    action,
-                    DesktopAction::AxPress { .. }
-                        | DesktopAction::AxMenu { .. }
-                        | DesktopAction::AxSetValue { .. }
-                        | DesktopAction::Wait { .. }
-                ) {
-                    continue;
-                }
-                if (continuing
-                    && matches!(
-                        action,
-                        DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }
-                    ))
-                    || cypher_desktop_control::is_chromium_family_bundle_id(
-                        win.bundle_id.as_deref(),
-                    )
-                    || backend.needs_system_input(&win, action, &policy, &cancel)?
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        })
-        .await
-        .map_err(|_| failed(stale_window()))?
-        .map_err(failed)
+            .filter(|s| s.lock_id == guard.lock_id)
+            .is_some_and(|s| s.yielded);
+        if yielded {
+            return Err(DesktopToolError::ToolFailed(
+                "[system.yielded] Previous system input was interrupted by user activity. No further input; observe or start a new turn.".into(),
+            ));
+        }
+        Ok(())
     }
 
+    /// Execute one action via Tier 3 foreground activation + system mouse/keyboard input.
+    ///
+    /// Reuses an existing fresh `VisualFrame` for `win` when valid, or captures a fresh
+    /// window frame on demand so multi-action batches and Tier 2 -> Tier 3 escalations
+    /// succeed without forcing extra round trips or generation bitmasks.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn run_visual(
+    pub(super) async fn execute_tier3_action(
         &self,
         guard: &DesktopGuard,
         win: &WindowInfo,
         action: &DesktopAction,
         epoch: u64,
-        generation: Option<u64>,
+        cached_frame: &mut Option<VisualFrame>,
         grant: Option<&str>,
-    ) -> Result<DesktopToolReply, DesktopToolError> {
-        let id = (win.pid, win.window_id);
+    ) -> Result<Tier3Outcome, DesktopToolError> {
         let lock_id = guard.lock_id;
-        let (frame, run, worker) = {
-            let mut slot = lock(&self.inner.lock_state);
+        let run = {
+            let slot = lock(&self.inner.lock_state);
             let s = slot
-                .as_mut()
+                .as_ref()
                 .filter(|s| s.lock_id == lock_id && !s.yielded)
-                .ok_or_else(fresh_required)?;
-            let frame = s
-                .visual
-                .as_ref()
-                .filter(|f| {
-                    Some(f.generation) == generation
-                        && f.environment.process == epoch
-                        && f.image.window_id == Some(win.window_id)
-                        && s.last_screenshot.is_some_and(|shot| {
-                            shot.coordinate_space == f.image.coordinate_space
-                                && shot.window_id == f.image.window_id
-                                && shot.display_id == f.image.display_id
-                        })
-                })
-                .ok_or_else(fresh_required)?;
-            // Once this window has been brought forward there is no second
-            // activation on loss of focus, even with a newer observation.
-            if s.system_target
-                .as_ref()
-                .is_some_and(|(w, _)| (w.pid, w.window_id) == id)
-                && (frame.environment.front, frame.environment.focused_window) != id
-            {
-                s.yielded = true;
-                return Err(DesktopToolError::ToolFailed(
-                    "[system.yielded] Focus changed; no input sent.".into(),
-                ));
-            }
-            let worker = self
-                .inner
-                .input_worker
-                .clone()
-                .try_lock_owned()
-                .map_err(|_| fresh_required())?;
-            let frame = s.visual.take().ok_or_else(fresh_required)?;
-            s.last_screenshot = None;
-            s.image_generation = None;
-            s.awaiting_observation = Some(id);
-            (frame, s.run.clone(), worker)
+                .ok_or_else(|| {
+                    DesktopToolError::ToolFailed(
+                        "[system.yielded] Control was interrupted; observe before acting.".into(),
+                    )
+                })?;
+            s.run.clone()
         };
-        self.inner.clear_refs(guard);
+
+        // Reuse fresh frame if valid for this window and process epoch; otherwise capture one now.
+        let need_fresh_frame = !cached_frame.as_ref().is_some_and(|f| {
+            f.environment.process == epoch
+                && f.image.window_id == Some(win.window_id)
+                && f.image.display_id == win.display_id
+                && !f.request.include_cursor
+                && f.observed.elapsed() < Duration::from_secs(45)
+        });
+        if need_fresh_frame {
+            let backend = guard.backend.clone();
+            let policy = guard.policy.clone();
+            let cancel = guard.cancel.clone();
+            let target = win.clone();
+            let req = ScreenshotRequest {
+                target: ScreenshotTarget::Window {
+                    window_id: win.window_id,
+                },
+                region: None,
+                max_dimension: MAX_SCREENSHOT_DIMENSION,
+                format: ImageFormat::Jpeg {
+                    quality: POST_ACTION_JPEG_QUALITY,
+                },
+                include_cursor: false,
+                include_child_windows: true,
+            };
+            let captured = tokio::task::spawn_blocking(move || {
+                verify_window(backend.as_ref(), &policy, &target)?;
+                capture(
+                    backend.as_ref(),
+                    &policy,
+                    &cancel,
+                    Some(&target),
+                    req,
+                    Some(epoch),
+                )
+            })
+            .await
+            .map_err(|_| failed(stale_window()))?
+            .map_err(failed)?;
+            let (_, frame_opt) = captured;
+            *cached_frame = frame_opt;
+        }
+        let frame = cached_frame.as_ref().map(clone_visual_frame).ok_or_else(|| {
+            DesktopToolError::ToolFailed(
+                "[system.not-sent] Could not obtain a verified window observation for system input."
+                    .into(),
+            )
+        })?;
+
+        let worker = self
+            .inner
+            .input_worker
+            .clone()
+            .try_lock_owned()
+            .map_err(|_| {
+                DesktopToolError::ToolFailed(
+                    "[system.not-sent] Another system input operation is still winding down.".into(),
+                )
+            })?;
+
         let backend = guard.backend.clone();
         let policy = guard.policy.clone();
         let cancel = guard.cancel.clone();
@@ -246,28 +224,20 @@ impl DesktopController {
         let controller = self.clone();
         let expected = win.clone();
         let step = action.clone();
-        let grant = grant.map(str::to_owned);
-        let activity = frame.environment.activity;
+        let grant_owned = grant.map(str::to_owned);
         let input_attempted = guard.input_attempted.clone();
-        let stream = lock(&self.inner.lock_state)
-            .as_ref()
-            .is_some_and(|s| s.lock_id == lock_id && s.stream_active);
-        let baseline = if stream {
-            self.probe_frame_signature(guard).await
-        } else {
-            None
-        };
+
         let result = tokio::task::spawn_blocking(move || {
             let _worker = worker;
             let inner = &controller.inner;
             let started = std::time::Instant::now();
             let authorized = || {
                 if started.elapsed() >= Duration::from_secs(8)
-                    || frame.observed.elapsed() >= Duration::from_secs(45)
+                    || frame.observed.elapsed() >= Duration::from_secs(55)
                 {
                     return false;
                 }
-                let principal = match &grant {
+                let principal = match &grant_owned {
                     Some(token) => controller
                         .verify_rpc(&chat, "desktop_act", token)
                         .is_ok_and(|r| Some(r) == run),
@@ -275,7 +245,7 @@ impl DesktopController {
                 };
                 principal
                     && !cancel.is_cancelled()
-                    && inner.system_epoch(&chat, &expected) == Some(epoch)
+                    && inner.resolve_system_epoch(&chat, &expected, backend.as_ref()) == Some(epoch)
                     && backend.process_epoch(expected.pid) == Some(epoch)
                     && !inner.is_read_only_session(&chat)
                     && inner.ensure_session_computer_use_enabled(&chat).is_ok()
@@ -312,70 +282,71 @@ impl DesktopController {
             ) {
                 input_attempted.store(false, std::sync::atomic::Ordering::Release);
             }
-            result
+            let live_activity = backend.system_environment(&expected).map(|e| e.activity);
+            result.map(|outcome| (outcome, live_activity))
         })
         .await;
-        guard.update_hud("System input ended", None);
-        let result = {
-            let mut slot = lock(&self.inner.lock_state);
-            let s = slot
-                .as_mut()
-                .filter(|s| s.lock_id == lock_id)
-                .ok_or_else(|| {
-                    DesktopToolError::ToolFailed(
-                        "[system.interrupted] Delivery unknown. Never replay.".into(),
-                    )
-                })?;
-            s.system_target = Some((win.clone(), activity));
-            match result {
-                Ok(Ok(SystemResult::UserActive)) => {
-                    s.awaiting_observation = None;
-                    return Err(DesktopToolError::ToolFailed(
-                        "[system.user-active] User is currently using mouse or keyboard. Pause briefly and retry without re-requesting approval.".into(),
-                    ));
+
+        match result {
+            Ok(Ok((SystemResult::Dispatched, live_activity))) => {
+                if let Some(s) = lock(&self.inner.lock_state)
+                    .as_mut()
+                    .filter(|s| s.lock_id == lock_id)
+                {
+                    if let Some(act) = live_activity {
+                        s.system_target = Some((win.clone(), act));
+                    }
+                    s.visual = None;
                 }
-                Ok(Ok(outcome)) if outcome != SystemResult::Interrupted => outcome,
-                Ok(Err(_)) => {
+                Ok(Tier3Outcome::Dispatched)
+            }
+            Ok(Ok((SystemResult::Reobserve, _))) => {
+                // Geometry moved/resized on activation. Do not poison approvals or set yielded.
+                *cached_frame = None;
+                Ok(Tier3Outcome::Reobserve)
+            }
+            Ok(Ok((SystemResult::UserActive, _))) => {
+                // User is currently moving mouse or typing. Recoverable: do not set yielded or poison approvals.
+                Ok(Tier3Outcome::UserActive)
+            }
+            Ok(Ok((SystemResult::Interrupted, _))) => {
+                if let Some(s) = lock(&self.inner.lock_state)
+                    .as_mut()
+                    .filter(|s| s.lock_id == lock_id)
+                {
                     s.yielded = true;
-                    s.awaiting_observation = None;
-                    return Err(DesktopToolError::ToolFailed("[system.not-sent] No input sent. Focus, activity, permission or safety check failed. Control yielded; inspect or stop.".into()));
                 }
-                _ => {
-                    s.yielded = true;
-                    return Err(DesktopToolError::ToolFailed("[system.interrupted] Input may be partial. Control yielded. Observe this window; never replay.".into()));
+                Err(DesktopToolError::ToolFailed(
+                    "[system.interrupted] Input may be partial due to physical Esc or user interference. Observe this window; never replay.".into(),
+                ))
+            }
+            Ok(Err(DesktopError::Aborted { reason, .. })) => Err(DesktopToolError::ToolFailed(
+                format!("Desktop control aborted: {reason}"),
+            )),
+            Ok(Err(err)) => {
+                if guard.is_cancelled() {
+                    guard.ensure_not_cancelled()?;
+                }
+                let detail = err.to_string();
+                if detail.contains("[system.not-sent]") {
+                    Err(DesktopToolError::ToolFailed(detail))
+                } else {
+                    Err(DesktopToolError::ToolFailed(format!(
+                        "[system.not-sent] No input sent. {detail}"
+                    )))
                 }
             }
-        };
-        let sent = result == SystemResult::Dispatched;
-        let (ms, mode) = self
-            .wait_for_post_action_settle(guard, baseline, Some(win.display_id), false, None, 0)
-            .await?;
-        guard.ensure_not_cancelled()?;
-        let obs = self.observe_window(guard, win).await;
-        let mut payload = serde_json::Map::new();
-        let image = attach_window_observation(&mut payload, obs);
-        payload.insert("effectVerified".into(), false.into());
-        payload.insert(
-            "timing".into(),
-            serde_json::json!({"settleMs": ms, "settleMode": mode.as_str()}),
-        );
-        if sent {
-            payload.insert("status".into(), "dispatched_unverified".into());
-            payload.insert("deliveryRoute".into(), "system_input".into());
-            payload.insert("completed".into(), serde_json::json!([{
-                "actionKind": action.kind_name(), "index":0, "deliveryRoute":"system_input", "requiresObservation":true
-            }]));
-            payload.insert("guidance".into(), DISPATCH_GUIDANCE.into());
-        } else {
-            payload.insert("status".into(), "not_sent_reobserve".into());
-            payload.insert("completed".into(), serde_json::json!([]));
-            payload.insert("guidance".into(), "No action events sent. Focus or pixels changed. Locate the intended target in the new image before deciding on a new action. Do not reuse old coordinates.".into());
+            Err(_) => {
+                if let Some(s) = lock(&self.inner.lock_state)
+                    .as_mut()
+                    .filter(|s| s.lock_id == lock_id)
+                {
+                    s.yielded = true;
+                }
+                Err(DesktopToolError::ToolFailed(
+                    "[system.interrupted] System input task interrupted. Observe this window; never replay.".into(),
+                ))
+            }
         }
-        let missing = image.is_none();
-        Ok(DesktopToolReply {
-            text: Value::Object(payload).to_string(),
-            images: image.into_iter().collect(),
-            is_error: missing || !sent,
-        })
     }
 }

@@ -1,14 +1,20 @@
-//! The only transition from approved CG metadata to an input binding.
-//! A handoff consumes the entire interrupted primitive, not just its first
-//! step. No callback owns an action, a coordinate, an AX ref or a grant.
+//! Surface resolution and permission-prompt pause/handoff lifecycle.
+//!
+//! Handles genuine user-decision surfaces (TCC / notifications / location /
+//! auth prompts) with sanitized prompt summaries, interactive `Show <App>`
+//! presentation, ~500ms read-only polling for seamless auto-resume, gentle
+//! Continue retries while still blocked, and honest error attribution.
 use super::*;
 use cypher_desktop_control::{SurfaceKind, UserDecision, WindowSurface};
-use tokio::time::Instant;
+use tokio::time::{Instant, MissedTickBehavior};
 
 // Antigravity caps *both* nested MCP calls and the outer desktop_run at
 // 180 s. Share the parent's absolute budget rather than starting a new clock.
 pub(in crate::computer_use) const CALL_BUDGET: Duration = Duration::from_secs(150);
 const MAX_HANDOFF: Duration = Duration::from_secs(75);
+/// Read-only background poll cadence while paused waiting for the user to
+/// handle a macOS permission/privacy prompt in the target app.
+pub(in crate::computer_use) const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) fn same_surface(a: &WindowInfo, b: &WindowInfo) -> bool {
     same_window(a, b)
@@ -28,41 +34,88 @@ pub(super) fn same_surface(a: &WindowInfo, b: &WindowInfo) -> bool {
         }
 }
 
-fn stopped(code: &'static str) -> DesktopToolError {
-    DesktopToolError::ToolFailed(format!(
-        "[{code}] Desktop task stopped. No further input sent. Do not retry, refocus or reopen. Ask the local user to resolve the decision and start a new turn."
-    ))
+pub(super) fn handoff_error(code: &'static str, detail: &str) -> DesktopToolError {
+    DesktopToolError::ToolFailed(format!("[{code}] {detail}"))
 }
 
-fn decision_card(app: &str, decision: UserDecision, retry: bool) -> UserInputQuestion {
-    let kind = match decision {
-        UserDecision::Notifications => "notification permission",
-        UserDecision::Location => "location permission",
-        UserDecision::Sensitive => "privacy or access decision",
-        UserDecision::System => "macOS permission or authentication",
-        UserDecision::Uncertain => "unverified dialog",
-    };
-    let prefix = if retry {
-        "Still blocked"
+fn app_display_name(win: &WindowInfo) -> String {
+    let trimmed = win.app_name.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        win.bundle_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Application")
+            .to_string()
+    }
+}
+
+fn decision_summary(surface: &WindowSurface, decision: UserDecision) -> String {
+    if let Some(prompt) = surface.decision_prompt.as_ref() {
+        let trimmed = prompt.summary.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    match decision {
+        UserDecision::Notifications => "Notifications".into(),
+        UserDecision::Location => "Location".into(),
+        UserDecision::Sensitive => "Privacy / Authentication".into(),
+        UserDecision::System => "macOS System Prompt".into(),
+        UserDecision::Uncertain => "User Decision".into(),
+    }
+}
+
+pub(super) fn decision_card(
+    blocked: &WindowInfo,
+    decision: UserDecision,
+    still_open: bool,
+) -> UserInputQuestion {
+    let app_display = app_display_name(blocked);
+    let surface = blocked.surface.as_ref();
+    let prompt_summary = surface
+        .map(|s| decision_summary(s, decision))
+        .unwrap_or_else(|| "User Decision".into());
+    let show_option = format!("{}{}", cypher_proto::CU_SHOW_APP_PREFIX, app_display);
+
+    let prefix = if still_open {
+        "Still waiting"
     } else {
         "Computer Use paused"
     };
     let id = format!("{}{}", cypher_proto::CU_RESUME_PREFIX, uuid::Uuid::new_v4());
     let mut q = app_approval_question(
         id,
-        0,
-        app,
-        None,
-        "Recheck the original window",
+        blocked.pid,
+        &app_display,
+        blocked.bundle_id.as_deref(),
+        "Handle permission prompt in target app",
         "Computer Use",
         None,
     );
     q.header = prefix.into();
-    let title = format!("{prefix}: {app} · {kind}");
-    let why = "Make the decision yourself in the original app, then click Continue here on this Mac. Cypher will recheck the window without choosing an option or repeating the action. Stop ends this desktop task.";
-    q.question = format!("{title}\n{why}");
+    let title = format!("{prefix}: {app_display} · {prompt_summary}");
+    let why = if still_open {
+        format!(
+            "The prompt is still open in {app_display}. Click \"{show_option}\" to view and answer it directly — Cypher will resume automatically once it closes, or click Continue to recheck now. Stop ends this desktop task."
+        )
+    } else {
+        format!(
+            "Answer this prompt yourself in {app_display} (click \"{show_option}\" to bring it to the front). Cypher will detect when it closes and resume automatically without repeating the last click, or click Continue to recheck now. Stop ends this desktop task."
+        )
+    };
+    let bundle_suffix = blocked
+        .bundle_id
+        .as_deref()
+        .filter(|b| !b.is_empty())
+        .map(|b| format!("\nApplication: {app_display} ({b})"))
+        .unwrap_or_default();
+    q.question = format!("{title}{bundle_suffix}\n{why}");
     q.options = vec![
         cypher_proto::CU_CONTINUE_OPTION.into(),
+        show_option,
         cypher_proto::CU_STOP_OPTION.into(),
     ];
     if let Some(card) = q.permission.as_mut().and_then(|p| p.card.as_mut()) {
@@ -72,18 +125,93 @@ fn decision_card(app: &str, decision: UserDecision, retry: bool) -> UserInputQue
             label: false,
             mark: None,
         };
+        let label = |text: &str| cypher_proto::CardSegment {
+            text: text.into(),
+            code: false,
+            label: true,
+            mark: None,
+        };
+        let code = |text: String| cypher_proto::CardSegment {
+            text,
+            code: true,
+            label: false,
+            mark: None,
+        };
         card.category = "desktop-checkpoint".into();
         card.text.en.title = vec![plain(title)];
-        card.text.en.heading = Some("Your decision in the app".into());
-        card.text.en.why = vec![plain(why.into())];
-        card.text.en.more.clear();
+        card.text.en.heading = Some(
+            if still_open {
+                "Prompt still open in app"
+            } else {
+                "Your decision in the app"
+            }
+            .into(),
+        );
+        card.text.en.why = vec![plain(why)];
         card.text.en.relation.clear();
+        card.text
+            .en
+            .relation
+            .push(vec![label("Application: "), plain(app_display)]);
+        if let Some(bid) = blocked.bundle_id.as_deref().filter(|b| !b.is_empty()) {
+            card.text
+                .en
+                .relation
+                .push(vec![label("Bundle ID: "), code(bid.to_string())]);
+        }
+        card.text
+            .en
+            .relation
+            .push(vec![label("Prompt: "), plain(prompt_summary)]);
+        card.text.en.more.clear();
         card.targets.clear();
         card.details.body = vec![plain(
-            "Continue does not grant access. Esc also stops.".into(),
+            "Cypher polls in the background and auto-resumes as soon as the prompt closes. Continue does not grant access. Esc also stops.".into(),
         )];
     }
     q
+}
+
+struct PauseTargetGuard {
+    inner: Arc<DesktopInner>,
+    lock_id: u64,
+    request_id: String,
+}
+
+impl PauseTargetGuard {
+    fn arm(
+        inner: Arc<DesktopInner>,
+        lock_id: u64,
+        request_id: String,
+        target: ActivePauseTarget,
+    ) -> Self {
+        if let Some(active) = lock(&inner.lock_state)
+            .as_mut()
+            .filter(|s| s.lock_id == lock_id)
+        {
+            active.active_pause = Some(target);
+        }
+        Self {
+            inner,
+            lock_id,
+            request_id,
+        }
+    }
+}
+
+impl Drop for PauseTargetGuard {
+    fn drop(&mut self) {
+        if let Some(active) = lock(&self.inner.lock_state)
+            .as_mut()
+            .filter(|s| s.lock_id == self.lock_id)
+            && active
+                .active_pause
+                .as_ref()
+                .is_some_and(|p| p.request_id == self.request_id)
+        {
+            active.active_pause = None;
+        }
+    }
 }
 
 impl DesktopController {
@@ -97,9 +225,12 @@ impl DesktopController {
             .filter(|s| s.lock_id == guard.lock_id)
             .ok_or_else(unauthorized)?;
         let mut stops = lock(&self.inner.turn_stops);
-        if let Some(run) = stops.get(guard.chat_id()) {
-            if run == &active.run {
-                return Err(stopped("decision.stopped"));
+        if let Some((run, code)) = stops.get(guard.chat_id()).cloned() {
+            if run == active.run {
+                return Err(handoff_error(
+                    code,
+                    checkpoint_stop_detail(code),
+                ));
             }
             stops.remove(guard.chat_id());
         }
@@ -205,13 +336,16 @@ impl DesktopController {
                 .filter(|s| s.lock_id == guard.lock_id)
                 .ok_or_else(unauthorized)?;
             s.decision = Some(win);
-            return Err(stopped("decision.required"));
+            return Err(handoff_error(
+                "decision.required",
+                "Target application displayed a permission or privacy prompt.",
+            ));
         }
         Ok(win)
     }
 
-    /// Detect changes even when the last action closed its own sheet. Never
-    /// promote old input to a newly discovered surface.
+    /// Detect surface transitions (sheets/dialogs opening or closing, or permission prompts).
+    /// Never promotes old input to a newly discovered surface.
     pub(super) async fn reconcile(
         &self,
         guard: &DesktopGuard,
@@ -269,15 +403,6 @@ impl DesktopController {
         dispatch: &str,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         self.inner.bind(guard, None, true)?;
-        {
-            let mut slot = lock(&self.inner.lock_state);
-            let s = slot
-                .as_mut()
-                .filter(|s| s.lock_id == guard.lock_id)
-                .ok_or_else(unauthorized)?;
-            s.awaiting_observation = Some((win.pid, win.window_id));
-            s.require_generation = true;
-        }
         let obs = self.observe_window(guard, win).await;
         guard.ensure_not_cancelled()?;
         let fresh = self.probe_surface(guard, win).await.inspect_err(|_| {
@@ -286,10 +411,16 @@ impl DesktopController {
         if !same_surface(win, &fresh)
             || (obs.generation.is_none() && obs.image.is_none())
             || (status == "resumed_reobserve"
-                && fresh.surface.is_none_or(|s| s.focused_id != win.window_id))
+                && fresh
+                    .surface
+                    .as_ref()
+                    .is_none_or(|s| s.focused_id != 0 && s.focused_id != win.window_id))
         {
             self.inner.bind(guard, None, true)?;
-            return Err(stopped("surface.unverified"));
+            return Err(handoff_error(
+                "surface.unverified",
+                "Window surface changed while re-observing. Inspect the window before taking further action.",
+            ));
         }
         let mut payload = serde_json::Map::new();
         payload.insert("window".into(), serde_json::json!(win));
@@ -298,7 +429,15 @@ impl DesktopController {
         payload.insert("completed".into(), false.into());
         payload.insert("goalVerified".into(), false.into());
         payload.insert("effectVerified".into(), false.into());
-        payload.insert("guidance".into(),"Old actions retired. Check this fresh observation; continue the original goal with a new action and its matching expectedGeneration. Never repeat uncertain input.".into());
+        payload.insert(
+            "guidance".into(),
+            if status == "resumed_reobserve" {
+                "Permission prompt handled. Check this fresh observation and continue the original goal without replaying old clicks."
+            } else {
+                "Window surface changed. Check this fresh observation and continue the original goal using current coordinates or fresh AX refs."
+            }
+            .into(),
+        );
         let image = attach_window_observation(&mut payload, obs);
         Ok(DesktopToolReply {
             text: Value::Object(payload).to_string(),
@@ -314,7 +453,24 @@ impl DesktopController {
         grant: Option<&str>,
         blocked: &WindowInfo,
     ) -> Result<(), DesktopToolError> {
-        guard.ensure_not_cancelled()?;
+        if guard.cancel_token().is_cancelled() {
+            if is_physical_escape_reason(guard.cancel_token().reason().as_deref()) {
+                return Err(handoff_error(
+                    "decision.escape",
+                    "Physical Esc pressed while paused on permission prompt.",
+                ));
+            }
+            return Err(handoff_error(
+                "decision.cancelled",
+                "Desktop control was cancelled while paused on permission prompt.",
+            ));
+        }
+        if guard.async_cancel_token().is_cancelled() {
+            return Err(handoff_error(
+                "decision.cancelled",
+                "Desktop control was cancelled while paused on permission prompt.",
+            ));
+        }
         let run = grant
             .map(|token| self.verify_rpc(guard.chat_id(), tool, token))
             .transpose()?;
@@ -334,7 +490,10 @@ impl DesktopController {
                 s.lock_id == guard.lock_id && s.run == run && s.esc_guard.is_some() && !s.yielded
             })
         {
-            return Err(stopped("decision.session-changed"));
+            return Err(handoff_error(
+                "decision.session-changed",
+                "Desktop session state or permissions changed while paused on permission prompt.",
+            ));
         }
         Ok(())
     }
@@ -351,30 +510,31 @@ impl DesktopController {
         let WindowSurface {
             root_id,
             root_stamp,
-            decision: Some(decision),
+            decision: Some(initial_decision),
             ..
         } = *blocked.surface.as_ref().ok_or_else(unauthorized)?
         else {
             return Err(unauthorized());
         };
-        // A dropped tool, Esc, Stop or timeout must not allow the same live
-        // parent to start over with another actor. Only a verified resume
-        // below, or the end of the user turn, retires this latch.
-        {
+        // Latch this run while paused so an aborted/timed-out checkpoint cannot
+        // silently re-arm inside the same turn; cleared on successful resume.
+        let active_run = {
             let mut slot = lock(&self.inner.lock_state);
             let active = slot
                 .as_mut()
                 .filter(|s| s.lock_id == guard.lock_id)
                 .ok_or_else(unauthorized)?;
-            lock(&self.inner.turn_stops).insert(guard.chat_id.clone(), active.run.clone());
+            let run = active.run.clone();
+            lock(&self.inner.turn_stops)
+                .insert(guard.chat_id.clone(), (run.clone(), "decision.stopped"));
             active.system_target = None;
             active.awaiting_observation = None;
-            active.require_generation = true;
             if active.stream_active {
                 let _ = active.backend.stop_capture_stream();
                 active.stream_active = false;
             }
-        }
+            run
+        };
         let _ = guard.backend.hide_overlay();
         let _ = guard.backend.release_background_focus();
         let _ = guard.backend.hide_hud();
@@ -387,75 +547,313 @@ impl DesktopController {
             })
             .unwrap_or_default();
         let until = deadline.min(Instant::now() + MAX_HANDOFF);
-        for retry in [false, true] {
-            self.validate_checkpoint(guard, tool, grant, &blocked)?;
+        let mut current_blocked = blocked;
+        let mut current_decision = initial_decision;
+        let mut still_open = false;
+
+        let record_stop_code = |code: &'static str| {
+            lock(&self.inner.turn_stops)
+                .insert(guard.chat_id.clone(), (active_run.clone(), code));
+        };
+
+        loop {
+            if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
+                let code = super::super::runner::refusal_code(&err.to_string());
+                record_stop_code(code);
+                return Err(err);
+            }
             if Instant::now() >= until {
-                return Err(stopped("decision.timeout"));
+                record_stop_code("decision.timeout");
+                return Err(handoff_error(
+                    "decision.timeout",
+                    "Timed out waiting for the user to handle the permission prompt in the target app.",
+                ));
             }
+            let app_display = app_display_name(&current_blocked);
             guard.update_hud(
-                "Paused · decide in the app, then Continue",
-                blocked.bundle_id.clone(),
+                if still_open {
+                    format!("Still waiting · prompt open in {app_display}")
+                } else {
+                    format!("Paused · handle prompt in {app_display}")
+                },
+                current_blocked.bundle_id.clone(),
             );
-            let q = decision_card(
-                blocked.bundle_id.as_deref().ok_or_else(unauthorized)?,
-                decision,
-                retry,
-            );
+            let q = decision_card(&current_blocked, current_decision, still_open);
             let id = q.id.clone();
-            let rx = self
-                .inner
-                .dispatch_approval(guard.chat_id(), vec![q])
-                .map_err(|_| stopped("decision.unavailable"))?;
-            let answers = tokio::select! {
-                biased;
-                _ = guard.async_cancel_token().cancelled() => return Err(stopped("decision.cancelled")),
-                _ = finished.cancelled() => return Err(stopped("decision.cancelled")),
-                _ = tokio::time::sleep_until(until) => return Err(stopped("decision.timeout")),
-                res = rx => res.unwrap_or_default()
-            };
-            if !matches!(answers.as_slice(), [answer] if answer.question_id==id && answer.labels==[cypher_proto::CU_CONTINUE_ACK])
-            {
-                return Err(stopped("decision.stopped"));
-            }
-            self.validate_checkpoint(guard, tool, grant, &blocked)?;
-            let host = self
-                .require_window(guard, root_id)
-                .await
-                .map_err(|_| stopped("decision.target-changed"))?;
-            if ApprovalKey::window(&host) != ApprovalKey::window(&blocked) {
-                return Err(stopped("decision.target-changed"));
-            }
-            let selected = self
-                .probe_surface(guard, &host)
-                .await
-                .map_err(|_| stopped("decision.target-changed"))?;
-            let now = selected
-                .surface
-                .as_ref()
-                .ok_or_else(|| stopped("decision.target-changed"))?;
-            if now.root_id != root_id || now.root_stamp != root_stamp {
-                return Err(stopped("decision.target-changed"));
-            }
-            if now.decision.is_some() {
-                if !retry && Some(now) == blocked.surface.as_ref() {
-                    continue;
+            let pause_guard = PauseTargetGuard::arm(
+                Arc::clone(&self.inner),
+                guard.lock_id,
+                id.clone(),
+                ActivePauseTarget {
+                    request_id: id.clone(),
+                    pid: current_blocked.pid,
+                    window_id: current_blocked.window_id,
+                    root_id,
+                    app_name: app_display.clone(),
+                    bundle_id: current_blocked.bundle_id.clone(),
+                },
+            );
+            let mut rx = match self.inner.dispatch_approval(guard.chat_id(), vec![q]) {
+                Ok(rx) => rx,
+                Err(_) => {
+                    drop(pause_guard);
+                    record_stop_code("decision.unavailable");
+                    return Err(handoff_error(
+                        "decision.unavailable",
+                        "Unable to display the permission pause card to the local user.",
+                    ));
                 }
-                return Err(stopped("decision.still-blocked"));
+            };
+
+            enum WaitEvent {
+                Cancelled,
+                Timeout,
+                Answered(Vec<UserInputAnswer>),
+                PollTick,
+            }
+
+            let mut poll = tokio::time::interval(HANDOFF_POLL_INTERVAL);
+            poll.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            // Consume the immediate t=0 tick so polling runs every ~500ms.
+            poll.tick().await;
+
+            let user_answers = loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = guard.async_cancel_token().cancelled() => WaitEvent::Cancelled,
+                    _ = finished.cancelled() => WaitEvent::Cancelled,
+                    _ = tokio::time::sleep_until(until) => WaitEvent::Timeout,
+                    res = &mut rx => WaitEvent::Answered(res.unwrap_or_default()),
+                    _ = poll.tick() => WaitEvent::PollTick,
+                };
+                match ev {
+                    WaitEvent::Cancelled => {
+                        drop(rx);
+                        drop(pause_guard);
+                        let (code, detail) =
+                            if is_physical_escape_reason(guard.cancel_token().reason().as_deref()) {
+                                (
+                                    "decision.escape",
+                                    "Physical Esc pressed while paused on permission prompt.",
+                                )
+                            } else {
+                                (
+                                    "decision.cancelled",
+                                    "Desktop control cancelled while paused on permission prompt.",
+                                )
+                            };
+                        record_stop_code(code);
+                        return Err(handoff_error(code, detail));
+                    }
+                    WaitEvent::Timeout => {
+                        drop(rx);
+                        drop(pause_guard);
+                        record_stop_code("decision.timeout");
+                        return Err(handoff_error(
+                            "decision.timeout",
+                            "Timed out waiting for the user to handle the permission prompt in the target app.",
+                        ));
+                    }
+                    WaitEvent::Answered(answers) => {
+                        drop(pause_guard);
+                        break answers;
+                    }
+                    WaitEvent::PollTick => {
+                        if let Err(err) =
+                            self.validate_checkpoint(guard, tool, grant, &current_blocked)
+                        {
+                            drop(rx);
+                            drop(pause_guard);
+                            let code = super::super::runner::refusal_code(&err.to_string());
+                            record_stop_code(code);
+                            return Err(err);
+                        }
+                        let Ok(host) = self.require_window(guard, root_id).await else {
+                            continue;
+                        };
+                        if ApprovalKey::window(&host) != ApprovalKey::window(&current_blocked) {
+                            drop(rx);
+                            drop(pause_guard);
+                            record_stop_code("decision.target-changed");
+                            return Err(handoff_error(
+                                "decision.target-changed",
+                                "Target application changed while paused on permission prompt.",
+                            ));
+                        }
+                        let Ok(selected) = self.probe_surface(guard, &host).await else {
+                            continue;
+                        };
+                        let Some(now) = selected.surface.as_ref() else {
+                            continue;
+                        };
+                        if now.root_id != root_id || now.root_stamp != root_stamp {
+                            drop(rx);
+                            drop(pause_guard);
+                            record_stop_code("decision.target-changed");
+                            return Err(handoff_error(
+                                "decision.target-changed",
+                                "Target window changed while paused on permission prompt.",
+                            ));
+                        }
+                        if now.decision.is_some() {
+                            // Prompt is still open — keep card alive and keep polling.
+                            current_blocked = selected;
+                            continue;
+                        }
+                        if now.window_id != root_id
+                            || now.kind != SurfaceKind::Window
+                            || (now.focused_id != 0 && now.focused_id != root_id)
+                        {
+                            // Sheet/dialog still animating or settling; keep polling.
+                            continue;
+                        }
+                        // Prompt disappeared! Drop `rx` immediately so SessionsEngine emits
+                        // `InputResolved` and dismisses the pause card cleanly in the UI.
+                        drop(rx);
+                        drop(pause_guard);
+                        let reply = self
+                            .fresh_observation(guard, &selected, "resumed_reobserve", dispatch)
+                            .await
+                            .inspect_err(|err| {
+                                record_stop_code(super::super::runner::refusal_code(
+                                    &err.to_string(),
+                                ));
+                            })?;
+                        if let Err(err) =
+                            self.validate_checkpoint(guard, tool, grant, &current_blocked)
+                        {
+                            record_stop_code(super::super::runner::refusal_code(&err.to_string()));
+                            return Err(err);
+                        }
+                        lock(&self.inner.turn_stops).remove(guard.chat_id());
+                        guard.update_hud("Resumed · continuing task", None);
+                        return Ok(reply);
+                    }
+                }
+            };
+
+            if !matches!(
+                user_answers.as_slice(),
+                [answer] if answer.question_id == id && answer.labels == [cypher_proto::CU_CONTINUE_ACK]
+            ) {
+                record_stop_code("decision.stopped");
+                return Err(handoff_error(
+                    "decision.stopped",
+                    "Desktop task stopped by user at permission prompt. No further input sent.",
+                ));
+            }
+
+            if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
+                record_stop_code(super::super::runner::refusal_code(&err.to_string()));
+                return Err(err);
+            }
+            let host = match self.require_window(guard, root_id).await {
+                Ok(host) => host,
+                Err(_) => {
+                    record_stop_code("decision.target-changed");
+                    return Err(handoff_error(
+                        "decision.target-changed",
+                        "Target window is no longer available after permission prompt.",
+                    ));
+                }
+            };
+            if ApprovalKey::window(&host) != ApprovalKey::window(&current_blocked) {
+                record_stop_code("decision.target-changed");
+                return Err(handoff_error(
+                    "decision.target-changed",
+                    "Target application identity changed after permission prompt.",
+                ));
+            }
+            let selected = match self.probe_surface(guard, &host).await {
+                Ok(selected) => selected,
+                Err(_) => {
+                    record_stop_code("decision.target-changed");
+                    return Err(handoff_error(
+                        "decision.target-changed",
+                        "Target window surface is no longer available after permission prompt.",
+                    ));
+                }
+            };
+            let Some(now) = selected.surface.as_ref() else {
+                record_stop_code("decision.target-changed");
+                return Err(handoff_error(
+                    "decision.target-changed",
+                    "Target window surface changed after permission prompt.",
+                ));
+            };
+            if now.root_id != root_id || now.root_stamp != root_stamp {
+                record_stop_code("decision.target-changed");
+                return Err(handoff_error(
+                    "decision.target-changed",
+                    "Target window identity changed after permission prompt.",
+                ));
+            }
+            if let Some(next_decision) = now.decision {
+                // Prompt is STILL present — keep waiting gently (never hard-terminate after 2 clicks!).
+                current_decision = next_decision;
+                current_blocked = selected;
+                still_open = true;
+                continue;
             }
             if now.window_id != root_id
                 || now.kind != SurfaceKind::Window
-                || now.focused_id != root_id
+                || (now.focused_id != 0 && now.focused_id != root_id)
             {
-                return Err(stopped("decision.focus-changed"));
+                record_stop_code("decision.focus-changed");
+                return Err(handoff_error(
+                    "decision.focus-changed",
+                    "A different window took focus while paused on the permission prompt.",
+                ));
             }
             let reply = self
                 .fresh_observation(guard, &selected, "resumed_reobserve", dispatch)
-                .await?;
-            self.validate_checkpoint(guard, tool, grant, &blocked)?;
+                .await
+                .inspect_err(|err| {
+                    record_stop_code(super::super::runner::refusal_code(&err.to_string()));
+                })?;
+            if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
+                record_stop_code(super::super::runner::refusal_code(&err.to_string()));
+                return Err(err);
+            }
             lock(&self.inner.turn_stops).remove(guard.chat_id());
             guard.update_hud("Rechecked · ready for a new action", None);
             return Ok(reply);
         }
-        Err(stopped("decision.still-blocked"))
+    }
+}
+
+pub(super) fn is_physical_escape_reason(reason: Option<&str>) -> bool {
+    reason.is_some_and(|r| r.contains("physical Esc"))
+}
+
+pub(in crate::computer_use) fn checkpoint_stop_detail(code: &'static str) -> &'static str {
+    match code {
+        "decision.timeout" => {
+            "Timed out waiting for the user to handle the permission prompt in the target app. No further input sent."
+        }
+        "decision.still-blocked" => {
+            "Permission prompt is still open in the target app. Handle it there and start a new turn."
+        }
+        "decision.escape" => {
+            "Physical Esc pressed while paused on the permission prompt. No further input sent."
+        }
+        "decision.cancelled" => {
+            "Desktop control was cancelled while paused on the permission prompt. No further input sent."
+        }
+        "decision.target-changed" => {
+            "Target window closed or changed while paused on the permission prompt. No further input sent."
+        }
+        "decision.focus-changed" => {
+            "A different window took focus while paused on the permission prompt. No further input sent."
+        }
+        "decision.session-changed" => {
+            "Session state or permissions changed while paused on the permission prompt. No further input sent."
+        }
+        "decision.unavailable" => {
+            "Unable to present the permission pause card locally. No further input sent."
+        }
+        _ => {
+            "Desktop task stopped by user at permission prompt. No further input sent."
+        }
     }
 }

@@ -1384,7 +1384,7 @@ mod tests {
             let target = cx.new(|cx| DeviceTarget::new(state.clone(), cx));
             (state, target)
         });
-        let window = cx.open_window(gpui::size(px(960.0), px(1200.0)), |_, cx| {
+        let window = cx.open_window(gpui::size(px(960.0), px(1600.0)), |_, cx| {
             ComputerUsePage::new(state.clone(), target.clone(), cx)
         });
         let page = window.root(cx).unwrap();

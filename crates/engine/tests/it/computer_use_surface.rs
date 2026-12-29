@@ -135,7 +135,7 @@ async fn delegated_checkpoint_matches_local_command_and_stops_three_runs_without
                 };
                 assert!(id.starts_with(CU_RESUME_PREFIX));
                 assert_eq!(id, question.id);
-                assert_eq!(question.options, ["Continue", "Stop"]);
+                assert_eq!(question.options, ["Continue", "Show Safari", "Stop"]);
                 let handle = core.doc_host.open(chat).unwrap();
                 let forged = UserInputAnswer {
                     question_id: id.clone(),
@@ -212,6 +212,7 @@ async fn delegated_checkpoint_matches_local_command_and_stops_three_runs_without
         let reply = reply.unwrap();
         let outcome: Value = serde_json::from_str(&reply.text).unwrap();
         assert_eq!(outcome["completed"], act, "{chat}: {}", reply.text);
+        // `done_with` passes `result: None` (no textual summary), so goalVerified stays false.
         assert_eq!(outcome["goalVerified"], false);
         assert_eq!(reply.is_error, !act);
         assert_eq!(mock.recorded_actions().len(), usize::from(act));
@@ -285,7 +286,7 @@ fn rig(
         let q = &qs[0];
         let (sender, receiver) = oneshot::channel();
         if q.id.starts_with(CU_RESUME_PREFIX) {
-            assert_eq!(q.options, ["Continue", "Stop"]);
+            assert_eq!(q.options, ["Continue", "Show Safari", "Stop"]);
             assert!(q.question.contains("com.apple.Safari"));
             tx.send((q.id.clone(), sender)).unwrap();
         } else {
@@ -408,8 +409,8 @@ async fn permission_preempts_any_target_and_ack_reobserves_without_replaying() {
 #[tokio::test]
 async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
     for case in [
-        "stop", "stale", "mixed", "repeat", "drop", "timeout", "esc", "revoke", "cancel", "pid",
-        "epoch", "closed", "focus", "replaced", "root",
+        "stop", "stale", "mixed", "drop", "timeout", "esc", "revoke", "cancel", "pid", "epoch",
+        "closed", "focus", "root",
     ] {
         let m = build_mock_backend();
         m.set_windows(windows(true, Some(UserDecision::Location)));
@@ -436,10 +437,6 @@ async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
                 answer(q, &[CU_CONTINUE_ACK]);
             }
             "mixed" => answer(q, &[CU_CONTINUE_ACK, CU_STOP_OPTION]),
-            "repeat" => {
-                answer(q, &[CU_CONTINUE_ACK]);
-                answer(rx.recv().await.unwrap(), &[CU_CONTINUE_ACK]);
-            }
             "drop" => drop(q),
             "timeout" => {
                 tokio::time::pause();
@@ -468,7 +465,6 @@ async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
                     "focus" => w.surface.as_mut().unwrap().focused_id = WIN_NOTES,
                     "closed" => live.clear(),
                     "root" => w.surface.as_mut().unwrap().root_stamp += 1,
-                    "replaced" => live = windows(true, Some(UserDecision::System)),
                     _ => unreachable!(),
                 }
                 m.set_windows(live);
@@ -479,7 +475,26 @@ async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
             .await
             .unwrap()
             .unwrap();
-        assert!(outcome.is_err(), "{case}: {outcome:?}");
+        let err_text = outcome.expect_err(&format!("{case}: expected error")).to_string();
+        let expected_code = match case {
+            "stop" | "stale" | "mixed" | "drop" => "decision.stopped",
+            "timeout" => "decision.timeout",
+            "esc" => "decision.escape",
+            "cancel" | "revoke" => "decision.cancelled",
+            "epoch" | "pid" | "closed" => "decision.session-changed",
+            "root" => "decision.target-changed",
+            "focus" => "decision.focus-changed",
+            _ => unreachable!(),
+        };
+        assert!(
+            err_text.contains(expected_code),
+            "{case}: expected {expected_code}, got {err_text}"
+        );
+        // Never misattribute a permission-prompt timeout as StopRequested / stopped by user!
+        if case == "timeout" {
+            assert!(!err_text.contains("decision.stopped"));
+            assert!(!err_text.contains("stopped by user"));
+        }
         assert!(d.active_lock_holder().is_none(), "{case}");
         assert!(!m.is_esc_monitor_active(), "{case}");
         assert!(m.recorded_actions().is_empty());
@@ -495,7 +510,11 @@ async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
                     )
                     .await
                     .unwrap();
-                assert!(r.is_error && r.text.contains("decision.stopped"));
+                assert!(
+                    r.is_error && r.text.contains(expected_code),
+                    "{case}: follow-up expected {expected_code}, got {}",
+                    r.text
+                );
                 assert!(d.active_lock_holder().is_none());
             }
             assert!(rx.try_recv().is_err());
@@ -589,14 +608,19 @@ async fn post_visual_activity_is_not_cleared_by_an_ordinary_sheet_transition() {
         .await
         .unwrap();
     assert!(!click.is_error, "{}", click.text);
+    // Harmless cursor movement between tool calls does not poison the session; an ordinary sheet
+    // opening cleanly returns `surface_changed` without sending any click to the new sheet.
     m.sink.lock().unwrap().activity += 1;
     m.set_windows(windows(true, None));
-    let e = d
+    let transitioned = d
         .execute_tool(CHAT, "desktop_act", intent, None)
         .await
-        .unwrap_err();
-    assert!(e.to_string().contains("[system.yielded]"));
-    assert!(d.active_coordinate_space(CHAT).is_none());
+        .unwrap();
+    assert!(!transitioned.is_error);
+    let body: Value = serde_json::from_str(&transitioned.text).unwrap();
+    assert_eq!(body["status"], "surface_changed");
+    assert_eq!(body["dispatch"], "not_sent");
+    assert_eq!(body["window"]["windowId"], CHILD);
     assert_eq!(m.sink.lock().unwrap().events.len(), 2);
 }
 
@@ -620,7 +644,7 @@ async fn ordinary_sheet_auto_visual_is_child_relative_and_switches_retire_genera
     assert_eq!(img["coordinateSpace"]["originX"], 200.);
     assert_eq!(img["coordinateSpace"]["originY"], 500.);
     assert_eq!(img["surface"]["rootId"], WIN_SAFARI);
-    let action = json!({"action":{"type":"click","x":40,"y":40},"expectedGeneration":img["visualGeneration"]});
+    let action = json!({"action":{"type":"click","x":40,"y":40}});
     let r = d
         .execute_tool(CHAT, "desktop_act", action.clone(), None)
         .await
@@ -635,18 +659,34 @@ async fn ordinary_sheet_auto_visual_is_child_relative_and_switches_retire_genera
         );
         assert_eq!(sink.activations, 0);
     }
+    // When the sheet closes, the next desktop_act returns `surface_changed` without sending input
+    // and refreshes the observation onto the host window; AX refs from the old surface are retired.
+    let sheet_ax = d
+        .execute_tool(CHAT, "desktop_inspect_ui", json!({}), None)
+        .await
+        .unwrap();
+    let old_ax_gen = serde_json::from_str::<Value>(&sheet_ax.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
     m.set_windows(windows(false, None));
     let transitioned = d
-        .execute_tool(CHAT, "desktop_act", action.clone(), None)
+        .execute_tool(CHAT, "desktop_act", action, None)
         .await
         .unwrap();
     let body: Value = serde_json::from_str(&transitioned.text).unwrap();
     assert_eq!(body["status"], "surface_changed");
     assert_eq!(body["dispatch"], "not_sent");
+    assert_eq!(body["window"]["windowId"], WIN_SAFARI);
     assert!(
-        d.execute_tool(CHAT, "desktop_act", action, None)
-            .await
-            .is_err()
+        d.execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({"action":{"type":"ax_press","refId":"e1"},"expectedGeneration":old_ax_gen}),
+            None
+        )
+        .await
+        .is_err(),
+        "AX refs from retired child surface must be invalidated"
     );
     assert_eq!(m.sink.lock().unwrap().events.len(), 2);
 }
@@ -674,4 +714,244 @@ async fn sheet_between_batch_steps_stops_at_boundary_and_never_resends() {
     assert_eq!(body["dispatch"], "possibly_partial");
     assert_eq!(m.recorded_actions().len(), 1);
     assert!(m.sink.lock().unwrap().events.is_empty());
+}
+
+#[tokio::test]
+async fn v3_permission_prompt_summary_show_app_polling_auto_resume_and_gentle_continue() {
+    use cypher_desktop_control::DecisionPrompt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let maps_windows = |with_prompt: bool| -> Vec<WindowInfo> {
+        let mut list = sample_windows();
+        let host = list.iter_mut().find(|w| w.window_id == WIN_SAFARI).unwrap();
+        host.app_name = "Maps".into();
+        host.bundle_id = Some("com.apple.Maps".into());
+        host.title = "Maps".into();
+        host.is_focused = !with_prompt;
+        host.surface = Some(WindowSurface {
+            root_id: WIN_SAFARI,
+            window_id: if with_prompt { CHILD } else { WIN_SAFARI },
+            focused_id: if with_prompt { CHILD } else { WIN_SAFARI },
+            blocking: with_prompt,
+            kind: if with_prompt {
+                SurfaceKind::Dialog
+            } else {
+                SurfaceKind::Window
+            },
+            decision: with_prompt.then_some(UserDecision::Notifications),
+            decision_prompt: with_prompt.then(|| DecisionPrompt {
+                title: Some("Notifications".into()),
+                buttons: vec!["Not Now".into(), "Enable Notifications".into()],
+                summary: "Maps · Notifications (Not Now / Enable Notifications)".into(),
+            }),
+            stamp: if with_prompt { 91 } else { 90 },
+            root_stamp: 90,
+            epoch: mock.process_epoch(SAFARI_PID).unwrap_or(1),
+        });
+        if with_prompt {
+            let mut dialog = host.clone();
+            dialog.window_id = CHILD;
+            dialog.is_focused = true;
+            list.insert(0, dialog);
+        }
+        list
+    };
+    mock.set_windows(maps_windows(true));
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-maps-pause"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-maps-pause",
+        "Maps Pause",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    start_live_turn(
+        &core,
+        "chat-maps-pause",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-maps-pause"],
+    )
+    .await;
+
+    let (_replay, mut sub) = core.sessions.subscribe("chat-maps-pause", 0).unwrap();
+    let (reply, ()) = tokio::join!(
+        call_desktop_tool(
+            &agent,
+            "chat-maps-pause",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+        ),
+        async {
+            // 1. Approve Maps first.
+            let (app_req_id, app_q) = loop {
+                let je = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let AgentEvent::InputRequested {
+                    request_id,
+                    questions,
+                } = je.event
+                {
+                    break (request_id, questions.into_iter().next().unwrap());
+                }
+            };
+            assert!(app_q.id.starts_with("computer-use-app-"));
+            core.sessions
+                .respond_input(
+                    "chat-maps-pause",
+                    &app_req_id,
+                    vec![UserInputAnswer {
+                        question_id: app_q.id,
+                        labels: vec![cypher_proto::CU_ALLOW_SESSION_ACK.into()],
+                    }],
+                )
+                .unwrap();
+
+            // 2. Permission prompt pause card appears with sanitized summary + [Continue, Show Maps, Stop].
+            async fn next_pause_card(
+                sub: &mut tokio::sync::broadcast::Receiver<JournaledEvent>,
+            ) -> (String, cypher_proto::UserInputQuestion) {
+                loop {
+                    let je = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if let AgentEvent::InputRequested {
+                        request_id,
+                        questions,
+                    } = je.event
+                    {
+                        return (request_id, questions.into_iter().next().unwrap());
+                    }
+                }
+            }
+            let (mut req_id, q0) = next_pause_card(&mut sub).await;
+            assert!(req_id.starts_with(CU_RESUME_PREFIX));
+            assert_eq!(q0.options, ["Continue", "Show Maps", "Stop"]);
+            assert!(
+                q0.question
+                    .contains("Maps · Notifications (Not Now / Enable Notifications)"),
+                "pause card must display sanitized prompt summary: {}",
+                q0.question
+            );
+
+            // 3. Clicking `Show Maps` invokes `present_window_for_user` WITHOUT dismissing the pause wait!
+            let shown = client
+                .present_desktop_pause_window("chat-maps-pause", &req_id)
+                .await
+                .unwrap();
+            assert!(shown.presented);
+            assert_eq!(
+                mock.recorded_present_windows(),
+                vec![(SAFARI_PID, Some(CHILD))]
+            );
+
+            // 4. Clicking `Continue` 3 times via the real local SessionCommand path while the
+            //    prompt is STILL open keeps waiting gently with non-fatal feedback (NEVER
+            //    hard-terminating after 2 clicks!).
+            let handle = core.doc_host.open("chat-maps-pause").unwrap();
+            for attempt in 1..=3 {
+                let now = chrono::Utc::now().timestamp_millis();
+                let cmd_id = format!("continue-attempt-{attempt}");
+                handle
+                    .doc()
+                    .queue_command(&cypher_doc::SessionCommandEntry {
+                        id: cmd_id.clone(),
+                        payload: cypher_doc::SessionCommandPayload::RespondInput {
+                            request_id: req_id.clone(),
+                            answers: vec![UserInputAnswer {
+                                question_id: req_id.clone(),
+                                labels: vec![CU_CONTINUE_ACK.into()],
+                            }],
+                        },
+                        issued_by: core.device_id.clone(),
+                        issued_at: now,
+                        based_on: None,
+                        expires_at: None,
+                        status: cypher_doc::SessionCommandStatus::Pending,
+                        resolution: None,
+                        sent_at: Some(now),
+                        dismissed: false,
+                        author: None,
+                        forwarded_from: None,
+                    })
+                    .unwrap();
+                core.doc_host.drain_commands(&handle).await;
+                let status = handle
+                    .doc()
+                    .read_commands()
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.id == cmd_id)
+                    .unwrap()
+                    .status;
+                assert_eq!(
+                    status,
+                    cypher_doc::SessionCommandStatus::Applied,
+                    "continue attempt {attempt} must be applied via local command"
+                );
+                let (new_id, new_q) = next_pause_card(&mut sub).await;
+                assert_ne!(new_id, req_id);
+                assert_eq!(new_q.options, ["Continue", "Show Maps", "Stop"]);
+                assert!(
+                    new_q.question.contains("still open") && new_q.question.contains("Show Maps"),
+                    "gentle retry hint expected on attempt {attempt}: {}",
+                    new_q.question
+                );
+                req_id = new_id;
+            }
+
+            // 5. User handles the permission prompt directly in Maps WITHOUT clicking Continue:
+            //    ~500ms background polling detects prompt closed, drops rx (emitting InputResolved
+            //    so the UI card auto-dismisses!), and resumes seamlessly!
+            mock.set_windows(maps_windows(false));
+            let resolved_id = loop {
+                let je = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let AgentEvent::InputResolved { request_id } = je.event {
+                    break request_id;
+                }
+            };
+            assert_eq!(
+                resolved_id, req_id,
+                "background polling must auto-dismiss the active pause card via InputResolved"
+            );
+        }
+    );
+
+    let reply = reply.unwrap();
+    assert!(!reply.is_error, "{reply:?}");
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["status"], "resumed_reobserve");
+    assert_eq!(body["dispatch"], "not_sent");
+    assert_eq!(body["window"]["windowId"], WIN_SAFARI);
+    assert!(
+        mock.recorded_actions().is_empty(),
+        "auto-resume must not replay any stale click"
+    );
+
+    senders["chat-maps-pause"]
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    core.shutdown().await;
 }

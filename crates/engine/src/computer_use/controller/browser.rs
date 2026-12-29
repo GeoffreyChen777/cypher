@@ -298,6 +298,7 @@ impl DesktopController {
                     let mut approvals = lock(&self.inner.approvals);
                     let session = approvals.entry(guard.chat_id().into()).or_default();
                     session.isolated_page = true;
+                    session.allow_all_system = false;
                     session
                         .approved
                         .retain(|_, scope| !matches!(scope, super::AppScope::System(_)));

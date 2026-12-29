@@ -9,12 +9,13 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
-    AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, BatchOutcome, CancellationToken,
+    AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, CancellationToken,
     DeliveryRoute, DesktopAction, DesktopBackend, DesktopError, DesktopTarget, EscMonitorGuard,
     FocusMode, FrameSignature, HitTestResult, HudState, ImageFormat, MAX_SCREENSHOT_DIMENSION,
     OpenAppOutcome, Point, ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker,
     ScreenshotOutput, ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission,
-    TccStatus, UiRefTable, WindowInfo, approved_operation, normalize_app_name, validate_batch,
+    TccStatus, UiRefTable, WindowInfo, approved_operation, normalize_app_name,
+    system::is_eligible_system_action, validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
@@ -38,11 +39,12 @@ use super::settings::ComputerUseSettingsStore;
 use super::tools::{
     COMPUTER_USE_APPROVE_ALL_APPS_OPTION, COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode,
     DEFAULT_BACKGROUND_SETTLE_CAP_MS, DEFAULT_BACKGROUND_SETTLE_MS, DEFAULT_FALLBACK_SETTLE_MS,
-    DEFAULT_SMART_SETTLE_MAX_MS, MAX_POST_ACTION_SETTLE_MS, OPEN_APP_POLL_INTERVAL_MS,
-    POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS, SMART_SETTLE_POLL_INTERVAL_MS,
-    SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction, app_approval_question,
-    batch_has_mutating_action, display_capture_approval_question, parse_act_args,
-    parse_inspect_ui_args, parse_run_args, parse_screenshot_args, parse_windows_args,
+    DEFAULT_SMART_SETTLE_MAX_MS, LEGACY_APPROVE_ALL_APPS_OPTION, MAX_POST_ACTION_SETTLE_MS,
+    OPEN_APP_POLL_INTERVAL_MS, POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS,
+    SMART_SETTLE_POLL_INTERVAL_MS, SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction,
+    app_approval_question, batch_has_mutating_action, display_capture_approval_question,
+    parse_act_args, parse_inspect_ui_args, parse_run_args, parse_screenshot_args,
+    parse_windows_args,
 };
 
 #[cfg(target_os = "macos")]
@@ -83,6 +85,8 @@ pub enum ReleaseReason {
     TurnInterrupted,
     PhysicalEscape,
     StopRequested,
+    DecisionTimeout,
+    DecisionBlocked,
     IdleTimeout,
     SettingsDisabled,
     Shutdown,
@@ -96,6 +100,8 @@ impl ReleaseReason {
             Self::TurnInterrupted => "turn interrupted",
             Self::PhysicalEscape => "physical Esc pressed",
             Self::StopRequested => "desktop control stopped by user",
+            Self::DecisionTimeout => "timed out waiting for user to handle permission prompt",
+            Self::DecisionBlocked => "permission prompt remained unresolved",
             Self::IdleTimeout => "desktop control idle timeout expired",
             Self::SettingsDisabled => "Computer Use disabled in Settings",
             Self::Shutdown => "engine shutting down",
@@ -218,6 +224,21 @@ struct SessionApprovals {
     background_requested: HashSet<ApprovalKey>,
     isolated_page: bool,
     allow_all_non_sensitive_apps: bool,
+    /// True only when the local user explicitly confirmed `Allow all non-sensitive apps`
+    /// with local confirmation ack (enabling background-first + auto system fallback for
+    /// non-sensitive apps). Legacy raw labels keep this `false` (targeted only).
+    allow_all_system: bool,
+}
+
+/// Active permission-prompt pause target for the local `Show <App>` button.
+#[derive(Debug, Clone)]
+pub(super) struct ActivePauseTarget {
+    pub(super) request_id: String,
+    pub(super) pid: u32,
+    pub(super) window_id: u32,
+    pub(super) root_id: u32,
+    pub(super) app_name: String,
+    pub(super) bundle_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,7 +288,7 @@ struct ActiveDesktopLock {
     ui_refs: UiRefTable,
     bound: Option<WindowInfo>,
     decision: Option<WindowInfo>,
-    require_generation: bool,
+    active_pause: Option<ActivePauseTarget>,
     image_generation: Option<u64>,
     #[cfg(target_os = "macos")]
     browser: Option<browser::Browser>,
@@ -309,7 +330,8 @@ pub(super) struct RuntimeLinks {
 
 pub(super) struct DesktopInner {
     // Not tied to an actor, approval or 60s idle lock. Cleared on user turn end.
-    turn_stops: Mutex<HashMap<String, Option<String>>>,
+    // Maps chat_id -> (run_id, refusal_code) so retries in the same turn preserve exact attribution.
+    turn_stops: Mutex<HashMap<String, (Option<String>, &'static str)>>,
     pub(super) stalls: Mutex<HashMap<String, Vec<super::runner::TurnStall>>>,
     pub(super) task_keys: std::hash::RandomState,
     settings: ComputerUseSettingsStore,
@@ -905,6 +927,50 @@ impl DesktopController {
         }
     }
 
+    /// Bring the target application window of an active permission-prompt pause to the front
+    /// for the local user (`Show <App>` button) WITHOUT dismissing or resolving the pause wait.
+    pub fn present_paused_window(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<bool, EngineError> {
+        let (backend, policy, _) = self
+            .inner
+            .resolve_eligible_context()
+            .map_err(|err| EngineError::Other(err.to_string()))?;
+        if !request_id.starts_with(cypher_proto::CU_RESUME_PREFIX) {
+            return Ok(false);
+        }
+        let pause = {
+            let slot = lock(&self.inner.lock_state);
+            slot.as_ref()
+                .filter(|active| active.chat_id == chat_id && !active.cancel.is_cancelled())
+                .and_then(|active| active.active_pause.clone())
+                .filter(|pause| pause.request_id == request_id)
+        };
+        let Some(pause) = pause else {
+            return Ok(false);
+        };
+        let key = ApprovalKey::for_window(pause.pid, &pause.app_name, pause.bundle_id.as_deref());
+        if !self.inner.is_approved(chat_id, &key) {
+            return Ok(false);
+        }
+        policy
+            .check_target(pause.pid, pause.bundle_id.as_deref())
+            .map_err(|err| EngineError::Other(err.to_string()))?;
+        let window_id = if pause.window_id != 0 {
+            Some(pause.window_id)
+        } else if pause.root_id != 0 {
+            Some(pause.root_id)
+        } else {
+            None
+        };
+        backend
+            .present_window_for_user(pause.pid, window_id, &policy)
+            .map_err(|err| EngineError::Other(err.to_string()))?;
+        Ok(true)
+    }
+
     /// Tear down any parked warm `desktop_run` sub-runner for `chat_id` (e.g., on `SetChatConfig`).
     pub fn evict_warm_subrun(&self, chat_id: &str) {
         self.inner.evict_warm_subruns(Some(chat_id));
@@ -1015,7 +1081,7 @@ impl DesktopController {
                     ui_refs: UiRefTable::new(),
                     bound: None,
                     decision: None,
-                    require_generation: false,
+                    active_pause: None,
                     image_generation: None,
                     #[cfg(target_os = "macos")]
                     browser: None,
@@ -1146,10 +1212,10 @@ impl DesktopController {
         let mut approvals = lock(&self.inner.approvals);
         let set = approvals.entry(guard.chat_id.clone()).or_default();
         if set.run.as_ref() != Some(&run) {
-            *set = SessionApprovals {
-                run: Some(run.clone()),
-                ..Default::default()
-            };
+            // Persist session-scoped app/display approvals across user turns within
+            // this chat_id; only clear per-run non-activating open hints.
+            set.run = Some(run.clone());
+            set.background_requested.clear();
         }
         Ok(Some(run))
     }
@@ -1173,8 +1239,10 @@ impl DesktopController {
         let run = grant
             .map(|token| self.verify_rpc(chat_id, tool, token))
             .transpose()?;
-        if lock(&self.inner.turn_stops).get(chat_id) == Some(&run) {
-            return Ok(super::runner::blocked_reply("decision.stopped"));
+        if let Some((stopped_run, code)) = lock(&self.inner.turn_stops).get(chat_id).cloned()
+            && stopped_run == run
+        {
+            return Ok(super::runner::blocked_reply(code));
         }
         let args = if args.is_null() {
             serde_json::json!({})
@@ -1410,6 +1478,15 @@ impl DesktopController {
             "possibly_partial"
         };
         if entered && !browser_request && !guard.is_cancelled() {
+            let preserve_recoverable = result.as_ref().is_ok_and(|r| {
+                !r.is_error
+                    && serde_json::from_str::<Value>(&r.text).is_ok_and(|v| {
+                        matches!(
+                            v["status"].as_str(),
+                            Some("not_sent_reobserve" | "user_active")
+                        )
+                    })
+            });
             let current = self.bound(&guard).or_else(|| {
                 if tool == "desktop_act" {
                     previous.clone()
@@ -1421,9 +1498,9 @@ impl DesktopController {
                 && win.surface.is_some()
             {
                 match self.reconcile(&guard, &win, dispatch).await {
-                    Ok(Some(reply)) => result = Ok(reply),
+                    Ok(Some(reply)) if !preserve_recoverable => result = Ok(reply),
                     Err(err) => result = Err(err),
-                    Ok(None) => {}
+                    Ok(_) => {}
                 }
             }
         }
@@ -1437,16 +1514,31 @@ impl DesktopController {
                 .await;
             if let Err(err) = &result {
                 let code = super::runner::refusal_code(&err.to_string());
+                let release_reason = match code {
+                    "decision.stopped" => ReleaseReason::StopRequested,
+                    "decision.timeout" => ReleaseReason::DecisionTimeout,
+                    "decision.escape" => ReleaseReason::PhysicalEscape,
+                    "decision.cancelled"
+                        if surface::is_physical_escape_reason(
+                            guard.cancel_token().reason().as_deref(),
+                        ) =>
+                    {
+                        ReleaseReason::PhysicalEscape
+                    }
+                    "decision.cancelled" => ReleaseReason::TurnInterrupted,
+                    _ => ReleaseReason::DecisionBlocked,
+                };
                 if let Some(tracker) = &tracker {
                     let mut st = lock(tracker);
                     st.checkpoint_stop = Some((code, dispatch));
                     st.abort_reason = Some(format!(
-                        "[decision.stopped] {dispatch}. No further input; do not retry."
+                        "[{code}] {}",
+                        surface::checkpoint_stop_detail(code)
                     ));
                     st.force_stop.cancel();
                 }
                 self.inner
-                    .release_lock_by_id(guard.lock_id, ReleaseReason::StopRequested, false);
+                    .release_lock_by_id(guard.lock_id, release_reason, false);
                 result = Err(DesktopToolError::ToolFailed(format!(
                     "{err} Prior dispatch: {dispatch}."
                 )));
@@ -1861,7 +1953,7 @@ impl DesktopController {
         // Wait briefly (bounded, immediately cancellable by Esc) for a visible window to appear.
         let settle_start = std::time::Instant::now();
         let deadline = settle_start + Duration::from_millis(wait_ms);
-        let (matched_window, window_status) = loop {
+        let (matched_window, all_app_windows, window_status, effective_activated) = loop {
             guard.ensure_not_cancelled()?;
             let windows = self.list_windows_filtered(guard).await?;
             let candidates = windows
@@ -1869,21 +1961,14 @@ impl DesktopController {
                 .filter(|w| matches_opened_app(w, &outcome))
                 .collect::<Vec<_>>();
             if !candidates.is_empty() {
-                // A reopen is asynchronous. Do not silently observe an app
-                // that moved itself to the foreground after dispatch.
-                if !activate
-                    && !outcome.activated
-                    && (candidates.iter().any(|w| w.is_focused)
-                        || guard.backend.frontmost_pid().ok().flatten() == Some(pid))
-                {
-                    return Err(DesktopToolError::ToolFailed(
-                        "Application became frontmost during background open; stopped before binding."
-                            .into(),
-                    ));
-                }
-                // Multiple CG IDs may be one document plus a sheet. Collapse
-                // only verified relationships, never infer from z-order.
-                let mut surfaces = HashMap::new();
+                // Report honest activation state (cold launch or reopen may naturally
+                // activate on macOS; bind normally instead of erroring out).
+                let activated_now = outcome.activated
+                    || candidates.iter().any(|w| w.is_focused)
+                    || guard.backend.frontmost_pid().ok().flatten() == Some(pid);
+                // Resolve surfaces in Z-order; collapse verified same-root sheets/dialogs
+                // and skip non-blocking popovers attached to a listed root window.
+                let mut surfaces: Vec<WindowInfo> = Vec::new();
                 for candidate in &candidates {
                     let win = self.select_surface(guard, candidate).await?;
                     if win.surface.as_ref().is_some_and(|s| {
@@ -1893,16 +1978,42 @@ impl DesktopController {
                     }) {
                         continue;
                     }
-                    surfaces.insert(win.window_id, win);
+                    if !surfaces.iter().any(|existing| existing.window_id == win.window_id) {
+                        surfaces.push(win);
+                    }
                 }
-                if surfaces.len() != 1 {
-                    break (None, "multiple_windows");
+                if surfaces.is_empty() {
+                    break (None, candidates, "no_visible_window", activated_now);
                 }
-                break (surfaces.into_values().next(), "bound");
+                // Pick preferred window automatically even when the app has multiple windows:
+                // 1) backend-reported preferred_window_id (matching window_id or root_id)
+                // 2) focused window
+                // 3) first window listed in backend visible_window_ids
+                // 4) frontmost candidate in Z-order
+                let preferred = outcome
+                    .preferred_window_id
+                    .and_then(|pref| {
+                        surfaces.iter().position(|w| {
+                            w.window_id == pref
+                                || w.surface.as_ref().is_some_and(|s| s.root_id == pref)
+                        })
+                    })
+                    .or_else(|| surfaces.iter().position(|w| w.is_focused))
+                    .or_else(|| {
+                        outcome.visible_window_ids.iter().find_map(|vid| {
+                            surfaces.iter().position(|w| {
+                                w.window_id == *vid
+                                    || w.surface.as_ref().is_some_and(|s| s.root_id == *vid)
+                            })
+                        })
+                    })
+                    .unwrap_or(0);
+                let chosen = surfaces.remove(preferred);
+                break (Some(chosen), candidates, "bound", activated_now);
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                break (None, "no_visible_window");
+                break (None, Vec::new(), "no_visible_window", outcome.activated);
             }
             let sleep_dur = Duration::from_millis(OPEN_APP_POLL_INTERVAL_MS)
                 .min(deadline.saturating_duration_since(now));
@@ -1960,6 +2071,17 @@ impl DesktopController {
             WindowObservation::default()
         };
 
+        let mut visible_window_ids: Vec<u32> = Vec::new();
+        for id in &outcome.visible_window_ids {
+            if !visible_window_ids.contains(id) {
+                visible_window_ids.push(*id);
+            }
+        }
+        for w in &all_app_windows {
+            if !visible_window_ids.contains(&w.window_id) {
+                visible_window_ids.push(w.window_id);
+            }
+        }
         let total_ms = elapsed_ms(call_start);
         tracing::debug!(
             chat = %guard.chat_id(),
@@ -1969,8 +2091,9 @@ impl DesktopController {
             bundle_id = ?outcome.bundle_id,
             pid = ?outcome.pid,
             launched = outcome.launched,
-            activated = outcome.activated,
+            activated = effective_activated,
             window_status,
+            visible_window_count = visible_window_ids.len(),
             observed = should_observe && matched_window.is_some(),
             window_id = ?matched_window.as_ref().map(|w| w.window_id),
             act_ms,
@@ -1997,15 +2120,33 @@ impl DesktopController {
         payload.insert("pid".into(), serde_json::json!(outcome.pid));
         payload.insert("launched".into(), serde_json::json!(outcome.launched));
         payload.insert("requestedActivation".into(), serde_json::json!(activate));
-        payload.insert("activated".into(), serde_json::json!(outcome.activated));
+        payload.insert("activated".into(), serde_json::json!(effective_activated));
         payload.insert("windowStatus".into(), serde_json::json!(window_status));
+        if !visible_window_ids.is_empty() {
+            payload.insert(
+                "visibleWindowIds".into(),
+                serde_json::json!(visible_window_ids),
+            );
+        }
+        if all_app_windows.len() > 1 {
+            let summaries: Vec<Value> = all_app_windows
+                .iter()
+                .map(|w| {
+                    serde_json::json!({
+                        "windowId": w.window_id,
+                        "title": w.title,
+                        "isFocused": w.is_focused,
+                        "bounds": w.bounds,
+                    })
+                })
+                .collect();
+            payload.insert("windows".into(), Value::Array(summaries));
+        }
         if matched_window.is_none() {
-            let hint = if window_status == "multiple_windows" {
-                "List windows and explicitly select the intended windowId before acting."
-            } else {
-                "No visible window to bind. Ask the user to show or restore a window; do not retry via global input."
-            };
-            payload.insert("hint".into(), serde_json::json!(hint));
+            payload.insert(
+                "hint".into(),
+                serde_json::json!("No visible window to bind. Ask the user to show or restore a window; do not retry via global input."),
+            );
         }
         payload.insert("window".into(), serde_json::json!(matched_window));
         let image = attach_window_observation(&mut payload, obs);
@@ -2052,7 +2193,9 @@ impl DesktopController {
 
         let cap_backend = Arc::clone(guard.backend());
         let cap_policy = guard.policy().clone();
-        let epoch = self.inner.system_epoch(guard.chat_id(), win);
+        let epoch =
+            self.inner
+                .resolve_system_epoch(guard.chat_id(), win, guard.backend().as_ref());
         let cap_fut = async move {
             let start = std::time::Instant::now();
             let req = ScreenshotRequest {
@@ -2389,9 +2532,10 @@ impl DesktopController {
         let req_clone = request.clone();
         let cancel = guard.cancel.clone();
         let capture_target = expected.clone();
-        let epoch = expected
-            .as_ref()
-            .and_then(|w| self.inner.system_epoch(guard.chat_id(), w));
+        let epoch = expected.as_ref().and_then(|w| {
+            self.inner
+                .resolve_system_epoch(guard.chat_id(), w, guard.backend().as_ref())
+        });
         let (output, frame) = tokio::task::spawn_blocking(move || {
             if let Some(win) = &capture_target {
                 verify_window(backend.as_ref(), &policy, win)?;
@@ -2570,6 +2714,8 @@ impl DesktopController {
         }
         let mut ax_identities = vec![None; actions.len()];
         let mut consume_refs = false;
+        let mut system_epoch: Option<u64> = None;
+
         if mutating && bound_window.is_none() && focus_mode == FocusMode::Foreground {
             if let Some(pid) = guard.backend.frontmost_pid().map_err(failed)? {
                 let app = guard.backend.app_identity_for_pid(pid).map_err(failed)?;
@@ -2584,16 +2730,22 @@ impl DesktopController {
                 .into_iter()
                 .find(|w| w.is_focused);
             if let Some(win) = bound_window.as_ref() {
-                self.ensure_app_approved(
-                    guard,
-                    win.pid,
-                    &win.app_name,
-                    win.bundle_id.as_deref(),
-                    "send targeted input",
-                    "desktop_act",
-                    tool_call_id.clone(),
-                )
-                .await?;
+                let scope = self
+                    .ensure_app_approved(
+                        guard,
+                        win.pid,
+                        &win.app_name,
+                        win.bundle_id.as_deref(),
+                        "send targeted input",
+                        "desktop_act",
+                        tool_call_id.clone(),
+                    )
+                    .await?;
+                if scope == AppScope::Background {
+                    return Err(DesktopToolError::ToolFailed(
+                        "Background-only approval forbids foreground focus or activation.".into(),
+                    ));
+                }
                 let selected = self.select_surface(guard, win).await?;
                 if selected.surface.is_some() {
                     // A z-order hint is not a native input binding.
@@ -2601,81 +2753,29 @@ impl DesktopController {
                 }
             }
         }
+
         if mutating {
             let win = bound_window
                 .as_ref()
                 .ok_or_else(|| failed(stale_window()))?;
-            if win.surface.is_some() {
-                let state = lock(&self.inner.lock_state);
-                let active = state
-                    .as_ref()
-                    .filter(|s| s.lock_id == guard.lock_id)
-                    .ok_or_else(unauthorized)?;
-                let pointer = actions.iter().any(|a| {
-                    matches!(
-                        a,
-                        DesktopAction::Click { .. }
-                            | DesktopAction::Drag { .. }
-                            | DesktopAction::Scroll { .. }
-                            | DesktopAction::MoveMouse { .. }
-                    )
-                });
-                let image_coords = pointer
-                    && parsed.coordinate_space != CoordinateSpaceMode::Screen
-                    && active.last_screenshot.is_some();
-                let require = active.require_generation
-                    || win
-                        .surface
-                        .as_ref()
-                        .is_some_and(|s| s.kind != cypher_desktop_control::SurfaceKind::Window);
-                let valid = parsed.expected_generation.is_some_and(|g| {
-                    Some(g) == active.image_generation
-                        || (!image_coords
-                            && active.ui_refs.window_id() == Some(win.window_id)
-                            && active.ui_refs.generation() == g)
-                });
-                if (require || parsed.expected_generation.is_some()) && !valid {
-                    return Err(DesktopToolError::ToolFailed("[surface.generation] No input sent. Use the latest imageGeneration (image pixels) or generation (AX observation).".into()));
-                }
-            }
-            if let Some(generation) = parsed.expected_generation.filter(|g| *g >= 1 << 51)
-                && !lock(&self.inner.lock_state).as_ref().is_some_and(|s| {
-                    s.lock_id == guard.lock_id
-                        && s.visual
-                            .as_ref()
-                            .is_some_and(|f| f.generation == generation)
-                })
-            {
+            let scope = self
+                .ensure_app_approved(
+                    guard,
+                    win.pid,
+                    &win.app_name,
+                    win.bundle_id.as_deref(),
+                    "send targeted input",
+                    "desktop_act",
+                    tool_call_id,
+                )
+                .await?;
+            if scope == AppScope::Background && focus_mode == FocusMode::Foreground {
                 return Err(DesktopToolError::ToolFailed(
-                    "[system.not-sent] Stale visual generation. Inspect this window again.".into(),
+                    "Background-only approval forbids foreground focus or activation.".into(),
                 ));
             }
-            if parsed.automatic
-                && let Some(epoch) = self.inner.system_epoch(guard.chat_id(), win)
-                && self
-                    .plan_visual(guard, win, &actions)
-                    .await
-                    .inspect_err(|_| {
-                        self.inner.clear_screenshot(guard);
-                    })?
-            {
-                if actions.len() != 1
-                    || parsed.coordinate_space == CoordinateSpaceMode::Screen
-                    || parsed.screenshot_after == Some(false)
-                {
-                    return Err(DesktopToolError::ToolFailed("[system.not-sent] Use one action, latest window image coordinates and automatic post-observation.".into()));
-                }
-                return self
-                    .run_visual(
-                        guard,
-                        win,
-                        &actions[0],
-                        epoch,
-                        parsed.expected_generation,
-                        grant,
-                    )
-                    .await;
-            }
+            // Validate expectedGeneration ONLY for AX ref-based actions (ax_press, ax_set_value).
+            // Ordinary coordinate clicks, typing, scrolling, and hotkeys never require generation bitmasks.
             for (index, action) in actions.iter().enumerate() {
                 if let DesktopAction::AxPress { ref_id }
                 | DesktopAction::AxSetValue { ref_id, .. } = action
@@ -2689,8 +2789,6 @@ impl DesktopController {
                         .ui_refs
                         .resolve_with_generation(ref_id, parsed.expected_generation)
                         .map_err(failed)?;
-                    // A reused e1 is not an identity: even an embedded button
-                    // can become an unrelated native field on the next page.
                     if parsed.expected_generation != Some(entry.generation) {
                         return Err(DesktopToolError::ToolFailed(
                             "[ax.generation-required] No input sent. Pass expectedGeneration from the same observation as the ref.".into(),
@@ -2718,58 +2816,15 @@ impl DesktopController {
                     }
                 }
             }
-            let checks = actions.clone();
-            let expected = win.clone();
-            let backend = guard.backend.clone();
-            let policy = guard.policy.clone();
-            let preflight_cancel = guard.cancel.clone();
-            let preflight = tokio::task::spawn_blocking(move || {
-                for action in &checks {
-                    if !matches!(action, DesktopAction::Wait { .. }) {
-                        verify_step(
-                            backend.as_ref(),
-                            &policy,
-                            &expected,
-                            focus_mode,
-                            action,
-                            &preflight_cancel,
-                        )?;
-                    }
-                }
-                Ok::<_, DesktopError>(())
-            })
-            .await
-            .map_err(|_| failed(stale_window()))?;
-            if let Err(e) = preflight {
-                if !self
-                    .require_window(guard, win.window_id)
-                    .await
-                    .is_ok_and(|w| same_window(win, &w))
-                {
-                    self.inner.bind(guard, None, true)?;
-                }
-                return Err(failed(e));
-            }
-            self.ensure_app_approved(
-                guard,
-                win.pid,
-                &win.app_name,
-                win.bundle_id.as_deref(),
-                "send targeted input",
-                "desktop_act",
-                tool_call_id,
-            )
-            .await?;
+            // Keep window binding alive (do not wipe reusable binding or screenshot space).
             self.inner.bind(guard, Some(win), false)?;
-            // Even targeted actions invalidate any prior system-input ticket.
-            if let Some(active) = lock(&self.inner.lock_state)
-                .as_mut()
-                .filter(|a| a.lock_id == guard.lock_id)
-            {
-                active.visual = None;
-                active.image_generation = None;
+            if parsed.automatic && scope != AppScope::Background {
+                system_epoch =
+                    self.inner
+                        .resolve_system_epoch(guard.chat_id(), win, guard.backend.as_ref());
             }
         }
+
         guard.ensure_not_cancelled()?;
         let expected_window = bound_window.clone();
         let expected_window_id = expected_window.as_ref().map(|w| w.window_id);
@@ -2798,158 +2853,321 @@ impl DesktopController {
             Some(format!("{} action(s)", actions.len())),
         );
 
+        let mut cached_visual_frame = lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|a| a.lock_id == guard.lock_id)
+            .and_then(|a| a.visual.as_ref().map(visual::clone_visual_frame));
+        let continuing_system_target = expected_window.as_ref().is_some_and(|win| {
+            lock(&self.inner.lock_state)
+                .as_ref()
+                .filter(|a| a.lock_id == guard.lock_id)
+                .and_then(|a| a.system_target.as_ref())
+                .is_some_and(|(w, _)| same_window(w, win))
+        });
+
         let act_start = std::time::Instant::now();
-        let backend = Arc::clone(guard.backend());
-        let policy = guard.policy().clone();
-        let cancel = guard.cancel_token().clone();
-        let chat_id = guard.chat_id().to_string();
-        let lock_id = guard.lock_id();
-        let inner = Arc::clone(&self.inner);
-        let actions_for_exec = actions;
-        let bound_window_for_exec = bound_window;
-        let input_attempted = guard.input_attempted.clone();
+        let mut completed: Vec<ActionOutcome> = Vec::with_capacity(actions.len());
+        let mut ax_dur = Duration::ZERO;
+        let mut ran_ax = false;
+        let mut in_tier3 = false;
 
-        let batch = tokio::task::spawn_blocking(move || {
-            let mut completed = Vec::with_capacity(actions_for_exec.len());
-            let mut ax_dur = Duration::ZERO;
-            let mut ran_ax = false;
+        let abort_with_completed = |completed_actions: usize, guard: &DesktopGuard| {
+            let reason = guard
+                .cancel_token()
+                .reason()
+                .unwrap_or_else(|| "cancelled".into());
+            failed(DesktopError::Aborted {
+                completed_actions,
+                reason,
+            })
+        };
 
-            for (index, action) in actions_for_exec.iter().enumerate() {
-                if cancel.is_cancelled() {
-                    return Err(DesktopError::Aborted {
-                        completed_actions: completed.len(),
-                        reason: cancel
-                            .reason()
-                            .unwrap_or_else(|| "cancelled before action".into()),
+        for (index, action) in actions.iter().enumerate() {
+            if guard.is_cancelled() {
+                return Err(if completed.is_empty() {
+                    guard.ensure_not_cancelled().unwrap_err()
+                } else {
+                    abort_with_completed(completed.len(), guard)
+                });
+            }
+
+            if let DesktopAction::Wait { duration_ms } = action {
+                if let Err(err) = cancellable_sleep(guard, Duration::from_millis(*duration_ms)).await
+                {
+                    return Err(if completed.is_empty() {
+                        err
+                    } else {
+                        abort_with_completed(completed.len(), guard)
                     });
                 }
+                completed.push(ActionOutcome {
+                    index,
+                    action_kind: action.kind_name().to_string(),
+                    hit_test: None,
+                    end_hit_test: None,
+                    delivery_route: None,
+                    requires_observation: false,
+                    focus_confirmed: None,
+                });
+                continue;
+            }
 
-                let step_target = if matches!(action, DesktopAction::Wait { .. }) {
-                    None
+            let win = expected_window
+                .as_ref()
+                .ok_or_else(|| failed(stale_window()))?;
+
+            // Mid-batch surface & permission-prompt boundary check.
+            if index > 0 && win.surface.is_some() {
+                let probed = self.select_surface(guard, win).await?;
+                if !surface::same_surface(win, &probed) {
+                    // Stop the batch before dispatching dependent input to a changed surface;
+                    // post-action `reconcile` in `dispatch_tool` will deliver the fresh surface.
+                    break;
+                }
+            }
+
+            let is_tier1_ax = matches!(
+                action,
+                DesktopAction::AxPress { .. }
+                    | DesktopAction::AxSetValue { .. }
+                    | DesktopAction::AxMenu { .. }
+            );
+
+            // Tier 1: Background AX actions & AX menu paths (never require system input).
+            if is_tier1_ax {
+                let step_start = std::time::Instant::now();
+                let mut step_out = self
+                    .execute_targeted_step(
+                        guard,
+                        win,
+                        focus_mode,
+                        action,
+                        ax_identities[index],
+                        index,
+                    )
+                    .await
+                    .map_err(|err| {
+                        self.handle_act_step_error(guard, win, &err);
+                        failed(err)
+                    })?;
+                ran_ax = true;
+                ax_dur += step_start.elapsed();
+                if step_out.requires_observation || consume_refs {
+                    step_out.requires_observation = true;
+                    if let Some(active) = lock(&self.inner.lock_state)
+                        .as_mut()
+                        .filter(|a| a.lock_id == guard.lock_id)
+                    {
+                        active.awaiting_observation = Some((win.pid, win.window_id));
+                    }
+                    if batch_has_mutating_action(&actions[index + 1..]) {
+                        return Err(DesktopToolError::ToolFailed(format!(
+                            "[effect.unobserved] Step {} dispatched via {}; no dependent steps sent. Inspect windowId {} and confirm focus and result. Do not replay.",
+                            index + 1,
+                            step_out.delivery_route.map_or("unknown", |r| r.as_str()),
+                            win.window_id
+                        )));
+                    }
+                }
+                completed.push(step_out);
+                if consume_refs {
+                    break;
+                }
+                continue;
+            }
+
+            // Tier 2 -> Tier 3 seamless escalation ladder for pointer & keyboard actions.
+            let can_use_tier3 = system_epoch.is_some();
+            let mut use_tier3 = false;
+
+            if can_use_tier3 {
+                let needs_probe = in_tier3
+                    || (continuing_system_target
+                        && matches!(
+                            action,
+                            DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }
+                        ))
+                    || cypher_desktop_control::is_chromium_family_bundle_id(
+                        win.bundle_id.as_deref(),
+                    )
+                    || matches!(action, DesktopAction::Drag { .. });
+                let visual_target = if needs_probe {
+                    true
                 } else {
-                    let win = bound_window_for_exec.as_ref().ok_or_else(stale_window)?;
-                    let (current_backend, current_policy, _) = inner
-                        .resolve_eligible_context()
-                        .map_err(|_| stale_window())?;
-                    if current_policy != policy
-                        || !Arc::ptr_eq(&current_backend, &backend)
-                        || inner.is_read_only_session(&chat_id)
-                        || inner.ensure_session_computer_use_enabled(&chat_id).is_err()
-                        || !inner.is_approved(
-                            &chat_id,
-                            &ApprovalKey::for_window(
-                                win.pid,
-                                &win.app_name,
-                                win.bundle_id.as_deref(),
-                            ),
-                        )
-                    {
-                        return Err(DesktopError::InvalidArgument {
-                            detail: "Desktop permission changed or read-only".into(),
-                        });
-                    }
-                    verify_step(backend.as_ref(), &policy, win, focus_mode, action, &cancel)?;
-                    if cancel.is_cancelled()
-                        || !lock(&inner.lock_state).as_ref().is_some_and(|a| {
-                            a.lock_id == lock_id
-                                && a.esc_guard.is_some()
-                                && a.bound.as_ref().is_some_and(|b| same_window(b, win))
-                        })
-                    {
-                        return Err(DesktopError::Aborted {
-                            completed_actions: completed.len(),
-                            reason: "desktop control stopped".into(),
-                        });
-                    }
-                    let mut target = DesktopTarget::from_window(win, focus_mode);
-                    target.ax_identity = ax_identities[index];
-                    Some(target)
+                    let backend = Arc::clone(guard.backend());
+                    let policy = guard.policy().clone();
+                    let cancel = guard.cancel_token().clone();
+                    let win_clone = win.clone();
+                    let action_clone = action.clone();
+                    tokio::task::spawn_blocking(move || {
+                        verify_window(backend.as_ref(), &policy, &win_clone)?;
+                        backend.needs_system_input(&win_clone, &action_clone, &policy, &cancel)
+                    })
+                    .await
+                    .map_err(|_| failed(stale_window()))?
+                    .map_err(failed)?
                 };
+                if visual_target {
+                    if !is_eligible_system_action(action) {
+                        return Err(DesktopToolError::ToolFailed(
+                            "[system.not-sent] Action or hotkey is not permitted for system mouse/keyboard input.".into(),
+                        ));
+                    }
+                    use_tier3 = true;
+                }
+            }
 
-                let is_ax = matches!(
-                    action,
-                    DesktopAction::AxPress { .. }
-                        | DesktopAction::AxSetValue { .. }
-                        | DesktopAction::AxMenu { .. }
-                );
-                let step_start = is_ax.then(std::time::Instant::now);
-                let step_outcome = match action {
-                    DesktopAction::Wait { duration_ms } => {
-                        if cancel.wait_timeout(Duration::from_millis(*duration_ms)) {
-                            return Err(DesktopError::Aborted {
-                                completed_actions: completed.len(),
-                                reason: cancel
-                                    .reason()
-                                    .unwrap_or_else(|| "cancelled during wait".into()),
-                            });
+            if !use_tier3 {
+                // Tier 2: Sky-style background window events (or explicit foreground mode).
+                match self
+                    .execute_targeted_step(
+                        guard,
+                        win,
+                        focus_mode,
+                        action,
+                        ax_identities[index],
+                        index,
+                    )
+                    .await
+                {
+                    Ok(out) => {
+                        if out.focus_confirmed == Some(false) {
+                            if can_use_tier3 && is_eligible_system_action(action) {
+                                // Tier 2 background click didn't confirm AX focus -> seamlessly escalate to Tier 3!
+                                use_tier3 = true;
+                            } else {
+                                // Background-only (or non-system scope): never activate or move cursor.
+                                completed.push(out);
+                                if batch_has_mutating_action(&actions[index + 1..]) {
+                                    break;
+                                }
+                            }
+                        } else {
+                            completed.push(out);
                         }
-                        ActionOutcome {
+                    }
+                    Err(err) => {
+                        if can_use_tier3
+                            && is_eligible_system_action(action)
+                            && is_tier2_fallback_eligible_error(&err)
+                        {
+                            // Tier 2 background delivery failed -> seamlessly escalate to Tier 3!
+                            use_tier3 = true;
+                        } else {
+                            self.handle_act_step_error(guard, win, &err);
+                            return Err(failed(err));
+                        }
+                    }
+                }
+            }
+
+            if use_tier3 {
+                let epoch = system_epoch.ok_or_else(|| {
+                    DesktopToolError::ToolFailed(
+                        "[system.not-sent] System input is not authorized for this app.".into(),
+                    )
+                })?;
+                match self
+                    .execute_tier3_action(
+                        guard,
+                        win,
+                        action,
+                        epoch,
+                        &mut cached_visual_frame,
+                        grant,
+                    )
+                    .await?
+                {
+                    visual::Tier3Outcome::Dispatched => {
+                        in_tier3 = true;
+                        completed.push(ActionOutcome {
                             index,
                             action_kind: action.kind_name().to_string(),
                             hit_test: None,
                             end_hit_test: None,
-                            delivery_route: None,
+                            delivery_route: Some(DeliveryRoute::GuardedForegroundFallback),
                             requires_observation: false,
-                            focus_confirmed: None,
-                        }
+                            focus_confirmed: Some(true),
+                        });
                     }
-                    _ => {
-                        input_attempted.store(true,std::sync::atomic::Ordering::Release);
-                        let mut out = match backend.perform_action_targeted(
-                            action,
-                            step_target.as_ref(),
-                            &policy,
-                            &cancel,
-                        ) {
-                            Ok(out) => out,
-                            Err(DesktopError::Aborted { reason, .. }) => {
-                                return Err(DesktopError::Aborted {
-                                    completed_actions: completed.len(),
-                                    reason,
-                                });
-                            }
-                            Err(other) => return Err(other),
+                    visual::Tier3Outcome::Reobserve => {
+                        // Window geometry changed on activation (ReadyGeometryChanged):
+                        // re-observe cleanly with the new window geometry and NEVER mark is_error: true!
+                        let refreshed = match self.require_window(guard, win.window_id).await {
+                            Ok(live) => match self.select_surface(guard, &live).await {
+                                Ok(selected) => selected,
+                                Err(_) => live,
+                            },
+                            Err(_) => win.clone(),
                         };
-                        if out.requires_observation || consume_refs {
-                            let win = bound_window_for_exec.as_ref().ok_or_else(stale_window)?;
-                            let mut slot = lock(&inner.lock_state);
-                            let active = slot.as_mut()
-                                .filter(|a| a.lock_id == lock_id)
-                                .ok_or_else(stale_window)?;
-                            active.awaiting_observation = Some((win.pid, win.window_id));
-                            out.requires_observation = true;
-                            if batch_has_mutating_action(&actions_for_exec[index + 1..]) {
-                                return Err(DesktopError::InvalidArgument {
-                                    detail: format!(
-                                        "[effect.unobserved] Step {} dispatched via {}; no dependent steps sent. Inspect windowId {} and confirm focus and result. Do not replay.",
-                                        index + 1, out.delivery_route.map_or("unknown", |r| r.as_str()), win.window_id
-                                    ),
-                                });
-                            }
-                        }
-                        out.index = index;
-                        out
+                        let _ = self.inner.bind(guard, Some(&refreshed), false);
+                        let obs = self.observe_window(guard, &refreshed).await;
+                        let total_ms = elapsed_ms(call_start);
+                        let mut payload = serde_json::Map::new();
+                        let image = attach_window_observation(&mut payload, obs);
+                        payload.insert("status".into(), "not_sent_reobserve".into());
+                        payload.insert("effectVerified".into(), false.into());
+                        payload.insert(
+                            "completed".into(),
+                            Value::Array(
+                                completed.iter().map(serialize_completed_outcome).collect(),
+                            ),
+                        );
+                        payload.insert("window".into(), serde_json::json!(refreshed));
+                        payload.insert(
+                            "guidance".into(),
+                            "Window geometry changed on activation; no action events were sent for this step. Locate the target in the refreshed screenshot before acting."
+                                .into(),
+                        );
+                        payload.insert(
+                            "timing".into(),
+                            serde_json::json!({ "totalMs": total_ms }),
+                        );
+                        return Ok(DesktopToolReply {
+                            text: Value::Object(payload).to_string(),
+                            images: image.into_iter().collect(),
+                            is_error: false,
+                        });
                     }
-                };
-                if let Some(started) = step_start {
-                    ran_ax = true;
-                    ax_dur += started.elapsed();
+                    visual::Tier3Outcome::UserActive => {
+                        // User is currently moving mouse or typing: return recoverable status
+                        // without poisoning session approvals, unbinding, or setting yielded!
+                        let total_ms = elapsed_ms(call_start);
+                        let mut payload = serde_json::Map::new();
+                        payload.insert("status".into(), "user_active".into());
+                        payload.insert("effectVerified".into(), false.into());
+                        payload.insert(
+                            "completed".into(),
+                            Value::Array(
+                                completed.iter().map(serialize_completed_outcome).collect(),
+                            ),
+                        );
+                        payload.insert(
+                            "guidance".into(),
+                            "User is currently using mouse or keyboard. Pause briefly and retry without re-requesting approval."
+                                .into(),
+                        );
+                        payload.insert(
+                            "timing".into(),
+                            serde_json::json!({ "totalMs": total_ms }),
+                        );
+                        return Ok(DesktopToolReply {
+                            text: Value::Object(payload).to_string(),
+                            images: Vec::new(),
+                            is_error: false,
+                        });
+                    }
                 }
-                completed.push(step_outcome);
             }
-            Ok((
-                BatchOutcome { completed },
-                ran_ax.then_some(ax_dur.as_millis() as u64),
-            ))
-        })
-        .await
-        .map_err(|_| DesktopToolError::ToolFailed("desktop_act task failed".into()))?;
-        let (outcome, ax_ms_opt) = batch.map_err(|err| {
-            // These native errors follow an actual dispatch. Keep the
-            // observation target even when retiring the input binding.
-            if let DesktopError::InvalidArgument { detail } = &err
-                && (detail.starts_with("[pointer.focus-unconfirmed]")
-                    || detail.starts_with("[ax.press-unconfirmed]"))
+        }
+
+        let ax_ms_opt = ran_ax.then_some(ax_dur.as_millis() as u64);
+        if mutating {
+            // Mutating actions invalidate ephemeral AX refs, while keeping the window binding alive.
+            self.inner.clear_refs(guard);
+            // A pre-action screenshot is not an observation of this dispatch.
+            // A successful post-action screenshot or later matching inspection clears this barrier.
+            if self.inner.has_active_subrun(guard.chat_id())
                 && let Some(win) = &expected_window
                 && let Some(active) = lock(&self.inner.lock_state)
                     .as_mut()
@@ -2957,46 +3175,30 @@ impl DesktopController {
             {
                 active.awaiting_observation = Some((win.pid, win.window_id));
             }
-            let _ = self.inner.bind(guard, None, true);
-            failed(err)
-        })?;
-        if consume_refs
-            || (mutating
-                && expected_window
-                    .as_ref()
-                    .is_some_and(|w| w.surface.is_some()))
-        {
-            self.inner.clear_refs(guard);
-            if expected_window
-                .as_ref()
-                .is_some_and(|w| w.surface.is_some())
-            {
-                self.inner.clear_screenshot(guard);
-            }
-        }
-        // A pre-action screenshot is not an observation of this dispatch.
-        // A successful post-action image or a later, matching AX observation
-        // clears this barrier; neither independently verifies the user's goal.
-        if mutating
-            && self.inner.has_active_subrun(guard.chat_id())
-            && let Some(win) = &expected_window
-            && let Some(active) = lock(&self.inner.lock_state)
-                .as_mut()
-                .filter(|a| a.lock_id == guard.lock_id)
-        {
-            active.awaiting_observation = Some((win.pid, win.window_id));
         }
         let act_ms = elapsed_ms(act_start);
 
         // Check cancellation right after the batch finishes so physical Esc / StopDesktopControl
         // fired as the last action completed aborts cleanly instead of skipping post-action settle.
-        guard.ensure_not_cancelled()?;
+        if guard.is_cancelled() {
+            return Err(if completed.is_empty() {
+                guard.ensure_not_cancelled().unwrap_err()
+            } else {
+                abort_with_completed(completed.len(), guard)
+            });
+        }
 
-        let delivery_route = summarize_delivery_route(&outcome.completed);
+        let delivery_route = summarize_delivery_route_wire(&completed);
+        let completed_json = Value::Array(
+            completed
+                .iter()
+                .map(serialize_completed_outcome)
+                .collect(),
+        );
 
         // Check landed click/drag hit-tests against desktop, Dock, or expected target window.
         let hit_mismatch = detect_hit_mismatch(
-            &outcome.completed,
+            &completed,
             expected_window_id,
             expected_window.as_ref(),
         );
@@ -3007,11 +3209,12 @@ impl DesktopController {
                 window_id: win.window_id,
             };
             let target_display_id = Some(win.display_id);
-            let is_background_window = !self
-                .list_windows_filtered(guard)
-                .await?
-                .iter()
-                .any(|w| same_window(win, w) && w.is_focused);
+            let is_background_window = !in_tier3
+                && !self
+                    .list_windows_filtered(guard)
+                    .await?
+                    .iter()
+                    .any(|w| same_window(win, w) && w.is_focused);
             let (settle_ms, settle_mode) = self
                 .wait_for_post_action_settle(
                     guard,
@@ -3024,7 +3227,6 @@ impl DesktopController {
                 .await?;
             guard.ensure_not_cancelled()?;
 
-            self.inner.clear_screenshot(guard);
             let req = ScreenshotRequest {
                 target,
                 region: None,
@@ -3040,7 +3242,9 @@ impl DesktopController {
             let policy = guard.policy().clone();
             let expected = win.clone();
             let cancel = guard.cancel.clone();
-            let epoch = self.inner.system_epoch(guard.chat_id(), win);
+            let epoch =
+                self.inner
+                    .resolve_system_epoch(guard.chat_id(), win, guard.backend().as_ref());
             let capture_res = tokio::task::spawn_blocking(move || {
                 verify_window(backend.as_ref(), &policy, &expected)?;
                 let result = visual::capture(
@@ -3063,9 +3267,7 @@ impl DesktopController {
             match capture_res {
                 Ok((mut output, frame)) => {
                     let mut marker_applied = false;
-                    if frame.is_none()
-                        && let Some(marker) = last_marker
-                    {
+                    if let Some(marker) = last_marker {
                         match output.apply_marker(marker) {
                             Ok(applied) => marker_applied = applied,
                             Err(err) => {
@@ -3094,7 +3296,7 @@ impl DesktopController {
                     tracing::debug!(
                         chat = %guard.chat_id(),
                         tool = "desktop_act",
-                        completed = outcome.completed.len(),
+                        completed = completed.len(),
                         act_ms,
                         ax_ms = ?ax_ms_opt,
                         settle_ms,
@@ -3106,7 +3308,7 @@ impl DesktopController {
                         "desktop_act completed"
                     );
                     let mut payload = serde_json::json!({
-                        "completed": outcome.completed,
+                        "completed": completed_json,
                         "status": if mutating { "dispatched_unverified" } else { "waited" },
                         "guidance": DISPATCH_GUIDANCE,
                         "effectVerified": false,
@@ -3131,7 +3333,6 @@ impl DesktopController {
                     )));
                 }
                 Err(_) => {
-                    self.inner.bind(guard, None, true)?;
                     tracing::debug!(
                         chat = %guard.chat_id(),
                         "post-action screenshot skipped"
@@ -3146,7 +3347,7 @@ impl DesktopController {
         tracing::debug!(
             chat = %guard.chat_id(),
             tool = "desktop_act",
-            completed = outcome.completed.len(),
+            completed = completed.len(),
             act_ms,
             ax_ms = ?ax_ms_opt,
             settle_ms = settle,
@@ -3156,7 +3357,7 @@ impl DesktopController {
             "desktop_act completed"
         );
         let mut payload = serde_json::json!({
-            "completed": outcome.completed,
+            "completed": completed_json,
             "status": if mutating { "dispatched_unverified" } else { "waited" },
             "guidance": DISPATCH_GUIDANCE,
             "effectVerified": false,
@@ -3169,6 +3370,102 @@ impl DesktopController {
         }
         attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
         Ok(DesktopToolReply::ok(payload.to_string()))
+    }
+
+    /// Execute one Tier 1 (AX) or Tier 2 (background window events / explicit foreground)
+    /// action with full policy, approval, lock, and Esc verification.
+    async fn execute_targeted_step(
+        &self,
+        guard: &DesktopGuard,
+        win: &WindowInfo,
+        focus_mode: FocusMode,
+        action: &DesktopAction,
+        ax_identity: Option<(u64, Option<u64>)>,
+        index: usize,
+    ) -> Result<ActionOutcome, DesktopError> {
+        let backend = Arc::clone(guard.backend());
+        let policy = guard.policy().clone();
+        let cancel = guard.cancel_token().clone();
+        let chat_id = guard.chat_id().to_string();
+        let lock_id = guard.lock_id();
+        let inner = Arc::clone(&self.inner);
+        let win = win.clone();
+        let action = action.clone();
+        let input_attempted = guard.input_attempted.clone();
+
+        tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() {
+                return Err(DesktopError::Aborted {
+                    completed_actions: index,
+                    reason: cancel
+                        .reason()
+                        .unwrap_or_else(|| "cancelled before action".into()),
+                });
+            }
+            let (current_backend, current_policy, _) = inner
+                .resolve_eligible_context()
+                .map_err(|_| stale_window())?;
+            if current_policy != policy
+                || !Arc::ptr_eq(&current_backend, &backend)
+                || inner.is_read_only_session(&chat_id)
+                || inner.ensure_session_computer_use_enabled(&chat_id).is_err()
+                || !inner.is_approved(
+                    &chat_id,
+                    &ApprovalKey::for_window(win.pid, &win.app_name, win.bundle_id.as_deref()),
+                )
+            {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "Desktop permission changed or read-only".into(),
+                });
+            }
+            verify_step(backend.as_ref(), &policy, &win, focus_mode, &action, &cancel)?;
+            if cancel.is_cancelled()
+                || !lock(&inner.lock_state).as_ref().is_some_and(|a| {
+                    a.lock_id == lock_id
+                        && a.esc_guard.is_some()
+                        && a.bound.as_ref().is_some_and(|b| same_window(b, &win))
+                })
+            {
+                return Err(DesktopError::Aborted {
+                    completed_actions: index,
+                    reason: "desktop control stopped".into(),
+                });
+            }
+            let mut target = DesktopTarget::from_window(&win, focus_mode);
+            target.ax_identity = ax_identity;
+            input_attempted.store(true, std::sync::atomic::Ordering::Release);
+            let mut out = match backend.perform_action_targeted(
+                &action,
+                Some(&target),
+                &policy,
+                &cancel,
+            ) {
+                Ok(out) => out,
+                Err(DesktopError::Aborted { reason, .. }) => {
+                    return Err(DesktopError::Aborted {
+                        completed_actions: index,
+                        reason,
+                    });
+                }
+                Err(other) => return Err(other),
+            };
+            out.index = index;
+            Ok(out)
+        })
+        .await
+        .map_err(|_| DesktopError::Platform {
+            detail: "desktop_act step task failed".into(),
+        })?
+    }
+
+    /// Only unbind the active window when it actually disappeared/changed; keep reusable
+    /// window bindings intact across recoverable errors.
+    fn handle_act_step_error(&self, guard: &DesktopGuard, win: &WindowInfo, err: &DesktopError) {
+        let should_unbind = matches!(err, DesktopError::NotFound { .. })
+            || verify_window(guard.backend.as_ref(), guard.policy(), win).is_err();
+        if should_unbind {
+            let _ = self.inner.bind(guard, None, true);
+        }
     }
 
     async fn probe_frame_signature(&self, guard: &DesktopGuard) -> Option<FrameSignature> {
@@ -3482,14 +3779,46 @@ impl DesktopController {
                 .get(guard.chat_id())
                 .and_then(|s| s.epochs.get(&key))
                 .copied()
-                && guard.backend.process_epoch(pid) != Some(epoch)
+                && pid != 0
             {
-                return Err(failed(stale_window()));
+                match guard.backend.process_epoch(pid) {
+                    Some(live) if live == epoch => {}
+                    Some(_) => return Err(failed(stale_window())),
+                    None => {
+                        return Err(failed(DesktopError::NotFound {
+                            detail: format!("target window/process (pid {pid}) not found"),
+                        }));
+                    }
+                }
             }
-            if let AppScope::System(epoch) = scope
-                && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch)
-            {
-                return Err(failed(stale_window()));
+            if let AppScope::System(epoch) = scope {
+                if let Some(expected_epoch) = epoch {
+                    if pid != 0 {
+                        match guard.backend.process_epoch(pid) {
+                            Some(live) if live == expected_epoch => {}
+                            Some(_) => return Err(failed(stale_window())),
+                            None => {
+                                return Err(failed(DesktopError::NotFound {
+                                    detail: format!("target window/process (pid {pid}) not found"),
+                                }));
+                            }
+                        }
+                    }
+                } else if pid != 0 {
+                    // `allow_all_system` dynamic grant: pin the live process epoch for this app.
+                    if let Some(live_epoch) = guard.backend.process_epoch(pid) {
+                        let mut approvals = lock(&self.inner.approvals);
+                        if let Some(set) = approvals.get_mut(guard.chat_id()) {
+                            set.epochs.insert(key.clone(), live_epoch);
+                            set.approved
+                                .insert(key.clone(), AppScope::System(Some(live_epoch)));
+                        }
+                    } else {
+                        return Err(failed(DesktopError::NotFound {
+                            detail: format!("target window/process (pid {pid}) not found"),
+                        }));
+                    }
+                }
             }
             return Ok(
                 if lock(&self.inner.approvals)
@@ -3513,16 +3842,13 @@ impl DesktopController {
             tool_name,
             tool_call_id,
         );
-        if self.inner.is_read_only_session(guard.chat_id())
-            || !matches!(key, ApprovalKey::BundleId(..))
-            || lock(&self.inner.approvals)
+        let system_input_offered = !self.inner.is_read_only_session(guard.chat_id())
+            && matches!(key, ApprovalKey::BundleId(..))
+            && !lock(&self.inner.approvals)
                 .get(guard.chat_id())
-                .is_some_and(|s| s.isolated_page)
-        {
-            question
-                .options
-                .retain(|option| option != cypher_proto::CU_SYSTEM_OPTION);
-            let note = "This session: background or targeted access only, subject to current permissions. No system input.";
+                .is_some_and(|s| s.isolated_page);
+        if !system_input_offered {
+            let note = "This session: background or targeted access only, subject to current permissions (no system mouse/keyboard input).";
             question.question = format!("Allow access to {app_name}? {note}");
             if let Some(card) = question.permission.as_mut().and_then(|p| p.card.as_mut()) {
                 card.text.en.why = vec![cypher_proto::CardSegment {
@@ -3534,8 +3860,15 @@ impl DesktopController {
             }
         }
         let label = bundle_id.unwrap_or(app_name);
-        self.request_approval(guard, key, question_id, question, label)
-            .await
+        self.request_approval(
+            guard,
+            key,
+            question_id,
+            question,
+            label,
+            system_input_offered,
+        )
+        .await
     }
 
     async fn ensure_display_capture_approved(
@@ -3559,11 +3892,13 @@ impl DesktopController {
             question_id,
             question,
             "display capture",
+            false,
         )
         .await
         .map(|_| ())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn request_approval(
         &self,
         guard: &DesktopGuard,
@@ -3571,6 +3906,7 @@ impl DesktopController {
         question_id: String,
         question: UserInputQuestion,
         target_label: &str,
+        system_input_offered: bool,
     ) -> Result<AppScope, DesktopToolError> {
         guard.ensure_not_cancelled()?;
         let pid = match key {
@@ -3581,10 +3917,6 @@ impl DesktopController {
             .then(|| guard.backend.process_epoch(pid))
             .flatten();
         guard.update_hud("Awaiting approval", Some(target_label.to_string()));
-        let offered = question
-            .options
-            .iter()
-            .any(|o| o == cypher_proto::CU_SYSTEM_OPTION);
 
         let rx = self
             .inner
@@ -3619,21 +3951,47 @@ impl DesktopController {
         if epoch.is_some() && guard.backend.process_epoch(pid) != epoch {
             return Err(failed(stale_window()));
         }
-        let scope = match choice {
-            cypher_proto::CU_SYSTEM_ACK
-                if offered
-                    && matches!(key, ApprovalKey::BundleId(..))
-                    && !self.inner.is_read_only_session(guard.chat_id()) =>
-            {
-                if pid != 0 && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch) {
-                    return Err(failed(stale_window()));
+        let system_eligible = system_input_offered
+            && app
+            && matches!(key, ApprovalKey::BundleId(..))
+            && !self.inner.is_read_only_session(guard.chat_id())
+            && !lock(&self.inner.approvals)
+                .get(guard.chat_id())
+                .is_some_and(|s| s.isolated_page);
+
+        let (scope, grant_all_apps, grant_all_system) = match choice {
+            cypher_proto::CU_ALLOW_SESSION_ACK | cypher_proto::CU_SYSTEM_ACK if app => {
+                if system_eligible {
+                    if pid != 0 && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch) {
+                        return Err(failed(stale_window()));
+                    }
+                    (AppScope::System(epoch), false, false)
+                } else if choice == cypher_proto::CU_ALLOW_SESSION_ACK {
+                    // User clicked "Allow for this session" in read-only or non-system context.
+                    (AppScope::Targeted, false, false)
+                } else {
+                    return Err(DesktopToolError::ToolFailed(format!(
+                        "User denied Computer Use access to {target_label} for this session."
+                    )));
                 }
-                AppScope::System(epoch)
             }
-            cypher_proto::CU_BACKGROUND_OPTION if app => AppScope::Background,
-            COMPUTER_USE_APPROVE_ALL_APPS_OPTION if app => AppScope::Targeted,
-            // Legacy single-app / display approval is never an upgrade.
-            COMPUTER_USE_APPROVE_OPTION => AppScope::Targeted,
+            cypher_proto::CU_ALLOW_ALL_ACK if app => {
+                if system_eligible {
+                    if pid != 0 && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch) {
+                        return Err(failed(stale_window()));
+                    }
+                    (AppScope::System(epoch), true, true)
+                } else {
+                    (AppScope::Targeted, true, false)
+                }
+            }
+            cypher_proto::CU_BACKGROUND_OPTION if app => (AppScope::Background, false, false),
+            // Legacy raw option strings (without local confirmation ack) NEVER silently upgrade
+            // to system mouse/keyboard input — they stay strictly targeted.
+            COMPUTER_USE_APPROVE_ALL_APPS_OPTION | LEGACY_APPROVE_ALL_APPS_OPTION if app => {
+                (AppScope::Targeted, true, false)
+            }
+            COMPUTER_USE_APPROVE_OPTION => (AppScope::Targeted, false, false),
             _ => {
                 return Err(DesktopToolError::ToolFailed(format!(
                     "User denied Computer Use access to {target_label} for this session."
@@ -3650,8 +4008,11 @@ impl DesktopController {
         }
         let mut approvals = lock(&self.inner.approvals);
         let set = approvals.entry(guard.chat_id().into()).or_default();
-        if choice == COMPUTER_USE_APPROVE_ALL_APPS_OPTION {
+        if grant_all_apps {
             set.allow_all_non_sensitive_apps = true;
+            if grant_all_system {
+                set.allow_all_system = true;
+            }
         }
         if !matches!(key, ApprovalKey::BundleId(_, 0)) {
             if let Some(epoch) = epoch {
@@ -3756,22 +4117,50 @@ impl DesktopInner {
         let approvals = lock(&self.approvals);
         let set = approvals.get(chat_id)?;
         set.approved.get(key).copied().or_else(|| {
-            (set.allow_all_non_sensitive_apps && !matches!(key, ApprovalKey::DisplayCapture(_)))
-                .then_some(AppScope::Targeted)
+            if !set.allow_all_non_sensitive_apps || matches!(key, ApprovalKey::DisplayCapture(_)) {
+                return None;
+            }
+            if set.allow_all_system
+                && !set.isolated_page
+                && !set.background_requested.contains(key)
+                && matches!(key, ApprovalKey::BundleId(..))
+                && !self.is_read_only_session(chat_id)
+            {
+                Some(AppScope::System(set.epochs.get(key).copied()))
+            } else {
+                Some(AppScope::Targeted)
+            }
         })
     }
 
-    fn system_epoch(&self, chat_id: &str, win: &WindowInfo) -> Option<u64> {
+    pub(super) fn resolve_system_epoch(
+        &self,
+        chat_id: &str,
+        win: &WindowInfo,
+        backend: &dyn DesktopBackend,
+    ) -> Option<u64> {
+        if self.is_read_only_session(chat_id) {
+            return None;
+        }
         let key = ApprovalKey::window(win);
-        let approvals = lock(&self.approvals);
-        let set = approvals.get(chat_id)?;
-        match set.approved.get(&key)? {
-            AppScope::System(epoch)
-                if !set.isolated_page && !set.background_requested.contains(&key) =>
-            {
-                *epoch
+        if !matches!(key, ApprovalKey::BundleId(..)) {
+            return None;
+        }
+        let mut approvals = lock(&self.approvals);
+        let set = approvals.get_mut(chat_id)?;
+        if set.isolated_page || set.background_requested.contains(&key) {
+            return None;
+        }
+        match set.approved.get(&key).copied() {
+            Some(AppScope::System(Some(epoch))) => Some(epoch),
+            Some(AppScope::Background | AppScope::Targeted | AppScope::System(None)) => None,
+            None if set.allow_all_non_sensitive_apps && set.allow_all_system => {
+                let live_epoch = backend.process_epoch(win.pid)?;
+                set.epochs.insert(key.clone(), live_epoch);
+                set.approved.insert(key, AppScope::System(Some(live_epoch)));
+                Some(live_epoch)
             }
-            _ => None,
+            None => None,
         }
     }
 
@@ -4181,6 +4570,16 @@ impl DesktopInner {
             reason,
             ReleaseReason::TurnCompleted | ReleaseReason::IdleTimeout
         );
+        // Session approvals persist across user turns, idle timeouts, transient errors,
+        // and permission-prompt timeouts. Clear ONLY on explicit user Stop, physical Esc,
+        // disabling Computer Use / config change / chat deletion, or engine shutdown.
+        let should_clear_approvals = matches!(
+            reason,
+            ReleaseReason::StopRequested
+                | ReleaseReason::PhysicalEscape
+                | ReleaseReason::SettingsDisabled
+                | ReleaseReason::Shutdown
+        );
         if should_evict_warm {
             self.evict_warm_subruns(only_chat_id);
         }
@@ -4191,16 +4590,13 @@ impl DesktopInner {
                 (Some(active), Some(target)) => active.chat_id == target,
                 (None, _) => false,
             };
-            if should_evict_warm {
+            if should_clear_approvals {
                 lock(&self.approvals).retain(|key, _| only_chat_id.is_some_and(|chat| chat != key));
             }
             if matches {
                 self.retiring
                     .store(true, std::sync::atomic::Ordering::Release);
                 if let Some(active) = slot.as_ref() {
-                    if active.yielded {
-                        lock(&self.approvals).remove(&active.chat_id);
-                    }
                     active.cancel.cancel(reason.message());
                     active.async_cancel.cancel();
                 }
@@ -4232,12 +4628,13 @@ impl DesktopInner {
                     .store(true, std::sync::atomic::Ordering::Release);
                 active.cancel.cancel(reason.message());
                 active.async_cancel.cancel();
-                if active.yielded
-                    || !matches!(
-                        reason,
-                        ReleaseReason::IdleTimeout | ReleaseReason::TurnCompleted
-                    )
-                {
+                if matches!(
+                    reason,
+                    ReleaseReason::StopRequested
+                        | ReleaseReason::PhysicalEscape
+                        | ReleaseReason::SettingsDisabled
+                        | ReleaseReason::Shutdown
+                ) {
                     lock(&self.approvals).remove(&active.chat_id);
                 }
                 slot.take()
@@ -4735,13 +5132,69 @@ fn attach_window_observation(
     obs.image
 }
 
-const DISPATCH_GUIDANCE: &str = "Completed steps describe dispatch, not receipt or goal success. Check the actual result and focus in the bound window. If uncertain, stop; never replay via another route or activate the app.";
+const DISPATCH_GUIDANCE: &str = "Check the post-action screenshot or outline to verify the intended effect before moving on.";
 
-fn summarize_delivery_route(completed: &[ActionOutcome]) -> Option<DeliveryRoute> {
-    let mut routes = completed.iter().filter_map(|s| s.delivery_route);
+fn is_tier2_fallback_eligible_error(err: &DesktopError) -> bool {
+    match err {
+        DesktopError::SelfBlocked { .. }
+        | DesktopError::AppBlocked { .. }
+        | DesktopError::PermissionDenied { .. }
+        | DesktopError::Aborted { .. }
+        | DesktopError::NotFound { .. }
+        | DesktopError::UnknownRef { .. }
+        | DesktopError::StaleRef { .. } => false,
+        DesktopError::InvalidArgument { detail } => {
+            if detail.contains("[keyboard.protected-receiver]")
+                || detail.to_ascii_lowercase().contains("secure")
+                || detail.contains("Pointer outside bound window")
+                || detail.contains("paste:true")
+                || detail.contains("unknown hotkey")
+                || detail.contains("Desktop permission changed")
+                || detail.contains("No verified window binding")
+            {
+                return false;
+            }
+            detail.contains("[pointer.focus-unconfirmed]")
+                || detail.contains("[pointer.drag-unavailable]")
+                || detail.contains("[pointer.unverified-target]")
+                || detail.contains("first-mouse")
+                || detail.contains("[keyboard.")
+                || (detail.contains("Background") && !detail.contains("forbids"))
+        }
+        DesktopError::Platform { detail } | DesktopError::Unsupported { reason: detail } => {
+            !detail.to_ascii_lowercase().contains("secure")
+        }
+    }
+}
+
+fn route_wire_str(route: DeliveryRoute) -> &'static str {
+    match route {
+        DeliveryRoute::GuardedForegroundFallback => "system_input",
+        other => other.as_str(),
+    }
+}
+
+fn serialize_completed_outcome(out: &ActionOutcome) -> Value {
+    let mut obj = serde_json::to_value(out)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(route) = out.delivery_route {
+        obj.insert(
+            "deliveryRoute".into(),
+            Value::String(route_wire_str(route).to_string()),
+        );
+    }
+    Value::Object(obj)
+}
+
+fn summarize_delivery_route_wire(completed: &[ActionOutcome]) -> Option<&'static str> {
+    let mut routes = completed
+        .iter()
+        .filter_map(|s| s.delivery_route.map(route_wire_str));
     let first = routes.next()?;
     Some(if routes.any(|r| r != first) {
-        DeliveryRoute::Mixed
+        "mixed"
     } else {
         first
     })

@@ -489,7 +489,14 @@ fn spec_lines(specs: &[KeepSpec], object: &Map<String, Value>, lines: &mut Vec<K
             (KeepType::List, Value::Array(items)) => {
                 let texts: Vec<String> = items
                     .iter()
-                    .map(scalar_text)
+                    .filter_map(|item| match item {
+                        Value::Object(object) if !spec.text.is_empty() => spec
+                            .text
+                            .iter()
+                            .find_map(|name| object.get(name)?.as_str())
+                            .map(str::to_owned),
+                        other => Some(scalar_text(other)),
+                    })
                     .filter(|text| !text.is_empty())
                     .collect();
                 if !texts.is_empty() {

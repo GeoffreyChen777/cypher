@@ -808,6 +808,7 @@ impl Composer {
                     })
                     .child(SharedString::from(key.to_uppercase()))
             });
+            let is_show = permission_card::is_desktop_show_option(&frame.question.options, label);
             let base = div()
                 .id(("permission-option", ix))
                 .flex_none()
@@ -823,7 +824,13 @@ impl Composer {
                 .font_weight(gpui::FontWeight::MEDIUM)
                 .cursor_pointer()
                 .on_hover(motion::hover_listener(fade.clone()))
-                .on_click(cx.listener(move |this, _, _, cx| this.wizard_select(ix, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if is_show {
+                        this.present_desktop_pause_window(cx);
+                    } else {
+                        this.wizard_select(ix, cx);
+                    }
+                }))
                 .child(SharedString::from(label.to_owned()))
                 .children(keycap);
             match role {

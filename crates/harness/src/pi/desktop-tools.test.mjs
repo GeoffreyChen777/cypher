@@ -113,25 +113,26 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     assert.ok(Array.isArray(tool.promptGuidelines) && tool.promptGuidelines.length > 0, `${tool.name} guidelines`);
   }
 
-  // Prompt guidance mentions open_app, batching, Smart Settle, auto post-action screenshot,
-  // clickWarning, default image coords, inspect/windows, region zoom, and Esc abort.
+  // Prompt guidance reflects v3 3-tier execution, short batches, AX-ref-only expectedGeneration,
+  // multi-window open_app, auto pause/resume, region zoom, and Esc abort — without isolated Chrome noise.
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_windows.*desktop_inspect_ui/);
   assert.match(DESKTOP_CONTROL_PROMPT, /open_app/);
-  assert.match(DESKTOP_CONTROL_PROMPT, /activate: false/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /visibleWindowIds/);
   assert.match(DESKTOP_CONTROL_PROMPT, /focusMode/);
-  assert.match(DESKTOP_CONTROL_PROMPT, /visualGeneration.*expectedGeneration.*not_sent_reobserve/);
-  assert.match(DESKTOP_CONTROL_PROMPT, /enhanced app consent/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /3-tier execution/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /not_sent_reobserve/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /resumed_reobserve/);
   assert.match(DESKTOP_CONTROL_PROMPT, /observe/);
   assert.match(DESKTOP_CONTROL_PROMPT, /ax_menu/);
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
   assert.match(DESKTOP_CONTROL_PROMPT, /maxSettleMs/);
-  assert.match(DESKTOP_CONTROL_PROMPT, /clickWarning/);
-  assert.match(DESKTOP_CONTROL_PROMPT, /expectedGeneration.*ax_press.*BEFORE/);
-  assert.match(DESKTOP_CONTROL_PROMPT, /dispatched_unverified.*Never replay/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /expectedGeneration.*NOT needed for coordinate/);
   assert.match(DESKTOP_CONTROL_PROMPT, /coordinateSpace.*"image"/);
   assert.match(DESKTOP_CONTROL_PROMPT, /region/);
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_act/);
   assert.match(DESKTOP_CONTROL_PROMPT, /Esc/);
+  assert.doesNotMatch(DESKTOP_CONTROL_PROMPT, /isolated Chrome|open_browser/);
+  assert.doesNotMatch(DESKTOP_RUN_PROMPT, /isolated Chrome|browserUrl/);
 
   // Verify schema keys match crates/engine/src/computer_use/tools.rs verbatim.
   const byName = Object.fromEntries(DESKTOP_TOOL_DESCRIPTORS.map((t) => [t.name, t.parameters]));
@@ -185,7 +186,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "target",
   ]);
   assert.equal(byName.desktop_act.properties.settleMs.maximum, 5000);
-  assert.match(byName.desktop_act.properties.expectedGeneration.description, /Required for ax_press/);
+  assert.match(byName.desktop_act.properties.expectedGeneration.description, /Required ONLY for AX ref actions/);
   assert.equal(byName.desktop_act.properties.maxSettleMs.maximum, 5000);
 
   // Flat DesktopActionSchema keeps a single object schema with all 10 action types and passthrough aliases.
@@ -472,7 +473,7 @@ test("local handoff returns a fresh observation, not an automatic replay or mode
   assert.deepEqual(calls.map(c => c.args), [args]);
   assert.equal(tools.has("desktop_continue"), false);
   assert.match(DESKTOP_TOOL_DESCRIPTORS.find(d => d.name === "desktop_act")
-    .parameters.properties.expectedGeneration.description, /imageGeneration/);
+    .parameters.properties.expectedGeneration.description, /ax_press and ax_set_value/);
 });
 
 test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards DesktopTool RPC", async () => {

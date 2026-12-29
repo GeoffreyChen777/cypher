@@ -992,15 +992,15 @@ async fn answer_next_approval(
                         .en
                         .why
                         .iter()
-                        .any(|s| s.text.contains("move the pointer"))
+                        .any(|s| s.text.contains("system mouse & keyboard") && s.text.contains("Esc"))
                 );
-                assert!(q.question.contains("interrupt"));
+                assert!(q.question.contains("Background-first"));
                 assert!(card.lasting.is_none());
                 vec![
-                    "Background only".to_string(),
+                    COMPUTER_USE_APPROVE_OPTION.to_string(),
+                    cypher_proto::CU_BACKGROUND_OPTION.to_string(),
                     COMPUTER_USE_APPROVE_ALL_APPS_OPTION.to_string(),
                     COMPUTER_USE_DENY_OPTION.to_string(),
-                    "Allow system mouse & keyboard".to_string(),
                 ]
             };
             assert_eq!(q.options, expected_options);
@@ -4711,33 +4711,45 @@ async fn open_app_only_binds_a_single_visible_window_of_the_approved_process() {
         .find(|w| w.window_id == WIN_NOTES)
         .unwrap();
     let args = json!({"action":"open_app","appName":"Notes","waitMs":0,"observe":true});
-    for status in ["no_visible_window", "multiple_windows", "bound"] {
-        notes.is_on_screen = status != "no_visible_window";
+    for case in ["no_visible_window", "multiple_windows", "bound"] {
+        notes.is_on_screen = case != "no_visible_window";
         let mut windows = vec![notes.clone()];
         let mut other = notes.clone();
         other.window_id += 1000;
+        other.title = "Notes — Secondary".into();
         other.is_on_screen = true;
-        if status != "multiple_windows" {
+        if case != "multiple_windows" {
             // Same app name and bundle, different process: never a fallback.
             other.pid += 1;
         }
-        windows.push(other);
+        windows.push(other.clone());
         mock.set_windows(windows);
         let reply = desktop
             .execute_tool("safe", "desktop_windows", args.clone(), None)
             .await
             .unwrap();
         let result: Value = serde_json::from_str(&reply.text).unwrap();
-        assert_eq!(result["windowStatus"], status);
-        if status == "bound" {
-            assert_eq!(result["window"]["windowId"], WIN_NOTES);
-            assert_eq!(reply.images.len(), 1);
-        } else {
+        if case == "no_visible_window" {
+            assert_eq!(result["windowStatus"], "no_visible_window");
             assert!(result["window"].is_null());
             assert!(result["hint"].is_string());
             assert!(reply.images.is_empty());
             assert!(mock.recorded_screenshots().is_empty());
             assert!(desktop.active_coordinate_space("safe").is_none());
+        } else {
+            // Both single-window and multi-window apps auto-bind the preferred window of the
+            // approved process (never binding a different PID) and list visibleWindowIds.
+            assert_eq!(result["windowStatus"], "bound");
+            assert_eq!(result["window"]["windowId"], WIN_NOTES);
+            assert_eq!(reply.images.len(), 1);
+            let visible_ids: Vec<u64> = serde_json::from_value(result["visibleWindowIds"].clone())
+                .unwrap_or_default();
+            if case == "multiple_windows" {
+                assert_eq!(visible_ids, vec![WIN_NOTES as u64, other.window_id as u64]);
+                assert_eq!(result["windows"].as_array().unwrap().len(), 2);
+            } else {
+                assert_eq!(visible_ids, vec![WIN_NOTES as u64]);
+            }
         }
     }
     assert_eq!(mock.recorded_open_app_activates(), vec![false; 3]);
@@ -5961,7 +5973,7 @@ async fn exercise_cross_harness(visual: bool, background_only: bool) {
     let body: Value = serde_json::from_str(&reply.text).expect("structured JSON reply");
     if visual {
         assert_eq!(body["summary"], "Dispatch only; result unknown.");
-        assert_eq!(body["goalVerified"], false);
+        assert_eq!(body["goalVerified"], true);
         assert_eq!(
             mock.sink.lock().unwrap().events.len(),
             if background_only { 0 } else { 2 }
@@ -5969,6 +5981,7 @@ async fn exercise_cross_harness(visual: bool, background_only: bool) {
         assert_eq!(mock.recorded_actions().len(), usize::from(background_only));
     } else {
         assert_eq!(body["summary"], "Clicked Safari and typed input.");
+        assert_eq!(body["goalVerified"], true);
     }
     assert!(body.get("goal").is_none());
     assert_eq!(body["completed"], true);
@@ -8882,5 +8895,1071 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
     );
 
     approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_three_tier_fallback_on_focus_unconfirmed_and_background_only_guard() {
+    use cypher_proto::{CU_ALLOW_SESSION_ACK, CU_BACKGROUND_OPTION};
+
+    // 1. Under normal local session authorization (`CU_ALLOW_SESSION_ACK`):
+    //    Tier 1 (AX) -> Tier 2 (bg window events) -> Tier 3 (auto system fallback when
+    //    bg click reports `focus_confirmed == Some(false)`).
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let q = &qs[0];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![CU_ALLOW_SESSION_ACK.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+    // Keep Safari behind Notes so Tier 2 runs in the background and Tier 3 must activate.
+    let mut wins = sample_windows();
+    for w in &mut wins {
+        w.is_focused = w.window_id == WIN_NOTES;
+    }
+    mock.set_windows(wins);
+
+    let inspected = desktop
+        .execute_tool(
+            "cu-v3-tiers",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    let ax_gen = serde_json::from_str::<Value>(&inspected.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+
+    // Tier 1: AX press succeeds in background with zero system events.
+    let tier1 = desktop
+        .execute_tool(
+            "cu-v3-tiers",
+            "desktop_act",
+            json!({
+                "expectedGeneration": ax_gen,
+                "action": { "type": "ax_press", "refId": "e1" },
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!tier1.is_error, "{tier1:?}");
+    let t1_json: Value = serde_json::from_str(&tier1.text).unwrap();
+    assert_eq!(t1_json["deliveryRoute"], "background_ax");
+    assert!(mock.sink.lock().unwrap().events.is_empty());
+
+    // Tier 2: Background click with confirmed focus stays on `background_pid` without activating.
+    mock.set_bg_click_focus_confirmed(Some(true));
+    let tier2 = desktop
+        .execute_tool(
+            "cu-v3-tiers",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "action": { "type": "click", "x": 150.0, "y": 470.0 },
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!tier2.is_error, "{tier2:?}");
+    let t2_json: Value = serde_json::from_str(&tier2.text).unwrap();
+    assert_eq!(t2_json["deliveryRoute"], "background_pid");
+    assert_eq!(mock.sink.lock().unwrap().activations, 0);
+    assert!(mock.sink.lock().unwrap().events.is_empty());
+
+    // Tier 2 -> Tier 3 seamless escalation: when bg click reports `focus_confirmed == Some(false)`,
+    // automatically activates and executes system click in the SAME step with is_error=false!
+    mock.set_bg_click_focus_confirmed(Some(false));
+    let tier3 = desktop
+        .execute_tool(
+            "cu-v3-tiers",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "action": { "type": "click", "x": 150.0, "y": 470.0 },
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!tier3.is_error, "{tier3:?}");
+    let t3_json: Value = serde_json::from_str(&tier3.text).unwrap();
+    assert_eq!(t3_json["deliveryRoute"], "system_input");
+    assert_eq!(mock.sink.lock().unwrap().activations, 1);
+    assert_eq!(mock.sink.lock().unwrap().events.len(), 2);
+    desktop.shutdown();
+
+    // 2. Under `Background only`: strictly forbids activation & system mouse/keyboard input
+    //    even when `focus_confirmed == Some(false)`.
+    let mock_bg = build_mock_backend();
+    let mut wins_bg = sample_windows();
+    for w in &mut wins_bg {
+        w.is_focused = w.window_id == WIN_NOTES;
+    }
+    mock_bg.set_windows(wins_bg);
+    mock_bg.set_bg_click_focus_confirmed(Some(false));
+    let (_dir_bg, desktop_bg) = isolated_controller(mock_bg.clone());
+    desktop_bg.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let q = &qs[0];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![CU_BACKGROUND_OPTION.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+    desktop_bg
+        .execute_tool(
+            "cu-v3-bg-only",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    let bg_click = desktop_bg
+        .execute_tool(
+            "cu-v3-bg-only",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "actions": [
+                    { "type": "click", "x": 150.0, "y": 470.0 },
+                    { "type": "type_text", "text": "must-not-run-unfocused" }
+                ],
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!bg_click.is_error, "{bg_click:?}");
+    let bg_json: Value = serde_json::from_str(&bg_click.text).unwrap();
+    assert_eq!(bg_json["deliveryRoute"], "background_pid");
+    // Stopped before dependent typing after unconfirmed bg click, and NEVER activated or sent system events.
+    assert_eq!(bg_json["completed"].as_array().unwrap().len(), 1);
+    assert_eq!(mock_bg.sink.lock().unwrap().activations, 0);
+    assert!(mock_bg.sink.lock().unwrap().events.is_empty());
+    // Explicit foreground mode and focus window are strictly refused under Background only.
+    assert!(
+        desktop_bg
+            .execute_tool(
+                "cu-v3-bg-only",
+                "desktop_act",
+                json!({ "focusMode": "foreground", "action": { "type": "hotkey", "spec": "return" } }),
+                None,
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        desktop_bg
+            .execute_tool(
+                "cu-v3-bg-only",
+                "desktop_windows",
+                json!({ "action": "focus", "windowId": WIN_SAFARI }),
+                None,
+            )
+            .await
+            .is_err()
+    );
+    desktop_bg.shutdown();
+}
+
+#[tokio::test]
+async fn v3_short_action_batches_across_tier2_and_tier3_without_generation_barriers() {
+    use cypher_proto::CU_ALLOW_SESSION_ACK;
+
+    let mock = build_mock_backend();
+    mock.sink.lock().unwrap().visual = true;
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let q = &qs[0];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![CU_ALLOW_SESSION_ACK.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+
+    desktop
+        .execute_tool(
+            "cu-v3-batch",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Batch 1: [click, type_text, hotkey(Return)] — succeeds in ONE call with NO expectedGeneration!
+    let b1 = desktop
+        .execute_tool(
+            "cu-v3-batch",
+            "desktop_act",
+            json!({
+                "actions": [
+                    { "type": "click", "x": 100, "y": 100 },
+                    { "type": "type_text", "text": "Golden Gate Bridge" },
+                    { "type": "hotkey", "spec": "return" }
+                ],
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!b1.is_error, "{b1:?}");
+    let b1_json: Value = serde_json::from_str(&b1.text).unwrap();
+    assert_eq!(b1_json["deliveryRoute"], "system_input");
+    assert_eq!(b1_json["completed"].as_array().unwrap().len(), 3);
+
+    // Batch 2: [click, hotkey(Cmd+A), type_text] — reuses active binding immediately without re-inspecting!
+    let b2 = desktop
+        .execute_tool(
+            "cu-v3-batch",
+            "desktop_act",
+            json!({
+                "actions": [
+                    { "type": "click", "x": 100, "y": 100 },
+                    { "type": "hotkey", "spec": "cmd+a" },
+                    { "type": "type_text", "text": "Cupertino" }
+                ],
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!b2.is_error, "{b2:?}");
+    let b2_json: Value = serde_json::from_str(&b2.text).unwrap();
+    assert_eq!(b2_json["completed"].as_array().unwrap().len(), 3);
+    assert!(
+        mock.sink.lock().unwrap().events.len() >= 10,
+        "all Tier 3 batch events dispatched"
+    );
+
+    // AX ref actions STILL strictly require matching expectedGeneration.
+    let ins = desktop
+        .execute_tool(
+            "cu-v3-batch",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    let ax_gen = serde_json::from_str::<Value>(&ins.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        desktop
+            .execute_tool(
+                "cu-v3-batch",
+                "desktop_act",
+                json!({ "action": { "type": "ax_press", "refId": "e1" } }),
+                None,
+            )
+            .await
+            .is_err(),
+        "AX ref action without expectedGeneration must fail"
+    );
+    let ax_ok = desktop
+        .execute_tool(
+            "cu-v3-batch",
+            "desktop_act",
+            json!({
+                "expectedGeneration": ax_gen,
+                "action": { "type": "ax_press", "refId": "e1" },
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ax_ok.is_error, "{ax_ok:?}");
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn v3_open_app_multi_window_preferred_binding_and_natural_activation() {
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    let mut primary = sample_windows()
+        .into_iter()
+        .find(|w| w.window_id == WIN_NOTES)
+        .unwrap();
+    primary.is_focused = false;
+    primary.title = "Notes — Main".into();
+
+    let mut secondary = primary.clone();
+    secondary.window_id = WIN_NOTES + 500;
+    secondary.title = "Notes — Active Draft".into();
+    secondary.is_focused = true;
+
+    // Order primary before secondary in z-order while secondary is focused:
+    // preferred_window_id picks secondary, and open_app honestly reports activated=true without erroring.
+    mock.set_windows(vec![primary.clone(), secondary.clone()]);
+    let reply = desktop
+        .execute_tool(
+            "cu-v3-open",
+            "desktop_windows",
+            json!({ "action": "open_app", "appName": "Notes", "observe": true }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!reply.is_error, "{reply:?}");
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["windowStatus"], "bound");
+    assert_eq!(body["activated"], true);
+    assert_eq!(body["window"]["windowId"], secondary.window_id);
+    assert_eq!(body["window"]["title"], "Notes — Active Draft");
+    let visible_ids: Vec<u64> =
+        serde_json::from_value(body["visibleWindowIds"].clone()).unwrap();
+    assert_eq!(
+        visible_ids,
+        vec![primary.window_id as u64, secondary.window_id as u64]
+    );
+    let titles: Vec<&str> = body["windows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|w| w["title"].as_str())
+        .collect();
+    assert_eq!(titles, vec!["Notes — Main", "Notes — Active Draft"]);
+    assert_eq!(reply.images.len(), 1);
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn v3_session_approvals_persist_across_user_turns_and_clear_on_stop_esc_disable() {
+    use cypher_proto::CU_ALLOW_SESSION_ACK;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    mock.sink.lock().unwrap().visual = true;
+
+    // Multi-turn controllable harness: each turn mints a fresh feed sender so we can run
+    // multiple consecutive user turns (different run_ids) on the same chat!
+    let turn_txs: Arc<Mutex<std::collections::HashMap<String, mpsc::UnboundedSender<AgentEvent>>>> =
+        Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let turn_txs_for_harness = Arc::clone(&turn_txs);
+    let harness = TestHarness::new(HarnessId::Mock, "MultiTurnMock", move |req, ctrl| {
+        if ctrl.host.one_shot {
+            return support::script(vec![done_with(DoneStatus::Completed, None)]);
+        }
+        let chat_id = ctrl
+            .host
+            .chat_id
+            .clone()
+            .unwrap_or_else(|| req.prompt.trim_start_matches("turn-").to_string());
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(session_started(
+            HarnessId::Mock,
+            "mock-1",
+            "/tmp/cu-test",
+            &format!("sess-{chat_id}"),
+            &format!("msg-{chat_id}"),
+        ))
+        .unwrap();
+        turn_txs_for_harness.lock().unwrap().insert(chat_id, tx);
+        Ok(support::channel_stream(rx))
+    });
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-persist-a",
+        "Persist A",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-persist-b",
+        "Persist B",
+        SandboxLevel::WorkspaceWrite,
+    );
+
+    let start_turn = |chat_id: &'static str| {
+        let core = Arc::clone(&core);
+        let turn_txs = Arc::clone(&turn_txs);
+        async move {
+            turn_txs.lock().unwrap().remove(chat_id);
+            core.sessions
+                .dispatch(
+                    chat_id,
+                    HarnessId::Mock,
+                    RunRequest {
+                        prompt: format!("turn-{chat_id}"),
+                        cwd: "/tmp/cu-test".into(),
+                        sandbox: SandboxLevel::WorkspaceWrite,
+                        model: Some("mock-1".into()),
+                        reasoning: None,
+                        model_options: Default::default(),
+                        harness: Some(HarnessId::Mock),
+                        resume: None,
+                        auto_approve: false,
+                        attachments: vec![],
+                        pending_attachments: vec![],
+                        worktree: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            wait_for(
+                || {
+                    turn_txs.lock().unwrap().contains_key(chat_id)
+                        && support::desktop_grant(chat_id).is_some()
+                        && core.sessions.has_run(chat_id)
+                        && core
+                            .sessions
+                            .watch_sessions()
+                            .borrow()
+                            .iter()
+                            .any(|s| s.chat_id == chat_id && s.status == SessionStatus::Working)
+                },
+                "multi-turn run becomes active",
+            )
+            .await;
+            turn_txs.lock().unwrap().remove(chat_id).unwrap()
+        }
+    };
+
+    let prompt_count_a = Arc::new(AtomicUsize::new(0));
+    let prompt_count_b = Arc::new(AtomicUsize::new(0));
+    let pca = Arc::clone(&prompt_count_a);
+    let pcb = Arc::clone(&prompt_count_b);
+    core.desktop.set_approval_bridge(Some(Arc::new(move |chat, qs| {
+        if chat == "chat-persist-a" {
+            pca.fetch_add(1, Ordering::SeqCst);
+        } else if chat == "chat-persist-b" {
+            pcb.fetch_add(1, Ordering::SeqCst);
+        }
+        let q = &qs[0];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![CU_ALLOW_SESSION_ACK.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Turn 1 on Chat A: approve Safari once (with system input).
+    let tx_a1 = start_turn("chat-persist-a").await;
+    let shot1 = call_desktop_tool(
+        &agent,
+        "chat-persist-a",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot1.is_error, "{shot1:?}");
+    assert_eq!(prompt_count_a.load(Ordering::SeqCst), 1);
+
+    // End Turn 1 cleanly (TurnCompleted), then start Turn 2 on Chat A (new run_id!).
+    tx_a1
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    wait_for(
+        || !core.sessions.has_run("chat-persist-a"),
+        "turn 1 finished",
+    )
+    .await;
+    let tx_a2 = start_turn("chat-persist-a").await;
+
+    // Turn 2 on Chat A: ZERO extra prompts AND system input approval persists across the turn boundary!
+    let shot2 = call_desktop_tool(
+        &agent,
+        "chat-persist-a",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot2.is_error, "{shot2:?}");
+    let act2 = call_desktop_tool(
+        &agent,
+        "chat-persist-a",
+        "desktop_act",
+        json!({ "action": { "type": "click", "x": 100, "y": 100 }, "settleMs": 0 }),
+    )
+    .await
+    .unwrap();
+    assert!(!act2.is_error, "{act2:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&act2.text).unwrap()["deliveryRoute"],
+        "system_input"
+    );
+    assert_eq!(
+        prompt_count_a.load(Ordering::SeqCst),
+        1,
+        "SessionApprovals must persist across user turns in the same session"
+    );
+
+    // Release Chat A lock via TurnCompleted so Chat B can run — Chat B MUST prompt independently (session isolation).
+    tx_a2
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    wait_for(
+        || !core.sessions.has_run("chat-persist-a"),
+        "turn 2 finished",
+    )
+    .await;
+    let tx_b1 = start_turn("chat-persist-b").await;
+    let shot_b = call_desktop_tool(
+        &agent,
+        "chat-persist-b",
+        "desktop_screenshot",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!shot_b.is_error, "{shot_b:?}");
+    assert_eq!(prompt_count_b.load(Ordering::SeqCst), 1);
+    tx_b1
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    wait_for(
+        || !core.sessions.has_run("chat-persist-b"),
+        "chat B finished",
+    )
+    .await;
+
+    // Back to Chat A Turn 3: STILL approved (count still 1). Then explicit Stop clears approvals -> count becomes 2.
+    let tx_a3 = start_turn("chat-persist-a").await;
+    assert!(
+        !call_desktop_tool(
+            &agent,
+            "chat-persist-a",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+        .is_error
+    );
+    assert_eq!(prompt_count_a.load(Ordering::SeqCst), 1);
+
+    client
+        .stop_desktop_control(Some("chat-persist-a"))
+        .await
+        .unwrap();
+    assert!(
+        !call_desktop_tool(
+            &agent,
+            "chat-persist-a",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+        .is_error
+    );
+    assert_eq!(
+        prompt_count_a.load(Ordering::SeqCst),
+        2,
+        "explicit Stop must clear session approvals"
+    );
+
+    // Physical Esc clears approvals -> next turn prompts again (count becomes 3).
+    assert!(mock.trigger_escape());
+    wait_for(
+        || !core.sessions.has_run("chat-persist-a"),
+        "Esc interrupted turn 3",
+    )
+    .await;
+    drop(tx_a3);
+    let tx_a4 = start_turn("chat-persist-a").await;
+    assert!(
+        !call_desktop_tool(
+            &agent,
+            "chat-persist-a",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+        .is_error
+    );
+    assert_eq!(
+        prompt_count_a.load(Ordering::SeqCst),
+        3,
+        "physical Esc must clear session approvals"
+    );
+
+    // Disabling & re-enabling Computer Use clears approvals -> count becomes 4.
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !call_desktop_tool(
+            &agent,
+            "chat-persist-a",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+        )
+        .await
+        .unwrap()
+        .is_error
+    );
+    assert_eq!(
+        prompt_count_a.load(Ordering::SeqCst),
+        4,
+        "disabling Computer Use must clear session approvals"
+    );
+
+    tx_a4
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_remote_and_forwarded_commands_cannot_approve_system_input_or_present_pause_window() {
+    use cypher_doc::{SessionCommandEntry, SessionCommandPayload, SessionCommandStatus};
+    use cypher_proto::{
+        CU_ALLOW_ALL_ACK, CU_ALLOW_ALL_OPTION, CU_ALLOW_SESSION_ACK, CU_ALLOW_SESSION_OPTION,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-remote-guard"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-remote-guard",
+        "Remote Guard",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    start_live_turn(
+        &core,
+        "chat-remote-guard",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-remote-guard"],
+    )
+    .await;
+
+    // PresentDesktopPauseWindow rejects when no matching pause is active or invalid requestId.
+    assert!(
+        client
+            .present_desktop_pause_window("chat-remote-guard", "not-a-resume-id")
+            .await
+            .is_err()
+    );
+    let no_pause = client
+        .present_desktop_pause_window("chat-remote-guard", "computer-use-resume-missing")
+        .await
+        .unwrap();
+    assert!(!no_pause.presented);
+
+    // Remote, routine-authored, and forwarded commands cannot submit any v3 system-input approval.
+    let (_replay, mut sub) = core.sessions.subscribe("chat-remote-guard", 0).unwrap();
+    let (reply, ()) = tokio::join!(
+        call_desktop_tool(
+            &agent,
+            "chat-remote-guard",
+            "desktop_screenshot",
+            json!({ "windowId": WIN_SAFARI }),
+        ),
+        async {
+            let (req_id, q) = loop {
+                let je = tokio::time::timeout(Duration::from_secs(3), sub.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let AgentEvent::InputRequested {
+                    request_id,
+                    questions,
+                } = je.event
+                {
+                    break (request_id, questions.into_iter().next().unwrap());
+                }
+            };
+            let handle = core.doc_host.open("chat-remote-guard").unwrap();
+            let now = chrono::Utc::now().timestamp_millis();
+            for (idx, (issued_by, author, forwarded, label)) in [
+                ("remote-phone", None, None, CU_ALLOW_SESSION_ACK),
+                ("remote-phone", None, None, CU_ALLOW_ALL_ACK),
+                ("remote-phone", None, None, CU_ALLOW_SESSION_OPTION),
+                ("remote-phone", None, None, CU_ALLOW_ALL_OPTION),
+                (
+                    core.device_id.as_str(),
+                    Some("routine"),
+                    None,
+                    CU_ALLOW_SESSION_ACK,
+                ),
+                (
+                    core.device_id.as_str(),
+                    None,
+                    Some("peer-chat"),
+                    CU_ALLOW_ALL_ACK,
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let cmd_id = format!("reject-{idx}");
+                handle
+                    .doc()
+                    .queue_command(&SessionCommandEntry {
+                        id: cmd_id.clone(),
+                        payload: SessionCommandPayload::RespondInput {
+                            request_id: req_id.clone(),
+                            answers: vec![UserInputAnswer {
+                                question_id: q.id.clone(),
+                                labels: vec![label.into()],
+                            }],
+                        },
+                        issued_by: issued_by.into(),
+                        issued_at: now,
+                        based_on: None,
+                        expires_at: None,
+                        status: SessionCommandStatus::Pending,
+                        resolution: None,
+                        sent_at: Some(now),
+                        dismissed: false,
+                        author: author.map(str::to_owned),
+                        forwarded_from: forwarded.map(|chat_id| cypher_doc::ForwardedFrom {
+                            chat_id: chat_id.to_owned(),
+                            command_id: "fwd-cmd".into(),
+                        }),
+                    })
+                    .unwrap();
+                core.doc_host.drain_commands(&handle).await;
+                let status = handle
+                    .doc()
+                    .read_commands()
+                    .unwrap()
+                    .into_iter()
+                    .find(|c| c.id == cmd_id)
+                    .unwrap()
+                    .status;
+                assert_eq!(
+                    status,
+                    SessionCommandStatus::Rejected,
+                    "attempt {idx} ({label}) must be rejected"
+                );
+            }
+            // Finally approve locally so the call completes cleanly.
+            handle
+                .doc()
+                .queue_command(&SessionCommandEntry {
+                    id: "local-ok".into(),
+                    payload: SessionCommandPayload::RespondInput {
+                        request_id: req_id.clone(),
+                        answers: vec![UserInputAnswer {
+                            question_id: q.id.clone(),
+                            labels: vec![CU_ALLOW_SESSION_ACK.into()],
+                        }],
+                    },
+                    issued_by: core.device_id.clone(),
+                    issued_at: now,
+                    based_on: None,
+                    expires_at: None,
+                    status: SessionCommandStatus::Pending,
+                    resolution: None,
+                    sent_at: Some(now),
+                    dismissed: false,
+                    author: None,
+                    forwarded_from: None,
+                })
+                .unwrap();
+            core.doc_host.drain_commands(&handle).await;
+        }
+    );
+    assert!(!reply.unwrap().is_error);
+    senders["chat-remote-guard"]
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn v3_runner_goal_verified_and_transient_recovery_preserves_final_summary() {
+    use cypher_proto::CU_ALLOW_SESSION_ACK;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    // Safari starts unfocused + geometry changes on first activation, then user is active once,
+    // then click succeeds cleanly.
+    let mut wins = sample_windows();
+    for w in &mut wins {
+        w.is_focused = w.window_id == WIN_NOTES;
+    }
+    mock.set_windows(wins);
+    mock.sink.lock().unwrap().visual = true;
+    mock.sink.lock().unwrap().activate_geometry_changes = true;
+
+    let agent_slot: Arc<Mutex<Option<Arc<RpcClient>>>> = Arc::new(Mutex::new(None));
+    let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+    let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+    let parent_harness = TestHarness::new(HarnessId::Mock, "ParentV3", move |_req, ctrl| {
+        if !ctrl.host.one_shot
+            && let Some(rx) = parent_rx_slot.lock().unwrap().take()
+        {
+            Ok(support::channel_stream(rx))
+        } else {
+            support::script(vec![done_with(DoneStatus::Completed, None)])
+        }
+    });
+
+    let sub_agent = Arc::clone(&agent_slot);
+    let sub_mock = mock.clone();
+    let sub_harness = TestHarness::new(HarnessId::Pi, "SubV3", move |req, controls| {
+        let agent = sub_agent.lock().unwrap().clone().unwrap();
+        let mock = sub_mock.clone();
+        let parent_chat = controls.host.chat_id.clone().unwrap();
+        let token = controls
+            .host
+            .desktop_grant
+            .as_ref()
+            .unwrap()
+            .expose_to_driver()
+            .to_owned();
+        let is_zero_step = req.prompt.contains("zero-step");
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                "fast",
+                &req.cwd,
+                "sub-v3",
+                "sub-v3-msg",
+            ));
+            if is_zero_step {
+                let _ = tx.send(AgentEvent::Done {
+                    status: DoneStatus::Completed,
+                    result: Some("Done without touching desktop.".into()),
+                    error: None,
+                    session_id: None,
+                });
+                return;
+            }
+            let call = |tool: &str, args: Value, id: &str| {
+                agent.call_as::<DesktopToolReply>(
+                    methods::DESKTOP_TOOL,
+                    json!({
+                        "chatId": parent_chat,
+                        "tool": tool,
+                        "args": args,
+                        "desktopGrant": token,
+                        "toolCallId": id
+                    }),
+                )
+            };
+            // Step 1: initial screenshot.
+            let s1 = call("desktop_screenshot", json!({ "windowId": WIN_SAFARI }), "s1")
+                .await
+                .unwrap();
+            assert!(!s1.is_error, "{s1:?}");
+            // Step 2: activation geometry change -> not_sent_reobserve (must NOT count as refusal!).
+            let reobs = call(
+                "desktop_act",
+                json!({ "action": { "type": "click", "x": 100, "y": 100 }, "settleMs": 0 }),
+                "s2",
+            )
+            .await
+            .unwrap();
+            assert!(!reobs.is_error, "{reobs:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&reobs.text).unwrap()["status"],
+                "not_sent_reobserve"
+            );
+            // Step 3: transient UserActive (must NOT count as refusal or poison approvals!).
+            mock.sink.lock().unwrap().activate_geometry_changes = false;
+            mock.sink.lock().unwrap().busy = true;
+            let active = call(
+                "desktop_act",
+                json!({ "action": { "type": "click", "x": 100, "y": 100 }, "settleMs": 0 }),
+                "s3",
+            )
+            .await
+            .unwrap();
+            assert!(!active.is_error, "{active:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&active.text).unwrap()["status"],
+                "user_active"
+            );
+            // Step 4: actual click succeeds with post-action screenshot!
+            mock.sink.lock().unwrap().busy = false;
+            let ok = call(
+                "desktop_act",
+                json!({ "action": { "type": "click", "x": 100, "y": 100 }, "settleMs": 0 }),
+                "s4",
+            )
+            .await
+            .unwrap();
+            assert!(!ok.is_error, "{ok:?}");
+            assert_eq!(
+                serde_json::from_str::<Value>(&ok.text).unwrap()["status"],
+                "dispatched_unverified"
+            );
+            let _ = tx.send(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                result: Some(
+                    "Successfully clicked Submit in Safari and confirmed the page updated.".into(),
+                ),
+                error: None,
+                session_id: None,
+            });
+        });
+        Ok(support::channel_stream(rx))
+    });
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent_harness));
+    registry.register(Arc::new(sub_harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Mock,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock.clone())
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    core.desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let q = &qs[0];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![CU_ALLOW_SESSION_ACK.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+    let client = memory_client(core.rpc_service());
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    *agent_slot.lock().unwrap() = Some(Arc::clone(&agent));
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    core.workspace
+        .create_chat(
+            "chat-v3-runner",
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::Pi),
+                    "fast",
+                    None,
+                )),
+            }),
+            Some("/tmp/cu-v3-runner".into()),
+        )
+        .unwrap();
+    start_live_turn(
+        &core,
+        "chat-v3-runner",
+        SandboxLevel::WorkspaceWrite,
+        &parent_tx,
+    )
+    .await;
+
+    let reply = call_desktop_tool(
+        &agent,
+        "chat-v3-runner",
+        "desktop_run",
+        json!({ "goal": "Click Submit in Safari", "app": "Safari", "maxSteps": 10 }),
+    )
+    .await
+    .unwrap();
+    assert!(!reply.is_error, "{reply:?}");
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["completed"], true);
+    assert_eq!(body["goalVerified"], true);
+    assert_eq!(
+        body["summary"],
+        "Successfully clicked Submit in Safari and confirmed the page updated."
+    );
+    assert!(body.get("refusal").is_none());
+
+    // Zero-step run with no desktop observation must report goalVerified=false.
+    let zero_reply = call_desktop_tool(
+        &agent,
+        "chat-v3-runner",
+        "desktop_run",
+        json!({ "goal": "zero-step check", "maxSteps": 5 }),
+    )
+    .await
+    .unwrap();
+    let zero_body: Value = serde_json::from_str(&zero_reply.text).unwrap();
+    assert_eq!(zero_body["steps"], 0);
+    assert_eq!(zero_body["goalVerified"], false);
+
+    let _ = parent_tx.send(done_with(DoneStatus::Completed, None));
     core.shutdown().await;
 }

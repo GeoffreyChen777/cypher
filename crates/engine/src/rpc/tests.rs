@@ -78,6 +78,7 @@ fn engine_identity_is_not_forwardable() {
         methods::GET_COMPUTER_USE_STATUS,
         methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
         methods::STOP_DESKTOP_CONTROL,
+        methods::PRESENT_DESKTOP_PAUSE_WINDOW,
     ] {
         assert!(!forwardable(method), "{method} must stay local-only");
         assert!(!is_stream_method(method), "{method}");

@@ -21,13 +21,20 @@ pub const DESKTOP_RUN_TOOL: &str = "desktop_run";
 
 // Keep the wire acknowledgement distinct from the visible option. Legacy
 // clients echo option labels (including from folded/icon-only cards); that
-// must never count as confirmation of the new scope. Not an RPC credential.
+// must never count as confirmation of local system mouse & keyboard input.
+// Not an RPC credential.
+pub const CU_ALLOW_SESSION_OPTION: &str = "Allow for this session";
+pub const CU_ALLOW_SESSION_ACK: &str = "Allow for this session (local confirmation v3)";
 pub const CU_BACKGROUND_OPTION: &str = "Background only";
+pub const CU_ALLOW_ALL_OPTION: &str = "Allow all non-sensitive apps";
+pub const CU_ALLOW_ALL_ACK: &str = "Allow all non-sensitive apps (local confirmation v3)";
+pub const CU_DENY_OPTION: &str = "Deny";
 pub const CU_SYSTEM_OPTION: &str = "Allow system mouse & keyboard";
 pub const CU_SYSTEM_ACK: &str = "Allow system mouse & keyboard (local confirmation v1)";
 pub const CU_RESUME_PREFIX: &str = "computer-use-resume-";
 pub const CU_CONTINUE_OPTION: &str = "Continue";
 pub const CU_CONTINUE_ACK: &str = "Continue (local recheck v1)";
+pub const CU_SHOW_APP_PREFIX: &str = "Show ";
 pub const CU_STOP_OPTION: &str = "Stop";
 
 /// All Computer Use tool names (direct tools plus delegated `desktop_run`).
@@ -209,6 +216,13 @@ pub struct StopDesktopControlReply {
     pub stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_chat_id: Option<String>,
+}
+
+/// Reply returned by `PresentDesktopPauseWindow`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PresentDesktopPauseWindowReply {
+    pub presented: bool,
 }
 
 /// Base64-encoded image attachment returned inline by `DesktopTool` (never stored in ChatRoom).

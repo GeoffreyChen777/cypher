@@ -435,6 +435,20 @@ impl RpcClient {
             .await
     }
 
+    /// Bring the target application window for an active Computer Use pause card to the front
+    /// for the local user (`Show <App>`) without resolving or dismissing the pause wait.
+    pub async fn present_desktop_pause_window(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<cypher_proto::PresentDesktopPauseWindowReply, RpcError> {
+        self.call_as(
+            crate::methods::PRESENT_DESKTOP_PAUSE_WINDOW,
+            serde_json::json!({ "chatId": chat_id, "requestId": request_id }),
+        )
+        .await
+    }
+
     /// Streaming request: items arrive on the receiver; it closes when the server sends
     /// `{done}` or `{err}`, or the connection drops. Dropping the receiver cancels the
     /// stream server-side (the reader notices the dead channel and sends `{id, cancel}`).

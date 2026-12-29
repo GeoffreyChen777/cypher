@@ -17,7 +17,7 @@ mod vm {
     use base64::Engine as _;
     use cypher_desktop_control::{DesktopBackend, native_backend};
     use cypher_engine::{DesktopController, DesktopHostConfig};
-    use cypher_proto::{CU_SYSTEM_ACK, ComputerUseSettings, DesktopToolReply, UserInputAnswer};
+    use cypher_proto::{ComputerUseSettings, DesktopToolReply, UserInputAnswer};
     use serde_json::{Value, json};
     use std::{
         ffi::c_void,
@@ -279,7 +279,7 @@ mod vm {
             assert!(
                 q.options
                     .iter()
-                    .any(|o| o == cypher_proto::CU_SYSTEM_OPTION)
+                    .any(|o| o == cypher_proto::CU_ALLOW_SESSION_OPTION)
             );
             let card = q.permission.as_ref().unwrap().card.as_ref().unwrap();
             assert!(
@@ -289,7 +289,7 @@ mod vm {
             let (tx, rx) = tokio::sync::oneshot::channel();
             tx.send(vec![UserInputAnswer {
                 question_id: q.id.clone(),
-                labels: vec![CU_SYSTEM_ACK.into()],
+                labels: vec![cypher_proto::CU_ALLOW_SESSION_ACK.into()],
             }])
             .unwrap();
             Ok(rx)

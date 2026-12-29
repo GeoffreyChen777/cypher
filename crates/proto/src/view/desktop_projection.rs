@@ -93,6 +93,7 @@ fn project_route(source: &Value, out: &mut Value) {
         Some(
             "background_ax"
                 | "background_pid"
+                | "guarded_foreground_fallback"
                 | "foreground"
                 | "mixed"
                 | "isolated_chrome"
@@ -115,6 +116,7 @@ pub fn desktop_safe_output(v: &Value) -> Value {
                 | "not_sent_reobserve"
                 | "resumed_reobserve"
                 | "surface_changed"
+                | "user_active"
         )
     ) {
         out["status"] = v["status"].clone();
@@ -128,6 +130,7 @@ pub fn desktop_safe_output(v: &Value) -> Value {
     if let Some(
         code @ ("decision.stopped"
         | "decision.cancelled"
+        | "decision.escape"
         | "decision.timeout"
         | "decision.target-changed"
         | "decision.focus-changed"
@@ -137,7 +140,10 @@ pub fn desktop_safe_output(v: &Value) -> Value {
         | "surface.unverified"
         | "surface.generation"
         | "window.unbound"
-        | "system.not-sent"),
+        | "system.not-sent"
+        | "system.user-active"
+        | "system.yielded"
+        | "system.interrupted"),
     ) = v["refusal"]["code"].as_str()
     {
         out["refusal"] = json!({"code":code,"repeated":v["refusal"]["repeated"].as_bool()});
@@ -181,6 +187,17 @@ pub fn desktop_safe_output(v: &Value) -> Value {
     }
     if let Some(windows) = v["windows"].as_array() {
         out["windows"] = Value::Array(windows.iter().take(12).map(target).collect());
+    }
+    if let Some(ids) = v["visibleWindowIds"].as_array() {
+        let safe_ids: Vec<Value> = ids
+            .iter()
+            .take(12)
+            .filter_map(Value::as_u64)
+            .map(|id| json!(id))
+            .collect();
+        if !safe_ids.is_empty() {
+            out["visibleWindowIds"] = Value::Array(safe_ids);
+        }
     }
     if let Some(items) = v["completed"].as_array() {
         out["completed"] = Value::Array(items.iter().take(8).map(|item| {

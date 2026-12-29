@@ -291,11 +291,17 @@ pub fn option_roles(options: &[String]) -> Vec<OptionRole> {
 }
 
 pub fn is_desktop_checkpoint(options: &[String]) -> bool {
-    options
-        == [
-            cypher_proto::CU_CONTINUE_OPTION,
-            cypher_proto::CU_STOP_OPTION,
-        ]
+    options.iter().any(|o| o == cypher_proto::CU_CONTINUE_OPTION)
+        && options.iter().any(|o| o == cypher_proto::CU_STOP_OPTION)
+        && options.iter().all(|o| {
+            o == cypher_proto::CU_CONTINUE_OPTION
+                || o == cypher_proto::CU_STOP_OPTION
+                || o.starts_with(cypher_proto::CU_SHOW_APP_PREFIX)
+        })
+}
+
+pub fn is_desktop_show_option(options: &[String], label: &str) -> bool {
+    is_desktop_checkpoint(options) && label.starts_with(cypher_proto::CU_SHOW_APP_PREFIX)
 }
 
 /// The letter that picks each option: Y the first approval, O a "Once"

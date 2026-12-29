@@ -232,10 +232,20 @@ impl DocHost {
                         },
                     );
                 }
-                if (remote_origin || entry.author.is_some())
+                if (remote_origin || entry.author.is_some() || entry.forwarded_from.is_some())
                     && answers.iter().any(|a| {
                         a.question_id.starts_with("computer-use-app-")
-                            && a.labels.iter().any(|l| l == cypher_proto::CU_SYSTEM_ACK)
+                            && a.labels.iter().any(|l| {
+                                matches!(
+                                    l.as_str(),
+                                    cypher_proto::CU_ALLOW_SESSION_ACK
+                                        | cypher_proto::CU_ALLOW_ALL_ACK
+                                        | cypher_proto::CU_SYSTEM_ACK
+                                        | cypher_proto::CU_ALLOW_SESSION_OPTION
+                                        | cypher_proto::CU_ALLOW_ALL_OPTION
+                                        | cypher_proto::CU_SYSTEM_OPTION
+                                )
+                            })
                     })
                 {
                     return Ok((

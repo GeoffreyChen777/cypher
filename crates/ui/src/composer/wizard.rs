@@ -269,9 +269,20 @@ pub(crate) fn respond_input_params(
 ) -> Option<serde_json::Value> {
     if let [answer] = answers.as_mut_slice()
         && answer.question_id.starts_with("computer-use-app-")
-        && answer.labels == [cypher_proto::CU_SYSTEM_OPTION]
+        && let [label] = answer.labels.as_mut_slice()
     {
-        answer.labels[0] = cypher_proto::CU_SYSTEM_ACK.into();
+        match label.as_str() {
+            cypher_proto::CU_ALLOW_SESSION_OPTION => {
+                *label = cypher_proto::CU_ALLOW_SESSION_ACK.into();
+            }
+            cypher_proto::CU_ALLOW_ALL_OPTION => {
+                *label = cypher_proto::CU_ALLOW_ALL_ACK.into();
+            }
+            cypher_proto::CU_SYSTEM_OPTION => {
+                *label = cypher_proto::CU_SYSTEM_ACK.into();
+            }
+            _ => {}
+        }
     }
     if request_id.starts_with(cypher_proto::CU_RESUME_PREFIX)
         && let [answer] = answers.as_mut_slice()
@@ -481,7 +492,51 @@ pub(crate) fn optional_comment_copy(header: &str, prompt: &str) -> Option<Option
 }
 
 impl Composer {
+    /// Bring the occluded target app and its attached permission prompt to the
+    /// front without dismissing or resolving the active pause card.
+    pub(super) fn present_desktop_pause_window(&mut self, cx: &mut Context<Self>) {
+        if !matches!(self.transport, ComposerTransport::Main) {
+            return;
+        }
+        let Some(request_id) = self
+            .wizard
+            .as_ref()
+            .map(|wizard| wizard.request_id.clone())
+            .filter(|id| id.starts_with(cypher_proto::CU_RESUME_PREFIX))
+        else {
+            return;
+        };
+        let (engine, chat_id) = {
+            let state = self.state.read(cx);
+            match (state.engine().cloned(), state.selected_chat.clone()) {
+                (Some(engine), Some(chat_id)) => (engine, chat_id),
+                _ => return,
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = engine
+                .client()
+                .present_desktop_pause_window(&chat_id, &request_id)
+                .await
+            {
+                this.update(cx, |composer, cx| {
+                    composer.failure = Some(format!("Could not show app: {err}").into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn wizard_select(&mut self, option_ix: usize, cx: &mut Context<Self>) {
+        if let Some(question) = self.wizard.as_ref().and_then(Wizard::current)
+            && let Some(label) = question.options.get(option_ix)
+            && permission_card::is_desktop_show_option(&question.options, label)
+        {
+            self.present_desktop_pause_window(cx);
+            return;
+        }
         let Some(wizard) = self.wizard.as_mut() else {
             return;
         };
@@ -721,10 +776,12 @@ impl Composer {
                     .is_some_and(|opened| opened.elapsed() >= question_card::SHORTCUT_GRACE);
                 if settled && !event.is_held {
                     let ix = picked.unwrap_or_else(|| key.parse::<usize>().unwrap_or(1) - 1);
-                    // This grant requires an explicit click, never a digit
-                    // typed as an approval arrives.
+                    // Desktop pause actions (`Continue` and `Show <App>`) and
+                    // legacy system-input grant stay click-only so a stray digit
+                    // typed as a card arrives never triggers or dismisses them.
                     if options.get(ix).is_none_or(|s| {
                         s != cypher_proto::CU_SYSTEM_OPTION
+                            && !permission_card::is_desktop_show_option(&options, s)
                             && !(permission_card::is_desktop_checkpoint(&options)
                                 && s == cypher_proto::CU_CONTINUE_OPTION)
                     }) {

@@ -150,6 +150,7 @@ mod tests {
             methods::GET_COMPUTER_USE_STATUS,
             methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
             methods::STOP_DESKTOP_CONTROL,
+            methods::PRESENT_DESKTOP_PAUSE_WINDOW,
         ] {
             let err = call(method, serde_json::json!({})).await.err().unwrap();
             assert!(

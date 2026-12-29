@@ -13,12 +13,14 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Primary approval button label for per-session Computer Use app/display approval.
-pub const COMPUTER_USE_APPROVE_OPTION: &str = "Allow for this session";
+pub const COMPUTER_USE_APPROVE_OPTION: &str = cypher_proto::CU_ALLOW_SESSION_OPTION;
 /// Secondary approval button label allowing all non-sensitive apps for the current session.
-pub const COMPUTER_USE_APPROVE_ALL_APPS_OPTION: &str = "All non-sensitive apps (targeted)";
-const SYSTEM_WARNING: &str = "This session: inspect, capture windows and control this app. Background only never raises it. All non-sensitive apps allows targeted input and explicit focus, not system input. Only “Allow system mouse & keyboard” may bring this app forward when needed, move the pointer and interrupt your work. Esc or Stop to cancel. 必要时可置前并使用系统鼠标键盘（会移动光标、可能打断操作）。";
+pub const COMPUTER_USE_APPROVE_ALL_APPS_OPTION: &str = cypher_proto::CU_ALLOW_ALL_OPTION;
+/// Legacy v2 label kept recognized (non-system targeted only, never upgraded) for backward compatibility.
+pub(crate) const LEGACY_APPROVE_ALL_APPS_OPTION: &str = "All non-sensitive apps (targeted)";
+const SYSTEM_WARNING: &str = "Background-first: automatically activates this app and uses system mouse & keyboard when needed (may move the cursor; press Esc anytime to stop). Choose Background only to strictly never activate windows or move the cursor. Allow all non-sensitive apps applies the same background-first access to other non-sensitive apps for this session. 默认后台优先，必要时自动置前并使用系统鼠标键盘（按 Esc 随时中止）。";
 /// Denial button label for per-session Computer Use approval.
-pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
+pub const COMPUTER_USE_DENY_OPTION: &str = cypher_proto::CU_DENY_OPTION;
 
 /// Default max settle window (ms) for adaptive Smart Settle when `SCStream` is active.
 pub(crate) const DEFAULT_SMART_SETTLE_MAX_MS: u64 = 1_200;
@@ -930,10 +932,10 @@ pub(crate) fn app_approval_question(
             "Allow this session to access {target_display}? {SYSTEM_WARNING}\n\nContext:\nTool: {tool_name}\nNote: Capability: {capability}."
         ),
         options: vec![
+            COMPUTER_USE_APPROVE_OPTION.into(),
             cypher_proto::CU_BACKGROUND_OPTION.into(),
             COMPUTER_USE_APPROVE_ALL_APPS_OPTION.into(),
             COMPUTER_USE_DENY_OPTION.into(),
-            cypher_proto::CU_SYSTEM_OPTION.into(),
         ],
         multi_select: false,
         permission: Some(PermissionPrompt {

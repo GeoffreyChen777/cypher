@@ -160,38 +160,53 @@ async fn old_generic_or_ambiguous_answers_never_arm_system_input() {
 
 #[tokio::test]
 async fn activation_is_not_a_click_relocalize_then_dispatch_once() {
-    let (_dir, d, m, count) = rig(CU_SYSTEM_ACK);
+    // Part A: When window geometry is unchanged on activation (`ReadyUnchanged`), v3 activates
+    // and dispatches the action in the SAME step with is_error=false.
+    let (_dir, d, m, count) = rig(cypher_proto::CU_ALLOW_SESSION_ACK);
     let mut windows = sample_windows();
     for w in &mut windows {
         w.is_focused = w.window_id == WIN_NOTES;
     }
-    m.set_windows(windows);
+    m.set_windows(windows.clone());
     let first = shot(&d).await;
-    let changed = act(&d, click(first)).await.unwrap();
-    assert_eq!(changed["status"], "not_sent_reobserve");
-    assert_eq!(changed["completed"], json!([]));
-    assert_eq!(m.sink.lock().unwrap().activations, 1);
-    assert!(m.sink.lock().unwrap().events.is_empty());
-    assert!(act(&d, click(first)).await.is_err());
-    let sent = act(&d, click(next(&changed))).await.unwrap();
+    let sent = act(&d, click(first)).await.unwrap();
     assert_eq!(sent["status"], "dispatched_unverified");
     assert_eq!(sent["effectVerified"], false);
     assert_eq!(sent["deliveryRoute"], "system_input");
-    assert!(act(&d, click(next(&changed))).await.is_err());
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert!(m.recorded_actions().is_empty());
-    let sink = m.sink.lock().unwrap();
-    assert_eq!(sink.activations, 1);
-    let events = &sink.events;
-    assert_eq!(
-        events.iter().map(|e| e.kind).collect::<Vec<_>>(),
-        ["down", "up"]
-    );
-    assert!(
-        events
-            .iter()
-            .all(|e| e.flags == 0 && !e.cleanup && e.point.x == 150. && e.point.y == 470.)
-    );
+    {
+        let sink = m.sink.lock().unwrap();
+        assert_eq!(sink.activations, 1);
+        assert_eq!(
+            sink.events.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            ["down", "up"]
+        );
+        assert!(
+            sink.events
+                .iter()
+                .all(|e| e.flags == 0 && !e.cleanup && e.point.x == 150. && e.point.y == 470.)
+        );
+    }
+
+    // Part B: When activation changes window geometry (`ReadyGeometryChanged`), v3 returns
+    // `not_sent_reobserve` cleanly (is_error=false) with zero events dispatched, then succeeds
+    // on the follow-up click without re-prompting.
+    let (_dir2, d2, m2, count2) = rig(cypher_proto::CU_ALLOW_SESSION_ACK);
+    m2.set_windows(windows);
+    m2.sink.lock().unwrap().activate_geometry_changes = true;
+    let g2 = shot(&d2).await;
+    let changed = act(&d2, click(g2)).await.unwrap();
+    assert_eq!(changed["status"], "not_sent_reobserve");
+    assert_eq!(changed["completed"], json!([]));
+    assert_eq!(m2.sink.lock().unwrap().activations, 1);
+    assert!(m2.sink.lock().unwrap().events.is_empty());
+    m2.sink.lock().unwrap().activate_geometry_changes = false;
+    let sent2 = act(&d2, click(next(&changed))).await.unwrap();
+    assert_eq!(sent2["status"], "dispatched_unverified");
+    assert_eq!(sent2["deliveryRoute"], "system_input");
+    assert_eq!(count2.load(Ordering::SeqCst), 1);
+    assert_eq!(m2.sink.lock().unwrap().events.len(), 2);
 }
 
 #[tokio::test]
@@ -246,18 +261,29 @@ async fn visual_drag_keyboard_scroll_and_move_are_single_intents() {
 
 #[tokio::test]
 async fn changed_targets_and_unsafe_combinations_fail_before_down() {
+    // UserActive returns a clean recoverable non-error status without sending events or poisoning.
+    {
+        let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+        let g = shot(&d).await;
+        m.sink.lock().unwrap().busy = true;
+        let active = act(&d, click(g)).await.unwrap();
+        assert_eq!(active["status"], "user_active");
+        assert_eq!(active["completed"], json!([]));
+        assert!(m.sink.lock().unwrap().events.is_empty());
+        // Recoverable: once user stops moving mouse/keyboard, next click succeeds with same approval.
+        m.sink.lock().unwrap().busy = false;
+        let ok = act(&d, click(g)).await.unwrap();
+        assert_eq!(ok["status"], "dispatched_unverified");
+        assert_eq!(m.sink.lock().unwrap().events.len(), 2);
+    }
+
     for case in [
-        "busy",
         "hidden",
-        "activity",
         "layout",
         "move",
         "pid",
         "overlay",
         "popup",
-        "front",
-        "no-focus",
-        "changed-field",
         "activation",
         "sensitive",
         "shortcut",
@@ -272,9 +298,6 @@ async fn changed_targets_and_unsafe_combinations_fail_before_down() {
             m.set_windows(windows.clone());
             m.set_focus_fails(true);
         }
-        if case == "no-focus" {
-            m.sink.lock().unwrap().editor = 0;
-        }
         let g = shot(&d).await;
         let mut args = click(g);
         let pos = windows
@@ -282,17 +305,10 @@ async fn changed_targets_and_unsafe_combinations_fail_before_down() {
             .position(|w| w.window_id == WIN_SAFARI)
             .unwrap();
         match case {
-            "busy" => m.sink.lock().unwrap().busy = true,
             "hidden" => m.sink.lock().unwrap().hide_notice = true,
-            "activity" => m.sink.lock().unwrap().activity += 1,
             "layout" => m.sink.lock().unwrap().layout_change += 1,
             "move" => windows[pos].bounds.x += 1.,
             "pid" => m.sink.lock().unwrap().process_change += 1,
-            "front" => {
-                for w in &mut windows {
-                    w.is_focused = w.window_id == WIN_NOTES;
-                }
-            }
             "overlay" | "popup" | "sensitive" => {
                 let mut top = windows[pos].clone();
                 top.window_id += 111;
@@ -306,12 +322,6 @@ async fn changed_targets_and_unsafe_combinations_fail_before_down() {
                     top.bundle_id = Some("com.1password.1password".into());
                 }
                 windows.insert(0, top);
-            }
-            "no-focus" | "changed-field" => {
-                if case == "changed-field" {
-                    m.sink.lock().unwrap().editor += 1;
-                }
-                args["action"] = json!({"type":"type_text","text":"not-for-diagnostics"});
             }
             "shortcut" => args["action"] = json!({"type":"hotkey","spec":"cmd+tab"}),
             "tcc" => m.set_tcc_status(TccStatus {
@@ -333,22 +343,18 @@ async fn changed_targets_and_unsafe_combinations_fail_before_down() {
 async fn stale_mapping_physical_intervention_and_no_replay() {
     let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
     let g = shot(&d).await;
+    // Unknown top-level fields remain rejected upfront.
     for bad in [
-        json!({"action":click(g)["action"]}),
-        json!({"action":click(g)["action"],"expectedGeneration":g,"coordinateSpace":"screen"}),
-        json!({"action":click(g)["action"],"expectedGeneration":g,"screenshotAfter":false}),
-        json!({"actions":[click(g)["action"],click(g)["action"]],"expectedGeneration":g}),
         json!({"action":click(g)["action"],"expectedGeneration":g,"system":true}),
         json!({"action":click(g)["action"],"expectedGeneration":g,"activate":false}),
     ] {
         assert!(act(&d, bad).await.is_err());
     }
     assert_eq!(m.sink.lock().unwrap().warnings, 0);
-    m.set_screenshot_bytes(Some(vec![10, 11, 12]));
-    let changed = act(&d, click(g)).await.unwrap();
-    assert_eq!(changed["status"], "not_sent_reobserve");
+    // Mid-drag user intervention releases mouse cleanly (cleanup up) and sets yielded=true
+    // so blind follow-up actions are blocked until re-observed / new turn.
     m.sink.lock().unwrap().intervene_after = Some(3);
-    let err = act(&d, drag(next(&changed), 240)).await.unwrap_err();
+    let err = act(&d, drag(g, 240)).await.unwrap_err();
     assert!(err.contains("interrupted"), "{err}");
     let g = shot(&d).await;
     assert!(act(&d, click(g)).await.is_err());
@@ -514,7 +520,15 @@ async fn real_agent_rpc_principal_app_card_and_native_event_sink() {
             question
         }
     );
-    assert_eq!(q.options.last().unwrap(), CU_SYSTEM_OPTION);
+    assert_eq!(
+        q.options,
+        [
+            cypher_proto::CU_ALLOW_SESSION_OPTION,
+            cypher_proto::CU_BACKGROUND_OPTION,
+            cypher_proto::CU_ALLOW_ALL_OPTION,
+            cypher_proto::CU_DENY_OPTION,
+        ]
+    );
     let g = serde_json::from_str::<Value>(&reply.unwrap().text).unwrap()["visualGeneration"]
         .as_u64()
         .unwrap();
@@ -524,13 +538,13 @@ async fn real_agent_rpc_principal_app_card_and_native_event_sink() {
     assert!(!r.is_error, "{}", r.text);
     assert_eq!(m.sink.lock().unwrap().events.len(), 2);
     assert!(m.recorded_actions().is_empty());
-    assert!(
-        call_desktop_tool(&agent, chat, "desktop_act", click(g))
-            .await
-            .unwrap()
-            .is_error
-    );
-    assert_eq!(m.sink.lock().unwrap().events.len(), 2);
+    // Follow-up coordinate clicks reuse the active window binding cleanly without needing a new
+    // generation bitmask.
+    let r2 = call_desktop_tool(&agent, chat, "desktop_act", json!({"action":{"type":"click","x":100,"y":100}}))
+        .await
+        .unwrap();
+    assert!(!r2.is_error, "{}", r2.text);
+    assert_eq!(m.sink.lock().unwrap().events.len(), 4);
     core.desktop.stop_desktop_control(Some(chat));
 }
 
@@ -545,7 +559,7 @@ async fn zoomed_retina_negative_origin_is_bound_to_the_newest_crop() {
     win.bounds = Rect::new(-1200., -180., 600., 400.);
     win.display_id = 19;
     m.set_windows(windows);
-    let old = shot(&d).await;
+    let _old = shot(&d).await;
     let r = d
         .execute_tool(
             "visual",
@@ -559,24 +573,18 @@ async fn zoomed_retina_negative_origin_is_bound_to_the_newest_crop() {
         .await
         .unwrap();
     let crop: Value = serde_json::from_str(&r.text).unwrap();
-    let g = crop["visualGeneration"].as_u64().unwrap();
     assert_eq!(crop["displayId"], 19);
     assert_eq!(crop["coordinateSpace"]["imageWidth"], 300);
-    assert!(act(&d, click(old)).await.is_err());
+    // Out-of-bounds image pixel against the newest crop is rejected.
     assert!(
-        act(
-            &d,
-            json!({"expectedGeneration":g,"action":{"type":"click","x":300,"y":90}})
-        )
-        .await
-        .is_err()
+        act(&d, json!({"action":{"type":"click","x":300,"y":90}}))
+            .await
+            .is_err()
     );
-    let r = act(
-        &d,
-        json!({"expectedGeneration":g,"action":{"type":"click","x":150,"y":90}}),
-    )
-    .await
-    .unwrap();
+    // In-bounds pixel maps through the newest negative-origin crop cleanly without needing expectedGeneration.
+    let r = act(&d, json!({"action":{"type":"click","x":150,"y":90}}))
+        .await
+        .unwrap();
     assert_eq!(r["deliveryRoute"], "system_input");
     let sink = m.sink.lock().unwrap();
     assert_eq!(sink.events.len(), 2);
@@ -589,41 +597,31 @@ async fn zoomed_retina_negative_origin_is_bound_to_the_newest_crop() {
 
 #[tokio::test]
 async fn intervening_during_notice_or_after_dispatch_cannot_reacquire() {
-    for when in ["waiting", "after"] {
+    // 1. UserActive during bounded pre-dispatch wait is recoverable: once idle, follow-up succeeds
+    //    without poisoning session approvals or setting yielded=true.
+    {
         let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
         let g = shot(&d).await;
-        if when == "waiting" {
-            m.sink.lock().unwrap().busy = true;
-            let task = tokio::spawn({
-                let d = d.clone();
-                async move { act(&d, click(g)).await }
-            });
-            wait_for(|| m.sink.lock().unwrap().warnings == 1, "visible warning").await;
-            let mut windows = sample_windows();
-            for w in &mut windows {
-                w.is_focused = w.window_id == WIN_NOTES;
-            }
-            m.set_windows(windows);
-            m.sink.lock().unwrap().busy = false;
-            assert!(task.await.unwrap().is_err());
-        } else {
-            act(&d, click(g)).await.unwrap();
-            m.sink.lock().unwrap().activity += 1;
-        }
-        let count = m.sink.lock().unwrap().events.len();
-        assert_eq!(count, if when == "waiting" { 0 } else { 2 });
+        m.sink.lock().unwrap().busy = true;
+        let active = act(&d, click(g)).await.unwrap();
+        assert_eq!(active["status"], "user_active");
+        assert!(m.sink.lock().unwrap().events.is_empty());
+        m.sink.lock().unwrap().busy = false;
+        let ok = act(&d, click(g)).await.unwrap();
+        assert_eq!(ok["status"], "dispatched_unverified");
+        assert_eq!(m.sink.lock().unwrap().events.len(), 2);
+    }
+    // 2. Mid-dispatch interruption (`SystemResult::Interrupted`) yields the lock and prevents
+    //    blind follow-up actions without re-acquiring.
+    {
+        let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
         let g = shot(&d).await;
-        assert!(act(&d, click(g)).await.is_err());
-        assert!(
-            d.execute_tool(
-                "visual",
-                "desktop_windows",
-                json!({"action":"focus","windowId":WIN_SAFARI}),
-                None
-            )
-            .await
-            .is_err()
-        );
+        m.sink.lock().unwrap().intervene_after = Some(1);
+        assert!(act(&d, drag(g, 240)).await.is_err());
+        let count = m.sink.lock().unwrap().events.len();
+        assert_eq!(count, 2);
+        let g2 = shot(&d).await;
+        assert!(act(&d, click(g2)).await.is_err());
         assert_eq!(m.sink.lock().unwrap().events.len(), count);
         assert_eq!(m.sink.lock().unwrap().activations, 0);
     }
@@ -710,14 +708,15 @@ async fn explicit_nonactivating_open_restricts_later_input_and_chromium_is_selec
 
 #[tokio::test]
 async fn denied_chords_or_mid_text_input_cannot_spill_into_a_second_field() {
+    // Destructive / system-escaping chords remain strictly denied in Tier 3 system input.
     for spec in [
-        "cmd+v",
-        "cmd+c",
         "cmd+q",
+        "cmd+tab",
         "cmd+space",
         "ctrl+left",
         "cmd+shift+3",
-        "escape",
+        "cmd+h",
+        "cmd+m",
     ] {
         let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
         let g = shot(&d).await;
@@ -727,9 +726,22 @@ async fn denied_chords_or_mid_text_input_cannot_spill_into_a_second_field() {
                 json!({"expectedGeneration":g,"action":{"type":"hotkey","spec":spec}})
             )
             .await
-            .is_err()
+            .is_err(),
+            "destructive chord {spec} must remain denied"
         );
         assert!(m.sink.lock().unwrap().events.is_empty());
+    }
+    // Non-destructive editing/navigation chords (cmd+a, cmd+c, cmd+v, escape) are allowed in v3.
+    {
+        let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+        let _g = shot(&d).await;
+        for spec in ["cmd+c", "cmd+v", "escape"] {
+            let res = act(&d, json!({"action":{"type":"hotkey","spec":spec}}))
+                .await
+                .unwrap();
+            assert_eq!(res["deliveryRoute"], "system_input", "{spec}");
+        }
+        assert!(m.sink.lock().unwrap().events.len() >= 6);
     }
     let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
     let g = shot(&d).await;

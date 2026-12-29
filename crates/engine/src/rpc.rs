@@ -1098,6 +1098,9 @@ impl RpcService for EngineRpc {
                 computer_use::open_computer_use_system_settings(self, params)
             }
             methods::STOP_DESKTOP_CONTROL => computer_use::stop_desktop_control(self, params),
+            methods::PRESENT_DESKTOP_PAUSE_WINDOW => {
+                computer_use::present_desktop_pause_window(self, params)
+            }
             methods::GOAL_TOOL => goal::goal_tool(self, params),
             methods::WATCH_MEMORY => memory::watch_memory(self, params),
             methods::EDIT_MEMORY => Box::pin(memory::edit_memory(self, params)).await,
