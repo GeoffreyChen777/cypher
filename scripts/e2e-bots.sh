@@ -14,6 +14,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
+# shellcheck source=ci/cache-env.sh
+source "$ROOT/scripts/ci/cache-env.sh"
+if cypher_cache_enabled rust; then
+  exec python3 "$ROOT/scripts/ci/build_cache.py" run verify bash "$ROOT/scripts/e2e-bots.sh" "$@"
+fi
 EDGE_PORT="${CYPHER_E2E_BOTS_PORT:-27681}"
 EDGE_URL="http://127.0.0.1:${EDGE_PORT}"
 WORK="$(mktemp -d /tmp/cypher-e2e-bots.XXXXXX)"
@@ -76,8 +81,10 @@ wait_for "edge /health" 90 curl -sf -m 3 "$EDGE_URL/health"
 echo "build: cypher + bot_network_driver"
 (cd "$ROOT" && cargo build -q -p cypher)
 (cd "$ROOT" && cargo build -q -p cypher-rpc --example bot_network_driver)
-CYPHER="$ROOT/target/debug/cypher"
-DRIVER="$ROOT/target/debug/examples/bot_network_driver"
+target="${CARGO_TARGET_DIR:-$ROOT/target}"
+if [[ "$target" != /* ]]; then target="$ROOT/$target"; fi
+CYPHER="$target/debug/cypher"
+DRIVER="$target/debug/examples/bot_network_driver"
 
 mkdir -p "$A_DIR" "$B_DIR"
 start_engine() { # start_engine <data_dir> <token> <org> <log>

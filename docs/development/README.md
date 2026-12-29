@@ -58,6 +58,9 @@ Test-only use of a crate belongs in `[dev-dependencies]`.
 
 ## Checks
 
+On multi-worktree Macs see [local build caches](build-cache.md) for the opt-in
+pool manager, per-instance executable snapshots and safe reclamation.
+
 `scripts/check.sh` is the one entry point; every CI step runs one of its
 stages, so a stage that passes locally passes in CI.
 

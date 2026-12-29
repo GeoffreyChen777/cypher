@@ -131,23 +131,36 @@ DEMO_DIR=/tmp/cypher-demo${WORK:+-work}${PERMS:+-permissions}${DIFFS:+-diffs}${M
 DAEMON_DIR=$DEMO_DIR-daemon
 UI_DIR=$DEMO_DIR-ui
 
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
+managed=0
+if cypher_cache_enabled rust; then managed=1; fi
+
 # Hermetic: no inherited profile, Edge credentials or engine socket.
 for var in $(compgen -e | grep '^CYPHER_' || true); do unset "$var"; done
 export CYPHER_PROFILE=local CYPHER_AUTO_UPDATE=0
 
 echo "▸ building (first run takes a few minutes)…"
 # The migration demo seeds an offline peer device (a development-only RPC).
-cargo build -p cypher -q ${MIGRATION:+--features development}
-cargo build -p cypher-rpc --example rpc_probe -q
+if [[ "$managed" == 1 ]]; then
+  python3 scripts/ci/dev_snapshot.py demo ${MIGRATION:+--migration}
+  bin="$HOME/.cypher-development/demo${MIGRATION:+-migration}-build/bin"
+  probe_bin="$bin/rpc_probe"
+else
+  cargo build -p cypher -q ${MIGRATION:+--features development}
+  cargo build -p cypher-rpc --example rpc_probe -q
+  bin="${CARGO_TARGET_DIR:-target}/debug"
+  probe_bin="$bin/examples/rpc_probe"
+fi
 
 echo "▸ starting the mock engine with private Unix IPC"
 env CYPHER_DATA_DIR="$DAEMON_DIR" CYPHER_HARNESS=mock \
   ${WORK:+CYPHER_MOCK_WORK=1} ${DELAY:+CYPHER_MOCK_DELAY_MS=$DELAY} \
   ${TRANSLATION:+CYPHER_MOCK_TRANSLATION=1} ${PROGRESS:+CYPHER_MOCK_PROGRESS=1} RUST_LOG=warn \
-  ./target/debug/cypher headless &
+  "$bin/cypher" headless &
 DAEMON_PID=$!
 trap 'kill $DAEMON_PID 2>/dev/null || true' EXIT
-probe() { ./target/debug/examples/rpc_probe "$DAEMON_DIR" "$@"; }
+probe() { "$probe_bin" "$DAEMON_DIR" "$@"; }
 for _ in $(seq 1 40); do
   probe EngineReady '{}' >/dev/null 2>&1 && break
   sleep 0.25
@@ -287,7 +300,7 @@ JSON
 }
 JSON
   elif [[ -n "$MIGRATION" ]]; then
-    bash scripts/demo/seed-migration.sh "$DAEMON_DIR" "$DEMO_DIR-projects"
+    CYPHER_DEMO_PROBE="$probe_bin" bash scripts/demo/seed-migration.sh "$DAEMON_DIR" "$DEMO_DIR-projects"
   elif [[ -n "$PROGRESS" ]]; then
     # The run is scripted (crates/harness/src/mock/progress.rs); the bar
     # comes from the engine's progress narrator asking the mock for readings.
@@ -379,4 +392,4 @@ JSON
 fi
 
 echo "▸ opening cypher (composer is live — type into it; --slow shows streaming)"
-CYPHER_DATA_DIR="$UI_DIR" CYPHER_ENGINE_DATA_DIR="$DAEMON_DIR" RUST_LOG=warn ./target/debug/cypher
+CYPHER_DATA_DIR="$UI_DIR" CYPHER_ENGINE_DATA_DIR="$DAEMON_DIR" RUST_LOG=warn "$bin/cypher"

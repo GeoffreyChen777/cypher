@@ -35,6 +35,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
 
 CARGO="${CARGO:-cargo}"
 PYTHON="${PYTHON:-python3}"
@@ -230,6 +232,15 @@ stage_all() {
 
 [[ $# -gt 0 ]] || { awk 'NR > 1 && !/^#/ {exit} NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 for stage in "$@"; do
+  # The child has an explicit target, so it never re-enters the wrapper.
+  # Keep the lease through tests and all follow-up uses of their binaries.
+  case "$stage" in
+    lint|rust|rust-test|rust-build|rust-vectors|macos|macos-lint|macos-test|all)
+      if cypher_cache_enabled rust; then
+        python3 scripts/ci/build_cache.py run verify bash scripts/check.sh "$stage"
+        continue
+      fi ;;
+  esac
   case "$stage" in
     fmt | lint | rust | rust-test | rust-build | edge | scripts | runtime | workflows | macos | \
       macos-lint | macos-test | macos-vectors | rust-vectors | ios | all)

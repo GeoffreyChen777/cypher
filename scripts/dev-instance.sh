@@ -11,7 +11,7 @@
 # to <data-dir>/dev.pid (dev-engine.sh / dev-app.sh), script output goes to
 # <data-dir>/logs/dev-*.out next to the app's own logs, and screenshots come
 # from the app's dev-capture driver into <ui-dir>/capture/. Stopping reads the
-# pid file and checks that the process is this checkout's target/debug/cypher
+# pid file and checks that the process is this checkout's binary
 # with this data dir before signalling it; it never searches for processes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -49,8 +49,19 @@ ui_dir="$dev_root/$mode-ui${instance:+-$instance}"
 capture_dir="$ui_dir/capture"
 features=development,dev-capture
 umask 077
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
+binary=target/debug/cypher
+if cypher_cache_enabled rust; then
+  binary="$engine_dir/bin/cypher"
+fi
 
 build() {
+  if cypher_cache_enabled rust; then
+    python3 scripts/ci/dev_snapshot.py pair "${engine_dir##*/}" --features "$features"
+    export CYPHER_PAIR_BUILT=1
+    return
+  fi
   CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
     cargo build --locked -p cypher --features "$features"
 }
@@ -73,7 +84,7 @@ cwd_of() {
 }
 
 # Print the pid recorded in $1/dev.pid. Status 0: it is this checkout's
-# target/debug/cypher running on data dir $1. 1: no pid file or the process is
+# the expected binary running on data dir $1. 1: no pid file or the process is
 # gone. 2: the pid is alive but is something else (left alone).
 instance_pid() {
   local dir="$1" pid
@@ -82,13 +93,24 @@ instance_pid() {
   [[ "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   printf '%s\n' "$pid"
-  [[ "$(ps -o command= -p "$pid")" == target/debug/cypher* ]] || return 2
-  [[ "$(cwd_of "$pid")" == "$root" ]] || return 2
+  local command cwd
+  command="$(ps -o command= -p "$pid")" || return 2
+  cwd="$(cwd_of "$pid")" || return 2
+  if [[ "$command" == target/debug/cypher || "$command" == "target/debug/cypher headless" ]]; then
+    [[ "$cwd" == "$root" ]] || return 2
+  else
+    [[ "$command" == "$engine_dir/bin/cypher" || "$command" == "$engine_dir/bin/cypher headless" ]] || return 2
+    [[ "$cwd" == "$dir" ]] || return 2
+    cypher_snapshot_owned "$engine_dir" || return 2
+  fi
   [[ "$(data_dir_of "$pid" | head -1)" == "$dir" ]] || return 2
 }
 
 engine_listening() {
-  CYPHER_DATA_DIR="$engine_dir" target/debug/cypher status --verbose 2>/dev/null \
+  if [[ "$binary" != target/debug/cypher ]]; then
+    cypher_snapshot_owned "$engine_dir" || return 1
+  fi
+  CYPHER_DATA_DIR="$engine_dir" "$binary" status --verbose 2>/dev/null \
     | grep -q 'IPC:      listening'
 }
 

@@ -14,8 +14,21 @@ unset CYPHER_DEV_INSTANCE
 features="${CYPHER_DEV_FEATURES:-development}"
 [[ "$features" =~ ^[a-z,-]+$ ]] || { echo 'CYPHER_DEV_FEATURES: comma-separated feature names' >&2; exit 2; }
 unset CYPHER_DEV_FEATURES
-export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
-cargo build --locked -p cypher --features "$features"
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
+binary=target/debug/cypher
+if cypher_cache_enabled rust; then
+  engine="$mode-engine${instance:+-$instance}"
+  if [[ "${CYPHER_PAIR_BUILT:-}" != 1 ]]; then
+    python3 scripts/ci/dev_snapshot.py pair "$engine" --features "$features"
+  fi
+  cypher_snapshot_owned "$HOME/.cypher-development/$engine" || exit 1
+  binary="$HOME/.cypher-development/$engine/bin/cypher"
+else
+  export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+  cargo build --locked -p cypher --features "$features"
+fi
+unset CYPHER_PAIR_BUILT
 unset CYPHER_EDGE_TOKEN CYPHER_EDGE_URL CYPHER_WORKOS_CLIENT_ID CYPHER_ENGINE_DATA_DIR CYPHER_ORG_ID CYPHER_USER_ID CYPHER_DEV_ACCESS_TOKEN
 export CYPHER_DATA_DIR="$HOME/.cypher-development/$mode-engine${instance:+-$instance}"
 umask 077
@@ -65,4 +78,5 @@ export CYPHER_HARNESS="${CYPHER_HARNESS:-mock}"
 export CYPHER_AUTO_UPDATE=0
 # exec keeps this pid: dev-instance.sh stops the engine by this file.
 echo "$$" >"$CYPHER_DATA_DIR/dev.pid"
-exec target/debug/cypher headless
+if [[ "$binary" == /* ]]; then cd "$CYPHER_DATA_DIR"; fi
+exec "$binary" headless

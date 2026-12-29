@@ -15,6 +15,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
+# shellcheck source=ci/cache-env.sh
+source "$ROOT/scripts/ci/cache-env.sh"
+if cypher_cache_enabled rust; then
+  exec python3 "$ROOT/scripts/ci/build_cache.py" run verify bash "$ROOT/scripts/e2e-smoke.sh" "$@"
+fi
 EDGE_PORT="${CYPHER_E2E_EDGE_PORT:-27640}"
 EDGE_URL="http://localhost:${EDGE_PORT}"
 TOKEN="alice@org1"
@@ -91,8 +96,10 @@ echo "build: cypher + e2e_driver"
 # bin — the smoke then dies on "No such file or directory".
 (cd "$ROOT" && cargo build -q -p cypher)
 (cd "$ROOT" && cargo build -q -p cypher-rpc --example e2e_driver)
-CYPHER="$ROOT/target/debug/cypher"
-DRIVER="$ROOT/target/debug/examples/e2e_driver"
+target="${CARGO_TARGET_DIR:-$ROOT/target}"
+if [[ "$target" != /* ]]; then target="$ROOT/$target"; fi
+CYPHER="$target/debug/cypher"
+DRIVER="$target/debug/examples/e2e_driver"
 
 # ── 3. Two headless engines, one user, two devices ─────────────────────────────
 rm -rf "$A_DIR" "$B_DIR"
