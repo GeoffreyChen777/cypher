@@ -119,6 +119,7 @@ impl Drop for OperationScope<'_> {
 }
 
 unsafe extern "C" {
+    fn cypher_dc_process_epoch(pid: u32) -> u64;
     fn cypher_dc_enter(
         target: CypherDcTargetWindow,
         bundle: *const c_char,
@@ -471,6 +472,11 @@ impl NativeDesktopBackend {
 }
 
 impl DesktopBackend for NativeDesktopBackend {
+    fn process_epoch(&self, pid: u32) -> Option<u64> {
+        let epoch = unsafe { cypher_dc_process_epoch(pid) };
+        (epoch != 0).then_some(epoch)
+    }
+
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
         let mut accessibility = false;
         let mut screen_recording = false;

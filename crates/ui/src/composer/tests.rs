@@ -1541,6 +1541,42 @@ fn submit_reads_the_field_only_on_pages_that_own_it() {
     assert_eq!(params["command"]["answers"][0]["labels"][0], "typed");
 }
 
+#[test]
+fn desktop_app_approval_buttons_do_not_share_a_default_or_wire_label() {
+    use cypher_proto::{CU_BACKGROUND_OPTION, CU_SYSTEM_ACK, CU_SYSTEM_OPTION};
+    let options = [
+        CU_BACKGROUND_OPTION,
+        "All (targeted)",
+        "Deny",
+        CU_SYSTEM_OPTION,
+    ];
+    let q = question("computer-use-app-test", &options, false);
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "y", false, false),
+        Some(0)
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "enter", true, false),
+        Some(0)
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "n", false, false),
+        Some(2)
+    );
+    for (ix, label) in options.iter().enumerate() {
+        let mut wizard = Wizard::new("request".into(), vec![q.clone()]);
+        wizard.select(ix);
+        let WizardStep::Done(answers) = wizard.submit("draft") else {
+            panic!()
+        };
+        let params = respond_input_params("chat", "request", answers).unwrap();
+        assert_eq!(
+            params["command"]["answers"][0]["labels"][0],
+            if ix == 3 { CU_SYSTEM_ACK } else { *label }
+        );
+    }
+}
+
 /// pi-ask-user's RPC multi-select arrives as a text prompt listing the
 /// options; the card turns it into checkboxes and answers with the one
 /// comma-separated string that prompt asks for.

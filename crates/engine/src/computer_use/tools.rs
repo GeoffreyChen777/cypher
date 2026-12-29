@@ -15,8 +15,8 @@ use serde_json::Value;
 /// Primary approval button label for per-session Computer Use app/display approval.
 pub const COMPUTER_USE_APPROVE_OPTION: &str = "Allow for this session";
 /// Secondary approval button label allowing all non-sensitive apps for the current session.
-pub const COMPUTER_USE_APPROVE_ALL_APPS_OPTION: &str =
-    "Allow all non-sensitive apps (this session)";
+pub const COMPUTER_USE_APPROVE_ALL_APPS_OPTION: &str = "All non-sensitive apps (targeted)";
+const SYSTEM_WARNING: &str = "This session: inspect, capture windows and control this app. Background only never raises it. All non-sensitive apps allows targeted input and explicit focus, not system input. Only “Allow system mouse & keyboard” may bring this app forward when needed, move the pointer and interrupt your work. Esc or Stop to cancel. 必要时可置前并使用系统鼠标键盘（会移动光标、可能打断操作）。";
 /// Denial button label for per-session Computer Use approval.
 pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
 
@@ -251,6 +251,7 @@ pub(crate) enum WindowsAction {
         app_name: Option<String>,
         bundle_id: Option<String>,
         activate: bool,
+        prohibit_activation: bool,
         wait_ms: u64,
         observe: Option<bool>,
     },
@@ -335,6 +336,11 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
             let activate = raw
                 .activate
                 .unwrap_or_else(|| parsed_focus_mode == Some(FocusMode::Foreground));
+            if activate && parsed_focus_mode == Some(FocusMode::Background) {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "Conflicting activation constraints".into(),
+                });
+            }
             let wait_ms = raw
                 .wait_ms
                 .unwrap_or(DEFAULT_OPEN_APP_WINDOW_WAIT_MS)
@@ -343,6 +349,8 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
                 app_name,
                 bundle_id,
                 activate,
+                prohibit_activation: raw.activate == Some(false)
+                    || parsed_focus_mode == Some(FocusMode::Background),
                 wait_ms,
                 observe: raw.observe,
             })
@@ -491,6 +499,7 @@ pub(crate) struct ActArgs {
     pub actions: Vec<DesktopAction>,
     pub coordinate_space: CoordinateSpaceMode,
     pub focus_mode: FocusMode,
+    pub automatic: bool,
     pub expected_generation: Option<u64>,
     pub screenshot_after: Option<bool>,
     /// Explicit settle cap in ms (`None` = use Smart Settle 1200ms max or 200ms fallback;
@@ -499,7 +508,7 @@ pub(crate) struct ActArgs {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RawActArgs {
     #[serde(default)]
     actions: Option<Vec<RawDesktopAction>>,
@@ -791,6 +800,7 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
         actions,
         coordinate_space,
         focus_mode,
+        automatic: raw.focus_mode.is_none(),
         expected_generation: raw.expected_generation,
         screenshot_after: raw.screenshot_after,
         settle_ms,
@@ -867,12 +877,7 @@ pub(crate) fn app_approval_question(
             en: CardText {
                 risk: "Computer Use".into(),
                 title,
-                why: vec![
-                    label("Approval required: "),
-                    plain(
-                        "Each application requires explicit per-session approval before Computer Use can inspect, screenshot, focus, or interact with it.",
-                    ),
-                ],
+                why: vec![plain(SYSTEM_WARNING)],
                 relation,
                 fold: vec![plain("Details")],
                 heading: Some("Permission request".into()),
@@ -900,23 +905,20 @@ pub(crate) fn app_approval_question(
         purpose: Some(capability.to_string()),
         owner: None,
         judge_note: None,
-        lasting: Some(CardLasting {
-            option: COMPUTER_USE_APPROVE_OPTION.into(),
-            scope: "session".into(),
-            patterns: vec![target_value],
-        }),
+        lasting: None,
     };
 
     UserInputQuestion {
         id: question_id,
         header: "Computer Use".into(),
         question: format!(
-            "Allow this session to access {target_display}?\n\nContext:\nTool: {tool_name}\nNote: Capability: {capability}. Approval applies only to this session and is not saved after restart."
+            "Allow this session to access {target_display}? {SYSTEM_WARNING}\n\nContext:\nTool: {tool_name}\nNote: Capability: {capability}."
         ),
         options: vec![
-            COMPUTER_USE_APPROVE_OPTION.into(),
+            cypher_proto::CU_BACKGROUND_OPTION.into(),
             COMPUTER_USE_APPROVE_ALL_APPS_OPTION.into(),
             COMPUTER_USE_DENY_OPTION.into(),
+            cypher_proto::CU_SYSTEM_OPTION.into(),
         ],
         multi_select: false,
         permission: Some(PermissionPrompt {

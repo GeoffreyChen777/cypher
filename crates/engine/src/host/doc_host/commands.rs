@@ -214,6 +214,17 @@ impl DocHost {
                 request_id,
                 answers,
             } => {
+                if (remote_origin || entry.author.is_some())
+                    && answers.iter().any(|a| {
+                        a.question_id.starts_with("computer-use-app-")
+                            && a.labels.iter().any(|l| l == cypher_proto::CU_SYSTEM_ACK)
+                    })
+                {
+                    return Ok((
+                        SessionCommandStatus::Rejected,
+                        Some("Confirm system input on the local Mac.".into()),
+                    ));
+                }
                 let outcome = self
                     .execute_respond_input(sessions, handle, request_id, answers, remote_origin)
                     .await;

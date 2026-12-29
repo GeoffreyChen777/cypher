@@ -16,6 +16,34 @@ use crate::types::{
 
 /// Platform backend implementing macOS Computer Use primitives (or a mock / stub).
 pub trait DesktopBackend: Send + Sync {
+    /// Stable only for this process lifetime. Never substitute a PID when the
+    /// platform cannot distinguish PID reuse.
+    fn process_epoch(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+
+    fn system_environment(&self, _window: &WindowInfo) -> Option<crate::system::Environment> {
+        None
+    }
+
+    /// Capability probe only. An error is a refusal, never a reason to escalate.
+    fn needs_system_input(
+        &self,
+        _window: &WindowInfo,
+        _action: &DesktopAction,
+        _policy: &AccessPolicy,
+        _cancel: &CancellationToken,
+    ) -> DesktopResult<bool> {
+        Ok(false)
+    }
+
+    fn perform_system_input(
+        &self,
+        _input: &crate::system::SystemInput<'_>,
+    ) -> DesktopResult<crate::system::SystemResult> {
+        Err(crate::system::refused())
+    }
+
     /// Query macOS Accessibility and Screen Recording TCC permissions without prompting.
     fn tcc_status(&self) -> DesktopResult<TccStatus>;
 

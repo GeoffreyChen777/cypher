@@ -19,6 +19,13 @@ pub const COMPUTER_USE_TOOLS: &[&str] = &[
 /// Delegated Computer Use sub-runner tool exposed to the main session in Mode B.
 pub const DESKTOP_RUN_TOOL: &str = "desktop_run";
 
+// Keep the wire acknowledgement distinct from the visible option. Legacy
+// clients echo option labels (including from folded/icon-only cards); that
+// must never count as confirmation of the new scope. Not an RPC credential.
+pub const CU_BACKGROUND_OPTION: &str = "Background only";
+pub const CU_SYSTEM_OPTION: &str = "Allow system mouse & keyboard";
+pub const CU_SYSTEM_ACK: &str = "Allow system mouse & keyboard (local confirmation v1)";
+
 /// All Computer Use tool names (direct tools plus delegated `desktop_run`).
 pub const ALL_COMPUTER_USE_TOOLS: &[&str] = &[
     "desktop_windows",

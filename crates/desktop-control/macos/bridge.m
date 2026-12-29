@@ -684,6 +684,15 @@ CypherDcStatus cypher_dc_resolve_window(uint32_t wid, char **json_out, char **er
     }
 }
 
+#include <libproc.h>
+uint64_t cypher_dc_process_epoch(uint32_t pid) {
+    struct proc_bsdinfo info = {0};
+    if (!pid || pid > INT_MAX || pid == (uint32_t)getpid() ||
+        proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
+        info.pbi_pid != pid || !info.pbi_start_tvsec) return 0;
+    return info.pbi_start_tvsec * 1000000ULL + info.pbi_start_tvusec;
+}
+
 static BOOL approved_bundle(NSString *bundle) {
     return op.bundle && bundle.length && [bundle caseInsensitiveCompare:
         [NSString stringWithUTF8String:op.bundle]] == NSOrderedSame;

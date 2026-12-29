@@ -975,10 +975,21 @@ async fn answer_next_approval(
                     COMPUTER_USE_DENY_OPTION.to_string(),
                 ]
             } else {
+                let card = perm.card.as_ref().unwrap();
+                assert!(
+                    card.text
+                        .en
+                        .why
+                        .iter()
+                        .any(|s| s.text.contains("move the pointer"))
+                );
+                assert!(q.question.contains("interrupt"));
+                assert!(card.lasting.is_none());
                 vec![
-                    COMPUTER_USE_APPROVE_OPTION.to_string(),
+                    "Background only".to_string(),
                     COMPUTER_USE_APPROVE_ALL_APPS_OPTION.to_string(),
                     COMPUTER_USE_DENY_OPTION.to_string(),
+                    "Allow system mouse & keyboard".to_string(),
                 ]
             };
             assert_eq!(q.options, expected_options);

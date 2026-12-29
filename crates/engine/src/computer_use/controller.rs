@@ -211,8 +211,23 @@ impl ApprovalKey {
 #[derive(Debug, Default)]
 struct SessionApprovals {
     run: Option<String>,
-    approved: HashSet<ApprovalKey>,
+    approved: HashMap<ApprovalKey, AppScope>,
+    background_requested: HashSet<ApprovalKey>,
     allow_all_non_sensitive_apps: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppScope {
+    Background,
+    Targeted,
+    // None is a one-shot launch approval, never stored in the session cache.
+    System(Option<u64>),
+}
+
+impl ApprovalKey {
+    fn window(win: &WindowInfo) -> Self {
+        Self::for_window(win.pid, &win.app_name, win.bundle_id.as_deref())
+    }
 }
 
 #[derive(Default)]
@@ -1355,16 +1370,22 @@ impl DesktopController {
                         .policy()
                         .check_window(win)
                         .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-                    self.ensure_app_approved(
-                        guard,
-                        win.pid,
-                        &win.app_name,
-                        win.bundle_id.as_deref(),
-                        "focus window",
-                        "desktop_windows",
-                        tool_call_id,
-                    )
-                    .await?;
+                    let scope = self
+                        .ensure_app_approved(
+                            guard,
+                            win.pid,
+                            &win.app_name,
+                            win.bundle_id.as_deref(),
+                            "focus window",
+                            "desktop_windows",
+                            tool_call_id,
+                        )
+                        .await?;
+                    if scope == AppScope::Background {
+                        return Err(DesktopToolError::ToolFailed(
+                            "Background-only approval forbids activation.".into(),
+                        ));
+                    }
                 }
                 guard.ensure_not_cancelled()?;
                 let act_start = std::time::Instant::now();
@@ -1445,6 +1466,7 @@ impl DesktopController {
                 app_name,
                 bundle_id,
                 activate,
+                prohibit_activation,
                 wait_ms,
                 observe,
             } => {
@@ -1453,6 +1475,7 @@ impl DesktopController {
                     app_name,
                     bundle_id,
                     activate,
+                    prohibit_activation,
                     wait_ms,
                     observe,
                     tool_call_id,
@@ -1470,6 +1493,7 @@ impl DesktopController {
         app_name: Option<String>,
         bundle_id: Option<String>,
         activate: bool,
+        prohibit_activation: bool,
         wait_ms: u64,
         observe: Option<bool>,
         tool_call_id: Option<String>,
@@ -1532,16 +1556,22 @@ impl DesktopController {
             return Err(failed(stale_window()));
         }
         // Gate 4: per-session app approval BEFORE launching or activating.
-        self.ensure_app_approved(
-            guard,
-            resolved.pid.unwrap_or(0),
-            &resolved.app_name,
-            resolved.bundle_id.as_deref(),
-            "open application",
-            "desktop_windows",
-            tool_call_id,
-        )
-        .await?;
+        let scope = self
+            .ensure_app_approved(
+                guard,
+                resolved.pid.unwrap_or(0),
+                &resolved.app_name,
+                resolved.bundle_id.as_deref(),
+                "open application",
+                "desktop_windows",
+                tool_call_id,
+            )
+            .await?;
+        if activate && scope == AppScope::Background {
+            return Err(DesktopToolError::ToolFailed(
+                "Background-only approval forbids activation.".into(),
+            ));
+        }
         guard.ensure_not_cancelled()?;
 
         guard.update_hud("Opening application", Some(resolved.app_name.clone()));
@@ -1593,7 +1623,31 @@ impl DesktopController {
         }
         // A cold-launch approval covers only the process that actually started,
         // not every process with that bundle ID for the rest of the session.
-        if resolved.pid.is_none() {
+        let pid = outcome.pid.unwrap();
+        let key = ApprovalKey::for_window(pid, &outcome.app_name, outcome.bundle_id.as_deref());
+        let scope = if scope == AppScope::System(None) {
+            let app = guard
+                .backend
+                .app_identity_for_pid(pid)
+                .map_err(failed)?
+                .ok_or_else(|| failed(stale_window()))?;
+            if app.pid != Some(pid)
+                || app.bundle_id != resolved.bundle_id
+                || resolved.bundle_path.is_none()
+                || app.bundle_path != resolved.bundle_path
+            {
+                return Err(failed(stale_window()));
+            }
+            AppScope::System(Some(
+                guard
+                    .backend
+                    .process_epoch(pid)
+                    .ok_or_else(|| failed(stale_window()))?,
+            ))
+        } else {
+            scope
+        };
+        {
             let slot = lock(&self.inner.lock_state);
             if !slot
                 .as_ref()
@@ -1601,17 +1655,13 @@ impl DesktopController {
             {
                 return Err(failed(stale_window()));
             }
-            if let Some(set) = lock(&self.inner.approvals).get_mut(guard.chat_id()) {
-                set.approved.remove(&ApprovalKey::for_window(
-                    0,
-                    &resolved.app_name,
-                    resolved.bundle_id.as_deref(),
-                ));
-                set.approved.insert(ApprovalKey::for_window(
-                    outcome.pid.unwrap(),
-                    &outcome.app_name,
-                    outcome.bundle_id.as_deref(),
-                ));
+            let mut approvals = lock(&self.inner.approvals);
+            let set = approvals.entry(guard.chat_id().into()).or_default();
+            if resolved.pid.is_none() {
+                set.approved.insert(key.clone(), scope);
+            }
+            if prohibit_activation {
+                set.background_requested.insert(key);
             }
         }
 
@@ -3000,7 +3050,7 @@ impl DesktopController {
         capability: &str,
         tool_name: &str,
         tool_call_id: Option<String>,
-    ) -> Result<(), DesktopToolError> {
+    ) -> Result<AppScope, DesktopToolError> {
         // Defense-in-depth: never ask to approve a self-PID or blocked app.
         if pid != 0 {
             guard
@@ -3015,8 +3065,13 @@ impl DesktopController {
         }
 
         let key = ApprovalKey::for_window(pid, app_name, bundle_id);
-        if self.inner.is_approved(guard.chat_id(), &key) {
-            return Ok(());
+        if let Some(scope) = self.inner.scope(guard.chat_id(), &key) {
+            if let AppScope::System(epoch) = scope
+                && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch)
+            {
+                return Err(failed(stale_window()));
+            }
+            return Ok(scope);
         }
 
         let question_id = format!("computer-use-app-{}", uuid::Uuid::new_v4());
@@ -3057,6 +3112,7 @@ impl DesktopController {
             "display capture",
         )
         .await
+        .map(|_| ())
     }
 
     async fn request_approval(
@@ -3066,8 +3122,15 @@ impl DesktopController {
         question_id: String,
         question: UserInputQuestion,
         target_label: &str,
-    ) -> Result<(), DesktopToolError> {
+    ) -> Result<AppScope, DesktopToolError> {
         guard.ensure_not_cancelled()?;
+        let pid = match key {
+            ApprovalKey::BundleId(_, pid) => pid,
+            _ => 0,
+        };
+        let epoch = (pid != 0)
+            .then(|| guard.backend.process_epoch(pid))
+            .flatten();
         guard.update_hud("Awaiting approval", Some(target_label.to_string()));
 
         let rx = self
@@ -3088,21 +3151,31 @@ impl DesktopController {
             }
         };
 
-        let approved_all_apps = !matches!(key, ApprovalKey::DisplayCapture(_))
-            && answers.iter().any(|ans| {
-                (ans.question_id == question_id || ans.question_id.is_empty())
-                    && ans
-                        .labels
-                        .iter()
-                        .any(|label| label.trim() == COMPUTER_USE_APPROVE_ALL_APPS_OPTION)
-            });
-        let approved_single = answers.iter().any(|ans| {
-            (ans.question_id == question_id || ans.question_id.is_empty())
-                && ans
-                    .labels
-                    .iter()
-                    .any(|label| label.trim() == COMPUTER_USE_APPROVE_OPTION)
-        });
+        let choice = match answers.as_slice() {
+            [a] if a.question_id == question_id && a.labels.len() == 1 => a.labels[0].as_str(),
+            _ => "",
+        };
+        let app = !matches!(key, ApprovalKey::DisplayCapture(_));
+        let scope = match choice {
+            cypher_proto::CU_SYSTEM_ACK
+                if matches!(key, ApprovalKey::BundleId(..))
+                    && !self.inner.is_read_only_session(guard.chat_id()) =>
+            {
+                if pid != 0 && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch) {
+                    return Err(failed(stale_window()));
+                }
+                AppScope::System(epoch)
+            }
+            cypher_proto::CU_BACKGROUND_OPTION if app => AppScope::Background,
+            COMPUTER_USE_APPROVE_ALL_APPS_OPTION if app => AppScope::Targeted,
+            // Legacy single-app / display approval is never an upgrade.
+            COMPUTER_USE_APPROVE_OPTION => AppScope::Targeted,
+            _ => {
+                return Err(DesktopToolError::ToolFailed(format!(
+                    "User denied Computer Use access to {target_label} for this session."
+                )));
+            }
+        };
 
         let slot = lock(&self.inner.lock_state);
         if !slot
@@ -3111,19 +3184,15 @@ impl DesktopController {
         {
             return Err(failed(stale_window()));
         }
-        if approved_all_apps {
-            self.inner
-                .record_allow_all_non_sensitive_apps(guard.chat_id());
-            self.inner.record_approval(guard.chat_id(), key);
-            Ok(())
-        } else if approved_single {
-            self.inner.record_approval(guard.chat_id(), key);
-            Ok(())
-        } else {
-            Err(DesktopToolError::ToolFailed(format!(
-                "User denied Computer Use access to {target_label} for this session."
-            )))
+        let mut approvals = lock(&self.inner.approvals);
+        let set = approvals.entry(guard.chat_id().into()).or_default();
+        if choice == COMPUTER_USE_APPROVE_ALL_APPS_OPTION {
+            set.allow_all_non_sensitive_apps = true;
         }
+        if !matches!(key, ApprovalKey::BundleId(_, 0)) {
+            set.approved.insert(key, scope);
+        }
+        Ok(scope)
     }
 }
 
@@ -3213,26 +3282,26 @@ impl DesktopInner {
     }
 
     fn is_approved(&self, chat_id: &str, key: &ApprovalKey) -> bool {
-        lock(&self.approvals).get(chat_id).is_some_and(|set| {
-            set.approved.contains(key)
-                || (set.allow_all_non_sensitive_apps
-                    && !matches!(key, ApprovalKey::DisplayCapture(_)))
+        self.scope(chat_id, key).is_some()
+    }
+
+    fn scope(&self, chat_id: &str, key: &ApprovalKey) -> Option<AppScope> {
+        let approvals = lock(&self.approvals);
+        let set = approvals.get(chat_id)?;
+        set.approved.get(key).copied().or_else(|| {
+            (set.allow_all_non_sensitive_apps && !matches!(key, ApprovalKey::DisplayCapture(_)))
+                .then_some(AppScope::Targeted)
         })
     }
 
-    fn record_approval(&self, chat_id: &str, key: ApprovalKey) {
-        lock(&self.approvals)
-            .entry(chat_id.to_string())
-            .or_default()
-            .approved
-            .insert(key);
-    }
-
-    fn record_allow_all_non_sensitive_apps(&self, chat_id: &str) {
-        lock(&self.approvals)
-            .entry(chat_id.to_string())
-            .or_default()
-            .allow_all_non_sensitive_apps = true;
+    fn system_epoch(&self, chat_id: &str, win: &WindowInfo) -> Option<u64> {
+        let key = ApprovalKey::window(win);
+        let approvals = lock(&self.approvals);
+        let set = approvals.get(chat_id)?;
+        match set.approved.get(&key)? {
+            AppScope::System(epoch) if !set.background_requested.contains(&key) => *epoch,
+            _ => None,
+        }
     }
 
     fn has_active_subrun(&self, chat_id: &str) -> bool {

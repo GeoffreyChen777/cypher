@@ -1834,11 +1834,17 @@ impl Shell {
                     label_width(label, weight, theme, window) + 2.0 * BUTTON_PAD + border
                 })
                 .collect();
+            // Never reduce two different input scopes to indistinguishable
+            // check marks. Let the buttons wrap even in the narrow sidebar.
+            let system_card = question
+                .options
+                .iter()
+                .any(|o| o == cypher_proto::CU_SYSTEM_OPTION);
             let folded = folded_options(&roles, &widths, room);
             let (mut refusals, mut broader, mut primary) = (Vec::new(), Vec::new(), None);
             for (ix, (label, role)) in question.options.iter().zip(roles).enumerate() {
                 let button_key = format!("{key}-option-{ix}");
-                let button = if folded[ix] {
+                let button = if folded[ix] && !system_card {
                     icon_option(&button_key, label, role, theme)
                 } else {
                     match role {
@@ -1859,6 +1865,7 @@ impl Shell {
             broader.reverse();
             let buttons = card_actions()
                 .justify_start()
+                .when(system_card, |el| el.flex_wrap())
                 .children(refusals)
                 .child(div().flex_1())
                 .children(broader)

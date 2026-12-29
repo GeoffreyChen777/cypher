@@ -265,8 +265,14 @@ pub(crate) struct OptionalCommentCopy {
 pub(crate) fn respond_input_params(
     chat_id: &str,
     request_id: &str,
-    answers: Vec<UserInputAnswer>,
+    mut answers: Vec<UserInputAnswer>,
 ) -> Option<serde_json::Value> {
+    if let [answer] = answers.as_mut_slice()
+        && answer.question_id.starts_with("computer-use-app-")
+        && answer.labels == [cypher_proto::CU_SYSTEM_OPTION]
+    {
+        answer.labels[0] = cypher_proto::CU_SYSTEM_ACK.into();
+    }
     let command = SessionCommandPayload::RespondInput {
         request_id: request_id.to_string(),
         answers,
@@ -708,7 +714,14 @@ impl Composer {
                     .is_some_and(|opened| opened.elapsed() >= question_card::SHORTCUT_GRACE);
                 if settled && !event.is_held {
                     let ix = picked.unwrap_or_else(|| key.parse::<usize>().unwrap_or(1) - 1);
-                    self.wizard_select(ix, cx);
+                    // This grant requires an explicit click, never a digit
+                    // typed as an approval arrives.
+                    if options
+                        .get(ix)
+                        .is_none_or(|s| s != cypher_proto::CU_SYSTEM_OPTION)
+                    {
+                        self.wizard_select(ix, cx);
+                    }
                 }
                 cx.stop_propagation();
                 return;

@@ -431,6 +431,14 @@ impl MockDesktopBackend {
 }
 
 impl DesktopBackend for MockDesktopBackend {
+    fn process_epoch(&self, pid: u32) -> Option<u64> {
+        self.lock()
+            .windows
+            .iter()
+            .any(|w| w.pid == pid)
+            .then_some(u64::from(pid))
+    }
+
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
         Ok(self.lock().tcc_status)
     }
