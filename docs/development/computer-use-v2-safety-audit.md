@@ -14,7 +14,7 @@
 | H2、H9 | 已改：锁持有完整窗口快照；整批预审并逐步核对 PID、bundle、窗口、可见性、几何和策略。原语互斥，`desktop_run` 外层不占原语锁；拒绝并行重绑，执行核对 AX 代际与 native token。 | `stale_geometry_and_pid_in_mid_batch_reject_remaining_steps_before_post`、`dropped_call_and_revocation_cancel_worker_and_cannot_rebind_e1`；不能消除 WindowServer 最后一次检查与系统投递间的外部竞态。 |
 | H3、M13 | 已改：键盘要求 AX 焦点窗口与实际元素归属一致；跨 PID 代理拒绝。按路径检查 SPI，不再拿相同标题、首个窗口或猜测几何兜底。 | 自 PID、能力结构与 mock 前台焦点测试；跨进程 WebKit、菜单、输入法及私有 ABI 未真机验。 |
 | B2 | 已改：窗口元数据解析独立于可见列表；审批在 AX/截图之前，原生复核 owner 与几何。逐显示器审批；非敏感应用通行不包括显示器；仅主屏审批后才启用主屏流。 | `unverified_or_reused_window_never_captures_or_rebinds_input`、`offscreen_capture_requires_approval_and_never_enables_background_input`、显示器单独审批和流生命周期测试。 |
-| B3 | 已改：启动前重解析、PID/bundle 一致性检查；不按名字退回其他进程；多窗口不自动观察。已运行实例不重开，报告 requested/actual activation。 | open_app / observe 与拒绝启动用例；同名安装包及冷启动行为未做 GUI 验证。 |
+| B3 | 已改：启动前重解析、PID/bundle 一致性检查；不按名字退回其他进程；仅绑定唯一可见窗口，报告 requested/actual activation 和 windowStatus。已运行且启动完成的非隐藏应用，仅在屏幕无普通窗口且 AX 确认窗口数为零时，才向原 PID 发送一次非交互 Reopen，不借用全局输入。 | 独立 AppKit 夹具验证：PID 不符或取消时零投递，无窗口时重开一次，再次调用不重复；隐藏、最小化及查询失败走离线分支测试。未实测 Safari 或同名安装包。 |
 | B4、M1 | 已改：删除 pasteboard provider、读写恢复、合成粘贴及其同步等待；中文、多行、emoji 按不拆代理对的 UTF-16 块定向投递；`paste:true` 批次预拒绝。 | Unicode 往返、显式拒绝无锁无投递、staged 字段保真；未读取或修改实际剪贴板。 |
 | H4、H6、H7、H8、M2 | 已改：移除激活点附加点击、808 observer、合成激活/反激活与强制恢复用户焦点的异步任务；保留自 PID 防线，HUD/overlay 的 AppKit 操作走主线程。 | 静态删除检查、自 PID 离线程防线测试。没有真实 AppKit、用户切窗、启动抢焦点实测。 |
 | H5、M12 | 已改：Esc 监听不可用时拒绝突变；停止或撤权先关闭投递入口，已进入的短同步投递结束后才返回；抬键/抬鼠标清理例外。丢弃 RPC 取消服务端任务，Esc guard 不在状态锁内 join。 | Esc、Stop、审批撤回、权限收紧、丢弃 future 与真实内存 RPC 取消测试；未验证硬件 Esc、系统撤销 TCC、操作系统已接受的异步启动。 |

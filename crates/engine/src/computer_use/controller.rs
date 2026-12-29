@@ -1522,17 +1522,30 @@ impl DesktopController {
         // Wait briefly (bounded, immediately cancellable by Esc) for a visible window to appear.
         let settle_start = std::time::Instant::now();
         let deadline = settle_start + Duration::from_millis(wait_ms);
-        let mut matched_window: Option<WindowInfo> = None;
-        loop {
+        let (matched_window, window_status) = loop {
             guard.ensure_not_cancelled()?;
             let windows = self.list_windows_filtered(guard).await?;
-            if let Some(win) = find_window_for_opened_app(&windows, &outcome) {
-                matched_window = Some(win);
-                break;
+            let mut candidates = windows
+                .into_iter()
+                .filter(|w| matches_opened_app(w, &outcome));
+            if let Some(win) = candidates.next() {
+                // A reopen is asynchronous. Do not silently observe an app
+                // that moved itself to the foreground after dispatch.
+                if !activate && !outcome.activated && win.is_focused {
+                    return Err(DesktopToolError::ToolFailed(
+                        "Application became frontmost during background open; stopped before binding."
+                            .into(),
+                    ));
+                }
+                // Never guess which of several windows the user intended.
+                if candidates.next().is_some() {
+                    break (None, "multiple_windows");
+                }
+                break (Some(win), "bound");
             }
             let now = std::time::Instant::now();
             if now >= deadline {
-                break;
+                break (None, "no_visible_window");
             }
             let sleep_dur = Duration::from_millis(OPEN_APP_POLL_INTERVAL_MS)
                 .min(deadline.saturating_duration_since(now));
@@ -1545,7 +1558,7 @@ impl DesktopController {
                 }
                 _ = tokio::time::sleep(sleep_dur) => {}
             }
-        }
+        };
         let settle_ms = elapsed_ms(settle_start);
         guard.ensure_not_cancelled()?;
 
@@ -1576,7 +1589,8 @@ impl DesktopController {
             pid = ?outcome.pid,
             launched = outcome.launched,
             activated = outcome.activated,
-            observed = should_observe,
+            window_status,
+            observed = should_observe && matched_window.is_some(),
             window_id = ?matched_window.as_ref().map(|w| w.window_id),
             act_ms,
             settle_ms,
@@ -1603,6 +1617,15 @@ impl DesktopController {
         payload.insert("launched".into(), serde_json::json!(outcome.launched));
         payload.insert("requestedActivation".into(), serde_json::json!(activate));
         payload.insert("activated".into(), serde_json::json!(outcome.activated));
+        payload.insert("windowStatus".into(), serde_json::json!(window_status));
+        if matched_window.is_none() {
+            let hint = if window_status == "multiple_windows" {
+                "List windows and explicitly select the intended windowId before acting."
+            } else {
+                "No visible window to bind. Ask the user to show or restore a window; do not retry via global input."
+            };
+            payload.insert("hint".into(), serde_json::json!(hint));
+        }
         payload.insert("window".into(), serde_json::json!(matched_window));
         let image = attach_window_observation(&mut payload, obs);
         payload.insert("timing".into(), Value::Object(timing));
@@ -3711,22 +3734,15 @@ fn check_open_app_policy(
         .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))
 }
 
-fn find_window_for_opened_app(
-    windows: &[WindowInfo],
-    outcome: &OpenAppOutcome,
-) -> Option<WindowInfo> {
-    let pid = outcome.pid.filter(|&pid| pid != 0)?;
-    let bundle = outcome.bundle_id.as_deref().filter(|b| !b.is_empty())?;
-    let mut candidates = windows.iter().filter(|w| {
-        w.pid == pid
-            && w.bundle_id
-                .as_deref()
-                .is_some_and(|b| b.eq_ignore_ascii_case(bundle))
-    });
-    let first = candidates.next()?;
-    // CG list order cannot establish which of two same-process windows a
-    // launch intended. The caller must choose a window explicitly.
-    candidates.next().is_none().then(|| first.clone())
+fn matches_opened_app(w: &WindowInfo, outcome: &OpenAppOutcome) -> bool {
+    w.is_on_screen
+        && w.layer == 0
+        && w.pid != 0
+        && Some(w.pid) == outcome.pid
+        && w.bundle_id
+            .as_deref()
+            .zip(outcome.bundle_id.as_deref())
+            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
 }
 
 fn last_pointer_marker(actions: &[DesktopAction]) -> Option<ScreenshotMarker> {

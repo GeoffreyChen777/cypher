@@ -880,23 +880,18 @@ static NSRunningApplication *live_frontmost_application(void) {
     return [[NSWorkspace sharedWorkspace] frontmostApplication];
 }
 
-static BOOL is_app_focused(NSRunningApplication *app, pid_t pid) {
-    if (app != nil && app.isActive) {
-        return YES;
-    }
-    NSRunningApplication *front = live_frontmost_application();
-    return front != nil && front.processIdentifier == pid;
-}
-
 static BOOL activate_running_app_compat(NSRunningApplication *app) {
     if (!app || app.processIdentifier == getpid() || cancelled()) return NO;
-    if (is_app_focused(app, app.processIdentifier)) return YES;
-    __block BOOL activated = NO;
-    if (!deliver(^{ activated = [app activateWithOptions:0]; }) || !activated) return NO;
-    for (int i = 0; i < 15 && !cancelled(); ++i) {
-        if (is_app_focused(app, app.processIdentifier)) return YES;
+    if (verified_front(app.processIdentifier, 0)) return YES;
+    if (!deliver(^{ [app activateWithOptions:0]; })) return NO;
+    // LaunchServices may switch processes before AX reports the new focus.
+    // Verify the actual result, not a cached isActive or the request's return value.
+    CFTimeInterval deadline = CACurrentMediaTime() + 0.4;
+    do {
+        if (cancelled() || app.terminated) return NO;
+        if (verified_front(app.processIdentifier, 0)) return YES;
         usleep(10000);
-    }
+    } while (CACurrentMediaTime() < deadline);
     return NO;
 }
 
@@ -1365,6 +1360,65 @@ bool cypher_dc_test_self_pid_off_main_guards(void) {
         !focused_window_id_for_pid(getpid()) && !window_matches(getpid(), UINT32_MAX, YES);
 }
 
+// An empty on-screen list alone does not mean an app has no windows. AXWindows
+// includes minimized windows and windows on other Spaces. Never infer zero from
+// a failed query, a hidden app or an app still restoring its startup windows.
+static BOOL needs_reopen(pid_t pid, BOOL hidden, BOOL ready, NSArray *onScreen,
+                         AXError (^countWindows)(CFIndex *)) {
+    if (pid <= 0 || hidden || !ready || !onScreen) return NO;
+    for (NSDictionary *row in onScreen) {
+        if ([row[(__bridge id)kCGWindowOwnerPID] intValue] == pid &&
+            [row[(__bridge id)kCGWindowLayer] intValue] == 0) return NO;
+    }
+    CFIndex count = -1;
+    return countWindows(&count) == kAXErrorSuccess && count == 0;
+}
+
+static CypherDcStatus reopen_if_windowless(NSRunningApplication *app, bool activate, char **err_out) {
+    pid_t pid = app.processIdentifier;
+    if (cancelled()) return CYPHER_DC_ERR_ABORTED;
+    if (pid <= 0 || pid == getpid() || (uint32_t)pid != op.target.pid ||
+        !approved_bundle(app.bundleIdentifier)) return CYPHER_DC_ERR_APP_BLOCKED;
+    NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    BOOL empty = needs_reopen(pid, app.hidden, app.finishedLaunching, rows, ^AXError(CFIndex *count) {
+        if (!AXIsProcessTrusted()) return kAXErrorAPIDisabled;
+        AXUIElementRef element = AXUIElementCreateApplication(pid);
+        if (!element) return kAXErrorFailure;
+        AXUIElementSetMessagingTimeout(element, 0.3f);
+        AXError status = AXUIElementGetAttributeValueCount(element, kAXWindowsAttribute, count);
+        CFRelease(element);
+        return status;
+    });
+    if (!empty) return CYPHER_DC_OK;
+
+    // Like a Dock reopen, but addressed to this process only. No global input,
+    // launch-by-name, activation fallback, interactive permission prompt or retry.
+    NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kCoreEventClass
+        eventID:kAEReopenApplication targetDescriptor:[NSAppleEventDescriptor descriptorWithProcessIdentifier:pid]
+        returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+    [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithBoolean:activate]
+                  forKeyword:kAEApplicationActivationExpected];
+    NSRunningApplication *current = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+    if (!event || ![app isEqual:current] || current.terminated || current.hidden ||
+        !approved_bundle(current.bundleIdentifier)) {
+        set_error(err_out, @"Application changed before reopen; refresh the window list");
+        return CYPHER_DC_ERR_NOT_FOUND;
+    }
+    __block OSStatus status = noErr;
+    if (!deliver(^{
+        status = AESendMessage(event.aeDesc, NULL, kAENoReply | kAENeverInteract |
+            kAEDontReconnect | kAEDoNotPromptForUserConsent, kAEDefaultTimeout);
+    })) return CYPHER_DC_ERR_ABORTED;
+    if (status != noErr) {
+        set_error(err_out, [NSString stringWithFormat:@"Cannot reopen the approved app (OSStatus %d); open a window manually", (int)status]);
+        return CYPHER_DC_ERR_SYSTEM;
+    }
+    // Sending the request does not prove a window exists. The controller polls
+    // and binds only a unique visible window with the same PID and bundle ID.
+    return CYPHER_DC_OK;
+}
+
 CypherDcStatus cypher_dc_open_app(
     const char *app_name,
     const char *bundle_id,
@@ -1419,9 +1473,14 @@ CypherDcStatus cypher_dc_open_app(
             set_error(err_out, @"Launch identity changed or operation cancelled");
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
-        // Never reopen an existing instance or install a focus-restoration observer.
         if (wasRunning) {
-            if (activate && !activate_running_app_compat(running)) return CYPHER_DC_ERR_SYSTEM;
+            CypherDcStatus status = reopen_if_windowless(running, activate, err_out);
+            if (status != CYPHER_DC_OK) return status;
+            if (activate && !activate_running_app_compat(running)) {
+                if (cancelled()) return CYPHER_DC_ERR_ABORTED;
+                set_error(err_out, @"Could not verify the approved app's foreground activation");
+                return CYPHER_DC_ERR_SYSTEM;
+            }
         } else {
             if (!appUrl || !approved_bundle([NSBundle bundleWithURL:appUrl].bundleIdentifier) ||
                 [NSThread isMainThread]) return CYPHER_DC_ERR_INVALID_ARGUMENT;
@@ -1446,7 +1505,10 @@ CypherDcStatus cypher_dc_open_app(
             finalApp.processIdentifier == getpid() || (uint32_t)finalApp.processIdentifier == exclude_pid ||
             !approved_bundle(finalApp.bundleIdentifier)) return CYPHER_DC_ERR_NOT_FOUND;
         BOOL actual = verified_front(finalApp.processIdentifier,0);
-        if (activate && !actual) return CYPHER_DC_ERR_SYSTEM;
+        if (activate && !actual) {
+            set_error(err_out, @"The approved app did not retain foreground focus");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
         if (!activate && actual && !alreadyFront) {
             set_error(err_out, @"Application activated itself. Stopping without restoring or sending input.");
             return CYPHER_DC_ERR_SYSTEM;
@@ -3227,6 +3289,19 @@ static CGImageRef take_capture(NSMutableDictionary *box, BOOL ready) {
 // production validators and both ownership orders using a synthetic bitmap.
 bool cypher_dc_test_offline_contracts(void) {
     @autoreleasepool {
+        NSArray *visible = @[@{(__bridge id)kCGWindowOwnerPID: @42, (__bridge id)kCGWindowLayer: @0}];
+        AXError (^empty)(CFIndex *) = ^AXError(CFIndex *n) { *n = 0; return kAXErrorSuccess; };
+        AXError (^minimized)(CFIndex *) = ^AXError(CFIndex *n) { *n = 1; return kAXErrorSuccess; };
+        AXError (^unavailable)(CFIndex *) = ^AXError(CFIndex *n) { *n = 0; return kAXErrorCannotComplete; };
+        if (!needs_reopen(42, NO, YES, @[], empty) ||
+            !needs_reopen(43, NO, YES, visible, empty) || // unrelated PID
+            needs_reopen(42, NO, YES, visible, empty) ||
+            needs_reopen(42, YES, YES, @[], empty) ||
+            needs_reopen(42, NO, NO, @[], empty) ||
+            needs_reopen(42, NO, YES, nil, empty) ||
+            needs_reopen(42, NO, YES, @[], minimized) ||
+            needs_reopen(42, NO, YES, @[], unavailable)) return false;
+
         CypherSpiTable spi = {0};
         spi.kResultValueKey = CFSTR("v");
         spi.kResultCountKey = CFSTR("n");

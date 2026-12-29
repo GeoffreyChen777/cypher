@@ -1159,7 +1159,13 @@ impl DesktopBackend for MockDesktopBackend {
                 bundle_id: resolved.bundle_id,
                 pid: focused_pid,
                 launched: false,
-                activated: activate,
+                // Like the native bridge, report actual foreground state even
+                // for a background attach to an already-focused application.
+                activated: activate
+                    || guard
+                        .windows
+                        .iter()
+                        .any(|w| w.is_focused && Some(w.pid) == focused_pid),
             });
         }
 

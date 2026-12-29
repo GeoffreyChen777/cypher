@@ -4583,6 +4583,48 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
 }
 
 #[tokio::test]
+async fn open_app_only_binds_a_single_visible_window_of_the_approved_process() {
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    let mut notes = sample_windows()
+        .into_iter()
+        .find(|w| w.window_id == WIN_NOTES)
+        .unwrap();
+    let args = json!({"action":"open_app","appName":"Notes","waitMs":0,"observe":true});
+    for status in ["no_visible_window", "multiple_windows", "bound"] {
+        notes.is_on_screen = status != "no_visible_window";
+        let mut windows = vec![notes.clone()];
+        let mut other = notes.clone();
+        other.window_id += 1000;
+        other.is_on_screen = true;
+        if status != "multiple_windows" {
+            // Same app name and bundle, different process: never a fallback.
+            other.pid += 1;
+        }
+        windows.push(other);
+        mock.set_windows(windows);
+        let reply = desktop
+            .execute_tool("safe", "desktop_windows", args.clone(), None)
+            .await
+            .unwrap();
+        let result: Value = serde_json::from_str(&reply.text).unwrap();
+        assert_eq!(result["windowStatus"], status);
+        if status == "bound" {
+            assert_eq!(result["window"]["windowId"], WIN_NOTES);
+            assert_eq!(reply.images.len(), 1);
+        } else {
+            assert!(result["window"].is_null());
+            assert!(result["hint"].is_string());
+            assert!(reply.images.is_empty());
+            assert!(mock.recorded_screenshots().is_empty());
+            assert!(desktop.active_coordinate_space("safe").is_none());
+        }
+    }
+    assert_eq!(mock.recorded_open_app_activates(), vec![false; 3]);
+    desktop.shutdown();
+}
+
+#[tokio::test]
 async fn open_app_esc_aborts_window_wait_immediately() {
     let dir = tempfile::tempdir().unwrap();
     let mock = build_mock_backend();
