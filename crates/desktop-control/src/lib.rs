@@ -29,8 +29,8 @@ pub use stub::UnsupportedDesktopBackend;
 pub use action::{
     ActionOutcome, BatchOutcome, CancellationToken, DesktopAction, HotkeySpec, KeyModifier,
     MAX_AX_MENU_DEPTH, MAX_BATCH_ACTIONS, MAX_WAIT_MS, MouseButton, SYNTHETIC_EVENT_TAG,
-    UNICODE_CHUNK_UTF16_UNITS, chunk_utf16_for_cgevent, execute_action_batch,
-    execute_action_batch_with_wait, validate_action, validate_batch,
+    TextInputSegment, UNICODE_CHUNK_UTF16_UNITS, chunk_utf16_for_cgevent, execute_action_batch,
+    execute_action_batch_with_wait, split_text_for_cgevent, validate_action, validate_batch,
 };
 pub use ax::{
     AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, MAX_AX_DEPTH, MAX_AX_NODES,
@@ -55,8 +55,8 @@ pub use screenshot::{
 };
 pub use types::{
     AppTargetQuery, BlockedReason, DEFAULT_FRAME_CHANGE_BLOCK_DIFF, DEFAULT_FRAME_CHANGE_MEAN_DIFF,
-    DEFAULT_FRAME_STABLE_BLOCK_DIFF, DEFAULT_FRAME_STABLE_MEAN_DIFF, DeliveryRoute, DesktopTarget,
-    FRAME_SIGNATURE_GRID_H, FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FocusMode,
+    DEFAULT_FRAME_STABLE_BLOCK_DIFF, DEFAULT_FRAME_STABLE_MEAN_DIFF, DecisionPrompt, DeliveryRoute,
+    DesktopTarget, FRAME_SIGNATURE_GRID_H, FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FocusMode,
     FrameDiffMetrics, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
     Point, Rect, ResolvedAppInfo, SpiCapabilities, SurfaceKind, SystemSettingsPane, TccStatus,
     UserDecision, WindowInfo, WindowSurface,

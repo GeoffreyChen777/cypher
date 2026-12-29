@@ -209,7 +209,7 @@ impl From<&WindowInfo> for TargetKey {
             bundle: win.bundle_id.clone(),
             window_id: win.window_id,
             bounds: win.bounds,
-            surface: win.surface,
+            surface: win.surface.clone(),
         }
     }
 }

@@ -488,6 +488,7 @@ pub(crate) fn parse_screenshot_args(args: Value) -> Result<ScreenshotRequest, De
         max_dimension: raw.max_dimension.unwrap_or(MAX_SCREENSHOT_DIMENSION),
         format,
         include_cursor: raw.include_cursor,
+        include_child_windows: true,
     };
     request.validate()?;
     Ok(request)

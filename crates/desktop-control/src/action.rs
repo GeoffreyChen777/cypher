@@ -435,6 +435,61 @@ pub fn chunk_utf16_for_cgevent(text: &str, max_units: usize) -> Vec<Vec<u16>> {
     chunks
 }
 
+/// One segment produced by [`split_text_for_cgevent`] for lossless Unicode + multiline
+/// keyboard input without touching the user's clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextInputSegment {
+    /// A chunk of up to [`UNICODE_CHUNK_UTF16_UNITS`] UTF-16 code units (never splitting surrogate pairs).
+    Unicode(Vec<u16>),
+    /// Explicit Return key (`kVK_Return = 0x24`) for `\n`, `\r\n`, or `\r`.
+    Return,
+    /// Explicit Tab key (`kVK_Tab = 0x30`) for `\t`.
+    Tab,
+}
+
+/// Split UTF-8 `text` into [`TextInputSegment`] items: Unicode UTF-16 chunks (`<= 20` units,
+/// preserving surrogate pairs) interleaved with explicit `Return` (`\r\n` collapsed to one)
+/// and `Tab` key events so multiline text works reliably across macOS apps without touching
+/// the clipboard.
+pub fn split_text_for_cgevent(text: &str) -> Vec<TextInputSegment> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let mut segments = Vec::new();
+    let mut run = String::new();
+    let mut chars = text.chars().peekable();
+    let flush_run = |run: &mut String, segments: &mut Vec<TextInputSegment>| {
+        if !run.is_empty() {
+            for chunk in chunk_utf16_for_cgevent(run, UNICODE_CHUNK_UTF16_UNITS) {
+                segments.push(TextInputSegment::Unicode(chunk));
+            }
+            run.clear();
+        }
+    };
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                flush_run(&mut run, &mut segments);
+                segments.push(TextInputSegment::Return);
+            }
+            '\n' => {
+                flush_run(&mut run, &mut segments);
+                segments.push(TextInputSegment::Return);
+            }
+            '\t' => {
+                flush_run(&mut run, &mut segments);
+                segments.push(TextInputSegment::Tab);
+            }
+            _ => run.push(ch),
+        }
+    }
+    flush_run(&mut run, &mut segments);
+    segments
+}
+
 /// One desktop action executed by `desktop_act`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -530,6 +585,11 @@ pub struct ActionOutcome {
     /// is observed. In particular a posted click need not have moved focus.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub requires_observation: bool,
+    /// Honest focus confirmation status after a pointer click (`Some(true)` when focus
+    /// landed on the clicked control/window, `Some(false)` when delivered in background
+    /// without focus confirmation so the controller can escalate without unbinding).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_confirmed: Option<bool>,
 }
 
 /// Outcome of a completed action batch.
@@ -812,6 +872,7 @@ where
                     end_hit_test: None,
                     delivery_route: None,
                     requires_observation: false,
+                    focus_confirmed: None,
                 }
             }
             _ => {

@@ -419,6 +419,7 @@ fn verify_window(
     if !same_window(expected, &live)
         || expected
             .surface
+            .as_ref()
             .is_some_and(|s| backend.process_epoch(expected.pid) != Some(s.epoch))
     {
         return Err(stale_window());
@@ -1586,7 +1587,10 @@ impl DesktopController {
                 }
                 let mut focused = self.select_surface(guard, &focused).await?;
                 if !surface::same_surface(&win, &focused)
-                    || focused.surface.is_some_and(|s| s.focused_id != window_id)
+                    || focused
+                        .surface
+                        .as_ref()
+                        .is_some_and(|s| s.focused_id != window_id)
                 {
                     return Err(failed(stale_window()));
                 }
@@ -1598,6 +1602,7 @@ impl DesktopController {
                     self.inner.has_active_subrun(guard.chat_id())
                         || focused
                             .surface
+                            .as_ref()
                             .is_some_and(|s| s.kind != cypher_desktop_control::SurfaceKind::Window)
                 });
                 let obs = if should_observe {
@@ -1881,7 +1886,7 @@ impl DesktopController {
                 let mut surfaces = HashMap::new();
                 for candidate in &candidates {
                     let win = self.select_surface(guard, candidate).await?;
-                    if win.surface.is_some_and(|s| {
+                    if win.surface.as_ref().is_some_and(|s| {
                         s.kind == cypher_desktop_control::SurfaceKind::Popover
                             && !s.blocking
                             && candidates.iter().any(|w| w.window_id == s.root_id)
@@ -1928,7 +1933,7 @@ impl DesktopController {
                 || matches!(scope, AppScope::System(_)) && !prohibit_activation
                 || matched_window
                     .as_ref()
-                    .and_then(|w| w.surface)
+                    .and_then(|w| w.surface.as_ref())
                     .is_some_and(|s| s.kind != cypher_desktop_control::SurfaceKind::Window)
         });
         let obs = if should_observe && let Some(ref win) = matched_window {
@@ -2058,6 +2063,7 @@ impl DesktopController {
                     quality: POST_ACTION_JPEG_QUALITY,
                 },
                 include_cursor: false,
+                include_child_windows: true,
             };
             let res = tokio::task::spawn_blocking(move || {
                 verify_window(cap_backend.as_ref(), &cap_policy, &cap_target)?;
@@ -2470,7 +2476,7 @@ impl DesktopController {
         let screenshot_path = save_scratch_screenshot(&scratch_dir, &file_name, &output.bytes)
             .map_err(|_| DesktopToolError::ToolFailed("Cannot save the local screenshot".into()))?;
         let generation = frame.as_ref().map(|f| f.generation);
-        let image_generation = expected.and_then(|w| w.surface).map(|_| {
+        let image_generation = expected.and_then(|w| w.surface.as_ref()).map(|_| {
             generation.unwrap_or_else(|| {
                 (1 << 50) | (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 50) - 1))
             })
@@ -2522,7 +2528,7 @@ impl DesktopController {
         if let Some(generation) = generation {
             metadata["visualGeneration"] = generation.into();
         }
-        if let Some(surface) = expected.and_then(|w| w.surface) {
+        if let Some(surface) = expected.and_then(|w| w.surface.as_ref()) {
             metadata["surface"] = serde_json::json!(surface);
             metadata["imageGeneration"] = serde_json::json!(image_generation);
         }
@@ -2620,6 +2626,7 @@ impl DesktopController {
                 let require = active.require_generation
                     || win
                         .surface
+                        .as_ref()
                         .is_some_and(|s| s.kind != cypher_desktop_control::SurfaceKind::Window);
                 let valid = parsed.expected_generation.is_some_and(|g| {
                     Some(g) == active.image_generation
@@ -2883,6 +2890,7 @@ impl DesktopController {
                             end_hit_test: None,
                             delivery_route: None,
                             requires_observation: false,
+                            focus_confirmed: None,
                         }
                     }
                     _ => {
@@ -3025,6 +3033,7 @@ impl DesktopController {
                     quality: POST_ACTION_JPEG_QUALITY,
                 },
                 include_cursor: false,
+                include_child_windows: true,
             };
             let capture_start = std::time::Instant::now();
             let backend = Arc::clone(guard.backend());

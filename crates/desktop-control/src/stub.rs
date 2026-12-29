@@ -152,4 +152,13 @@ impl DesktopBackend for UnsupportedDesktopBackend {
     ) -> DesktopResult<OpenAppOutcome> {
         Err(unsupported())
     }
+
+    fn present_window_for_user(
+        &self,
+        _pid: u32,
+        _window_id: Option<u32>,
+        _policy: &AccessPolicy,
+    ) -> DesktopResult<()> {
+        Err(unsupported())
+    }
 }

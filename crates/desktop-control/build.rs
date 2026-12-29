@@ -32,6 +32,7 @@ fn compile_macos_bridge() {
         .flag("-Wall")
         .flag("-Wextra")
         .flag("-Wno-unused-parameter")
+        .flag("-Werror")
         .compile("cypher_desktop_control_macos");
 
     for framework in [

@@ -30,7 +30,7 @@ pub trait DesktopBackend: Send + Sync {
         _policy: &AccessPolicy,
         _cancel: &CancellationToken,
     ) -> DesktopResult<Option<crate::WindowSurface>> {
-        Ok(window.surface)
+        Ok(window.surface.clone())
     }
 
     /// Opening a window may publish its native frame before an embedded
@@ -221,4 +221,21 @@ pub trait DesktopBackend: Send + Sync {
         activate: bool,
         policy: &AccessPolicy,
     ) -> DesktopResult<OpenAppOutcome>;
+
+    /// User-initiated non-input helper that brings an approved target application window
+    /// (and any attached sheet/dialog) to the front so the user can inspect or answer a
+    /// prompt directly (for example from a "Show <App>" button on a pause card).
+    ///
+    /// Enforces self-PID and sensitive-app policy checks; never sends mouse or keyboard input.
+    fn present_window_for_user(
+        &self,
+        pid: u32,
+        window_id: Option<u32>,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<()> {
+        let _ = (pid, window_id, policy);
+        Err(crate::DesktopError::Unsupported {
+            reason: "present_window_for_user is not supported by this backend".to_string(),
+        })
+    }
 }

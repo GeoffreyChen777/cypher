@@ -127,9 +127,109 @@ impl SystemSettingsPane {
     }
 }
 
+/// Redacted, bounded prompt summary extracted from a genuine user-decision surface
+/// (never contains passwords, raw text-field values, or foreign-process AX content).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionPrompt {
+    /// Sanitized single-line prompt title / heading (capped to 80 chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Sanitized button labels visible on the prompt (capped to 5 buttons, 40 chars each).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buttons: Vec<String>,
+    /// Compact one-line summary for UI pause cards, e.g. `"Notifications (Not Now / Enable Notifications)"`.
+    pub summary: String,
+}
+
+impl DecisionPrompt {
+    /// Sanitize a single prompt text fragment by collapsing whitespace, stripping control
+    /// characters, and capping to `max_chars` Unicode scalar values.
+    pub fn sanitize_fragment(raw: &str, max_chars: usize) -> Option<String> {
+        if max_chars == 0 {
+            return None;
+        }
+        let mut out = String::new();
+        let mut count = 0usize;
+        let mut last_space = true;
+        let mut truncated = false;
+        for ch in raw.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                if !last_space && count < max_chars {
+                    out.push(' ');
+                    count += 1;
+                    last_space = true;
+                }
+                continue;
+            }
+            if count >= max_chars {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+            last_space = false;
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if truncated && max_chars > 1 {
+            let mut s: String = trimmed.chars().take(max_chars - 1).collect();
+            let trimmed_len = s.trim_end().len();
+            s.truncate(trimmed_len);
+            s.push('…');
+            Some(s)
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    /// Build a sanitized, bounded [`DecisionPrompt`] from decision category, optional title,
+    /// and button labels.
+    pub fn from_parts(
+        decision: UserDecision,
+        raw_title: Option<&str>,
+        raw_buttons: &[&str],
+    ) -> Self {
+        let title = raw_title.and_then(|t| Self::sanitize_fragment(t, 80));
+        let mut buttons: Vec<String> = Vec::new();
+        for b in raw_buttons {
+            if buttons.len() >= 5 {
+                break;
+            }
+            if let Some(clean) = Self::sanitize_fragment(b, 40)
+                && !buttons.iter().any(|e| e.eq_ignore_ascii_case(&clean))
+            {
+                buttons.push(clean);
+            }
+        }
+        let fallback = match decision {
+            UserDecision::Notifications => "Notifications",
+            UserDecision::Location => "Location",
+            UserDecision::Sensitive => "Privacy / Authentication",
+            UserDecision::System => "macOS System Prompt",
+            UserDecision::Uncertain => "User Decision",
+        };
+        let heading = title.as_deref().unwrap_or(fallback);
+        let raw_summary = if buttons.is_empty() {
+            heading.to_string()
+        } else {
+            format!("{heading} ({})", buttons.join(" / "))
+        };
+        let summary =
+            Self::sanitize_fragment(&raw_summary, 160).unwrap_or_else(|| fallback.to_string());
+        Self {
+            title,
+            buttons,
+            summary,
+        }
+    }
+}
+
 /// Only resolved *after* app consent. The serials are process-local AX
 /// identities, not capabilities supplied by a caller or persisted metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowSurface {
     pub root_id: u32,
@@ -138,6 +238,9 @@ pub struct WindowSurface {
     pub blocking: bool,
     pub focused_id: u32,
     pub decision: Option<UserDecision>,
+    /// Redacted/sanitized prompt summary when `decision` is `Some(_)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_prompt: Option<DecisionPrompt>,
     #[serde(skip_serializing)]
     pub epoch: u64,
     #[serde(skip_serializing)]
@@ -460,6 +563,12 @@ pub struct OpenAppOutcome {
     pub launched: bool,
     /// True when the application was activated / brought to the foreground.
     pub activated: bool,
+    /// Preferred visible layer-0 window ID (focused > main > frontmost), if any window is visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_window_id: Option<u32>,
+    /// All visible on-screen layer-0 window IDs for this app in front-to-back Z-order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visible_window_ids: Vec<u32>,
 }
 
 /// Delivery mode for desktop control interactions.
@@ -509,7 +618,7 @@ impl DesktopTarget {
     pub fn from_window(win: &WindowInfo, focus_mode: FocusMode) -> Self {
         Self {
             ax_identity: None,
-            surface: win.surface,
+            surface: win.surface.clone(),
             pid: win.pid,
             window_id: win.window_id,
             origin_x: win.bounds.x,

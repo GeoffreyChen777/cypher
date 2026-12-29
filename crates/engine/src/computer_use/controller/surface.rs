@@ -12,7 +12,7 @@ const MAX_HANDOFF: Duration = Duration::from_secs(75);
 
 pub(super) fn same_surface(a: &WindowInfo, b: &WindowInfo) -> bool {
     same_window(a, b)
-        && match (a.surface, b.surface) {
+        && match (a.surface.as_ref(), b.surface.as_ref()) {
             (None, None) => true,
             (Some(a), Some(b)) => {
                 a.epoch == b.epoch
@@ -161,8 +161,9 @@ impl DesktopController {
             {
                 return Err(stale_window());
             }
+            let focused_id = surface.focused_id;
             live.surface = Some(surface);
-            live.is_focused = surface.focused_id == live.window_id
+            live.is_focused = focused_id == live.window_id
                 && backend.frontmost_pid().ok().flatten() == Some(live.pid);
             Ok(live)
         })
@@ -170,7 +171,7 @@ impl DesktopController {
         .map_err(|_| failed(stale_window()))?
         .map_err(failed)?;
         guard.ensure_not_cancelled()?;
-        if let Some(s) = selected.surface {
+        if let Some(ref s) = selected.surface {
             let mut approvals = lock(&self.inner.approvals);
             let set = approvals
                 .get_mut(guard.chat_id())
@@ -196,7 +197,7 @@ impl DesktopController {
         if let Some(tracker) = lock(&self.inner.active_subruns).get(guard.chat_id()) {
             lock(tracker).note_target(&win);
         }
-        if win.surface.is_some_and(|s| s.decision.is_some()) {
+        if win.surface.as_ref().is_some_and(|s| s.decision.is_some()) {
             self.inner.bind(guard, None, true)?;
             let mut slot = lock(&self.inner.lock_state);
             let s = slot
@@ -217,7 +218,7 @@ impl DesktopController {
         previous: &WindowInfo,
         dispatch: &'static str,
     ) -> Result<Option<DesktopToolReply>, DesktopToolError> {
-        let Some(old) = previous.surface else {
+        let Some(ref old) = previous.surface else {
             return Ok(None);
         };
         let requested = if old.kind == SurfaceKind::Popover && !old.blocking {
@@ -244,6 +245,7 @@ impl DesktopController {
         }
         if selected
             .surface
+            .as_ref()
             .is_none_or(|s| s.root_id != old.root_id || s.root_stamp != old.root_stamp)
         {
             self.inner.bind(guard, None, true)?;
@@ -327,7 +329,7 @@ impl DesktopController {
             || !self
                 .inner
                 .is_approved(guard.chat_id(), &ApprovalKey::window(blocked))
-            || backend.process_epoch(blocked.pid) != blocked.surface.map(|s| s.epoch)
+            || backend.process_epoch(blocked.pid) != blocked.surface.as_ref().map(|s| s.epoch)
             || !lock(&self.inner.lock_state).as_ref().is_some_and(|s| {
                 s.lock_id == guard.lock_id && s.run == run && s.esc_guard.is_some() && !s.yielded
             })
@@ -351,7 +353,7 @@ impl DesktopController {
             root_stamp,
             decision: Some(decision),
             ..
-        } = blocked.surface.ok_or_else(unauthorized)?
+        } = *blocked.surface.as_ref().ok_or_else(unauthorized)?
         else {
             return Err(unauthorized());
         };
@@ -429,12 +431,13 @@ impl DesktopController {
                 .map_err(|_| stopped("decision.target-changed"))?;
             let now = selected
                 .surface
+                .as_ref()
                 .ok_or_else(|| stopped("decision.target-changed"))?;
             if now.root_id != root_id || now.root_stamp != root_stamp {
                 return Err(stopped("decision.target-changed"));
             }
             if now.decision.is_some() {
-                if !retry && Some(now) == blocked.surface {
+                if !retry && Some(now) == blocked.surface.as_ref() {
                     continue;
                 }
                 return Err(stopped("decision.still-blocked"));

@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use image::{ExtendedColorType, Rgb, RgbImage};
 
-use crate::action::{ActionOutcome, CancellationToken, DesktopAction, validate_action};
+use crate::action::{
+    ActionOutcome, CancellationToken, DesktopAction, MouseButton, validate_action,
+};
 use crate::ax::{AxInspectOptions, UiNode, UiRefTable, UiTreeSnapshot, prune_and_cap_tree};
 use crate::backend::DesktopBackend;
 use crate::error::{DesktopError, DesktopResult, TccPermission};
@@ -14,7 +16,9 @@ use crate::policy::{AccessPolicy, normalize_app_name};
 use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
-use crate::system::{self, Driver, Environment, Event, Kind, SystemInput, SystemResult};
+use crate::system::{
+    self, ActivateOutcome, Driver, Environment, Event, Kind, SystemInput, SystemResult,
+};
 use crate::types::{
     AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FocusMode, FrameSignature,
     HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, Rect, ResolvedAppInfo,
@@ -123,6 +127,8 @@ struct MockState {
     recorded_open_apps: Vec<AppTargetQuery>,
     recorded_open_app_activates: Vec<bool>,
     recorded_action_targets: Vec<Option<DesktopTarget>>,
+    recorded_present_windows: Vec<(u32, Option<u32>)>,
+    bg_click_focus_confirmed: Option<bool>,
     bg_focus_release_count: usize,
     ui_trees: HashMap<u32, UiNode>,
     ref_table: UiRefTable,
@@ -168,6 +174,8 @@ impl Default for MockState {
             recorded_open_apps: Vec::new(),
             recorded_open_app_activates: Vec::new(),
             recorded_action_targets: Vec::new(),
+            recorded_present_windows: Vec::new(),
+            bg_click_focus_confirmed: None,
             bg_focus_release_count: 0,
             ui_trees: HashMap::new(),
             ref_table: UiRefTable::new(),
@@ -216,7 +224,12 @@ pub struct MockDesktopBackend {
 pub struct SystemSink {
     pub visual: bool,
     pub busy: bool,
+    /// Number of `quiet()` polls that report busy before becoming idle (simulates user pausing).
+    pub busy_polls_before_idle: usize,
     pub hide_notice: bool,
+    pub activate_fails: bool,
+    /// Simulate the target window shifting position when activated (triggers `Reobserve`).
+    pub activate_geometry_changes: bool,
     pub activity: u64,
     pub layout_change: u64,
     pub process_change: u64,
@@ -230,6 +243,8 @@ pub struct SystemSink {
 pub struct CapturedEvent {
     pub kind: &'static str,
     pub point: Point,
+    pub button: MouseButton,
+    pub click_state: u32,
     pub flags: u64,
     pub code: u16,
     pub units: Vec<u16>,
@@ -239,7 +254,8 @@ pub struct CapturedEvent {
 impl Driver for MockDesktopBackend {
     fn check_point(&self, input: &SystemInput<'_>, point: Point) -> bool {
         let win = input.window;
-        input.frame.environment.front != win.pid
+        let is_front = self.frontmost_pid().ok().flatten() == Some(win.pid);
+        !is_front
             || self
                 .hit_test(point.x, point.y, input.policy)
                 .is_ok_and(|h| {
@@ -257,26 +273,71 @@ impl Driver for MockDesktopBackend {
     }
 
     fn quiet(&self) -> bool {
-        !self.sink.lock().unwrap().busy
+        let mut s = self.sink.lock().unwrap();
+        if s.busy_polls_before_idle > 0 {
+            s.busy_polls_before_idle -= 1;
+            return false;
+        }
+        !s.busy
     }
 
-    fn activate(&self, input: &SystemInput<'_>) -> bool {
-        let mut activated = false;
-        input.cancel.deliver(|| {
-            self.sink.lock().unwrap().activations += 1;
-            activated = self
+    fn activate(&self, input: &SystemInput<'_>, env: Environment) -> ActivateOutcome {
+        let mut outcome = ActivateOutcome::Failed;
+        let delivered = input.cancel.deliver(|| {
+            let (fails, geom_changed, activity_ok) = {
+                let mut s = self.sink.lock().unwrap();
+                s.activations += 1;
+                (
+                    s.activate_fails,
+                    s.activate_geometry_changes,
+                    s.activity == env.activity,
+                )
+            };
+            if fails || !activity_ok {
+                return;
+            }
+            if self
                 .focus_window(input.window.window_id, input.policy)
                 .is_ok_and(|w| {
                     w.is_focused
                         && w.pid == input.window.pid
                         && w.window_id == input.window.window_id
-                });
-        }) && activated
+                })
+            {
+                if geom_changed {
+                    let mut guard = self.lock();
+                    if let Some(w) = guard
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.window_id == input.window.window_id)
+                    {
+                        w.bounds.x += 20.0;
+                    }
+                    outcome = ActivateOutcome::ReadyGeometryChanged;
+                } else {
+                    outcome = ActivateOutcome::ReadyUnchanged;
+                }
+            }
+        });
+        if delivered {
+            outcome
+        } else {
+            ActivateOutcome::Failed
+        }
     }
 
-    fn submit(&self, input: &SystemInput<'_>, event: Event<'_>, cleanup: bool) -> bool {
+    fn submit(
+        &self,
+        input: &SystemInput<'_>,
+        env: Environment,
+        event: Event<'_>,
+        cleanup: bool,
+    ) -> bool {
         let win = input.window;
         if cleanup && !matches!(event.kind, Kind::Up | Kind::KeyUp) {
+            return false;
+        }
+        if !cleanup && self.sink.lock().unwrap().activity != env.activity {
             return false;
         }
         if !cleanup
@@ -310,6 +371,8 @@ impl Driver for MockDesktopBackend {
                     Kind::KeyUp => "keyUp",
                 },
                 point: event.point,
+                button: event.button,
+                click_state: event.click_state,
                 flags: event.flags,
                 code: event.code,
                 units: event.text.to_vec(),
@@ -535,6 +598,14 @@ impl MockDesktopBackend {
 
     pub fn recorded_action_targets(&self) -> Vec<Option<DesktopTarget>> {
         self.lock().recorded_action_targets.clone()
+    }
+
+    pub fn recorded_present_windows(&self) -> Vec<(u32, Option<u32>)> {
+        self.lock().recorded_present_windows.clone()
+    }
+
+    pub fn set_bg_click_focus_confirmed(&self, confirmed: Option<bool>) {
+        self.lock().bg_click_focus_confirmed = confirmed;
     }
 
     pub fn bg_focus_release_count(&self) -> usize {
@@ -900,6 +971,8 @@ impl DesktopBackend for MockDesktopBackend {
         let mut end_hit_test = None;
         let mut overlay_effect: Option<OverlayEffect> = None;
         let mut delivery_route = None;
+        let mut focus_confirmed = None;
+        let mut requires_observation = false;
 
         if let Some(t) = target {
             policy.check_target(t.pid, t.bundle_id.as_deref())?;
@@ -942,6 +1015,9 @@ impl DesktopBackend for MockDesktopBackend {
                         });
                     }
                     delivery_route = Some(DeliveryRoute::BackgroundPid);
+                    let fc = self.lock().bg_click_focus_confirmed.unwrap_or(true);
+                    focus_confirmed = Some(fc);
+                    requires_observation = !fc;
                 } else {
                     let hit = self.hit_test(*x, *y, policy)?;
                     enforce_hit_allowed(&hit)?;
@@ -952,6 +1028,7 @@ impl DesktopBackend for MockDesktopBackend {
                         clicks: *clicks,
                     });
                     delivery_route = Some(DeliveryRoute::Foreground);
+                    focus_confirmed = Some(true);
                 }
             }
             DesktopAction::MoveMouse { x, y } => {
@@ -1075,7 +1152,8 @@ impl DesktopBackend for MockDesktopBackend {
             action_kind: action.kind_name().to_string(),
             hit_test,
             end_hit_test,
-            requires_observation: false,
+            requires_observation,
+            focus_confirmed,
             delivery_route,
         })
     }
@@ -1312,6 +1390,18 @@ impl DesktopBackend for MockDesktopBackend {
                     guard.windows.insert(0, win);
                 }
             }
+            let visible_window_ids: Vec<u32> = guard
+                .windows
+                .iter()
+                .filter(|w| w.is_on_screen && w.layer == 0 && Some(w.pid) == focused_pid)
+                .map(|w| w.window_id)
+                .collect();
+            let preferred_window_id = guard
+                .windows
+                .iter()
+                .find(|w| w.is_on_screen && w.layer == 0 && Some(w.pid) == focused_pid && w.is_focused)
+                .map(|w| w.window_id)
+                .or_else(|| visible_window_ids.first().copied());
             return Ok(OpenAppOutcome {
                 app_name: resolved.app_name,
                 bundle_id: resolved.bundle_id,
@@ -1324,6 +1414,8 @@ impl DesktopBackend for MockDesktopBackend {
                         .windows
                         .iter()
                         .any(|w| w.is_focused && Some(w.pid) == focused_pid),
+                preferred_window_id,
+                visible_window_ids,
             });
         }
 
@@ -1362,13 +1454,51 @@ impl DesktopBackend for MockDesktopBackend {
             }
         }
 
+        let visible_window_ids: Vec<u32> = guard
+            .windows
+            .iter()
+            .filter(|w| w.is_on_screen && w.layer == 0 && w.pid == installed.launch_pid)
+            .map(|w| w.window_id)
+            .collect();
+        let preferred_window_id = visible_window_ids.first().copied();
         Ok(OpenAppOutcome {
             app_name: installed.app_name,
             bundle_id: installed.bundle_id,
             pid: Some(installed.launch_pid),
             launched: true,
             activated: activate,
+            preferred_window_id,
+            visible_window_ids,
         })
+    }
+
+    fn present_window_for_user(
+        &self,
+        pid: u32,
+        window_id: Option<u32>,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<()> {
+        policy.check_target(pid, None)?;
+        let mut guard = self.lock();
+        let pos = match window_id {
+            Some(wid) => guard
+                .windows
+                .iter()
+                .position(|w| w.pid == pid && w.window_id == wid),
+            None => guard.windows.iter().position(|w| w.pid == pid),
+        }
+        .ok_or_else(|| DesktopError::NotFound {
+            detail: format!("window for pid {pid} (window_id={window_id:?}) not found"),
+        })?;
+        policy.check_window(&guard.windows[pos])?;
+        guard.recorded_present_windows.push((pid, window_id));
+        let mut win = guard.windows.remove(pos);
+        for other in &mut guard.windows {
+            other.is_focused = false;
+        }
+        win.is_focused = true;
+        guard.windows.insert(0, win);
+        Ok(())
     }
 }
 

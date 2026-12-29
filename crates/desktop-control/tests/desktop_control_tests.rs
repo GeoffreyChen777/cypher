@@ -2258,3 +2258,582 @@ fn chromium_family_classification_and_background_target_routing_contract() {
     backend.release_background_focus().unwrap();
     assert_eq!(backend.bg_focus_release_count(), 1);
 }
+
+#[test]
+fn decision_prompt_sanitization_capping_and_window_surface_serde() {
+    use cypher_desktop_control::{DecisionPrompt, SurfaceKind, UserDecision, WindowSurface};
+
+    let prompt = DecisionPrompt::from_parts(
+        UserDecision::Notifications,
+        Some("  Notifications\n\tPrompt  "),
+        &[
+            "Not\nNow",
+            "Enable Notifications",
+            "not now", // duplicate (case-insensitive)
+            "Button 3",
+            "Button 4",
+            "Button 5",
+            "Button 6 should be capped",
+        ],
+    );
+    assert_eq!(prompt.title.as_deref(), Some("Notifications Prompt"));
+    assert_eq!(
+        prompt.buttons,
+        vec![
+            "Not Now",
+            "Enable Notifications",
+            "Button 3",
+            "Button 4",
+            "Button 5"
+        ]
+    );
+    assert!(prompt.summary.starts_with("Notifications Prompt (Not Now / Enable Notifications"));
+    assert!(prompt.summary.chars().count() <= 160);
+
+    // Fallback category heading when title is absent.
+    let fallback = DecisionPrompt::from_parts(
+        UserDecision::Location,
+        Some("   \n\t "),
+        &["Don't Allow", "Allow"],
+    );
+    assert_eq!(fallback.title, None);
+    assert_eq!(fallback.summary, "Location (Don't Allow / Allow)");
+
+    // WindowSurface serializes decisionPrompt when present and skips process-local serials.
+    let surface = WindowSurface {
+        root_id: 100,
+        window_id: 101,
+        kind: SurfaceKind::Sheet,
+        blocking: true,
+        focused_id: 101,
+        decision: Some(UserDecision::Notifications),
+        decision_prompt: Some(DecisionPrompt::from_parts(
+            UserDecision::Notifications,
+            Some("Notifications"),
+            &["Not Now", "Enable Notifications"],
+        )),
+        epoch: 12345,
+        stamp: 99,
+        root_stamp: 77,
+    };
+    let json = serde_json::to_value(&surface).unwrap();
+    assert_eq!(json["decision"], "notifications");
+    assert_eq!(
+        json["decisionPrompt"]["summary"],
+        "Notifications (Not Now / Enable Notifications)"
+    );
+    assert!(json.get("epoch").is_none());
+    assert!(json.get("stamp").is_none());
+    assert!(json.get("rootStamp").is_none());
+}
+
+#[test]
+fn screenshot_request_include_child_windows_defaults_true_and_roundtrips() {
+    let req = ScreenshotRequest::window(42);
+    assert!(req.include_child_windows);
+
+    let req_no_children = ScreenshotRequest::window(42).with_include_child_windows(false);
+    assert!(!req_no_children.include_child_windows);
+
+    // Backwards-compatible serde when `includeChildWindows` is omitted.
+    let parsed: ScreenshotRequest =
+        serde_json::from_str(r#"{"target":{"kind":"window","window_id":42}}"#).unwrap();
+    assert!(parsed.include_child_windows);
+}
+
+#[test]
+fn text_splitting_preserves_unicode_surrogates_multiline_and_tabs() {
+    use cypher_desktop_control::{TextInputSegment, split_text_for_cgevent};
+
+    let segs = split_text_for_cgevent("Hello 世界 🚀\r\nLine 2\nLine 3\tDone\rEnd");
+    assert_eq!(segs.len(), 9);
+    assert!(matches!(&segs[0], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Hello 世界 🚀"));
+    assert_eq!(segs[1], TextInputSegment::Return); // \r\n collapsed to one Return
+    assert!(matches!(&segs[2], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Line 2"));
+    assert_eq!(segs[3], TextInputSegment::Return);
+    assert!(matches!(&segs[4], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Line 3"));
+    assert_eq!(segs[5], TextInputSegment::Tab);
+    assert!(matches!(&segs[6], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Done"));
+    assert_eq!(segs[7], TextInputSegment::Return);
+    assert!(matches!(&segs[8], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "End"));
+
+    // Long emoji sequence never exceeds 20 UTF-16 code units per chunk and never splits surrogate pairs.
+    let emoji_line = "🚀".repeat(25);
+    let emoji_segs = split_text_for_cgevent(&emoji_line);
+    let mut reconstructed = String::new();
+    for seg in emoji_segs {
+        match seg {
+            TextInputSegment::Unicode(u) => {
+                assert!(u.len() <= 20);
+                reconstructed.push_str(&String::from_utf16(&u).unwrap());
+            }
+            _ => panic!("unexpected non-unicode segment"),
+        }
+    }
+    assert_eq!(reconstructed, emoji_line);
+}
+
+#[test]
+fn system_hotkey_allowlist_permits_common_shortcuts_and_blocks_destructive_chords() {
+    use cypher_desktop_control::system::is_eligible_system_hotkey;
+
+    for allowed in [
+        "cmd+l",
+        "cmd+f",
+        "cmd+t",
+        "cmd+n",
+        "cmd+w",
+        "cmd+a",
+        "cmd+c",
+        "cmd+v",
+        "cmd+z",
+        "cmd+shift+z",
+        "cmd+r",
+        "cmd+g",
+        "cmd+shift+g",
+        "cmd+s",
+        "cmd+k",
+        "cmd+left",
+        "cmd+right",
+        "return",
+        "tab",
+        "shift+tab",
+        "space",
+        "backspace",
+        "forwarddelete",
+        "esc",
+        "left",
+        "right",
+        "up",
+        "down",
+        "shift+left",
+        "opt+left",
+        "opt+shift+right",
+        "opt+backspace",
+        "home",
+        "end",
+        "pageup",
+        "pagedown",
+        "ctrl+a",
+        "ctrl+e",
+        "ctrl+tab",
+        "ctrl+shift+tab",
+    ] {
+        let spec = HotkeySpec::parse(allowed).unwrap();
+        assert!(
+            is_eligible_system_hotkey(&spec),
+            "expected '{allowed}' to be allowed for system keyboard input"
+        );
+    }
+
+    for blocked in [
+        "cmd+q",
+        "cmd+tab",
+        "cmd+space",
+        "cmd+h",
+        "cmd+m",
+        "cmd+backspace",
+        "cmd+forwarddelete",
+        "cmd+opt+esc",
+        "ctrl+cmd+q",
+        "ctrl+up",
+        "ctrl+down",
+        "ctrl+left",
+        "ctrl+right",
+        "fn+return",
+    ] {
+        let spec = HotkeySpec::parse(blocked).unwrap();
+        assert!(
+            !is_eligible_system_hotkey(&spec),
+            "expected destructive/OS chord '{blocked}' to be blocked"
+        );
+    }
+}
+
+#[test]
+fn system_input_structural_verification_multi_window_activation_idle_esc_and_capabilities() {
+    use cypher_desktop_control::system::{SystemInput, SystemResult, VisualFrame};
+    use std::time::Instant;
+
+    let self_pid = 42_000;
+    let policy = AccessPolicy::with_exclude_pid(self_pid);
+
+    let mut decoy = make_window(
+        10,
+        5_001,
+        "Decoy",
+        Some("com.example.Decoy"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    decoy.is_focused = true;
+    // Target app has TWO visible windows (multi-window activation must succeed!).
+    let maps_win1 = make_window(
+        20,
+        5_002,
+        "Maps",
+        Some("com.apple.Maps"),
+        Rect::new(50.0, 50.0, 800.0, 600.0),
+    );
+    let maps_win2 = make_window(
+        21,
+        5_002,
+        "Maps — Directions",
+        Some("com.apple.Maps"),
+        Rect::new(100.0, 100.0, 700.0, 500.0),
+    );
+
+    let backend = MockDesktopBackend::new().with_windows(vec![
+        decoy.clone(),
+        maps_win1.clone(),
+        maps_win2.clone(),
+    ]);
+
+    let make_frame = |backend: &MockDesktopBackend, win: &WindowInfo| -> VisualFrame {
+        let req = ScreenshotRequest::window(win.window_id);
+        let image = backend.capture_screenshot(&req, &policy).unwrap();
+        let env = backend.system_environment(win).unwrap();
+        VisualFrame {
+            generation: 1,
+            observed: Instant::now(),
+            environment: env,
+            request: req,
+            image,
+        }
+    };
+
+    // 1. Multi-window activation + one-step dispatch + non-byte-equality tolerance:
+    //    Change screenshot bytes AND bump activity while model was "thinking".
+    let frame = make_frame(&backend, &maps_win2);
+    backend.set_screenshot_bytes(Some(vec![1, 2, 3, 4, 5, 6, 7, 8])); // Simulated blinking cursor / map tile update!
+    backend.sink.lock().unwrap().activity += 5; // Simulated 1px user mouse wiggle during LLM think time!
+    let shots_before = backend.recorded_screenshots().len();
+
+    let cancel = CancellationToken::new();
+    let auth = || true;
+    let res = backend
+        .perform_system_input(&SystemInput {
+            window: &maps_win2,
+            action: &DesktopAction::Click {
+                x: 250.0,
+                y: 250.0,
+                button: MouseButton::Left,
+                clicks: 2, // Double-click!
+            },
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame,
+            authorized: &auth,
+        })
+        .expect("multi-window activation + double click should succeed without byte equality");
+    assert_eq!(res, SystemResult::Dispatched);
+    // Must NOT have re-captured screenshot for byte-for-byte comparison!
+    assert_eq!(backend.recorded_screenshots().len(), shots_before);
+    assert_eq!(backend.frontmost_pid().unwrap(), Some(maps_win2.pid));
+    {
+        let sink = backend.sink.lock().unwrap();
+        assert_eq!(sink.activations, 1);
+        assert_eq!(sink.events.len(), 4);
+        assert_eq!(sink.events[0].kind, "down");
+        assert_eq!(sink.events[0].click_state, 1);
+        assert_eq!(sink.events[1].kind, "up");
+        assert_eq!(sink.events[1].click_state, 1);
+        assert_eq!(sink.events[2].kind, "down");
+        assert_eq!(sink.events[2].click_state, 2);
+        assert_eq!(sink.events[3].kind, "up");
+        assert_eq!(sink.events[3].click_state, 2);
+    }
+
+    // 2. Right-click, Unicode+multiline TypeText, and Cmd+F Hotkey (WITHOUT focused AXTextField / editor == 0!).
+    backend.sink.lock().unwrap().events.clear();
+    backend.sink.lock().unwrap().editor = 0; // No AXTextField focused!
+    let frame_front = make_frame(&backend, &maps_win2);
+
+    assert_eq!(
+        backend
+            .perform_system_input(&SystemInput {
+                window: &maps_win2,
+                action: &DesktopAction::Click {
+                    x: 300.0,
+                    y: 300.0,
+                    button: MouseButton::Right,
+                    clicks: 1,
+                },
+                policy: &policy,
+                cancel: &cancel,
+                frame: &frame_front,
+                authorized: &auth,
+            })
+            .unwrap(),
+        SystemResult::Dispatched
+    );
+    assert_eq!(
+        backend
+            .perform_system_input(&SystemInput {
+                window: &maps_win2,
+                action: &DesktopAction::Hotkey {
+                    spec: HotkeySpec::parse("cmd+f").unwrap(),
+                },
+                policy: &policy,
+                cancel: &cancel,
+                frame: &frame_front,
+                authorized: &auth,
+            })
+            .unwrap(),
+        SystemResult::Dispatched
+    );
+    assert_eq!(
+        backend
+            .perform_system_input(&SystemInput {
+                window: &maps_win2,
+                action: &DesktopAction::TypeText {
+                    text: "伦敦 🚀\n第二行".into(),
+                    paste: None,
+                },
+                policy: &policy,
+                cancel: &cancel,
+                frame: &frame_front,
+                authorized: &auth,
+            })
+            .unwrap(),
+        SystemResult::Dispatched
+    );
+    {
+        let sink = backend.sink.lock().unwrap();
+        // Right click (2) + Cmd+F (2) + Unicode line 1 (2) + Return (2) + Unicode line 2 (2) = 10 events
+        assert_eq!(sink.events.len(), 10);
+        assert_eq!(sink.events[0].button, MouseButton::Right);
+        assert_eq!(sink.events[1].button, MouseButton::Right);
+        assert_eq!(sink.events[2].kind, "keyDown");
+        assert_eq!(sink.events[2].code, 0x03); // 'f'
+        assert_eq!(sink.events[2].flags, KeyModifier::Command.cg_event_flag());
+        assert_eq!(sink.events[6].kind, "keyDown");
+        assert_eq!(sink.events[6].code, 0x24); // Return for '\n'
+    }
+
+    // 3. Pre-dispatch short idle wait: briefly busy then idle -> Dispatched.
+    backend.sink.lock().unwrap().events.clear();
+    backend.sink.lock().unwrap().busy_polls_before_idle = 2;
+    let res_wait = backend
+        .perform_system_input(&SystemInput {
+            window: &maps_win2,
+            action: &DesktopAction::MoveMouse { x: 260.0, y: 260.0 },
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame_front,
+            authorized: &auth,
+        })
+        .unwrap();
+    assert_eq!(res_wait, SystemResult::Dispatched);
+
+    // 4. Physical Esc during pre-dispatch idle wait aborts immediately (does not wait 1.5s).
+    backend.sink.lock().unwrap().busy = true;
+    let esc_cancel = CancellationToken::new();
+    let esc_clone = esc_cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        esc_clone.cancel("physical Esc pressed");
+    });
+    let t0 = Instant::now();
+    let esc_res = backend.perform_system_input(&SystemInput {
+        window: &maps_win2,
+        action: &DesktopAction::MoveMouse { x: 260.0, y: 260.0 },
+        policy: &policy,
+        cancel: &esc_cancel,
+        frame: &frame_front,
+        authorized: &auth,
+    });
+    assert!(matches!(esc_res, Err(DesktopError::Aborted { .. })));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "Esc must abort idle wait immediately, took {:?}",
+        t0.elapsed()
+    );
+
+    // 5. Continuous user activity past idle wait returns recoverable UserActive with 0 events.
+    backend.sink.lock().unwrap().events.clear();
+    let user_active_res = backend
+        .perform_system_input(&SystemInput {
+            window: &maps_win2,
+            action: &DesktopAction::MoveMouse { x: 260.0, y: 260.0 },
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame_front,
+            authorized: &auth,
+        })
+        .unwrap();
+    assert_eq!(user_active_res, SystemResult::UserActive);
+    assert!(backend.sink.lock().unwrap().events.is_empty());
+    backend.sink.lock().unwrap().busy = false;
+
+    // 6. Mid-drag user interference aborts immediately and releases held RIGHT mouse button via cleanup!
+    backend.sink.lock().unwrap().events.clear();
+    backend.sink.lock().unwrap().intervene_after = Some(3);
+    let drag_res = backend
+        .perform_system_input(&SystemInput {
+            window: &maps_win2,
+            action: &DesktopAction::Drag {
+                from_x: 200.0,
+                from_y: 200.0,
+                to_x: 400.0,
+                to_y: 350.0,
+                button: MouseButton::Right,
+                duration_ms: 160,
+            },
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame_front,
+            authorized: &auth,
+        })
+        .unwrap();
+    assert_eq!(drag_res, SystemResult::Interrupted);
+    {
+        let mut sink = backend.sink.lock().unwrap();
+        sink.intervene_after = None;
+        let last = sink.events.last().expect("cleanup up event must be recorded");
+        assert_eq!(last.kind, "up");
+        assert_eq!(last.button, MouseButton::Right);
+        assert!(last.cleanup, "final release event must be cleanup up");
+    }
+
+    // 7. Activation that moves/resizes window returns Reobserve with 0 action events.
+    backend.focus_window(decoy.window_id, &policy).unwrap();
+    let frame_bg = make_frame(&backend, &maps_win2);
+    backend.sink.lock().unwrap().events.clear();
+    backend.sink.lock().unwrap().activate_geometry_changes = true;
+    let reobs = backend
+        .perform_system_input(&SystemInput {
+            window: &maps_win2,
+            action: &DesktopAction::Click {
+                x: 250.0,
+                y: 250.0,
+                button: MouseButton::Left,
+                clicks: 1,
+            },
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame_bg,
+            authorized: &auth,
+        })
+        .unwrap();
+    assert_eq!(reobs, SystemResult::Reobserve);
+    assert!(backend.sink.lock().unwrap().events.is_empty());
+    backend.sink.lock().unwrap().activate_geometry_changes = false;
+
+    // 8. Structural verification catches moved window before sending input -> Reobserve.
+    let moved_res = backend
+        .perform_system_input(&SystemInput {
+            window: &maps_win2, // old bounds before +20 shift above!
+            action: &DesktopAction::Click {
+                x: 250.0,
+                y: 250.0,
+                button: MouseButton::Left,
+                clicks: 1,
+            },
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame_bg,
+            authorized: &auth,
+        })
+        .unwrap();
+    assert_eq!(moved_res, SystemResult::Reobserve);
+}
+
+#[test]
+fn open_app_multi_window_metadata_bg_click_focus_and_present_window_for_user() {
+    use cypher_desktop_control::{DeliveryRoute, DesktopTarget, FocusMode};
+
+    let self_pid = 42_000;
+    let policy = AccessPolicy::with_exclude_pid(self_pid);
+    let cancel = CancellationToken::new();
+
+    let mut decoy = make_window(
+        10,
+        5_001,
+        "Decoy",
+        Some("com.example.Decoy"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    decoy.is_focused = true;
+    let notes1 = make_window(
+        20,
+        5_002,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(50.0, 50.0, 600.0, 500.0),
+    );
+    let notes2 = make_window(
+        21,
+        5_002,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(100.0, 100.0, 600.0, 500.0),
+    );
+    let op = make_window(
+        30,
+        5_003,
+        "1Password",
+        Some("com.1password.1password"),
+        Rect::new(0.0, 0.0, 500.0, 400.0),
+    );
+
+    let backend = MockDesktopBackend::new().with_windows(vec![
+        decoy.clone(),
+        notes1.clone(),
+        notes2.clone(),
+        op.clone(),
+    ]);
+
+    // 1. open_app exposes preferred_window_id and all visible_window_ids cleanly.
+    let opened = backend
+        .open_app_with_options(
+            &AppTargetQuery {
+                app_name: Some("Notes".into()),
+                bundle_id: None,
+            },
+            false,
+            &policy,
+        )
+        .unwrap();
+    assert_eq!(opened.preferred_window_id, Some(20));
+    assert_eq!(opened.visible_window_ids, vec![20, 21]);
+
+    // 2. Background click reports focus_confirmed: Some(false) without failing when focus wasn't confirmed.
+    backend.set_bg_click_focus_confirmed(Some(false));
+    let target = DesktopTarget::from_window(&notes1, FocusMode::Background);
+    let click = backend
+        .perform_action_targeted(
+            &DesktopAction::Click {
+                x: 150.0,
+                y: 150.0,
+                button: MouseButton::Left,
+                clicks: 1,
+            },
+            Some(&target),
+            &policy,
+            &cancel,
+        )
+        .expect("unconfirmed background focus must NOT return an error");
+    assert_eq!(click.delivery_route, Some(DeliveryRoute::BackgroundPid));
+    assert_eq!(click.focus_confirmed, Some(false));
+    assert!(click.requires_observation);
+
+    // 3. present_window_for_user brings requested window to front & enforces SelfBlocked / AppBlocked.
+    assert_eq!(
+        backend.present_window_for_user(self_pid, None, &policy),
+        Err(DesktopError::SelfBlocked { pid: self_pid })
+    );
+    assert_eq!(
+        backend.present_window_for_user(op.pid, Some(op.window_id), &policy),
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.1password.1password".into()
+        })
+    );
+    backend
+        .present_window_for_user(notes2.pid, Some(notes2.window_id), &policy)
+        .expect("present_window_for_user should succeed for approved window");
+    assert_eq!(
+        backend.recorded_present_windows(),
+        vec![(notes2.pid, Some(notes2.window_id))]
+    );
+    assert_eq!(backend.frontmost_pid().unwrap(), Some(notes2.pid));
+}

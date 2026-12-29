@@ -205,6 +205,8 @@ impl DesktopBackend for Restricted {
                 pid: resolved.pid,
                 launched: false,
                 activated: false,
+                preferred_window_id: None,
+                visible_window_ids: Vec::new(),
             });
         }
         self.native.open_app_with_options(q, false, p)

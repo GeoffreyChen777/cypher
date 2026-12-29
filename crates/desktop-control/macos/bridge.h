@@ -163,6 +163,7 @@ CypherDcStatus cypher_dc_capture_screenshot(
     bool is_jpeg,
     float jpeg_quality,
     bool include_cursor,
+    bool include_child_windows,
     uint32_t exclude_pid,
     const char *const *blocked_bundle_ids,
     size_t blocked_len,
@@ -176,6 +177,25 @@ void cypher_dc_set_hit_check(CypherDcHitCheck check, const void *policy);
 bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
                      CypherDcCancelCheck check, CypherDcAdmit admit, void *ctx);
 void cypher_dc_leave(void);
+
+CypherDcStatus cypher_dc_enforce_bg_focus(
+    uint32_t target_pid,
+    uint32_t window_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+void cypher_dc_release_bg_focus(void);
+
+CypherDcStatus cypher_dc_present_window_for_user(
+    uint32_t pid,
+    uint32_t window_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
 
 CypherDcStatus cypher_dc_mouse_click_bg(
     const CypherDcTargetWindow *target,

@@ -8,8 +8,8 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use crate::action::{
-    ActionOutcome, CancellationToken, DesktopAction, MouseButton, UNICODE_CHUNK_UTF16_UNITS,
-    chunk_utf16_for_cgevent, validate_action,
+    ActionOutcome, CancellationToken, DesktopAction, MouseButton, TextInputSegment,
+    split_text_for_cgevent, validate_action,
 };
 use crate::ax::{AxInspectOptions, UiNode, UiRefTable, UiTreeSnapshot, prune_and_cap_tree};
 use crate::backend::DesktopBackend;
@@ -19,7 +19,7 @@ use crate::policy::AccessPolicy;
 use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
-use crate::system::{self, Driver, Environment, Event, SystemInput, SystemResult};
+use crate::system::{self, ActivateOutcome, Driver, Environment, Event, SystemInput, SystemResult};
 use crate::types::{
     AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FRAME_SIGNATURE_LEN, FocusMode,
     FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, ResolvedAppInfo,
@@ -62,8 +62,8 @@ impl From<&DesktopTarget> for CypherDcTargetWindow {
             origin_y: target.origin_y,
             width: target.width,
             height: target.height,
-            epoch: target.surface.map_or(0, |s| s.epoch),
-            surface: target.surface.map_or(0, |s| s.stamp),
+            epoch: target.surface.as_ref().map_or(0, |s| s.epoch),
+            surface: target.surface.as_ref().map_or(0, |s| s.stamp),
         }
     }
 }
@@ -297,10 +297,22 @@ unsafe extern "C" {
         is_jpeg: bool,
         jpeg_quality: c_float,
         include_cursor: bool,
+        include_child_windows: bool,
         exclude_pid: u32,
         blocked_bundle_ids: *const *const c_char,
         blocked_len: usize,
         result_out: *mut CypherDcScreenshotResult,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_release_bg_focus();
+
+    fn cypher_dc_present_window_for_user(
+        pid: u32,
+        window_id: u32,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
         err_out: *mut *mut c_char,
     ) -> i32;
 
@@ -465,6 +477,13 @@ pub struct NativeDesktopBackend {
 impl std::fmt::Debug for NativeDesktopBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeDesktopBackend").finish()
+    }
+}
+
+impl Drop for NativeDesktopBackend {
+    fn drop(&mut self) {
+        // Ensure synthetic background focus and WindowOrderingObserver are always torn down.
+        unsafe { cypher_dc_release_bg_focus() };
     }
 }
 
@@ -758,6 +777,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 is_jpeg,
                 quality,
                 request.include_cursor,
+                request.include_child_windows,
                 policy.exclude_pid(),
                 blocked.as_ptr(),
                 blocked.len(),
@@ -905,6 +925,7 @@ impl DesktopBackend for NativeDesktopBackend {
         let mut end_hit_test = None;
         let mut delivery_route = None;
         let mut requires_observation = false;
+        let mut focus_confirmed = None;
 
         match action {
             DesktopAction::AxPress { ref_id } => {
@@ -1044,6 +1065,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
                 }
                 delivery_route = Some(map_route(route_c));
+                focus_confirmed = Some(editor_focus);
                 requires_observation = t.focus_mode == FocusMode::Background && !editor_focus;
             }
             DesktopAction::MoveMouse { x, y } => {
@@ -1137,8 +1159,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 let c_target = CypherDcTargetWindow::from(t);
                 let blocked = BlockedCList::from_policy(policy);
 
-                let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
-                for chunk in chunks {
+                for segment in split_text_for_cgevent(text) {
                     if cancel.is_cancelled() {
                         return Err(DesktopError::Aborted {
                             completed_actions: 0,
@@ -1148,16 +1169,40 @@ impl DesktopBackend for NativeDesktopBackend {
                         });
                     }
                     let mut err_ptr: *mut c_char = ptr::null_mut();
-                    let status = unsafe {
-                        cypher_dc_type_utf16_chunk_bg(
-                            &c_target,
-                            chunk.as_ptr(),
-                            chunk.len(),
-                            policy.exclude_pid(),
-                            blocked.as_ptr(),
-                            blocked.len(),
-                            &mut err_ptr,
-                        )
+                    let status = match segment {
+                        TextInputSegment::Unicode(chunk) => unsafe {
+                            cypher_dc_type_utf16_chunk_bg(
+                                &c_target,
+                                chunk.as_ptr(),
+                                chunk.len(),
+                                policy.exclude_pid(),
+                                blocked.as_ptr(),
+                                blocked.len(),
+                                &mut err_ptr,
+                            )
+                        },
+                        TextInputSegment::Return => unsafe {
+                            cypher_dc_press_hotkey_bg(
+                                &c_target,
+                                0x24,
+                                0,
+                                policy.exclude_pid(),
+                                blocked.as_ptr(),
+                                blocked.len(),
+                                &mut err_ptr,
+                            )
+                        },
+                        TextInputSegment::Tab => unsafe {
+                            cypher_dc_press_hotkey_bg(
+                                &c_target,
+                                0x30,
+                                0,
+                                policy.exclude_pid(),
+                                blocked.as_ptr(),
+                                blocked.len(),
+                                &mut err_ptr,
+                            )
+                        },
                     };
                     map_status(status, err_ptr, None)?;
                 }
@@ -1205,6 +1250,7 @@ impl DesktopBackend for NativeDesktopBackend {
             hit_test,
             end_hit_test,
             requires_observation,
+            focus_confirmed,
             delivery_route: delivery_route.map(|route| {
                 if t.focus_mode == FocusMode::Foreground && route != DeliveryRoute::BackgroundAx {
                     DeliveryRoute::Foreground
@@ -1213,6 +1259,11 @@ impl DesktopBackend for NativeDesktopBackend {
                 }
             }),
         })
+    }
+
+    fn release_background_focus(&self) -> DesktopResult<()> {
+        unsafe { cypher_dc_release_bg_focus() };
+        Ok(())
     }
 
     fn spi_capabilities(&self) -> DesktopResult<SpiCapabilities> {
@@ -1540,6 +1591,28 @@ impl DesktopBackend for NativeDesktopBackend {
         )?;
         Ok(outcome)
     }
+
+    fn present_window_for_user(
+        &self,
+        pid: u32,
+        window_id: Option<u32>,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<()> {
+        policy.check_target(pid, None)?;
+        let blocked = BlockedCList::from_policy(policy);
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe {
+            cypher_dc_present_window_for_user(
+                pid,
+                window_id.unwrap_or(0),
+                policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                &mut err_ptr,
+            )
+        };
+        map_status(status, err_ptr, None)
+    }
 }
 
 struct EscCallbackContext {
@@ -1554,6 +1627,7 @@ extern "C" fn esc_callback_trampoline(ctx: *mut c_void) {
     // SAFETY: `ctx` remains valid until after `cypher_dc_esc_monitor_stop` joins this thread.
     let context = unsafe { &*(ctx as *const EscCallbackContext) };
     context.cancel.cancel("physical Esc pressed");
+    unsafe { cypher_dc_release_bg_focus() };
     (context.on_escape)();
 }
 
@@ -1628,6 +1702,8 @@ struct RawSystemEvent {
     y: f64,
     dx: i32,
     dy: i32,
+    button: u32,
+    click_state: u32,
     code: u16,
     flags: u64,
     text: *const u16,
@@ -1642,6 +1718,8 @@ impl From<Event<'_>> for RawSystemEvent {
             y: e.point.y,
             dx: e.delta.0,
             dy: e.delta.1,
+            button: button_to_c(e.button) as u32,
+            click_state: e.click_state,
             code: e.code,
             flags: e.flags,
             text: e.text.as_ptr(),
@@ -1667,7 +1745,7 @@ unsafe extern "C" {
         env: Environment,
         check: extern "C" fn(*const c_void) -> bool,
         ctx: *const c_void,
-    ) -> bool;
+    ) -> i32;
     fn cypher_dc_system_submit(
         env: Environment,
         e: RawSystemEvent,
@@ -1701,7 +1779,8 @@ extern "C" fn still_authorized(ctx: *const c_void) -> bool {
 impl Driver for NativeDesktopBackend {
     fn check_point(&self, input: &SystemInput<'_>, point: Point) -> bool {
         let win = input.window;
-        let mode = if input.frame.environment.front == win.pid {
+        let is_front = self.frontmost_pid().ok().flatten() == Some(win.pid);
+        let mode = if is_front {
             FocusMode::Foreground
         } else {
             FocusMode::Background
@@ -1732,21 +1811,27 @@ impl Driver for NativeDesktopBackend {
         unsafe { cypher_dc_system_idle() }
     }
 
-    fn activate(&self, input: &SystemInput<'_>) -> bool {
+    fn activate(&self, input: &SystemInput<'_>, env: Environment) -> ActivateOutcome {
         let target = DesktopTarget::from_window(input.window, FocusMode::Background);
         let Ok(_scope) = OperationScope::enter(input.cancel, Some(&target), None) else {
-            return false;
+            return ActivateOutcome::Failed;
         };
-        unsafe {
-            cypher_dc_system_activate(
-                input.frame.environment,
-                still_authorized,
-                ptr::from_ref(input).cast(),
-            )
+        match unsafe {
+            cypher_dc_system_activate(env, still_authorized, ptr::from_ref(input).cast())
+        } {
+            1 => ActivateOutcome::ReadyUnchanged,
+            2 => ActivateOutcome::ReadyGeometryChanged,
+            _ => ActivateOutcome::Failed,
         }
     }
 
-    fn submit(&self, input: &SystemInput<'_>, event: Event<'_>, cleanup: bool) -> bool {
+    fn submit(
+        &self,
+        input: &SystemInput<'_>,
+        env: Environment,
+        event: Event<'_>,
+        cleanup: bool,
+    ) -> bool {
         let target = DesktopTarget::from_window(input.window, FocusMode::Foreground);
         // A cancelled scope cannot perform AX checks. An up-only cleanup may
         // still validate the last point, never start another gesture.
@@ -1761,7 +1846,7 @@ impl Driver for NativeDesktopBackend {
         unsafe {
             cypher_dc_set_hit_check(verify_foreground_hit, ptr::from_ref(input.policy).cast());
             cypher_dc_system_submit(
-                input.frame.environment,
+                env,
                 event.into(),
                 input.window.display_id,
                 input.window.backing_scale,
@@ -2220,5 +2305,175 @@ mod tests {
             ok,
             "self-PID background helpers must bypass AXUIElement off the main thread"
         );
+    }
+
+    #[test]
+    fn native_decision_classifier_and_prompt_summary_contracts() {
+        use crate::{DecisionPrompt, UserDecision};
+
+        unsafe extern "C" {
+            fn cypher_dc_test_classify_decision(
+                texts: *const *const c_char,
+                texts_len: usize,
+                buttons: *const *const c_char,
+                buttons_len: usize,
+                has_secure_field: bool,
+                is_system_dialog: bool,
+                json_out: *mut *mut c_char,
+                err_out: *mut *mut c_char,
+            ) -> i32;
+        }
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawDecision {
+            decision: Option<UserDecision>,
+            decision_prompt: Option<DecisionPrompt>,
+        }
+
+        let classify = |texts: &[&str], buttons: &[&str], secure: bool, sys: bool| -> RawDecision {
+            let c_texts: Vec<CString> = texts.iter().map(|s| CString::new(*s).unwrap()).collect();
+            let c_buttons: Vec<CString> =
+                buttons.iter().map(|s| CString::new(*s).unwrap()).collect();
+            let t_ptrs: Vec<*const c_char> = c_texts.iter().map(|s| s.as_ptr()).collect();
+            let b_ptrs: Vec<*const c_char> = c_buttons.iter().map(|s| s.as_ptr()).collect();
+            let mut json_ptr: *mut c_char = ptr::null_mut();
+            let mut err_ptr: *mut c_char = ptr::null_mut();
+            let status = unsafe {
+                cypher_dc_test_classify_decision(
+                    t_ptrs.as_ptr(),
+                    t_ptrs.len(),
+                    b_ptrs.as_ptr(),
+                    b_ptrs.len(),
+                    secure,
+                    sys,
+                    &mut json_ptr,
+                    &mut err_ptr,
+                )
+            };
+            map_status(status, err_ptr, None).expect("cypher_dc_test_classify_decision");
+            let raw = take_c_string(json_ptr).expect("non-empty JSON");
+            serde_json::from_str(&raw).expect("valid RawDecision JSON")
+        };
+
+        // 1. Apple Maps Notifications sheet -> Notifications + redacted summary with buttons
+        let notif = classify(
+            &[
+                "Notifications",
+                "\"Maps\" would like to send you notifications.",
+            ],
+            &["Not Now", "Enable Notifications"],
+            false,
+            false,
+        );
+        assert_eq!(notif.decision, Some(UserDecision::Notifications));
+        let p = notif.decision_prompt.expect("prompt summary");
+        assert_eq!(p.title.as_deref(), Some("Notifications"));
+        assert_eq!(p.buttons, vec!["Not Now", "Enable Notifications"]);
+        assert_eq!(p.summary, "Notifications (Not Now / Enable Notifications)");
+
+        // 2. Location permission sheet
+        let loc = classify(
+            &["Allow \"Maps\" to use your current location?"],
+            &["Don't Allow", "Allow While Using App"],
+            false,
+            false,
+        );
+        assert_eq!(loc.decision, Some(UserDecision::Location));
+        assert!(
+            loc.decision_prompt
+                .as_ref()
+                .unwrap()
+                .summary
+                .contains("Allow While Using App")
+        );
+
+        // 3. Camera / Microphone / Screen Recording / Bluetooth / Local Network / Keychain
+        for (title, btns) in [
+            (
+                "\"Zoom\" would like to access the camera.",
+                &["Don't Allow", "OK"][..],
+            ),
+            (
+                "Allow access to the Microphone",
+                &["Don't Allow", "Allow"][..],
+            ),
+            (
+                "Grant Screen Recording permission in System Settings",
+                &["Deny", "Open System Settings"][..],
+            ),
+            (
+                "\"App\" would like to find devices on local networks.",
+                &["Don't Allow", "Allow"][..],
+            ),
+            (
+                "Allow Bluetooth access for nearby devices",
+                &["Don't Allow", "Allow"][..],
+            ),
+            (
+                "\"App\" wants to use your confidential information stored in your keychain.",
+                &["Deny", "Allow"][..],
+            ),
+        ] {
+            let res = classify(&[title], btns, false, false);
+            assert_eq!(
+                res.decision,
+                Some(UserDecision::Sensitive),
+                "expected Sensitive for {title}"
+            );
+            assert!(res.decision_prompt.is_some());
+        }
+
+        // 4. AXSecureTextField inside System Settings / unlock sheet -> Sensitive
+        let auth = classify(
+            &["System Settings is trying to unlock Privacy & Security."],
+            &["Cancel", "Unlock"],
+            true,
+            false,
+        );
+        assert_eq!(auth.decision, Some(UserDecision::Sensitive));
+        assert_eq!(
+            auth.decision_prompt.as_ref().unwrap().buttons,
+            vec!["Cancel", "Unlock"]
+        );
+
+        // 5. Ordinary dialogs/sheets/overlays must NEVER false-positive or return Uncertain
+        for (texts, btns) in [
+            (
+                &["Save Document", "Choose save location"][..],
+                &["Don't Save", "Cancel", "Save"][..],
+            ),
+            (&["Find & Replace"][..], &["Previous", "Next", "Done"][..]),
+            (&["Search location"][..], &["Clear", "Search"][..]),
+            (
+                &["Editor Preferences", "Allow line wrapping"][..],
+                &["Cancel", "Apply"][..],
+            ),
+            (&["Confirm quantity"][..], &["Cancel", "OK"][..]),
+            (&[][..], &[][..]), // Unnamed non-modal overlay -> NEVER Uncertain!
+        ] {
+            let res = classify(texts, btns, false, false);
+            assert_eq!(
+                res.decision, None,
+                "ordinary UI ({texts:?}, {btns:?}) must not trigger a decision pause"
+            );
+            assert_eq!(res.decision_prompt, None);
+        }
+    }
+
+    #[test]
+    fn native_present_window_for_user_enforces_self_pid_and_invalid_pid_guards() {
+        let backend = NativeDesktopBackend::new();
+        let self_pid = std::process::id();
+        let policy = AccessPolicy::with_exclude_pid(self_pid);
+
+        assert_eq!(
+            backend.present_window_for_user(self_pid, Some(1), &policy),
+            Err(DesktopError::SelfBlocked { pid: self_pid })
+        );
+        assert!(matches!(
+            backend.present_window_for_user(0, None, &policy),
+            Err(DesktopError::InvalidArgument { .. })
+        ));
     }
 }

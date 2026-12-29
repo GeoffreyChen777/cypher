@@ -80,10 +80,18 @@ pub struct ScreenshotRequest {
     pub format: ImageFormat,
     #[serde(default)]
     pub include_cursor: bool,
+    /// When capturing a single window, include same-process non-sensitive attached child
+    /// windows (sheets, dialogs, popovers) so the model can see overlays on the bound window.
+    #[serde(default = "default_include_child_windows")]
+    pub include_child_windows: bool,
 }
 
 const fn default_max_dimension() -> u32 {
     MAX_SCREENSHOT_DIMENSION
+}
+
+const fn default_include_child_windows() -> bool {
+    true
 }
 
 impl ScreenshotRequest {
@@ -94,6 +102,7 @@ impl ScreenshotRequest {
             max_dimension: MAX_SCREENSHOT_DIMENSION,
             format: ImageFormat::Png,
             include_cursor: false,
+            include_child_windows: true,
         }
     }
 
@@ -104,6 +113,7 @@ impl ScreenshotRequest {
             max_dimension: MAX_SCREENSHOT_DIMENSION,
             format: ImageFormat::Png,
             include_cursor: false,
+            include_child_windows: true,
         }
     }
 
@@ -124,6 +134,11 @@ impl ScreenshotRequest {
 
     pub fn with_cursor(mut self, include_cursor: bool) -> Self {
         self.include_cursor = include_cursor;
+        self
+    }
+
+    pub fn with_include_child_windows(mut self, include_child_windows: bool) -> Self {
+        self.include_child_windows = include_child_windows;
         self
     }
 

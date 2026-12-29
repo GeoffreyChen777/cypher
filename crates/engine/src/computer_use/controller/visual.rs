@@ -84,7 +84,7 @@ impl DesktopController {
                 e.activity == activity
                     && e.front == selected.pid
                     && e.focused_window == selected.window_id
-                    && Some(e.process) == selected.surface.map(|s| s.epoch)
+                    && Some(e.process) == selected.surface.as_ref().map(|s| s.epoch)
             })
         {
             active.system_target = Some((selected.clone(), activity));
@@ -306,7 +306,10 @@ impl DesktopController {
                 frame: &frame,
                 authorized: &authorized,
             });
-            if matches!(result, Ok(SystemResult::Reobserve) | Err(_)) {
+            if matches!(
+                result,
+                Ok(SystemResult::Reobserve | SystemResult::UserActive) | Err(_)
+            ) {
                 input_attempted.store(false, std::sync::atomic::Ordering::Release);
             }
             result
@@ -325,6 +328,12 @@ impl DesktopController {
                 })?;
             s.system_target = Some((win.clone(), activity));
             match result {
+                Ok(Ok(SystemResult::UserActive)) => {
+                    s.awaiting_observation = None;
+                    return Err(DesktopToolError::ToolFailed(
+                        "[system.user-active] User is currently using mouse or keyboard. Pause briefly and retry without re-requesting approval.".into(),
+                    ));
+                }
                 Ok(Ok(outcome)) if outcome != SystemResult::Interrupted => outcome,
                 Ok(Err(_)) => {
                     s.yielded = true;

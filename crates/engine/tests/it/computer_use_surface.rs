@@ -257,6 +257,7 @@ fn windows(child: bool, decision: Option<UserDecision>) -> Vec<WindowInfo> {
         stamp: if child { 12 } else { 11 },
         root_stamp: 7,
         decision,
+        decision_prompt: None,
     });
     if child {
         let mut sheet = host.clone();
