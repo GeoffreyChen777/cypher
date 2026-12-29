@@ -194,7 +194,8 @@ pub(crate) fn run_tools(host: &RunHostContext) -> Option<Vec<String>> {
 }
 
 /// Every env var a [`RunProfile`] sets; each spawn clears them all first.
-const PROFILE_ENV: [&str; 13] = [
+const PROFILE_ENV: [&str; 14] = [
+    "CYPHER_DESKTOP_GRANT",
     ENV_ACCESS,
     ENV_CYPHER_MEMORY,
     ENV_CYPHER_DESKTOP_CONTROL,
@@ -231,6 +232,11 @@ fn profile_launch(
     let mut env = Vec::new();
     if memory {
         env.push((ENV_CYPHER_MEMORY, "1".to_string()));
+    }
+    if host.desktop_control_enabled()
+        && let Some(grant) = &host.desktop_grant
+    {
+        env.push(("CYPHER_DESKTOP_GRANT", grant.expose_to_driver().to_owned()));
     }
     match host.effective_desktop_mode() {
         crate::DesktopControlMode::Off => {}

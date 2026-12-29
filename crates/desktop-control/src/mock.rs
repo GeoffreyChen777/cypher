@@ -751,13 +751,14 @@ impl DesktopBackend for MockDesktopBackend {
                 if let Some(t) = bg_target {
                     policy.check_target(t.pid, t.bundle_id.as_deref())?;
                     hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
-                    delivery_route = Some(
-                        if crate::policy::is_chromium_family_bundle_id(t.bundle_id.as_deref()) {
-                            DeliveryRoute::GuardedForegroundFallback
-                        } else {
-                            DeliveryRoute::BackgroundPid
-                        },
-                    );
+                    if crate::policy::is_chromium_family_bundle_id(t.bundle_id.as_deref()) {
+                        return Err(DesktopError::InvalidArgument {
+                            detail:
+                                "Background first-mouse unreliable; use AX or explicit foreground"
+                                    .into(),
+                        });
+                    }
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
                 } else {
                     let hit = self.hit_test(*x, *y, policy)?;
                     enforce_hit_allowed(&hit)?;

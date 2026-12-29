@@ -25,6 +25,19 @@ pub trait DesktopBackend: Send + Sync {
     /// List visible windows in front-to-back Z-order, excluding self PID and blocked apps.
     fn list_windows(&self, policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>>;
 
+    /// Metadata only. A missing window is never permission to try a capture.
+    fn resolve_window(&self, id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+        let win = self
+            .list_windows(policy)?
+            .into_iter()
+            .find(|w| w.window_id == id)
+            .ok_or_else(|| crate::DesktopError::InvalidArgument {
+                detail: "Window not found or blocked; list windows again".into(),
+            })?;
+        policy.check_window(&win)?;
+        Ok(win)
+    }
+
     /// Focus and raise a window, rejecting self PID and blocked apps.
     fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo>;
 
@@ -70,7 +83,11 @@ pub trait DesktopBackend: Send + Sync {
         policy: &AccessPolicy,
         cancel: &CancellationToken,
     ) -> DesktopResult<ActionOutcome> {
-        let _ = target;
+        if target.is_some() {
+            return Err(crate::DesktopError::InvalidArgument {
+                detail: "Backend cannot guarantee targeted delivery".into(),
+            });
+        }
         self.perform_action(action, policy, cancel)
     }
 

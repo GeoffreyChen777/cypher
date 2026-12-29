@@ -207,9 +207,22 @@ async fn call_desktop_tool(
                 "tool": tool,
                 "args": args,
                 "toolCallId": format!("call-{tool}"),
+                "desktopGrant": support::desktop_grant(chat_id),
             }),
         )
         .await
+}
+
+async fn bind_window(agent: &RpcClient, chat: &str, window: u32) {
+    let reply = call_desktop_tool(
+        agent,
+        chat,
+        "desktop_windows",
+        json!({"action":"focus","windowId":window}),
+    )
+    .await
+    .unwrap();
+    assert!(!reply.is_error, "{reply:?}");
 }
 
 /// Start a controllable live turn for `chat_id` and return the feed sender used to end it.
@@ -252,7 +265,8 @@ async fn start_live_turn(
         .unwrap();
     wait_for(
         || {
-            core.sessions.has_run(chat_id)
+            support::desktop_grant(chat_id).is_some()
+                && core.sessions.has_run(chat_id)
                 && core
                     .sessions
                     .watch_sessions()
@@ -1099,7 +1113,7 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
     )
     .await
     .unwrap();
-    assert!(self_click.is_error && self_click.text.contains("current Cypher process"));
+    assert!(self_click.is_error && self_click.text.contains("outside bound window"));
 
     let blocked_click = call_desktop_tool(
         &agent,
@@ -1109,7 +1123,7 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
     )
     .await
     .unwrap();
-    assert!(blocked_click.is_error && blocked_click.text.contains("sensitive-app blocklist"));
+    assert!(blocked_click.is_error && blocked_click.text.contains("outside bound window"));
     assert!(mock.recorded_actions().is_empty());
 
     approver.abort();
@@ -1488,8 +1502,8 @@ async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
     .unwrap();
     assert!(old_gen_err.is_error && old_gen_err.text.contains("stale"));
 
-    // 3c. Clicking a different window (Notes at screen 800, 500) with screenshotAfter=false
-    //     invalidates Safari's refs & screenshot space cleanly.
+    // Off-window clicks cannot switch targets or corrupt the existing observation.
+    let before = mock.recorded_actions();
     let click_notes = call_desktop_tool(
         &agent,
         "chat-shot",
@@ -1502,8 +1516,10 @@ async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
     )
     .await
     .unwrap();
-    assert!(!click_notes.is_error, "{click_notes:?}");
-    assert!(click_notes.images.is_empty());
+    assert!(click_notes.is_error && click_notes.text.contains("outside bound window"));
+    assert_eq!(mock.recorded_actions(), before);
+    assert!(core.desktop.active_coordinate_space("chat-shot").is_some());
+    bind_window(&agent, "chat-shot", WIN_NOTES).await;
     assert!(core.desktop.active_coordinate_space("chat-shot").is_none());
 
     // Re-inspect and re-screenshot Safari before testing focus-based invalidation in step 4.
@@ -1759,7 +1775,11 @@ async fn display_screenshot_requires_per_session_display_approval() {
             "msg-disp",
         ))
         .unwrap();
-    wait_for(|| core.sessions.has_run("chat-disp"), "chat-disp live").await;
+    wait_for(
+        || support::desktop_grant("chat-disp").is_some(),
+        "chat-disp harness started",
+    )
+    .await;
 
     let (_replay, mut sub) = core.sessions.subscribe("chat-disp", 0).unwrap();
     let agent_c = Arc::clone(&agent);
@@ -1951,7 +1971,8 @@ async fn keyboard_actions_blocked_when_self_or_blocked_app_is_frontmost_and_esc_
     )
     .await
     .unwrap();
-    assert!(ro_idle.is_error && ro_idle.text.contains("read-only"));
+    assert!(ro_idle.is_error && ro_idle.text.contains("live"));
+    assert!(core.desktop.active_lock_holder().is_none());
 
     start_live_turn(
         &core,
@@ -1961,6 +1982,38 @@ async fn keyboard_actions_blocked_when_self_or_blocked_app_is_frontmost_and_esc_
     )
     .await;
 
+    // Now test keyboard type_text / hotkey blocked when self-PID or 1Password is frontmost!
+    let mut self_focused = sample_windows();
+    for w in &mut self_focused {
+        w.is_focused = w.window_id == WIN_SELF;
+    }
+    mock.set_windows(self_focused);
+    let self_type = call_desktop_tool(
+        &agent,
+        "chat-kbd",
+        "desktop_act",
+        json!({ "focusMode":"foreground", "actions": [{ "type": "type_text", "text": "hello" }] }),
+    )
+    .await
+    .unwrap();
+    assert!(self_type.is_error && self_type.text.contains("current Cypher process"));
+
+    let mut onepass_focused = sample_windows();
+    for w in &mut onepass_focused {
+        w.is_focused = w.window_id == WIN_ONEPASS;
+    }
+    mock.set_windows(onepass_focused);
+    let blocked_hotkey = call_desktop_tool(
+        &agent,
+        "chat-kbd",
+        "desktop_act",
+        json!({ "focusMode":"foreground", "actions": [{ "type": "hotkey", "spec": "cmd+v" }] }),
+    )
+    .await
+    .unwrap();
+    assert!(blocked_hotkey.is_error && blocked_hotkey.text.contains("sensitive-app blocklist"));
+    assert!(mock.recorded_actions().is_empty());
+    mock.set_windows(sample_windows());
     // Acquire lock via windows list so Esc monitor is armed, then trigger a pending approval for Notes
     // and abort it via physical Esc (must resolve InputResolved and fail cleanly).
     let list = call_desktop_tool(&agent, "chat-kbd", "desktop_windows", json!({}))
@@ -2054,38 +2107,6 @@ async fn keyboard_actions_blocked_when_self_or_blocked_app_is_frontmost_and_esc_
         "Esc interrupts active turn after cancelling approval",
     )
     .await;
-
-    // Now test keyboard type_text / hotkey blocked when self-PID or 1Password is frontmost!
-    let mut self_focused = sample_windows();
-    for w in &mut self_focused {
-        w.is_focused = w.window_id == WIN_SELF;
-    }
-    mock.set_windows(self_focused);
-    let self_type = call_desktop_tool(
-        &agent,
-        "chat-kbd",
-        "desktop_act",
-        json!({ "actions": [{ "type": "type_text", "text": "hello" }] }),
-    )
-    .await
-    .unwrap();
-    assert!(self_type.is_error && self_type.text.contains("current Cypher process"));
-
-    let mut onepass_focused = sample_windows();
-    for w in &mut onepass_focused {
-        w.is_focused = w.window_id == WIN_ONEPASS;
-    }
-    mock.set_windows(onepass_focused);
-    let blocked_hotkey = call_desktop_tool(
-        &agent,
-        "chat-kbd",
-        "desktop_act",
-        json!({ "actions": [{ "type": "hotkey", "spec": "cmd+v" }] }),
-    )
-    .await
-    .unwrap();
-    assert!(blocked_hotkey.is_error && blocked_hotkey.text.contains("sensitive-app blocklist"));
-    assert!(mock.recorded_actions().is_empty());
 
     core.shutdown().await;
 }
@@ -2859,6 +2880,7 @@ async fn desktop_act_auto_screenshot_after_on_off_jpeg_updates_last_screenshot_a
     .await;
     let approver = spawn_auto_approver(Arc::clone(&core), "chat-post", COMPUTER_USE_APPROVE_OPTION);
 
+    bind_window(&agent, "chat-post", WIN_SAFARI).await;
     // 1. Default screenshotAfter=true on mutating click returns inline compact JPEG, saves to scratch,
     //    and populates last_screenshot coordinate space for the clicked window (Safari).
     let act1 = call_desktop_tool(
@@ -2914,8 +2936,7 @@ async fn desktop_act_auto_screenshot_after_on_off_jpeg_updates_last_screenshot_a
     let body_off: Value = serde_json::from_str(&act_off.text).unwrap();
     assert!(body_off.get("screenshot").is_none());
 
-    // 3. Clicking a different window (Notes in explicit screen coords) with default screenshotAfter=true
-    //    invalidates Safari and captures Notes, updating last_screenshot to Notes!
+    bind_window(&agent, "chat-post", WIN_NOTES).await;
     let act_notes = call_desktop_tool(
         &agent,
         "chat-post",
@@ -3064,6 +3085,7 @@ async fn desktop_act_default_coordinate_space_uses_image_when_screenshot_active_
             .contains("no active screenshot coordinate space")
     );
 
+    bind_window(&agent, "chat-coords", WIN_SAFARI).await;
     let before_shot = call_desktop_tool(
         &agent,
         "chat-coords",
@@ -3323,6 +3345,7 @@ async fn desktop_act_forgiving_action_aliases_single_action_and_hotkey_variants(
     let approver =
         spawn_auto_approver(Arc::clone(&core), "chat-alias", COMPUTER_USE_APPROVE_OPTION);
 
+    bind_window(&agent, "chat-alias", WIN_SAFARI).await;
     // 1. Batch using forgiving aliases: `type` (alias for `type_text`), `key` string, `keys` array,
     //    `key` + `modifiers`, `ms` (alias for `durationMs`), and `scroll` omitting `deltaX`.
     let batch = call_desktop_tool(
@@ -3446,17 +3469,23 @@ async fn overlay_and_persistent_scstream_lifecycle_on_lock_release_esc_and_fallb
     .await;
     let approver = spawn_auto_approver(Arc::clone(&core), "chat-life", COMPUTER_USE_APPROVE_OPTION);
 
-    // 1. Acquiring lock starts HUD + persistent SCStream; pointer/AX actions render virtual cursor overlay.
+    // HUD on lock, stream only after explicit display approval.
     assert!(!mock.is_capture_stream_active());
     let list = call_desktop_tool(&agent, "chat-life", "desktop_windows", json!({}))
         .await
         .unwrap();
     assert!(!list.is_error);
     assert!(mock.current_hud().is_some());
+    assert!(!mock.is_capture_stream_active());
+    bind_window(&agent, "chat-life", WIN_SAFARI).await;
+    assert!(!mock.is_capture_stream_active());
     assert!(
-        mock.is_capture_stream_active(),
-        "SCStream should start when lock is acquired"
+        !call_desktop_tool(&agent, "chat-life", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+            .is_error
     );
+    assert!(mock.is_capture_stream_active());
 
     let act = call_desktop_tool(
         &agent,
@@ -3464,6 +3493,7 @@ async fn overlay_and_persistent_scstream_lifecycle_on_lock_release_esc_and_fallb
         "desktop_act",
         json!({
             "screenshotAfter": false,
+        "focusMode":"foreground","coordinateSpace":"screen",
             "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
         }),
     )
@@ -3476,26 +3506,15 @@ async fn overlay_and_persistent_scstream_lifecycle_on_lock_release_esc_and_fallb
         Some(OverlayEffect::Click { .. })
     ));
 
-    // 2. Physical Esc immediately tears down SCStream, hides virtual cursor overlay, and hides HUD.
-    assert!(mock.trigger_escape());
-    assert!(core.desktop.active_lock_holder().is_none());
+    // Stop and verify a newly authorized display can still use one-shot fallback.
+    client.stop_desktop_control(None).await.unwrap();
     assert!(!mock.is_capture_stream_active());
-    assert!(!mock.is_overlay_visible());
-    assert!(mock.current_hud().is_none());
-
-    // 3. Fallback safety: if SCStream fails to start on lock acquire, display/window screenshots
-    //    still succeed cleanly via one-shot SCScreenshotManager fallback.
     mock.set_stream_start_error(Some(DesktopError::Platform {
         detail: "SCStream start failed".into(),
     }));
-    let shot = call_desktop_tool(
-        &agent,
-        "chat-life",
-        "desktop_screenshot",
-        json!({ "windowId": WIN_SAFARI }),
-    )
-    .await
-    .unwrap();
+    let shot = call_desktop_tool(&agent, "chat-life", "desktop_screenshot", json!({}))
+        .await
+        .unwrap();
     assert!(!shot.is_error, "fallback capture must succeed: {shot:?}");
     assert!(!mock.is_capture_stream_active());
     assert_eq!(shot.images.len(), 1);
@@ -3504,6 +3523,19 @@ async fn overlay_and_persistent_scstream_lifecycle_on_lock_release_esc_and_fallb
     client.stop_desktop_control(None).await.unwrap();
     assert!(mock.current_hud().is_none());
     assert!(!mock.is_overlay_visible());
+    mock.set_stream_start_error(None);
+    assert!(
+        !call_desktop_tool(&agent, "chat-life", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+            .is_error
+    );
+    assert!(mock.is_capture_stream_active());
+    assert!(mock.trigger_escape());
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(!mock.is_capture_stream_active());
+    assert!(!mock.is_overlay_visible());
+    assert!(mock.current_hud().is_none());
 
     approver.abort();
     core.shutdown().await;
@@ -3552,6 +3584,13 @@ async fn smart_settle_early_settle_ongoing_animation_timeout_skip_esc_and_fallba
     let approver =
         spawn_auto_approver(Arc::clone(&core), "chat-smart", COMPUTER_USE_APPROVE_OPTION);
 
+    assert!(
+        !call_desktop_tool(&agent, "chat-smart", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+            .is_error
+    );
+    bind_window(&agent, "chat-smart", WIN_SAFARI).await;
     // 1. Early settle: baseline frame (luma 40) -> immediate change (luma 190) -> stable.
     //    Should finish well under the 1200ms default max with `smart_settled`.
     mock.clear_frame_signatures();
@@ -3674,6 +3713,46 @@ async fn smart_settle_early_settle_ongoing_animation_timeout_skip_esc_and_fallba
         assert_eq!(skipped_json["timing"]["settleMs"], 0);
     }
 
+    client.stop_desktop_control(None).await.unwrap();
+    // 7. Fallback sleep when SCStream is unavailable (stream fails to start).
+    mock.clear_frame_signatures();
+    mock.set_stream_start_error(Some(DesktopError::Unsupported {
+        reason: "no stream".into(),
+    }));
+    assert!(
+        !call_desktop_tool(&agent, "chat-smart", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+            .is_error
+    );
+    bind_window(&agent, "chat-smart", WIN_SAFARI).await;
+    let fallback = call_desktop_tool(
+        &agent,
+        "chat-smart",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 250.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!fallback.is_error, "{fallback:?}");
+    let fb_json: Value = serde_json::from_str(&fallback.text).unwrap();
+    assert_eq!(fb_json["timing"]["settleMode"], "fallback_sleep");
+    let fb_ms = fb_json["timing"]["settleMs"].as_u64().unwrap();
+    assert!(
+        (160..900).contains(&fb_ms),
+        "fallback_sleep should sleep ~200ms by default, got {fb_ms}ms"
+    );
+    mock.set_stream_start_error(None);
+    assert!(
+        !call_desktop_tool(&agent, "chat-smart", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+            .is_error
+    );
+    bind_window(&agent, "chat-smart", WIN_SAFARI).await;
     // 6. Physical Esc cancels Smart Settle immediately during active polling.
     mock.clear_frame_signatures();
     mock.set_frame_signature(Some(FrameSignature::uniform(200, 80).with_display_id(1)));
@@ -3706,31 +3785,6 @@ async fn smart_settle_early_settle_ongoing_animation_timeout_skip_esc_and_fallba
     assert!(aborted.is_error, "{aborted:?}");
     assert!(aborted.text.contains("aborted"), "{aborted:?}");
     mock.set_action_hook(None);
-
-    // 7. Fallback sleep when SCStream is unavailable (stream fails to start).
-    mock.clear_frame_signatures();
-    mock.set_stream_start_error(Some(DesktopError::Unsupported {
-        reason: "no stream".into(),
-    }));
-    let fallback = call_desktop_tool(
-        &agent,
-        "chat-smart",
-        "desktop_act",
-        json!({
-            "coordinateSpace": "screen",
-            "actions": [{ "type": "click", "x": 250.0, "y": 500.0 }]
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(!fallback.is_error, "{fallback:?}");
-    let fb_json: Value = serde_json::from_str(&fallback.text).unwrap();
-    assert_eq!(fb_json["timing"]["settleMode"], "fallback_sleep");
-    let fb_ms = fb_json["timing"]["settleMs"].as_u64().unwrap();
-    assert!(
-        (160..900).contains(&fb_ms),
-        "fallback_sleep should sleep ~200ms by default, got {fb_ms}ms"
-    );
 
     approver.abort();
     core.shutdown().await;
@@ -4116,6 +4170,7 @@ async fn post_action_click_marker_pixel_verification_downscaled_drag_and_multi_p
         COMPUTER_USE_APPROVE_OPTION,
     );
 
+    bind_window(&agent, "chat-marker", WIN_SAFARI).await;
     // 1. Multi-pointer batch (click + double_click): ONLY last pointer action (350, 580) is marked!
     //    (350 - 100) * 2 = 500, (580 - 420) * 2 = 320.
     //    First click (180, 480) -> (160, 120) must stay untouched.
@@ -4210,7 +4265,7 @@ async fn post_action_click_marker_pixel_verification_downscaled_drag_and_multi_p
         .await
         .unwrap();
     assert!(!disp_shot.is_error, "{disp_shot:?}");
-    // Clear windows so display capture is selected for post-action screenshot.
+    let before = mock.recorded_actions();
     mock.set_windows(vec![]);
     let right_click = call_desktop_tool(
         &agent,
@@ -4224,8 +4279,24 @@ async fn post_action_click_marker_pixel_verification_downscaled_drag_and_multi_p
     )
     .await
     .unwrap();
-    assert!(!right_click.is_error, "{right_click:?}");
-    let raw_disp = BASE64_STANDARD.decode(&right_click.images[0].data).unwrap();
+    assert!(right_click.is_error && right_click.text.contains("binding"));
+    assert_eq!(mock.recorded_actions(), before);
+    assert!(right_click.images.is_empty());
+    let raw = BASE64_STANDARD.decode(&disp_shot.images[0].data).unwrap();
+    let raw_disp = cypher_desktop_control::annotate_screenshot_marker(
+        &raw,
+        ImageFormat::Jpeg { quality: 0.75 },
+        &core
+            .desktop
+            .active_coordinate_space("chat-marker")
+            .unwrap()
+            .coordinate_space,
+        cypher_desktop_control::ScreenshotMarker::Click {
+            point: cypher_desktop_control::Point::new(720., 450.),
+        },
+    )
+    .unwrap()
+    .unwrap();
     let img_disp = image::load_from_memory(&raw_disp).unwrap().to_rgba8();
     assert_eq!(img_disp.dimensions(), (1_280, 800));
     let disp_center = img_disp.get_pixel(640, 400);
@@ -4239,7 +4310,7 @@ async fn post_action_click_marker_pixel_verification_downscaled_drag_and_multi_p
 }
 
 #[tokio::test]
-async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_window_or_app() {
+async fn desktop_act_rejects_desktop_dock_wrong_window_and_cross_window_drag_before_dispatch() {
     const WIN_SAFARI_2: u32 = 209;
     const WIN_DOCK: u32 = 950;
     const WIN_FINDER_DESKTOP: u32 = 951;
@@ -4353,7 +4424,8 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     assert!(ok_json.get("clickWarning").is_none());
     assert!(ok_json.get("hitMismatch").is_none());
 
-    // 2. Clicking empty desktop (no window at 50, 500) triggers landed_on_desktop warning.
+    let accepted = mock.recorded_actions();
+    assert_eq!(accepted.len(), 1);
     let desktop_click = call_desktop_tool(
         &agent,
         "chat-hit",
@@ -4366,17 +4438,11 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     )
     .await
     .unwrap();
-    let desk_json: Value = serde_json::from_str(&desktop_click.text).unwrap();
-    assert_eq!(desk_json["hitMismatch"]["reason"], "landed_on_desktop");
-    assert_eq!(desk_json["hitMismatch"]["expected"]["windowId"], WIN_SAFARI);
     assert!(
-        desk_json["clickWarning"]
-            .as_str()
-            .unwrap()
-            .contains("Safari")
+        desktop_click.is_error && desktop_click.text.contains("outside bound window"),
+        "{desktop_click:?}"
     );
-
-    // 3. Clicking Dock (500, 860) triggers landed_on_dock and does NOT steal active_window_id.
+    assert_eq!(mock.recorded_actions(), accepted);
     let dock_click = call_desktop_tool(
         &agent,
         "chat-hit",
@@ -4389,15 +4455,11 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     )
     .await
     .unwrap();
-    let dock_json: Value = serde_json::from_str(&dock_click.text).unwrap();
-    assert_eq!(dock_json["hitMismatch"]["reason"], "landed_on_dock");
-    assert_eq!(
-        dock_json["hitMismatch"]["landed"]["bundleId"],
-        "com.apple.dock"
+    assert!(
+        dock_click.is_error && dock_click.text.contains("outside bound window"),
+        "{dock_click:?}"
     );
-    assert_eq!(dock_json["hitMismatch"]["expected"]["windowId"], WIN_SAFARI);
-
-    // 4. Clicking Finder Desktop backdrop (1300, 500) triggers landed_on_desktop.
+    assert_eq!(mock.recorded_actions(), accepted);
     let finder_desk = call_desktop_tool(
         &agent,
         "chat-hit",
@@ -4410,11 +4472,11 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     )
     .await
     .unwrap();
-    let finder_json: Value = serde_json::from_str(&finder_desk.text).unwrap();
-    assert_eq!(finder_json["hitMismatch"]["reason"], "landed_on_desktop");
-
-    // 5. Clicking a second window of the SAME app (WIN_SAFARI_2) while WIN_SAFARI is still active
-    //    (Finder Desktop did NOT steal active_window_id!) triggers different_window!
+    assert!(
+        finder_desk.is_error && finder_desk.text.contains("outside bound window"),
+        "{finder_desk:?}"
+    );
+    assert_eq!(mock.recorded_actions(), accepted);
     let same_app_other_win = call_desktop_tool(
         &agent,
         "chat-hit",
@@ -4427,19 +4489,11 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     )
     .await
     .unwrap();
-    assert!(!same_app_other_win.is_error, "{same_app_other_win:?}");
-    let diff_win_json: Value = serde_json::from_str(&same_app_other_win.text).unwrap();
-    assert_eq!(diff_win_json["hitMismatch"]["reason"], "different_window");
-    assert_eq!(
-        diff_win_json["hitMismatch"]["landed"]["windowId"],
-        WIN_SAFARI_2
+    assert!(
+        same_app_other_win.is_error && same_app_other_win.text.contains("outside bound window"),
+        "{same_app_other_win:?}"
     );
-    assert_eq!(
-        diff_win_json["hitMismatch"]["expected"]["windowId"],
-        WIN_SAFARI
-    );
-
-    // 6. Clicking Notes (WIN_NOTES) while WIN_SAFARI_2 is active triggers different_app!
+    assert_eq!(mock.recorded_actions(), accepted);
     let other_app = call_desktop_tool(
         &agent,
         "chat-hit",
@@ -4452,15 +4506,11 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     )
     .await
     .unwrap();
-    let diff_app_json: Value = serde_json::from_str(&other_app.text).unwrap();
-    assert_eq!(diff_app_json["hitMismatch"]["reason"], "different_app");
-    assert_eq!(diff_app_json["hitMismatch"]["landed"]["appName"], "Notes");
-    assert_eq!(
-        diff_app_json["hitMismatch"]["expected"]["appName"],
-        "Safari"
+    assert!(
+        other_app.is_error && other_app.text.contains("outside bound window"),
+        "{other_app:?}"
     );
-
-    // 7. Drag starting inside Notes (active) and dropping onto Dock triggers landed_on_dock via end_hit_test.
+    assert_eq!(mock.recorded_actions(), accepted);
     let drag_miss = call_desktop_tool(
         &agent,
         "chat-hit",
@@ -4470,7 +4520,7 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
             "screenshotAfter": false,
             "actions": [{
                 "type": "drag",
-                "fromX": 800.0,
+        "fromX":200.0,
                 "fromY": 500.0,
                 "toX": 500.0,
                 "toY": 860.0,
@@ -4480,9 +4530,11 @@ async fn desktop_act_hit_test_mismatch_warnings_for_desktop_dock_and_wrong_windo
     )
     .await
     .unwrap();
-    let drag_miss_json: Value = serde_json::from_str(&drag_miss.text).unwrap();
-    assert_eq!(drag_miss_json["hitMismatch"]["reason"], "landed_on_dock");
-    assert_eq!(drag_miss_json["hitMismatch"]["actionKind"], "drag");
+    assert!(
+        drag_miss.is_error && drag_miss.text.contains("outside bound window"),
+        "{drag_miss:?}"
+    );
+    assert_eq!(mock.recorded_actions(), accepted);
 
     approver.abort();
     core.shutdown().await;
@@ -5098,6 +5150,11 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         approvals_seen_task.lock().unwrap().push(q.question);
     });
 
+    wait_for(
+        || support::desktop_grant(parent_chat_id).is_some(),
+        "parent harness started",
+    )
+    .await;
     // Main session invokes `desktop_run`.
     let reply = call_desktop_tool(
         &agent,
@@ -5143,7 +5200,8 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
     assert!(!reply.is_error, "desktop_run succeeded: {reply:?}");
     let body: Value = serde_json::from_str(&reply.text).expect("structured JSON reply");
     assert_eq!(body["summary"], "Clicked Safari and typed input.");
-    assert_eq!(body["goal"], "Click Submit in Safari and report result");
+    assert!(body.get("goal").is_none());
+    assert_eq!(body["completed"], true);
     assert_eq!(body["app"], "Safari");
     assert_eq!(body["steps"], 3);
     assert_eq!(body["maxSteps"], 10);
@@ -5352,8 +5410,8 @@ async fn desktop_run_enforces_max_steps_cap_cleanly() {
     .await
     .unwrap();
     assert!(
-        !reply.is_error,
-        "hitting maxSteps returns clean summary: {reply:?}"
+        reply.is_error,
+        "hitting maxSteps cannot be a clean completion: {reply:?}"
     );
     let body: Value = serde_json::from_str(&reply.text).unwrap();
     assert_eq!(body["steps"], 2);
@@ -5660,6 +5718,7 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
         json!({
             "coordinateSpace": "screen",
             "screenshotAfter": false,
+        "focusMode":"foreground",
             "actions": [{ "type": "click", "x": 850.0, "y": 500.0 }]
         }),
     )
@@ -5687,7 +5746,7 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
     }
 
     // 2. Clicking an ACTUAL notification banner (AX reports NC_PID == overlay owner):
-    //    must NOT be skipped -> hits Notification Centre and requests approval for it.
+    // The banner is not the approved target.
     mock.set_ax_hit_pid(Some(NC_PID));
     let click_banner = call_desktop_tool(
         &agent,
@@ -5696,23 +5755,15 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
         json!({
             "coordinateSpace": "screen",
             "screenshotAfter": false,
+        "focusMode":"foreground",
             "actions": [{ "type": "click", "x": 850.0, "y": 50.0 }]
         }),
     )
     .await
     .unwrap();
-    assert!(!click_banner.is_error, "{click_banner:?}");
-    let banner_json: Value = serde_json::from_str(&click_banner.text).unwrap();
-    assert_eq!(banner_json["completed"][0]["hitTest"]["windowId"], WIN_NC);
-    {
-        let seen = approvals.lock().unwrap();
-        assert_eq!(
-            seen.len(),
-            2,
-            "real banner hit should prompt for Notification Centre: {seen:?}"
-        );
-        assert!(seen[1].contains("Notification Centre"));
-    }
+    assert!(click_banner.is_error);
+    assert_eq!(mock.recorded_actions().len(), 1);
+    assert_eq!(approvals.lock().unwrap().len(), 1);
 
     // 3. SecurityAgent elevated sheet above Notes MUST remain strictly blocked even if AX reports NOTES_PID.
     let mut with_sec = vec![WindowInfo {
@@ -5729,6 +5780,9 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
         layer: 1000,
     }];
     with_sec.extend(sample_windows());
+    for w in &mut with_sec {
+        w.is_focused = w.window_id == WIN_NOTES;
+    }
     mock.set_windows(with_sec);
     mock.set_ax_hit_pid(Some(NOTES_PID));
     let blocked = call_desktop_tool(
@@ -5738,6 +5792,7 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
         json!({
             "coordinateSpace": "screen",
             "screenshotAfter": false,
+        "focusMode":"foreground",
             "actions": [{ "type": "click", "x": 850.0, "y": 500.0 }]
         }),
     )
@@ -5753,8 +5808,7 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
 }
 
 #[tokio::test]
-async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmost_and_fails_closed_otherwise()
- {
+async fn keyboard_desktop_act_never_auto_refocuses_when_cypher_frontmost() {
     let dir = tempfile::tempdir().unwrap();
     let mock = build_mock_backend();
     let (harness, senders) = multi_chat_feed_harness(&["chat-refocus"]);
@@ -5819,14 +5873,12 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
     .await
     .unwrap();
     assert!(
-        no_target.is_error && no_target.text.contains("current Cypher process"),
+        no_target.is_error && no_target.text.contains("binding"),
         "without approved target window, keyboard act must fail closed: {no_target:?}"
     );
     assert!(mock.recorded_actions().is_empty());
 
-    // 1b. Preflight-approved focused window auto-refocus: Safari is focused with NO prior
-    //     focus_window or desktop_screenshot; when the user clicks Allow on the approval
-    //     card (bringing Cypher frontmost), keyboard desktop_act auto-refocuses Safari!
+    // Foreground approval moves focus. The original verified recipient must not receive input.
     {
         let mut wins = sample_windows();
         for w in &mut wins {
@@ -5860,22 +5912,16 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
         "desktop_act",
         json!({
             "screenshotAfter": false,
+        "focusMode":"foreground",
             "actions": [{ "type": "type_text", "text": "preflight-ok" }]
         }),
     )
     .await
     .unwrap();
     core.desktop.set_approval_bridge(None);
-    assert!(
-        !preflight_kbd.is_error,
-        "preflight-approved focused window must auto-refocus when Cypher steals focus: {preflight_kbd:?}"
-    );
-    assert_eq!(
-        mock.frontmost_pid().unwrap(),
-        Some(SAFARI_PID),
-        "auto-refocus must restore Safari frontmost after approval click"
-    );
-    assert_eq!(mock.recorded_actions().len(), 1);
+    assert!(preflight_kbd.is_error && preflight_kbd.text.contains("current Cypher process"));
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(HOST_PID));
+    assert!(mock.recorded_actions().is_empty());
 
     // 2. Capture screenshot of Notes (approves Notes and records it as active target window),
     //    then simulate Cypher staying frontmost right after clicking Allow on the approval card.
@@ -5917,9 +5963,8 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
         Some(HOST_PID),
         "background mode must not steal focus away from frontmost app"
     );
-    assert_eq!(mock.recorded_actions().len(), 3);
-
-    // 2b. Explicit foreground mode: auto-refocuses Notes and succeeds!
+    assert_eq!(mock.recorded_actions().len(), 2);
+    // Explicit foreground never implicitly focuses.
     let kbd_ok = call_desktop_tool(
         &agent,
         "chat-refocus",
@@ -5935,16 +5980,13 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
     )
     .await
     .unwrap();
-    assert!(
-        !kbd_ok.is_error,
-        "expected foreground auto-refocus to succeed: {kbd_ok:?}"
-    );
-    assert_eq!(
-        mock.frontmost_pid().unwrap(),
-        Some(NOTES_PID),
-        "foreground auto-refocus must bring Notes frontmost"
-    );
-    assert_eq!(mock.recorded_actions().len(), 5);
+    assert!(kbd_ok.is_error && kbd_ok.text.contains("current Cypher process"));
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(HOST_PID));
+    assert_eq!(mock.recorded_actions().len(), 2);
+    bind_window(&agent, "chat-refocus", WIN_NOTES).await;
+    let explicit = call_desktop_tool(&agent,"chat-refocus","desktop_act",json!({"focusMode":"foreground","screenshotAfter":false,"action":{"type":"hotkey","spec":"cmd+b"}})).await.unwrap();
+    assert!(!explicit.is_error);
+    assert_eq!(mock.recorded_actions().len(), 3);
 
     // 3. Fail-closed in foreground mode if refocus attempt cannot move focus off Cypher (`focus_fails = true`).
     focus_self(&mock, true);
@@ -5965,7 +6007,7 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
         refocus_failed.is_error && refocus_failed.text.contains("current Cypher process"),
         "failed foreground refocus must fail closed with SelfBlocked: {refocus_failed:?}"
     );
-    assert_eq!(mock.recorded_actions().len(), 5);
+    assert_eq!(mock.recorded_actions().len(), 3);
     mock.set_focus_fails(false);
 
     // 4. Fail-closed if the previously approved target window closed (no longer on screen).
@@ -5982,10 +6024,10 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
     .await
     .unwrap();
     assert!(
-        target_gone.is_error && target_gone.text.contains("current Cypher process"),
-        "closed target window must fail closed with SelfBlocked: {target_gone:?}"
+        target_gone.is_error && target_gone.text.contains("not found"),
+        "closed target must fail: {target_gone:?}"
     );
-    assert_eq!(mock.recorded_actions().len(), 5);
+    assert_eq!(mock.recorded_actions().len(), 3);
 
     approver.abort();
     core.shutdown().await;
@@ -6187,6 +6229,11 @@ async fn desktop_run_warm_subrunner_reuses_process_and_tears_down_on_config_stop
     )
     .await;
 
+    wait_for(
+        || support::desktop_grant(chat_id).is_some(),
+        "parent harness started",
+    )
+    .await;
     // 1. First desktop_run cold-spawns with default maxSteps == 25 and parks warm runner.
     let r1 = call_desktop_tool(
         &agent,
@@ -6654,7 +6701,12 @@ async fn desktop_act_trailing_wait_skips_redundant_smart_settle_initial_sleep() 
         COMPUTER_USE_APPROVE_OPTION,
     );
 
-    // Seed active window & persistent stream.
+    assert!(
+        !call_desktop_tool(&agent, "chat-wait-settle", "desktop_screenshot", json!({}))
+            .await
+            .unwrap()
+            .is_error
+    );
     let focus = call_desktop_tool(
         &agent,
         "chat-wait-settle",
@@ -6779,6 +6831,9 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
         LimitReached,
         Aborted,
         SubRunnerError,
+        NoDone,
+        EmptyError,
+        Contradictory,
     }
 
     for (label, mode) in [
@@ -6786,6 +6841,9 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
         ("limit", Mode::LimitReached),
         ("abort", Mode::Aborted),
         ("error", Mode::SubRunnerError),
+        ("closed", Mode::NoDone),
+        ("errored-without-message", Mode::EmptyError),
+        ("completed-with-error", Mode::Contradictory),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let mock = build_mock_backend();
@@ -6848,6 +6906,18 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
                     }
                     Mode::Aborted => {
                         let _ = tx.send(done_with(DoneStatus::Interrupted, Some("Aborted.")));
+                    }
+                    Mode::NoDone => {}
+                    Mode::EmptyError => {
+                        let _ = tx.send(done_with(DoneStatus::Errored, None));
+                    }
+                    Mode::Contradictory => {
+                        let _ = tx.send(AgentEvent::Done {
+                            status: DoneStatus::Completed,
+                            result: Some("not a success".into()),
+                            error: Some("failed".into()),
+                            session_id: None,
+                        });
                     }
                     Mode::SubRunnerError => {
                         let _ = tx.send(AgentEvent::Done {
@@ -6939,7 +7009,14 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
                     "clean completion must omit inline parent image"
                 );
             }
-            Mode::LimitReached | Mode::Aborted | Mode::SubRunnerError => {
+            Mode::LimitReached
+            | Mode::Aborted
+            | Mode::SubRunnerError
+            | Mode::EmptyError
+            | Mode::NoDone
+            | Mode::Contradictory => {
+                assert!(reply.is_error);
+                assert_eq!(body["completed"], false);
                 assert_eq!(
                     reply.images.len(),
                     1,
@@ -7082,15 +7159,22 @@ async fn desktop_windows_observe_open_app_and_focus_direct_and_subrunner_default
     start_live_turn(&core, chat_id, SandboxLevel::WorkspaceWrite, &parent_tx).await;
     let approver = spawn_auto_approver(Arc::clone(&core), chat_id, COMPUTER_USE_APPROVE_OPTION);
 
-    // Direct mode: omitted `observe` skips observation (preserves backwards compatibility).
-    let direct_default = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_windows",
-        json!({ "action": "focus", "windowId": WIN_SAFARI }),
-    )
-    .await
-    .unwrap();
+    let forbidden = call_desktop_tool(&agent, chat_id, "desktop_windows", json!({}))
+        .await
+        .unwrap();
+    assert!(forbidden.is_error && forbidden.text.contains("correct mode"));
+    assert!(core.desktop.active_lock_holder().is_none());
+    // Exercise the trusted controller seam independently of the delegated agent socket.
+    let direct_default = core
+        .desktop
+        .execute_tool(
+            chat_id,
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
     assert!(!direct_default.is_error);
     assert!(direct_default.images.is_empty());
     let default_json: Value = serde_json::from_str(&direct_default.text).unwrap();
@@ -7098,14 +7182,16 @@ async fn desktop_windows_observe_open_app_and_focus_direct_and_subrunner_default
     assert!(default_json.get("outline").is_none());
 
     // Direct mode: explicit `observe: true` on open_app returns JPEG screenshot + AX outline + updates refs & coord space.
-    let direct_obs = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_windows",
-        json!({ "action": "open_app", "appName": "Safari", "observe": true }),
-    )
-    .await
-    .unwrap();
+    let direct_obs = core
+        .desktop
+        .execute_tool(
+            chat_id,
+            "desktop_windows",
+            json!({ "action": "open_app", "appName": "Safari", "observe": true }),
+            None,
+        )
+        .await
+        .unwrap();
     assert!(!direct_obs.is_error, "{direct_obs:?}");
     assert_eq!(direct_obs.images.len(), 1);
     assert_eq!(direct_obs.images[0].mime_type, "image/jpeg");
@@ -7127,19 +7213,22 @@ async fn desktop_windows_observe_open_app_and_focus_direct_and_subrunner_default
         screen_recording: false,
         macos_supported: true,
     });
-    let partial_obs = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_windows",
-        json!({ "action": "focus", "windowId": WIN_SAFARI, "observe": true }),
-    )
-    .await
-    .unwrap();
+    let partial_obs = core
+        .desktop
+        .execute_tool(
+            chat_id,
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": WIN_SAFARI, "observe": true }),
+            None,
+        )
+        .await
+        .unwrap();
     assert!(
         !partial_obs.is_error,
         "observe failure must never fail focus: {partial_obs:?}"
     );
     assert!(partial_obs.images.is_empty());
+    assert!(core.desktop.active_coordinate_space(chat_id).is_none());
     let partial_json: Value = serde_json::from_str(&partial_obs.text).unwrap();
     assert!(partial_json.get("screenshot").is_none());
     assert!(
@@ -7761,7 +7850,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
 
     // 3. Background click + type_text inside occluded Notes bounds passes preflight WITHOUT
     //    getting blocked/warned by DecoyFront, delivers via `background_pid`, uses bounded
-    //    `background_settled` Smart Settle (even when caller passed maxSettleMs=3500!),
+    //    background_delay (not a stability guarantee),
     //    and keeps DecoyFront frontmost!
     let act_start = std::time::Instant::now();
     let bg_act = call_desktop_tool(
@@ -7787,7 +7876,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
         bg_json.get("clickWarning").is_none(),
         "PID-targeted background click inside bound window must not emit clickWarning: {bg_json}"
     );
-    assert_eq!(bg_json["timing"]["settleMode"], "background_settled");
+    assert_eq!(bg_json["timing"]["settleMode"], "background_delay");
     assert!(
         bg_elapsed < Duration::from_millis(1200),
         "background settle must stay bounded instead of stalling for maxSettleMs=3500 (took {bg_elapsed:?})"
@@ -7825,7 +7914,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
         Some(NOTES_PID)
     );
 
-    // 5. Clicking OUTSIDE bound Notes frame onto Cypher / 1Password still enforces hard blocks!
+    let before = mock.recorded_actions();
     let self_click = call_desktop_tool(
         &agent,
         "chat-v2-bg",
@@ -7839,7 +7928,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
     .await
     .unwrap();
     assert!(
-        self_click.is_error && self_click.text.contains("current Cypher process"),
+        self_click.is_error && self_click.text.contains("outside bound window"),
         "off-window click onto Cypher must still be SelfBlocked: {self_click:?}"
     );
     let op_click = call_desktop_tool(
@@ -7855,12 +7944,12 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
     .await
     .unwrap();
     assert!(
-        op_click.is_error && op_click.text.contains("1password"),
+        op_click.is_error && op_click.text.contains("outside bound window"),
         "off-window click onto 1Password must still be AppBlocked: {op_click:?}"
     );
 
     // 6. Switching to a Chromium-family background window releases prior bg focus and
-    //    reports `guarded_foreground_fallback` on coordinate click.
+    //    rejects first-mouse clicks without foreground fallback.
     let open_chrome = call_desktop_tool(
         &agent,
         "chat-v2-bg",
@@ -7887,9 +7976,12 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
     )
     .await
     .unwrap();
-    assert!(!chrome_click.is_error, "{chrome_click:?}");
-    let chrome_json: Value = serde_json::from_str(&chrome_click.text).unwrap();
-    assert_eq!(chrome_json["deliveryRoute"], "guarded_foreground_fallback");
+    assert!(
+        chrome_click.is_error && chrome_click.text.contains("first-mouse"),
+        "{chrome_click:?}"
+    );
+    assert_eq!(mock.recorded_actions(), before);
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(DECOY_PID));
 
     // 7. Releasing desktop lock invokes `release_background_focus`.
     let releases_before = mock.bg_focus_release_count();

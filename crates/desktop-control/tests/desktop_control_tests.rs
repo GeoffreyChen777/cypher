@@ -1980,36 +1980,29 @@ fn ax_menu_validation_and_policy_enforcement() {
 }
 
 #[test]
-fn should_use_clipboard_paste_heuristics_and_overrides() {
-    use cypher_desktop_control::should_use_clipboard_paste;
-
-    // Empty text never pastes.
-    assert!(!should_use_clipboard_paste("", None));
-    assert!(!should_use_clipboard_paste("", Some(true)));
-
-    // Short single-line ASCII defaults to chunked CGEvent typing.
-    assert!(!should_use_clipboard_paste("Hello World", None));
-    assert!(!should_use_clipboard_paste(
-        "123456789012345678901234567890",
-        None
-    )); // exactly 30 chars
-
-    // >30 chars, newlines, or non-ASCII default to stealth clipboard paste.
-    assert!(should_use_clipboard_paste(
-        "1234567890123456789012345678901",
-        None
-    )); // 31 chars
-    assert!(should_use_clipboard_paste("line1\nline2", None));
-    assert!(should_use_clipboard_paste("line1\rline2", None));
-    assert!(should_use_clipboard_paste("你好", None));
-    assert!(should_use_clipboard_paste("hi 🚀", None));
-
-    // Explicit opt-in / opt-out overrides heuristics.
-    assert!(should_use_clipboard_paste("short", Some(true)));
-    assert!(!should_use_clipboard_paste(
-        "很长的中文测试\n第二行超過三十个字符的文本",
-        Some(false)
-    ));
+fn type_text_is_unicode_only_even_for_long_multiline_and_emoji() {
+    for text in [
+        "",
+        "hi",
+        "一二三四五六七八九十abc🚀🍀你好😃\n\r第二行长文第三行文字hello",
+    ] {
+        let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
+        assert!(chunks.iter().all(|c| c.len() <= 20));
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|c| String::from_utf16(c).unwrap())
+                .collect::<String>(),
+            text
+        );
+        for paste in [None, Some(false), Some(true)] {
+            let action = DesktopAction::TypeText {
+                text: text.into(),
+                paste,
+            };
+            assert_eq!(validate_action(&action).is_err(), paste == Some(true));
+        }
+    }
 
     // Backwards-compatible serde round-trip when `paste` is omitted.
     let parsed: DesktopAction =
@@ -2162,7 +2155,8 @@ fn chromium_family_classification_and_background_target_routing_contract() {
     assert_eq!(menu_out.delivery_route, Some(DeliveryRoute::BackgroundAx));
     assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
 
-    // Background coordinate click on Chromium/Electron reports GuardedForegroundFallback.
+    // Never fall back to foreground delivery for Chromium.
+    let before = backend.recorded_actions();
     let chrome_target = DesktopTarget::from_window(&bg_chrome, FocusMode::Background);
     let chrome_click = backend
         .perform_action_targeted(
@@ -2176,11 +2170,9 @@ fn chromium_family_classification_and_background_target_routing_contract() {
             &policy,
             &cancel,
         )
-        .unwrap();
-    assert_eq!(
-        chrome_click.delivery_route,
-        Some(DeliveryRoute::GuardedForegroundFallback)
-    );
+        .unwrap_err();
+    assert!(chrome_click.to_string().contains("first-mouse"));
+    assert_eq!(backend.recorded_actions(), before);
 
     // SelfBlocked and AppBlocked are enforced on explicit background targets.
     let self_target = DesktopTarget {

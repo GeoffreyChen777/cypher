@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cypher_harness::{
-    DEFAULT_DESKTOP_IMAGE_WINDOW, DesktopControlMode, DesktopSubRunnerEnv, HarnessError,
-    RunControls, RunHostContext, RunProfile, SteerMessage,
+    DEFAULT_DESKTOP_IMAGE_WINDOW, DesktopControlMode, DesktopGrant, DesktopSubRunnerEnv,
+    HarnessError, RunControls, RunHostContext, RunProfile, SteerMessage,
 };
 use cypher_proto::{
     AgentEvent, ChatComputerUseConfig, DesktopToolImage, DesktopToolReply, DoneStatus, HarnessId,
@@ -60,6 +60,7 @@ You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `des
 /// Cache key identifying a reusable warm `desktop_run` sub-runner for one parent chat.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WarmSubRunKey {
+    pub parent_run: Option<String>,
     pub harness: HarnessId,
     pub model: String,
     pub reasoning: ReasoningLevel,
@@ -71,6 +72,7 @@ pub(crate) struct WarmSubRunKey {
 /// consecutive `desktop_run` goals skip cold-starting the harness process and preserve
 /// short-term desktop context. Never holds `active_subruns` or the active `DesktopLock`.
 pub(crate) struct WarmSubRunner {
+    grant: DesktopGrant,
     pub warm_id: u64,
     pub key: WarmSubRunKey,
     stream: Option<BoxStream<'static, Result<AgentEvent, HarnessError>>>,
@@ -81,6 +83,7 @@ pub(crate) struct WarmSubRunner {
 
 impl WarmSubRunner {
     fn new(
+        grant: DesktopGrant,
         warm_id: u64,
         key: WarmSubRunKey,
         stream: BoxStream<'static, Result<AgentEvent, HarnessError>>,
@@ -89,6 +92,7 @@ impl WarmSubRunner {
         idle_task: Option<tokio::task::JoinHandle<()>>,
     ) -> Self {
         Self {
+            grant,
             warm_id,
             key,
             stream: Some(stream),
@@ -141,6 +145,9 @@ pub(crate) struct CapturedScreenshot {
 
 /// Shared mutable state for an active `desktop_run` sub-run on a parent chat.
 pub(crate) struct SubRunTracker {
+    pub grant: DesktopGrant,
+    pub parent_run: Option<String>,
+    pub lock_cancel: cypher_desktop_control::CancellationToken,
     pub parent_tool_call_id: Option<String>,
     pub max_steps: u32,
     pub steps_executed: u32,
@@ -153,8 +160,16 @@ pub(crate) struct SubRunTracker {
 }
 
 impl SubRunTracker {
-    pub(crate) fn new(max_steps: u32, parent_tool_call_id: Option<String>) -> Self {
+    pub(crate) fn new(
+        max_steps: u32,
+        parent_tool_call_id: Option<String>,
+        parent_run: Option<String>,
+        lock_cancel: cypher_desktop_control::CancellationToken,
+    ) -> Self {
         Self {
+            parent_run,
+            lock_cancel,
+            grant: DesktopGrant::from_nonce(uuid::Uuid::new_v4().to_string()),
             parent_tool_call_id,
             max_steps,
             steps_executed: 0,
@@ -414,6 +429,7 @@ impl DesktopController {
         parent_chat_id: &str,
         parsed: DesktopRunArgs,
         tool_call_id: Option<String>,
+        grant: Option<&str>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         let call_start = Instant::now();
         let (sessions, workspace) = self.inner.runtime_links().ok_or_else(|| {
@@ -472,6 +488,7 @@ impl DesktopController {
         //   coordinate space, AX refs, and scratch_dir;
         // - dropping `guard` on return leaves `scratch_dir` intact for the parent turn.
         let guard = self.acquire_guard(parent_chat_id)?;
+        let parent_run = self.bind_principal(&guard, cypher_proto::DESKTOP_RUN_TOOL, grant)?;
         let hud_detail = parsed
             .app
             .clone()
@@ -481,6 +498,8 @@ impl DesktopController {
         let tracker = Arc::new(Mutex::new(SubRunTracker::new(
             parsed.max_steps,
             tool_call_id.clone(),
+            parent_run.clone(),
+            guard.cancel_token().clone(),
         )));
         {
             let mut active = lock(&self.inner.active_subruns);
@@ -491,6 +510,7 @@ impl DesktopController {
             }
             active.insert(parent_chat_id.to_string(), Arc::clone(&tracker));
         }
+        let mut pending = super::controller::PendingCall(Some(&guard));
         if let Some(call_id) = tool_call_id.as_deref() {
             let initial = match parsed.app.as_deref() {
                 Some(app) => format!("Starting · {app}"),
@@ -523,6 +543,7 @@ impl DesktopController {
             .unwrap_or_else(|| std::env::temp_dir().display().to_string());
 
         let desired_key = WarmSubRunKey {
+            parent_run,
             harness: target_harness,
             model: target_model.clone(),
             reasoning: target_reasoning,
@@ -558,6 +579,9 @@ impl DesktopController {
                     }
                 } else {
                     stream_healthy = false;
+                }
+                if stream_healthy {
+                    lock(&tracker).grant = warm.grant.clone();
                 }
                 if stream_healthy
                     && warm.steer_tx.as_ref().is_some_and(|tx| {
@@ -635,6 +659,8 @@ impl DesktopController {
                     });
 
                     let sub_run_id = format!("desktop-run-{}", new_id());
+                    let desktop_grant = DesktopGrant::from_nonce(uuid::Uuid::new_v4().to_string());
+                    lock(&tracker).grant = desktop_grant.clone();
                     let controls = RunControls {
                         request_input,
                         steering: steer_rx,
@@ -655,6 +681,7 @@ impl DesktopController {
                             one_shot: false,
                             desktop_prompt: None,
                             desktop_mode: DesktopControlMode::SubRunner,
+                            desktop_grant: Some(desktop_grant),
                         },
                         background_activity: Arc::new(AtomicBool::new(false)),
                     };
@@ -789,6 +816,8 @@ impl DesktopController {
 
             let can_park = harness.supports_steering()
                 && done_status == Some(DoneStatus::Completed)
+                && done_error.is_none()
+                && !lock(&tracker).limit_reached
                 && stream_error.is_none()
                 && !sub_interrupt.is_cancelled()
                 && !guard.is_cancelled()
@@ -831,6 +860,7 @@ impl DesktopController {
                     })
                 });
                 let warm = WarmSubRunner::new(
+                    lock(&tracker).grant.clone(),
                     warm_id,
                     desired_key.clone(),
                     stream,
@@ -884,14 +914,15 @@ impl DesktopController {
             None
         };
 
-        let failed_msg = if !aborted {
-            match done_status {
-                Some(DoneStatus::Errored) => done_error.or(stream_error),
-                _ => stream_error,
-            }
-        } else {
-            None
-        };
+        let failed_msg = (!aborted
+            && !limit_reached
+            && (done_status != Some(DoneStatus::Completed)
+                || done_error.is_some()
+                || stream_error.is_some()))
+        .then(|| match done_status {
+            None => "Desktop stream ended without a terminal result".to_string(),
+            _ => "Desktop sub-runner failed".to_string(),
+        });
 
         let raw_summary = done_result
             .filter(|s| !s.trim().is_empty())
@@ -921,7 +952,10 @@ impl DesktopController {
         let total_ms = call_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let mut payload = serde_json::Map::new();
         payload.insert("summary".into(), Value::String(summary));
-        payload.insert("goal".into(), Value::String(parsed.goal));
+        payload.insert(
+            "completed".into(),
+            Value::Bool(!aborted && !limit_reached && failed_msg.is_none()),
+        );
         if let Some(app) = parsed.app {
             payload.insert("app".into(), Value::String(app));
         }
@@ -971,7 +1005,8 @@ impl DesktopController {
             serde_json::json!({ "totalMs": total_ms, "warmReused": reused_warm }),
         );
 
-        let is_error = aborted || failed_msg.is_some();
+        let is_error = aborted || failed_msg.is_some() || limit_reached;
+        pending.0 = None;
         Ok(DesktopToolReply {
             text: Value::Object(payload).to_string(),
             images,

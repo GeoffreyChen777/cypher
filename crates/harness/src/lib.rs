@@ -71,6 +71,26 @@ pub enum DesktopControlMode {
 /// the dedicated `desktop_run` sub-runner context.
 pub const DEFAULT_DESKTOP_IMAGE_WINDOW: usize = 2;
 
+/// Opaque per-process authority. Not serializable, never part of a prompt or request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DesktopGrant(String);
+
+impl DesktopGrant {
+    pub fn from_nonce(nonce: String) -> Self {
+        Self(nonce)
+    }
+
+    pub fn expose_to_driver(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DesktopGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<private desktop grant>")
+    }
+}
+
 /// Host-side run context: which chat this run belongs to and the role it
 /// runs in. A NON-SERIALIZED internal seam (never rides the wire —
 /// `RunRequest` stays clean); the engine builds it from the chat row at
@@ -143,6 +163,7 @@ pub struct RunHostContext {
     /// on an eligible `Root` run, [`Self::effective_desktop_mode`] preserves
     /// backward-compatible [`DesktopControlMode::Direct`] behavior.
     pub desktop_mode: DesktopControlMode,
+    pub desktop_grant: Option<DesktopGrant>,
 }
 
 /// Concise system prompt guidance appended ONLY when local desktop control is

@@ -7,7 +7,7 @@
 //! Safety & isolation:
 //! - Targets ONLY the disposable `CuTestTarget.app` fixture compiled into `/tmp`.
 //! - Auto-approver strictly permits ONLY `CuTestTarget` (`ai.mvp-lab.cypher.test.CuTestTarget`)
-//!   and display capture, denying any other app.
+//!   with this child PID. Display capture and unknown/mixed targets are denied.
 //! - Uses an isolated `TempDir` for `EngineCore` data and Unix IPC sockets (never `~/.cypher`).
 //! - Terminates `CuTestTarget` and its overlay helper unconditionally on drop.
 
@@ -473,16 +473,18 @@ async fn call_desktop_tool(
                 "tool": tool,
                 "args": args,
                 "toolCallId": format!("live-{tool}"),
+                "desktopGrant": support::desktop_grant(chat_id),
             }),
         )
         .await
 }
 
 /// Strictly scoped auto-approver for live E2E runs: approves ONLY `CuTestTarget`
-/// (`ai.mvp-lab.cypher.test.CuTestTarget`) and display capture, denying everything else.
+/// (`ai.mvp-lab.cypher.test.CuTestTarget`) with this launch's exact PID.
 fn spawn_cu_test_target_approver(
     core: Arc<EngineCore>,
     chat_id: &str,
+    fixture_pid: u32,
 ) -> tokio::task::JoinHandle<Vec<(String, bool)>> {
     let (_replay, mut sub) = core.sessions.subscribe(chat_id, 0).unwrap();
     let chat_id = chat_id.to_string();
@@ -493,18 +495,17 @@ fn spawn_cu_test_target_approver(
                 request_id,
                 questions,
             } = je.event
-                && let Some(q) = questions.into_iter().next()
+                && let Some(q) = questions.first()
             {
-                let hay = format!(
-                    "{} {} {:?}",
-                    q.header,
-                    q.question,
-                    q.permission.as_ref().and_then(|p| p.card.as_ref())
-                );
-                let allow = hay.contains(TARGET_APP_NAME)
-                    || hay.contains(TARGET_BUNDLE_ID)
-                    || hay.to_ascii_lowercase().contains("screen")
-                    || hay.to_ascii_lowercase().contains("display");
+                let allow = questions.len() == 1
+                    && q.id.starts_with("computer-use-app-")
+                    && q.permission
+                        .as_ref()
+                        .and_then(|p| p.card.as_ref())
+                        .is_some_and(|card| {
+                            card.category == "desktop-control"
+                                && fixture_only(&card.targets, fixture_pid)
+                        });
                 let choice = if allow {
                     COMPUTER_USE_APPROVE_OPTION
                 } else {
@@ -518,11 +519,35 @@ fn spawn_cu_test_target_approver(
                         labels: vec![choice.to_string()],
                     }],
                 );
-                decisions.push((q.question, allow));
+                decisions.push((q.id.clone(), allow));
             }
         }
         decisions
     })
+}
+
+fn fixture_only(targets: &[cypher_proto::CardTarget], pid: u32) -> bool {
+    pid != 0
+        && matches!(targets, [t] if t.kind == "app" && t.value == TARGET_BUNDLE_ID
+        && t.mark.as_deref() == Some(format!("pid:{pid}").as_str()))
+}
+
+#[test]
+fn approver_checks_exact_bundle_pid_and_no_other_target() {
+    let mut t = cypher_proto::CardTarget {
+        kind: "app".into(),
+        value: TARGET_BUNDLE_ID.into(),
+        mark: Some("pid:42".into()),
+    };
+    assert!(fixture_only(std::slice::from_ref(&t), 42));
+    assert!(!fixture_only(std::slice::from_ref(&t), 43));
+    assert!(!fixture_only(&[t.clone(), t.clone()], 42));
+    t.kind = "display".into();
+    assert!(!fixture_only(std::slice::from_ref(&t), 42));
+    t.kind = "app".into();
+    t.value.push_str(".screen");
+    assert!(!fixture_only(&[t], 42));
+    assert!(!fixture_only(&[], 42));
 }
 
 fn assert_non_blank_image(bytes: &[u8], expected_mime: &str) {
@@ -544,28 +569,6 @@ fn assert_non_blank_image(bytes: &[u8], expected_mime: &str) {
         img.height(),
         first
     );
-}
-
-fn read_macos_pasteboard_text() -> String {
-    let out = Command::new("pbpaste").output().expect("invoke pbpaste");
-    assert!(out.status.success(), "pbpaste failed");
-    String::from_utf8_lossy(&out.stdout).into_owned()
-}
-
-fn write_macos_pasteboard_text(text: &str) {
-    use std::io::Write;
-    let mut child = Command::new("pbcopy")
-        .stdin(Stdio::piped())
-        .spawn()
-        .expect("spawn pbcopy");
-    child
-        .stdin
-        .as_mut()
-        .expect("pbcopy stdin")
-        .write_all(text.as_bytes())
-        .expect("write to pbcopy");
-    let status = child.wait().expect("wait pbcopy");
-    assert!(status.success(), "pbcopy failed");
 }
 
 fn require_live_tcc(backend: &NativeDesktopBackend) {
@@ -700,7 +703,8 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         .await
         .unwrap();
 
-    let approver = spawn_cu_test_target_approver(Arc::clone(&core), chat_id);
+    assert_eq!(initial.pid, target.pid);
+    let approver = spawn_cu_test_target_approver(Arc::clone(&core), chat_id, target.pid);
 
     core.sessions
         .dispatch(
@@ -1009,7 +1013,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
 
     // ------------------------------------------------------------------------
     // 4. Background click into OCCLUDED CuTestTarget text view + rich-text
-    //    type_text & hotkeys + synthetic Esc + Chinese multiline stealth paste
+    //    type_text & hotkeys + synthetic Esc + Chinese multiline Unicode input
     // ------------------------------------------------------------------------
     let text_center = after_submit.text_view_bounds.center();
     let focus_tv = call_desktop_tool(
@@ -1157,7 +1161,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         "last typed key must arrive with 0 modifier flags (no sticky Cmd leak)"
     );
 
-    // Clear document via background Cmd+N and test multiline Chinese Unicode stealth paste!
+    // Clear document via background Cmd+N and test multiline Chinese Unicode Unicode input!
     let clear_doc = call_desktop_tool(
         &agent,
         chat_id,
@@ -1180,16 +1184,11 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
                 .read_state()
                 .is_some_and(|st| st.plain_text.is_empty())
         },
-        "CuTestTarget text cleared before background stealth paste",
+        "CuTestTarget text cleared before background Unicode input",
     )
     .await;
 
-    const SENTINEL: &str = "CYPHER_CLIPBOARD_SENTINEL";
-    const PASTE_SAMPLE: &str = "第一行：后台无痕剪贴板注入测试\n第二行：Hello Computer Use v2!";
-    let prior_clipboard = read_macos_pasteboard_text();
-    write_macos_pasteboard_text(SENTINEL);
-    assert_eq!(read_macos_pasteboard_text(), SENTINEL);
-
+    const PASTE_SAMPLE: &str = "第一行：后台定向输入🚀测试\n第二行：Hello Computer Use v2!";
     let paste_start = Instant::now();
     let paste_reply = call_desktop_tool(
         &agent,
@@ -1202,15 +1201,15 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     )
     .await
     .unwrap();
-    let stealth_paste_ms = paste_start.elapsed().as_millis() as u64;
+    let unicode_ms = paste_start.elapsed().as_millis() as u64;
     assert!(
         !paste_reply.is_error,
-        "background stealth clipboard type_text failed: {}",
+        "background Unicode type_text failed: {}",
         paste_reply.text
     );
 
     let pasted_state = support::wait_for_some(
-        "CuTestTarget received exact background stealth pasted text",
+        "CuTestTarget received exact background Unicode input text",
         || {
             let st = target.read_state()?;
             (st.plain_text == PASTE_SAMPLE).then_some(st)
@@ -1219,15 +1218,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .await;
     assert_eq!(pasted_state.plain_text, PASTE_SAMPLE);
 
-    let clipboard_after = read_macos_pasteboard_text();
-    if prior_clipboard != SENTINEL {
-        write_macos_pasteboard_text(&prior_clipboard);
-    }
-    assert_eq!(
-        clipboard_after, SENTINEL,
-        "NSPasteboard must be restored verbatim to sentinel after background stealth paste"
-    );
-    assert_background_invariants("step 5e (background stealth clipboard paste)");
+    assert_background_invariants("step 5e (background Unicode input)");
 
     // ------------------------------------------------------------------------
     // 5. Release lock, verify ZERO modifying keyboard CGEventTaps (0x1c00),
@@ -1259,7 +1250,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
          submit_click_error_px={click_err_px:.2}px, submit_count={}, click_settle={click_settle_mode} ({click_settle_ms}ms)\n\
          batch1_settle={batch1_settle_mode} ({batch1_settle_ms}ms), batch2_settle={batch2_settle_mode} ({batch2_settle_ms}ms)\n\
          bg_ax_menu={ax_menu_ms}ms (menuTriggeredCount={})\n\
-         bg_stealth_paste={stealth_paste_ms}ms (clipboard_restored=true, exact_unicode_multiline=true)\n\
+         bg_unicode={unicode_ms}ms (exact_unicode_multiline=true)\n\
          rich_text={:?}\n\
          runs={:?}\n\
          =========================================================",
@@ -1356,6 +1347,7 @@ impl Harness for SpyHarness {
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let is_subrunner = matches!(controls.host.profile, RunProfile::DesktopSubRunner(_));
+        support::capture_desktop_grant(&controls.host);
         let log = Arc::clone(&self.events);
         let inner_stream = self.inner.run(request, controls).await?;
         let wrapped = inner_stream.map(move |item| {
@@ -1611,7 +1603,8 @@ async fn run_layer3_for_harness(
         .rename_chat(&chat_id, "Layer 3 Live E2E")
         .unwrap();
 
-    let approver = spawn_cu_test_target_approver(Arc::clone(&core), &chat_id);
+    assert_eq!(initial.pid, target.pid);
+    let approver = spawn_cu_test_target_approver(Arc::clone(&core), &chat_id, target.pid);
     let (_replay, mut sub) = core.sessions.subscribe(&chat_id, 0).unwrap();
 
     let prompt =

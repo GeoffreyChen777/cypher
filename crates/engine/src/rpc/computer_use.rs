@@ -18,6 +18,8 @@ struct DesktopToolParams {
     args: Value,
     #[serde(default)]
     tool_call_id: Option<String>,
+    #[serde(default)]
+    desktop_grant: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -49,7 +51,13 @@ pub(super) async fn desktop_tool(rpc: &EngineRpc, params: Value) -> Result<RpcRe
 
     let tool_call_id = p.tool_call_id.filter(|id| !id.is_empty());
     match controller
-        .execute_tool(&p.chat_id, &p.tool, p.args, tool_call_id)
+        .execute_rpc_tool(
+            &p.chat_id,
+            &p.tool,
+            p.args,
+            tool_call_id,
+            p.desktop_grant.as_deref(),
+        )
         .await
     {
         Ok(reply) => RpcReply::value(&reply),

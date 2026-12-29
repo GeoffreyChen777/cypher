@@ -39,7 +39,6 @@ typedef enum {
 typedef enum {
     CYPHER_DC_ROUTE_BACKGROUND_AX = 0,
     CYPHER_DC_ROUTE_BACKGROUND_PID = 1,
-    CYPHER_DC_ROUTE_GUARDED_FOREGROUND_FALLBACK = 2,
     CYPHER_DC_ROUTE_FOREGROUND = 3,
 } CypherDcDeliveryRoute;
 
@@ -51,6 +50,8 @@ typedef struct {
     double width;
     double height;
 } CypherDcTargetWindow;
+
+CypherDcStatus cypher_dc_resolve_window(uint32_t wid, char **json_out, char **err_out);
 
 typedef struct {
     uint8_t *bytes;
@@ -162,65 +163,9 @@ CypherDcStatus cypher_dc_capture_screenshot(
     char **err_out
 );
 
-CypherDcStatus cypher_dc_mouse_click(
-    double x,
-    double y,
-    int32_t button,
-    uint32_t clicks,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_mouse_move(double x, double y, char **err_out);
-
-CypherDcStatus cypher_dc_mouse_drag(
-    double from_x,
-    double from_y,
-    double to_x,
-    double to_y,
-    int32_t button,
-    uint64_t duration_ms,
-    CypherDcCancelCheck cancel_check,
-    void *cancel_ctx,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_mouse_scroll(
-    double x,
-    double y,
-    int32_t delta_x,
-    int32_t delta_y,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_type_utf16_chunk(
-    const uint16_t *units,
-    size_t len,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_paste_text_stealth(
-    const char *text_utf8,
-    CypherDcCancelCheck cancel_check,
-    void *cancel_ctx,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_press_hotkey(
-    uint16_t key_code,
-    uint64_t modifier_flags,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_enforce_bg_focus(
-    uint32_t target_pid,
-    uint32_t window_id,
-    uint32_t exclude_pid,
-    const char *const *blocked_bundle_ids,
-    size_t blocked_len,
-    char **err_out
-);
-
-void cypher_dc_release_bg_focus(void);
+bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
+                     CypherDcCancelCheck check, void *ctx);
+void cypher_dc_leave(void);
 
 CypherDcStatus cypher_dc_mouse_click_bg(
     const CypherDcTargetWindow *target,
@@ -282,17 +227,6 @@ CypherDcStatus cypher_dc_type_utf16_chunk_bg(
     uint32_t exclude_pid,
     const char *const *blocked_bundle_ids,
     size_t blocked_len,
-    char **err_out
-);
-
-CypherDcStatus cypher_dc_paste_text_stealth_bg(
-    const CypherDcTargetWindow *target,
-    const char *text_utf8,
-    uint32_t exclude_pid,
-    const char *const *blocked_bundle_ids,
-    size_t blocked_len,
-    CypherDcCancelCheck cancel_check,
-    void *cancel_ctx,
     char **err_out
 );
 

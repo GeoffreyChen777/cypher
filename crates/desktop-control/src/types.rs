@@ -487,6 +487,7 @@ pub enum DeliveryRoute {
     BackgroundAx,
     BackgroundPid,
     GuardedForegroundFallback,
+    Mixed,
     Foreground,
 }
 
@@ -496,6 +497,7 @@ impl DeliveryRoute {
             Self::BackgroundAx => "background_ax",
             Self::BackgroundPid => "background_pid",
             Self::GuardedForegroundFallback => "guarded_foreground_fallback",
+            Self::Mixed => "mixed",
             Self::Foreground => "foreground",
         }
     }

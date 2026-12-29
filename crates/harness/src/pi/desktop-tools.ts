@@ -181,6 +181,7 @@ type DesktopControlMode = "direct" | "run";
 
 type SessionContextView = {
   chatId?: string;
+  desktopGrant?: string;
   desktopControlEnabled?: boolean;
   desktopControlMode?: DesktopControlMode;
   desktopImageWindow?: number;
@@ -277,11 +278,12 @@ function createDesktopCaller(sessionCtx?: SessionContextView) {
   ): Promise<Answer> {
     const ctx = sessionCtx ?? currentSessionCtx();
     const chatId = ctx ? ctx.chatId : process.env.CYPHER_CHAT_ID;
+    const grant = ctx ? ctx.desktopGrant : standaloneGrant;
     const client = await engine();
     try {
       const reply = await client.call(
         "DesktopTool",
-        { chatId, tool, args, toolCallId },
+        { chatId, tool, args, toolCallId, ...(grant ? { desktopGrant: grant } : {}) },
         { timeoutMs: CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) },
       );
       return {
@@ -297,6 +299,9 @@ function createDesktopCaller(sessionCtx?: SessionContextView) {
   };
 }
 
+// Consume the standalone handoff once; multiplexed sessions never borrow ambient authority.
+const standaloneGrant = process.env.CYPHER_DESKTOP_GRANT;
+delete process.env.CYPHER_DESKTOP_GRANT;
 const standaloneDesktopTool = createDesktopCaller();
 
 function buildResult(answer: Answer): ToolResult {

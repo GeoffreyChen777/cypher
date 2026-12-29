@@ -116,7 +116,7 @@ pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError
 pub(crate) enum SettleMode {
     SmartSettled,
     SmartTimeout,
-    BackgroundSettled,
+    BackgroundDelay,
     FallbackSleep,
     Skipped,
 }
@@ -126,7 +126,7 @@ impl SettleMode {
         match self {
             Self::SmartSettled => "smart_settled",
             Self::SmartTimeout => "smart_timeout",
-            Self::BackgroundSettled => "background_settled",
+            Self::BackgroundDelay => "background_delay",
             Self::FallbackSleep => "fallback_sleep",
             Self::Skipped => "skipped",
         }
@@ -728,6 +728,7 @@ fn label(text: impl Into<String>) -> CardSegment {
 /// to approve Computer Use access to one target application for this session.
 pub(crate) fn app_approval_question(
     question_id: String,
+    pid: u32,
     app_name: &str,
     bundle_id: Option<&str>,
     capability: &str,
@@ -788,7 +789,7 @@ pub(crate) fn app_approval_question(
         targets: vec![CardTarget {
             kind: "app".into(),
             value: target_value.clone(),
-            mark: None,
+            mark: (pid != 0).then(|| format!("pid:{pid}")),
         }],
         details: CardDetails {
             body: vec![plain(format!(

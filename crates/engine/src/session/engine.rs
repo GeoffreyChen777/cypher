@@ -222,6 +222,7 @@ struct RunHandle {
     /// launched with this harness process. A parked process must not serve a
     /// turn whose desktop eligibility, mode, or dedicated model changed.
     desktop_config: DesktopRunConfig,
+    desktop_grant: Option<cypher_harness::DesktopGrant>,
     /// When this run entered `park()` cleanly; `None` while working or
     /// tearing down. Synchronized under [`Inner::runs`].
     parked_since: Option<std::time::Instant>,
@@ -1044,6 +1045,31 @@ impl SessionsEngine {
     ) -> DesktopRunConfig {
         self.inner
             .resolve_desktop_run_config(chat_id, remote_origin)
+    }
+
+    /// Only the currently running, local root process can confer desktop authority.
+    /// A remote-origin launch has `Off` even for a chat hosted on this device.
+    pub(crate) fn desktop_principal(
+        &self,
+        chat_id: &str,
+    ) -> Option<(
+        String,
+        cypher_harness::DesktopControlMode,
+        cypher_harness::DesktopGrant,
+    )> {
+        let current = self.desktop_run_config(chat_id, false);
+        let runs = lock(&self.inner.runs);
+        let h = runs.get(chat_id)?;
+        if !current.is_enabled()
+            || h.desktop_config != current
+            || h.parked_since.is_some()
+            || h.evicting
+            || h.interrupt_token.is_cancelled()
+            || *h.cancel.borrow()
+        {
+            return None;
+        }
+        Some((h.run_id.clone(), current.mode, h.desktop_grant.clone()?))
     }
 
     /// Whether a turn for `chat_id` with `remote_origin` should receive Computer Use
@@ -1938,7 +1964,11 @@ impl SessionsEngine {
         let background_activity = Arc::new(AtomicBool::new(false));
         let (base_host, desktop_config) =
             self.inner.host_context_and_desktop(chat_id, remote_origin);
+        let desktop_grant = desktop_config
+            .is_enabled()
+            .then(|| cypher_harness::DesktopGrant::from_nonce(uuid::Uuid::new_v4().to_string()));
         let host = RunHostContext {
+            desktop_grant: desktop_grant.clone(),
             // The first user message's entry id: the Claude runtime
             // sends it as the CC transcript uuid (runtimes.md §9).
             message_id: Some(user_id.clone()),
@@ -1966,6 +1996,7 @@ impl SessionsEngine {
                 routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 launch: LaunchConfig::of_request(harness_id, &request),
                 desktop_config,
+                desktop_grant,
                 parked_since: None,
                 parked_seq: 0,
                 provisional: false,
@@ -3546,6 +3577,7 @@ impl Inner {
             one_shot: false,
             desktop_prompt,
             desktop_mode: desktop_config.mode,
+            desktop_grant: None,
         };
         (host, desktop_config)
     }

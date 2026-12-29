@@ -17,8 +17,6 @@ pub const MAX_WAIT_MS: u64 = 5_000;
 pub const MAX_BATCH_ACTIONS: usize = 8;
 /// Maximum UTF-16 code units sent per `CGEventKeyboardSetUnicodeString` call (macOS limit = 20).
 pub const UNICODE_CHUNK_UTF16_UNITS: usize = 20;
-/// Character length above which `type_text` defaults to stealth clipboard paste on macOS.
-pub const CLIPBOARD_PASTE_CHAR_THRESHOLD: usize = 30;
 /// Maximum menu path depth accepted by `ax_menu`.
 pub const MAX_AX_MENU_DEPTH: usize = 8;
 /// Magic `kCGEventSourceUserData` tag stamped on every synthetic `CGEvent` so the
@@ -439,26 +437,6 @@ pub fn chunk_utf16_for_cgevent(text: &str, max_units: usize) -> Vec<Vec<u16>> {
     chunks
 }
 
-/// Decide whether `type_text` should use stealth clipboard paste on macOS.
-///
-/// Defaults to `true` when `text` has more than [`CLIPBOARD_PASTE_CHAR_THRESHOLD`] characters,
-/// contains newlines (`\n` / `\r`), or contains any non-ASCII character (e.g., CJK / emoji),
-/// unless explicitly overridden via `paste: Some(false)` or `paste: Some(true)`.
-pub fn should_use_clipboard_paste(text: &str, paste: Option<bool>) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    match paste {
-        Some(explicit) => explicit,
-        None => {
-            text.chars().count() > CLIPBOARD_PASTE_CHAR_THRESHOLD
-                || text.contains('\n')
-                || text.contains('\r')
-                || !text.is_ascii()
-        }
-    }
-}
-
 /// One desktop action executed by `desktop_act`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -498,8 +476,7 @@ pub enum DesktopAction {
         delta_x: i32,
         delta_y: i32,
     },
-    /// Type Unicode text using stealth clipboard paste (long / multi-line / non-ASCII by default)
-    /// or tagged, chunked `CGEvent` keyboard events.
+    /// Type Unicode via tagged, chunked events. `paste: true` is unsupported.
     TypeText {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -714,6 +691,13 @@ pub fn validate_action(action: &DesktopAction) -> DesktopResult<()> {
                     ),
                 });
             }
+        }
+        DesktopAction::TypeText {
+            paste: Some(true), ..
+        } => {
+            return Err(DesktopError::InvalidArgument {
+                detail: "paste:true is unsupported; omit paste for targeted Unicode input without changing the clipboard".into(),
+            });
         }
         DesktopAction::TypeText { .. } => {}
         DesktopAction::Hotkey { spec } => {

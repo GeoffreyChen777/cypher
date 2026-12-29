@@ -26,10 +26,10 @@ pub use stub::UnsupportedDesktopBackend as NativeDesktopBackend;
 pub use stub::UnsupportedDesktopBackend;
 
 pub use action::{
-    ActionOutcome, BatchOutcome, CLIPBOARD_PASTE_CHAR_THRESHOLD, CancellationToken, DesktopAction,
-    HotkeySpec, KeyModifier, MAX_AX_MENU_DEPTH, MAX_BATCH_ACTIONS, MAX_WAIT_MS, MouseButton,
-    SYNTHETIC_EVENT_TAG, UNICODE_CHUNK_UTF16_UNITS, chunk_utf16_for_cgevent, execute_action_batch,
-    execute_action_batch_with_wait, should_use_clipboard_paste, validate_action, validate_batch,
+    ActionOutcome, BatchOutcome, CancellationToken, DesktopAction, HotkeySpec, KeyModifier,
+    MAX_AX_MENU_DEPTH, MAX_BATCH_ACTIONS, MAX_WAIT_MS, MouseButton, SYNTHETIC_EVENT_TAG,
+    UNICODE_CHUNK_UTF16_UNITS, chunk_utf16_for_cgevent, execute_action_batch,
+    execute_action_batch_with_wait, validate_action, validate_batch,
 };
 pub use ax::{
     AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, MAX_AX_DEPTH, MAX_AX_NODES,
@@ -64,4 +64,31 @@ pub use types::{
 /// zero-dep `Unsupported` stub on other operating systems).
 pub fn native_backend() -> NativeDesktopBackend {
     NativeDesktopBackend::new()
+}
+
+/// Run one synchronous platform operation with a pinned approval, never inherited by
+/// another worker or retained by asynchronous completion handlers.
+pub fn approved_operation<T>(
+    cancel: &CancellationToken,
+    window: Option<&WindowInfo>,
+    launch: Option<&ResolvedAppInfo>,
+    op: impl FnOnce() -> DesktopResult<T>,
+) -> DesktopResult<T> {
+    if cancel.is_cancelled() {
+        return Err(DesktopError::Aborted {
+            completed_actions: 0,
+            reason: "cancelled".into(),
+        });
+    }
+    #[cfg(target_os = "macos")]
+    let _scope = macos::OperationScope::enter(
+        cancel,
+        window
+            .map(|w| DesktopTarget::from_window(w, FocusMode::Background))
+            .as_ref(),
+        launch,
+    )?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = (window, launch);
+    op()
 }
