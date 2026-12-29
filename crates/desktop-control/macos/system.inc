@@ -20,7 +20,10 @@ enum { SysMove, SysDown, SysDrag, SysUp, SysScroll, SysKeyDown, SysKeyUp };
 // Separate construction from posting: the offline sink below has no post,
 // activation, cursor, screen, AX or permission calls.
 static CGEventRef new_system_event(SystemEvent e) {
-    CGEventSourceRef source = create_tagged_source();
+    // Unlike PostToPid, the down, every drag and the up must share the
+    // login session's button table (CGEventSource.h). A new *private*
+    // source per event would discard the held state on release.
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
     if (!source) return NULL;
     CGEventSourceSetLocalEventsSuppressionInterval(source,0);
     CGEventSourceSetLocalEventsFilterDuringSuppressionState(source,kCGEventFilterMaskPermitAllEvents,
@@ -91,6 +94,31 @@ static BOOL session_ready(void) {
         [session[(__bridge NSString *)kCGSessionLoginDoneKey] boolValue] &&
         ![session[@"CGSSessionScreenIsLocked"] boolValue] &&
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && CGPreflightPostEventAccess();
+}
+
+static BOOL ordinary_window(void) {
+    AXUIElementRef root = copy_ax_window_for_cg_window(op.target.pid,op.target.window_id,CGRectZero,nil);
+    if (!root) return NO;
+    AXUIElementSetMessagingTimeout(root,0.07f);
+    BOOL normal = [copy_ax_string_attr(root,kAXRoleAttribute) isEqual:@"AXWindow"] &&
+        [copy_ax_string_attr(root,kAXSubroleAttribute) isEqual:@"AXStandardWindow"] &&
+        !copy_ax_bool_attr(root,kAXModalAttribute,YES);
+    // A sheet may leave the parent's CG window number and focus unchanged.
+    if (normal) {
+        CFTypeRef value = NULL;
+        AXError status = AXUIElementCopyAttributeValue(root,kAXChildrenAttribute,&value);
+        NSArray *items = CFBridgingRelease(value);
+        normal = status == kAXErrorNoValue || (!status && [items isKindOfClass:NSArray.class] && items.count <= 400);
+        if (normal && !status) for (id child in items) {
+            AXUIElementRef elem = (__bridge AXUIElementRef)child;
+            if (!owns_element(elem,op.target.pid,YES)) { normal = NO; break; }
+            NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+            if (!role.length || [role isEqual:@"AXSheet"] || [role isEqual:@"AXPopover"] ||
+                [role isEqual:@"AXDialog"] || [role isEqual:@"AXMenu"]) { normal = NO; break; }
+        }
+    }
+    CFRelease(root);
+    return normal;
 }
 
 // A change detector, not an identity credential. Also check the actual
@@ -192,11 +220,12 @@ int32_t cypher_dc_system_plan(double x, double y, const char *const *deny, size_
             clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < search.deadline && owns_element(root,pid,YES);
         CFRelease(root);
         if (!complete) return -1;
-        return search.embedded || search.web || !search.semantic;
+        if (!search.embedded && !search.web && search.semantic) return 0;
+        return ordinary_window() ? 1 : -1;
     }
 }
 
-static NSString *const system_notice = @"System mouse & keyboard · Esc to stop";
+static NSString *const system_notice = @"System mouse & keyboard · May interrupt";
 static BOOL notice_visible(void) {
     return bounded_main_hit(^BOOL{
         return g_hud_panel.visible && (g_hud_panel.occlusionState & NSWindowOcclusionStateVisible) &&
@@ -237,7 +266,9 @@ static BOOL same_environment(SystemEnvironment env) {
         env.activity == atomic_load(&g_input_activity);
 }
 
-bool cypher_dc_system_activate(SystemEnvironment env) {
+typedef bool (*SystemCheck)(const void *context);
+
+bool cypher_dc_system_activate(SystemEnvironment env, SystemCheck check, const void *context) {
     @autoreleasepool {
         pid_t pid = op.target.pid;
         CGWindowID wid = op.target.window_id;
@@ -255,7 +286,8 @@ bool cypher_dc_system_activate(SystemEnvironment env) {
             if ([row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid) return false;
             ++matches;
         }
-        if (matches != 1 || !cypher_dc_system_idle() || !same_environment(env) ||
+        if (matches != 1 || !ordinary_window() || !check || !check(context) ||
+            !cypher_dc_system_idle() || !same_environment(env) ||
             live_frontmost_application().processIdentifier != (pid_t)env.front ||
             live_key(env.front) != env.focused_window || !window_matches(pid,wid,YES)) return false;
         __block BOOL accepted = NO;
@@ -287,16 +319,33 @@ static BOOL safe_point(CGPoint point, CGDirectDisplayID display, double scale, N
             op.target.width,op.target.height),point)) return NO;
     // Both WindowServer ordering and the real AX hit must agree. A verified
     // AXWindow / AXGroup / web area may itself be the drawing surface.
+    if (!op.foreground) {
+        id editor = nil;
+        return scan_window(blocked,&point,&editor,NULL);
+    }
     if (!op.hit(op.policy,point.x,point.y,pid,wid)) return NO;
     __attribute__((objc_precise_lifetime)) id resolved = resolved_ax_hit(point,pid,wid,blocked);
     if (!resolved) return NO;
     AXUIElementRef hit = (__bridge AXUIElementRef)resolved;
     NSString *role = copy_ax_string_attr(hit,kAXRoleAttribute);
     if (!unprotected_control(hit,role) || !CGRectContainsPoint(ax_rect(copy_ax_bounds(hit)),point)) return NO;
+    if ([role isEqual:@"AXSheet"] || [role isEqual:@"AXPopover"] || [role isEqual:@"AXMenu"] ||
+        [role isEqual:@"AXMenuItem"] || [role isEqual:@"AXTitleBar"] || [role isEqual:@"AXGrowArea"]) return NO;
+    NSString *subrole = copy_ax_string_attr(hit,kAXSubroleAttribute);
+    if ([@[@"AXCloseButton",@"AXFullScreenButton",@"AXMinimizeButton",@"AXZoomButton"] containsObject:subrole ?: @""])
+        return NO;
     if ((text_role(role) || [role isEqual:@"AXButton"]) && !copy_ax_bool_attr(hit,kAXEnabledAttribute,NO))
         return NO;
     id editor = nil;
     return scan_window(blocked,&point,&editor,NULL) && op.hit(op.policy,point.x,point.y,pid,wid);
+}
+
+bool cypher_dc_system_check_point(double x, double y, uint32_t display, double scale,
+                                  const char *const *deny, size_t count) {
+    @autoreleasepool {
+        return window_matches(op.target.pid,op.target.window_id,YES) && ordinary_window() &&
+            safe_point(CGPointMake(x,y),display,scale,build_blocked_set(deny,count));
+    }
 }
 
 static BOOL safe_editor(SystemEnvironment env, NSSet *blocked, uint32_t exclude) {
@@ -304,7 +353,13 @@ static BOOL safe_editor(SystemEnvironment env, NSSet *blocked, uint32_t exclude)
     if (!env.receiver || resolve_keyboard_target_pid(&op.target,exclude,blocked,KeyboardText,
         NULL,&pid,NULL) || !op.textReceiver || pid != (pid_t)op.target.pid) return NO;
     AXUIElementRef field = op.textReceiver;
-    return text_role(copy_ax_string_attr(field,kAXRoleAttribute)) &&
+    CGRect b = ax_rect(copy_ax_bounds(field));
+    CGPoint pt = CGPointMake(CGRectGetMidX(b),CGRectGetMidY(b));
+    return !CGRectIsEmpty(b) && op.hit && op.policy &&
+        CGRectContainsPoint(CGRectMake(op.target.origin_x,op.target.origin_y,op.target.width,op.target.height),pt) &&
+        op.hit(op.policy,pt.x,pt.y,pid,op.target.window_id) &&
+        exact_ax_hit(pt,pid,op.target.window_id,blocked) &&
+        text_role(copy_ax_string_attr(field,kAXRoleAttribute)) &&
         copy_ax_bool_attr(field,kAXEnabledAttribute,NO) &&
         receiver_identity((__bridge id)field) == env.receiver;
 }
@@ -312,7 +367,8 @@ static BOOL safe_editor(SystemEnvironment env, NSSet *blocked, uint32_t exclude)
 // Cleanup is up-only. If control has passed to another app or the user, a
 // global event at the old coordinate could click/drop on an unrelated window.
 // In that case release only to the still-identical owner, never warp or raise.
-static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env) {
+static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env,
+                         uint32_t display, double scale, NSSet *blocked) {
     pid_t pid = op.target.pid;
     CGWindowID wid = op.target.window_id;
     if ((e.kind != SysUp && e.kind != SysKeyUp) || !env.process ||
@@ -320,37 +376,63 @@ static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env) {
         !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return NO;
     NSDictionary *win = window_info(wid);
     if ([win[@"pid"] intValue] != pid) return NO;
+    CGEventSetFlags(ev,0);
     if (e.kind == SysUp) {
+        // A Stop during a hold, with no physical conflict: release in place
+        // only if both hit tests still identify the exact same live target.
+        // Never warp back after physical movement, post over a new surface
+        // or send a global up while a hardware button is down.
+        double x = 0, y = 0;
+        CGEventSetIntegerValueField(ev,kCGMouseEventClickState,0);
+        if (env.activity == atomic_load(&g_input_activity) && env.layout == screen_layout() &&
+            ordinary_window() && window_matches(pid,wid,YES) &&
+            safe_point(CGPointMake(e.x,e.y),display,scale,blocked) &&
+            input_geometry_matches(pid,wid) && window_matches(pid,wid,YES) &&
+            cypher_dc_current_cursor_position(&x,&y) && fabs(e.x-x)<1 && fabs(e.y-y)<1 &&
+            !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState,kCGMouseButtonLeft) &&
+            !physical_modifiers() && env.activity == atomic_load(&g_input_activity)) {
+            CGEventSetLocation(ev,CGPointMake(x,y));
+            CGEventPost(kCGHIDEventTap,ev);
+            return YES;
+        }
         if (!cypher_spi()->CGEventSetWindowLocation) return NO;
         CGEventSetIntegerValueField(ev,(CGEventField)91,wid);
         CGEventSetIntegerValueField(ev,(CGEventField)92,wid);
-        CGEventSetIntegerValueField(ev,kCGMouseEventClickState,0);
         cypher_spi()->CGEventSetWindowLocation(ev,CGPointMake(e.x-op.target.origin_x,e.y-op.target.origin_y));
     }
-    CGEventSetFlags(ev,0);
+    if (cypher_dc_process_epoch(pid) != env.process || [window_info(wid)[@"pid"] intValue] != pid)
+        return NO;
     CGEventPostToPid(pid,ev);
     return YES;
 }
 
 bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t display, double scale,
-                             uint32_t exclude, const char *const *deny, size_t count, bool cleanup) {
+                             uint32_t exclude, const char *const *deny, size_t count, bool cleanup,
+                             SystemCheck check, const void *context) {
     @autoreleasepool {
         CGEventRef ev = new_system_event(e);
         if (!ev) return false;
         BOOL sent = NO;
         @try {
-            if (cleanup) return release_only(ev,e,env);
+            NSSet *blocked = build_blocked_set(deny,count);
+            if (cleanup) return release_only(ev,e,env,display,scale,blocked);
             pid_t pid = op.target.pid;
             CGWindowID wid = op.target.window_id;
-            NSSet *blocked = build_blocked_set(deny,count);
             if (!op.foreground || env.front != (uint32_t)pid || env.focused_window != wid ||
                 !same_environment(env) || validate_bg_target_policy(pid,exclude,blocked,NULL) ||
-                !window_matches(pid,wid,YES) || !input_geometry_matches(pid,wid)) return false;
+                !window_matches(pid,wid,YES) || !ordinary_window() || !input_geometry_matches(pid,wid)) return false;
             if (e.kind >= SysKeyDown) {
+                if (e.kind == SysKeyDown && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,e.code))
+                    return false;
                 if (!safe_editor(env,blocked,exclude)) return false;
             } else if (!safe_point(CGPointMake(e.x,e.y),display,scale,blocked)) return false;
-            if (!same_environment(env) || !input_geometry_matches(pid,wid) ||
+            if (!check || !check(context) || !same_environment(env) || !input_geometry_matches(pid,wid) ||
                 !window_matches(pid,wid,YES)) return false;
+            if (e.kind == SysDrag && !CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                                               kCGMouseButtonLeft)) return false;
+            if (e.kind == SysDown && CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState,
+                                                               kCGMouseButtonLeft)) return false;
+            if (e.kind < SysKeyDown && !op.hit(op.policy,e.x,e.y,pid,wid)) return false;
             __block BOOL posted = NO;
             sent = deliver(^{
                 // Last, non-blocking fence inside the cancellation gate.

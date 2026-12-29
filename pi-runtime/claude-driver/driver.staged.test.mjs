@@ -124,6 +124,8 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   const act = z.object(shapeOf(z, tools.find((item) => item.name === "desktop_act").parameters));
   const batch = { actions: [{ type: "ax_press", refId: "e1" }, { type: "ax_menu", path: ["Format", "Bulleted List"] }, { type: "type_text", text: "你好🚀\nhello", paste: false }, { type: "click", x: 10, y: 20, clicks: 2 }], coordinateSpace: "image", focusMode: "background", maxSettleMs: 1200, screenshotAfter: false, expectedGeneration: 7 };
   assert.deepEqual(act.parse(batch), batch);
+  const visual = { action: { type: "click", x: 90, y: 180 }, expectedGeneration: 4503599627370495 };
+  assert.deepEqual(act.parse(visual), visual, "keep native generation and omitted focusMode");
   // Preserve explicit true so the engine can reject it rather than silently typing.
   const unsupported = { action: { type: "type_text", text: "hello", paste: true }, focusMode: "foreground" };
   assert.deepEqual(act.parse(unsupported), unsupported);
@@ -142,7 +144,7 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   assert.deepEqual(wins.parse(page), page);
   assert.deepEqual(act.parse(draw), draw);
   assert.deepEqual(delegated.parse(isolated), isolated);
-  const task = { app: "Notes", goal: "inspect window", maxSteps: 3 };
+  const task = { app: "Notes", goal: "inspect window", maxSteps: 3, backgroundOnly: true };
   assert.deepEqual(delegated.parse(task), task);
 });
 

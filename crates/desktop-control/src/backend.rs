@@ -22,6 +22,11 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
+    /// Opening a window may publish its native frame before an embedded
+    /// document is attached. Wait on that edge *before* capturing either
+    /// representation, without re-opening, inspecting twice or sending input.
+    fn await_window_content(&self, _budget_ms: u64) {}
+
     fn system_environment(&self, _window: &WindowInfo) -> Option<crate::system::Environment> {
         None
     }

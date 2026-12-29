@@ -237,6 +237,19 @@ pub struct CapturedEvent {
 }
 
 impl Driver for MockDesktopBackend {
+    fn check_point(&self, input: &SystemInput<'_>, point: Point) -> bool {
+        let win = input.window;
+        input.frame.environment.front != win.pid
+            || self
+                .hit_test(point.x, point.y, input.policy)
+                .is_ok_and(|h| {
+                    h.allowed
+                        && h.pid == Some(win.pid)
+                        && h.window_id == Some(win.window_id)
+                        && h.bundle_id == win.bundle_id
+                })
+    }
+
     fn warn(&self) -> bool {
         let mut s = self.sink.lock().unwrap();
         s.warnings += 1;

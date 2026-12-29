@@ -37,6 +37,47 @@ fn fresh_required() -> DesktopToolError {
 }
 
 impl DesktopController {
+    /// Do not turn a later screenshot into permission to take control back
+    /// from a user who intervened between tools. This includes explicit focus.
+    pub(super) async fn check_handoff(&self, guard: &DesktopGuard) -> Result<(), DesktopToolError> {
+        let yielded = || {
+            DesktopToolError::ToolFailed(
+            "[system.yielded] User activity or focus changed. No further input; stop and ask the user.".into())
+        };
+        let target = {
+            let slot = lock(&self.inner.lock_state);
+            let s = slot
+                .as_ref()
+                .filter(|s| s.lock_id == guard.lock_id && !s.yielded)
+                .ok_or_else(yielded)?;
+            s.system_target.clone()
+        };
+        if let Some((win, activity)) = target {
+            let backend = guard.backend.clone();
+            let epoch = self.inner.system_epoch(guard.chat_id(), &win);
+            let ok = tokio::task::spawn_blocking(move || {
+                backend.system_environment(&win).is_some_and(|env| {
+                    env.activity == activity
+                        && env.front == win.pid
+                        && env.focused_window == win.window_id
+                        && Some(env.process) == epoch
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !ok {
+                if let Some(s) = lock(&self.inner.lock_state)
+                    .as_mut()
+                    .filter(|s| s.lock_id == guard.lock_id)
+                {
+                    s.yielded = true;
+                }
+                return Err(yielded());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn plan_visual(
         &self,
         guard: &DesktopGuard,
@@ -45,7 +86,8 @@ impl DesktopController {
     ) -> Result<bool, DesktopToolError> {
         let continuing = lock(&self.inner.lock_state)
             .as_ref()
-            .is_some_and(|s| s.system_target == Some((win.pid, win.window_id)));
+            .and_then(|s| s.system_target.as_ref())
+            .is_some_and(|(w, _)| same_window(w, win));
         let backend = guard.backend.clone();
         let win = win.clone();
         let policy = guard.policy.clone();
@@ -91,7 +133,7 @@ impl DesktopController {
     ) -> Result<DesktopToolReply, DesktopToolError> {
         let id = (win.pid, win.window_id);
         let lock_id = guard.lock_id;
-        let (frame, run) = {
+        let (frame, run, worker) = {
             let mut slot = lock(&self.inner.lock_state);
             let s = slot
                 .as_mut()
@@ -113,7 +155,9 @@ impl DesktopController {
                 .ok_or_else(fresh_required)?;
             // Once this window has been brought forward there is no second
             // activation on loss of focus, even with a newer observation.
-            if s.system_target == Some(id)
+            if s.system_target
+                .as_ref()
+                .is_some_and(|(w, _)| (w.pid, w.window_id) == id)
                 && (frame.environment.front, frame.environment.focused_window) != id
             {
                 s.yielded = true;
@@ -121,10 +165,16 @@ impl DesktopController {
                     "[system.yielded] Focus changed; no input sent.".into(),
                 ));
             }
+            let worker = self
+                .inner
+                .input_worker
+                .clone()
+                .try_lock_owned()
+                .map_err(|_| fresh_required())?;
             let frame = s.visual.take().ok_or_else(fresh_required)?;
             s.last_screenshot = None;
             s.awaiting_observation = Some(id);
-            (frame, s.run.clone())
+            (frame, s.run.clone(), worker)
         };
         self.inner.clear_refs(guard);
         let backend = guard.backend.clone();
@@ -135,8 +185,17 @@ impl DesktopController {
         let expected = win.clone();
         let step = action.clone();
         let grant = grant.map(str::to_owned);
-        let baseline = self.probe_frame_signature(guard).await;
+        let activity = frame.environment.activity;
+        let stream = lock(&self.inner.lock_state)
+            .as_ref()
+            .is_some_and(|s| s.lock_id == lock_id && s.stream_active);
+        let baseline = if stream {
+            self.probe_frame_signature(guard).await
+        } else {
+            None
+        };
         let result = tokio::task::spawn_blocking(move || {
+            let _worker = worker;
             let inner = &controller.inner;
             let authorized = || {
                 let principal = match &grant {
@@ -190,7 +249,7 @@ impl DesktopController {
                         "[system.interrupted] Delivery unknown. Never replay.".into(),
                     )
                 })?;
-            s.system_target = Some(id);
+            s.system_target = Some((win.clone(), activity));
             match result {
                 Ok(Ok(outcome)) if outcome != SystemResult::Interrupted => outcome,
                 Ok(Err(_)) => {

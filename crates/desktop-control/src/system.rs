@@ -100,6 +100,7 @@ pub(crate) trait Driver: DesktopBackend {
     fn warn(&self) -> bool;
     fn quiet(&self) -> bool;
     fn activate(&self, input: &SystemInput<'_>) -> bool;
+    fn check_point(&self, input: &SystemInput<'_>, point: Point) -> bool;
     fn submit(&self, input: &SystemInput<'_>, event: Event<'_>, cleanup: bool) -> bool;
 }
 
@@ -153,6 +154,7 @@ impl<D: Driver> Sequence<'_, D> {
             Kind::KeyDown => {
                 self.release = Some(Event {
                     kind: Kind::KeyUp,
+                    flags: 0,
                     text: &[],
                     ..event
                 })
@@ -179,6 +181,16 @@ impl<D: Driver> Sequence<'_, D> {
             r.action,
             DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }
         );
+        let safe = |x, y| {
+            let point = Point::new(x, y);
+            let image_point = space.screen_to_image(x, y);
+            point.is_finite()
+                && image_point.is_finite()
+                && win.bounds.contains_point(point)
+                && (0.0..space.image_width as f64).contains(&image_point.x)
+                && (0.0..space.image_height as f64).contains(&image_point.y)
+                && self.driver.check_point(r, point)
+        };
         if !eligible(r.action)
             || env.process == 0
             || env.layout == 0
@@ -196,6 +208,23 @@ impl<D: Driver> Sequence<'_, D> {
                 })
             || r.frame.request.include_cursor
             || !self.valid()
+            || !match r.action {
+                DesktopAction::Click { x, y, .. }
+                | DesktopAction::MoveMouse { x, y }
+                | DesktopAction::Scroll { x, y, .. } => safe(*x, *y),
+                DesktopAction::Drag {
+                    from_x,
+                    from_y,
+                    to_x,
+                    to_y,
+                    ..
+                } => safe(*from_x, *from_y) && safe(*to_x, *to_y),
+                _ => {
+                    key && env.front == win.pid
+                        && env.focused_window == win.window_id
+                        && env.receiver != 0
+                }
+            }
             || !self.driver.warn()
         {
             return Err(refused());

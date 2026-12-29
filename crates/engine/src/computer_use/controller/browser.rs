@@ -291,6 +291,16 @@ impl DesktopController {
                     state.ui_refs.invalidate();
                     state.last_screenshot = None;
                     state.visual = None;
+                    state.system_target = None;
+                    // Closing a page cannot remove its untrusted instructions
+                    // from the actor's context. Fence enhanced access for the
+                    // rest of this principal, including after idle eviction.
+                    let mut approvals = lock(&self.inner.approvals);
+                    let session = approvals.entry(guard.chat_id().into()).or_default();
+                    session.isolated_page = true;
+                    session
+                        .approved
+                        .retain(|_, scope| !matches!(scope, super::AppScope::System(_)));
                 }
                 guard.backend.invalidate_refs();
                 tokio::task::spawn_blocking(move || -> Result<_> {

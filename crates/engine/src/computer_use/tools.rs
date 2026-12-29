@@ -55,6 +55,7 @@ pub(crate) struct DesktopRunArgs {
     pub goal: String,
     pub app: Option<String>,
     pub browser_url: Option<String>,
+    pub background_only: bool,
     pub max_steps: u32,
 }
 
@@ -66,6 +67,8 @@ struct RawDesktopRunArgs {
     #[serde(default, alias = "app_name", alias = "appName")]
     app: Option<String>,
     browser_url: Option<String>,
+    #[serde(default)]
+    background_only: bool,
     #[serde(default, alias = "max_steps")]
     max_steps: Option<u32>,
 }
@@ -91,7 +94,7 @@ pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     if let Some(url) = &raw.browser_url {
-        if app.is_some() {
+        if app.is_some() || raw.background_only {
             return Err(DesktopError::InvalidArgument {
                 detail: "Choose browserUrl or a native app, never both".into(),
             });
@@ -118,6 +121,7 @@ pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError
         goal,
         app,
         browser_url: raw.browser_url,
+        background_only: raw.background_only,
         max_steps,
     })
 }
@@ -306,6 +310,11 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
     match action.to_ascii_lowercase().as_str() {
         "list" => Ok(WindowsAction::List),
         "focus" => {
+            if raw.activate == Some(false) || parsed_focus_mode == Some(FocusMode::Background) {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "Focus conflicts with background-only operation".into(),
+                });
+            }
             let window_id = raw.window_id.ok_or_else(|| DesktopError::InvalidArgument {
                 detail: "desktop_windows action='focus' requires windowId".into(),
             })?;

@@ -63,8 +63,11 @@ test("staged isolated Chrome: Agy receives the same page, input and delegated se
   assert.ok(direct.desktop_windows.action.anyOf.some((v) => v.const === "open_browser"));
   assert.equal(direct.desktop_windows.url.maxLength, 200);
   assert.equal(direct.desktop_act.target.const, "isolated_browser");
+  assert.match(direct.desktop_act.expectedGeneration.description, /visualGeneration/);
+  assert.equal(direct.desktop_act.system, undefined);
   const delegated = await get("run");
   assert.equal(delegated.desktop_run.browserUrl.maxLength, 200);
+  assert.equal(delegated.desktop_run.backgroundOnly.type, "boolean");
   assert.equal(delegated.desktop_act, undefined);
 });
 

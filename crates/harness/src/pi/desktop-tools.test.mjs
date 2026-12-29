@@ -119,6 +119,8 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   assert.match(DESKTOP_CONTROL_PROMPT, /open_app/);
   assert.match(DESKTOP_CONTROL_PROMPT, /activate: false/);
   assert.match(DESKTOP_CONTROL_PROMPT, /focusMode/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /visualGeneration.*expectedGeneration.*not_sent_reobserve/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /enhanced app consent/);
   assert.match(DESKTOP_CONTROL_PROMPT, /observe/);
   assert.match(DESKTOP_CONTROL_PROMPT, /ax_menu/);
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
@@ -462,7 +464,7 @@ test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards 
   );
   const runDesc = DESKTOP_RUN_TOOL_DESCRIPTORS[0];
   assert.equal(runDesc.exposure, "model-only");
-  assert.deepEqual(Object.keys(runDesc.parameters.properties).sort(), ["app", "browserUrl", "goal", "maxSteps"]);
+  assert.deepEqual(Object.keys(runDesc.parameters.properties).sort(), ["app", "backgroundOnly", "browserUrl", "goal", "maxSteps"]);
   assert.deepEqual(runDesc.parameters.required, ["goal"]);
   assert.equal(runDesc.parameters.properties.maxSteps.minimum, 1);
   assert.equal(runDesc.parameters.properties.maxSteps.maximum, 40);
@@ -483,7 +485,7 @@ test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards 
       isError: false,
     };
   };
-  const args = { goal: "Create a note titled Hello", app: "Notes", maxSteps: 10 };
+  const args = { goal: "Create a note titled Hello", app: "Notes", maxSteps: 10, backgroundOnly: true };
   const result = await registered.get("desktop_run").execute("call-run-1", args);
   assert.equal(result.isError, undefined);
   assert.equal(result.content.length, 2);

@@ -214,6 +214,7 @@ struct SessionApprovals {
     run: Option<String>,
     approved: HashMap<ApprovalKey, AppScope>,
     background_requested: HashSet<ApprovalKey>,
+    isolated_page: bool,
     allow_all_non_sensitive_apps: bool,
 }
 
@@ -271,7 +272,7 @@ struct ActiveDesktopLock {
     serial: Arc<tokio::sync::Mutex<()>>,
     last_screenshot: Option<SessionScreenshotSpace>,
     visual: Option<cypher_desktop_control::system::VisualFrame>,
-    system_target: Option<(u32, u32)>,
+    system_target: Option<(WindowInfo, u64)>,
     yielded: bool,
     scratch_dir: PathBuf,
     next_screenshot_seq: u64,
@@ -309,6 +310,9 @@ pub(super) struct DesktopInner {
     approval_override: Mutex<Option<ApprovalBridge>>,
     lock_state: Mutex<Option<ActiveDesktopLock>>,
     retiring: std::sync::atomic::AtomicBool,
+    // Outlives an abandoned RPC until its blocking worker has released any
+    // held input. A new lock must not race the previous owner's cleanup.
+    input_worker: Arc<tokio::sync::Mutex<()>>,
     next_lock_id: Mutex<u64>,
     approvals: Mutex<HashMap<String, SessionApprovals>>,
     pub(super) active_subruns: Mutex<HashMap<String, Arc<Mutex<SubRunTracker>>>>,
@@ -601,6 +605,7 @@ impl DesktopController {
                 approval_override: Mutex::new(None),
                 lock_state: Mutex::new(None),
                 retiring: std::sync::atomic::AtomicBool::new(false),
+                input_worker: Arc::new(tokio::sync::Mutex::new(())),
                 next_lock_id: Mutex::new(1),
                 approvals: Mutex::new(HashMap::new()),
                 active_subruns: Mutex::new(HashMap::new()),
@@ -916,10 +921,11 @@ impl DesktopController {
 
         let (lock_id, cancel, async_cancel, newly_acquired, guard_label) = {
             let mut slot = lock(&self.inner.lock_state);
-            if self
-                .inner
-                .retiring
-                .load(std::sync::atomic::Ordering::Acquire)
+            if self.inner.input_worker.try_lock().is_err()
+                || self
+                    .inner
+                    .retiring
+                    .load(std::sync::atomic::Ordering::Acquire)
             {
                 return Err(DesktopToolError::ToolFailed(
                     "Desktop control is stopping".into(),
@@ -1213,6 +1219,7 @@ impl DesktopController {
                 .as_ref()
                 .map(|w| (w.pid, w.window_id))
         });
+        let background_only = tracker.as_ref().is_some_and(|t| lock(t).background_only);
         let result = async {
         // If this call originates from an active `desktop_run` sub-runner, enforce its
         // step cap (`maxSteps`) and append a privacy-safe action summary.
@@ -1222,6 +1229,10 @@ impl DesktopController {
             None
         };
         let is_read_only = self.inner.is_read_only_session(chat_id);
+        if tool == "desktop_act" || (tool == "desktop_windows" &&
+            !matches!(parse_windows_args(args.clone()), Ok(WindowsAction::List))) {
+            self.check_handoff(&guard).await?;
+        }
 
         if let Some(tracker) = &tracker {
             let st = lock(tracker);
@@ -1247,6 +1258,9 @@ impl DesktopController {
             "desktop_windows" => {
                 let action = parse_windows_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                if background_only && matches!(action, WindowsAction::Focus { .. } | WindowsAction::OpenApp {activate:true,..}) {
+                    return Err(DesktopToolError::ToolFailed("This run forbids activation.".into()));
+                }
                 if matches!(
                     action,
                     WindowsAction::Focus { .. } | WindowsAction::OpenApp { .. }
@@ -1295,7 +1309,13 @@ impl DesktopController {
                         "desktop_act is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to perform desktop actions.".into(),
                     ));
                 }
-                let parsed = act.expect("desktop_act parsed before locking").map_err(failed)?;
+                let mut parsed = act.expect("desktop_act parsed before locking").map_err(failed)?;
+                if background_only {
+                    if parsed.focus_mode == FocusMode::Foreground {
+                        return Err(DesktopToolError::ToolFailed("Background-only run; no input sent.".into()));
+                    }
+                    parsed.automatic = false;
+                }
                 if let Some((step, max_steps)) = subrun_step {
                     guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
                 }
@@ -1727,6 +1747,24 @@ impl DesktopController {
         let should_observe =
             observe.unwrap_or_else(|| self.inner.has_active_subrun(guard.chat_id()));
         let obs = if should_observe && let Some(ref win) = matched_window {
+            let remaining = wait_ms.saturating_sub(elapsed_ms(settle_start));
+            if remaining > 0 {
+                let backend = guard.backend.clone();
+                let expected = win.clone();
+                let cancel = guard.cancel.clone();
+                let policy = guard.policy.clone();
+                tokio::task::spawn_blocking(move || {
+                    verify_window(backend.as_ref(), &policy, &expected)?;
+                    approved_operation(&cancel, Some(&expected), None, || {
+                        backend.await_window_content(remaining);
+                        Ok(())
+                    })
+                })
+                .await
+                .map_err(|_| failed(stale_window()))?
+                .map_err(failed)?;
+                guard.ensure_not_cancelled()?;
+            }
             self.observe_window(guard, win).await
         } else {
             WindowObservation::default()
@@ -2333,11 +2371,17 @@ impl DesktopController {
             let win = bound_window
                 .as_ref()
                 .ok_or_else(|| failed(stale_window()))?;
-            if lock(&self.inner.lock_state)
-                .as_ref()
-                .is_some_and(|s| s.yielded)
+            if let Some(generation) = parsed.expected_generation.filter(|g| *g >= 1 << 51)
+                && !lock(&self.inner.lock_state).as_ref().is_some_and(|s| {
+                    s.lock_id == guard.lock_id
+                        && s.visual
+                            .as_ref()
+                            .is_some_and(|f| f.generation == generation)
+                })
             {
-                return Err(DesktopToolError::ToolFailed("[system.yielded] Control yielded. No input sent. Stop and ask the user before continuing.".into()));
+                return Err(DesktopToolError::ToolFailed(
+                    "[system.not-sent] Stale visual generation. Inspect this window again.".into(),
+                ));
             }
             if parsed.automatic
                 && let Some(epoch) = self.inner.system_epoch(guard.chat_id(), win)
@@ -3143,11 +3187,20 @@ impl DesktopController {
             {
                 return Err(failed(stale_window()));
             }
-            return Ok(scope);
+            return Ok(
+                if lock(&self.inner.approvals)
+                    .get(guard.chat_id())
+                    .is_some_and(|s| s.background_requested.contains(&key))
+                {
+                    AppScope::Background
+                } else {
+                    scope
+                },
+            );
         }
 
         let question_id = format!("computer-use-app-{}", uuid::Uuid::new_v4());
-        let question = app_approval_question(
+        let mut question = app_approval_question(
             question_id.clone(),
             pid,
             app_name,
@@ -3156,6 +3209,26 @@ impl DesktopController {
             tool_name,
             tool_call_id,
         );
+        if self.inner.is_read_only_session(guard.chat_id())
+            || !matches!(key, ApprovalKey::BundleId(..))
+            || lock(&self.inner.approvals)
+                .get(guard.chat_id())
+                .is_some_and(|s| s.isolated_page)
+        {
+            question
+                .options
+                .retain(|option| option != cypher_proto::CU_SYSTEM_OPTION);
+            let note = "This session: background or targeted access only, subject to current permissions. No system input.";
+            question.question = format!("Allow access to {app_name}? {note}");
+            if let Some(card) = question.permission.as_mut().and_then(|p| p.card.as_mut()) {
+                card.text.en.why = vec![cypher_proto::CardSegment {
+                    text: note.into(),
+                    code: false,
+                    label: false,
+                    mark: None,
+                }];
+            }
+        }
         let label = bundle_id.unwrap_or(app_name);
         self.request_approval(guard, key, question_id, question, label)
             .await
@@ -3204,6 +3277,10 @@ impl DesktopController {
             .then(|| guard.backend.process_epoch(pid))
             .flatten();
         guard.update_hud("Awaiting approval", Some(target_label.to_string()));
+        let offered = question
+            .options
+            .iter()
+            .any(|o| o == cypher_proto::CU_SYSTEM_OPTION);
 
         let rx = self
             .inner
@@ -3230,7 +3307,8 @@ impl DesktopController {
         let app = !matches!(key, ApprovalKey::DisplayCapture(_));
         let scope = match choice {
             cypher_proto::CU_SYSTEM_ACK
-                if matches!(key, ApprovalKey::BundleId(..))
+                if offered
+                    && matches!(key, ApprovalKey::BundleId(..))
                     && !self.inner.is_read_only_session(guard.chat_id()) =>
             {
                 if pid != 0 && (epoch.is_none() || guard.backend.process_epoch(pid) != epoch) {
@@ -3371,7 +3449,11 @@ impl DesktopInner {
         let approvals = lock(&self.approvals);
         let set = approvals.get(chat_id)?;
         match set.approved.get(&key)? {
-            AppScope::System(epoch) if !set.background_requested.contains(&key) => *epoch,
+            AppScope::System(epoch)
+                if !set.isolated_page && !set.background_requested.contains(&key) =>
+            {
+                *epoch
+            }
             _ => None,
         }
     }

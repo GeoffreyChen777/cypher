@@ -2013,7 +2013,11 @@ static CFTypeRef copy_inspection_children(AXUIElementRef elem, pid_t host, NSStr
                                           AxWalkCtx *ctx) CF_RETURNS_RETAINED {
     CFTypeRef children = NULL;
     AXError err = AXUIElementCopyAttributeValue(elem,kAXChildrenAttribute,&children);
-    if (!err) return children;
+    if (!err) {
+        if (!ctx->attachment_deadline || ![role isEqual:@"AXGroup"] || !children ||
+            CFGetTypeID(children) != CFArrayGetTypeID() || CFArrayGetCount(children)) return children;
+        err = kAXErrorNoValue;
+    }
     if (children) CFRelease(children);
     if (err != kAXErrorNoValue || host != (pid_t)op.target.pid || ![role isEqual:@"AXGroup"] ||
         NSThread.isMainThread || cancelled()) return NULL;
@@ -2041,6 +2045,29 @@ static CFTypeRef copy_inspection_children(AXUIElementRef elem, pid_t host, NSStr
         usleep(3000);
     }
     return NULL;
+}
+
+void cypher_dc_await_window_content(uint64_t budget_ms) {
+    @autoreleasepool {
+        pid_t pid = op.target.pid;
+        if (!budget_ms || NSThread.isMainThread || !window_matches(pid,op.target.window_id,YES)) return;
+        AxWalkCtx ctx = {.attachment_deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) +
+            MIN(budget_ms,600) * 1000000ULL};
+        AXUIElementRef window = copy_ax_window_for_cg_window(pid,op.target.window_id,CGRectZero,nil);
+        if (!window) return;
+        NSArray *children = ax_copy_children_array(window);
+        for (id child in children) {
+            if (cancelled() || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= ctx.attachment_deadline) break;
+            AXUIElementRef elem = (__bridge AXUIElementRef)child;
+            if (!owns_element(elem,pid,YES)) continue;
+            AXUIElementSetMessagingTimeout(elem,0.04f);
+            NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+            if (![role isEqual:@"AXGroup"]) continue;
+            CFTypeRef edge = copy_inspection_children(elem,pid,role,&ctx);
+            if (edge) CFRelease(edge);
+        }
+        CFRelease(window);
+    }
 }
 
 static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
@@ -3789,7 +3816,15 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 contentErr = err;
                 dispatch_semaphore_signal(contentSem);
             }];
-            if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+            BOOL contentReady = NO;
+            for (int i = 0; i < 300 && !cancelled(); ++i) {
+                if (!dispatch_semaphore_wait(contentSem,dispatch_time(DISPATCH_TIME_NOW,50 * NSEC_PER_MSEC))) {
+                    contentReady = YES;
+                    break;
+                }
+            }
+            if (cancelled()) return CYPHER_DC_ERR_ABORTED;
+            if (!contentReady) {
                 set_error(err_out, @"timed out querying ScreenCaptureKit shareable content");
                 return CYPHER_DC_ERR_SYSTEM;
             }
@@ -4003,6 +4038,13 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 config.scalesToFit = YES;
                 config.pixelFormat = (OSType)0x42475241; // 'BGRA'
                 config.captureResolution = SCCaptureResolutionBest;
+                if (is_window) {
+                    // Image zero must be the bound frame origin, not the
+                    // WindowServer shadow or a screen-clipped margin.
+                    config.ignoreShadowsSingleWindow = YES;
+                    config.ignoreGlobalClipSingleWindow = YES;
+                    if (@available(macOS 14.2, *)) config.includeChildWindows = NO;
+                }
                 if (has_region) {
                     config.sourceRect = CGRectMake(
                         captureBounds.origin.x - targetBounds.origin.x,

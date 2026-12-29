@@ -121,6 +121,7 @@ impl Drop for OperationScope<'_> {
 
 unsafe extern "C" {
     fn cypher_dc_process_epoch(pid: u32) -> u64;
+    fn cypher_dc_await_window_content(budget_ms: u64);
     fn cypher_dc_enter(
         target: CypherDcTargetWindow,
         bundle: *const c_char,
@@ -473,6 +474,10 @@ impl NativeDesktopBackend {
 }
 
 impl DesktopBackend for NativeDesktopBackend {
+    fn await_window_content(&self, budget_ms: u64) {
+        unsafe { cypher_dc_await_window_content(budget_ms) }
+    }
+
     fn system_environment(&self, window: &WindowInfo) -> Option<Environment> {
         let token = CancellationToken::new();
         let target = DesktopTarget::from_window(window, FocusMode::Background);
@@ -1621,7 +1626,19 @@ unsafe extern "C" {
     fn cypher_dc_system_plan(x: f64, y: f64, deny: *const *const c_char, count: usize) -> i32;
     fn cypher_dc_system_warn() -> bool;
     fn cypher_dc_system_idle() -> bool;
-    fn cypher_dc_system_activate(env: Environment) -> bool;
+    fn cypher_dc_system_check_point(
+        x: f64,
+        y: f64,
+        display: u32,
+        scale: f64,
+        deny: *const *const c_char,
+        count: usize,
+    ) -> bool;
+    fn cypher_dc_system_activate(
+        env: Environment,
+        check: extern "C" fn(*const c_void) -> bool,
+        ctx: *const c_void,
+    ) -> bool;
     fn cypher_dc_system_submit(
         env: Environment,
         e: RawSystemEvent,
@@ -1631,6 +1648,8 @@ unsafe extern "C" {
         deny: *const *const c_char,
         count: usize,
         cleanup: bool,
+        check: extern "C" fn(*const c_void) -> bool,
+        ctx: *const c_void,
     ) -> bool;
     fn cypher_dc_check_constructed_event(e: RawSystemEvent) -> bool;
     fn cypher_dc_clear_receiver();
@@ -1640,7 +1659,42 @@ pub(crate) fn check_constructed_event(event: Event<'_>) -> bool {
     unsafe { cypher_dc_check_constructed_event(event.into()) }
 }
 
+extern "C" fn still_authorized(ctx: *const c_void) -> bool {
+    // Borrowed only for this synchronous activation/post, outside the
+    // cancellation mutex. Never unwind through Obj-C.
+    let input = unsafe { &*ctx.cast::<SystemInput<'_>>() };
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        !input.cancel.is_cancelled() && (input.authorized)()
+    }))
+    .unwrap_or(false)
+}
+
 impl Driver for NativeDesktopBackend {
+    fn check_point(&self, input: &SystemInput<'_>, point: Point) -> bool {
+        let win = input.window;
+        let mode = if input.frame.environment.front == win.pid {
+            FocusMode::Foreground
+        } else {
+            FocusMode::Background
+        };
+        let target = DesktopTarget::from_window(win, mode);
+        let Ok(_scope) = OperationScope::enter(input.cancel, Some(&target), None) else {
+            return false;
+        };
+        let blocked = BlockedCList::from_policy(input.policy);
+        unsafe {
+            cypher_dc_set_hit_check(verify_foreground_hit, ptr::from_ref(input.policy).cast());
+            cypher_dc_system_check_point(
+                point.x,
+                point.y,
+                win.display_id,
+                win.backing_scale,
+                blocked.as_ptr(),
+                blocked.len(),
+            )
+        }
+    }
+
     fn warn(&self) -> bool {
         unsafe { cypher_dc_system_warn() }
     }
@@ -1654,12 +1708,22 @@ impl Driver for NativeDesktopBackend {
         let Ok(_scope) = OperationScope::enter(input.cancel, Some(&target), None) else {
             return false;
         };
-        unsafe { cypher_dc_system_activate(input.frame.environment) }
+        unsafe {
+            cypher_dc_system_activate(
+                input.frame.environment,
+                still_authorized,
+                ptr::from_ref(input).cast(),
+            )
+        }
     }
 
     fn submit(&self, input: &SystemInput<'_>, event: Event<'_>, cleanup: bool) -> bool {
         let target = DesktopTarget::from_window(input.window, FocusMode::Foreground);
-        let Ok(_scope) = OperationScope::enter(input.cancel, Some(&target), None) else {
+        // A cancelled scope cannot perform AX checks. An up-only cleanup may
+        // still validate the last point, never start another gesture.
+        let release = CancellationToken::new();
+        let token = if cleanup { &release } else { input.cancel };
+        let Ok(_scope) = OperationScope::enter(token, Some(&target), None) else {
             return false;
         };
         let blocked = BlockedCList::from_policy(input.policy);
@@ -1676,6 +1740,8 @@ impl Driver for NativeDesktopBackend {
                 blocked.as_ptr(),
                 blocked.len(),
                 cleanup,
+                still_authorized,
+                ptr::from_ref(input).cast(),
             )
         }
     }
