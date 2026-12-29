@@ -320,6 +320,25 @@ impl Bots {
         bot.validate().map_err(EngineError::Other)?;
         let folder = self.inner.root.join(&bot.id);
         create_private_dir(&folder)?;
+        let mut config = ChatConfig {
+            harness: HarnessId::Pi,
+            model: None,
+            reasoning: request.reasoning,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+        };
+        let mut initial_choice = cypher_proto::SessionChoice {
+            model: request
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_string),
+            thinking: None,
+            fast: None,
+        };
+        initial_choice.clamp();
+        initial_choice.apply(&mut config);
         let chat = Chat {
             id: bot.chat_id.clone(),
             device_id: bot.host_device_id.clone(),
@@ -329,13 +348,7 @@ impl Bots {
             cwd: Some(folder.to_string_lossy().into_owned()),
             branch: None,
             checkout_id: None,
-            config: Some(ChatConfig {
-                harness: HarnessId::Pi,
-                model: request.model.filter(|m| !m.is_empty()),
-                reasoning: request.reasoning,
-                model_options: Default::default(),
-                sandbox: SandboxLevel::ReadOnly,
-            }),
+            config: Some(config),
             last_message_preview: None,
             last_message_at: None,
             created_at: now,

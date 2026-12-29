@@ -297,6 +297,19 @@ pub fn claude_subscription_model(model: &str) -> Option<&str> {
         .filter(|id| !id.is_empty() && !id.contains('/'))
 }
 
+/// The provider id of Antigravity's models on the wire: a catalogue row or a
+/// session choice `antigravity/<Antigravity model id>`.
+pub const ANTIGRAVITY_PROVIDER: &str = "antigravity";
+
+/// The Antigravity model an Antigravity pick names: `antigravity/<id>` → `<id>`.
+/// `None` for any other provider's model (or a bare id).
+pub fn antigravity_model(model: &str) -> Option<&str> {
+    model
+        .strip_prefix(ANTIGRAVITY_PROVIDER)?
+        .strip_prefix('/')
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// Who started a session when a workspace did ([`Chat::started_by`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1291,5 +1304,24 @@ mod tests {
             "https://avatars.example.com/a.png"
         );
         assert_eq!(serde_json::from_value::<AuthState>(value).unwrap(), state);
+    }
+
+    #[test]
+    fn antigravity_model_strips_provider_prefix_and_rejects_invalid_ids() {
+        assert_eq!(
+            antigravity_model("antigravity/gemini-4-neon"),
+            Some("gemini-4-neon")
+        );
+        assert_eq!(
+            antigravity_model("antigravity/gemini-4-hydrogen"),
+            Some("gemini-4-hydrogen")
+        );
+        assert_eq!(antigravity_model("antigravity/"), None);
+        assert_eq!(antigravity_model("antigravity/a/b"), None);
+        assert_eq!(antigravity_model("antigravity"), None);
+        assert_eq!(antigravity_model("gemini-4-neon"), None);
+        assert_eq!(antigravity_model("openai-codex/gpt-6.3-astra"), None);
+        assert_eq!(antigravity_model("claude-bridge/claude-opus-5-5"), None);
+        assert_eq!(antigravity_model(""), None);
     }
 }

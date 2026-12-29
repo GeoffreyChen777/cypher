@@ -2050,3 +2050,215 @@ async fn size_rollover_continues_parallel_topic_in_place_without_hijacking_focus
 
     rig.core.shutdown().await;
 }
+
+/// Opening a parallel topic with an explicit GPT (or Claude subscription) model
+/// while the primary topic runs on Antigravity clears the copied `runtime`
+/// marker and dispatches the new topic's initial prompt onto Pi (or ClaudeCode),
+/// while omitting `model` continues to inherit Antigravity.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_workspace_topic_routes_cross_runtime_from_antigravity_primary() {
+    type MultiTopicRuns = Arc<Mutex<Vec<(HarnessId, String, RunRequest)>>>;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let runs: MultiTopicRuns = Arc::default();
+    let registry = cypher_engine::HarnessRegistry::new();
+    for id in [HarnessId::Pi, HarnessId::ClaudeCode, HarnessId::Antigravity] {
+        let seen = runs.clone();
+        registry.register(Arc::new(support::TestHarness::new(
+            id,
+            "TopicMulti",
+            move |request, controls| {
+                if controls.host.one_shot || request.prompt.contains("concise 3-5 word title") {
+                    return support::reply(id, &request, "title", "Title");
+                }
+                let chat_id = controls.host.chat_id.clone().unwrap_or_default();
+                seen.lock()
+                    .unwrap()
+                    .push((id, chat_id.clone(), request.clone()));
+                support::reply(id, &request, &format!("sess-{id:?}-{chat_id}"), "ok")
+            },
+        )));
+    }
+    let core = support::test_engine(|| {
+        EngineCore::assemble(&data, Arc::new(registry), HarnessId::Pi, None)
+    });
+    core.memory.hold_nightly_passes(true);
+    core.bots.hold_topics_host(true);
+    let client = cypher_rpc::memory_client(core.rpc_service());
+
+    // CreateBot with `antigravity/gemini-4-neon` normalizes config.harness to Antigravity.
+    let bot: Bot = serde_json::from_value(
+        client
+            .call(
+                methods::CREATE_BOT,
+                serde_json::json!({
+                    "targetDeviceId": core.device_id,
+                    "name": "AgyAtlas",
+                    "model": "antigravity/gemini-4-neon",
+                    "reasoning": "medium",
+                    "scope": BotScope::default(),
+                }),
+            )
+            .await
+            .expect("CreateBot"),
+    )
+    .expect("Bot");
+    let primary_chat = core.workspace.chat(&bot.chat_id).unwrap().unwrap();
+    let primary_cfg = primary_chat.config.unwrap();
+    assert_eq!(primary_cfg.harness, HarnessId::Antigravity);
+    assert_eq!(primary_cfg.model.as_deref(), Some("gemini-4-neon"));
+    core.workspace
+        .set_chat_runtime(&bot.chat_id, "antigravity")
+        .unwrap();
+
+    let runs_for = |chat_id: &str| -> Vec<(HarnessId, RunRequest)> {
+        runs.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, cid, _)| cid == chat_id)
+            .map(|(h, _, req)| (*h, req.clone()))
+            .collect()
+    };
+
+    // 1. OpenWorkspaceTopic overriding to GPT -> config.harness == Pi, runtime == None, dispatched on Pi.
+    let gpt_reply: p::OpenWorkspaceTopicReply = serde_json::from_value(
+        client
+            .call(
+                methods::OPEN_WORKSPACE_TOPIC,
+                serde_json::to_value(p::OpenWorkspaceTopicRequest {
+                    bot_id: bot.id.clone(),
+                    title: Some("GPT Topic".into()),
+                    prompt: Some("Start on GPT".into()),
+                    model: Some("openai-codex/gpt-6.3-astra".into()),
+                    thinking: Some(ReasoningLevel::High),
+                    fast: Some(true),
+                    from_routine_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("OpenWorkspaceTopic GPT"),
+    )
+    .expect("OpenWorkspaceTopicReply");
+
+    let gpt_chat = core.workspace.chat(&gpt_reply.chat_id).unwrap().unwrap();
+    let gpt_cfg = gpt_chat.config.as_ref().expect("config");
+    assert_eq!(gpt_cfg.harness, HarnessId::Pi);
+    assert_eq!(gpt_cfg.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+    assert_eq!(
+        gpt_chat.runtime, None,
+        "copied Antigravity runtime must be cleared"
+    );
+
+    let first_gpt = wait_for_some("GPT topic initial prompt dispatched", || {
+        runs_for(&gpt_reply.chat_id).into_iter().next()
+    })
+    .await;
+    assert_eq!(first_gpt.0, HarnessId::Pi);
+    assert_eq!(
+        first_gpt.1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert_eq!(first_gpt.1.reasoning, Some(ReasoningLevel::High));
+    assert_eq!(
+        first_gpt.1.model_options.get(p::FAST_MODEL_OPTION),
+        Some(&serde_json::json!(true))
+    );
+    assert!(
+        !runs_for(&gpt_reply.chat_id)
+            .iter()
+            .any(|(h, _)| *h == HarnessId::Antigravity)
+    );
+
+    // Focus back to the Antigravity primary topic so subsequent opens inherit from it.
+    client
+        .call(
+            methods::FOCUS_WORKSPACE_TOPIC,
+            serde_json::to_value(p::FocusWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                chat_id: bot.chat_id.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("FocusWorkspaceTopic");
+
+    // 2. OpenWorkspaceTopic overriding to Claude subscription -> routed to ClaudeCode + runtime = "claude-sdk".
+    let claude_reply: p::OpenWorkspaceTopicReply = serde_json::from_value(
+        client
+            .call(
+                methods::OPEN_WORKSPACE_TOPIC,
+                serde_json::to_value(p::OpenWorkspaceTopicRequest {
+                    bot_id: bot.id.clone(),
+                    title: Some("Claude Topic".into()),
+                    prompt: Some("Start on Claude".into()),
+                    model: Some("claude-bridge/claude-opus-5-5".into()),
+                    thinking: None,
+                    fast: None,
+                    from_routine_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("OpenWorkspaceTopic Claude"),
+    )
+    .expect("OpenWorkspaceTopicReply");
+    let first_claude = wait_for_some("Claude topic initial prompt dispatched", || {
+        runs_for(&claude_reply.chat_id).into_iter().next()
+    })
+    .await;
+    assert_eq!(first_claude.0, HarnessId::ClaudeCode);
+    assert_eq!(first_claude.1.model.as_deref(), Some("claude-opus-5-5"));
+    let claude_chat = core.workspace.chat(&claude_reply.chat_id).unwrap().unwrap();
+    assert_eq!(claude_chat.runtime.as_deref(), Some(p::CLAUDE_SDK_RUNTIME));
+    assert!(
+        !runs_for(&claude_reply.chat_id)
+            .iter()
+            .any(|(h, _)| *h == HarnessId::Antigravity)
+    );
+
+    // Focus back to the Antigravity primary topic and open a topic with no model override -> inherits Antigravity.
+    client
+        .call(
+            methods::FOCUS_WORKSPACE_TOPIC,
+            serde_json::to_value(p::FocusWorkspaceTopicRequest {
+                bot_id: bot.id.clone(),
+                chat_id: bot.chat_id.clone(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("FocusWorkspaceTopic");
+    let agy_reply: p::OpenWorkspaceTopicReply = serde_json::from_value(
+        client
+            .call(
+                methods::OPEN_WORKSPACE_TOPIC,
+                serde_json::to_value(p::OpenWorkspaceTopicRequest {
+                    bot_id: bot.id.clone(),
+                    title: Some("Inherit Agy Topic".into()),
+                    prompt: Some("Stay on Antigravity".into()),
+                    model: None,
+                    thinking: None,
+                    fast: None,
+                    from_routine_id: None,
+                })
+                .unwrap(),
+            )
+            .await
+            .expect("OpenWorkspaceTopic inherit"),
+    )
+    .expect("OpenWorkspaceTopicReply");
+    let first_agy = wait_for_some("inherited Antigravity topic dispatched", || {
+        runs_for(&agy_reply.chat_id).into_iter().next()
+    })
+    .await;
+    assert_eq!(first_agy.0, HarnessId::Antigravity);
+    assert_eq!(first_agy.1.model.as_deref(), Some("gemini-4-neon"));
+    let agy_chat = core.workspace.chat(&agy_reply.chat_id).unwrap().unwrap();
+    assert_eq!(agy_chat.runtime.as_deref(), Some("antigravity"));
+
+    core.shutdown().await;
+}

@@ -642,6 +642,7 @@ impl Bots {
                 sandbox: level,
                 ..bot_config
             };
+            config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
             choice.apply(&mut config);
 
             let session_id = new_id();
@@ -884,6 +885,9 @@ impl Bots {
             .unwrap_or_else(|| self.folder(&bot.id).to_string_lossy().into_owned());
         let now = chrono::Utc::now();
         let mut config = bot_chat.and_then(|c| c.config);
+        if let Some(config) = config.as_mut() {
+            config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
+        }
         if !work.coordinator_choice.is_empty() {
             let config = config.get_or_insert_with(|| p::ChatConfig {
                 harness: p::HarnessId::Pi,

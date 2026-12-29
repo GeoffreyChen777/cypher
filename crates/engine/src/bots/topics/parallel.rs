@@ -112,11 +112,23 @@ impl Bots {
         };
         choice.clamp();
         choice.apply(&mut config);
+        config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
 
         let mut new_chat = match primary_chat.as_ref() {
             Some(from) => new_topic_chat(&bot, from, &chat_id, now),
             None => fresh_topic_chat(&bot, &folder, &chat_id, now),
         };
+        let prior_runtime = primary_chat
+            .as_ref()
+            .and_then(crate::session::native::chat_runtime);
+        let switching_to_claude_subscription = choice
+            .model
+            .as_deref()
+            .and_then(p::claude_subscription_model)
+            .is_some();
+        if prior_runtime != Some(config.harness) || switching_to_claude_subscription {
+            new_chat.runtime = None;
+        }
         new_chat.cwd = Some(folder.to_string_lossy().into_owned());
         new_chat.config = Some(config);
         if let Some(ref title) = title {

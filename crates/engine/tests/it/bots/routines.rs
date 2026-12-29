@@ -1945,3 +1945,328 @@ async fn a_routine_prompt_over_its_cap_is_refused_not_cut() {
     assert_eq!(routine(&core, "r-long").prompt, def.prompt);
     core.shutdown().await;
 }
+
+/// Under an Antigravity workspace topic, workspace and project routines route
+/// explicit GPT overrides to Pi (both on fresh runs and when switching a
+/// standing Antigravity session to GPT), while a project routine without a
+/// model override inherits Antigravity.
+#[tokio::test(flavor = "multi_thread")]
+async fn antigravity_topic_routines_route_cross_runtime_fresh_and_standing() {
+    type MultiRoutineRuns = Arc<Mutex<Vec<(HarnessId, String, RunRequest)>>>;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let data = root.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let runs: MultiRoutineRuns = Arc::default();
+    let registry = cypher_engine::HarnessRegistry::new();
+    for id in [HarnessId::Pi, HarnessId::ClaudeCode, HarnessId::Antigravity] {
+        let seen = runs.clone();
+        registry.register(Arc::new(TestHarness::new(
+            id,
+            "RoutineMulti",
+            move |request, controls| {
+                if controls.host.one_shot || request.prompt.contains("concise 3-5 word title") {
+                    return support::reply(id, &request, "title", "Title");
+                }
+                let chat_id = controls.host.chat_id.clone().unwrap_or_default();
+                seen.lock()
+                    .unwrap()
+                    .push((id, chat_id.clone(), request.clone()));
+                support::reply(
+                    id,
+                    &request,
+                    &format!("sess-{id:?}-{chat_id}"),
+                    "Report ok.",
+                )
+            },
+        )));
+    }
+    let core = support::test_engine(|| {
+        EngineCore::assemble(&data, Arc::new(registry), HarnessId::Pi, None)
+    });
+    core.repos.set_worktrees_root(root.join("worktrees"));
+    let web = root.join("web");
+    support::init_repo(&web, "hello\n").await;
+    core.workspace
+        .create_space("sp-web", &core.device_id, web.to_str().unwrap(), None, true)
+        .unwrap();
+
+    let bot = create_bot(&core, true).await;
+    mutate(
+        &core,
+        serde_json::json!({
+            "op": "setChatConfig",
+            "chatId": bot.chat_id,
+            "config": p::ChatConfig {
+                harness: HarnessId::Antigravity,
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some(p::ReasoningLevel::Medium),
+                model_options: Default::default(),
+                sandbox: p::SandboxLevel::ReadOnly,
+            },
+        }),
+    )
+    .await;
+    core.workspace
+        .set_chat_runtime(&bot.chat_id, "antigravity")
+        .unwrap();
+
+    let runs_for = |chat_id: &str| -> Vec<(HarnessId, RunRequest)> {
+        runs.lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, cid, _)| cid == chat_id)
+            .map(|(h, _, req)| (*h, req.clone()))
+            .collect()
+    };
+
+    let trigger_scheduled = |core: &EngineCore, id: &str| {
+        core.workspace
+            .put_record(
+                p::KIND_BOT_ROUTINES,
+                id,
+                &serde_json::json!({ "nextRunAt": p::now_ms() - 1 }),
+                cypher_engine::RecordFields::All,
+            )
+            .unwrap();
+    };
+
+    // 1. Fresh workspace routine overriding model to GPT -> Pi (0 Antigravity calls on its thread).
+    let mut ws_fresh = routine_def("r-ws-gpt", &bot, "Check status", Schedule::Manual);
+    ws_fresh.model = Some("openai-codex/gpt-6.3-astra".into());
+    save_routine(&core, &ws_fresh).await;
+    mutate(
+        &core,
+        serde_json::json!({ "op": "runBotRoutine", "routineId": "r-ws-gpt" }),
+    )
+    .await;
+    wait_for(
+        || last_outcome(&core, "r-ws-gpt") == Some(RunOutcome::Done),
+        "fresh workspace GPT routine finishes",
+    )
+    .await;
+    let chat_id = routine(&core, "r-ws-gpt")
+        .last_run
+        .unwrap()
+        .chat_id
+        .unwrap();
+    let seen = runs_for(&chat_id);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, HarnessId::Pi);
+    assert_eq!(
+        seen[0].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(!seen.iter().any(|(h, _)| *h == HarnessId::Antigravity));
+
+    // 2. Standing workspace routine: first runs on Antigravity, then switches to GPT -> Pi.
+    let mut ws_standing = routine_def(
+        "r-ws-stand",
+        &bot,
+        "Standing workspace check",
+        Schedule::Interval { minutes: 15 },
+    );
+    save_routine(&core, &ws_standing).await;
+    wait_for(
+        || routine(&core, "r-ws-stand").next_run_at.is_some(),
+        "standing workspace routine planned",
+    )
+    .await;
+    trigger_scheduled(&core, "r-ws-stand");
+    core.bots.schedule_now().await;
+    wait_for(
+        || {
+            let r = routine(&core, "r-ws-stand");
+            r.last_run
+                .as_ref()
+                .is_some_and(|run| run.outcome == RunOutcome::Done)
+                && r.thread_chat_id.as_deref().is_some_and(|cid| {
+                    core.workspace
+                        .chat(cid)
+                        .unwrap()
+                        .is_some_and(|c| c.harness_session_id.is_some())
+                        && support::status(&core, cid) != Some(p::SessionStatus::Working)
+                })
+        },
+        "standing workspace routine first Antigravity run settles",
+    )
+    .await;
+    let first_run = routine(&core, "r-ws-stand").last_run.unwrap();
+    let standing_ws_chat = routine(&core, "r-ws-stand").thread_chat_id.unwrap();
+    let seen = runs_for(&standing_ws_chat);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, HarnessId::Antigravity);
+    assert_eq!(seen[0].1.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(
+        core.workspace
+            .chat(&standing_ws_chat)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .as_deref(),
+        Some("antigravity")
+    );
+
+    ws_standing.model = Some("openai-codex/gpt-6.3-astra".into());
+    save_routine(&core, &ws_standing).await;
+    trigger_scheduled(&core, "r-ws-stand");
+    core.bots.schedule_now().await;
+    wait_for(
+        || {
+            routine(&core, "r-ws-stand")
+                .last_run
+                .is_some_and(|run| run.at > first_run.at && run.outcome == RunOutcome::Done)
+        },
+        "standing workspace routine switches from Antigravity to GPT",
+    )
+    .await;
+    assert_eq!(
+        routine(&core, "r-ws-stand").thread_chat_id.as_deref(),
+        Some(standing_ws_chat.as_str()),
+        "reuses the standing routine thread"
+    );
+    let seen = runs_for(&standing_ws_chat);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1].0, HarnessId::Pi);
+    assert_eq!(
+        seen[1].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(
+        !seen[1]
+            .1
+            .model_options
+            .contains_key(p::SWITCH_RUNTIME_OPTION)
+    );
+    let row = core.workspace.chat(&standing_ws_chat).unwrap().unwrap();
+    assert_eq!(row.runtime.as_deref(), Some("pi"));
+    assert!(
+        !row.config
+            .unwrap()
+            .model_options
+            .contains_key(p::SWITCH_RUNTIME_OPTION)
+    );
+
+    // 3. Fresh project routine overriding model to GPT -> Pi.
+    let mut proj_fresh = routine_def("r-proj-gpt", &bot, "Audit web", Schedule::Manual);
+    proj_fresh.target = p::RoutineTarget::Project {
+        space_id: "sp-web".into(),
+        worktree: false,
+        model: None,
+    };
+    proj_fresh.model = Some("openai-codex/gpt-6.3-astra".into());
+    save_routine(&core, &proj_fresh).await;
+    mutate(
+        &core,
+        serde_json::json!({ "op": "runBotRoutine", "routineId": "r-proj-gpt" }),
+    )
+    .await;
+    wait_for(
+        || last_outcome(&core, "r-proj-gpt") == Some(RunOutcome::Done),
+        "fresh project GPT routine finishes",
+    )
+    .await;
+    let chat_id = routine(&core, "r-proj-gpt")
+        .last_run
+        .unwrap()
+        .chat_id
+        .unwrap();
+    let seen = runs_for(&chat_id);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, HarnessId::Pi);
+    assert_eq!(
+        seen[0].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(!seen.iter().any(|(h, _)| *h == HarnessId::Antigravity));
+
+    // 4. Project routine without model override inherits Antigravity, then standing switch to GPT -> Pi.
+    let mut proj_standing = routine_def(
+        "r-proj-stand",
+        &bot,
+        "Standing project check",
+        Schedule::Interval { minutes: 15 },
+    );
+    proj_standing.target = p::RoutineTarget::Project {
+        space_id: "sp-web".into(),
+        worktree: false,
+        model: None,
+    };
+    save_routine(&core, &proj_standing).await;
+    wait_for(
+        || routine(&core, "r-proj-stand").next_run_at.is_some(),
+        "standing project routine planned",
+    )
+    .await;
+    trigger_scheduled(&core, "r-proj-stand");
+    core.bots.schedule_now().await;
+    wait_for(
+        || {
+            let r = routine(&core, "r-proj-stand");
+            r.last_run
+                .as_ref()
+                .is_some_and(|run| run.outcome == RunOutcome::Done)
+                && r.thread_chat_id.as_deref().is_some_and(|cid| {
+                    core.workspace
+                        .chat(cid)
+                        .unwrap()
+                        .is_some_and(|c| c.harness_session_id.is_some())
+                        && support::status(&core, cid) != Some(p::SessionStatus::Working)
+                })
+        },
+        "standing project routine inherits Antigravity on first run",
+    )
+    .await;
+    let first_proj_run = routine(&core, "r-proj-stand").last_run.unwrap();
+    let standing_proj_chat = routine(&core, "r-proj-stand").thread_chat_id.unwrap();
+    let seen = runs_for(&standing_proj_chat);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, HarnessId::Antigravity);
+    assert_eq!(seen[0].1.model.as_deref(), Some("gemini-4-neon"));
+    assert_eq!(
+        core.workspace
+            .chat(&standing_proj_chat)
+            .unwrap()
+            .unwrap()
+            .runtime
+            .as_deref(),
+        Some("antigravity")
+    );
+
+    proj_standing.model = Some("openai-codex/gpt-6.3-astra".into());
+    save_routine(&core, &proj_standing).await;
+    trigger_scheduled(&core, "r-proj-stand");
+    core.bots.schedule_now().await;
+    wait_for(
+        || {
+            routine(&core, "r-proj-stand")
+                .last_run
+                .is_some_and(|run| run.at > first_proj_run.at && run.outcome == RunOutcome::Done)
+        },
+        "standing project routine switches from Antigravity to GPT",
+    )
+    .await;
+    assert_eq!(
+        routine(&core, "r-proj-stand").thread_chat_id.as_deref(),
+        Some(standing_proj_chat.as_str()),
+        "reuses the standing project routine session"
+    );
+    let seen = runs_for(&standing_proj_chat);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(seen[1].0, HarnessId::Pi);
+    assert_eq!(
+        seen[1].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(
+        !seen[1]
+            .1
+            .model_options
+            .contains_key(p::SWITCH_RUNTIME_OPTION)
+    );
+    let row = core.workspace.chat(&standing_proj_chat).unwrap().unwrap();
+    assert_eq!(row.runtime.as_deref(), Some("pi"));
+
+    core.shutdown().await;
+}
