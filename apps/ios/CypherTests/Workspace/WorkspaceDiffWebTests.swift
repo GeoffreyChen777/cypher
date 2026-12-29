@@ -387,6 +387,42 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertFalse(text?.contains("let value = 10") == true)
     }
 
+    func testCitedLinesSurviveAnInitiallyClampedScroll() async throws {
+        let fixture = try Fixture(patch: patch)
+        defer { fixture.close() }
+        let web = try await fixture.wait()
+        // Model WebKit clamping the first reveal to the top before the virtual
+        // file has its full scroll range. Leave all later scrolling to WebKit.
+        _ = try await web.evaluateJavaScript(
+            """
+            (() => {
+              const scroll = window.scrollTo.bind(window);
+              window.scrollTo = (x, y) => {
+                if (y <= 0) return scroll(x, y);
+                window.scrollTo = scroll;
+                window.didClampReveal = true;
+                scroll(0, 0);
+              };
+              return true;
+            })()
+            """)
+        let text = (1...300).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
+        fixture.update(source: .init(text: text, lines: 200...202))
+        _ = try await fixture.wait()
+        let clamped = try await web.evaluateJavaScript("!!window.didClampReveal") as? Bool
+        XCTAssertEqual(clamped, true)
+        let scrolled = try await web.evaluateJavaScript("window.scrollY") as? Double
+        XCTAssertGreaterThan(scrolled ?? 0, 1_000, "rendered must follow the actual reveal")
+        try await waitUntil(
+            "line 200 visible in the viewport", in: web,
+            script: """
+                \(Self.rows).some(row => {
+                  const rect = row.getBoundingClientRect();
+                  return +row.dataset.line === 200 && rect.top >= 0 && rect.bottom <= innerHeight;
+                })
+                """)
+    }
+
     func testCitedLinesOpenSelectedAndInView() async throws {
         let text = (1...300).map { "let value\($0) = \($0)" }.joined(separator: "\n") + "\n"
         let fixture = try await sharedFixture(patch: "", source: .init(text: text, lines: 200...202))
