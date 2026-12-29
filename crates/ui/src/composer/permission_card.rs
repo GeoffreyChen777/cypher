@@ -279,6 +279,7 @@ pub fn option_roles(options: &[String]) -> Vec<OptionRole> {
         .iter()
         .map(|label| match label.as_str() {
             STOP_OPTION => OptionRole::Stop,
+            cypher_proto::CU_STOP_OPTION if is_desktop_checkpoint(options) => OptionRole::Stop,
             "Deny" => OptionRole::Deny,
             _ if !primary_taken => {
                 primary_taken = true;
@@ -287,6 +288,14 @@ pub fn option_roles(options: &[String]) -> Vec<OptionRole> {
             _ => OptionRole::Secondary,
         })
         .collect()
+}
+
+pub fn is_desktop_checkpoint(options: &[String]) -> bool {
+    options
+        == [
+            cypher_proto::CU_CONTINUE_OPTION,
+            cypher_proto::CU_STOP_OPTION,
+        ]
 }
 
 /// The letter that picks each option: Y the first approval, O a "Once"
@@ -298,6 +307,7 @@ pub fn shortcut_keys(options: &[String]) -> Vec<Option<&'static str>> {
         .into_iter()
         .zip(options)
         .map(|(role, label)| match role {
+            OptionRole::Primary if is_desktop_checkpoint(options) => None,
             OptionRole::Primary => Some("y"),
             OptionRole::Secondary if label == "Once" => Some("o"),
             OptionRole::Secondary if label.starts_with("Always") => Some("a"),
@@ -322,7 +332,7 @@ pub fn option_for_key(
         return None;
     }
     if key == "enter" {
-        return platform
+        return (platform && !is_desktop_checkpoint(options))
             .then(|| {
                 option_roles(options)
                     .iter()

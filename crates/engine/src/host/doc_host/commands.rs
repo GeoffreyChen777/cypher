@@ -214,6 +214,18 @@ impl DocHost {
                 request_id,
                 answers,
             } => {
+                if request_id.starts_with(cypher_proto::CU_RESUME_PREFIX) {
+                    // Never route an expired/duplicate checkpoint through
+                    // execute_respond_input's "start next turn" recovery.
+                    return Ok(if !remote_origin && entry.author.is_none()
+                        && entry.forwarded_from.is_none()
+                        && sessions.respond_desktop_checkpoint(chat_id, request_id, answers)
+                    {
+                        (SessionCommandStatus::Applied, None)
+                    } else {
+                        (SessionCommandStatus::Rejected, Some("No matching local desktop pause.".into()))
+                    });
+                }
                 if (remote_origin || entry.author.is_some())
                     && answers.iter().any(|a| {
                         a.question_id.starts_with("computer-use-app-")

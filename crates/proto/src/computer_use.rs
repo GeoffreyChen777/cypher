@@ -25,6 +25,10 @@ pub const DESKTOP_RUN_TOOL: &str = "desktop_run";
 pub const CU_BACKGROUND_OPTION: &str = "Background only";
 pub const CU_SYSTEM_OPTION: &str = "Allow system mouse & keyboard";
 pub const CU_SYSTEM_ACK: &str = "Allow system mouse & keyboard (local confirmation v1)";
+pub const CU_RESUME_PREFIX: &str = "computer-use-resume-";
+pub const CU_CONTINUE_OPTION: &str = "Continue";
+pub const CU_CONTINUE_ACK: &str = "Continue (local recheck v1)";
+pub const CU_STOP_OPTION: &str = "Stop";
 
 /// All Computer Use tool names (direct tools plus delegated `desktop_run`).
 pub const ALL_COMPUTER_USE_TOOLS: &[&str] = &[
@@ -45,6 +49,11 @@ pub const DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS: &[&str] = &[
     "com.apple.Passwords",
     "com.apple.keychainaccess",
     "com.apple.SecurityAgent",
+    "com.apple.CoreServicesUIAgent",
+    "com.apple.UserNotificationCenter",
+    "com.apple.usernotifications.UserNotificationsUI",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.TCCUIService",
 ];
 
 /// Default seeded list of blocked bundle IDs for [`ComputerUseSettings`].

@@ -1836,10 +1836,11 @@ impl Shell {
                 .collect();
             // Never reduce two different input scopes to indistinguishable
             // check marks. Let the buttons wrap even in the narrow sidebar.
-            let system_card = question
-                .options
-                .iter()
-                .any(|o| o == cypher_proto::CU_SYSTEM_OPTION);
+            let system_card = permission_card::is_desktop_checkpoint(&question.options)
+                || question
+                    .options
+                    .iter()
+                    .any(|o| o == cypher_proto::CU_SYSTEM_OPTION);
             let folded = folded_options(&roles, &widths, room);
             let (mut refusals, mut broader, mut primary) = (Vec::new(), Vec::new(), None);
             for (ix, (label, role)) in question.options.iter().zip(roles).enumerate() {

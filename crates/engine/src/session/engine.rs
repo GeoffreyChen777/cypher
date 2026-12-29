@@ -1117,7 +1117,12 @@ impl SessionsEngine {
         };
         let (tx, rx) = oneshot::channel();
         let (mut answer_tx, answer_rx) = oneshot::channel();
-        let request_id = new_id();
+        // A CU handoff belongs to this live resolver only. Reserve the ID at
+        // the request level so malformed answers cannot reach normal fallback.
+        let request_id = match questions.as_slice() {
+            [q] if q.id.starts_with(cypher_proto::CU_RESUME_PREFIX) => q.id.clone(),
+            _ => new_id(),
+        };
         lock(&pending).insert(request_id.clone(), tx);
         let _ = engine_tx.send(AgentEvent::InputRequested {
             request_id: request_id.clone(),
@@ -2102,6 +2107,9 @@ impl SessionsEngine {
         request_id: &str,
         answers: Vec<UserInputAnswer>,
     ) -> Result<bool, EngineError> {
+        if request_id.starts_with(cypher_proto::CU_RESUME_PREFIX) {
+            return Ok(false);
+        }
         if self
             .inner
             .respond_forwarded(chat_id, request_id, answers.clone())
@@ -2109,6 +2117,18 @@ impl SessionsEngine {
             return Ok(true);
         }
         Ok(self.inner.respond_input(chat_id, request_id, answers))
+    }
+
+    /// Only the local, human command path may consume a live CU checkpoint.
+    pub(crate) fn respond_desktop_checkpoint(
+        &self, chat_id: &str, request_id: &str, answers: &[UserInputAnswer],
+    ) -> bool {
+        request_id.starts_with(cypher_proto::CU_RESUME_PREFIX)
+            && matches!(answers, [a] if a.question_id == request_id &&
+                matches!(a.labels.as_slice(), [choice] if matches!(choice.as_str(),
+                    cypher_proto::CU_CONTINUE_ACK | cypher_proto::CU_STOP_OPTION)))
+            && self.desktop_principal(chat_id).is_some()
+            && self.inner.respond_input(chat_id, request_id, answers.to_vec())
     }
 
     /// Session Fork quiesce: cancel a PARKED (Idle) attached run so the fork

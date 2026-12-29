@@ -1542,6 +1542,30 @@ fn submit_reads_the_field_only_on_pages_that_own_it() {
 }
 
 #[test]
+fn desktop_checkpoint_is_click_only_and_not_a_permission_grant() {
+    use cypher_proto::{CU_CONTINUE_ACK, CU_CONTINUE_OPTION, CU_STOP_OPTION};
+    let id = "computer-use-resume-fresh";
+    let q = question(id, &[CU_CONTINUE_OPTION, CU_STOP_OPTION], false);
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "y", false, false),
+        None
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "enter", true, false),
+        None
+    );
+    for (index, label) in [CU_CONTINUE_ACK, CU_STOP_OPTION].iter().enumerate() {
+        let mut wizard = Wizard::new(id.into(), vec![q.clone()]);
+        wizard.select(index);
+        let WizardStep::Done(answers) = wizard.submit("") else {
+            panic!()
+        };
+        let params = respond_input_params("chat", id, answers).unwrap();
+        assert_eq!(params["command"]["answers"][0]["labels"][0], *label);
+    }
+}
+
+#[test]
 fn desktop_app_approval_buttons_do_not_share_a_default_or_wire_label() {
     use cypher_proto::{CU_BACKGROUND_OPTION, CU_SYSTEM_ACK, CU_SYSTEM_OPTION};
     let options = [

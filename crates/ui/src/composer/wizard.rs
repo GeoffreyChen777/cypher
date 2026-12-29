@@ -273,6 +273,13 @@ pub(crate) fn respond_input_params(
     {
         answer.labels[0] = cypher_proto::CU_SYSTEM_ACK.into();
     }
+    if request_id.starts_with(cypher_proto::CU_RESUME_PREFIX)
+        && let [answer] = answers.as_mut_slice()
+        && answer.question_id == request_id
+        && answer.labels == [cypher_proto::CU_CONTINUE_OPTION]
+    {
+        answer.labels[0] = cypher_proto::CU_CONTINUE_ACK.into();
+    }
     let command = SessionCommandPayload::RespondInput {
         request_id: request_id.to_string(),
         answers,
@@ -716,10 +723,11 @@ impl Composer {
                     let ix = picked.unwrap_or_else(|| key.parse::<usize>().unwrap_or(1) - 1);
                     // This grant requires an explicit click, never a digit
                     // typed as an approval arrives.
-                    if options
-                        .get(ix)
-                        .is_none_or(|s| s != cypher_proto::CU_SYSTEM_OPTION)
-                    {
+                    if options.get(ix).is_none_or(|s| {
+                        s != cypher_proto::CU_SYSTEM_OPTION
+                            && !(permission_card::is_desktop_checkpoint(&options)
+                                && s == cypher_proto::CU_CONTINUE_OPTION)
+                    }) {
                         self.wizard_select(ix, cx);
                     }
                 }
