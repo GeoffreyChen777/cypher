@@ -13,4 +13,6 @@ pub use controller::{
     DesktopHostConfig, DesktopToolError, ReleaseReason, SessionScreenshotSpace,
 };
 pub use settings::ComputerUseSettingsStore;
-pub use tools::{COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION};
+pub use tools::{
+    COMPUTER_USE_APPROVE_ALL_APPS_OPTION, COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION,
+};

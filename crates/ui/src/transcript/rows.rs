@@ -701,6 +701,13 @@ pub(super) fn tool_fingerprint(tools: &[ToolItem], auto_open: bool) -> u64 {
         // Sidecar refs arriving after the resolve tick must re-splice too —
         // they add the fetch affordance without changing the detail payload.
         acc.push(t.output_ref.is_some() as u8 | (t.diff_ref.is_some() as u8) << 1);
+        // Live transient progress updates while a tool is in flight must re-splice.
+        if let Some(progress) = &t.progress {
+            acc.push(1);
+            acc.extend_from_slice(progress.as_bytes());
+        } else {
+            acc.push(0);
+        }
     }
     acc.push(auto_open as u8);
     fnv1a(&acc)
@@ -1300,13 +1307,13 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
         is_error,
         resolved,
         output,
+        progress,
         diff,
         output_ref,
         output_bytes,
         diff_ref,
         diff_stats,
         permission,
-        ..
     } = part
     else {
         return None;
@@ -1362,6 +1369,17 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
             depth: 0,
             permission,
             blocked_first: attempt.is_some(),
+            progress: if *resolved {
+                None
+            } else {
+                progress.as_deref().and_then(|raw| {
+                    raw.lines()
+                        .rev()
+                        .map(single_line)
+                        .find(|line| !line.is_empty())
+                        .map(SharedString::from)
+                })
+            },
         },
     ))
 }

@@ -17,6 +17,10 @@ pub const MAX_WAIT_MS: u64 = 5_000;
 pub const MAX_BATCH_ACTIONS: usize = 8;
 /// Maximum UTF-16 code units sent per `CGEventKeyboardSetUnicodeString` call (macOS limit = 20).
 pub const UNICODE_CHUNK_UTF16_UNITS: usize = 20;
+/// Character length above which `type_text` defaults to stealth clipboard paste on macOS.
+pub const CLIPBOARD_PASTE_CHAR_THRESHOLD: usize = 30;
+/// Maximum menu path depth accepted by `ax_menu`.
+pub const MAX_AX_MENU_DEPTH: usize = 8;
 /// Magic `kCGEventSourceUserData` tag stamped on every synthetic `CGEvent` so the
 /// physical `Esc` `CGEventTap` ignores agent-synthesized keystrokes (`"CYPHERCU"` in ASCII).
 pub const SYNTHETIC_EVENT_TAG: i64 = 0x4359_5048_4552_4355;
@@ -435,6 +439,26 @@ pub fn chunk_utf16_for_cgevent(text: &str, max_units: usize) -> Vec<Vec<u16>> {
     chunks
 }
 
+/// Decide whether `type_text` should use stealth clipboard paste on macOS.
+///
+/// Defaults to `true` when `text` has more than [`CLIPBOARD_PASTE_CHAR_THRESHOLD`] characters,
+/// contains newlines (`\n` / `\r`), or contains any non-ASCII character (e.g., CJK / emoji),
+/// unless explicitly overridden via `paste: Some(false)` or `paste: Some(true)`.
+pub fn should_use_clipboard_paste(text: &str, paste: Option<bool>) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    match paste {
+        Some(explicit) => explicit,
+        None => {
+            text.chars().count() > CLIPBOARD_PASTE_CHAR_THRESHOLD
+                || text.contains('\n')
+                || text.contains('\r')
+                || !text.is_ascii()
+        }
+    }
+}
+
 /// One desktop action executed by `desktop_act`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -443,6 +467,8 @@ pub enum DesktopAction {
     AxPress { ref_id: String },
     /// Invoke `AXSetAttributeValue(kAXValueAttribute)` on an active ref (`e1..e150`).
     AxSetValue { ref_id: String, value: String },
+    /// Invoke a native macOS menu bar command by title path (e.g. `["Format", "Bulleted List"]`).
+    AxMenu { path: Vec<String> },
     /// Mouse click (1..=3 clicks) at global logical screen coordinates.
     Click {
         x: f64,
@@ -472,8 +498,13 @@ pub enum DesktopAction {
         delta_x: i32,
         delta_y: i32,
     },
-    /// Type Unicode text using tagged, chunked `CGEvent` keyboard events.
-    TypeText { text: String },
+    /// Type Unicode text using stealth clipboard paste (long / multi-line / non-ASCII by default)
+    /// or tagged, chunked `CGEvent` keyboard events.
+    TypeText {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paste: Option<bool>,
+    },
     /// Press a modifier + key chord using tagged `CGEvent` keyboard events.
     Hotkey { spec: HotkeySpec },
     /// Wait up to `MAX_WAIT_MS` (5 seconds), cancelling immediately on physical `Esc`.
@@ -494,6 +525,7 @@ impl DesktopAction {
         match self {
             Self::AxPress { .. } => "ax_press",
             Self::AxSetValue { .. } => "ax_set_value",
+            Self::AxMenu { .. } => "ax_menu",
             Self::Click { .. } => "click",
             Self::MoveMouse { .. } => "move_mouse",
             Self::Drag { .. } => "drag",
@@ -610,6 +642,28 @@ pub fn validate_action(action: &DesktopAction) -> DesktopResult<()> {
                 return Err(DesktopError::InvalidArgument {
                     detail: "AX action ref_id must not be empty".to_string(),
                 });
+            }
+        }
+        DesktopAction::AxMenu { path } => {
+            if path.is_empty() {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "ax_menu path must contain at least one menu item title".to_string(),
+                });
+            }
+            if path.len() > MAX_AX_MENU_DEPTH {
+                return Err(DesktopError::InvalidArgument {
+                    detail: format!(
+                        "ax_menu path has {} components, exceeding maximum {MAX_AX_MENU_DEPTH}",
+                        path.len()
+                    ),
+                });
+            }
+            for component in path {
+                if component.trim().is_empty() {
+                    return Err(DesktopError::InvalidArgument {
+                        detail: "ax_menu path components must not be empty".to_string(),
+                    });
+                }
             }
         }
         DesktopAction::Click {

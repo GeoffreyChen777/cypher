@@ -69,7 +69,9 @@ if [[ "$RUN_LAYER1" -eq 0 && "$RUN_LAYER2" -eq 0 && "$RUN_LAYER3" -eq 0 ]]; then
 fi
 
 CARGO="${CARGO:-cargo}"
-WORK_TMP="$(mktemp -d /tmp/cu-e2e-run-XXXXXX)"
+# Resolve /tmp -> /private/tmp so npm 11 does not mistake a symlinked --prefix
+# for an extra root dependency and reject a valid package-lock.json.
+WORK_TMP="$(cd "$(mktemp -d /tmp/cu-e2e-run-XXXXXX)" && pwd -P)"
 cleanup() {
   rm -rf "$WORK_TMP"
 }
@@ -141,7 +143,7 @@ stage_isolated_runtime() {
 
   local stage="$WORK_TMP/pi-runtime-stage"
   local spec="$ROOT/pi-runtime"
-  echo "+ Staging isolated v1.4 Pi Runtime from current worktree into $stage"
+  echo "+ Staging isolated v1.5 Pi Runtime from current worktree into $stage"
   mkdir -p \
     "$stage/bin" "$stage/defaults" "$stage/extensions" "$stage/skills" \
     "$stage/policy" "$stage/tools" "$stage/features" "$stage/agents" \

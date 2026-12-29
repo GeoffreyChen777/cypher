@@ -71,6 +71,8 @@ struct TargetState {
     plain_text: String,
     runs: Vec<StyleRun>,
     submit_count: u32,
+    #[serde(default)]
+    menu_triggered_count: u32,
     last_click_window_point: Option<Point>,
     last_click_screen_point: Option<Point>,
     last_click_inside_submit: Option<bool>,
@@ -387,6 +389,28 @@ fn assert_non_blank_image(bytes: &[u8], expected_mime: &str) {
     );
 }
 
+fn read_macos_pasteboard_text() -> String {
+    let out = Command::new("pbpaste").output().expect("invoke pbpaste");
+    assert!(out.status.success(), "pbpaste failed");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn write_macos_pasteboard_text(text: &str) {
+    use std::io::Write;
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("spawn pbcopy");
+    child
+        .stdin
+        .as_mut()
+        .expect("pbcopy stdin")
+        .write_all(text.as_bytes())
+        .expect("write to pbcopy");
+    let status = child.wait().expect("wait pbcopy");
+    assert!(status.success(), "pbcopy failed");
+}
+
 fn require_live_tcc(backend: &NativeDesktopBackend) {
     let status = backend.tcc_status().expect("query macOS TCC status");
     assert!(
@@ -549,7 +573,8 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .await;
 
     // ------------------------------------------------------------------------
-    // 1. desktop_windows(open_app / focus) brings CuTestTarget frontmost
+    // 1. desktop_windows(open_app + observe: true) brings CuTestTarget frontmost
+    //    AND returns initial JPEG screenshot + compact AX outline in ONE call!
     // ------------------------------------------------------------------------
     let pre_frontmost = backend.frontmost_pid().unwrap();
     let open_reply = call_desktop_tool(
@@ -560,6 +585,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
             "action": "open_app",
             "appName": TARGET_APP_NAME,
             "bundleId": TARGET_BUNDLE_ID,
+            "observe": true,
         }),
     )
     .await
@@ -568,6 +594,28 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     let open_json: Value = serde_json::from_str(&open_reply.text).unwrap();
     assert_eq!(open_json["activated"], Value::Bool(true));
     assert_eq!(open_json["pid"].as_u64(), Some(u64::from(cu_pid)));
+    assert_eq!(
+        open_reply.images.len(),
+        1,
+        "open_app(observe: true) must return inline JPEG screenshot: {open_json}"
+    );
+    let open_shot_bytes = BASE64_STANDARD.decode(&open_reply.images[0].data).unwrap();
+    assert_non_blank_image(&open_shot_bytes, &open_reply.images[0].mime_type);
+    let open_outline = open_json["outline"].as_str().unwrap_or_default();
+    assert!(
+        open_outline.contains("AXTextArea") && open_outline.contains("Submit"),
+        "open_app(observe: true) must return compact AX outline containing AXTextArea & Submit:\n{open_outline}"
+    );
+    assert!(
+        open_json["generation"].as_u64().unwrap_or(0) > 0,
+        "open_app(observe: true) must populate AX ref generation: {open_json}"
+    );
+    assert!(
+        open_json["screenshot"]["screenshotPath"].is_string(),
+        "open_app(observe: true) must persist scratch screenshotPath: {open_json}"
+    );
+    let open_obs_ax_ms = open_json["timing"]["axMs"].as_u64().unwrap_or(0);
+    let open_obs_capture_ms = open_json["timing"]["captureMs"].as_u64().unwrap_or(0);
 
     let focus_reply = call_desktop_tool(
         &agent,
@@ -926,16 +974,144 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         "last typed key must arrive with 0 modifier flags (no sticky Cmd leak)"
     );
 
+    // ------------------------------------------------------------------------
+    // 5b. Live v1.5 native menu bar command: desktop_act(ax_menu: ["Actions", "Mark Verified"])
+    // ------------------------------------------------------------------------
+    let menu_start = Instant::now();
+    let menu_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "ax_menu", "path": ["Actions", "Mark Verified"] }
+        }),
+    )
+    .await
+    .unwrap();
+    let ax_menu_ms = menu_start.elapsed().as_millis() as u64;
+    assert!(
+        !menu_reply.is_error,
+        "ax_menu ['Actions', 'Mark Verified'] failed: {}",
+        menu_reply.text
+    );
+    let after_menu = support::wait_for_some("CuTestTarget menuTriggeredCount == 1", || {
+        let st = target.read_state()?;
+        (st.menu_triggered_count == 1).then_some(st)
+    })
+    .await;
+    assert_eq!(after_menu.menu_triggered_count, 1);
+
+    // Disabled menu item must fail cleanly with a clear disabled error.
+    let disabled_menu = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "ax_menu", "path": ["Actions", "Disabled Action"] }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        disabled_menu.is_error && disabled_menu.text.to_ascii_lowercase().contains("disabled"),
+        "disabled ax_menu item must return clear disabled error, got: {}",
+        disabled_menu.text
+    );
+
+    // ------------------------------------------------------------------------
+    // 5c. Live v1.5 stealth clipboard paste (>40 chars + multi-line + Chinese) + sentinel restore
+    // ------------------------------------------------------------------------
+    let clear_doc = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "hotkey", "spec": "cmd+n" }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !clear_doc.is_error,
+        "clear document failed: {}",
+        clear_doc.text
+    );
+    support::wait_for(
+        || {
+            target
+                .read_state()
+                .is_some_and(|st| st.plain_text.is_empty())
+        },
+        "CuTestTarget text cleared before stealth paste",
+    )
+    .await;
+
+    const SENTINEL: &str = "CYPHER_CLIPBOARD_SENTINEL";
+    const PASTE_SAMPLE: &str = "第一行：快速剪贴板无痕注入测试\n第二行：Hello Computer Use v1.5!";
+    let prior_clipboard = read_macos_pasteboard_text();
+    write_macos_pasteboard_text(SENTINEL);
+    assert_eq!(
+        read_macos_pasteboard_text(),
+        SENTINEL,
+        "clipboard sentinel must be seeded before stealth paste"
+    );
+
+    let paste_start = Instant::now();
+    let paste_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "type_text", "text": PASTE_SAMPLE }
+        }),
+    )
+    .await
+    .unwrap();
+    let stealth_paste_ms = paste_start.elapsed().as_millis() as u64;
+    assert!(
+        !paste_reply.is_error,
+        "stealth clipboard type_text failed: {}",
+        paste_reply.text
+    );
+
+    let pasted_state =
+        support::wait_for_some("CuTestTarget received exact stealth pasted text", || {
+            let st = target.read_state()?;
+            (st.plain_text == PASTE_SAMPLE).then_some(st)
+        })
+        .await;
+    assert_eq!(pasted_state.plain_text, PASTE_SAMPLE);
+
+    let clipboard_after = read_macos_pasteboard_text();
+    // Restore owner's prior plain-text clipboard best-effort after assertion.
+    if prior_clipboard != SENTINEL {
+        write_macos_pasteboard_text(&prior_clipboard);
+    }
+    assert_eq!(
+        clipboard_after, SENTINEL,
+        "NSPasteboard must be restored verbatim to sentinel after stealth clipboard paste"
+    );
+
     println!(
         "\n=== LAYER 2 REAL MACOS GUI E2E METRICS ===\n\
          pre_frontmost={pre_frontmost:?} -> cu_pid={cu_pid} (overlay_pid={overlay_pid}, overlay_wid={overlay_wid})\n\
+         open_app+observe: ax_ms={open_obs_ax_ms}ms, capture_ms={open_obs_capture_ms}ms\n\
          window_capture_ms={win_capture_ms}ms (cold {cold_win_capture_ms}ms), display_capture_ms={disp_capture_ms}ms, ax_ms={ax_ms}ms\n\
          submit_click_error_px={click_err_px:.2}px, submit_count={}, click_settle={click_settle_mode} ({click_settle_ms}ms)\n\
          batch1_settle={batch1_settle_mode} ({batch1_settle_ms}ms), batch2_settle={batch2_settle_mode} ({batch2_settle_ms}ms)\n\
-         plain_text={:?}\n\
+         ax_menu: {ax_menu_ms}ms (menuTriggeredCount={})\n\
+         stealth_clipboard_paste: {stealth_paste_ms}ms (clipboard_restored=true, exact_unicode_multiline=true)\n\
+         rich_text={:?}\n\
          runs={:?}\n\
          ==========================================",
-        final_state.submit_count, final_state.plain_text, final_state.runs
+        final_state.submit_count,
+        after_menu.menu_triggered_count,
+        final_state.plain_text,
+        final_state.runs
     );
 
     // ------------------------------------------------------------------------
@@ -1298,12 +1474,18 @@ async fn run_layer3_for_harness(
     let mut done_error = None;
     let mut desktop_run_output: Option<String> = None;
     let mut desktop_run_call_ids: Vec<String> = Vec::new();
+    let mut live_progress_updates: Vec<String> = Vec::new();
     let turn_res = tokio::time::timeout(Duration::from_secs(240), async {
         while let Ok(je) = sub.recv().await {
             match je.event {
                 AgentEvent::ToolCall { id, call } => {
                     if desktop_tool_name(&call) == Some("desktop_run") {
                         desktop_run_call_ids.push(id);
+                    }
+                }
+                AgentEvent::ToolProgress { id, output } => {
+                    if desktop_run_call_ids.contains(&id) {
+                        live_progress_updates.push(output);
                     }
                 }
                 AgentEvent::ToolResult {
@@ -1456,12 +1638,24 @@ async fn run_layer3_for_harness(
         }
     }
 
-    // Parse step count from desktop_run output if available.
-    let steps = desktop_run_output
+    // Parse step count & verify finalScreenshotPath from desktop_run output.
+    let desktop_run_json = desktop_run_output
         .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let steps = desktop_run_json
+        .as_ref()
         .and_then(|v| v["steps"].as_u64())
         .unwrap_or(subrunner_desktop_steps);
+    if let Some(ref run_json) = desktop_run_json {
+        assert!(
+            run_json["finalScreenshotPath"].is_string(),
+            "clean desktop_run JSON must retain finalScreenshotPath for UI chip: {run_json}"
+        );
+    }
+    assert!(
+        !live_progress_updates.is_empty(),
+        "desktop_run must stream live ToolProgress sub-step updates to parent chat"
+    );
 
     // Read CuTestTarget ground-truth telemetry.
     let final_state = target
@@ -1516,6 +1710,15 @@ async fn run_layer3_for_harness(
         warm_reply.text
     );
     let warm_json: Value = serde_json::from_str(&warm_reply.text).unwrap();
+    assert!(
+        warm_reply.images.is_empty(),
+        "clean desktop_run completion must omit inline parent image, got {} image(s)",
+        warm_reply.images.len()
+    );
+    assert!(
+        warm_json["finalScreenshotPath"].is_string(),
+        "clean desktop_run completion must keep finalScreenshotPath for UI chip: {warm_json}"
+    );
     let warm_reused = warm_json["timing"]["warmReused"].as_bool().unwrap_or(false);
     assert!(
         warm_reused,
@@ -1540,7 +1743,7 @@ async fn run_layer3_for_harness(
     println!(
         "\n=== LAYER 3 REAL FULL-AGENT E2E METRICS ({:?} / {}) ===\n\
          wall_ms={}ms, steps={}, tool_errors={}, hook_denials={}, bash_or_osascript={}\n\
-         agy_step_media_reads={}, warm_reused={} (2nd call {}ms)\n\
+         agy_step_media_reads={}, live_progress_updates={}, warm_reused={} (2nd call {}ms, images_empty={})\n\
          cu_pid={}, plain_text={:?}, submit_count={}\n\
          ======================================================",
         metrics.harness,
@@ -1551,8 +1754,10 @@ async fn run_layer3_for_harness(
         metrics.hook_denials,
         metrics.bash_or_osascript_calls,
         metrics.agy_step_media_reads,
+        live_progress_updates.len(),
         metrics.warm_reused,
         metrics.warm_wall_ms,
+        warm_reply.images.is_empty(),
         initial.pid,
         metrics.plain_text,
         metrics.submit_count,

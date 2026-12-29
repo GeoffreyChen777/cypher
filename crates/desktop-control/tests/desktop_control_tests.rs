@@ -879,6 +879,7 @@ fn physical_esc_cancels_batch_mid_execution_and_guard_cleans_up_on_drop() {
         },
         DesktopAction::TypeText {
             text: "never typed".to_string(),
+            paste: None,
         },
         DesktopAction::Wait { duration_ms: 1_000 },
     ];
@@ -1098,6 +1099,7 @@ fn mock_end_to_end_flow_tcc_hud_settings_screenshot_ax_and_input() {
         },
         DesktopAction::TypeText {
             text: "hello 世界".to_string(),
+            paste: None,
         },
     ];
     let result = execute_action_batch(&backend, &batch, &policy, &cancel).unwrap();
@@ -1336,6 +1338,7 @@ fn keyboard_actions_reject_blocked_or_self_frontmost_windows() {
         backend.perform_action(
             &DesktopAction::TypeText {
                 text: "secret".to_string(),
+                paste: None,
             },
             &policy,
             &cancel,
@@ -1846,4 +1849,140 @@ fn drag_marker_draws_start_ring_line_and_end_reticle() {
     );
     // Off-path pixel stays untouched.
     assert_eq!(decoded.get_pixel(130, 40).0, [40, 44, 52, 255]);
+}
+
+#[test]
+fn ax_menu_validation_and_policy_enforcement() {
+    let self_pid = 42_000;
+    let policy = AccessPolicy::with_exclude_pid(self_pid);
+    let cancel = CancellationToken::new();
+
+    // Validation rejects empty path, whitespace-only component, and > MAX_AX_MENU_DEPTH.
+    assert!(matches!(
+        validate_action(&DesktopAction::AxMenu { path: vec![] }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        validate_action(&DesktopAction::AxMenu {
+            path: vec!["Format".into(), "   ".into()],
+        }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        validate_action(&DesktopAction::AxMenu {
+            path: vec!["A".into(); 9],
+        }),
+        Err(DesktopError::InvalidArgument { .. })
+    ));
+    validate_action(&DesktopAction::AxMenu {
+        path: vec!["Format".into(), "Bulleted List".into()],
+    })
+    .expect("valid ax_menu path");
+
+    // Hard self-PID block and sensitive-app blocklist apply to ax_menu.
+    let mut self_focused = make_window(
+        1,
+        self_pid,
+        "Cypher",
+        Some("ai.mvp-lab.cypher"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    self_focused.is_focused = true;
+    let backend = MockDesktopBackend::new().with_windows(vec![self_focused]);
+    assert_eq!(
+        backend.perform_action(
+            &DesktopAction::AxMenu {
+                path: vec!["File".into(), "New".into()],
+            },
+            &policy,
+            &cancel,
+        ),
+        Err(DesktopError::SelfBlocked { pid: self_pid })
+    );
+
+    let mut op_focused = make_window(
+        2,
+        9_100,
+        "1Password",
+        Some("com.1password.1password"),
+        Rect::new(0.0, 0.0, 600.0, 500.0),
+    );
+    op_focused.is_focused = true;
+    backend.set_windows(vec![op_focused]);
+    assert_eq!(
+        backend.perform_action(
+            &DesktopAction::AxMenu {
+                path: vec!["Edit".into(), "Copy".into()],
+            },
+            &policy,
+            &cancel,
+        ),
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.1password.1password".into(),
+        })
+    );
+
+    let mut notes = make_window(
+        3,
+        5_001,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+    );
+    notes.is_focused = true;
+    backend.set_windows(vec![notes]);
+    let out = backend
+        .perform_action(
+            &DesktopAction::AxMenu {
+                path: vec!["Format".into(), "Bulleted List".into()],
+            },
+            &policy,
+            &cancel,
+        )
+        .expect("normal focused app succeeds");
+    assert_eq!(out.action_kind, "ax_menu");
+}
+
+#[test]
+fn should_use_clipboard_paste_heuristics_and_overrides() {
+    use cypher_desktop_control::should_use_clipboard_paste;
+
+    // Empty text never pastes.
+    assert!(!should_use_clipboard_paste("", None));
+    assert!(!should_use_clipboard_paste("", Some(true)));
+
+    // Short single-line ASCII defaults to chunked CGEvent typing.
+    assert!(!should_use_clipboard_paste("Hello World", None));
+    assert!(!should_use_clipboard_paste(
+        "123456789012345678901234567890",
+        None
+    )); // exactly 30 chars
+
+    // >30 chars, newlines, or non-ASCII default to stealth clipboard paste.
+    assert!(should_use_clipboard_paste(
+        "1234567890123456789012345678901",
+        None
+    )); // 31 chars
+    assert!(should_use_clipboard_paste("line1\nline2", None));
+    assert!(should_use_clipboard_paste("line1\rline2", None));
+    assert!(should_use_clipboard_paste("你好", None));
+    assert!(should_use_clipboard_paste("hi 🚀", None));
+
+    // Explicit opt-in / opt-out overrides heuristics.
+    assert!(should_use_clipboard_paste("short", Some(true)));
+    assert!(!should_use_clipboard_paste(
+        "很长的中文测试\n第二行超過三十个字符的文本",
+        Some(false)
+    ));
+
+    // Backwards-compatible serde round-trip when `paste` is omitted.
+    let parsed: DesktopAction =
+        serde_json::from_str(r#"{"type":"type_text","text":"hello"}"#).unwrap();
+    assert_eq!(
+        parsed,
+        DesktopAction::TypeText {
+            text: "hello".into(),
+            paste: None,
+        }
+    );
 }

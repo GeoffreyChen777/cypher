@@ -754,7 +754,9 @@ impl DesktopBackend for MockDesktopBackend {
                     duration_ms: *duration_ms,
                 });
             }
-            DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. } => {
+            DesktopAction::AxMenu { .. }
+            | DesktopAction::TypeText { .. }
+            | DesktopAction::Hotkey { .. } => {
                 let guard = self.lock();
                 if let Some(frontmost) = guard.windows.iter().find(|w| w.is_focused) {
                     policy.check_window(frontmost)?;

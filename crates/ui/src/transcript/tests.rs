@@ -1685,6 +1685,7 @@ fn tool_group_summaries() {
         depth: 0,
         permission: None,
         blocked_first: false,
+        progress: None,
     };
     let edit = |p: &str| ToolItem {
         call: ToolCall::EditFile {
@@ -1702,6 +1703,7 @@ fn tool_group_summaries() {
         depth: 0,
         permission: None,
         blocked_first: false,
+        progress: None,
     };
     let tools = vec![
         exec("ls"),
@@ -1735,6 +1737,7 @@ fn tool_group_summaries() {
             depth: 0,
             permission: None,
             blocked_first: false,
+            progress: None,
         },
         ToolItem {
             call: ToolCall::Glob {
@@ -1750,6 +1753,7 @@ fn tool_group_summaries() {
             depth: 0,
             permission: None,
             blocked_first: false,
+            progress: None,
         },
         ToolItem {
             call: ToolCall::WebSearch { query: "q".into() },
@@ -1763,6 +1767,7 @@ fn tool_group_summaries() {
             depth: 0,
             permission: None,
             blocked_first: false,
+            progress: None,
         },
     ];
     assert_eq!(tool_group_summary(&tools), "Read 1 file · searched 2 times");
@@ -1879,6 +1884,7 @@ fn tool_rows_show_name_parameter_and_status() {
         depth: 0,
         permission: None,
         blocked_first: false,
+        progress: None,
     };
     let text = |tool: &ToolItem| {
         let (label, parameter) = tool_row_text(tool);
@@ -2067,6 +2073,7 @@ fn nested_calls_keep_sibling_order_and_go_deeper() {
         depth: 0,
         permission: None,
         blocked_first: false,
+        progress: None,
     };
     let nested = nest_tool_calls(vec![
         ("a".into(), item("a")),
@@ -3633,6 +3640,7 @@ fn tool_summary_vectors_on_the_desktop_header() {
                     purpose: None,
                 }),
                 blocked_first: t["blockedFirst"].as_bool().unwrap_or(false),
+                progress: None,
             })
             .collect();
         let thoughts = case["thoughts"].as_u64().unwrap() as usize;

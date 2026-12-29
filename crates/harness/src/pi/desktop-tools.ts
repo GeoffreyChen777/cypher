@@ -31,11 +31,12 @@ Local macOS desktop control is available via the dedicated \`desktop_run\` tool 
 
 export const DESKTOP_CONTROL_PROMPT = `<computer_use>
 Local macOS desktop control is active for this session (\`desktop_windows\`, \`desktop_inspect_ui\`, \`desktop_screenshot\`, \`desktop_act\`).
-- Launch or activate apps with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window, and sets it as the active target.
+- Launch or activate apps with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window, and sets it as the active target (pass \`observe: true\` to also receive an initial window screenshot and compact AX outline in the same call).
 - Do NOT fall back to \`bash\` with \`osascript\`, AppleScript, JXA, or UI scripting to drive or automate macOS apps when Computer Use is enabled — use the \`desktop_*\` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly to the user instead of working around it via shell scripting.
 - Minimize round trips: batch predictable sequential steps into one \`desktop_act\` call (up to 8 actions per call, e.g. click + type_text + hotkey).
+- Do NOT append long \`wait\` actions at the end of a \`desktop_act\` batch for page loads or UI transitions — omit trailing \`wait\` and pass \`maxSettleMs\` (e.g., \`2500\`–\`3500\`) instead so Smart Settle returns early as soon as the screen stabilizes.
 - \`desktop_act\` automatically waits adaptively for UI changes to settle (\`settleMs\` / \`maxSettleMs\`), returns a compact post-action JPEG screenshot (\`screenshotAfter: true\` by default) marked with a target reticle at the last landed click/drag, updates the session coordinate space, and reports a \`clickWarning\` if a click missed the target window — do NOT call a redundant \`desktop_screenshot\` or \`desktop_windows\` after every action unless you need to switch windows or zoom into a dense \`region\` (global logical points).
-- Call \`desktop_windows\` or \`desktop_inspect_ui\` when you need a \`windowId\` or ephemeral AX refs (\`e1..e150\`); prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) when a ref is already known, or click directly using image pixel coordinates from the latest screenshot (\`coordinateSpace\` defaults to \`"image"\` once a screenshot is active, falling back to \`"screen"\` before any capture).
+- Call \`desktop_windows\` or \`desktop_inspect_ui\` when you need a \`windowId\` or ephemeral AX refs (\`e1..e150\`); prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) when a ref is already known, prefer \`ax_menu\` (e.g. \`path: ["Format", "Bulleted List"]\`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or click directly using image pixel coordinates from the latest screenshot (\`coordinateSpace\` defaults to \`"image"\` once a screenshot is active, falling back to \`"screen"\` before any capture).
 - Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions (including \`focus\` and \`open_app\`) are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
 
@@ -317,6 +318,7 @@ const ActionTypeSchema = Type.Union(
   [
     Type.Literal("ax_press"),
     Type.Literal("ax_set_value"),
+    Type.Literal("ax_menu"),
     Type.Literal("click"),
     Type.Literal("move_mouse"),
     Type.Literal("drag"),
@@ -327,7 +329,7 @@ const ActionTypeSchema = Type.Union(
   ],
   {
     description:
-      'Action type: "ax_press" | "ax_set_value" | "click" | "move_mouse" | "drag" | "scroll" | "type_text" | "hotkey" | "wait"',
+      'Action type: "ax_press" | "ax_set_value" | "ax_menu" | "click" | "move_mouse" | "drag" | "scroll" | "type_text" | "hotkey" | "wait"',
   },
 );
 
@@ -341,6 +343,13 @@ const DesktopActionSchema = Type.Object(
       }),
     ),
     value: Type.Optional(Type.String({ description: "Text value to set on the AX element, for ax_set_value" })),
+    path: Type.Optional(
+      Type.Array(Type.String({ minLength: 1 }), {
+        minItems: 1,
+        maxItems: 8,
+        description: 'Native macOS menu bar path (e.g. ["Format", "Bulleted List"]), for ax_menu',
+      }),
+    ),
     x: Type.Optional(
       Type.Number({
         description:
@@ -364,6 +373,12 @@ const DesktopActionSchema = Type.Object(
     deltaX: Type.Optional(Type.Integer({ description: "Horizontal scroll delta (default 0), for scroll" })),
     deltaY: Type.Optional(Type.Integer({ description: "Vertical scroll delta (default 0), for scroll" })),
     text: Type.Optional(Type.String({ description: "Unicode text to type into the focused app, for type_text" })),
+    paste: Type.Optional(
+      Type.Boolean({
+        description:
+          "Override stealth clipboard paste (snapshot/Cmd+V/restore) for type_text; defaults to automatic (enabled for >30 chars, newlines, or non-ASCII text)",
+      }),
+    ),
     spec: Type.Optional(
       Type.String({
         minLength: 1,
@@ -374,7 +389,8 @@ const DesktopActionSchema = Type.Object(
       Type.Integer({
         minimum: 0,
         maximum: 5000,
-        description: "Duration in ms (max 5000; cancellable by Esc), for wait or drag (drag default 250)",
+        description:
+          "Duration in ms (max 5000; cancellable by Esc), for drag (default 250) or rare mid-batch wait. Do NOT append trailing wait for page loads or UI transitions — pass top-level maxSettleMs instead",
       }),
     ),
   },
@@ -390,11 +406,11 @@ const TOOLS = [
     label: "Desktop windows",
     exposure: "model-only" as const,
     description:
-      'List visible on-screen macOS windows in front-to-back order (action="list", default), focus a target window by windowId (action="focus"), or launch/activate a macOS application by appName and/or bundleId (action="open_app", waiting briefly for its visible window and setting it as the active target). Use action="open_app" instead of sandboxed `bash open -a`. Cypher itself and blocked sensitive credential/auth apps are always excluded/blocked. Focusing and open_app require per-session app approval and are blocked in read-only mode.',
-    promptSnippet: "List visible macOS windows, focus a window by windowId, or open/activate an app via open_app",
+      'List visible on-screen macOS windows in front-to-back order (action="list", default), focus a target window by windowId (action="focus"), or launch/activate a macOS application by appName and/or bundleId (action="open_app", waiting briefly for its visible window and setting it as the active target). Pass observe=true (automatic default inside desktop_run sub-runs) on open_app/focus to immediately return an initial window JPEG screenshot and compact AX outline in the same call. Use action="open_app" instead of sandboxed `bash open -a`. Cypher itself and blocked sensitive credential/auth apps are always excluded/blocked. Focusing and open_app require per-session app approval and are blocked in read-only mode.',
+    promptSnippet: "List visible macOS windows, focus a window by windowId, or open/activate an app via open_app (optionally observing initial screenshot + AX outline)",
     promptGuidelines: [
       'Use desktop_windows with action="open_app" (appName and/or bundleId) to launch or bring up a macOS app instead of running bash open -a.',
-      "Call desktop_windows first to find windowIds and bounds before inspecting UI or clicking.",
+      'Pass observe=true on action="open_app" or action="focus" (automatic inside desktop_run) to receive the initial window screenshot and compact AX outline in one round trip.',
       'action="focus" and action="open_app" require per-session app approval, are blocked in read-only mode, and invalidate prior AX refs.',
     ],
     parameters: Type.Object({
@@ -417,6 +433,12 @@ const TOOLS = [
         Type.String({
           minLength: 1,
           description: 'macOS bundle identifier (e.g. "com.apple.Safari"), for action="open_app"',
+        }),
+      ),
+      observe: Type.Optional(
+        Type.Boolean({
+          description:
+            'When true (default inside desktop_run sub-runs, false in direct mode), capture an initial window JPEG screenshot and compact AX outline immediately after action="open_app" or action="focus"',
         }),
       ),
     }),
@@ -515,11 +537,13 @@ const TOOLS = [
     label: "Desktop action",
     exposure: "model-only" as const,
     description:
-      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and cancellable `wait` (<= 5000ms). Validates the full batch upfront, stops immediately on error/blocked target/Esc, adaptively waits for UI changes to settle (Smart Settle), and automatically captures & returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) annotated with a target reticle at the last landed click/drag while updating the session coordinate space and surfacing a `clickWarning` if a click landed on desktop, Dock, or another window. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
+      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`, `ax_menu`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and rare mid-batch cancellable `wait` (<= 5000ms). Do NOT append trailing `wait` actions at the end of a batch for page loads or UI transitions — omit trailing `wait` and pass `maxSettleMs` (e.g. 2500–3500) so Smart Settle returns early as soon as the screen stabilizes. Prefer `ax_menu` (e.g. `path: ["Format", "Bulleted List"]`) for native macOS menu commands. Validates the full batch upfront, stops immediately on error/blocked target/Esc, adaptively waits for UI changes to settle (Smart Settle), and automatically captures & returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) annotated with a target reticle at the last landed click/drag while updating the session coordinate space and surfacing a `clickWarning` if a click landed on desktop, Dock, or another window. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
     promptSnippet:
-      "Run 1..8 sequential desktop actions (AX, pointer, keyboard, wait) and automatically return a settled, click-marked post-action screenshot",
+      "Run 1..8 sequential desktop actions (AX, menu bar, pointer, keyboard) and automatically return a settled, click-marked post-action screenshot",
     promptGuidelines: [
       "Batch related sequential steps into a single actions array (up to 8 actions) and rely on the automatic Smart Settle post-action screenshot instead of calling desktop_screenshot separately.",
+      "Do NOT append long wait actions at the end of a batch for page loads or UI transitions — omit trailing wait and pass maxSettleMs (e.g. 2500–3500) so Smart Settle returns early as soon as the screen stabilizes.",
+      'Prefer ax_menu (e.g. { type: "ax_menu", path: ["Format", "Bulleted List"] }) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts.',
       'When coordinateSpace is omitted, pointer coordinates default to "image" whenever a screenshot is active in the session (or pass "screen" explicitly for global logical points).',
       "Check the returned target marker and any `clickWarning` / `hitMismatch` field to verify clicks landed inside the intended window.",
       "Respect physical Esc aborts: if a call returns an Esc/abort error, stop immediately and check with the user before taking further desktop actions.",

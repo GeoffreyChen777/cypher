@@ -1805,6 +1805,23 @@ fn chip_header_row(
                 })
                 .child(SharedString::from(parameter)),
         )
+        // Live in-flight sub-step status for `desktop_run` (muted ink on the right;
+        // disappears cleanly once `desktop_run` resolves).
+        .when_some(
+            super::desktop_run_live_progress(tool).map(|line| SharedString::from(line.to_owned())),
+            |row, live_step| {
+                row.child(
+                    div()
+                        .debug_selector(|| "desktop-run-live-progress".into())
+                        .flex_none()
+                        .max_w(gpui::relative(0.5))
+                        .truncate()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(live_step),
+                )
+            },
+        )
         // The image the call read or wrote ([`super::images::tool_image`]).
         .children(thumb)
         .children(

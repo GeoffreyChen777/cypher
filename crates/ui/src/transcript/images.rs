@@ -1230,6 +1230,7 @@ mod tests {
             depth: 0,
             permission: None,
             blocked_first: false,
+            progress: None,
         };
         let read = |path: &str| ToolCall::ReadFile { path: path.into() };
         let write = |path: &str| ToolCall::WriteFile {
@@ -2424,5 +2425,144 @@ mod tests {
             v.debug_bounds("desktop-screenshot-fallback").is_some()
         });
         assert!(visual.debug_bounds("desktop-screenshot-preview").is_none());
+    }
+
+    #[gpui::test]
+    fn desktop_run_chip_renders_live_in_flight_progress_and_collapses_on_finish(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+
+        let make_live_entry =
+            |step_text: Option<&str>, resolved: bool, output: Option<String>| SessionMessageEntry {
+                id: "mr-live".into(),
+                role: MessageRole::Assistant,
+                created_at: 1_764_230_600_000,
+                completed_at: None,
+                status: Some(if resolved {
+                    MessageStatus::Complete
+                } else {
+                    MessageStatus::Streaming
+                }),
+                parts: vec![MessagePart::Tool {
+                    id: "r-live-1".into(),
+                    call: ToolCall::Unknown {
+                        name: "desktop_run".into(),
+                        input: Some(serde_json::json!({
+                            "app": "Safari",
+                            "goal": "Search storage box"
+                        })),
+                    },
+                    is_error: false,
+                    resolved,
+                    output,
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                    progress: step_text.map(str::to_owned),
+                }],
+                models: Vec::new(),
+                comments: Vec::new(),
+                continuation_of: None,
+                device_id: String::new(),
+                turn_changes: None,
+                recovery: None,
+            };
+
+        // Row model & fingerprint unit checks: in-flight progress populates `desktop_run_live_progress`,
+        // advancing the step changes row version/fingerprint, and resolving clears progress cleanly.
+        let mut parse = |_id: &str, text: &str| Arc::new(crate::markdown::parser::parse_full(text));
+        let step1 = make_live_entry(Some("Step 1/25 · Opening Safari"), false, None);
+        let step2 = make_live_entry(Some("Step 2/25 · desktop_act(click)"), false, None);
+        let rows1 = super::super::rows::rows_for_entry(&step1, false, &mut parse);
+        let rows2 = super::super::rows::rows_for_entry(&step2, false, &mut parse);
+        assert_ne!(
+            rows1[0].version, rows2[0].version,
+            "advancing desktop_run live progress must update row fingerprint"
+        );
+        let super::super::rows::RowKind::ToolGroup { tools: tools1, .. } = &rows1[0].kind else {
+            panic!("expected ToolGroup row");
+        };
+        assert_eq!(
+            super::super::desktop_run_live_progress(&tools1[0]),
+            Some("Step 1/25 · Opening Safari")
+        );
+
+        let finished = make_live_entry(
+            None,
+            true,
+            Some(
+                serde_json::json!({
+                    "summary": "Searched storage box and sorted by price.",
+                    "steps": 4,
+                    "maxSteps": 25
+                })
+                .to_string(),
+            ),
+        );
+        let rows_done = super::super::rows::rows_for_entry(&finished, false, &mut parse);
+        let super::super::rows::RowKind::ToolGroup {
+            tools: tools_done, ..
+        } = &rows_done[0].kind
+        else {
+            panic!("expected ToolGroup row");
+        };
+        assert_eq!(
+            super::super::desktop_run_live_progress(&tools_done[0]),
+            None
+        );
+
+        // Visual GPUI check: in-flight chip renders live progress element, then removes it once resolved.
+        let state = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            cx.new(|_| {
+                let mut s = crate::state::AppState::new();
+                s.local_device_id = Some("local-mac".into());
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-live-progress".into(),
+                    device_id: "local-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.selected_chat = Some("c-live-progress".into());
+                s.set_transcript(vec![step1]);
+                s
+            })
+        });
+        let window = cx.open_window(gpui::size(px(900.0), px(400.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        transcript.update(&mut visual, |t, cx| {
+            t.sync(cx);
+            t.set_viewport_size(900.0, 400.0, cx);
+        });
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        assert!(
+            visual.debug_bounds("desktop-run-live-progress").is_some(),
+            "in-flight desktop_run chip must render live progress subtitle"
+        );
+
+        // Transition to finished: live progress collapses cleanly.
+        state.update(&mut visual, |s, cx| {
+            s.set_transcript(vec![finished]);
+            cx.notify();
+        });
+        transcript.update(&mut visual, |t, cx| t.sync(cx));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        assert!(
+            visual.debug_bounds("desktop-run-live-progress").is_none(),
+            "resolved desktop_run chip must clear live progress subtitle"
+        );
     }
 }

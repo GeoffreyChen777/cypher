@@ -117,6 +117,8 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   // clickWarning, default image coords, inspect/windows, region zoom, and Esc abort.
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_windows.*desktop_inspect_ui/);
   assert.match(DESKTOP_CONTROL_PROMPT, /open_app/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /observe/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /ax_menu/);
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
   assert.match(DESKTOP_CONTROL_PROMPT, /maxSettleMs/);
   assert.match(DESKTOP_CONTROL_PROMPT, /clickWarning/);
@@ -131,6 +133,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "action",
     "appName",
     "bundleId",
+    "observe",
     "windowId",
   ]);
   assert.deepEqual(
@@ -172,7 +175,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   assert.equal(byName.desktop_act.properties.settleMs.maximum, 5000);
   assert.equal(byName.desktop_act.properties.maxSettleMs.maximum, 5000);
 
-  // Flat DesktopActionSchema keeps a single object schema with all 9 action types and passthrough aliases.
+  // Flat DesktopActionSchema keeps a single object schema with all 10 action types and passthrough aliases.
   const actionItem = byName.desktop_act.properties.actions.items;
   assert.equal(actionItem.type, "object");
   assert.equal(actionItem.additionalProperties, true);
@@ -181,6 +184,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   assert.deepEqual(actionTypes, [
     "ax_press",
     "ax_set_value",
+    "ax_menu",
     "click",
     "move_mouse",
     "drag",
@@ -192,6 +196,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   for (const field of [
     "refId",
     "value",
+    "path",
     "x",
     "y",
     "button",
@@ -203,6 +208,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "deltaX",
     "deltaY",
     "text",
+    "paste",
     "spec",
     "durationMs",
   ]) {

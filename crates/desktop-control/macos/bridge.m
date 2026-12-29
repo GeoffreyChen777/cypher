@@ -1620,6 +1620,245 @@ CypherDcStatus cypher_dc_ax_set_value(
     }
 }
 
+static NSString *normalize_menu_title(NSString *raw) {
+    if (!raw) {
+        return @"";
+    }
+    NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSString *s = [raw stringByTrimmingCharactersInSet:ws];
+    while (s.length > 0) {
+        if ([s hasSuffix:@"\u2026"]) {
+            s = [[s substringToIndex:(s.length - 1)] stringByTrimmingCharactersInSet:ws];
+        } else if ([s hasSuffix:@"..."]) {
+            s = [[s substringToIndex:(s.length - 3)] stringByTrimmingCharactersInSet:ws];
+        } else {
+            break;
+        }
+    }
+    return s;
+}
+
+static NSString *ax_menu_item_title(AXUIElementRef item) {
+    NSString *title = copy_ax_string_attr(item, kAXTitleAttribute);
+    if (title.length > 0) {
+        return title;
+    }
+    return copy_ax_string_attr(item, kAXDescriptionAttribute) ?: @"";
+}
+
+static NSArray *ax_copy_children_array(AXUIElementRef elem) {
+    if (!elem) {
+        return @[];
+    }
+    CFTypeRef childrenRef = NULL;
+    if (AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute, &childrenRef) != kAXErrorSuccess || !childrenRef) {
+        return @[];
+    }
+    if (CFGetTypeID(childrenRef) != CFArrayGetTypeID()) {
+        CFRelease(childrenRef);
+        return @[];
+    }
+    return (__bridge_transfer NSArray *)childrenRef;
+}
+
+static id ax_find_child_menu(AXUIElementRef item) {
+    NSArray *children = ax_copy_children_array(item);
+    for (id obj in children) {
+        AXUIElementRef child = (__bridge AXUIElementRef)obj;
+        if (!child || CFGetTypeID(child) != AXUIElementGetTypeID()) {
+            continue;
+        }
+        NSString *role = copy_ax_string_attr(child, kAXRoleAttribute);
+        if ([role isEqualToString:@"AXMenu"]) {
+            return obj;
+        }
+    }
+    return nil;
+}
+
+static void ax_cancel_opened_menus(NSArray *openedItems) {
+    for (NSInteger i = (NSInteger)openedItems.count - 1; i >= 0; i--) {
+        AXUIElementRef elem = (__bridge AXUIElementRef)openedItems[(NSUInteger)i];
+        if (elem) {
+            AXUIElementPerformAction(elem, kAXCancelAction);
+        }
+    }
+}
+
+CypherDcStatus cypher_dc_ax_menu(
+    uint32_t target_pid,
+    const char *const *path,
+    size_t path_len,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+        if (!path || path_len == 0) {
+            set_error(err_out, @"ax_menu path must contain at least one menu item title");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+
+        NSMutableArray<NSString *> *components = [NSMutableArray arrayWithCapacity:path_len];
+        for (size_t i = 0; i < path_len; i++) {
+            if (!path[i]) {
+                set_error(err_out, @"ax_menu path component must not be NULL");
+                return CYPHER_DC_ERR_INVALID_ARGUMENT;
+            }
+            NSString *comp = [NSString stringWithUTF8String:path[i]];
+            NSString *trimmed = [comp stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (trimmed.length == 0) {
+                set_error(err_out, @"ax_menu path component must not be empty");
+                return CYPHER_DC_ERR_INVALID_ARGUMENT;
+            }
+            [components addObject:trimmed];
+        }
+
+        NSRunningApplication *app = nil;
+        pid_t pid = 0;
+        if (target_pid == 0) {
+            app = live_frontmost_application();
+            if (!app) {
+                set_error(err_out, @"no frontmost application available for ax_menu");
+                return CYPHER_DC_ERR_NOT_FOUND;
+            }
+            pid = app.processIdentifier;
+        } else {
+            pid = (pid_t)target_pid;
+            app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        }
+
+        if (pid <= 0) {
+            set_error(err_out, @"target application PID for ax_menu is invalid");
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
+        if ((uint32_t)pid == exclude_pid) {
+            set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)pid]);
+            return CYPHER_DC_ERR_SELF_BLOCKED;
+        }
+        NSSet<NSString *> *blockedSet = build_blocked_set(blocked_bundle_ids, blocked_len);
+        NSString *bundleId = app.bundleIdentifier ?: bundle_id_for_pid(pid);
+        if (is_bundle_blocked(bundleId, blockedSet)) {
+            set_error(err_out, bundleId ?: @"blocked");
+            return CYPHER_DC_ERR_APP_BLOCKED;
+        }
+
+        AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+        if (!appElem) {
+            set_error(err_out, @"failed to create AXUIElement for target application");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+
+        CFTypeRef menuBarRef = NULL;
+        AXError mbErr = AXUIElementCopyAttributeValue(appElem, kAXMenuBarAttribute, &menuBarRef);
+        CFRelease(appElem);
+        if (mbErr != kAXErrorSuccess || !menuBarRef || CFGetTypeID(menuBarRef) != AXUIElementGetTypeID()) {
+            if (menuBarRef) {
+                CFRelease(menuBarRef);
+            }
+            set_error(err_out, [NSString stringWithFormat:@"target application has no accessible menu bar (AXError %d)", (int)mbErr]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
+
+        id currentContainer = (__bridge_transfer id)menuBarRef;
+        NSMutableArray *openedItems = [NSMutableArray array];
+        NSString *fullPath = [components componentsJoinedByString:@" > "];
+
+        for (NSUInteger depth = 0; depth < components.count; depth++) {
+            NSString *wantedRaw = components[depth];
+            NSString *wantedNorm = normalize_menu_title(wantedRaw);
+            NSArray *children = ax_copy_children_array((__bridge AXUIElementRef)currentContainer);
+
+            id exactMatch = nil;
+            id normMatch = nil;
+            NSMutableArray<NSString *> *available = [NSMutableArray array];
+
+            for (id obj in children) {
+                AXUIElementRef child = (__bridge AXUIElementRef)obj;
+                if (!child || CFGetTypeID(child) != AXUIElementGetTypeID()) {
+                    continue;
+                }
+                NSString *candRaw = [ax_menu_item_title(child)
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (candRaw.length == 0) {
+                    continue;
+                }
+                if (available.count < 14) {
+                    [available addObject:candRaw];
+                }
+                if (!exactMatch && [candRaw caseInsensitiveCompare:wantedRaw] == NSOrderedSame) {
+                    exactMatch = obj;
+                }
+                if (!normMatch && [normalize_menu_title(candRaw) caseInsensitiveCompare:wantedNorm] == NSOrderedSame) {
+                    normMatch = obj;
+                }
+            }
+
+            id matched = exactMatch ?: normMatch;
+            if (!matched) {
+                ax_cancel_opened_menus(openedItems);
+                NSString *availText = available.count > 0 ? [available componentsJoinedByString:@", "] : @"none";
+                set_error(
+                    err_out,
+                    [NSString stringWithFormat:@"menu item '%@' not found in path '%@' (available: %@)",
+                        wantedRaw, fullPath, availText]
+                );
+                return CYPHER_DC_ERR_NOT_FOUND;
+            }
+
+            AXUIElementRef matchedElem = (__bridge AXUIElementRef)matched;
+            if (depth + 1 < components.count) {
+                id submenu = ax_find_child_menu(matchedElem);
+                if (!submenu || ax_copy_children_array((__bridge AXUIElementRef)submenu).count == 0) {
+                    // Lazy AppKit/SwiftUI menu: open parent briefly to populate children.
+                    AXUIElementPerformAction(matchedElem, kAXPressAction);
+                    [openedItems addObject:matched];
+                    usleep(35000);
+                    submenu = ax_find_child_menu(matchedElem);
+                }
+                if (!submenu) {
+                    ax_cancel_opened_menus(openedItems);
+                    set_error(
+                        err_out,
+                        [NSString stringWithFormat:@"menu item '%@' in path '%@' has no submenu", wantedRaw, fullPath]
+                    );
+                    return CYPHER_DC_ERR_NOT_FOUND;
+                }
+                currentContainer = submenu;
+            } else {
+                BOOL enabled = copy_ax_bool_attr(matchedElem, kAXEnabledAttribute, YES);
+                if (!enabled) {
+                    ax_cancel_opened_menus(openedItems);
+                    set_error(
+                        err_out,
+                        [NSString stringWithFormat:@"menu item '%@' is disabled", fullPath]
+                    );
+                    return CYPHER_DC_ERR_INVALID_ARGUMENT;
+                }
+                AXError pressErr = AXUIElementPerformAction(matchedElem, kAXPressAction);
+                if (pressErr != kAXErrorSuccess) {
+                    ax_cancel_opened_menus(openedItems);
+                    set_error(
+                        err_out,
+                        [NSString stringWithFormat:@"AXPress on menu item '%@' failed with AXError %d", fullPath, (int)pressErr]
+                    );
+                    return CYPHER_DC_ERR_SYSTEM;
+                }
+                return CYPHER_DC_OK;
+            }
+        }
+
+        ax_cancel_opened_menus(openedItems);
+        set_error(err_out, @"ax_menu traversal ended without invoking a target item");
+        return CYPHER_DC_ERR_SYSTEM;
+    }
+}
+
 // ============================================================================
 // ScreenCaptureKit Persistent SCStream Frame Cache & Screenshot (macOS 14+)
 // ============================================================================
@@ -2949,6 +3188,146 @@ CypherDcStatus cypher_dc_type_utf16_chunk(
         CFRelease(down);
         CFRelease(up);
         if (source) CFRelease(source);
+        return CYPHER_DC_OK;
+    }
+}
+
+static void restore_pasteboard_snapshot(
+    NSPasteboard *pb,
+    NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot,
+    NSInteger expectedChangeCount
+) {
+    if (!pb || [pb changeCount] != expectedChangeCount) {
+        return;
+    }
+    [pb clearContents];
+    if (snapshot.count == 0) {
+        return;
+    }
+    NSMutableArray<NSPasteboardItem *> *restored =
+        [NSMutableArray arrayWithCapacity:snapshot.count];
+    for (NSDictionary<NSPasteboardType, NSData *> *entry in snapshot) {
+        NSPasteboardItem *item = [[NSPasteboardItem alloc] init];
+        BOOL any = NO;
+        for (NSPasteboardType type in entry) {
+            NSData *data = entry[type];
+            if (data && [item setData:data forType:type]) {
+                any = YES;
+            }
+        }
+        if (any) {
+            [restored addObject:item];
+        }
+    }
+    if (restored.count > 0) {
+        [pb writeObjects:restored];
+    }
+}
+
+CypherDcStatus cypher_dc_paste_text_stealth(
+    const char *text_utf8,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+        if (!text_utf8) {
+            set_error(err_out, @"paste text must not be NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        NSString *targetText = [NSString stringWithUTF8String:text_utf8];
+        if (!targetText) {
+            set_error(err_out, @"paste text is not valid UTF-8");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        if (targetText.length == 0) {
+            return CYPHER_DC_OK;
+        }
+        if (cancel_check && cancel_check(cancel_ctx)) {
+            set_error(err_out, @"cancelled before clipboard paste");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            set_error(err_out, @"generalPasteboard unavailable");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+
+        // 1. Snapshot every existing pasteboard item (all types + raw NSData) without logging.
+        NSArray<NSPasteboardItem *> *existingItems = [pb pasteboardItems];
+        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot =
+            [NSMutableArray arrayWithCapacity:existingItems.count];
+        for (NSPasteboardItem *item in existingItems) {
+            NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
+            for (NSPasteboardType type in item.types) {
+                NSData *data = [item dataForType:type];
+                if (data) {
+                    entry[type] = [data copy];
+                }
+            }
+            if (entry.count > 0) {
+                [snapshot addObject:entry];
+            }
+        }
+
+        // 2. Write target UTF-8 text and record post-write changeCount.
+        [pb clearContents];
+        BOOL wrote = [pb setString:targetText forType:NSPasteboardTypeString];
+        NSInteger postWriteCount = [pb changeCount];
+        if (!wrote) {
+            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            set_error(err_out, @"failed to write text to generalPasteboard");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+
+        if (cancel_check && cancel_check(cancel_ctx)) {
+            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            set_error(err_out, @"cancelled before Cmd+V");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+
+        // 3. Send Cmd+V (kVK_ANSI_V = 0x09) via isolated tagged private event source.
+        CGEventSourceRef source = create_tagged_source();
+        CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)0x09, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)0x09, false);
+        if (!down || !up) {
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            if (source) CFRelease(source);
+            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            set_error(err_out, @"CGEventCreateKeyboardEvent(Cmd+V) failed");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        tag_and_post(down);
+        tag_and_post(up);
+        CFRelease(down);
+        CFRelease(up);
+        if (source) CFRelease(source);
+
+        // 4. Wait ~50ms (10 x 5ms slices, cancellable by Esc) for the target app to read pasteboard.
+        BOOL cancelled = NO;
+        for (int i = 0; i < 10; i++) {
+            if (cancel_check && cancel_check(cancel_ctx)) {
+                cancelled = YES;
+                break;
+            }
+            usleep(5000);
+        }
+
+        // 5. Restore original pasteboard ONLY if changeCount still equals our post-write count.
+        restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+
+        if (cancelled) {
+            set_error(err_out, @"cancelled during clipboard paste");
+            return CYPHER_DC_ERR_ABORTED;
+        }
         return CYPHER_DC_OK;
     }
 }

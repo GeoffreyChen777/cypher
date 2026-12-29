@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::action::{
     ActionOutcome, CancellationToken, DesktopAction, MouseButton, UNICODE_CHUNK_UTF16_UNITS,
-    chunk_utf16_for_cgevent, validate_action,
+    chunk_utf16_for_cgevent, should_use_clipboard_paste, validate_action,
 };
 use crate::ax::{AxInspectOptions, UiNode, UiRefTable, UiTreeSnapshot, prune_and_cap_tree};
 use crate::backend::DesktopBackend;
@@ -120,6 +120,15 @@ unsafe extern "C" {
         value_utf8: *const c_char,
         err_out: *mut *mut c_char,
     ) -> i32;
+    fn cypher_dc_ax_menu(
+        target_pid: u32,
+        path: *const *const c_char,
+        path_len: usize,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
     fn cypher_dc_ax_clear_refs();
 
     fn cypher_dc_capture_screenshot(
@@ -172,6 +181,13 @@ unsafe extern "C" {
     ) -> i32;
 
     fn cypher_dc_type_utf16_chunk(units: *const u16, len: usize, err_out: *mut *mut c_char) -> i32;
+
+    fn cypher_dc_paste_text_stealth(
+        text_utf8: *const c_char,
+        cancel_check: CypherDcCancelCheck,
+        cancel_ctx: *mut c_void,
+        err_out: *mut *mut c_char,
+    ) -> i32;
 
     fn cypher_dc_press_hotkey(key_code: u16, modifier_flags: u64, err_out: *mut *mut c_char)
     -> i32;
@@ -628,6 +644,32 @@ impl DesktopBackend for NativeDesktopBackend {
                 };
                 map_status(status, err_ptr, Some(ref_id))?;
             }
+            DesktopAction::AxMenu { path } => {
+                check_frontmost_allowed(policy)?;
+                let mut owned_path = Vec::with_capacity(path.len());
+                for comp in path {
+                    let c =
+                        CString::new(comp.trim()).map_err(|_| DesktopError::InvalidArgument {
+                            detail: "ax_menu path component must not contain NUL bytes".to_string(),
+                        })?;
+                    owned_path.push(c);
+                }
+                let path_ptrs: Vec<*const c_char> = owned_path.iter().map(|s| s.as_ptr()).collect();
+                let blocked = BlockedCList::from_policy(policy);
+                let mut err_ptr: *mut c_char = ptr::null_mut();
+                let status = unsafe {
+                    cypher_dc_ax_menu(
+                        0,
+                        path_ptrs.as_ptr(),
+                        path_ptrs.len(),
+                        policy.exclude_pid(),
+                        blocked.as_ptr(),
+                        blocked.len(),
+                        &mut err_ptr,
+                    )
+                };
+                map_status(status, err_ptr, None)?;
+            }
             DesktopAction::Click {
                 x,
                 y,
@@ -719,23 +761,48 @@ impl DesktopBackend for NativeDesktopBackend {
                 map_status(status, err_ptr, None)?;
                 hit_test = Some(hit);
             }
-            DesktopAction::TypeText { text } => {
+            DesktopAction::TypeText { text, paste } => {
                 check_frontmost_allowed(policy)?;
-                let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
-                for chunk in chunks {
-                    if cancel.is_cancelled() {
-                        return Err(DesktopError::Aborted {
-                            completed_actions: 0,
-                            reason: cancel
-                                .reason()
-                                .unwrap_or_else(|| "cancelled during text input".to_string()),
-                        });
-                    }
+                let mut pasted = false;
+                if should_use_clipboard_paste(text, *paste)
+                    && let Ok(c_text) = CString::new(text.as_str())
+                {
                     let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
                     let status = unsafe {
-                        cypher_dc_type_utf16_chunk(chunk.as_ptr(), chunk.len(), &mut err_ptr)
+                        cypher_dc_paste_text_stealth(
+                            c_text.as_ptr(),
+                            check_cancellation_token,
+                            cancel_ptr,
+                            &mut err_ptr,
+                        )
                     };
-                    map_status(status, err_ptr, None)?;
+                    match map_status(status, err_ptr, None) {
+                        Ok(()) => pasted = true,
+                        Err(err @ DesktopError::Aborted { .. })
+                        | Err(err @ DesktopError::PermissionDenied { .. }) => return Err(err),
+                        Err(_) => {
+                            // Fall back cleanly to chunked UTF-16 CGEvent typing if pasteboard fails.
+                        }
+                    }
+                }
+                if !pasted {
+                    let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
+                    for chunk in chunks {
+                        if cancel.is_cancelled() {
+                            return Err(DesktopError::Aborted {
+                                completed_actions: 0,
+                                reason: cancel
+                                    .reason()
+                                    .unwrap_or_else(|| "cancelled during text input".to_string()),
+                            });
+                        }
+                        let mut err_ptr: *mut c_char = ptr::null_mut();
+                        let status = unsafe {
+                            cypher_dc_type_utf16_chunk(chunk.as_ptr(), chunk.len(), &mut err_ptr)
+                        };
+                        map_status(status, err_ptr, None)?;
+                    }
                 }
             }
             DesktopAction::Hotkey { spec } => {

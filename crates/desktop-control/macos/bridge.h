@@ -113,6 +113,15 @@ CypherDcStatus cypher_dc_ax_set_value(
     const char *value_utf8,
     char **err_out
 );
+CypherDcStatus cypher_dc_ax_menu(
+    uint32_t target_pid,
+    const char *const *path,
+    size_t path_len,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
 void cypher_dc_ax_clear_refs(void);
 
 CypherDcStatus cypher_dc_capture_screenshot(
@@ -167,6 +176,13 @@ CypherDcStatus cypher_dc_mouse_scroll(
 CypherDcStatus cypher_dc_type_utf16_chunk(
     const uint16_t *units,
     size_t len,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_paste_text_stealth(
+    const char *text_utf8,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
     char **err_out
 );
 

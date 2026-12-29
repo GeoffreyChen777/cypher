@@ -185,7 +185,7 @@ export const STOPPED_NOTE =
 
 /** Appended ONLY for Antigravity DesktopSubRunner runs so the model reads MCP screenshots saved to `.system_generated/steps/`. */
 export const AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE =
-  "Note: Antigravity saves MCP screenshot images from desktop_screenshot and desktop_act to .system_generated/steps/<N>/media_*; call read_file on that saved path whenever you need to visually inspect the screen or verify your actions.";
+  "Note: Antigravity saves MCP screenshot images from desktop_windows, desktop_screenshot, and desktop_act to .system_generated/steps/<N>/media_*; call read_file on that saved path whenever you need to visually inspect the screen or verify your actions.";
 
 /** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
 export const UNENFORCED =

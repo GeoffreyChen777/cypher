@@ -46,10 +46,10 @@ pub const DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DESKTOP_SUBRUNNER_PROMPT: &str = "<desktop_subrunner>
 You are Cypher's dedicated fast desktop-control actor executing a single delegated GUI task on macOS.
 You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
-- If a target `app` is given, bring it up first with `desktop_windows` (`action: \"open_app\"`) or focus its window.
+- If a target `app` is given, bring it up first with `desktop_windows` (`action: \"open_app\"`) or focus its window. `open_app` and `focus` automatically return the initial window screenshot and compact AX outline (unless `observe: false`), so jump straight to `desktop_act` on the next step without calling redundant `desktop_screenshot` or `desktop_inspect_ui`.
 - When calling `desktop_screenshot` for a specific window or region, pass `windowId` whenever known so you do not trigger an extra full-display approval prompt.
-- Batch predictable sequential interactions into one `desktop_act` call (up to 8 actions). Rely on `desktop_act`'s automatic Smart Settle post-action screenshot rather than calling redundant `desktop_screenshot` calls.
-- Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `desktop_inspect_ui` are known, or use image pixel coordinates from the latest screenshot.
+- Batch predictable sequential interactions into one `desktop_act` call (up to 8 actions). Do NOT append long `wait` actions at the end of a `desktop_act` batch for page loads or UI transitions — omit trailing `wait` and pass `maxSettleMs` (e.g., `2500`–`3500`) instead so Smart Settle returns early as soon as the screen stabilizes. Rely on `desktop_act`'s automatic Smart Settle post-action screenshot rather than calling redundant `desktop_screenshot` calls.
+- Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `open_app`/`focus` or `desktop_inspect_ui` are known, prefer `ax_menu` (e.g., `path: [\"Format\", \"Bulleted List\"]`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or use image pixel coordinates from the latest screenshot.
 - Stay strictly within the step budget (`maxSteps`). Never invent observations or actions you did not perform.
 - Never suggest or attempt workarounds via `bash`, `osascript`, AppleScript, or UI scripting — use only the `desktop_*` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly in your summary.
 - If physical `Esc` or the user aborts desktop control, stop immediately and report that it was aborted.
@@ -140,6 +140,7 @@ pub(crate) struct CapturedScreenshot {
 
 /// Shared mutable state for an active `desktop_run` sub-run on a parent chat.
 pub(crate) struct SubRunTracker {
+    pub parent_tool_call_id: Option<String>,
     pub max_steps: u32,
     pub steps_executed: u32,
     pub limit_reached: bool,
@@ -151,8 +152,9 @@ pub(crate) struct SubRunTracker {
 }
 
 impl SubRunTracker {
-    pub(crate) fn new(max_steps: u32) -> Self {
+    pub(crate) fn new(max_steps: u32, parent_tool_call_id: Option<String>) -> Self {
         Self {
+            parent_tool_call_id,
             max_steps,
             steps_executed: 0,
             limit_reached: false,
@@ -314,6 +316,34 @@ pub(crate) fn summarize_desktop_tool_action(tool: &str, args: &Value) -> String 
     }
 }
 
+/// Format a concise, privacy-safe live progress line for the parent `desktop_run` chip
+/// (strictly derived from [`summarize_desktop_tool_action`]; never includes typed text or AX values).
+pub(crate) fn format_subrun_step_progress(
+    step: u32,
+    max_steps: u32,
+    action_summary: &str,
+) -> String {
+    if let Some(rest) = action_summary
+        .strip_prefix("desktop_windows(open_app: ")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return format!("Step {step}/{max_steps} · Opening {rest}");
+    }
+    if let Some(rest) = action_summary
+        .strip_prefix("desktop_windows(focus ")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return format!("Step {step}/{max_steps} · Focusing {rest}");
+    }
+    if action_summary == "desktop_windows(focus)" {
+        return format!("Step {step}/{max_steps} · Focusing window");
+    }
+    if action_summary == "desktop_windows(list)" {
+        return format!("Step {step}/{max_steps} · Listing windows");
+    }
+    format!("Step {step}/{max_steps} · {action_summary}")
+}
+
 fn build_subrunner_task_prompt(parsed: &DesktopRunArgs) -> String {
     let mut lines = vec![format!("Goal: {}", parsed.goal)];
     if let Some(app) = &parsed.app {
@@ -382,7 +412,7 @@ impl DesktopController {
         &self,
         parent_chat_id: &str,
         parsed: DesktopRunArgs,
-        _tool_call_id: Option<String>,
+        tool_call_id: Option<String>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         let call_start = Instant::now();
         let (sessions, workspace) = self.inner.runtime_links().ok_or_else(|| {
@@ -447,7 +477,10 @@ impl DesktopController {
             .unwrap_or_else(|| "delegated desktop task".to_string());
         guard.update_hud("Desktop run", Some(hud_detail));
 
-        let tracker = Arc::new(Mutex::new(SubRunTracker::new(parsed.max_steps)));
+        let tracker = Arc::new(Mutex::new(SubRunTracker::new(
+            parsed.max_steps,
+            tool_call_id.clone(),
+        )));
         {
             let mut active = lock(&self.inner.active_subruns);
             if active.contains_key(parent_chat_id) {
@@ -456,6 +489,13 @@ impl DesktopController {
                 ));
             }
             active.insert(parent_chat_id.to_string(), Arc::clone(&tracker));
+        }
+        if let Some(call_id) = tool_call_id.as_deref() {
+            let initial = match parsed.app.as_deref() {
+                Some(app) => format!("Starting · {app}"),
+                None => "Starting desktop run".to_string(),
+            };
+            sessions.emit_tool_progress(parent_chat_id, call_id, initial);
         }
 
         let parent_interrupt = sessions.live_interrupt_token(parent_chat_id);
@@ -904,16 +944,24 @@ impl DesktopController {
             Value::String(reasoning_wire(target_reasoning).to_string()),
         );
         payload.insert("actions".into(), serde_json::json!(actions));
+        // Keep finalScreenshotPath/screenshotPath in JSON so the Desktop UI chip still shows
+        // its local scratch thumbnail, preview, and lightbox; attach inline vision bytes ONLY
+        // when the parent model needs visual recovery context (limit reached, aborted, or error).
+        let include_parent_image = limit_reached || aborted || failed_msg.is_some();
         let images = if let Some(shot) = last_screenshot {
             payload.insert(
                 "finalScreenshotPath".into(),
                 Value::String(shot.path.clone()),
             );
             payload.insert("screenshotPath".into(), Value::String(shot.path));
-            vec![DesktopToolImage {
-                data: shot.data_base64,
-                mime_type: shot.mime_type,
-            }]
+            if include_parent_image {
+                vec![DesktopToolImage {
+                    data: shot.data_base64,
+                    mime_type: shot.mime_type,
+                }]
+            } else {
+                Vec::new()
+            }
         } else {
             Vec::new()
         };
@@ -999,5 +1047,32 @@ mod tests {
             ),
             "desktop_windows(open_app: Notes)"
         );
+
+        let menu = summarize_desktop_tool_action(
+            "desktop_act",
+            &serde_json::json!({
+                "actions": [{ "type": "ax_menu", "path": ["File", "Open Recent", "SecretTaxReturn.pdf"] }]
+            }),
+        );
+        assert_eq!(menu, "desktop_act(ax_menu)");
+        assert!(!menu.contains("SecretTaxReturn"));
+
+        assert_eq!(
+            format_subrun_step_progress(2, 25, "desktop_windows(open_app: Safari)"),
+            "Step 2/25 · Opening Safari"
+        );
+        assert_eq!(
+            format_subrun_step_progress(4, 25, "desktop_act(click, type_text)"),
+            "Step 4/25 · desktop_act(click, type_text)"
+        );
+    }
+
+    #[test]
+    fn subrunner_prompt_enforces_no_trailing_wait_observe_and_ax_menu() {
+        assert!(DESKTOP_SUBRUNNER_PROMPT.contains("Do NOT append long `wait`"));
+        assert!(DESKTOP_SUBRUNNER_PROMPT.contains("maxSettleMs"));
+        assert!(DESKTOP_SUBRUNNER_PROMPT.contains("observe: false"));
+        assert!(DESKTOP_SUBRUNNER_PROMPT.contains("ax_menu"));
+        assert!(DESKTOP_SUBRUNNER_PROMPT.contains("osascript"));
     }
 }

@@ -17,7 +17,9 @@ use cypher_desktop_control::{
 };
 use cypher_engine::{
     DesktopController, DesktopHostConfig, EngineCore, HarnessRegistry, JournaledEvent,
-    computer_use::{COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION},
+    computer_use::{
+        COMPUTER_USE_APPROVE_ALL_APPS_OPTION, COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION,
+    },
 };
 use cypher_proto::{
     AgentEvent, ChatComputerUseConfig, ChatConfig, ComputerUsePermissionState, ComputerUseSettings,
@@ -314,13 +316,19 @@ async fn answer_next_approval(
             let perm = q.permission.as_ref().expect("permission prompt metadata");
             assert_eq!(perm.kind, PermissionPromptKind::Tool);
             assert!(perm.card.is_some(), "permission card must be attached");
-            assert_eq!(
-                q.options,
+            let expected_options = if q.id.starts_with("computer-use-display-") {
                 vec![
                     COMPUTER_USE_APPROVE_OPTION.to_string(),
-                    COMPUTER_USE_DENY_OPTION.to_string()
+                    COMPUTER_USE_DENY_OPTION.to_string(),
                 ]
-            );
+            } else {
+                vec![
+                    COMPUTER_USE_APPROVE_OPTION.to_string(),
+                    COMPUTER_USE_APPROVE_ALL_APPS_OPTION.to_string(),
+                    COMPUTER_USE_DENY_OPTION.to_string(),
+                ]
+            };
+            assert_eq!(q.options, expected_options);
             let resolved = core
                 .sessions
                 .respond_input(
@@ -3337,7 +3345,8 @@ async fn desktop_act_forgiving_action_aliases_single_action_and_hotkey_variants(
     assert_eq!(
         recorded[1],
         DesktopAction::TypeText {
-            text: "hello".into()
+            text: "hello".into(),
+            paste: None,
         }
     );
     assert_eq!(
@@ -3370,7 +3379,8 @@ async fn desktop_act_forgiving_action_aliases_single_action_and_hotkey_variants(
     assert_eq!(
         recorded[6],
         DesktopAction::TypeText {
-            text: " world".into()
+            text: " world".into(),
+            paste: None,
         }
     );
 
@@ -5028,6 +5038,16 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
 
     let chats_before = core.workspace.read_chats().unwrap().len();
     let (_replay, mut parent_events) = core.sessions.subscribe(parent_chat_id, 0).unwrap();
+    let (_replay2, mut progress_events) = core.sessions.subscribe(parent_chat_id, 0).unwrap();
+    let progress_seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let progress_seen_task = Arc::clone(&progress_seen);
+    let progress_collector = tokio::spawn(async move {
+        while let Ok(je) = progress_events.recv().await {
+            if let AgentEvent::ToolProgress { id, output } = je.event {
+                progress_seen_task.lock().unwrap().push((id, output));
+            }
+        }
+    });
     let approvals_seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let approvals_seen_task = Arc::clone(&approvals_seen);
     let core_for_approver = Arc::clone(&core);
@@ -5056,6 +5076,33 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
     .await
     .unwrap();
     approver.await.unwrap();
+    // Wait briefly for broadcast collector to drain all ToolProgress events.
+    wait_for(
+        || progress_seen.lock().unwrap().len() >= 4,
+        "live desktop_run ToolProgress events received",
+    )
+    .await;
+    progress_collector.abort();
+
+    let live_progress = progress_seen.lock().unwrap().clone();
+    assert!(
+        live_progress
+            .iter()
+            .all(|(id, out)| id == "call-desktop_run" && !out.contains("top-secret-password")),
+        "live progress must target parent desktop_run call and stay privacy-safe: {live_progress:?}"
+    );
+    assert!(
+        live_progress
+            .iter()
+            .any(|(_, out)| out == "Step 1/10 · Listing windows"),
+        "expected step 1 live progress: {live_progress:?}"
+    );
+    assert!(
+        live_progress
+            .iter()
+            .any(|(_, out)| out == "Step 3/10 · desktop_act(click, type_text)"),
+        "expected step 3 live progress: {live_progress:?}"
+    );
 
     assert!(!reply.is_error, "desktop_run succeeded: {reply:?}");
     let body: Value = serde_json::from_str(&reply.text).expect("structured JSON reply");
@@ -5083,7 +5130,8 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
     );
     assert!(!reply.text.contains("top-secret-password"));
 
-    // Final local scratch screenshot exists on disk AND inline image bytes match it.
+    // Final local scratch screenshot exists on disk for the Desktop UI chip, while clean
+    // completion omits inline base64 vision bytes so the parent model does not re-read the image.
     let final_path = body["finalScreenshotPath"]
         .as_str()
         .expect("finalScreenshotPath present");
@@ -5092,10 +5140,11 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         PathBuf::from(final_path).is_file(),
         "final screenshot must persist on disk for parent turn preview: {final_path}"
     );
-    assert_eq!(reply.images.len(), 1);
-    let disk_bytes = std::fs::read(final_path).unwrap();
-    let inline_bytes = BASE64_STANDARD.decode(&reply.images[0].data).unwrap();
-    assert_eq!(inline_bytes, disk_bytes);
+    assert!(
+        reply.images.is_empty(),
+        "clean desktop_run completion must omit inline parent image, got {} image(s)",
+        reply.images.len()
+    );
 
     // Sub-runner received DesktopSubRunner profile (desktop-only tools, image_window=2, non-persisted),
     // default Low reasoning, and parent chat_id for shared lock/approvals.
@@ -5160,10 +5209,14 @@ async fn desktop_run_enforces_max_steps_cap_cleanly() {
 
     let (parent_tx, parent_rx) = mpsc::unbounded_channel();
     let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
-    let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, _ctrl| {
-        Ok(support::channel_stream(
-            parent_rx_slot.lock().unwrap().take().unwrap(),
-        ))
+    let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, ctrl| {
+        if !ctrl.host.one_shot
+            && let Some(rx) = parent_rx_slot.lock().unwrap().take()
+        {
+            Ok(support::channel_stream(rx))
+        } else {
+            support::script(vec![done_with(DoneStatus::Completed, None)])
+        }
     });
 
     let sub_desktop = Arc::clone(&desktop_slot);
@@ -5305,10 +5358,14 @@ async fn desktop_run_propagates_stop_desktop_control_physical_esc_and_parent_int
 
         let (parent_tx, parent_rx) = mpsc::unbounded_channel();
         let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
-        let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, _ctrl| {
-            Ok(support::channel_stream(
-                parent_rx_slot.lock().unwrap().take().unwrap(),
-            ))
+        let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, ctrl| {
+            if !ctrl.host.one_shot
+                && let Some(rx) = parent_rx_slot.lock().unwrap().take()
+            {
+                Ok(support::channel_stream(rx))
+            } else {
+                support::script(vec![done_with(DoneStatus::Completed, None)])
+            }
         });
 
         let started_flag = Arc::clone(&sub_started);
@@ -6488,5 +6545,970 @@ async fn desktop_mode_switch_injects_one_shot_system_reminder_without_polluting_
         vec!["turn-1", "turn-2", "turn-3", "turn-4", "turn-5"]
     );
 
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_act_trailing_wait_skips_redundant_smart_settle_initial_sleep() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-wait-settle"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-wait-settle",
+        "Wait Settle Chat",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    start_live_turn(
+        &core,
+        "chat-wait-settle",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-wait-settle"],
+    )
+    .await;
+    let approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-wait-settle",
+        COMPUTER_USE_APPROVE_OPTION,
+    );
+
+    // Seed active window & persistent stream.
+    let focus = call_desktop_tool(
+        &agent,
+        "chat-wait-settle",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!focus.is_error);
+
+    // 1. Batch ending with explicit Wait(120ms >= SMART_SETTLE_INITIAL_WAIT_MS=100ms):
+    // Smart Settle must skip the 100ms initial sleep and probe immediately (< 60ms after wait ends).
+    let act_done_at = Arc::new(Mutex::new(None::<std::time::Instant>));
+    let first_probe_delay_ms = Arc::new(Mutex::new(None::<u64>));
+    let act_done_for_hook = Arc::clone(&act_done_at);
+    let delay_for_hook = Arc::clone(&first_probe_delay_ms);
+    mock.clear_frame_signatures();
+    mock.set_frame_signature_hook(Some(Arc::new(move |probe_idx| {
+        if probe_idx == 0 {
+            return Some(FrameSignature::uniform(1, 20).with_display_id(1));
+        }
+        if probe_idx == 1
+            && let Some(done_at) = *act_done_for_hook.lock().unwrap()
+        {
+            *delay_for_hook.lock().unwrap() = Some(done_at.elapsed().as_millis() as u64);
+        }
+        Some(FrameSignature::uniform(2, 180).with_display_id(1))
+    })));
+    let act_done_for_action = Arc::clone(&act_done_at);
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        // Record when the action before trailing Wait finishes; trailing Wait(120ms) runs right after.
+        *act_done_for_action.lock().unwrap() =
+            Some(std::time::Instant::now() + Duration::from_millis(120));
+    })));
+
+    let res_with_wait = call_desktop_tool(
+        &agent,
+        "chat-wait-settle",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "maxSettleMs": 800,
+            "actions": [
+                { "type": "click", "x": 150, "y": 460 },
+                { "type": "wait", "durationMs": 120 }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!res_with_wait.is_error, "{res_with_wait:?}");
+    let body_wait: Value = serde_json::from_str(&res_with_wait.text).unwrap();
+    assert_eq!(body_wait["timing"]["settleMode"], "smart_settled");
+    let delay_after_wait = first_probe_delay_ms
+        .lock()
+        .unwrap()
+        .expect("recorded first post-action probe delay");
+    assert!(
+        delay_after_wait < 60,
+        "trailing Wait(120ms) must skip 100ms initial Smart Settle sleep, but first probe waited {delay_after_wait}ms"
+    );
+
+    // 2. Batch WITHOUT trailing Wait: Smart Settle MUST keep the 100ms initial sleep (>= 80ms).
+    *act_done_at.lock().unwrap() = None;
+    *first_probe_delay_ms.lock().unwrap() = None;
+    let act_done_for_hook2 = Arc::clone(&act_done_at);
+    let delay_for_hook2 = Arc::clone(&first_probe_delay_ms);
+    mock.clear_frame_signatures();
+    mock.set_frame_signature_hook(Some(Arc::new(move |probe_idx| {
+        if probe_idx == 0 {
+            return Some(FrameSignature::uniform(10, 20).with_display_id(1));
+        }
+        if probe_idx == 1
+            && let Some(done_at) = *act_done_for_hook2.lock().unwrap()
+        {
+            *delay_for_hook2.lock().unwrap() = Some(done_at.elapsed().as_millis() as u64);
+        }
+        Some(FrameSignature::uniform(11, 200).with_display_id(1))
+    })));
+    let act_done_for_action2 = Arc::clone(&act_done_at);
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        *act_done_for_action2.lock().unwrap() = Some(std::time::Instant::now());
+    })));
+
+    let res_no_wait = call_desktop_tool(
+        &agent,
+        "chat-wait-settle",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "maxSettleMs": 800,
+            "actions": [
+                { "type": "click", "x": 150, "y": 460 }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!res_no_wait.is_error, "{res_no_wait:?}");
+    let body_no_wait: Value = serde_json::from_str(&res_no_wait.text).unwrap();
+    assert_eq!(body_no_wait["timing"]["settleMode"], "smart_settled");
+    let delay_without_wait = first_probe_delay_ms
+        .lock()
+        .unwrap()
+        .expect("recorded first post-action probe delay");
+    assert!(
+        delay_without_wait >= 80,
+        "batch without trailing Wait must run ~100ms initial Smart Settle wait, got {delay_without_wait}ms"
+    );
+
+    mock.set_action_hook(None);
+    mock.clear_frame_signatures();
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        CleanSuccess,
+        LimitReached,
+        Aborted,
+        SubRunnerError,
+    }
+
+    for (label, mode) in [
+        ("clean", Mode::CleanSuccess),
+        ("limit", Mode::LimitReached),
+        ("abort", Mode::Aborted),
+        ("error", Mode::SubRunnerError),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mock = build_mock_backend();
+        let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+
+        let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+        let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+        let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, ctrl| {
+            if !ctrl.host.one_shot
+                && let Some(rx) = parent_rx_slot.lock().unwrap().take()
+            {
+                Ok(support::channel_stream(rx))
+            } else {
+                support::script(vec![done_with(DoneStatus::Completed, None)])
+            }
+        });
+
+        let sub_desktop = Arc::clone(&desktop_slot);
+        let sub_harness = TestHarness::new(HarnessId::Pi, "SubRunner", move |req, controls| {
+            let desktop = sub_desktop.lock().unwrap().clone().unwrap();
+            let parent_chat = controls.host.chat_id.clone().unwrap();
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let _ = tx.send(session_started(
+                    HarnessId::Pi,
+                    req.model.as_deref().unwrap_or("fast"),
+                    &req.cwd,
+                    "sub-img",
+                    "sub-img-msg",
+                ));
+                // Step 1: capture screenshot so `last_screenshot` is populated in every mode.
+                let shot = desktop
+                    .execute_tool(
+                        &parent_chat,
+                        "desktop_screenshot",
+                        json!({ "windowId": WIN_SAFARI }),
+                        Some("s1".into()),
+                    )
+                    .await
+                    .expect("screenshot");
+                assert!(!shot.is_error, "{shot:?}");
+
+                match mode {
+                    Mode::CleanSuccess => {
+                        let _ = tx.send(done_with(DoneStatus::Completed, Some("All done.")));
+                    }
+                    Mode::LimitReached => {
+                        // maxSteps == 1 so 2nd call hits step limit cleanly.
+                        let err = desktop
+                            .execute_tool(
+                                &parent_chat,
+                                "desktop_windows",
+                                json!({}),
+                                Some("s2".into()),
+                            )
+                            .await
+                            .unwrap_err();
+                        assert!(err.to_string().contains("step limit"));
+                        let _ = tx.send(done_with(DoneStatus::Completed, Some("Hit limit.")));
+                    }
+                    Mode::Aborted => {
+                        let _ = tx.send(done_with(DoneStatus::Interrupted, Some("Aborted.")));
+                    }
+                    Mode::SubRunnerError => {
+                        let _ = tx.send(AgentEvent::Done {
+                            status: DoneStatus::Errored,
+                            result: None,
+                            error: Some("subrunner boom".into()),
+                            session_id: None,
+                        });
+                    }
+                }
+            });
+            Ok(support::channel_stream(rx))
+        });
+
+        let registry = Arc::new(HarnessRegistry::new());
+        registry.register(Arc::new(parent_harness));
+        registry.register(Arc::new(sub_harness));
+        let core = Arc::new(
+            EngineCore::assemble_with_desktop(
+                dir.path(),
+                registry,
+                HarnessId::Mock,
+                None,
+                DesktopHostConfig::local_desktop()
+                    .with_backend(mock)
+                    .with_host_pid(HOST_PID),
+            )
+            .unwrap(),
+        );
+        *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+
+        let client = memory_client(core.rpc_service());
+        let agent = memory_client(core.agent_rpc_service());
+        client
+            .set_computer_use_settings(&ComputerUseSettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let chat_id = format!("chat-img-{label}");
+        core.workspace
+            .create_chat(
+                &chat_id,
+                None,
+                Some(&core.device_id),
+                Some(ChatConfig {
+                    harness: HarnessId::Mock,
+                    model: Some("mock-1".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    computer_use: Some(ChatComputerUseConfig::dedicated(
+                        Some(HarnessId::Pi),
+                        "fast-actor",
+                        None,
+                    )),
+                }),
+                Some("/tmp/cu-img".into()),
+            )
+            .unwrap();
+        start_live_turn(&core, &chat_id, SandboxLevel::WorkspaceWrite, &parent_tx).await;
+        let approver =
+            spawn_auto_approver(Arc::clone(&core), &chat_id, COMPUTER_USE_APPROVE_OPTION);
+
+        let reply = call_desktop_tool(
+            &agent,
+            &chat_id,
+            "desktop_run",
+            json!({ "goal": "Check window", "maxSteps": 1 }),
+        )
+        .await
+        .unwrap();
+        let body: Value = serde_json::from_str(&reply.text).unwrap();
+        let final_path = body["finalScreenshotPath"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: expected finalScreenshotPath in {body}"));
+        assert!(
+            PathBuf::from(final_path).is_file(),
+            "{label}: screenshot must exist on disk"
+        );
+
+        match mode {
+            Mode::CleanSuccess => {
+                assert!(!reply.is_error);
+                assert!(
+                    reply.images.is_empty(),
+                    "clean completion must omit inline parent image"
+                );
+            }
+            Mode::LimitReached | Mode::Aborted | Mode::SubRunnerError => {
+                assert_eq!(
+                    reply.images.len(),
+                    1,
+                    "{label}: recovery path must return inline parent image"
+                );
+                let disk_bytes = std::fs::read(final_path).unwrap();
+                let inline_bytes = BASE64_STANDARD.decode(&reply.images[0].data).unwrap();
+                assert_eq!(inline_bytes, disk_bytes);
+            }
+        }
+
+        approver.abort();
+        let _ = parent_tx.send(done_with(DoneStatus::Completed, None));
+        core.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn desktop_windows_observe_open_app_and_focus_direct_and_subrunner_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    mock.register_installed_app(MockInstalledApp::new(
+        "Safari",
+        Some("com.apple.Safari".into()),
+        SAFARI_PID,
+    ));
+    let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+    let sub_results: Arc<Mutex<Vec<(String, DesktopToolReply)>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+    let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+    let parent_harness = TestHarness::new(HarnessId::Mock, "ParentMock", move |_req, ctrl| {
+        if !ctrl.host.one_shot
+            && let Some(rx) = parent_rx_slot.lock().unwrap().take()
+        {
+            Ok(support::channel_stream(rx))
+        } else {
+            support::script(vec![done_with(DoneStatus::Completed, None)])
+        }
+    });
+
+    let sub_desktop = Arc::clone(&desktop_slot);
+    let sub_out = Arc::clone(&sub_results);
+    let sub_harness = TestHarness::new(HarnessId::Pi, "ObserveSubRunner", move |req, controls| {
+        let desktop = sub_desktop.lock().unwrap().clone().unwrap();
+        let parent_chat = controls.host.chat_id.clone().unwrap();
+        let results = Arc::clone(&sub_out);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                req.model.as_deref().unwrap_or("fast"),
+                &req.cwd,
+                "sub-obs",
+                "sub-obs-msg",
+            ));
+            // 1. Omitted `observe` inside DesktopSubRunner defaults to true on open_app.
+            let open_auto = desktop
+                .execute_tool(
+                    &parent_chat,
+                    "desktop_windows",
+                    json!({ "action": "open_app", "appName": "Safari" }),
+                    Some("o1".into()),
+                )
+                .await
+                .unwrap();
+            results
+                .lock()
+                .unwrap()
+                .push(("open_auto".into(), open_auto));
+
+            // 2. Explicit `observe: false` inside DesktopSubRunner skips observation.
+            let focus_off = desktop
+                .execute_tool(
+                    &parent_chat,
+                    "desktop_windows",
+                    json!({ "action": "focus", "windowId": WIN_SAFARI, "observe": false }),
+                    Some("o2".into()),
+                )
+                .await
+                .unwrap();
+            results
+                .lock()
+                .unwrap()
+                .push(("focus_off".into(), focus_off));
+
+            let _ = tx.send(done_with(DoneStatus::Completed, Some("Observed.")));
+        });
+        Ok(support::channel_stream(rx))
+    });
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent_harness));
+    registry.register(Arc::new(sub_harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Mock,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock.clone())
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let chat_id = "chat-observe";
+    core.workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::Pi),
+                    "fast-actor",
+                    None,
+                )),
+            }),
+            Some("/tmp/cu-obs".into()),
+        )
+        .unwrap();
+    start_live_turn(&core, chat_id, SandboxLevel::WorkspaceWrite, &parent_tx).await;
+    let approver = spawn_auto_approver(Arc::clone(&core), chat_id, COMPUTER_USE_APPROVE_OPTION);
+
+    // Direct mode: omitted `observe` skips observation (preserves backwards compatibility).
+    let direct_default = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!direct_default.is_error);
+    assert!(direct_default.images.is_empty());
+    let default_json: Value = serde_json::from_str(&direct_default.text).unwrap();
+    assert!(default_json.get("screenshot").is_none());
+    assert!(default_json.get("outline").is_none());
+
+    // Direct mode: explicit `observe: true` on open_app returns JPEG screenshot + AX outline + updates refs & coord space.
+    let direct_obs = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_windows",
+        json!({ "action": "open_app", "appName": "Safari", "observe": true }),
+    )
+    .await
+    .unwrap();
+    assert!(!direct_obs.is_error, "{direct_obs:?}");
+    assert_eq!(direct_obs.images.len(), 1);
+    assert_eq!(direct_obs.images[0].mime_type, "image/jpeg");
+    let obs_json: Value = serde_json::from_str(&direct_obs.text).unwrap();
+    assert!(obs_json["generation"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        obs_json["outline"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AXButton")
+    );
+    assert!(obs_json["screenshot"]["screenshotPath"].is_string());
+    assert!(core.desktop.active_coordinate_space(chat_id).is_some());
+    assert!(core.desktop.active_ref_generation(chat_id).unwrap_or(0) > 0);
+
+    // Best-effort guarantee: if Screen Recording is denied, `open_app(observe: true)` STILL succeeds with AX outline only!
+    mock.set_tcc_status(TccStatus {
+        accessibility: true,
+        screen_recording: false,
+        macos_supported: true,
+    });
+    let partial_obs = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI, "observe": true }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !partial_obs.is_error,
+        "observe failure must never fail focus: {partial_obs:?}"
+    );
+    assert!(partial_obs.images.is_empty());
+    let partial_json: Value = serde_json::from_str(&partial_obs.text).unwrap();
+    assert!(partial_json.get("screenshot").is_none());
+    assert!(
+        partial_json["outline"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AXButton")
+    );
+
+    // Restore full TCC and verify DesktopSubRunner automatic default (`observe` omitted => true, `observe: false` => skipped).
+    mock.set_tcc_status(TccStatus {
+        accessibility: true,
+        screen_recording: true,
+        macos_supported: true,
+    });
+    let run_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_run",
+        json!({ "goal": "Open Safari and inspect", "app": "Safari", "maxSteps": 5 }),
+    )
+    .await
+    .unwrap();
+    assert!(!run_reply.is_error, "{run_reply:?}");
+    let run_json: Value = serde_json::from_str(&run_reply.text).unwrap();
+    // Screenshot captured by open_app's automatic observe also populated finalScreenshotPath!
+    assert!(run_json["finalScreenshotPath"].is_string());
+
+    let captured = sub_results.lock().unwrap().clone();
+    assert_eq!(captured.len(), 2);
+    assert_eq!(captured[0].0, "open_auto");
+    assert_eq!(captured[0].1.images.len(), 1);
+    let auto_json: Value = serde_json::from_str(&captured[0].1.text).unwrap();
+    assert!(auto_json["screenshot"]["screenshotPath"].is_string());
+    assert!(
+        auto_json["outline"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AXButton")
+    );
+
+    assert_eq!(captured[1].0, "focus_off");
+    assert!(captured[1].1.images.is_empty());
+    let off_json: Value = serde_json::from_str(&captured[1].1.text).unwrap();
+    assert!(off_json.get("screenshot").is_none());
+    assert!(off_json.get("outline").is_none());
+
+    approver.abort();
+    let _ = parent_tx.send(done_with(DoneStatus::Completed, None));
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_act_ax_menu_aliases_security_auto_refocus_and_read_only_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-menu", "chat-menu-ro"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-menu",
+        "Menu Chat",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-menu-ro",
+        "Menu RO Chat",
+        SandboxLevel::ReadOnly,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Read-only session blocks desktop_act(ax_menu).
+    start_live_turn(
+        &core,
+        "chat-menu-ro",
+        SandboxLevel::ReadOnly,
+        &senders["chat-menu-ro"],
+    )
+    .await;
+    let ro = call_desktop_tool(
+        &agent,
+        "chat-menu-ro",
+        "desktop_act",
+        json!({ "action": { "type": "ax_menu", "path": ["Format", "Bulleted List"] } }),
+    )
+    .await
+    .unwrap();
+    assert!(ro.is_error);
+    assert!(ro.text.contains("read-only"));
+
+    // Interactive workspace-write session: test path / menuPath / menu aliases and auto-refocus when Cypher is frontmost.
+    start_live_turn(
+        &core,
+        "chat-menu",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-menu"],
+    )
+    .await;
+    let approver = spawn_auto_approver(Arc::clone(&core), "chat-menu", COMPUTER_USE_APPROVE_OPTION);
+
+    // Focus & approve Safari first.
+    let focus = call_desktop_tool(
+        &agent,
+        "chat-menu",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!focus.is_error);
+
+    // Simulate Cypher stealing focus right before ax_menu -> must cooperatively auto-refocus Safari!
+    let mut windows = sample_windows();
+    for w in &mut windows {
+        w.is_focused = w.window_id == WIN_SELF;
+    }
+    mock.set_windows(windows.clone());
+
+    let res = call_desktop_tool(
+        &agent,
+        "chat-menu",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [
+                { "type": "ax_menu", "path": ["Format", "Bulleted List"] },
+                { "type": "ax_menu", "menuPath": ["Edit", "Copy"] },
+                { "type": "ax_menu", "menu": ["File", "New"] }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!res.is_error, "ax_menu batch should succeed: {res:?}");
+    let body: Value = serde_json::from_str(&res.text).unwrap();
+    assert!(body["timing"]["axMs"].is_u64());
+    let recorded = mock.recorded_actions();
+    assert_eq!(
+        recorded,
+        vec![
+            DesktopAction::AxMenu {
+                path: vec!["Format".into(), "Bulleted List".into()],
+            },
+            DesktopAction::AxMenu {
+                path: vec!["Edit".into(), "Copy".into()],
+            },
+            DesktopAction::AxMenu {
+                path: vec!["File".into(), "New".into()],
+            },
+        ]
+    );
+
+    // If a blocked sensitive app (1Password) is frontmost, ax_menu MUST be hard-blocked!
+    for w in &mut windows {
+        w.is_focused = w.window_id == WIN_ONEPASS;
+    }
+    mock.set_windows(windows);
+    let blocked = call_desktop_tool(
+        &agent,
+        "chat-menu",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "ax_menu", "path": ["Edit", "Copy"] }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(blocked.is_error);
+    assert!(
+        blocked.text.contains("1password") || blocked.text.contains("blocked"),
+        "expected blocked app refusal: {}",
+        blocked.text
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_wide_allow_all_non_sensitive_apps_skips_reprompt_while_enforcing_hard_invariants()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    mock.register_installed_app(MockInstalledApp::new(
+        "Notes",
+        Some("com.apple.Notes".into()),
+        NOTES_PID,
+    ));
+    mock.register_installed_app(MockInstalledApp::new(
+        "1Password",
+        Some("com.1password.1password".into()),
+        ONEPASS_PID,
+    ));
+    mock.register_installed_app(MockInstalledApp::new(
+        "SecretWallet",
+        Some("com.example.SecretWallet".into()),
+        EXTRA_BLOCKED_PID,
+    ));
+    let (harness, senders) = multi_chat_feed_harness(&["chat-all-apps", "chat-all-apps-ro"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-all-apps",
+        "All Apps Chat",
+        SandboxLevel::WorkspaceWrite,
+    );
+    create_chat(
+        &core,
+        "chat-all-apps-ro",
+        "All Apps RO Chat",
+        SandboxLevel::ReadOnly,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-all-apps",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-all-apps"],
+    )
+    .await;
+
+    let (_replay, mut sub) = core.sessions.subscribe("chat-all-apps", 0).unwrap();
+    let prompt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let prompt_count_bg = Arc::clone(&prompt_count);
+    let core_bg = Arc::clone(&core);
+    let first_approver = tokio::spawn(async move {
+        // Answer the FIRST app prompt (Safari) with "Allow all non-sensitive apps (this session)".
+        let q = answer_next_approval(
+            &core_bg,
+            "chat-all-apps",
+            &mut sub,
+            COMPUTER_USE_APPROVE_ALL_APPS_OPTION,
+        )
+        .await;
+        assert!(q.question.contains("Safari"));
+        prompt_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        // Next prompt MUST be the explicit full-display screenshot prompt (deny it to verify it wasn't bypassed).
+        let q_disp = answer_next_approval(
+            &core_bg,
+            "chat-all-apps",
+            &mut sub,
+            COMPUTER_USE_DENY_OPTION,
+        )
+        .await;
+        assert!(q_disp.id.starts_with("computer-use-display-"));
+        prompt_count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+
+    // 1. Touch Safari -> prompts once -> user approves all non-sensitive apps for this session.
+    let s1 = call_desktop_tool(
+        &agent,
+        "chat-all-apps",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!s1.is_error, "{s1:?}");
+    assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 2. Switch to Notes (open_app, focus, inspect_ui, window screenshot, act) -> ZERO extra prompts!
+    for (tool, args) in [
+        (
+            "desktop_windows",
+            json!({ "action": "open_app", "appName": "Notes" }),
+        ),
+        (
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": WIN_NOTES }),
+        ),
+        ("desktop_inspect_ui", json!({ "windowId": WIN_NOTES })),
+        ("desktop_screenshot", json!({ "windowId": WIN_NOTES })),
+        (
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "screenshotAfter": false,
+                "action": { "type": "type_text", "text": "hello notes" }
+            }),
+        ),
+    ] {
+        let rep = call_desktop_tool(&agent, "chat-all-apps", tool, args)
+            .await
+            .unwrap();
+        assert!(
+            !rep.is_error,
+            "Notes {tool} should succeed without prompt: {rep:?}"
+        );
+    }
+    assert_eq!(
+        prompt_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "switching to a second normal app must not re-prompt"
+    );
+
+    // 3. Hard invariant: SelfBlocked (Cypher PID) is STILL strictly blocked!
+    let self_focus = call_desktop_tool(
+        &agent,
+        "chat-all-apps",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SELF }),
+    )
+    .await
+    .unwrap();
+    assert!(self_focus.is_error);
+    assert!(self_focus.text.contains("blocked") || self_focus.text.contains("not found"));
+
+    let self_open = call_desktop_tool(
+        &agent,
+        "chat-all-apps",
+        "desktop_windows",
+        json!({ "action": "open_app", "bundleId": "ai.mvp-lab.cypher" }),
+    )
+    .await
+    .unwrap();
+    assert!(self_open.is_error);
+    assert!(self_open.text.contains("blocked"));
+
+    // 4. Hard invariant: built-in & user-configured blockedBundleIds are STILL strictly blocked!
+    for (label, wid, bid) in [
+        ("1Password", WIN_ONEPASS, "com.1password.1password"),
+        (
+            "SecretWallet",
+            WIN_EXTRA_BLOCKED,
+            "com.example.SecretWallet",
+        ),
+    ] {
+        let f = call_desktop_tool(
+            &agent,
+            "chat-all-apps",
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": wid }),
+        )
+        .await
+        .unwrap();
+        assert!(f.is_error, "{label} focus must stay blocked");
+
+        let o = call_desktop_tool(
+            &agent,
+            "chat-all-apps",
+            "desktop_windows",
+            json!({ "action": "open_app", "bundleId": bid }),
+        )
+        .await
+        .unwrap();
+        assert!(o.is_error, "{label} open_app must stay blocked");
+    }
+
+    // 5. Hard invariant: full-display screenshot STILL requires explicit DisplayCapture approval!
+    let disp = call_desktop_tool(&agent, "chat-all-apps", "desktop_screenshot", json!({}))
+        .await
+        .unwrap();
+    assert!(
+        disp.is_error && disp.text.contains("User denied"),
+        "display capture must still prompt explicitly and honor denial: {disp:?}"
+    );
+    first_approver.await.unwrap();
+    assert_eq!(prompt_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // Release chat-all-apps's single-session lock before verifying the ReadOnly session invariant.
+    let _ = client.stop_desktop_control(Some("chat-all-apps")).await;
+
+    // 6. Hard invariant: ReadOnly session STILL blocks mutating actions even after approving all apps on inspect!
+    start_live_turn(
+        &core,
+        "chat-all-apps-ro",
+        SandboxLevel::ReadOnly,
+        &senders["chat-all-apps-ro"],
+    )
+    .await;
+    let ro_approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-all-apps-ro",
+        COMPUTER_USE_APPROVE_ALL_APPS_OPTION,
+    );
+    let ro_inspect = call_desktop_tool(
+        &agent,
+        "chat-all-apps-ro",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!ro_inspect.is_error);
+    let ro_act = call_desktop_tool(
+        &agent,
+        "chat-all-apps-ro",
+        "desktop_act",
+        json!({ "action": { "type": "type_text", "text": "blocked" } }),
+    )
+    .await
+    .unwrap();
+    assert!(ro_act.is_error && ro_act.text.contains("read-only"));
+    let ro_focus = call_desktop_tool(
+        &agent,
+        "chat-all-apps-ro",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_NOTES }),
+    )
+    .await
+    .unwrap();
+    assert!(ro_focus.is_error && ro_focus.text.contains("read-only"));
+
+    ro_approver.abort();
     core.shutdown().await;
 }

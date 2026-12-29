@@ -40,6 +40,24 @@ pub struct ToolItem {
     /// The same command ran in the sandbox first and was blocked; that
     /// attempt is folded into this row (its output leads the detail).
     pub blocked_first: bool,
+    /// Transient live progress line while the tool is unresolved (e.g., an
+    /// in-flight `desktop_run` sub-step); cleared when the tool resolves.
+    pub progress: Option<SharedString>,
+}
+
+/// Live single-line sub-step progress for an in-flight `desktop_run` chip
+/// (`None` for resolved calls or other tools).
+pub fn desktop_run_live_progress(tool: &ToolItem) -> Option<&str> {
+    if tool.resolved
+        || cypher_proto::view::desktop_tool_kind(&tool.call)
+            != Some(cypher_proto::view::DesktopToolKind::Run)
+    {
+        return None;
+    }
+    tool.progress
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// A chip's expandable detail payload.

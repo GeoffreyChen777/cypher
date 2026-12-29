@@ -14,6 +14,9 @@ use serde_json::Value;
 
 /// Primary approval button label for per-session Computer Use app/display approval.
 pub const COMPUTER_USE_APPROVE_OPTION: &str = "Allow for this session";
+/// Secondary approval button label allowing all non-sensitive apps for the current session.
+pub const COMPUTER_USE_APPROVE_ALL_APPS_OPTION: &str =
+    "Allow all non-sensitive apps (this session)";
 /// Denial button label for per-session Computer Use approval.
 pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
 
@@ -127,11 +130,13 @@ pub(crate) enum WindowsAction {
     List,
     Focus {
         window_id: u32,
+        observe: Option<bool>,
     },
     OpenApp {
         app_name: Option<String>,
         bundle_id: Option<String>,
         wait_ms: u64,
+        observe: Option<bool>,
     },
 }
 
@@ -148,6 +153,8 @@ struct RawWindowsArgs {
     bundle_id: Option<String>,
     #[serde(default, alias = "wait_ms", alias = "timeoutMs", alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(default)]
+    observe: Option<bool>,
 }
 
 pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopError> {
@@ -167,7 +174,10 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
             let window_id = raw.window_id.ok_or_else(|| DesktopError::InvalidArgument {
                 detail: "desktop_windows action='focus' requires windowId".into(),
             })?;
-            Ok(WindowsAction::Focus { window_id })
+            Ok(WindowsAction::Focus {
+                window_id,
+                observe: raw.observe,
+            })
         }
         "open_app" | "open" => {
             let app_name = raw
@@ -196,6 +206,7 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
                 app_name,
                 bundle_id,
                 wait_ms,
+                observe: raw.observe,
             })
         }
         other => Err(DesktopError::InvalidArgument {
@@ -390,6 +401,10 @@ enum RawDesktopAction {
         ref_id: String,
         value: String,
     },
+    AxMenu {
+        #[serde(alias = "menuPath", alias = "menu_path", alias = "menu")]
+        path: Vec<String>,
+    },
     Click {
         x: f64,
         y: f64,
@@ -438,6 +453,8 @@ enum RawDesktopAction {
     TypeText {
         #[serde(alias = "value")]
         text: String,
+        #[serde(default)]
+        paste: Option<bool>,
     },
     Hotkey {
         #[serde(alias = "hotkey", alias = "key", alias = "keys")]
@@ -518,6 +535,9 @@ impl RawDesktopAction {
         Ok(match self {
             Self::AxPress { ref_id } => DesktopAction::AxPress { ref_id },
             Self::AxSetValue { ref_id, value } => DesktopAction::AxSetValue { ref_id, value },
+            Self::AxMenu { path } => DesktopAction::AxMenu {
+                path: path.into_iter().map(|s| s.trim().to_string()).collect(),
+            },
             Self::Click {
                 x,
                 y,
@@ -568,7 +588,7 @@ impl RawDesktopAction {
                 delta_x,
                 delta_y,
             },
-            Self::TypeText { text } => DesktopAction::TypeText { text },
+            Self::TypeText { text, paste } => DesktopAction::TypeText { text, paste },
             Self::Hotkey { spec, modifiers } => DesktopAction::Hotkey {
                 spec: parse_hotkey_spec(spec, modifiers)?,
             },
@@ -756,6 +776,7 @@ pub(crate) fn app_approval_question(
         ),
         options: vec![
             COMPUTER_USE_APPROVE_OPTION.into(),
+            COMPUTER_USE_APPROVE_ALL_APPS_OPTION.into(),
             COMPUTER_USE_DENY_OPTION.into(),
         ],
         multi_select: false,

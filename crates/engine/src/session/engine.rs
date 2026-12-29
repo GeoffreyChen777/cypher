@@ -1118,6 +1118,26 @@ impl SessionsEngine {
         Ok(answer_rx)
     }
 
+    /// Emit a transient `AgentEvent::ToolProgress` update for an unresolved tool call
+    /// on `chat_id`'s live run (e.g., live sub-steps during `desktop_run`).
+    pub fn emit_tool_progress(&self, chat_id: &str, tool_call_id: &str, output: String) -> bool {
+        let trimmed = output.trim();
+        if tool_call_id.trim().is_empty() || trimmed.is_empty() {
+            return false;
+        }
+        let engine_tx = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| h.engine_tx.clone());
+        let Some(tx) = engine_tx else {
+            return false;
+        };
+        tx.send(AgentEvent::ToolProgress {
+            id: tool_call_id.to_string(),
+            output: trimmed.to_string(),
+        })
+        .is_ok()
+    }
+
     // ── temporary Side Chat support ─────────────────────────────
 
     /// Mark `chat_id` as a temporary Side Chat: its status/harness-session

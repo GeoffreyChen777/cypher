@@ -50,6 +50,7 @@ struct TargetStateJSON: Codable {
     let plainText: String
     let runs: [StyleRunJSON]
     let submitCount: Int
+    let menuTriggeredCount: Int
     let lastClickWindowPoint: PointJSON?
     let lastClickScreenPoint: PointJSON?
     let lastClickInsideSubmit: Bool?
@@ -310,6 +311,7 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
     var submitButton: NSButton!
     var statusLabel: NSTextField!
     var submitCount = 0
+    var menuTriggeredCount = 0
     var lastClickWindowPoint: PointJSON?
     var lastClickScreenPoint: PointJSON?
     var lastClickInsideSubmit: Bool?
@@ -509,6 +511,28 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
         formatMenu.addItem(withTitle: "Underline", action: #selector(CuRichTextView.toggleUnderlineFormat(_:)), keyEquivalent: "u")
         formatMenuItem.submenu = formatMenu
 
+        let actionsMenuItem = NSMenuItem(title: "Actions", action: nil, keyEquivalent: "")
+        mainMenu.addItem(actionsMenuItem)
+        let actionsMenu = NSMenu(title: "Actions")
+        actionsMenu.autoenablesItems = false
+        let markVerifiedItem = NSMenuItem(
+            title: "Mark Verified",
+            action: #selector(handleMarkVerified(_:)),
+            keyEquivalent: ""
+        )
+        markVerifiedItem.target = self
+        markVerifiedItem.isEnabled = true
+        actionsMenu.addItem(markVerifiedItem)
+        let disabledItem = NSMenuItem(
+            title: "Disabled Action",
+            action: #selector(handleMarkVerified(_:)),
+            keyEquivalent: ""
+        )
+        disabledItem.target = self
+        disabledItem.isEnabled = false
+        actionsMenu.addItem(disabledItem)
+        actionsMenuItem.submenu = actionsMenu
+
         NSApp.mainMenu = mainMenu
     }
 
@@ -583,6 +607,14 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
         writeTelemetry()
     }
 
+    @objc private func handleMarkVerified(_ sender: Any?) {
+        menuTriggeredCount += 1
+        statusLabel.stringValue = "Verified #\(menuTriggeredCount)"
+        statusLabel.backgroundColor = NSColor(calibratedRed: 0.14, green: 0.45, blue: 0.85, alpha: 1.0)
+        statusLabel.textColor = .white
+        writeTelemetry()
+    }
+
     private func cgRectForView(_ view: NSView) -> RectJSON {
         let inWindow = view.convert(view.bounds, to: nil)
         let inScreen = window.convertToScreen(inWindow)
@@ -632,6 +664,7 @@ final class TargetAppDelegate: NSObject, NSApplicationDelegate, NSTextViewDelega
             plainText: tv.string,
             runs: extractStyleRuns(),
             submitCount: submitCount,
+            menuTriggeredCount: menuTriggeredCount,
             lastClickWindowPoint: lastClickWindowPoint,
             lastClickScreenPoint: lastClickScreenPoint,
             lastClickInsideSubmit: lastClickInsideSubmit,

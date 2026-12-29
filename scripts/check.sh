@@ -90,8 +90,9 @@ stage_rust_build() {
   run "$CARGO" test "${development[@]}" --test development_profile
   run "$CARGO" test "${development[@]}" --lib development_auth_tests
   run "$CARGO" build --locked --no-default-features -p cypher
-  run "$PYTHON" scripts/ci/check-production-profile.py "$ROOT/target/debug/cypher"
-  run "$PYTHON" scripts/tests/test-linux-cli.py --binary target/debug/cypher
+  local target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  run "$PYTHON" scripts/ci/check-production-profile.py "$target_dir/debug/cypher"
+  run "$PYTHON" scripts/tests/test-linux-cli.py --binary "$target_dir/debug/cypher"
 }
 
 stage_rust() {

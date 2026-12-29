@@ -9,17 +9,17 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
-    AccessPolicy, ActionOutcome, AppTargetQuery, BatchOutcome, BlockedReason, CancellationToken,
-    DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard, FrameSignature, HitTestResult,
-    HudState, ImageFormat, MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, Point, ResolvedAppInfo,
-    ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput, ScreenshotRequest,
-    ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable, WindowInfo,
-    normalize_app_name, validate_batch,
+    AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, BatchOutcome, BlockedReason,
+    CancellationToken, DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard,
+    FrameSignature, HitTestResult, HudState, ImageFormat, MAX_SCREENSHOT_DIMENSION, OpenAppOutcome,
+    Point, ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput,
+    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
+    WindowInfo, normalize_app_name, validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
-    ComputerUseSystemSettingsPane, DesktopToolReply, SandboxLevel, StopDesktopControlReply,
-    UserInputAnswer, UserInputQuestion,
+    ComputerUseSystemSettingsPane, DesktopToolImage, DesktopToolReply, SandboxLevel,
+    StopDesktopControlReply, UserInputAnswer, UserInputQuestion,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -32,16 +32,17 @@ use crate::util::{lock, now_ms};
 
 use super::runner::{
     CapturedScreenshot, DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT, SubRunTracker, WarmSubRunner,
-    summarize_desktop_tool_action,
+    format_subrun_step_progress, summarize_desktop_tool_action,
 };
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
-    COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode, DEFAULT_FALLBACK_SETTLE_MS,
-    DEFAULT_SMART_SETTLE_MAX_MS, MAX_POST_ACTION_SETTLE_MS, OPEN_APP_POLL_INTERVAL_MS,
-    POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS, SMART_SETTLE_POLL_INTERVAL_MS,
-    SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction, app_approval_question,
-    batch_has_mutating_action, display_capture_approval_question, parse_act_args,
-    parse_inspect_ui_args, parse_run_args, parse_screenshot_args, parse_windows_args,
+    COMPUTER_USE_APPROVE_ALL_APPS_OPTION, COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode,
+    DEFAULT_FALLBACK_SETTLE_MS, DEFAULT_SMART_SETTLE_MAX_MS, MAX_POST_ACTION_SETTLE_MS,
+    OPEN_APP_POLL_INTERVAL_MS, POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS,
+    SMART_SETTLE_POLL_INTERVAL_MS, SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction,
+    app_approval_question, batch_has_mutating_action, display_capture_approval_question,
+    parse_act_args, parse_inspect_ui_args, parse_run_args, parse_screenshot_args,
+    parse_windows_args,
 };
 
 /// Default inactivity window before an idle desktop control lock is released.
@@ -207,6 +208,20 @@ impl ApprovalKey {
 #[derive(Debug, Default)]
 struct SessionApprovals {
     approved: HashSet<ApprovalKey>,
+    allow_all_non_sensitive_apps: bool,
+}
+
+#[derive(Default)]
+struct WindowObservation {
+    generation: Option<u64>,
+    outline: Option<String>,
+    node_count: Option<usize>,
+    ref_count: Option<usize>,
+    truncated: Option<bool>,
+    ax_ms: Option<u64>,
+    screenshot: Option<Value>,
+    image: Option<DesktopToolImage>,
+    capture_ms: Option<u64>,
 }
 
 struct ActiveDesktopLock {
@@ -955,7 +970,7 @@ impl DesktopController {
                 });
                 Ok(DesktopToolReply::ok(payload.to_string()))
             }
-            WindowsAction::Focus { window_id } => {
+            WindowsAction::Focus { window_id, observe } => {
                 guard.update_hud("Focusing window", Some(format!("window #{window_id}")));
                 self.inner.ensure_esc_monitor_for_accessibility(guard)?;
                 let maybe_win = self.find_listed_window(guard, window_id).await?;
@@ -1000,6 +1015,14 @@ impl DesktopController {
                     .on_window_focused(guard.lock_id(), focused.window_id, guard.backend());
                 guard.update_hud("Focused window", Some(focused.app_name.clone()));
 
+                let should_observe =
+                    observe.unwrap_or_else(|| self.inner.has_active_subrun(guard.chat_id()));
+                let obs = if should_observe {
+                    self.observe_window(guard, &focused).await
+                } else {
+                    WindowObservation::default()
+                };
+
                 let total_ms = elapsed_ms(call_start);
                 tracing::debug!(
                     chat = %guard.chat_id(),
@@ -1007,29 +1030,46 @@ impl DesktopController {
                     action = "focus",
                     window_id = focused.window_id,
                     app_name = %focused.app_name,
+                    observed = should_observe,
                     act_ms,
+                    ax_ms = ?obs.ax_ms,
+                    capture_ms = ?obs.capture_ms,
                     total_ms,
                     "desktop_windows completed"
                 );
-                let payload = serde_json::json!({
-                    "focused": focused,
-                    "timing": {
-                        "actMs": act_ms,
-                        "totalMs": total_ms,
-                    },
-                });
-                Ok(DesktopToolReply::ok(payload.to_string()))
+                let mut timing = serde_json::Map::new();
+                timing.insert("actMs".into(), serde_json::json!(act_ms));
+                if let Some(ax_ms) = obs.ax_ms {
+                    timing.insert("axMs".into(), serde_json::json!(ax_ms));
+                }
+                if let Some(cap_ms) = obs.capture_ms {
+                    timing.insert("captureMs".into(), serde_json::json!(cap_ms));
+                }
+                timing.insert("totalMs".into(), serde_json::json!(total_ms));
+
+                let mut payload = serde_json::Map::new();
+                payload.insert("focused".into(), serde_json::json!(focused));
+                let image = attach_window_observation(&mut payload, obs);
+                payload.insert("timing".into(), Value::Object(timing));
+                let text = Value::Object(payload).to_string();
+                if let Some(img) = image {
+                    Ok(DesktopToolReply::with_image(text, img.data, img.mime_type))
+                } else {
+                    Ok(DesktopToolReply::ok(text))
+                }
             }
             WindowsAction::OpenApp {
                 app_name,
                 bundle_id,
                 wait_ms,
+                observe,
             } => {
                 self.run_open_app(
                     guard,
                     app_name,
                     bundle_id,
                     wait_ms,
+                    observe,
                     tool_call_id,
                     call_start,
                 )
@@ -1038,12 +1078,14 @@ impl DesktopController {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_open_app(
         &self,
         guard: &DesktopGuard,
         app_name: Option<String>,
         bundle_id: Option<String>,
         wait_ms: u64,
+        observe: Option<bool>,
         tool_call_id: Option<String>,
         call_start: std::time::Instant,
     ) -> Result<DesktopToolReply, DesktopToolError> {
@@ -1181,6 +1223,14 @@ impl DesktopController {
             guard.update_hud("Opened application", Some(win.app_name.clone()));
         }
 
+        let should_observe =
+            observe.unwrap_or_else(|| self.inner.has_active_subrun(guard.chat_id()));
+        let obs = if should_observe && let Some(ref win) = matched_window {
+            self.observe_window(guard, win).await
+        } else {
+            WindowObservation::default()
+        };
+
         let total_ms = elapsed_ms(call_start);
         tracing::debug!(
             chat = %guard.chat_id(),
@@ -1191,26 +1241,182 @@ impl DesktopController {
             pid = ?outcome.pid,
             launched = outcome.launched,
             activated = outcome.activated,
+            observed = should_observe,
             window_id = ?matched_window.as_ref().map(|w| w.window_id),
             act_ms,
             settle_ms,
+            ax_ms = ?obs.ax_ms,
+            capture_ms = ?obs.capture_ms,
             total_ms,
             "desktop_windows completed"
         );
-        let payload = serde_json::json!({
-            "appName": outcome.app_name,
-            "bundleId": outcome.bundle_id,
-            "pid": outcome.pid,
-            "launched": outcome.launched,
-            "activated": outcome.activated,
-            "window": matched_window,
-            "timing": {
-                "actMs": act_ms,
-                "settleMs": settle_ms,
-                "totalMs": total_ms,
-            },
-        });
-        Ok(DesktopToolReply::ok(payload.to_string()))
+        let mut timing = serde_json::Map::new();
+        timing.insert("actMs".into(), serde_json::json!(act_ms));
+        timing.insert("settleMs".into(), serde_json::json!(settle_ms));
+        if let Some(ax_ms) = obs.ax_ms {
+            timing.insert("axMs".into(), serde_json::json!(ax_ms));
+        }
+        if let Some(cap_ms) = obs.capture_ms {
+            timing.insert("captureMs".into(), serde_json::json!(cap_ms));
+        }
+        timing.insert("totalMs".into(), serde_json::json!(total_ms));
+
+        let mut payload = serde_json::Map::new();
+        payload.insert("appName".into(), serde_json::json!(outcome.app_name));
+        payload.insert("bundleId".into(), serde_json::json!(outcome.bundle_id));
+        payload.insert("pid".into(), serde_json::json!(outcome.pid));
+        payload.insert("launched".into(), serde_json::json!(outcome.launched));
+        payload.insert("activated".into(), serde_json::json!(outcome.activated));
+        payload.insert("window".into(), serde_json::json!(matched_window));
+        let image = attach_window_observation(&mut payload, obs);
+        payload.insert("timing".into(), Value::Object(timing));
+        let text = Value::Object(payload).to_string();
+        if let Some(img) = image {
+            Ok(DesktopToolReply::with_image(text, img.data, img.mime_type))
+        } else {
+            Ok(DesktopToolReply::ok(text))
+        }
+    }
+
+    /// Best-effort initial window observation (compact AX outline + window JPEG screenshot)
+    /// used after `desktop_windows` `open_app` / `focus`. Never fails the parent action.
+    async fn observe_window(&self, guard: &DesktopGuard, win: &WindowInfo) -> WindowObservation {
+        let mut obs = WindowObservation::default();
+        if guard.is_cancelled() || guard.policy().check_window(win).is_err() {
+            return obs;
+        }
+
+        self.inner.ensure_capture_stream_started(guard);
+        let window_id = win.window_id;
+
+        let ax_backend = Arc::clone(guard.backend());
+        let ax_policy = guard.policy().clone();
+        let ax_fut = async move {
+            let start = std::time::Instant::now();
+            let options = AxInspectOptions::default().clamped();
+            let res = tokio::task::spawn_blocking(move || {
+                ax_backend.inspect_ui(window_id, &options, &ax_policy)
+            })
+            .await;
+            (res, elapsed_ms(start))
+        };
+
+        let cap_backend = Arc::clone(guard.backend());
+        let cap_policy = guard.policy().clone();
+        let cap_fut = async move {
+            let start = std::time::Instant::now();
+            let req = ScreenshotRequest {
+                target: ScreenshotTarget::Window { window_id },
+                region: None,
+                max_dimension: MAX_SCREENSHOT_DIMENSION,
+                format: ImageFormat::Jpeg {
+                    quality: POST_ACTION_JPEG_QUALITY,
+                },
+                include_cursor: false,
+            };
+            let res = tokio::task::spawn_blocking(move || {
+                cap_backend.capture_screenshot(&req, &cap_policy)
+            })
+            .await;
+            (res, elapsed_ms(start))
+        };
+
+        let ((ax_res, ax_ms), (cap_res, capture_ms)) = tokio::join!(ax_fut, cap_fut);
+
+        if !guard.is_cancelled() {
+            match ax_res {
+                Ok(Ok((snapshot, ref_table)))
+                    if guard
+                        .policy()
+                        .check_target(snapshot.pid, snapshot.bundle_id.as_deref())
+                        .is_ok() =>
+                {
+                    {
+                        let mut slot = lock(&self.inner.lock_state);
+                        if let Some(active) = slot.as_mut()
+                            && active.lock_id == guard.lock_id()
+                        {
+                            let entries: Vec<_> = ref_table.entries().cloned().collect();
+                            active.ui_refs.replace(
+                                snapshot.generation,
+                                snapshot.pid,
+                                snapshot.window_id,
+                                entries,
+                            );
+                            active.active_window_id = Some(window_id);
+                        }
+                    }
+                    obs.generation = Some(snapshot.generation);
+                    obs.outline = Some(snapshot.format_compact());
+                    obs.node_count = Some(snapshot.node_count);
+                    obs.ref_count = Some(snapshot.ref_count);
+                    obs.truncated = Some(snapshot.truncated);
+                    obs.ax_ms = Some(ax_ms);
+                }
+                Ok(Ok(_)) => {
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        window_id,
+                        "observe_window AX snapshot rejected by policy; omitting"
+                    );
+                }
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        window_id,
+                        error = %err,
+                        "observe_window AX inspect skipped"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        window_id,
+                        error = %err,
+                        "observe_window AX task failed"
+                    );
+                }
+            }
+
+            match cap_res {
+                Ok(Ok(output)) => match self.persist_screenshot_output(guard, &output) {
+                    Ok((shot_meta, encoded, mime_type)) => {
+                        obs.screenshot = Some(shot_meta);
+                        obs.image = Some(DesktopToolImage {
+                            data: encoded,
+                            mime_type,
+                        });
+                        obs.capture_ms = Some(capture_ms);
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            chat = %guard.chat_id(),
+                            window_id,
+                            error = %err,
+                            "observe_window screenshot persist skipped"
+                        );
+                    }
+                },
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        window_id,
+                        error = %err,
+                        "observe_window screenshot capture skipped"
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        chat = %guard.chat_id(),
+                        window_id,
+                        error = %err,
+                        "observe_window screenshot task failed"
+                    );
+                }
+            }
+        }
+
+        obs
     }
 
     async fn run_inspect_ui(
@@ -1555,6 +1761,10 @@ impl DesktopController {
         };
 
         let last_marker = last_pointer_marker(&actions);
+        let trailing_wait_ms = match actions.last() {
+            Some(DesktopAction::Wait { duration_ms }) => *duration_ms,
+            _ => 0,
+        };
 
         guard.update_hud(
             "Executing desktop actions",
@@ -1584,11 +1794,16 @@ impl DesktopController {
                     });
                 }
 
-                // Re-verify focused window before keyboard input. If Cypher itself is
+                // Re-verify focused window before keyboard or menu bar input. If Cypher itself is
                 // frontmost (for example right after the user clicked Allow on an approval
                 // card), cooperatively refocus this lock's previously approved, policy-allowed
                 // target window when still on-screen; otherwise fail closed with SelfBlocked.
-                if matches!(action, DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }) {
+                if matches!(
+                    action,
+                    DesktopAction::TypeText { .. }
+                        | DesktopAction::Hotkey { .. }
+                        | DesktopAction::AxMenu { .. }
+                ) {
                     if backend
                         .frontmost_pid()?
                         .is_some_and(|pid| policy.is_self_pid(pid))
@@ -1668,7 +1883,9 @@ impl DesktopController {
 
                 let is_ax = matches!(
                     action,
-                    DesktopAction::AxPress { .. } | DesktopAction::AxSetValue { .. }
+                    DesktopAction::AxPress { .. }
+                        | DesktopAction::AxSetValue { .. }
+                        | DesktopAction::AxMenu { .. }
                 );
                 let step_start = is_ax.then(std::time::Instant::now);
                 let step_outcome = match action {
@@ -1777,6 +1994,7 @@ impl DesktopController {
                     baseline_frame,
                     target_display_id,
                     requested_settle_ms,
+                    trailing_wait_ms,
                 )
                 .await?;
             guard.ensure_not_cancelled()?;
@@ -1945,19 +2163,21 @@ impl DesktopController {
         baseline: Option<FrameSignature>,
         target_display_id: Option<u32>,
         requested_settle_ms: Option<u64>,
+        trailing_wait_ms: u64,
     ) -> Result<(u64, SettleMode), DesktopToolError> {
         if requested_settle_ms == Some(0) {
             return Ok((0, SettleMode::Skipped));
         }
 
         let start = std::time::Instant::now();
+        let skip_initial_wait = trailing_wait_ms >= SMART_SETTLE_INITIAL_WAIT_MS;
         let baseline_usable = baseline.as_ref().is_some_and(|base| {
             target_display_id.is_none_or(|tid| base.display_id.is_none_or(|bid| bid == tid))
         });
 
         let Some(base) = baseline.filter(|_| baseline_usable) else {
             let sleep_ms = requested_settle_ms
-                .unwrap_or(DEFAULT_FALLBACK_SETTLE_MS)
+                .unwrap_or_else(|| DEFAULT_FALLBACK_SETTLE_MS.saturating_sub(trailing_wait_ms))
                 .min(MAX_POST_ACTION_SETTLE_MS);
             if sleep_ms > 0 {
                 cancellable_sleep(guard, Duration::from_millis(sleep_ms)).await?;
@@ -1974,11 +2194,15 @@ impl DesktopController {
         let deadline = start + max_wait;
 
         // Initial wait so fast UI responses start rendering before first diff check.
-        let initial_wait = Duration::from_millis(SMART_SETTLE_INITIAL_WAIT_MS).min(max_wait);
-        if !initial_wait.is_zero() {
-            cancellable_sleep(guard, initial_wait).await?;
+        // Skip when the batch already ended with an explicit Wait >= SMART_SETTLE_INITIAL_WAIT_MS
+        // so batches that still include a wait never double-wait.
+        if !skip_initial_wait {
+            let initial_wait = Duration::from_millis(SMART_SETTLE_INITIAL_WAIT_MS).min(max_wait);
+            if !initial_wait.is_zero() {
+                cancellable_sleep(guard, initial_wait).await?;
+            }
+            guard.ensure_not_cancelled()?;
         }
-        guard.ensure_not_cancelled()?;
 
         let stable_window = Duration::from_millis(SMART_SETTLE_STABLE_WINDOW_MS);
         let poll_interval = Duration::from_millis(SMART_SETTLE_POLL_INTERVAL_MS);
@@ -2284,7 +2508,9 @@ impl DesktopController {
                     self.preflight_point(guard, *to_x, *to_y, tool_call_id.clone())
                         .await?;
                 }
-                DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. } => {
+                DesktopAction::TypeText { .. }
+                | DesktopAction::Hotkey { .. }
+                | DesktopAction::AxMenu { .. } => {
                     if !saw_pointer_or_ax {
                         keyboard_seen_without_prior_focus_target = true;
                     }
@@ -2516,7 +2742,15 @@ impl DesktopController {
             }
         };
 
-        let approved = answers.iter().any(|ans| {
+        let approved_all_apps = !matches!(key, ApprovalKey::DisplayCapture)
+            && answers.iter().any(|ans| {
+                (ans.question_id == question_id || ans.question_id.is_empty())
+                    && ans
+                        .labels
+                        .iter()
+                        .any(|label| label.trim() == COMPUTER_USE_APPROVE_ALL_APPS_OPTION)
+            });
+        let approved_single = answers.iter().any(|ans| {
             (ans.question_id == question_id || ans.question_id.is_empty())
                 && ans
                     .labels
@@ -2524,7 +2758,12 @@ impl DesktopController {
                     .any(|label| label.trim() == COMPUTER_USE_APPROVE_OPTION)
         });
 
-        if approved {
+        if approved_all_apps {
+            self.inner
+                .record_allow_all_non_sensitive_apps(guard.chat_id());
+            self.inner.record_approval(guard.chat_id(), key);
+            Ok(())
+        } else if approved_single {
             self.inner.record_approval(guard.chat_id(), key);
             Ok(())
         } else {
@@ -2618,9 +2857,10 @@ impl DesktopInner {
     }
 
     fn is_approved(&self, chat_id: &str, key: &ApprovalKey) -> bool {
-        lock(&self.approvals)
-            .get(chat_id)
-            .is_some_and(|set| set.approved.contains(key))
+        lock(&self.approvals).get(chat_id).is_some_and(|set| {
+            set.approved.contains(key)
+                || (set.allow_all_non_sensitive_apps && !matches!(key, ApprovalKey::DisplayCapture))
+        })
     }
 
     fn record_approval(&self, chat_id: &str, key: ApprovalKey) {
@@ -2629,6 +2869,17 @@ impl DesktopInner {
             .or_default()
             .approved
             .insert(key);
+    }
+
+    fn record_allow_all_non_sensitive_apps(&self, chat_id: &str) {
+        lock(&self.approvals)
+            .entry(chat_id.to_string())
+            .or_default()
+            .allow_all_non_sensitive_apps = true;
+    }
+
+    fn has_active_subrun(&self, chat_id: &str) -> bool {
+        lock(&self.active_subruns).contains_key(chat_id)
     }
 
     pub(super) fn runtime_links(&self) -> Option<(SessionsEngine, WorkspaceHost)> {
@@ -2663,21 +2914,37 @@ impl DesktopInner {
         let Some(tracker) = lock(&self.active_subruns).get(chat_id).cloned() else {
             return Ok(None);
         };
-        let mut st = lock(&tracker);
-        if st.steps_executed >= st.max_steps {
-            st.limit_reached = true;
-            st.overflow_attempts = st.overflow_attempts.saturating_add(1);
-            if st.overflow_attempts >= 2 {
-                st.force_stop.cancel();
+        let (step, max_steps, parent_tool_call_id, progress_line) = {
+            let mut st = lock(&tracker);
+            if st.steps_executed >= st.max_steps {
+                st.limit_reached = true;
+                st.overflow_attempts = st.overflow_attempts.saturating_add(1);
+                if st.overflow_attempts >= 2 {
+                    st.force_stop.cancel();
+                }
+                return Err(DesktopToolError::ToolFailed(format!(
+                    "desktop_run step limit ({}) reached. Do not call any more desktop tools; summarize what you completed and observed so far.",
+                    st.max_steps
+                )));
             }
-            return Err(DesktopToolError::ToolFailed(format!(
-                "desktop_run step limit ({}) reached. Do not call any more desktop tools; summarize what you completed and observed so far.",
-                st.max_steps
-            )));
+            st.steps_executed = st.steps_executed.saturating_add(1);
+            let summary = summarize_desktop_tool_action(tool, args);
+            let progress_line =
+                format_subrun_step_progress(st.steps_executed, st.max_steps, &summary);
+            st.actions.push(summary);
+            (
+                st.steps_executed,
+                st.max_steps,
+                st.parent_tool_call_id.clone(),
+                progress_line,
+            )
+        };
+        if let Some(call_id) = parent_tool_call_id.as_deref()
+            && let Some((sessions, _)) = self.runtime_links()
+        {
+            sessions.emit_tool_progress(chat_id, call_id, progress_line);
         }
-        st.steps_executed = st.steps_executed.saturating_add(1);
-        st.actions.push(summarize_desktop_tool_action(tool, args));
-        Ok(Some((st.steps_executed, st.max_steps)))
+        Ok(Some((step, max_steps)))
     }
 
     fn record_subrun_screenshot(
@@ -3510,6 +3777,31 @@ fn detect_hit_mismatch(
         }
     }
     None
+}
+
+fn attach_window_observation(
+    payload: &mut serde_json::Map<String, Value>,
+    obs: WindowObservation,
+) -> Option<DesktopToolImage> {
+    if let Some(gen_id) = obs.generation {
+        payload.insert("generation".into(), serde_json::json!(gen_id));
+    }
+    if let Some(outline) = obs.outline {
+        payload.insert("outline".into(), Value::String(outline));
+    }
+    if let Some(node_count) = obs.node_count {
+        payload.insert("nodeCount".into(), serde_json::json!(node_count));
+    }
+    if let Some(ref_count) = obs.ref_count {
+        payload.insert("refCount".into(), serde_json::json!(ref_count));
+    }
+    if let Some(truncated) = obs.truncated {
+        payload.insert("truncated".into(), serde_json::json!(truncated));
+    }
+    if let Some(screenshot) = obs.screenshot {
+        payload.insert("screenshot".into(), screenshot);
+    }
+    obs.image
 }
 
 fn attach_hit_mismatch(payload: &mut Value, mismatch: Option<&HitMismatchWarning>) {

@@ -1142,7 +1142,10 @@ fn desktop_control_prompt_in_rust_matches_typescript_verbatim() {
         "crates/harness/src/lib.rs DESKTOP_CONTROL_PROMPT must match desktop-tools.ts verbatim"
     );
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("open_app"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("observe"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("maxSettleMs"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("ax_menu"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("Do NOT append long `wait`"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("clickWarning"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("osascript"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("AppleScript"));
