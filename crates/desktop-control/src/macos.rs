@@ -19,6 +19,7 @@ use crate::policy::AccessPolicy;
 use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
+use crate::system::{self, Driver, Environment, Event, SystemInput, SystemResult};
 use crate::types::{
     AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FRAME_SIGNATURE_LEN, FocusMode,
     FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, ResolvedAppInfo,
@@ -472,6 +473,43 @@ impl NativeDesktopBackend {
 }
 
 impl DesktopBackend for NativeDesktopBackend {
+    fn system_environment(&self, window: &WindowInfo) -> Option<Environment> {
+        let token = CancellationToken::new();
+        let target = DesktopTarget::from_window(window, FocusMode::Background);
+        let _scope = OperationScope::enter(&token, Some(&target), None).ok()?;
+        let mut env = Environment::default();
+        unsafe { cypher_dc_system_environment(&mut env) }.then_some(env)
+    }
+
+    fn needs_system_input(
+        &self,
+        win: &WindowInfo,
+        action: &DesktopAction,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<bool> {
+        policy.check_window(win)?;
+        let (x, y) = match action {
+            DesktopAction::Click { x, y, .. }
+            | DesktopAction::MoveMouse { x, y }
+            | DesktopAction::Scroll { x, y, .. } => (*x, *y),
+            DesktopAction::Drag { .. } => return Ok(true),
+            _ => return Ok(false),
+        };
+        let target = DesktopTarget::from_window(win, FocusMode::Background);
+        let _scope = OperationScope::enter(cancel, Some(&target), None)?;
+        let blocked = BlockedCList::from_policy(policy);
+        match unsafe { cypher_dc_system_plan(x, y, blocked.as_ptr(), blocked.len()) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(system::refused()),
+        }
+    }
+
+    fn perform_system_input(&self, input: &SystemInput<'_>) -> DesktopResult<SystemResult> {
+        system::execute(self, input)
+    }
+
     fn process_epoch(&self, pid: u32) -> Option<u64> {
         let epoch = unsafe { cypher_dc_process_epoch(pid) };
         (epoch != 0).then_some(epoch)
@@ -1240,6 +1278,7 @@ impl DesktopBackend for NativeDesktopBackend {
     }
 
     fn hide_hud(&self) -> DesktopResult<()> {
+        unsafe { cypher_dc_clear_receiver() };
         unsafe { cypher_dc_hud_hide() };
         Ok(())
     }
@@ -1546,6 +1585,100 @@ struct RawHitTestPayload {
     candidates: Vec<WindowInfo>,
     #[serde(default)]
     ax_pid: Option<u32>,
+}
+
+#[repr(C)]
+struct RawSystemEvent {
+    kind: u32,
+    x: f64,
+    y: f64,
+    dx: i32,
+    dy: i32,
+    code: u16,
+    flags: u64,
+    text: *const u16,
+    units: usize,
+}
+
+impl From<Event<'_>> for RawSystemEvent {
+    fn from(e: Event<'_>) -> Self {
+        Self {
+            kind: e.kind as u32,
+            x: e.point.x,
+            y: e.point.y,
+            dx: e.delta.0,
+            dy: e.delta.1,
+            code: e.code,
+            flags: e.flags,
+            text: e.text.as_ptr(),
+            units: e.text.len(),
+        }
+    }
+}
+
+unsafe extern "C" {
+    fn cypher_dc_system_environment(env: *mut Environment) -> bool;
+    fn cypher_dc_system_plan(x: f64, y: f64, deny: *const *const c_char, count: usize) -> i32;
+    fn cypher_dc_system_warn() -> bool;
+    fn cypher_dc_system_idle() -> bool;
+    fn cypher_dc_system_activate(env: Environment) -> bool;
+    fn cypher_dc_system_submit(
+        env: Environment,
+        e: RawSystemEvent,
+        display: u32,
+        scale: f64,
+        exclude: u32,
+        deny: *const *const c_char,
+        count: usize,
+        cleanup: bool,
+    ) -> bool;
+    fn cypher_dc_check_constructed_event(e: RawSystemEvent) -> bool;
+    fn cypher_dc_clear_receiver();
+}
+
+pub(crate) fn check_constructed_event(event: Event<'_>) -> bool {
+    unsafe { cypher_dc_check_constructed_event(event.into()) }
+}
+
+impl Driver for NativeDesktopBackend {
+    fn warn(&self) -> bool {
+        unsafe { cypher_dc_system_warn() }
+    }
+
+    fn quiet(&self) -> bool {
+        unsafe { cypher_dc_system_idle() }
+    }
+
+    fn activate(&self, input: &SystemInput<'_>) -> bool {
+        let target = DesktopTarget::from_window(input.window, FocusMode::Background);
+        let Ok(_scope) = OperationScope::enter(input.cancel, Some(&target), None) else {
+            return false;
+        };
+        unsafe { cypher_dc_system_activate(input.frame.environment) }
+    }
+
+    fn submit(&self, input: &SystemInput<'_>, event: Event<'_>, cleanup: bool) -> bool {
+        let target = DesktopTarget::from_window(input.window, FocusMode::Foreground);
+        let Ok(_scope) = OperationScope::enter(input.cancel, Some(&target), None) else {
+            return false;
+        };
+        let blocked = BlockedCList::from_policy(input.policy);
+        // All borrows including the UTF-16 chunk remain alive for the
+        // synchronous FFI call; the bridge does not retain the event.
+        unsafe {
+            cypher_dc_set_hit_check(verify_foreground_hit, ptr::from_ref(input.policy).cast());
+            cypher_dc_system_submit(
+                input.frame.environment,
+                event.into(),
+                input.window.display_id,
+                input.window.backing_scale,
+                input.policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                cleanup,
+            )
+        }
+    }
 }
 
 fn button_to_c(button: MouseButton) -> c_int {

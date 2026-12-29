@@ -8,6 +8,7 @@ static void checked_post(pid_t pid, CGEventRef event);
 // fail compilation, not turn into input on the developer's desktop.
 #define CGEventPostToPid checked_post
 #define CGEventPost(...) _Static_assert(0, "global post forbidden")
+#define CYPHER_DC_NO_SYSTEM_INPUT 1
 #import "../../crates/desktop-control/macos/bridge.m"
 #undef CGEventPost
 #undef CGEventPostToPid

@@ -127,7 +127,20 @@ impl<D: Driver> Sequence<'_, D> {
             && self.started.elapsed() < Duration::from_secs(8)
             && r.frame.observed.elapsed() < Duration::from_secs(45)
             && (r.authorized)()
-            && self.driver.system_environment(r.window) == Some(r.frame.environment)
+            && self
+                .driver
+                .system_environment(r.window)
+                .is_some_and(|mut now| {
+                    // A pointer down can legitimately move the insertion point.
+                    // Keyboard delivery, on the other hand, pins the receiver.
+                    if !matches!(
+                        r.action,
+                        DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. }
+                    ) {
+                        now.receiver = r.frame.environment.receiver;
+                    }
+                    now == r.frame.environment
+                })
     }
 
     fn send(&mut self, event: Event<'_>) -> DesktopResult<()> {

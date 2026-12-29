@@ -1592,8 +1592,8 @@ static BOOL exact_ax_window(AXUIElementRef hit, pid_t pid, CGWindowID window) {
 
 static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, NSSet *blocked);
 
-static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window, NSSet *blocked) {
-    if (pid <= 0 || !window || pid == getpid() || !AXIsProcessTrusted()) return NO;
+static id resolved_ax_hit(CGPoint point, pid_t pid, CGWindowID window, NSSet *blocked) {
+    if (pid <= 0 || !window || pid == getpid() || !AXIsProcessTrusted()) return nil;
     __block id resolved = nil;
     BOOL ready = bounded_main_hit(^BOOL {
         AXUIElementRef system = AXUIElementCreateSystemWide();
@@ -1612,10 +1612,14 @@ static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window, NSSet *blo
         CFRelease(hit);
         return matches;
     });
-    if (!ready) return NO;
+    if (!ready) return nil;
     AXUIElementRef hit = (__bridge AXUIElementRef)resolved;
     AXUIElementSetMessagingTimeout(hit,0.06f);
-    return exact_ax_window(hit,pid,window) || embedded_in_window(hit,pid,window,blocked);
+    return (exact_ax_window(hit,pid,window) || embedded_in_window(hit,pid,window,blocked)) ? resolved : nil;
+}
+
+static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window, NSSet *blocked) {
+    return resolved_ax_hit(point,pid,window,blocked) != nil;
 }
 
 // A bundle/display-name allowlist alone could be spoofed. Require Apple
@@ -4298,6 +4302,8 @@ typedef struct {
     const CGPoint *click;
     BOOL embedded;
     BOOL check_control;
+    BOOL semantic;
+    BOOL web;
 } ReceiverSearch;
 
 static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElementRef parent,
@@ -4313,6 +4319,10 @@ static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElem
         if (r && !CGRectContainsPoint(ax_rect(r),*search->click)) return YES;
         if (host != (pid_t)op.target.pid) search->embedded = YES;
         NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+        if ([role isEqual:@"AXWebArea"]) search->web = YES;
+        if (r && (text_role(role) || [role isEqual:@"AXButton"] ||
+            [role isEqual:@"AXCheckBox"] || [role isEqual:@"AXSlider"] ||
+            [role isEqual:@"AXRadioButton"] || [role isEqual:@"AXScrollBar"])) search->semantic = YES;
         if (r && search->check_control && (text_role(role) || [role isEqual:@"AXButton"] ||
             [role isEqual:@"AXSecureTextField"]) && (!unprotected_control(elem,role) ||
             !copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))) return NO;
@@ -4348,7 +4358,7 @@ static BOOL scan_window(NSSet *blocked, const CGPoint *click, id *unique, BOOL *
     if (!root) return NO;
     NSMutableArray *matches = [NSMutableArray array];
     ReceiverSearch search = {{root,blocked},clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,
-                             400,matches,click,NO,click && unique};
+                             400,matches,click,NO,click && unique,NO,NO};
     BOOL complete = scan_receivers(&search,root,NULL,0,0) &&
         clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < search.deadline && owns_element(root,op.target.pid,YES);
     CFRelease(root);
@@ -4898,6 +4908,13 @@ static void esc_signal_ready(EscMonitorState *state, bool ok) {
     pthread_mutex_unlock(&state->ready_mu);
 }
 
+// The listen-only Esc tap also supplies an activity fence. No characters,
+// key identities (other than the existing Esc comparison), or coordinates.
+static _Atomic uint64_t g_input_activity = 1;
+static _Atomic uint64_t g_input_time = 0;
+static _Atomic unsigned g_keys_held = 0;
+static _Atomic unsigned g_esc_monitors = 0;
+
 static CGEventRef esc_event_tap_callback(
     CGEventTapProxy proxy,
     CGEventType type,
@@ -4910,13 +4927,10 @@ static CGEventRef esc_event_tap_callback(
     }
 
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        atomic_fetch_add(&g_input_activity,1);
         bool expected = false;
         if (atomic_compare_exchange_strong(&state->fired, &expected, true) && state->callback)
             state->callback(state->ctx);
-        return event;
-    }
-
-    if (type != kCGEventKeyDown) {
         return event;
     }
 
@@ -4925,6 +4939,11 @@ static CGEventRef esc_event_tap_callback(
     if (userData == CYPHER_DC_SYNTHETIC_EVENT_TAG) {
         return event;
     }
+    atomic_store(&g_input_time,clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    atomic_fetch_add(&g_input_activity,1);
+    if (type == kCGEventKeyUp && atomic_load(&g_keys_held)) atomic_fetch_sub(&g_keys_held,1);
+    if (type != kCGEventKeyDown) return event;
+    if (!CGEventGetIntegerValueField(event,kCGKeyboardEventAutorepeat)) atomic_fetch_add(&g_keys_held,1);
 
     // Physical kVK_Escape == 53 (0x35).
     int64_t keycode = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
@@ -4948,7 +4967,13 @@ static void *esc_monitor_thread_main(void *arg) {
             kCGSessionEventTap,
             kCGHeadInsertEventTap,
             kCGEventTapOptionListenOnly,
-            CGEventMaskBit(kCGEventKeyDown),
+            CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp) |
+            CGEventMaskBit(kCGEventFlagsChanged) | CGEventMaskBit(kCGEventMouseMoved) |
+            CGEventMaskBit(kCGEventLeftMouseDown) | CGEventMaskBit(kCGEventLeftMouseUp) |
+            CGEventMaskBit(kCGEventLeftMouseDragged) | CGEventMaskBit(kCGEventScrollWheel) |
+            CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventRightMouseUp) |
+            CGEventMaskBit(kCGEventRightMouseDragged) | CGEventMaskBit(kCGEventOtherMouseDown) |
+            CGEventMaskBit(kCGEventOtherMouseUp) | CGEventMaskBit(kCGEventOtherMouseDragged),
             esc_event_tap_callback,
             state
         );
@@ -4984,6 +5009,10 @@ static void *esc_monitor_thread_main(void *arg) {
             state->start_error = strdup("Esc listener not enabled");
             atomic_store(&state->stopping, true);
         }
+        if (enabled) {
+            atomic_store(&g_keys_held,0);
+            atomic_fetch_add(&g_esc_monitors,1);
+        }
         esc_signal_ready(state, enabled);
 
         while (!atomic_load(&state->stopping)) {
@@ -5009,6 +5038,7 @@ static void *esc_monitor_thread_main(void *arg) {
         }
         if (cleanupSource) CFRelease(cleanupSource);
         if (cleanupTap) CFRelease(cleanupTap);
+        if (enabled) atomic_fetch_sub(&g_esc_monitors,1);
         if (cleanupRl) CFRelease(cleanupRl);
         return NULL;
     }
@@ -5769,3 +5799,7 @@ void cypher_dc_overlay_hide(void) {
         }
     }
 }
+
+#ifndef CYPHER_DC_NO_SYSTEM_INPUT
+#include "system.inc"
+#endif

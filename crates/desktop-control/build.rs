@@ -21,6 +21,7 @@ fn main() {
 fn compile_macos_bridge() {
     println!("cargo:rerun-if-changed=macos/bridge.h");
     println!("cargo:rerun-if-changed=macos/bridge.m");
+    println!("cargo:rerun-if-changed=macos/system.inc");
 
     cc::Build::new()
         .file("macos/bridge.m")

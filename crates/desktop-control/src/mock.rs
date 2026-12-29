@@ -14,6 +14,7 @@ use crate::policy::{AccessPolicy, normalize_app_name};
 use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
+use crate::system::{self, Driver, Environment, Event, Kind, SystemInput, SystemResult};
 use crate::types::{
     AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FocusMode, FrameSignature,
     HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, Rect, ResolvedAppInfo,
@@ -206,6 +207,112 @@ impl Default for MockState {
 #[derive(Clone, Default)]
 pub struct MockDesktopBackend {
     state: Arc<Mutex<MockState>>,
+    pub sink: Arc<Mutex<SystemSink>>,
+}
+
+/// Stand-in for WindowServer. Only synthetic requests can populate this
+/// sink; it never installs a tap or invokes any native delivery method.
+#[derive(Default)]
+pub struct SystemSink {
+    pub visual: bool,
+    pub busy: bool,
+    pub hide_notice: bool,
+    pub activity: u64,
+    pub layout_change: u64,
+    pub process_change: u64,
+    pub editor: u64,
+    pub warnings: usize,
+    pub activations: usize,
+    pub events: Vec<CapturedEvent>,
+    pub intervene_after: Option<usize>,
+}
+
+pub struct CapturedEvent {
+    pub kind: &'static str,
+    pub point: Point,
+    pub flags: u64,
+    pub code: u16,
+    pub units: Vec<u16>,
+    pub cleanup: bool,
+}
+
+impl Driver for MockDesktopBackend {
+    fn warn(&self) -> bool {
+        let mut s = self.sink.lock().unwrap();
+        s.warnings += 1;
+        !s.hide_notice
+    }
+
+    fn quiet(&self) -> bool {
+        !self.sink.lock().unwrap().busy
+    }
+
+    fn activate(&self, input: &SystemInput<'_>) -> bool {
+        let mut activated = false;
+        input.cancel.deliver(|| {
+            self.sink.lock().unwrap().activations += 1;
+            activated = self
+                .focus_window(input.window.window_id, input.policy)
+                .is_ok_and(|w| {
+                    w.is_focused
+                        && w.pid == input.window.pid
+                        && w.window_id == input.window.window_id
+                });
+        }) && activated
+    }
+
+    fn submit(&self, input: &SystemInput<'_>, event: Event<'_>, cleanup: bool) -> bool {
+        let win = input.window;
+        if cleanup && !matches!(event.kind, Kind::Up | Kind::KeyUp) {
+            return false;
+        }
+        if !cleanup
+            && !event.keyboard()
+            && (!win.bounds.contains_point(event.point)
+                || !self
+                    .hit_test(event.point.x, event.point.y, input.policy)
+                    .is_ok_and(|h| {
+                        h.allowed
+                            && h.pid == Some(win.pid)
+                            && h.window_id == Some(win.window_id)
+                            && h.bundle_id == win.bundle_id
+                    }))
+        {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if !crate::macos::check_constructed_event(event) {
+            return false;
+        }
+        let record = || {
+            let mut s = self.sink.lock().unwrap();
+            s.events.push(CapturedEvent {
+                kind: match event.kind {
+                    Kind::Down => "down",
+                    Kind::Drag => "drag",
+                    Kind::Up => "up",
+                    Kind::Move => "move",
+                    Kind::Scroll => "scroll",
+                    Kind::KeyDown => "keyDown",
+                    Kind::KeyUp => "keyUp",
+                },
+                point: event.point,
+                flags: event.flags,
+                code: event.code,
+                units: event.text.to_vec(),
+                cleanup,
+            });
+            if s.intervene_after == Some(s.events.len()) {
+                s.activity += 1;
+            }
+        };
+        if cleanup {
+            record();
+            true
+        } else {
+            input.cancel.deliver(record)
+        }
+    }
 }
 
 impl std::fmt::Debug for MockDesktopBackend {
@@ -431,12 +538,41 @@ impl MockDesktopBackend {
 }
 
 impl DesktopBackend for MockDesktopBackend {
+    fn system_environment(&self, window: &WindowInfo) -> Option<Environment> {
+        let process = self.process_epoch(window.pid)?;
+        let windows = self.lock();
+        let front = windows.windows.iter().find(|win| win.is_focused)?;
+        let sink = self.sink.lock().unwrap();
+        Some(Environment {
+            process,
+            layout: 1 + sink.layout_change,
+            activity: sink.activity,
+            receiver: sink.editor,
+            front: front.pid,
+            focused_window: front.window_id,
+        })
+    }
+
+    fn needs_system_input(
+        &self,
+        _: &WindowInfo,
+        _: &DesktopAction,
+        _: &AccessPolicy,
+        _: &CancellationToken,
+    ) -> DesktopResult<bool> {
+        Ok(self.sink.lock().unwrap().visual)
+    }
+
+    fn perform_system_input(&self, input: &SystemInput<'_>) -> DesktopResult<SystemResult> {
+        system::execute(self, input)
+    }
+
     fn process_epoch(&self, pid: u32) -> Option<u64> {
         self.lock()
             .windows
             .iter()
             .any(|w| w.pid == pid)
-            .then_some(u64::from(pid))
+            .then_some(u64::from(pid) + self.sink.lock().unwrap().process_change)
     }
 
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
