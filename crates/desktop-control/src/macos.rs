@@ -183,7 +183,14 @@ struct CypherDcScreenshotResult {
 type CypherDcCancelCheck = extern "C" fn(*mut c_void) -> bool;
 type CypherDcEscCallback = extern "C" fn(*mut c_void);
 
+/// Validate the signing requirement on the live managed Chrome child.
+pub fn is_google_chrome(pid: u32) -> bool {
+    // SAFETY: scalar PID in, scalar boolean out, no borrowed storage.
+    unsafe { cypher_dc_is_google_chrome(pid) }
+}
+
 unsafe extern "C" {
+    fn cypher_dc_is_google_chrome(pid: u32) -> bool;
     fn cypher_dc_free_string(ptr: *mut c_char);
     fn cypher_dc_free_bytes(ptr: *mut u8);
 

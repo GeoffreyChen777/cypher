@@ -80,6 +80,7 @@ void cypher_dc_free_bytes(uint8_t *ptr);
 void cypher_dc_tcc_status(bool *accessibility, bool *screen_recording, bool *macos_supported);
 CypherDcStatus cypher_dc_spi_capabilities(char **json_out, char **err_out);
 bool cypher_dc_current_cursor_position(double *x_out, double *y_out);
+bool cypher_dc_is_google_chrome(uint32_t pid);
 CypherDcStatus cypher_dc_count_modifying_keyboard_taps(uint32_t *count_out, char **err_out);
 CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out);
 

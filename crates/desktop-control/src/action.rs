@@ -571,7 +571,7 @@ impl CancellationToken {
 
     /// Only the final synchronous post belongs here, never a focus/animation
     /// wait, IPC completion, or an arbitrary backend hook.
-    pub(crate) fn deliver(&self, send: impl FnOnce()) -> bool {
+    pub fn deliver(&self, send: impl FnOnce()) -> bool {
         let _admission = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_cancelled() {
             return false;

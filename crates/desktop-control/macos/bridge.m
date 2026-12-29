@@ -1843,6 +1843,27 @@ static BOOL valid_ax_action(AXUIElementRef elem) {
 
 static NSArray *ax_copy_children_array(AXUIElementRef elem);
 
+// Check the actual process image after launch. A prior check on the app
+// bundle alone could race a replacement between validation and exec.
+bool cypher_dc_is_google_chrome(uint32_t pid) {
+    @autoreleasepool {
+        if (!pid || pid > INT32_MAX || pid == (uint32_t)getpid()) return false;
+        static SecRequirementRef requirement;
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            SecRequirementCreateWithString(CFSTR("anchor apple generic and identifier \"com.google.Chrome\" and certificate leaf[subject.OU] = \"EQHXZ8M8AV\""),
+                                           kSecCSDefaultFlags, &requirement);
+        });
+        SecCodeRef code = NULL;
+        NSDictionary *guest = @{(__bridge id)kSecGuestAttributePid:@(pid)};
+        if (!requirement || SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)guest,
+            kSecCSDefaultFlags, &code) != errSecSuccess) return false;
+        bool valid = SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess;
+        CFRelease(code);
+        return valid;
+    }
+}
+
 // A process name, a parent PID or even a logical AX PID is NOT an embedding
 // credential. Require an OS-signed rendering service, then prove its live AX
 // edges to this exact window. Never use its PID as an event destination.

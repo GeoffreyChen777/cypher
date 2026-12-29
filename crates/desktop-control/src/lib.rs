@@ -20,7 +20,7 @@ mod macos;
 pub mod stub;
 
 #[cfg(target_os = "macos")]
-pub use macos::NativeDesktopBackend;
+pub use macos::{NativeDesktopBackend, is_google_chrome};
 #[cfg(not(target_os = "macos"))]
 pub use stub::UnsupportedDesktopBackend as NativeDesktopBackend;
 pub use stub::UnsupportedDesktopBackend;
