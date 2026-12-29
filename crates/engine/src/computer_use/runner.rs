@@ -46,7 +46,8 @@ pub const DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DESKTOP_SUBRUNNER_PROMPT: &str = "<desktop_subrunner>
 You are Cypher's dedicated fast desktop-control actor executing a single delegated GUI task on macOS.
 You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
-- If a target `app` is given, bring it up first with `desktop_windows` (`action: \"open_app\"`) or focus its window. `open_app` and `focus` automatically return the initial window screenshot and compact AX outline (unless `observe: false`), so jump straight to `desktop_act` on the next step without calling redundant `desktop_screenshot` or `desktop_inspect_ui`.
+- If a target `app` is given, attach to it first with `desktop_windows` (`action: \"open_app\"`). `open_app` attaches in the background by default (`activate: false`) without stealing focus from the user, binds the app's window, and automatically returns the initial window screenshot and compact AX outline (unless `observe: false`), so jump straight to `desktop_act` on the next step without calling redundant `desktop_screenshot`, `desktop_inspect_ui`, or `focus`.
+- All `desktop_act`, `desktop_screenshot`, and `desktop_inspect_ui` calls operate on the bound background window without moving the user's physical mouse or stealing foreground focus. Only call `desktop_windows` (`action: \"focus\"`), `activate: true`, or `desktop_act` (`focusMode: \"foreground\"`) when bringing a window to the front is explicitly needed.
 - When calling `desktop_screenshot` for a specific window or region, pass `windowId` whenever known so you do not trigger an extra full-display approval prompt.
 - Batch predictable sequential interactions into one `desktop_act` call (up to 8 actions). Do NOT append long `wait` actions at the end of a `desktop_act` batch for page loads or UI transitions — omit trailing `wait` and pass `maxSettleMs` (e.g., `2500`–`3500`) instead so Smart Settle returns early as soon as the screen stabilizes. Rely on `desktop_act`'s automatic Smart Settle post-action screenshot rather than calling redundant `desktop_screenshot` calls.
 - Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `open_app`/`focus` or `desktop_inspect_ui` are known, prefer `ax_menu` (e.g., `path: [\"Format\", \"Bulleted List\"]`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or use image pixel coordinates from the latest screenshot.
@@ -348,7 +349,7 @@ fn build_subrunner_task_prompt(parsed: &DesktopRunArgs) -> String {
     let mut lines = vec![format!("Goal: {}", parsed.goal)];
     if let Some(app) = &parsed.app {
         lines.push(format!(
-            "Target app: {app} (launch or bring it to the front first with desktop_windows action=\"open_app\" if needed)."
+            "Target app: {app} (attach to it in the background first with desktop_windows action=\"open_app\" without stealing focus; only call focus or activate=true if explicitly required)."
         ));
     }
     lines.push(format!(

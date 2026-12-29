@@ -1627,7 +1627,8 @@ fn blocked_app_names_and_mock_open_app_lifecycle_and_delayed_window() {
         Some("ai.mvp-lab.cypher")
     );
 
-    // Already running app activates with launched=false.
+    // Already running app defaults to background attach (launched=false, activated=false),
+    // while explicit activate=true activates it.
     let res_notes = backend
         .resolve_app(&AppTargetQuery {
             app_name: Some("Notes.app".into()),
@@ -1635,7 +1636,7 @@ fn blocked_app_names_and_mock_open_app_lifecycle_and_delayed_window() {
         })
         .unwrap();
     assert!(res_notes.is_running);
-    let open_notes = backend
+    let open_notes_bg = backend
         .open_app(
             &AppTargetQuery {
                 app_name: Some("Notes".into()),
@@ -1644,11 +1645,26 @@ fn blocked_app_names_and_mock_open_app_lifecycle_and_delayed_window() {
             &policy,
         )
         .unwrap();
-    assert!(!open_notes.launched);
-    assert!(open_notes.activated);
-    assert_eq!(open_notes.pid, Some(3_001));
+    assert!(!open_notes_bg.launched);
+    assert!(!open_notes_bg.activated);
+    assert_eq!(open_notes_bg.pid, Some(3_001));
 
-    // Cold launch app resolves as not running, launches with launched=true, and spawns window after 2 polls.
+    let open_notes_fg = backend
+        .open_app_with_options(
+            &AppTargetQuery {
+                app_name: Some("Notes".into()),
+                bundle_id: None,
+            },
+            true,
+            &policy,
+        )
+        .unwrap();
+    assert!(!open_notes_fg.launched);
+    assert!(open_notes_fg.activated);
+    assert_eq!(open_notes_fg.pid, Some(3_001));
+
+    // Cold launch app resolves as not running, launches in background by default
+    // (launched=true, activated=false), and spawns window after 2 polls without stealing focus.
     let res_calc = backend
         .resolve_app(&AppTargetQuery {
             app_name: None,
@@ -1666,10 +1682,10 @@ fn blocked_app_names_and_mock_open_app_lifecycle_and_delayed_window() {
         )
         .unwrap();
     assert!(open_calc.launched);
-    assert!(open_calc.activated);
+    assert!(!open_calc.activated);
     assert_eq!(open_calc.pid, Some(3_002));
 
-    // Poll 1 & 2: Calculator window not yet visible; Poll 3: appears focused at front.
+    // Poll 1 & 2: Calculator window not yet visible; Poll 3: appears in background (unfocused).
     assert!(
         !backend
             .list_windows(&policy)
@@ -1685,8 +1701,28 @@ fn blocked_app_names_and_mock_open_app_lifecycle_and_delayed_window() {
             .any(|w| w.window_id == 88)
     );
     let after_appear = backend.list_windows(&policy).unwrap();
-    assert_eq!(after_appear[0].window_id, 88);
-    assert!(after_appear[0].is_focused);
+    let calc_win = after_appear
+        .iter()
+        .find(|w| w.window_id == 88)
+        .expect("Calculator window should appear after delay");
+    assert!(!calc_win.is_focused);
+
+    // Explicit activate=true brings Calculator to front.
+    let open_calc_fg = backend
+        .open_app_with_options(
+            &AppTargetQuery {
+                app_name: None,
+                bundle_id: Some("com.apple.calculator".into()),
+            },
+            true,
+            &policy,
+        )
+        .unwrap();
+    assert!(!open_calc_fg.launched);
+    assert!(open_calc_fg.activated);
+    let after_activate = backend.list_windows(&policy).unwrap();
+    assert_eq!(after_activate[0].window_id, 88);
+    assert!(after_activate[0].is_focused);
 }
 
 fn encode_solid_image(w: u32, h: u32, rgb: [u8; 3], format: ImageFormat) -> Vec<u8> {
@@ -1985,4 +2021,221 @@ fn should_use_clipboard_paste_heuristics_and_overrides() {
             paste: None,
         }
     );
+}
+
+#[test]
+fn chromium_family_classification_and_background_target_routing_contract() {
+    use cypher_desktop_control::{
+        CHROMIUM_FAMILY_BUNDLE_IDS, DeliveryRoute, DesktopTarget, FocusMode,
+        is_chromium_family_bundle_id,
+    };
+
+    // Chromium/Electron family classification is case-insensitive and spares native Cocoa apps.
+    assert!(CHROMIUM_FAMILY_BUNDLE_IDS.contains(&"com.google.Chrome"));
+    for id in [
+        "com.google.Chrome",
+        "COM.BRAVE.BROWSER",
+        "com.microsoft.VSCode",
+        "com.tinyspeck.slackmacgap",
+        "company.thebrowser.Browser",
+        "com.hnc.Discord",
+        "com.github.Electron",
+    ] {
+        assert!(
+            is_chromium_family_bundle_id(Some(id)),
+            "expected {id} to classify as Chromium/Electron"
+        );
+    }
+    for native in [
+        "com.apple.Notes",
+        "com.apple.TextEdit",
+        "com.apple.Safari",
+        "ai.mvp-lab.cypher.test.CuTestTarget",
+    ] {
+        assert!(
+            !is_chromium_family_bundle_id(Some(native)),
+            "expected {native} NOT to classify as Chromium/Electron"
+        );
+    }
+    assert!(!is_chromium_family_bundle_id(None));
+
+    // FocusMode defaults to Background and serializes cleanly.
+    assert_eq!(FocusMode::default(), FocusMode::Background);
+    assert_eq!(
+        serde_json::to_string(&DeliveryRoute::BackgroundPid).unwrap(),
+        "\"background_pid\""
+    );
+    assert_eq!(
+        serde_json::to_string(&DeliveryRoute::BackgroundAx).unwrap(),
+        "\"background_ax\""
+    );
+    assert_eq!(
+        serde_json::to_string(&DeliveryRoute::GuardedForegroundFallback).unwrap(),
+        "\"guarded_foreground_fallback\""
+    );
+    assert_eq!(
+        serde_json::to_string(&DeliveryRoute::Foreground).unwrap(),
+        "\"foreground\""
+    );
+
+    // Non-activating open_app_with_options preserves existing frontmost window,
+    // while explicit activate=true brings target to front.
+    let self_pid = 42_000;
+    let policy = AccessPolicy::with_exclude_pid(self_pid);
+    let mut decoy = make_window(
+        100,
+        5_001,
+        "Decoy",
+        Some("com.example.Decoy"),
+        Rect::new(100.0, 100.0, 600.0, 500.0),
+    );
+    decoy.is_focused = true;
+    let bg_notes = make_window(
+        200,
+        5_002,
+        "Notes",
+        Some("com.apple.Notes"),
+        Rect::new(100.0, 100.0, 600.0, 500.0), // Fully occluded behind Decoy!
+    );
+    let bg_chrome = make_window(
+        201,
+        5_003,
+        "Google Chrome",
+        Some("com.google.Chrome"),
+        Rect::new(100.0, 100.0, 600.0, 500.0),
+    );
+    let backend = MockDesktopBackend::new().with_windows(vec![
+        decoy.clone(),
+        bg_notes.clone(),
+        bg_chrome.clone(),
+    ]);
+
+    let open_bg = backend
+        .open_app_with_options(
+            &AppTargetQuery {
+                app_name: Some("Notes".into()),
+                bundle_id: None,
+            },
+            false,
+            &policy,
+        )
+        .unwrap();
+    assert!(!open_bg.activated);
+    assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
+    assert_eq!(backend.recorded_open_app_activates(), vec![false]);
+
+    // PID-targeted background click on occluded Notes lands cleanly with BackgroundPid route,
+    // even though Decoy covers the same coordinates.
+    let cancel = CancellationToken::new();
+    let notes_target = DesktopTarget::from_window(&bg_notes, FocusMode::Background);
+    let click_out = backend
+        .perform_action_targeted(
+            &DesktopAction::Click {
+                x: 200.0,
+                y: 200.0,
+                button: MouseButton::Left,
+                clicks: 1,
+            },
+            Some(&notes_target),
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(click_out.delivery_route, Some(DeliveryRoute::BackgroundPid));
+    assert_eq!(
+        click_out.hit_test.as_ref().and_then(|h| h.window_id),
+        Some(bg_notes.window_id)
+    );
+    assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
+
+    // Background ax_menu reports BackgroundAx route without stealing focus.
+    let menu_out = backend
+        .perform_action_targeted(
+            &DesktopAction::AxMenu {
+                path: vec!["Actions".into(), "Mark Verified".into()],
+            },
+            Some(&notes_target),
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(menu_out.delivery_route, Some(DeliveryRoute::BackgroundAx));
+    assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
+
+    // Background coordinate click on Chromium/Electron reports GuardedForegroundFallback.
+    let chrome_target = DesktopTarget::from_window(&bg_chrome, FocusMode::Background);
+    let chrome_click = backend
+        .perform_action_targeted(
+            &DesktopAction::Click {
+                x: 200.0,
+                y: 200.0,
+                button: MouseButton::Left,
+                clicks: 1,
+            },
+            Some(&chrome_target),
+            &policy,
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        chrome_click.delivery_route,
+        Some(DeliveryRoute::GuardedForegroundFallback)
+    );
+
+    // SelfBlocked and AppBlocked are enforced on explicit background targets.
+    let self_target = DesktopTarget {
+        pid: self_pid,
+        window_id: 999,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: 400.0,
+        height: 300.0,
+        bundle_id: Some("ai.mvp-lab.cypher".into()),
+        app_name: Some("Cypher".into()),
+        focus_mode: FocusMode::Background,
+    };
+    assert_eq!(
+        backend.perform_action_targeted(
+            &DesktopAction::TypeText {
+                text: "nope".into(),
+                paste: None,
+            },
+            Some(&self_target),
+            &policy,
+            &cancel,
+        ),
+        Err(DesktopError::SelfBlocked { pid: self_pid })
+    );
+
+    let blocked_target = DesktopTarget {
+        pid: 8888,
+        window_id: 998,
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: 400.0,
+        height: 300.0,
+        bundle_id: Some("com.1password.1password".into()),
+        app_name: Some("1Password".into()),
+        focus_mode: FocusMode::Background,
+    };
+    assert_eq!(
+        backend.perform_action_targeted(
+            &DesktopAction::Click {
+                x: 50.0,
+                y: 50.0,
+                button: MouseButton::Left,
+                clicks: 1,
+            },
+            Some(&blocked_target),
+            &policy,
+            &cancel,
+        ),
+        Err(DesktopError::AppBlocked {
+            bundle_id: "com.1password.1password".into(),
+        })
+    );
+
+    // release_background_focus increments mock counter cleanly.
+    backend.release_background_focus().unwrap();
+    assert_eq!(backend.bg_focus_release_count(), 1);
 }

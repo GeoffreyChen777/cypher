@@ -421,3 +421,117 @@ pub struct OpenAppOutcome {
     /// True when the application was activated / brought to the foreground.
     pub activated: bool,
 }
+
+/// Delivery mode for desktop control interactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusMode {
+    /// Sky-style background delivery (PID-targeted events & AX without focus stealing).
+    #[default]
+    Background,
+    /// Explicit foreground delivery (activating target window and posting global events).
+    Foreground,
+}
+
+impl FocusMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
+/// Explicit target window context for PID-targeted background input delivery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopTarget {
+    pub pid: u32,
+    pub window_id: u32,
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub focus_mode: FocusMode,
+}
+
+impl DesktopTarget {
+    pub fn from_window(win: &WindowInfo, focus_mode: FocusMode) -> Self {
+        Self {
+            pid: win.pid,
+            window_id: win.window_id,
+            origin_x: win.bounds.x,
+            origin_y: win.bounds.y,
+            width: win.bounds.width,
+            height: win.bounds.height,
+            bundle_id: win.bundle_id.clone(),
+            app_name: Some(win.app_name.clone()),
+            focus_mode,
+        }
+    }
+
+    pub const fn bounds(&self) -> Rect {
+        Rect::new(self.origin_x, self.origin_y, self.width, self.height)
+    }
+}
+
+/// Transport route used to deliver a desktop action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryRoute {
+    BackgroundAx,
+    BackgroundPid,
+    GuardedForegroundFallback,
+    Foreground,
+}
+
+impl DeliveryRoute {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BackgroundAx => "background_ax",
+            Self::BackgroundPid => "background_pid",
+            Self::GuardedForegroundFallback => "guarded_foreground_fallback",
+            Self::Foreground => "foreground",
+        }
+    }
+}
+
+/// Read-only diagnostic availability of dynamically soft-linked macOS SPI groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpiCapabilities {
+    pub core_graphics_window_location: bool,
+    pub core_graphics_connection: bool,
+    pub core_graphics_window_ordering: bool,
+    pub core_graphics_window_bounds: bool,
+    pub hi_services_copy_hierarchy: bool,
+    pub hi_services_copy_hierarchy_keys: bool,
+    pub hi_services_get_window: bool,
+    pub hi_services_get_actual_pid: bool,
+    pub hi_services_desires_attention: bool,
+    pub hi_services_get_process_for_pid: bool,
+    pub sky_light_update_control: bool,
+    pub sky_light_hw_capture_window_list_in_rect: bool,
+}
+
+impl SpiCapabilities {
+    pub const fn all_available(self) -> bool {
+        self.core_graphics_window_location
+            && self.core_graphics_connection
+            && self.core_graphics_window_ordering
+            && self.core_graphics_window_bounds
+            && self.hi_services_copy_hierarchy
+            && self.hi_services_copy_hierarchy_keys
+            && self.hi_services_get_window
+            && self.hi_services_get_actual_pid
+            && self.hi_services_desires_attention
+            && self.hi_services_get_process_for_pid
+            && self.sky_light_update_control
+            && self.sky_light_hw_capture_window_list_in_rect
+    }
+}

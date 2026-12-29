@@ -9,8 +9,9 @@ use crate::esc::EscMonitorGuard;
 use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
 use crate::types::{
-    AppTargetQuery, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
-    ResolvedAppInfo, SystemSettingsPane, TccStatus, WindowInfo,
+    AppTargetQuery, DesktopTarget, FrameSignature, HitTestResult, HudState, OpenAppOutcome,
+    OverlayEffect, Point, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane, TccStatus,
+    WindowInfo,
 };
 
 /// Platform backend implementing macOS Computer Use primitives (or a mock / stub).
@@ -60,6 +61,40 @@ pub trait DesktopBackend: Send + Sync {
         cancel: &CancellationToken,
     ) -> DesktopResult<ActionOutcome>;
 
+    /// Execute one validated desktop action with an optional target window context for
+    /// PID-targeted background delivery (`CGEventPostToPid`, background `ax_menu`, etc.).
+    fn perform_action_targeted(
+        &self,
+        action: &DesktopAction,
+        target: Option<&DesktopTarget>,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<ActionOutcome> {
+        let _ = target;
+        self.perform_action(action, policy, cancel)
+    }
+
+    /// Release any synthetically activated background focus state and stop window-ordering
+    /// observers (called on lock release or target window switch).
+    fn release_background_focus(&self) -> DesktopResult<()> {
+        Ok(())
+    }
+
+    /// Query read-only availability of dynamically soft-linked macOS SPI groups.
+    fn spi_capabilities(&self) -> DesktopResult<SpiCapabilities> {
+        Ok(SpiCapabilities::default())
+    }
+
+    /// Query the current global physical cursor position (diagnostic helper for E2E checks).
+    fn current_cursor_position(&self) -> DesktopResult<Option<Point>> {
+        Ok(None)
+    }
+
+    /// Count active modifying keyboard `CGEventTap` instances (`keyDown|keyUp|flagsChanged`).
+    fn modifying_keyboard_tap_count(&self) -> DesktopResult<u32> {
+        Ok(0)
+    }
+
     /// Invalidate cached AX refs (for example on window switch, turn end, or abort).
     fn invalidate_refs(&self);
 
@@ -108,11 +143,21 @@ pub trait DesktopBackend: Send + Sync {
     /// activating it so callers can run policy & approval gates before launch.
     fn resolve_app(&self, query: &AppTargetQuery) -> DesktopResult<ResolvedAppInfo>;
 
-    /// Launch or activate a macOS application identified by `query` (with `policy`
-    /// re-checked as defense-in-depth).
+    /// Launch or attach to a macOS application identified by `query` (with `policy`
+    /// re-checked as defense-in-depth). Defaults to non-activating background mode (`activate = false`).
     fn open_app(
         &self,
         query: &AppTargetQuery,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<OpenAppOutcome> {
+        self.open_app_with_options(query, false, policy)
+    }
+
+    /// Launch or attach to a macOS application with explicit foreground activation control.
+    fn open_app_with_options(
+        &self,
+        query: &AppTargetQuery,
+        activate: bool,
         policy: &AccessPolicy,
     ) -> DesktopResult<OpenAppOutcome>;
 }

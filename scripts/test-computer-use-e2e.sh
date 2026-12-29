@@ -80,18 +80,21 @@ trap cleanup EXIT
 build_cu_test_target() {
   if [[ -n "${CYPHER_CU_TEST_TARGET_DIR:-}" ]] && \
      [[ -x "$CYPHER_CU_TEST_TARGET_DIR/CuTestTarget.app/Contents/MacOS/CuTestTarget" ]] && \
+     [[ -x "$CYPHER_CU_TEST_TARGET_DIR/CuDecoyFrontApp.app/Contents/MacOS/CuDecoyFrontApp" ]] && \
      [[ -x "$CYPHER_CU_TEST_TARGET_DIR/overlay-bin/NotificationCenter" ]]; then
-    echo "+ Reusing prebuilt CuTestTarget bundle: $CYPHER_CU_TEST_TARGET_DIR"
+    echo "+ Reusing prebuilt CuTestTarget + CuDecoyFrontApp bundles: $CYPHER_CU_TEST_TARGET_DIR"
     return
   fi
 
   local target_root="$WORK_TMP/target-bundle"
   local app_contents="$target_root/CuTestTarget.app/Contents"
   local macos_dir="$app_contents/MacOS"
+  local decoy_contents="$target_root/CuDecoyFrontApp.app/Contents"
+  local decoy_macos_dir="$decoy_contents/MacOS"
   local overlay_dir="$target_root/overlay-bin"
   local modcache="${CYPHER_CU_SWIFT_MODCACHE:-/tmp/cu-e2e-swift-modcache}"
 
-  mkdir -p "$macos_dir" "$overlay_dir" "$modcache"
+  mkdir -p "$macos_dir" "$decoy_macos_dir" "$overlay_dir" "$modcache"
   cat >"$app_contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -131,6 +134,45 @@ EOF
 
   cp "$macos_dir/CuTestTarget" "$overlay_dir/NotificationCenter"
   chmod +x "$macos_dir/CuTestTarget" "$overlay_dir/NotificationCenter"
+
+  cat >"$decoy_contents/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>CuDecoyFrontApp</string>
+    <key>CFBundleExecutable</key>
+    <string>CuDecoyFrontApp</string>
+    <key>CFBundleIdentifier</key>
+    <string>ai.mvp-lab.cypher.test.CuDecoyFrontApp</string>
+    <key>CFBundleName</key>
+    <string>CuDecoyFrontApp</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSUIElement</key>
+    <false/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+EOF
+
+  echo "+ Compiling CuDecoyFrontApp.swift -> $decoy_macos_dir/CuDecoyFrontApp"
+  xcrun swiftc -Onone \
+    -module-cache-path "$modcache" \
+    -framework AppKit \
+    -framework CoreGraphics \
+    "$ROOT/scripts/cu-e2e/CuDecoyFrontApp.swift" \
+    -o "$decoy_macos_dir/CuDecoyFrontApp"
+  chmod +x "$decoy_macos_dir/CuDecoyFrontApp"
+
   export CYPHER_CU_TEST_TARGET_DIR="$target_root"
 }
 
@@ -143,7 +185,7 @@ stage_isolated_runtime() {
 
   local stage="$WORK_TMP/pi-runtime-stage"
   local spec="$ROOT/pi-runtime"
-  echo "+ Staging isolated v1.5 Pi Runtime from current worktree into $stage"
+  echo "+ Staging isolated v2 Pi Runtime from current worktree into $stage"
   mkdir -p \
     "$stage/bin" "$stage/defaults" "$stage/extensions" "$stage/skills" \
     "$stage/policy" "$stage/tools" "$stage/features" "$stage/agents" \

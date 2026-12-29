@@ -943,6 +943,27 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
         ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
             self.inner.open_app(query, policy)
         }
+        fn open_app_with_options(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+            activate: bool,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+            self.inner.open_app_with_options(query, activate, policy)
+        }
+        fn perform_action_targeted(
+            &self,
+            action: &cypher_desktop_control::DesktopAction,
+            target: Option<&cypher_desktop_control::DesktopTarget>,
+            policy: &AccessPolicy,
+            cancel: &cypher_desktop_control::CancellationToken,
+        ) -> DesktopResult<cypher_desktop_control::ActionOutcome> {
+            self.inner
+                .perform_action_targeted(action, target, policy, cancel)
+        }
+        fn release_background_focus(&self) -> DesktopResult<()> {
+            self.inner.release_background_focus()
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -3879,6 +3900,7 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
     );
 
     // 4. Cold launch happy path with delayed window appearance + forgiving `bundle_id` alias.
+    //    In v2, `open_app` attaches in background by default (`activate: false`).
     let cold = call_desktop_tool(
         &agent,
         "chat-open",
@@ -3893,7 +3915,7 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
     assert_eq!(cold_json["bundleId"], "com.apple.calculator");
     assert_eq!(cold_json["pid"], CALC_PID);
     assert_eq!(cold_json["launched"], true);
-    assert_eq!(cold_json["activated"], true);
+    assert_eq!(cold_json["activated"], false);
     assert_eq!(cold_json["window"]["windowId"], WIN_CALC);
     assert!(cold_json["timing"]["actMs"].is_u64());
     assert!(cold_json["timing"]["settleMs"].is_u64());
@@ -3914,7 +3936,8 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
         "approved open_app bundleId should avoid re-prompting for screenshot: {calc_shot:?}"
     );
 
-    // 5. Already-running app via forgiving aliases (`action: "open"`, `app: "Notes"`).
+    // 5. Already-running app via forgiving aliases (`action: "open"`, `app: "Notes"`):
+    //    background attach by default, and explicit `activate: true` activates to foreground.
     let approver2 =
         spawn_auto_approver(Arc::clone(&core), "chat-open", COMPUTER_USE_APPROVE_OPTION);
     let warm = call_desktop_tool(
@@ -3929,8 +3952,21 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
     let warm_json: Value = serde_json::from_str(&warm.text).unwrap();
     assert_eq!(warm_json["appName"], "Notes");
     assert_eq!(warm_json["launched"], false);
-    assert_eq!(warm_json["activated"], true);
+    assert_eq!(warm_json["activated"], false);
     assert_eq!(warm_json["window"]["windowId"], WIN_NOTES);
+
+    let warm_fg = call_desktop_tool(
+        &agent,
+        "chat-open",
+        "desktop_windows",
+        json!({ "action": "open_app", "appName": "Notes", "activate": true }),
+    )
+    .await
+    .unwrap();
+    assert!(!warm_fg.is_error, "{warm_fg:?}");
+    let warm_fg_json: Value = serde_json::from_str(&warm_fg.text).unwrap();
+    assert_eq!(warm_fg_json["activated"], true);
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(NOTES_PID));
 
     approver2.abort();
     core.shutdown().await;
@@ -5855,12 +5891,41 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
     focus_self(&mock, true);
     assert_eq!(mock.frontmost_pid().unwrap(), Some(HOST_PID));
 
-    // Keyboard desktop_act must auto-refocus Notes and succeed!
+    // 2a. Background mode (default): delivers directly to bound Notes PID without stealing focus!
+    let kbd_bg = call_desktop_tool(
+        &agent,
+        "chat-refocus",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "actions": [
+                { "type": "hotkey", "spec": "cmd+a" },
+                { "type": "type_text", "text": "bg-formatted" }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !kbd_bg.is_error,
+        "expected background PID-targeted keyboard act to succeed without refocus: {kbd_bg:?}"
+    );
+    let kbd_bg_json: Value = serde_json::from_str(&kbd_bg.text).unwrap();
+    assert_eq!(kbd_bg_json["deliveryRoute"], "background_pid");
+    assert_eq!(
+        mock.frontmost_pid().unwrap(),
+        Some(HOST_PID),
+        "background mode must not steal focus away from frontmost app"
+    );
+    assert_eq!(mock.recorded_actions().len(), 3);
+
+    // 2b. Explicit foreground mode: auto-refocuses Notes and succeeds!
     let kbd_ok = call_desktop_tool(
         &agent,
         "chat-refocus",
         "desktop_act",
         json!({
+            "focusMode": "foreground",
             "screenshotAfter": false,
             "actions": [
                 { "type": "hotkey", "spec": "cmd+a" },
@@ -5872,16 +5937,16 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
     .unwrap();
     assert!(
         !kbd_ok.is_error,
-        "expected auto-refocus to succeed: {kbd_ok:?}"
+        "expected foreground auto-refocus to succeed: {kbd_ok:?}"
     );
     assert_eq!(
         mock.frontmost_pid().unwrap(),
         Some(NOTES_PID),
-        "auto-refocus must bring Notes frontmost"
+        "foreground auto-refocus must bring Notes frontmost"
     );
-    assert_eq!(mock.recorded_actions().len(), 3);
+    assert_eq!(mock.recorded_actions().len(), 5);
 
-    // 3. Fail-closed if refocus attempt cannot move focus off Cypher (`focus_fails = true`).
+    // 3. Fail-closed in foreground mode if refocus attempt cannot move focus off Cypher (`focus_fails = true`).
     focus_self(&mock, true);
     mock.set_focus_fails(true);
     let refocus_failed = call_desktop_tool(
@@ -5889,6 +5954,7 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
         "chat-refocus",
         "desktop_act",
         json!({
+            "focusMode": "foreground",
             "screenshotAfter": false,
             "actions": [{ "type": "hotkey", "spec": "cmd+b" }]
         }),
@@ -5897,9 +5963,9 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
     .unwrap();
     assert!(
         refocus_failed.is_error && refocus_failed.text.contains("current Cypher process"),
-        "failed refocus must fail closed with SelfBlocked: {refocus_failed:?}"
+        "failed foreground refocus must fail closed with SelfBlocked: {refocus_failed:?}"
     );
-    assert_eq!(mock.recorded_actions().len(), 3);
+    assert_eq!(mock.recorded_actions().len(), 5);
     mock.set_focus_fails(false);
 
     // 4. Fail-closed if the previously approved target window closed (no longer on screen).
@@ -5919,7 +5985,7 @@ async fn keyboard_desktop_act_auto_refocuses_approved_target_when_cypher_frontmo
         target_gone.is_error && target_gone.text.contains("current Cypher process"),
         "closed target window must fail closed with SelfBlocked: {target_gone:?}"
     );
-    assert_eq!(mock.recorded_actions().len(), 3);
+    assert_eq!(mock.recorded_actions().len(), 5);
 
     approver.abort();
     core.shutdown().await;
@@ -7225,6 +7291,16 @@ async fn desktop_act_ax_menu_aliases_security_auto_refocus_and_read_only_blockin
     assert!(!res.is_error, "ax_menu batch should succeed: {res:?}");
     let body: Value = serde_json::from_str(&res.text).unwrap();
     assert!(body["timing"]["axMs"].is_u64());
+    assert_eq!(body["deliveryRoute"], "background_ax");
+    let targets = mock.recorded_action_targets();
+    assert_eq!(targets.len(), 3);
+    for t in &targets {
+        assert_eq!(
+            t.as_ref().map(|x| x.pid),
+            Some(SAFARI_PID),
+            "background ax_menu must pass explicit bound target PID"
+        );
+    }
     let recorded = mock.recorded_actions();
     assert_eq!(
         recorded,
@@ -7241,7 +7317,8 @@ async fn desktop_act_ax_menu_aliases_security_auto_refocus_and_read_only_blockin
         ]
     );
 
-    // If a blocked sensitive app (1Password) is frontmost, ax_menu MUST be hard-blocked!
+    // In foreground mode (or unbound), if a blocked sensitive app (1Password) is frontmost,
+    // ax_menu MUST be hard-blocked!
     for w in &mut windows {
         w.is_focused = w.window_id == WIN_ONEPASS;
     }
@@ -7251,6 +7328,7 @@ async fn desktop_act_ax_menu_aliases_security_auto_refocus_and_read_only_blockin
         "chat-menu",
         "desktop_act",
         json!({
+            "focusMode": "foreground",
             "screenshotAfter": false,
             "action": { "type": "ax_menu", "path": ["Edit", "Copy"] }
         }),
@@ -7510,5 +7588,320 @@ async fn session_wide_allow_all_non_sensitive_apps_skips_reprompt_while_enforcin
     assert!(ro_focus.is_error && ro_focus.text.contains("read-only"));
 
     ro_approver.abort();
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn v2_occluded_background_control_routing_preflight_smart_settle_and_security() {
+    const DECOY_PID: u32 = 6_100;
+    const WIN_DECOY: u32 = 610;
+    const CHROME_PID: u32 = 6_200;
+    const WIN_CHROME: u32 = 620;
+
+    // Decoy sits directly IN FRONT of and fully occludes Notes (identical screen rect)!
+    let occluded_rect = Rect::new(100.0, 100.0, 700.0, 500.0);
+    let decoy_win = WindowInfo {
+        window_id: WIN_DECOY,
+        pid: DECOY_PID,
+        app_name: "DecoyFront".into(),
+        bundle_id: Some("com.example.DecoyFront".into()),
+        title: "Decoy Front Window".into(),
+        bounds: occluded_rect,
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: true,
+        layer: 0,
+    };
+    let bg_notes = WindowInfo {
+        window_id: WIN_NOTES,
+        pid: NOTES_PID,
+        app_name: "Notes".into(),
+        bundle_id: Some("com.apple.Notes".into()),
+        title: "Background Notes".into(),
+        bounds: occluded_rect,
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    };
+    let bg_chrome = WindowInfo {
+        window_id: WIN_CHROME,
+        pid: CHROME_PID,
+        app_name: "Google Chrome".into(),
+        bundle_id: Some("com.google.Chrome".into()),
+        title: "Background Chrome".into(),
+        bounds: occluded_rect,
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    };
+    let self_win = WindowInfo {
+        window_id: WIN_SELF,
+        pid: HOST_PID,
+        app_name: "Cypher".into(),
+        bundle_id: Some("ai.mvp-lab.cypher".into()),
+        title: "Cypher".into(),
+        bounds: Rect::new(900.0, 100.0, 400.0, 400.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    };
+    let onepass_win = WindowInfo {
+        window_id: WIN_ONEPASS,
+        pid: ONEPASS_PID,
+        app_name: "1Password".into(),
+        bundle_id: Some("com.1password.1password".into()),
+        title: "1Password".into(),
+        bounds: Rect::new(900.0, 520.0, 300.0, 200.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: false,
+        layer: 0,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Arc::new(
+        MockDesktopBackend::new()
+            .with_windows(vec![
+                decoy_win.clone(),
+                bg_notes.clone(),
+                bg_chrome.clone(),
+                self_win,
+                onepass_win,
+            ])
+            .with_ui_tree(
+                WIN_NOTES,
+                UiNode::new("AXWindow")
+                    .with_title("Background Notes")
+                    .with_children(vec![
+                        UiNode::new("AXButton")
+                            .with_title("Submit")
+                            .with_actions(["AXPress"]),
+                    ]),
+            ),
+    );
+    mock.register_installed_app(MockInstalledApp::new(
+        "Notes",
+        Some("com.apple.Notes".into()),
+        NOTES_PID,
+    ));
+    mock.register_installed_app(MockInstalledApp::new(
+        "Google Chrome",
+        Some("com.google.Chrome".into()),
+        CHROME_PID,
+    ));
+
+    let (harness, senders) = multi_chat_feed_harness(&["chat-v2-bg"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-v2-bg",
+        "V2 Background",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-v2-bg",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-v2-bg"],
+    )
+    .await;
+    let approver =
+        spawn_auto_approver(Arc::clone(&core), "chat-v2-bg", COMPUTER_USE_APPROVE_OPTION);
+
+    // 1. open_app defaults to activate=false (background attach) and observes occluded Notes
+    //    while keeping DecoyFront as the frontmost window.
+    let open = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_windows",
+        json!({ "action": "open_app", "appName": "Notes", "observe": true }),
+    )
+    .await
+    .unwrap();
+    assert!(!open.is_error, "{open:?}");
+    let open_json: Value = serde_json::from_str(&open.text).unwrap();
+    assert_eq!(open_json["activated"], false);
+    assert_eq!(open_json["window"]["windowId"], WIN_NOTES);
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(DECOY_PID));
+    assert_eq!(mock.recorded_open_app_activates(), vec![false]);
+
+    // 2. desktop_inspect_ui without windowId inspects the bound background window (Notes),
+    //    NOT the frontmost DecoyFront window!
+    let inspect = call_desktop_tool(&agent, "chat-v2-bg", "desktop_inspect_ui", json!({}))
+        .await
+        .unwrap();
+    assert!(!inspect.is_error, "{inspect:?}");
+    let inspect_json: Value = serde_json::from_str(&inspect.text).unwrap();
+    assert_eq!(inspect_json["windowId"], WIN_NOTES);
+    assert!(inspect_json["outline"].as_str().unwrap().contains("Submit"));
+
+    // 3. Background click + type_text inside occluded Notes bounds passes preflight WITHOUT
+    //    getting blocked/warned by DecoyFront, delivers via `background_pid`, uses bounded
+    //    `background_settled` Smart Settle (even when caller passed maxSettleMs=3500!),
+    //    and keeps DecoyFront frontmost!
+    let act_start = std::time::Instant::now();
+    let bg_act = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "maxSettleMs": 3500,
+            "actions": [
+                { "type": "click", "x": 300.0, "y": 250.0 },
+                { "type": "type_text", "text": "Hello background" }
+            ]
+        }),
+    )
+    .await
+    .unwrap();
+    let bg_elapsed = act_start.elapsed();
+    assert!(!bg_act.is_error, "{bg_act:?}");
+    let bg_json: Value = serde_json::from_str(&bg_act.text).unwrap();
+    assert_eq!(bg_json["deliveryRoute"], "background_pid");
+    assert!(
+        bg_json.get("clickWarning").is_none(),
+        "PID-targeted background click inside bound window must not emit clickWarning: {bg_json}"
+    );
+    assert_eq!(bg_json["timing"]["settleMode"], "background_settled");
+    assert!(
+        bg_elapsed < Duration::from_millis(1200),
+        "background settle must stay bounded instead of stalling for maxSettleMs=3500 (took {bg_elapsed:?})"
+    );
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(DECOY_PID));
+
+    // Verify both actions targeted Notes PID in background mode.
+    let targets = mock.recorded_action_targets();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].as_ref().map(|t| t.pid), Some(NOTES_PID));
+    assert_eq!(targets[1].as_ref().map(|t| t.pid), Some(NOTES_PID));
+
+    // 4. Background ax_menu targets bound Notes PID (`background_ax`) without stealing focus.
+    let bg_menu = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "ax_menu", "path": ["Actions", "Mark Verified"] }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!bg_menu.is_error, "{bg_menu:?}");
+    let bg_menu_json: Value = serde_json::from_str(&bg_menu.text).unwrap();
+    assert_eq!(bg_menu_json["deliveryRoute"], "background_ax");
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(DECOY_PID));
+    assert_eq!(
+        mock.recorded_action_targets()
+            .last()
+            .unwrap()
+            .as_ref()
+            .map(|t| t.pid),
+        Some(NOTES_PID)
+    );
+
+    // 5. Clicking OUTSIDE bound Notes frame onto Cypher / 1Password still enforces hard blocks!
+    let self_click = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "action": { "type": "click", "x": 1000.0, "y": 200.0 }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        self_click.is_error && self_click.text.contains("current Cypher process"),
+        "off-window click onto Cypher must still be SelfBlocked: {self_click:?}"
+    );
+    let op_click = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "action": { "type": "click", "x": 1000.0, "y": 600.0 }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        op_click.is_error && op_click.text.contains("1password"),
+        "off-window click onto 1Password must still be AppBlocked: {op_click:?}"
+    );
+
+    // 6. Switching to a Chromium-family background window releases prior bg focus and
+    //    reports `guarded_foreground_fallback` on coordinate click.
+    let open_chrome = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_windows",
+        json!({ "action": "open_app", "bundleId": "com.google.Chrome" }),
+    )
+    .await
+    .unwrap();
+    assert!(!open_chrome.is_error, "{open_chrome:?}");
+    assert!(
+        mock.bg_focus_release_count() >= 1,
+        "switching target window should release prior background synthetic focus"
+    );
+
+    let chrome_click = call_desktop_tool(
+        &agent,
+        "chat-v2-bg",
+        "desktop_act",
+        json!({
+            "coordinateSpace": "screen",
+            "screenshotAfter": false,
+            "action": { "type": "click", "x": 300.0, "y": 250.0 }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!chrome_click.is_error, "{chrome_click:?}");
+    let chrome_json: Value = serde_json::from_str(&chrome_click.text).unwrap();
+    assert_eq!(chrome_json["deliveryRoute"], "guarded_foreground_fallback");
+
+    // 7. Releasing desktop lock invokes `release_background_focus`.
+    let releases_before = mock.bg_focus_release_count();
+    client
+        .stop_desktop_control(Some("chat-v2-bg"))
+        .await
+        .unwrap();
+    assert!(
+        mock.bg_focus_release_count() > releases_before,
+        "lock teardown must call release_background_focus"
+    );
+
+    approver.abort();
     core.shutdown().await;
 }

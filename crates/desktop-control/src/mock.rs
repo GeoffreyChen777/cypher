@@ -15,8 +15,9 @@ use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 use crate::types::{
-    AppTargetQuery, BlockedReason, FrameSignature, HitTestResult, HudState, OpenAppOutcome,
-    OverlayEffect, Point, Rect, ResolvedAppInfo, SystemSettingsPane, TccStatus, WindowInfo,
+    AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FocusMode, FrameSignature,
+    HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, Rect, ResolvedAppInfo,
+    SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 /// Minimal valid 1x1 PNG bytes used as default mock screenshot payload.
@@ -119,6 +120,9 @@ struct MockState {
     pending_delayed_windows: Vec<PendingDelayedWindow>,
     self_app_identity: HashMap<u32, ResolvedAppInfo>,
     recorded_open_apps: Vec<AppTargetQuery>,
+    recorded_open_app_activates: Vec<bool>,
+    recorded_action_targets: Vec<Option<DesktopTarget>>,
+    bg_focus_release_count: usize,
     ui_trees: HashMap<u32, UiNode>,
     ref_table: UiRefTable,
     next_generation: u64,
@@ -160,6 +164,9 @@ impl Default for MockState {
             pending_delayed_windows: Vec::new(),
             self_app_identity: HashMap::new(),
             recorded_open_apps: Vec::new(),
+            recorded_open_app_activates: Vec::new(),
+            recorded_action_targets: Vec::new(),
+            bg_focus_release_count: 0,
             ui_trees: HashMap::new(),
             ref_table: UiRefTable::new(),
             next_generation: 1,
@@ -396,6 +403,18 @@ impl MockDesktopBackend {
         self.lock().recorded_open_apps.clone()
     }
 
+    pub fn recorded_open_app_activates(&self) -> Vec<bool> {
+        self.lock().recorded_open_app_activates.clone()
+    }
+
+    pub fn recorded_action_targets(&self) -> Vec<Option<DesktopTarget>> {
+        self.lock().recorded_action_targets.clone()
+    }
+
+    pub fn bg_focus_release_count(&self) -> usize {
+        self.lock().bg_focus_release_count
+    }
+
     pub fn ref_generation(&self) -> u64 {
         self.lock().ref_table.generation()
     }
@@ -429,13 +448,16 @@ impl DesktopBackend for MockDesktopBackend {
                 }
             }
             guard.pending_delayed_windows = still_pending;
-            for mut win in ready {
-                for other in &mut guard.windows {
-                    other.is_focused = false;
-                }
-                win.is_focused = true;
+            for win in ready {
                 guard.windows.retain(|w| w.window_id != win.window_id);
-                guard.windows.insert(0, win);
+                if win.is_focused {
+                    for other in &mut guard.windows {
+                        other.is_focused = false;
+                    }
+                    guard.windows.insert(0, win);
+                } else {
+                    guard.windows.push(win);
+                }
             }
         }
         let windows = guard.windows.clone();
@@ -661,6 +683,16 @@ impl DesktopBackend for MockDesktopBackend {
         policy: &AccessPolicy,
         cancel: &CancellationToken,
     ) -> DesktopResult<ActionOutcome> {
+        self.perform_action_targeted(action, None, policy, cancel)
+    }
+
+    fn perform_action_targeted(
+        &self,
+        action: &DesktopAction,
+        target: Option<&DesktopTarget>,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<ActionOutcome> {
         validate_action(action)?;
         if cancel.is_cancelled() {
             return Err(DesktopError::Aborted {
@@ -685,9 +717,23 @@ impl DesktopBackend for MockDesktopBackend {
             guard.action_hook.clone()
         };
 
+        let bg_target = target
+            .filter(|t| t.pid > 0 && t.window_id > 0 && t.focus_mode == FocusMode::Background);
         let mut hit_test = None;
         let mut end_hit_test = None;
         let mut overlay_effect: Option<OverlayEffect> = None;
+        let mut delivery_route = None;
+
+        let make_bg_hit = |pt: Point, t: &DesktopTarget| HitTestResult {
+            point: pt,
+            window_id: Some(t.window_id),
+            pid: Some(t.pid),
+            bundle_id: t.bundle_id.clone(),
+            app_name: t.app_name.clone(),
+            window_title: None,
+            allowed: true,
+            blocked_reason: None,
+        };
 
         match action {
             DesktopAction::AxPress { ref_id } | DesktopAction::AxSetValue { ref_id, .. } => {
@@ -699,22 +745,43 @@ impl DesktopBackend for MockDesktopBackend {
                 {
                     overlay_effect = Some(OverlayEffect::HighlightRect { bounds });
                 }
+                delivery_route = Some(DeliveryRoute::BackgroundAx);
             }
             DesktopAction::Click { x, y, clicks, .. } => {
-                let hit = self.hit_test(*x, *y, policy)?;
-                enforce_hit_allowed(&hit)?;
-                hit_test = Some(hit);
-                overlay_effect = Some(OverlayEffect::Click {
-                    x: *x,
-                    y: *y,
-                    clicks: *clicks,
-                });
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
+                    delivery_route = Some(
+                        if crate::policy::is_chromium_family_bundle_id(t.bundle_id.as_deref()) {
+                            DeliveryRoute::GuardedForegroundFallback
+                        } else {
+                            DeliveryRoute::BackgroundPid
+                        },
+                    );
+                } else {
+                    let hit = self.hit_test(*x, *y, policy)?;
+                    enforce_hit_allowed(&hit)?;
+                    hit_test = Some(hit);
+                    overlay_effect = Some(OverlayEffect::Click {
+                        x: *x,
+                        y: *y,
+                        clicks: *clicks,
+                    });
+                    delivery_route = Some(DeliveryRoute::Foreground);
+                }
             }
             DesktopAction::MoveMouse { x, y } => {
-                let hit = self.hit_test(*x, *y, policy)?;
-                enforce_hit_allowed(&hit)?;
-                hit_test = Some(hit);
-                overlay_effect = Some(OverlayEffect::CursorMove { x: *x, y: *y });
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let hit = self.hit_test(*x, *y, policy)?;
+                    enforce_hit_allowed(&hit)?;
+                    hit_test = Some(hit);
+                    overlay_effect = Some(OverlayEffect::CursorMove { x: *x, y: *y });
+                    delivery_route = Some(DeliveryRoute::Foreground);
+                }
             }
             DesktopAction::Scroll {
                 x,
@@ -722,15 +789,22 @@ impl DesktopBackend for MockDesktopBackend {
                 delta_x,
                 delta_y,
             } => {
-                let hit = self.hit_test(*x, *y, policy)?;
-                enforce_hit_allowed(&hit)?;
-                hit_test = Some(hit);
-                overlay_effect = Some(OverlayEffect::Scroll {
-                    x: *x,
-                    y: *y,
-                    delta_x: *delta_x,
-                    delta_y: *delta_y,
-                });
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let hit = self.hit_test(*x, *y, policy)?;
+                    enforce_hit_allowed(&hit)?;
+                    hit_test = Some(hit);
+                    overlay_effect = Some(OverlayEffect::Scroll {
+                        x: *x,
+                        y: *y,
+                        delta_x: *delta_x,
+                        delta_y: *delta_y,
+                    });
+                    delivery_route = Some(DeliveryRoute::Foreground);
+                }
             }
             DesktopAction::Drag {
                 from_x,
@@ -740,26 +814,50 @@ impl DesktopBackend for MockDesktopBackend {
                 duration_ms,
                 ..
             } => {
-                let start_hit = self.hit_test(*from_x, *from_y, policy)?;
-                enforce_hit_allowed(&start_hit)?;
-                let end_hit = self.hit_test(*to_x, *to_y, policy)?;
-                enforce_hit_allowed(&end_hit)?;
-                hit_test = Some(start_hit);
-                end_hit_test = Some(end_hit);
-                overlay_effect = Some(OverlayEffect::Drag {
-                    from_x: *from_x,
-                    from_y: *from_y,
-                    to_x: *to_x,
-                    to_y: *to_y,
-                    duration_ms: *duration_ms,
-                });
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    hit_test = Some(make_bg_hit(Point::new(*from_x, *from_y), t));
+                    end_hit_test = Some(make_bg_hit(Point::new(*to_x, *to_y), t));
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let start_hit = self.hit_test(*from_x, *from_y, policy)?;
+                    enforce_hit_allowed(&start_hit)?;
+                    let end_hit = self.hit_test(*to_x, *to_y, policy)?;
+                    enforce_hit_allowed(&end_hit)?;
+                    hit_test = Some(start_hit);
+                    end_hit_test = Some(end_hit);
+                    overlay_effect = Some(OverlayEffect::Drag {
+                        from_x: *from_x,
+                        from_y: *from_y,
+                        to_x: *to_x,
+                        to_y: *to_y,
+                        duration_ms: *duration_ms,
+                    });
+                    delivery_route = Some(DeliveryRoute::Foreground);
+                }
             }
-            DesktopAction::AxMenu { .. }
-            | DesktopAction::TypeText { .. }
-            | DesktopAction::Hotkey { .. } => {
-                let guard = self.lock();
-                if let Some(frontmost) = guard.windows.iter().find(|w| w.is_focused) {
-                    policy.check_window(frontmost)?;
+            DesktopAction::AxMenu { .. } => {
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    delivery_route = Some(DeliveryRoute::BackgroundAx);
+                } else {
+                    let guard = self.lock();
+                    if let Some(frontmost) = guard.windows.iter().find(|w| w.is_focused) {
+                        policy.check_window(frontmost)?;
+                    }
+                    delivery_route = Some(DeliveryRoute::Foreground);
+                }
+            }
+            DesktopAction::TypeText { .. } | DesktopAction::Hotkey { .. } => {
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let guard = self.lock();
+                    if let Some(frontmost) = guard.windows.iter().find(|w| w.is_focused) {
+                        policy.check_window(frontmost)?;
+                    }
+                    delivery_route = Some(DeliveryRoute::Foreground);
                 }
             }
             DesktopAction::Wait { duration_ms } => {
@@ -774,13 +872,14 @@ impl DesktopBackend for MockDesktopBackend {
             }
         }
 
-        if let Some(effect) = overlay_effect {
+        {
             let mut guard = self.lock();
-            guard.overlay_visible = true;
-            guard.overlay_history.push(Some(effect));
+            if let Some(effect) = overlay_effect {
+                guard.overlay_visible = true;
+                guard.overlay_history.push(Some(effect));
+            }
             guard.recorded_actions.push(action.clone());
-        } else {
-            self.lock().recorded_actions.push(action.clone());
+            guard.recorded_action_targets.push(target.cloned());
         }
         if let Some(hook) = hook {
             hook(action);
@@ -791,6 +890,29 @@ impl DesktopBackend for MockDesktopBackend {
             action_kind: action.kind_name().to_string(),
             hit_test,
             end_hit_test,
+            delivery_route,
+        })
+    }
+
+    fn release_background_focus(&self) -> DesktopResult<()> {
+        self.lock().bg_focus_release_count += 1;
+        Ok(())
+    }
+
+    fn spi_capabilities(&self) -> DesktopResult<SpiCapabilities> {
+        Ok(SpiCapabilities {
+            core_graphics_window_location: true,
+            core_graphics_connection: true,
+            core_graphics_window_ordering: true,
+            core_graphics_window_bounds: true,
+            hi_services_copy_hierarchy: true,
+            hi_services_copy_hierarchy_keys: true,
+            hi_services_get_window: true,
+            hi_services_get_actual_pid: true,
+            hi_services_desires_attention: true,
+            hi_services_get_process_for_pid: true,
+            sky_light_update_control: true,
+            sky_light_hw_capture_window_list_in_rect: true,
         })
     }
 
@@ -946,9 +1068,10 @@ impl DesktopBackend for MockDesktopBackend {
         })
     }
 
-    fn open_app(
+    fn open_app_with_options(
         &self,
         query: &AppTargetQuery,
+        activate: bool,
         policy: &AccessPolicy,
     ) -> DesktopResult<OpenAppOutcome> {
         let q = query.normalized();
@@ -974,8 +1097,9 @@ impl DesktopBackend for MockDesktopBackend {
         )?;
 
         guard.recorded_open_apps.push(q.clone());
+        guard.recorded_open_app_activates.push(activate);
 
-        // Already running: activate frontmost matching window.
+        // Already running: activate only if explicitly requested; otherwise attach in background.
         if resolved.is_running {
             let mut focused_pid = resolved.pid;
             if let Some(pos) = guard.windows.iter().position(|w| {
@@ -987,20 +1111,22 @@ impl DesktopBackend for MockDesktopBackend {
                     })
                     || w.app_name.eq_ignore_ascii_case(&resolved.app_name)
             }) {
-                let mut win = guard.windows.remove(pos);
-                for other in &mut guard.windows {
-                    other.is_focused = false;
+                focused_pid = Some(guard.windows[pos].pid);
+                if activate {
+                    let mut win = guard.windows.remove(pos);
+                    for other in &mut guard.windows {
+                        other.is_focused = false;
+                    }
+                    win.is_focused = true;
+                    guard.windows.insert(0, win);
                 }
-                win.is_focused = true;
-                focused_pid = Some(win.pid);
-                guard.windows.insert(0, win);
             }
             return Ok(OpenAppOutcome {
                 app_name: resolved.app_name,
                 bundle_id: resolved.bundle_id,
                 pid: focused_pid,
                 launched: false,
-                activated: true,
+                activated: activate,
             });
         }
 
@@ -1018,13 +1144,20 @@ impl DesktopBackend for MockDesktopBackend {
 
         if let Some(mut win) = installed.launch_window {
             if installed.window_appear_delay_polls == 0 {
-                for other in &mut guard.windows {
-                    other.is_focused = false;
+                if activate {
+                    for other in &mut guard.windows {
+                        other.is_focused = false;
+                    }
+                    win.is_focused = true;
+                    guard.windows.retain(|w| w.window_id != win.window_id);
+                    guard.windows.insert(0, win);
+                } else {
+                    win.is_focused = false;
+                    guard.windows.retain(|w| w.window_id != win.window_id);
+                    guard.windows.push(win);
                 }
-                win.is_focused = true;
-                guard.windows.retain(|w| w.window_id != win.window_id);
-                guard.windows.insert(0, win);
             } else {
+                win.is_focused = activate;
                 guard.pending_delayed_windows.push(PendingDelayedWindow {
                     remaining_polls: installed.window_appear_delay_polls,
                     window: win,
@@ -1037,7 +1170,7 @@ impl DesktopBackend for MockDesktopBackend {
             bundle_id: installed.bundle_id,
             pid: Some(installed.launch_pid),
             launched: true,
-            activated: true,
+            activated: activate,
         })
     }
 }

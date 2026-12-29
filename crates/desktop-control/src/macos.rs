@@ -20,9 +20,9 @@ use crate::screenshot::{
     ImageFormat, ScreenshotCoordinateSpace, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget,
 };
 use crate::types::{
-    AppTargetQuery, BlockedReason, FRAME_SIGNATURE_LEN, FrameSignature, HitTestResult, HudState,
-    OpenAppOutcome, OverlayEffect, Point, ResolvedAppInfo, SystemSettingsPane, TccStatus,
-    WindowInfo,
+    AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FRAME_SIGNATURE_LEN, FocusMode,
+    FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, ResolvedAppInfo,
+    SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 const CYPHER_DC_OK: i32 = 0;
@@ -35,6 +35,34 @@ const CYPHER_DC_ERR_NOT_FOUND: i32 = 6;
 const CYPHER_DC_ERR_INVALID_ARGUMENT: i32 = 7;
 const CYPHER_DC_ERR_STALE_REF: i32 = 8;
 const CYPHER_DC_ERR_ABORTED: i32 = 9;
+
+const CYPHER_DC_ROUTE_BACKGROUND_AX: i32 = 0;
+const CYPHER_DC_ROUTE_BACKGROUND_PID: i32 = 1;
+const CYPHER_DC_ROUTE_GUARDED_FOREGROUND_FALLBACK: i32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CypherDcTargetWindow {
+    pid: u32,
+    window_id: u32,
+    origin_x: c_double,
+    origin_y: c_double,
+    width: c_double,
+    height: c_double,
+}
+
+impl From<&DesktopTarget> for CypherDcTargetWindow {
+    fn from(target: &DesktopTarget) -> Self {
+        Self {
+            pid: target.pid,
+            window_id: target.window_id,
+            origin_x: target.origin_x,
+            origin_y: target.origin_y,
+            width: target.width,
+            height: target.height,
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Default)]
@@ -68,6 +96,12 @@ unsafe extern "C" {
         screen_recording: *mut bool,
         macos_supported: *mut bool,
     );
+    fn cypher_dc_spi_capabilities(json_out: *mut *mut c_char, err_out: *mut *mut c_char) -> i32;
+    fn cypher_dc_current_cursor_position(x_out: *mut c_double, y_out: *mut c_double) -> bool;
+    fn cypher_dc_count_modifying_keyboard_taps(
+        count_out: *mut u32,
+        err_out: *mut *mut c_char,
+    ) -> i32;
     fn cypher_dc_open_system_settings(pane: i32, err_out: *mut *mut c_char) -> i32;
 
     fn cypher_dc_list_windows(
@@ -192,6 +226,102 @@ unsafe extern "C" {
     fn cypher_dc_press_hotkey(key_code: u16, modifier_flags: u64, err_out: *mut *mut c_char)
     -> i32;
 
+    #[cfg(test)]
+    fn cypher_dc_enforce_bg_focus(
+        target_pid: u32,
+        window_id: u32,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_release_bg_focus();
+
+    fn cypher_dc_mouse_click_bg(
+        target: *const CypherDcTargetWindow,
+        x: c_double,
+        y: c_double,
+        button: c_int,
+        clicks: u32,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        cancel_check: CypherDcCancelCheck,
+        cancel_ctx: *mut c_void,
+        route_out: *mut i32,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_mouse_move_bg(
+        target: *const CypherDcTargetWindow,
+        x: c_double,
+        y: c_double,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_mouse_drag_bg(
+        target: *const CypherDcTargetWindow,
+        from_x: c_double,
+        from_y: c_double,
+        to_x: c_double,
+        to_y: c_double,
+        button: c_int,
+        duration_ms: u64,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        cancel_check: CypherDcCancelCheck,
+        cancel_ctx: *mut c_void,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_mouse_scroll_bg(
+        target: *const CypherDcTargetWindow,
+        x: c_double,
+        y: c_double,
+        delta_x: i32,
+        delta_y: i32,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_type_utf16_chunk_bg(
+        target: *const CypherDcTargetWindow,
+        units: *const u16,
+        len: usize,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_paste_text_stealth_bg(
+        target: *const CypherDcTargetWindow,
+        text_utf8: *const c_char,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        cancel_check: CypherDcCancelCheck,
+        cancel_ctx: *mut c_void,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
+    fn cypher_dc_press_hotkey_bg(
+        target: *const CypherDcTargetWindow,
+        key_code: u16,
+        modifier_flags: u64,
+        exclude_pid: u32,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
+        err_out: *mut *mut c_char,
+    ) -> i32;
+
     fn cypher_dc_esc_monitor_start(
         callback: CypherDcEscCallback,
         ctx: *mut c_void,
@@ -241,6 +371,7 @@ unsafe extern "C" {
     fn cypher_dc_open_app(
         app_name: *const c_char,
         bundle_id: *const c_char,
+        activate: bool,
         exclude_pid: u32,
         blocked_bundle_ids: *const *const c_char,
         blocked_len: usize,
@@ -573,6 +704,16 @@ impl DesktopBackend for NativeDesktopBackend {
         policy: &AccessPolicy,
         cancel: &CancellationToken,
     ) -> DesktopResult<ActionOutcome> {
+        self.perform_action_targeted(action, None, policy, cancel)
+    }
+
+    fn perform_action_targeted(
+        &self,
+        action: &DesktopAction,
+        target: Option<&DesktopTarget>,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<ActionOutcome> {
         validate_action(action)?;
         if cancel.is_cancelled() {
             return Err(DesktopError::Aborted {
@@ -583,8 +724,13 @@ impl DesktopBackend for NativeDesktopBackend {
             });
         }
 
+        let bg_target = target
+            .filter(|t| t.pid > 0 && t.window_id > 0 && t.focus_mode == FocusMode::Background);
+        let frontmost = self.frontmost_pid().ok().flatten();
         let mut hit_test = None;
         let mut end_hit_test = None;
+        let mut delivery_route = None;
+
         match action {
             DesktopAction::AxPress { ref_id } => {
                 let entry = {
@@ -596,7 +742,8 @@ impl DesktopBackend for NativeDesktopBackend {
                     ref_id: ref_id.clone(),
                     detail: "AX ref has no native element handle".to_string(),
                 })?;
-                if let Some(bounds) = entry.bounds
+                if frontmost == Some(entry.pid)
+                    && let Some(bounds) = entry.bounds
                     && bounds.is_valid()
                 {
                     unsafe {
@@ -611,6 +758,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe { cypher_dc_ax_press(entry.generation, token, &mut err_ptr) };
                 map_status(status, err_ptr, Some(ref_id))?;
+                delivery_route = Some(DeliveryRoute::BackgroundAx);
             }
             DesktopAction::AxSetValue { ref_id, value } => {
                 let entry = {
@@ -626,7 +774,8 @@ impl DesktopBackend for NativeDesktopBackend {
                     CString::new(value.as_str()).map_err(|_| DesktopError::InvalidArgument {
                         detail: "AX value must not contain NUL bytes".to_string(),
                     })?;
-                if let Some(bounds) = entry.bounds
+                if frontmost == Some(entry.pid)
+                    && let Some(bounds) = entry.bounds
                     && bounds.is_valid()
                 {
                     unsafe {
@@ -643,9 +792,16 @@ impl DesktopBackend for NativeDesktopBackend {
                     cypher_dc_ax_set_value(entry.generation, token, c_val.as_ptr(), &mut err_ptr)
                 };
                 map_status(status, err_ptr, Some(ref_id))?;
+                delivery_route = Some(DeliveryRoute::BackgroundAx);
             }
             DesktopAction::AxMenu { path } => {
-                check_frontmost_allowed(policy)?;
+                let target_pid = if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    t.pid
+                } else {
+                    check_frontmost_allowed(policy)?;
+                    0
+                };
                 let mut owned_path = Vec::with_capacity(path.len());
                 for comp in path {
                     let c =
@@ -659,7 +815,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe {
                     cypher_dc_ax_menu(
-                        0,
+                        target_pid,
                         path_ptrs.as_ptr(),
                         path_ptrs.len(),
                         policy.exclude_pid(),
@@ -669,6 +825,11 @@ impl DesktopBackend for NativeDesktopBackend {
                     )
                 };
                 map_status(status, err_ptr, None)?;
+                delivery_route = Some(if target_pid != 0 {
+                    DeliveryRoute::BackgroundAx
+                } else {
+                    DeliveryRoute::Foreground
+                });
             }
             DesktopAction::Click {
                 x,
@@ -676,35 +837,94 @@ impl DesktopBackend for NativeDesktopBackend {
                 button,
                 clicks,
             } => {
-                let hit = self.hit_test(*x, *y, policy)?;
-                enforce_hit_allowed(&hit)?;
-                let animated = unsafe { cypher_dc_overlay_move(*x, *y, 90) };
-                if animated && cancel.wait_timeout(Duration::from_millis(85)) {
-                    return Err(DesktopError::Aborted {
-                        completed_actions: 0,
-                        reason: cancel
-                            .reason()
-                            .unwrap_or_else(|| "cancelled during cursor animation".to_string()),
-                    });
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    let c_target = CypherDcTargetWindow::from(t);
+                    let blocked = BlockedCList::from_policy(policy);
+                    let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
+                    let mut route_c: i32 = CYPHER_DC_ROUTE_BACKGROUND_PID;
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe {
+                        cypher_dc_mouse_click_bg(
+                            &c_target,
+                            *x,
+                            *y,
+                            button_to_c(*button),
+                            *clicks,
+                            policy.exclude_pid(),
+                            blocked.as_ptr(),
+                            blocked.len(),
+                            check_cancellation_token,
+                            cancel_ptr,
+                            &mut route_c,
+                            &mut err_ptr,
+                        )
+                    };
+                    map_status(status, err_ptr, None)?;
+                    if frontmost == Some(t.pid) {
+                        unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
+                    }
+                    hit_test = Some(target_hit_result(Point::new(*x, *y), t));
+                    delivery_route = Some(map_route(route_c));
+                } else {
+                    let hit = self.hit_test(*x, *y, policy)?;
+                    enforce_hit_allowed(&hit)?;
+                    let animated = unsafe { cypher_dc_overlay_move(*x, *y, 90) };
+                    if animated && cancel.wait_timeout(Duration::from_millis(85)) {
+                        return Err(DesktopError::Aborted {
+                            completed_actions: 0,
+                            reason: cancel
+                                .reason()
+                                .unwrap_or_else(|| "cancelled during cursor animation".to_string()),
+                        });
+                    }
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe {
+                        cypher_dc_mouse_click(*x, *y, button_to_c(*button), *clicks, &mut err_ptr)
+                    };
+                    map_status(status, err_ptr, None)?;
+                    unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
+                    hit_test = Some(hit);
+                    delivery_route = Some(DeliveryRoute::Foreground);
                 }
-                let mut err_ptr: *mut c_char = ptr::null_mut();
-                let status = unsafe {
-                    cypher_dc_mouse_click(*x, *y, button_to_c(*button), *clicks, &mut err_ptr)
-                };
-                map_status(status, err_ptr, None)?;
-                unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
-                hit_test = Some(hit);
             }
             DesktopAction::MoveMouse { x, y } => {
-                let hit = self.hit_test(*x, *y, policy)?;
-                enforce_hit_allowed(&hit)?;
-                unsafe {
-                    let _ = cypher_dc_overlay_move(*x, *y, 100);
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    let c_target = CypherDcTargetWindow::from(t);
+                    let blocked = BlockedCList::from_policy(policy);
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe {
+                        cypher_dc_mouse_move_bg(
+                            &c_target,
+                            *x,
+                            *y,
+                            policy.exclude_pid(),
+                            blocked.as_ptr(),
+                            blocked.len(),
+                            &mut err_ptr,
+                        )
+                    };
+                    map_status(status, err_ptr, None)?;
+                    if frontmost == Some(t.pid) {
+                        unsafe {
+                            let _ = cypher_dc_overlay_move(*x, *y, 100);
+                        }
+                    }
+                    hit_test = Some(target_hit_result(Point::new(*x, *y), t));
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let hit = self.hit_test(*x, *y, policy)?;
+                    enforce_hit_allowed(&hit)?;
+                    unsafe {
+                        let _ = cypher_dc_overlay_move(*x, *y, 100);
+                    }
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe { cypher_dc_mouse_move(*x, *y, &mut err_ptr) };
+                    map_status(status, err_ptr, None)?;
+                    hit_test = Some(hit);
+                    delivery_route = Some(DeliveryRoute::Foreground);
                 }
-                let mut err_ptr: *mut c_char = ptr::null_mut();
-                let status = unsafe { cypher_dc_mouse_move(*x, *y, &mut err_ptr) };
-                map_status(status, err_ptr, None)?;
-                hit_test = Some(hit);
             }
             DesktopAction::Drag {
                 from_x,
@@ -714,37 +934,67 @@ impl DesktopBackend for NativeDesktopBackend {
                 button,
                 duration_ms,
             } => {
-                let start_hit = self.hit_test(*from_x, *from_y, policy)?;
-                enforce_hit_allowed(&start_hit)?;
-                let end_hit = self.hit_test(*to_x, *to_y, policy)?;
-                enforce_hit_allowed(&end_hit)?;
-                let animated = unsafe { cypher_dc_overlay_move(*from_x, *from_y, 80) };
-                if animated && cancel.wait_timeout(Duration::from_millis(75)) {
-                    return Err(DesktopError::Aborted {
-                        completed_actions: 0,
-                        reason: cancel
-                            .reason()
-                            .unwrap_or_else(|| "cancelled during drag setup".to_string()),
-                    });
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    let c_target = CypherDcTargetWindow::from(t);
+                    let blocked = BlockedCList::from_policy(policy);
+                    let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe {
+                        cypher_dc_mouse_drag_bg(
+                            &c_target,
+                            *from_x,
+                            *from_y,
+                            *to_x,
+                            *to_y,
+                            button_to_c(*button),
+                            *duration_ms,
+                            policy.exclude_pid(),
+                            blocked.as_ptr(),
+                            blocked.len(),
+                            check_cancellation_token,
+                            cancel_ptr,
+                            &mut err_ptr,
+                        )
+                    };
+                    map_status(status, err_ptr, None)?;
+                    hit_test = Some(target_hit_result(Point::new(*from_x, *from_y), t));
+                    end_hit_test = Some(target_hit_result(Point::new(*to_x, *to_y), t));
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let start_hit = self.hit_test(*from_x, *from_y, policy)?;
+                    enforce_hit_allowed(&start_hit)?;
+                    let end_hit = self.hit_test(*to_x, *to_y, policy)?;
+                    enforce_hit_allowed(&end_hit)?;
+                    let animated = unsafe { cypher_dc_overlay_move(*from_x, *from_y, 80) };
+                    if animated && cancel.wait_timeout(Duration::from_millis(75)) {
+                        return Err(DesktopError::Aborted {
+                            completed_actions: 0,
+                            reason: cancel
+                                .reason()
+                                .unwrap_or_else(|| "cancelled during drag setup".to_string()),
+                        });
+                    }
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
+                    let status = unsafe {
+                        cypher_dc_mouse_drag(
+                            *from_x,
+                            *from_y,
+                            *to_x,
+                            *to_y,
+                            button_to_c(*button),
+                            *duration_ms,
+                            check_cancellation_token,
+                            cancel_ptr,
+                            &mut err_ptr,
+                        )
+                    };
+                    map_status(status, err_ptr, None)?;
+                    hit_test = Some(start_hit);
+                    end_hit_test = Some(end_hit);
+                    delivery_route = Some(DeliveryRoute::Foreground);
                 }
-                let mut err_ptr: *mut c_char = ptr::null_mut();
-                let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
-                let status = unsafe {
-                    cypher_dc_mouse_drag(
-                        *from_x,
-                        *from_y,
-                        *to_x,
-                        *to_y,
-                        button_to_c(*button),
-                        *duration_ms,
-                        check_cancellation_token,
-                        cancel_ptr,
-                        &mut err_ptr,
-                    )
-                };
-                map_status(status, err_ptr, None)?;
-                hit_test = Some(start_hit);
-                end_hit_test = Some(end_hit);
             }
             DesktopAction::Scroll {
                 x,
@@ -752,71 +1002,184 @@ impl DesktopBackend for NativeDesktopBackend {
                 delta_x,
                 delta_y,
             } => {
-                let hit = self.hit_test(*x, *y, policy)?;
-                enforce_hit_allowed(&hit)?;
-                unsafe { cypher_dc_overlay_scroll_pulse(*x, *y, *delta_x, *delta_y) };
-                let mut err_ptr: *mut c_char = ptr::null_mut();
-                let status =
-                    unsafe { cypher_dc_mouse_scroll(*x, *y, *delta_x, *delta_y, &mut err_ptr) };
-                map_status(status, err_ptr, None)?;
-                hit_test = Some(hit);
-            }
-            DesktopAction::TypeText { text, paste } => {
-                check_frontmost_allowed(policy)?;
-                let mut pasted = false;
-                if should_use_clipboard_paste(text, *paste)
-                    && let Ok(c_text) = CString::new(text.as_str())
-                {
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    let c_target = CypherDcTargetWindow::from(t);
+                    let blocked = BlockedCList::from_policy(policy);
                     let mut err_ptr: *mut c_char = ptr::null_mut();
-                    let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
                     let status = unsafe {
-                        cypher_dc_paste_text_stealth(
-                            c_text.as_ptr(),
-                            check_cancellation_token,
-                            cancel_ptr,
+                        cypher_dc_mouse_scroll_bg(
+                            &c_target,
+                            *x,
+                            *y,
+                            *delta_x,
+                            *delta_y,
+                            policy.exclude_pid(),
+                            blocked.as_ptr(),
+                            blocked.len(),
                             &mut err_ptr,
                         )
                     };
-                    match map_status(status, err_ptr, None) {
-                        Ok(()) => pasted = true,
-                        Err(err @ DesktopError::Aborted { .. })
-                        | Err(err @ DesktopError::PermissionDenied { .. }) => return Err(err),
-                        Err(_) => {
-                            // Fall back cleanly to chunked UTF-16 CGEvent typing if pasteboard fails.
-                        }
+                    map_status(status, err_ptr, None)?;
+                    if frontmost == Some(t.pid) {
+                        unsafe { cypher_dc_overlay_scroll_pulse(*x, *y, *delta_x, *delta_y) };
                     }
+                    hit_test = Some(target_hit_result(Point::new(*x, *y), t));
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    let hit = self.hit_test(*x, *y, policy)?;
+                    enforce_hit_allowed(&hit)?;
+                    unsafe { cypher_dc_overlay_scroll_pulse(*x, *y, *delta_x, *delta_y) };
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status =
+                        unsafe { cypher_dc_mouse_scroll(*x, *y, *delta_x, *delta_y, &mut err_ptr) };
+                    map_status(status, err_ptr, None)?;
+                    hit_test = Some(hit);
+                    delivery_route = Some(DeliveryRoute::Foreground);
                 }
-                if !pasted {
-                    let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
-                    for chunk in chunks {
-                        if cancel.is_cancelled() {
-                            return Err(DesktopError::Aborted {
-                                completed_actions: 0,
-                                reason: cancel
-                                    .reason()
-                                    .unwrap_or_else(|| "cancelled during text input".to_string()),
-                            });
-                        }
+            }
+            DesktopAction::TypeText { text, paste } => {
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    let c_target = CypherDcTargetWindow::from(t);
+                    let blocked = BlockedCList::from_policy(policy);
+                    let mut pasted = false;
+                    if should_use_clipboard_paste(text, *paste)
+                        && let Ok(c_text) = CString::new(text.as_str())
+                    {
                         let mut err_ptr: *mut c_char = ptr::null_mut();
+                        let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
                         let status = unsafe {
-                            cypher_dc_type_utf16_chunk(chunk.as_ptr(), chunk.len(), &mut err_ptr)
+                            cypher_dc_paste_text_stealth_bg(
+                                &c_target,
+                                c_text.as_ptr(),
+                                policy.exclude_pid(),
+                                blocked.as_ptr(),
+                                blocked.len(),
+                                check_cancellation_token,
+                                cancel_ptr,
+                                &mut err_ptr,
+                            )
                         };
-                        map_status(status, err_ptr, None)?;
+                        match map_status(status, err_ptr, None) {
+                            Ok(()) => pasted = true,
+                            Err(err @ DesktopError::Aborted { .. })
+                            | Err(err @ DesktopError::PermissionDenied { .. })
+                            | Err(err @ DesktopError::SelfBlocked { .. })
+                            | Err(err @ DesktopError::AppBlocked { .. }) => return Err(err),
+                            Err(_) => {}
+                        }
                     }
+                    if !pasted {
+                        let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
+                        for chunk in chunks {
+                            if cancel.is_cancelled() {
+                                return Err(DesktopError::Aborted {
+                                    completed_actions: 0,
+                                    reason: cancel.reason().unwrap_or_else(|| {
+                                        "cancelled during text input".to_string()
+                                    }),
+                                });
+                            }
+                            let mut err_ptr: *mut c_char = ptr::null_mut();
+                            let status = unsafe {
+                                cypher_dc_type_utf16_chunk_bg(
+                                    &c_target,
+                                    chunk.as_ptr(),
+                                    chunk.len(),
+                                    policy.exclude_pid(),
+                                    blocked.as_ptr(),
+                                    blocked.len(),
+                                    &mut err_ptr,
+                                )
+                            };
+                            map_status(status, err_ptr, None)?;
+                        }
+                    }
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    check_frontmost_allowed(policy)?;
+                    let mut pasted = false;
+                    if should_use_clipboard_paste(text, *paste)
+                        && let Ok(c_text) = CString::new(text.as_str())
+                    {
+                        let mut err_ptr: *mut c_char = ptr::null_mut();
+                        let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
+                        let status = unsafe {
+                            cypher_dc_paste_text_stealth(
+                                c_text.as_ptr(),
+                                check_cancellation_token,
+                                cancel_ptr,
+                                &mut err_ptr,
+                            )
+                        };
+                        match map_status(status, err_ptr, None) {
+                            Ok(()) => pasted = true,
+                            Err(err @ DesktopError::Aborted { .. })
+                            | Err(err @ DesktopError::PermissionDenied { .. }) => return Err(err),
+                            Err(_) => {
+                                // Fall back cleanly to chunked UTF-16 CGEvent typing if pasteboard fails.
+                            }
+                        }
+                    }
+                    if !pasted {
+                        let chunks = chunk_utf16_for_cgevent(text, UNICODE_CHUNK_UTF16_UNITS);
+                        for chunk in chunks {
+                            if cancel.is_cancelled() {
+                                return Err(DesktopError::Aborted {
+                                    completed_actions: 0,
+                                    reason: cancel.reason().unwrap_or_else(|| {
+                                        "cancelled during text input".to_string()
+                                    }),
+                                });
+                            }
+                            let mut err_ptr: *mut c_char = ptr::null_mut();
+                            let status = unsafe {
+                                cypher_dc_type_utf16_chunk(
+                                    chunk.as_ptr(),
+                                    chunk.len(),
+                                    &mut err_ptr,
+                                )
+                            };
+                            map_status(status, err_ptr, None)?;
+                        }
+                    }
+                    delivery_route = Some(DeliveryRoute::Foreground);
                 }
             }
             DesktopAction::Hotkey { spec } => {
-                check_frontmost_allowed(policy)?;
                 let key_code =
                     spec.virtual_key_code()
                         .ok_or_else(|| DesktopError::InvalidArgument {
                             detail: format!("unknown hotkey key '{}'", spec.key),
                         })?;
-                let mut err_ptr: *mut c_char = ptr::null_mut();
-                let status = unsafe {
-                    cypher_dc_press_hotkey(key_code, spec.modifier_flags(), &mut err_ptr)
-                };
-                map_status(status, err_ptr, None)?;
+                if let Some(t) = bg_target {
+                    policy.check_target(t.pid, t.bundle_id.as_deref())?;
+                    let c_target = CypherDcTargetWindow::from(t);
+                    let blocked = BlockedCList::from_policy(policy);
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe {
+                        cypher_dc_press_hotkey_bg(
+                            &c_target,
+                            key_code,
+                            spec.modifier_flags(),
+                            policy.exclude_pid(),
+                            blocked.as_ptr(),
+                            blocked.len(),
+                            &mut err_ptr,
+                        )
+                    };
+                    map_status(status, err_ptr, None)?;
+                    delivery_route = Some(DeliveryRoute::BackgroundPid);
+                } else {
+                    check_frontmost_allowed(policy)?;
+                    let mut err_ptr: *mut c_char = ptr::null_mut();
+                    let status = unsafe {
+                        cypher_dc_press_hotkey(key_code, spec.modifier_flags(), &mut err_ptr)
+                    };
+                    map_status(status, err_ptr, None)?;
+                    delivery_route = Some(DeliveryRoute::Foreground);
+                }
             }
             DesktopAction::Wait { duration_ms } => {
                 if cancel.wait_timeout(Duration::from_millis(*duration_ms)) {
@@ -835,7 +1198,41 @@ impl DesktopBackend for NativeDesktopBackend {
             action_kind: action.kind_name().to_string(),
             hit_test,
             end_hit_test,
+            delivery_route,
         })
+    }
+
+    fn release_background_focus(&self) -> DesktopResult<()> {
+        unsafe { cypher_dc_release_bg_focus() };
+        Ok(())
+    }
+
+    fn spi_capabilities(&self) -> DesktopResult<SpiCapabilities> {
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe { cypher_dc_spi_capabilities(&mut json_ptr, &mut err_ptr) };
+        map_status(status, err_ptr, None)?;
+        let json = take_c_string(json_ptr).ok_or_else(|| DesktopError::Platform {
+            detail: "spi_capabilities returned empty JSON".to_string(),
+        })?;
+        serde_json::from_str(&json).map_err(|e| DesktopError::Platform {
+            detail: format!("failed to parse spi_capabilities JSON: {e}"),
+        })
+    }
+
+    fn current_cursor_position(&self) -> DesktopResult<Option<Point>> {
+        let mut x: c_double = 0.0;
+        let mut y: c_double = 0.0;
+        let ok = unsafe { cypher_dc_current_cursor_position(&mut x, &mut y) };
+        Ok(ok.then_some(Point::new(x, y)))
+    }
+
+    fn modifying_keyboard_tap_count(&self) -> DesktopResult<u32> {
+        let mut count: u32 = 0;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe { cypher_dc_count_modifying_keyboard_taps(&mut count, &mut err_ptr) };
+        map_status(status, err_ptr, None)?;
+        Ok(count)
     }
 
     fn invalidate_refs(&self) {
@@ -1070,9 +1467,10 @@ impl DesktopBackend for NativeDesktopBackend {
         })
     }
 
-    fn open_app(
+    fn open_app_with_options(
         &self,
         query: &AppTargetQuery,
+        activate: bool,
         policy: &AccessPolicy,
     ) -> DesktopResult<OpenAppOutcome> {
         let q = query.normalized();
@@ -1110,6 +1508,7 @@ impl DesktopBackend for NativeDesktopBackend {
             cypher_dc_open_app(
                 c_name.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 c_bundle.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
+                activate,
                 policy.exclude_pid(),
                 blocked.as_ptr(),
                 blocked.len(),
@@ -1218,6 +1617,28 @@ fn button_to_c(button: MouseButton) -> c_int {
         MouseButton::Left => 0,
         MouseButton::Right => 1,
         MouseButton::Middle => 2,
+    }
+}
+
+fn map_route(route: i32) -> DeliveryRoute {
+    match route {
+        CYPHER_DC_ROUTE_BACKGROUND_AX => DeliveryRoute::BackgroundAx,
+        CYPHER_DC_ROUTE_BACKGROUND_PID => DeliveryRoute::BackgroundPid,
+        CYPHER_DC_ROUTE_GUARDED_FOREGROUND_FALLBACK => DeliveryRoute::GuardedForegroundFallback,
+        _ => DeliveryRoute::Foreground,
+    }
+}
+
+fn target_hit_result(point: Point, target: &DesktopTarget) -> HitTestResult {
+    HitTestResult {
+        point,
+        window_id: Some(target.window_id),
+        pid: Some(target.pid),
+        bundle_id: target.bundle_id.clone(),
+        app_name: target.app_name.clone(),
+        window_title: None,
+        allowed: true,
+        blocked_reason: None,
     }
 }
 
@@ -1469,5 +1890,184 @@ mod tests {
             })
             .expect("NativeDesktopBackend::resolve_app(Finder) should succeed");
         assert_eq!(resolved.bundle_id.as_deref(), Some("com.apple.finder"));
+    }
+
+    #[test]
+    fn native_spi_capabilities_resolves_all_required_macos_symbols() {
+        let backend = NativeDesktopBackend::new();
+
+        let mut json_ptr: *mut c_char = ptr::null_mut();
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe { cypher_dc_spi_capabilities(&mut json_ptr, &mut err_ptr) };
+        map_status(status, err_ptr, None).expect("cypher_dc_spi_capabilities must succeed");
+        let raw = take_c_string(json_ptr).expect("spi_capabilities returned non-empty JSON");
+        let parsed: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("invalid spi_capabilities JSON: {e}\nraw={raw}"));
+        for (key, val) in parsed
+            .as_object()
+            .expect("spi_capabilities must be a JSON object")
+        {
+            assert!(
+                val.is_boolean(),
+                "spi_capabilities.{key} must be strict JSON boolean, got {val}"
+            );
+        }
+
+        let caps = backend
+            .spi_capabilities()
+            .expect("NativeDesktopBackend::spi_capabilities should succeed");
+        assert!(
+            caps.all_available(),
+            "expected all Computer Use v2 SPI groups to resolve on this macOS host, got {caps:?}"
+        );
+    }
+
+    #[test]
+    fn native_background_ffi_policy_guards_cursor_and_zero_modifying_keyboard_taps() {
+        let backend = NativeDesktopBackend::new();
+        let self_pid = std::process::id();
+        let policy = AccessPolicy::with_exclude_pid(self_pid);
+        let blocked = BlockedCList::from_policy(&policy);
+        let cancel = CancellationToken::new();
+
+        // 1. Self-PID target must be rejected with SelfBlocked at the native FFI boundary
+        //    (defense-in-depth, even when invoked directly without Accessibility grants).
+        let self_target = CypherDcTargetWindow {
+            pid: self_pid,
+            window_id: 999_999,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 400.0,
+            height: 300.0,
+        };
+        let mut route_c: i32 = -1;
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let cancel_ptr = (&cancel as *const CancellationToken) as *mut c_void;
+        let click_status = unsafe {
+            cypher_dc_mouse_click_bg(
+                &self_target,
+                100.0,
+                100.0,
+                0,
+                1,
+                policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                check_cancellation_token,
+                cancel_ptr,
+                &mut route_c,
+                &mut err_ptr,
+            )
+        };
+        assert_eq!(
+            map_status(click_status, err_ptr, None),
+            Err(DesktopError::SelfBlocked { pid: self_pid })
+        );
+
+        // 1b. Native cypher_dc_enforce_bg_focus also blocks self PID before touching WindowServer.
+        let mut focus_err: *mut c_char = ptr::null_mut();
+        let focus_status = unsafe {
+            cypher_dc_enforce_bg_focus(self_pid, 1, self_pid, ptr::null(), 0, &mut focus_err)
+        };
+        assert_eq!(
+            map_status(focus_status, focus_err, None),
+            Err(DesktopError::SelfBlocked { pid: self_pid })
+        );
+
+        let mut foc_err: *mut c_char = ptr::null_mut();
+        let foc_status = unsafe {
+            cypher_dc_enforce_bg_focus(
+                self_pid,
+                999_999,
+                policy.exclude_pid(),
+                blocked.as_ptr(),
+                blocked.len(),
+                &mut foc_err,
+            )
+        };
+        assert_eq!(
+            map_status(foc_status, foc_err, None),
+            Err(DesktopError::SelfBlocked { pid: self_pid })
+        );
+
+        // 1b. Native cypher_dc_enforce_bg_focus also blocks self PID before touching WindowServer.
+        let mut focus_err: *mut c_char = ptr::null_mut();
+        let focus_status = unsafe {
+            cypher_dc_enforce_bg_focus(self_pid, 1, self_pid, ptr::null(), 0, &mut focus_err)
+        };
+        assert_eq!(
+            map_status(focus_status, focus_err, None),
+            Err(DesktopError::SelfBlocked { pid: self_pid })
+        );
+
+        // 2. Rust-side `perform_action_targeted` enforces SelfBlocked & AppBlocked before FFI.
+        let blocked_target = DesktopTarget {
+            pid: self_pid.wrapping_add(1).max(1),
+            window_id: 42,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 500.0,
+            height: 400.0,
+            bundle_id: Some("com.1password.1password".into()),
+            app_name: Some("1Password".into()),
+            focus_mode: FocusMode::Background,
+        };
+        let err = backend
+            .perform_action_targeted(
+                &DesktopAction::Click {
+                    x: 50.0,
+                    y: 50.0,
+                    button: MouseButton::Left,
+                    clicks: 1,
+                },
+                Some(&blocked_target),
+                &policy,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            DesktopError::AppBlocked {
+                bundle_id: "com.1password.1password".into()
+            }
+        );
+
+        let menu_err = backend
+            .perform_action_targeted(
+                &DesktopAction::AxMenu {
+                    path: vec!["File".into(), "New".into()],
+                },
+                Some(&blocked_target),
+                &policy,
+                &cancel,
+            )
+            .unwrap_err();
+        assert_eq!(
+            menu_err,
+            DesktopError::AppBlocked {
+                bundle_id: "com.1password.1password".into()
+            }
+        );
+
+        // 3. Releasing background focus is always safe and idempotent.
+        backend
+            .release_background_focus()
+            .expect("release_background_focus must succeed cleanly");
+
+        // 4. Cursor position helper returns finite coordinates.
+        let pos = backend
+            .current_cursor_position()
+            .expect("current_cursor_position must succeed")
+            .expect("cursor position must be present on macOS");
+        assert!(pos.is_finite(), "cursor position must be finite: {pos:?}");
+
+        // 5. Modifying keyboard CGEventTap count (0x1c00) must be 0.
+        let taps = backend
+            .modifying_keyboard_tap_count()
+            .expect("modifying_keyboard_tap_count must succeed");
+        assert_eq!(
+            taps, 0,
+            "Computer Use v2 must install ZERO modifying keyboard CGEventTaps (found {taps})"
+        );
     }
 }

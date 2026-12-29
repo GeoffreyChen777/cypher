@@ -31,7 +31,8 @@ Local macOS desktop control is available via the dedicated \`desktop_run\` tool 
 
 export const DESKTOP_CONTROL_PROMPT = `<computer_use>
 Local macOS desktop control is active for this session (\`desktop_windows\`, \`desktop_inspect_ui\`, \`desktop_screenshot\`, \`desktop_act\`).
-- Launch or activate apps with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window, and sets it as the active target (pass \`observe: true\` to also receive an initial window screenshot and compact AX outline in the same call).
+- Attach to or launch apps in the background with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`, \`activate: false\` by default) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window without stealing foreground focus, and binds it as the active target (pass \`observe: true\` to also receive an initial window screenshot and compact AX outline in the same call).
+- All \`desktop_act\`, \`desktop_screenshot\`, and \`desktop_inspect_ui\` calls operate on the bound background window without moving the user's physical mouse or stealing focus; only call \`focus\`, \`activate: true\`, or \`focusMode: "foreground"\` when bringing a window to the front is explicitly needed.
 - Do NOT fall back to \`bash\` with \`osascript\`, AppleScript, JXA, or UI scripting to drive or automate macOS apps when Computer Use is enabled — use the \`desktop_*\` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly to the user instead of working around it via shell scripting.
 - Minimize round trips: batch predictable sequential steps into one \`desktop_act\` call (up to 8 actions per call, e.g. click + type_text + hotkey).
 - Do NOT append long \`wait\` actions at the end of a \`desktop_act\` batch for page loads or UI transitions — omit trailing \`wait\` and pass \`maxSettleMs\` (e.g., \`2500\`–\`3500\`) instead so Smart Settle returns early as soon as the screen stabilizes.
@@ -435,6 +436,18 @@ const TOOLS = [
           description: 'macOS bundle identifier (e.g. "com.apple.Safari"), for action="open_app"',
         }),
       ),
+      activate: Type.Optional(
+        Type.Boolean({
+          description:
+            'For action="open_app": whether to bring the app to the foreground (default false — attaches in background without stealing focus)',
+        }),
+      ),
+      focusMode: Type.Optional(
+        Type.Union([Type.Literal("background"), Type.Literal("foreground")], {
+          description:
+            'Optional focus mode for action="open_app": "background" (default, non-activating) or "foreground" (bring to front)',
+        }),
+      ),
       observe: Type.Optional(
         Type.Boolean({
           description:
@@ -561,6 +574,12 @@ const TOOLS = [
         Type.Union([Type.Literal("screen"), Type.Literal("image")], {
           description:
             'Coordinate space for pointer actions: defaults to "image" (pixels in the latest screenshot) when a screenshot is active in this session, or "screen" (global logical points) before any screenshot has been captured',
+        }),
+      ),
+      focusMode: Type.Optional(
+        Type.Union([Type.Literal("background"), Type.Literal("foreground")], {
+          description:
+            'Delivery mode: "background" (default — PID-targeted background delivery to the bound window without moving the physical mouse or stealing focus) or "foreground" (traditional global input)',
         }),
       ),
       expectedGeneration: Type.Optional(

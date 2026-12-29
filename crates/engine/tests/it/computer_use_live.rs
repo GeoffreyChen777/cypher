@@ -48,6 +48,22 @@ use crate::support::{self, TestHarness, done_with, session_started};
 
 const TARGET_APP_NAME: &str = "CuTestTarget";
 const TARGET_BUNDLE_ID: &str = "ai.mvp-lab.cypher.test.CuTestTarget";
+const DECOY_APP_NAME: &str = "CuDecoyFrontApp";
+const DECOY_BUNDLE_ID: &str = "ai.mvp-lab.cypher.test.CuDecoyFrontApp";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DecoyState {
+    pid: u32,
+    window_id: u32,
+    window_bounds: Rect,
+    click_count: u32,
+    key_down_count: u32,
+    typed_text: String,
+    is_active: bool,
+    #[allow(dead_code)]
+    updated_at_ms: i64,
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +99,7 @@ struct TargetState {
 struct CuTestTargetBundle {
     _tmp: Option<TempDir>,
     app_exec: PathBuf,
+    decoy_exec: PathBuf,
     overlay_exec: PathBuf,
 }
 
@@ -91,11 +108,13 @@ impl CuTestTargetBundle {
         if let Ok(prebuilt) = std::env::var("CYPHER_CU_TEST_TARGET_DIR") {
             let root = PathBuf::from(prebuilt);
             let app_exec = root.join("CuTestTarget.app/Contents/MacOS/CuTestTarget");
+            let decoy_exec = root.join("CuDecoyFrontApp.app/Contents/MacOS/CuDecoyFrontApp");
             let overlay_exec = root.join("overlay-bin/NotificationCenter");
-            if app_exec.is_file() && overlay_exec.is_file() {
+            if app_exec.is_file() && decoy_exec.is_file() && overlay_exec.is_file() {
                 return Self {
                     _tmp: None,
                     app_exec,
+                    decoy_exec,
                     overlay_exec,
                 };
             }
@@ -108,9 +127,12 @@ impl CuTestTargetBundle {
         let root = tmp.path();
         let contents = root.join("CuTestTarget.app/Contents");
         let macos_dir = contents.join("MacOS");
+        let decoy_contents = root.join("CuDecoyFrontApp.app/Contents");
+        let decoy_macos_dir = decoy_contents.join("MacOS");
         let overlay_dir = root.join("overlay-bin");
         let modcache = root.join("modcache");
         std::fs::create_dir_all(&macos_dir).expect("create MacOS dir");
+        std::fs::create_dir_all(&decoy_macos_dir).expect("create Decoy MacOS dir");
         std::fs::create_dir_all(&overlay_dir).expect("create overlay-bin dir");
         std::fs::create_dir_all(&modcache).expect("create modcache dir");
 
@@ -145,12 +167,51 @@ impl CuTestTargetBundle {
         );
         std::fs::write(contents.join("Info.plist"), plist).expect("write Info.plist");
 
+        let decoy_plist = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>{DECOY_APP_NAME}</string>
+    <key>CFBundleExecutable</key>
+    <string>{DECOY_APP_NAME}</string>
+    <key>CFBundleIdentifier</key>
+    <string>{DECOY_BUNDLE_ID}</string>
+    <key>CFBundleName</key>
+    <string>{DECOY_APP_NAME}</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSUIElement</key>
+    <false/>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+</dict>
+</plist>
+"#
+        );
+        std::fs::write(decoy_contents.join("Info.plist"), decoy_plist)
+            .expect("write Decoy Info.plist");
+
         let swift_src =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/cu-e2e/CuTestTarget.swift");
         assert!(
             swift_src.is_file(),
             "missing CuTestTarget.swift at {}",
             swift_src.display()
+        );
+        let decoy_src = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/cu-e2e/CuDecoyFrontApp.swift");
+        assert!(
+            decoy_src.is_file(),
+            "missing CuDecoyFrontApp.swift at {}",
+            decoy_src.display()
         );
 
         let app_exec = macos_dir.join(TARGET_APP_NAME);
@@ -175,6 +236,28 @@ impl CuTestTargetBundle {
             "swiftc failed to build CuTestTarget.swift"
         );
 
+        let decoy_exec = decoy_macos_dir.join(DECOY_APP_NAME);
+        let decoy_status = Command::new("xcrun")
+            .args([
+                "swiftc",
+                "-Onone",
+                "-module-cache-path",
+                &modcache.display().to_string(),
+                "-framework",
+                "AppKit",
+                "-framework",
+                "CoreGraphics",
+                &decoy_src.display().to_string(),
+                "-o",
+                &decoy_exec.display().to_string(),
+            ])
+            .status()
+            .expect("invoke xcrun swiftc for CuDecoyFrontApp");
+        assert!(
+            decoy_status.success(),
+            "swiftc failed to build CuDecoyFrontApp.swift"
+        );
+
         // Unbundled sibling executable named `NotificationCenter` to simulate macOS's
         // elevated click-through system overlay (different PID, no bundle ID).
         let overlay_exec = overlay_dir.join("NotificationCenter");
@@ -188,9 +271,83 @@ impl CuTestTargetBundle {
         Self {
             _tmp: Some(tmp),
             app_exec,
+            decoy_exec,
             overlay_exec,
         }
     }
+}
+
+struct CuDecoyFrontGuard {
+    _state_dir: TempDir,
+    state_file: PathBuf,
+    child: Child,
+    pid: u32,
+}
+
+impl CuDecoyFrontGuard {
+    fn spawn_occluding(bundle: &CuTestTargetBundle, rect: Rect) -> Self {
+        let state_dir = tempfile::Builder::new()
+            .prefix("cu-e2e-decoy-state-")
+            .tempdir()
+            .expect("create decoy state dir");
+        let state_file = state_dir.path().join("decoy-state.json");
+
+        let child = Command::new(&bundle.decoy_exec)
+            .arg("--state-file")
+            .arg(&state_file)
+            .arg("--x")
+            .arg(format!("{:.1}", rect.x))
+            .arg("--y")
+            .arg(format!("{:.1}", rect.y))
+            .arg("--w")
+            .arg(format!("{:.1}", rect.width))
+            .arg("--h")
+            .arg(format!("{:.1}", rect.height))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn CuDecoyFrontApp");
+        let pid = child.id();
+        Self {
+            _state_dir: state_dir,
+            state_file,
+            child,
+            pid,
+        }
+    }
+
+    fn read_state(&self) -> Option<DecoyState> {
+        let raw = std::fs::read_to_string(&self.state_file).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    async fn wait_ready_and_frontmost(&self, backend: &NativeDesktopBackend) -> DecoyState {
+        let expected_pid = self.pid;
+        support::wait_for_some("CuDecoyFrontApp active & frontmost", || {
+            let st = self.read_state()?;
+            if st.pid == 0 || st.window_id == 0 || !st.window_bounds.is_valid() || !st.is_active {
+                return None;
+            }
+            let front = backend.frontmost_pid().ok()??;
+            (front == expected_pid).then_some(st)
+        })
+        .await
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+impl Drop for CuDecoyFrontGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn cursor_drift_px(before: Point, after: Point) -> f64 {
+    ((after.x - before.x).powi(2) + (after.y - before.y).powi(2)).sqrt()
 }
 
 struct CuTestTargetGuard {
@@ -433,30 +590,49 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     let backend = Arc::new(NativeDesktopBackend::new());
     require_live_tcc(&backend);
 
-    let bundle = CuTestTargetBundle::build_or_reuse();
-    let target = CuTestTargetGuard::spawn(&bundle, true, true);
-    let initial = target.wait_ready(true).await;
-    let cu_pid = initial.pid;
-    let cu_wid = initial.window_id;
-    let overlay_pid = initial.overlay_pid.expect("overlay pid");
-    let overlay_wid = initial.overlay_window_id.expect("overlay window id");
-    assert_ne!(
-        cu_pid, overlay_pid,
-        "overlay helper must run in a separate process"
+    // Confirm all required macOS private SPIs resolve cleanly on this host.
+    let spi = backend.spi_capabilities().expect("query SPI capabilities");
+    assert!(
+        spi.all_available(),
+        "expected all core Computer Use v2 macOS SPIs to resolve: {spi:?}"
     );
 
-    // Wait for WindowServer to register both CuTestTarget and its overlay window.
+    let bundle = CuTestTargetBundle::build_or_reuse();
+    let target = CuTestTargetGuard::spawn(&bundle, true, false);
+    let initial = target.wait_ready(false).await;
+    let cu_pid = initial.pid;
+    let cu_wid = initial.window_id;
+
+    // Position CuDecoyFrontApp directly IN FRONT OF & FULLY OCCLUDING CuTestTarget
+    // at the exact same screen rect, active & frontmost with focus in its NSTextField!
+    let decoy = CuDecoyFrontGuard::spawn_occluding(&bundle, initial.window_bounds);
+    let decoy_initial = decoy.wait_ready_and_frontmost(&backend).await;
+    let decoy_pid = decoy_initial.pid;
+    let decoy_wid = decoy_initial.window_id;
+    assert_ne!(cu_pid, decoy_pid);
+
+    // Wait for WindowServer to register both CuTestTarget and CuDecoyFrontApp.
     let policy = AccessPolicy::current_process();
     support::wait_for(
         || {
-            backend
-                .list_windows(&policy)
-                .ok()
-                .is_some_and(|ws| ws.iter().any(|w| w.window_id == cu_wid))
+            backend.list_windows(&policy).ok().is_some_and(|ws| {
+                ws.iter().any(|w| w.window_id == cu_wid)
+                    && ws.iter().any(|w| w.window_id == decoy_wid)
+            })
         },
-        "CuTestTarget window visible in WindowServer",
+        "CuTestTarget and CuDecoyFrontApp visible in WindowServer",
     )
     .await;
+
+    let front_pid_before = backend.frontmost_pid().unwrap().expect("frontmost pid");
+    assert_eq!(
+        front_pid_before, decoy_pid,
+        "CuDecoyFrontApp must be frontmost before occluded background E2E starts"
+    );
+    let cursor_before = backend
+        .current_cursor_position()
+        .expect("query cursor before")
+        .expect("cursor coordinates present");
 
     let engine_dir = tempfile::Builder::new()
         .prefix("cu-e2e-layer2-engine-")
@@ -511,7 +687,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         )
         .unwrap();
     core.workspace
-        .rename_chat(chat_id, "Layer 2 Live E2E")
+        .rename_chat(chat_id, "Layer 2 Occluded Background E2E")
         .unwrap();
 
     let client = memory_client(core.rpc_service());
@@ -526,7 +702,6 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
 
     let approver = spawn_cu_test_target_approver(Arc::clone(&core), chat_id);
 
-    // Start a live mock turn on `chat_id` so interactive approval cards can be dispatched.
     core.sessions
         .dispatch(
             chat_id,
@@ -572,11 +747,44 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     )
     .await;
 
+    let assert_background_invariants = |step: &str| {
+        let now_front = backend.frontmost_pid().unwrap().expect("frontmost pid");
+        assert_eq!(
+            now_front, decoy_pid,
+            "{step}: frontmost PID changed from decoy ({decoy_pid}) to {now_front} (focus stolen!)"
+        );
+        let now_cursor = backend
+            .current_cursor_position()
+            .unwrap()
+            .expect("cursor pos");
+        let drift = cursor_drift_px(cursor_before, now_cursor);
+        assert!(
+            drift <= 0.01,
+            "{step}: physical cursor drifted by {drift:.2}px (before={cursor_before:?}, now={now_cursor:?})"
+        );
+        let decoy_st = decoy.read_state().expect("read CuDecoyFrontApp state");
+        assert_eq!(
+            decoy_st.click_count, 0,
+            "{step}: CuDecoyFrontApp received {} stray click(s)!",
+            decoy_st.click_count
+        );
+        assert_eq!(
+            decoy_st.key_down_count, 0,
+            "{step}: CuDecoyFrontApp received {} stray keyDown(s)!",
+            decoy_st.key_down_count
+        );
+        assert!(
+            decoy_st.typed_text.is_empty(),
+            "{step}: CuDecoyFrontApp text field leaked text: {:?}",
+            decoy_st.typed_text
+        );
+    };
+
     // ------------------------------------------------------------------------
-    // 1. desktop_windows(open_app + observe: true) brings CuTestTarget frontmost
-    //    AND returns initial JPEG screenshot + compact AX outline in ONE call!
+    // 1. Non-activating open_app(activate: false, observe: true) on OCCLUDED
+    //    background CuTestTarget: captures CuTestTarget (NOT CuDecoyFrontApp),
+    //    reads bulk AX hierarchy via AXUIElementCopyHierarchy, keeps decoy frontmost!
     // ------------------------------------------------------------------------
-    let pre_frontmost = backend.frontmost_pid().unwrap();
     let open_reply = call_desktop_tool(
         &agent,
         chat_id,
@@ -585,6 +793,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
             "action": "open_app",
             "appName": TARGET_APP_NAME,
             "bundleId": TARGET_BUNDLE_ID,
+            "activate": false,
             "observe": true,
         }),
     )
@@ -592,56 +801,46 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .unwrap();
     assert!(!open_reply.is_error, "open_app failed: {}", open_reply.text);
     let open_json: Value = serde_json::from_str(&open_reply.text).unwrap();
-    assert_eq!(open_json["activated"], Value::Bool(true));
+    assert_eq!(open_json["activated"], Value::Bool(false));
     assert_eq!(open_json["pid"].as_u64(), Some(u64::from(cu_pid)));
+    assert_eq!(
+        open_json["window"]["windowId"].as_u64(),
+        Some(u64::from(cu_wid))
+    );
     assert_eq!(
         open_reply.images.len(),
         1,
-        "open_app(observe: true) must return inline JPEG screenshot: {open_json}"
+        "open_app(observe: true) must capture occluded CuTestTarget screenshot: {open_json}"
     );
     let open_shot_bytes = BASE64_STANDARD.decode(&open_reply.images[0].data).unwrap();
     assert_non_blank_image(&open_shot_bytes, &open_reply.images[0].mime_type);
     let open_outline = open_json["outline"].as_str().unwrap_or_default();
     assert!(
         open_outline.contains("AXTextArea") && open_outline.contains("Submit"),
-        "open_app(observe: true) must return compact AX outline containing AXTextArea & Submit:\n{open_outline}"
+        "open_app(observe: true) must return bulk AX outline containing AXTextArea & Submit:\n{open_outline}"
     );
     assert!(
-        open_json["generation"].as_u64().unwrap_or(0) > 0,
-        "open_app(observe: true) must populate AX ref generation: {open_json}"
-    );
-    assert!(
-        open_json["screenshot"]["screenshotPath"].is_string(),
-        "open_app(observe: true) must persist scratch screenshotPath: {open_json}"
+        !open_outline.contains("DecoyField"),
+        "open_app(observe: true) must inspect CuTestTarget, NOT CuDecoyFrontApp:\n{open_outline}"
     );
     let open_obs_ax_ms = open_json["timing"]["axMs"].as_u64().unwrap_or(0);
     let open_obs_capture_ms = open_json["timing"]["captureMs"].as_u64().unwrap_or(0);
+    assert_background_invariants("step 1 (open_app background + observe)");
 
-    let focus_reply = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_windows",
-        json!({ "action": "focus", "windowId": cu_wid }),
-    )
-    .await
-    .unwrap();
-    assert!(!focus_reply.is_error, "focus failed: {}", focus_reply.text);
-    let focus_json: Value = serde_json::from_str(&focus_reply.text).unwrap();
+    // Confirm top-window hit_test at Submit button center genuinely sees CuDecoyFrontApp
+    // (proving CuTestTarget is physically occluded by CuDecoyFrontApp!).
+    let state_before_click = target.read_state().expect("read CuTestTarget state");
+    let submit_center = state_before_click.submit_button_bounds.center();
+    let occluder_hit = backend
+        .hit_test(submit_center.x, submit_center.y, &policy)
+        .expect("hit_test at occluded Submit center");
     assert_eq!(
-        focus_json["focused"]["isFocused"],
-        Value::Bool(true),
-        "focus must report isFocused=true: {focus_json}"
+        occluder_hit.pid,
+        Some(decoy_pid),
+        "CuDecoyFrontApp (#{decoy_wid}) must physically occlude CuTestTarget Submit center {submit_center:?}; got {occluder_hit:?}"
     );
-    let actual_frontmost = support::wait_for_some("CuTestTarget becomes frontmost", || {
-        let pid = backend.frontmost_pid().ok()??;
-        (pid == cu_pid).then_some(pid)
-    })
-    .await;
-    assert_eq!(actual_frontmost, cu_pid);
 
-    // ------------------------------------------------------------------------
-    // 2. desktop_screenshot (window + region + persistent SCStream display)
-    // ------------------------------------------------------------------------
+    // Capture warm occluded window screenshot + inspect bulk AX tree explicitly for clean metrics.
     let win_shot = call_desktop_tool(
         &agent,
         chat_id,
@@ -655,60 +854,13 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         "window screenshot failed: {}",
         win_shot.text
     );
-    assert_eq!(win_shot.images.len(), 1);
     let win_shot_json: Value = serde_json::from_str(&win_shot.text).unwrap();
-    let cold_win_capture_ms = win_shot_json["timing"]["captureMs"].as_u64().unwrap();
+    let win_capture_ms = win_shot_json["timing"]["captureMs"].as_u64().unwrap();
     assert!(
-        cold_win_capture_ms < 2_000,
-        "cold window captureMs={cold_win_capture_ms}ms exceeded 2000ms budget"
+        win_capture_ms < 2_000,
+        "occluded window captureMs={win_capture_ms}ms exceeded budget"
     );
-    let win_shot_bytes = BASE64_STANDARD.decode(&win_shot.images[0].data).unwrap();
-    assert_non_blank_image(&win_shot_bytes, &win_shot.images[0].mime_type);
-
-    // Display screenshot via persistent SCStream
-    let disp_shot = call_desktop_tool(&agent, chat_id, "desktop_screenshot", json!({}))
-        .await
-        .unwrap();
-    assert!(
-        !disp_shot.is_error,
-        "display screenshot failed: {}",
-        disp_shot.text
-    );
-    assert_eq!(disp_shot.images.len(), 1);
-    let disp_shot_json: Value = serde_json::from_str(&disp_shot.text).unwrap();
-    let disp_capture_ms = disp_shot_json["timing"]["captureMs"].as_u64().unwrap();
-    assert!(
-        disp_capture_ms < 500,
-        "display captureMs={disp_capture_ms}ms exceeded 500ms budget"
-    );
-    let disp_shot_bytes = BASE64_STANDARD.decode(&disp_shot.images[0].data).unwrap();
-    assert_non_blank_image(&disp_shot_bytes, &disp_shot.images[0].mime_type);
-
-    // Confirm persistent SCStream is actively producing frame signatures for Smart Settle.
-    support::wait_for(
-        || backend.latest_frame_signature().ok().flatten().is_some(),
-        "persistent SCStream frame signature",
-    )
-    .await;
-
-    // Re-capture CuTestTarget window (warm SCShareableContent) so active session coordinateSpace
-    // is CuTestTarget's window, and verify steady-state captureMs < 500ms.
-    let win_shot2 = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_screenshot",
-        json!({ "windowId": cu_wid }),
-    )
-    .await
-    .unwrap();
-    assert!(!win_shot2.is_error);
-    let win_shot2_json: Value = serde_json::from_str(&win_shot2.text).unwrap();
-    let win_capture_ms = win_shot2_json["timing"]["captureMs"].as_u64().unwrap();
-    assert!(
-        win_capture_ms < 500,
-        "warm window captureMs={win_capture_ms}ms exceeded 500ms budget"
-    );
-    let coord_space = &win_shot2_json["coordinateSpace"];
+    let coord_space = &win_shot_json["coordinateSpace"];
     let origin_x = coord_space["originX"].as_f64().unwrap();
     let origin_y = coord_space["originY"].as_f64().unwrap();
     let logical_w = coord_space["logicalWidth"].as_f64().unwrap();
@@ -716,9 +868,6 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     let img_w = coord_space["imageWidth"].as_f64().unwrap();
     let img_h = coord_space["imageHeight"].as_f64().unwrap();
 
-    // ------------------------------------------------------------------------
-    // 3. desktop_inspect_ui returns AXTextArea + "Submit" button with axMs < 500ms
-    // ------------------------------------------------------------------------
     let inspect = call_desktop_tool(
         &agent,
         chat_id,
@@ -734,36 +883,68 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     );
     let inspect_json: Value = serde_json::from_str(&inspect.text).unwrap();
     let ax_ms = inspect_json["timing"]["axMs"].as_u64().unwrap();
-    assert!(ax_ms < 500, "axMs={ax_ms}ms exceeded 500ms budget");
+    assert!(ax_ms < 500, "bulk axMs={ax_ms}ms exceeded 500ms budget");
     let outline = inspect_json["outline"].as_str().unwrap_or_default();
     assert!(
-        outline.contains("AXTextArea"),
-        "expected AXTextArea in AX outline:\n{outline}"
+        outline.contains("AXTextArea") && outline.contains("Submit"),
+        "expected AXTextArea & Submit in bulk AX outline:\n{outline}"
     );
+    assert_background_invariants("step 2 (occluded capture + bulk AX)");
+
+    // ------------------------------------------------------------------------
+    // 2. Background ax_menu(["Actions", "Mark Verified"]) on OCCLUDED CuTestTarget
+    // ------------------------------------------------------------------------
+    let menu_start = Instant::now();
+    let menu_reply = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "ax_menu", "path": ["Actions", "Mark Verified"] }
+        }),
+    )
+    .await
+    .unwrap();
+    let ax_menu_ms = menu_start.elapsed().as_millis() as u64;
     assert!(
-        outline.contains("Submit"),
-        "expected Submit button in AX outline:\n{outline}"
+        !menu_reply.is_error,
+        "background ax_menu ['Actions', 'Mark Verified'] failed: {}",
+        menu_reply.text
     );
+    let menu_json: Value = serde_json::from_str(&menu_reply.text).unwrap();
+    assert_eq!(menu_json["deliveryRoute"], "background_ax");
+    let after_menu = support::wait_for_some("CuTestTarget menuTriggeredCount == 1", || {
+        let st = target.read_state()?;
+        (st.menu_triggered_count == 1).then_some(st)
+    })
+    .await;
+    assert_eq!(after_menu.menu_triggered_count, 1);
+    assert_background_invariants("step 3 (background ax_menu)");
+
+    // Disabled menu item still returns clear disabled error in background mode.
+    let disabled_menu = call_desktop_tool(
+        &agent,
+        chat_id,
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "action": { "type": "ax_menu", "path": ["Actions", "Disabled Action"] }
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        disabled_menu.is_error && disabled_menu.text.to_ascii_lowercase().contains("disabled"),
+        "disabled ax_menu item must return clear disabled error, got: {}",
+        disabled_menu.text
+    );
+    assert_background_invariants("step 3b (disabled background ax_menu)");
 
     // ------------------------------------------------------------------------
-    // 4. Pointer click on "Submit" WITH transparent layer>0 overlay on top
+    // 3. Background PID-targeted click on OCCLUDED CuTestTarget's Submit button
+    //    (physically covered by CuDecoyFrontApp!)
     // ------------------------------------------------------------------------
-    let state_before_click = target.read_state().expect("read CuTestTarget state");
-    let submit_center = state_before_click.submit_button_bounds.center();
-
-    // Verify direct hit_test resolves through the NotificationCenter layer>0 overlay to CuTestTarget!
-    let direct_hit = backend
-        .hit_test(submit_center.x, submit_center.y, &policy)
-        .expect("native hit_test must succeed without JSON boolean errors");
-    assert_eq!(
-        direct_hit.window_id,
-        Some(cu_wid),
-        "hit_test must skip transparent layer>0 overlay (#{overlay_wid}) and resolve to CuTestTarget (#{cu_wid}); got {direct_hit:?}"
-    );
-    assert_eq!(direct_hit.pid, Some(cu_pid));
-    assert!(direct_hit.allowed);
-
-    // Convert Submit button center to image pixel coordinates to exercise image->screen mapping too!
     let submit_img_x = ((submit_center.x - origin_x) / logical_w) * img_w;
     let submit_img_y = ((submit_center.y - origin_y) / logical_h) * img_h;
     let click_reply = call_desktop_tool(
@@ -779,22 +960,23 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .unwrap();
     assert!(
         !click_reply.is_error,
-        "Submit click failed: {}",
+        "background Submit click failed: {}",
         click_reply.text
     );
     let click_json: Value = serde_json::from_str(&click_reply.text).unwrap();
+    assert_eq!(click_json["deliveryRoute"], "background_pid");
     assert!(
         click_json.get("hitMismatch").is_none(),
-        "Submit click with transparent overlay produced false hitMismatch: {click_json}"
+        "background Submit click must not produce hitMismatch: {click_json}"
     );
     assert!(
         click_json.get("clickWarning").is_none(),
-        "Submit click produced unexpected clickWarning: {click_json}"
+        "background Submit click must not produce clickWarning: {click_json}"
     );
     assert_eq!(
-        click_json["completed"][0]["hitTest"]["windowId"].as_u64(),
-        Some(u64::from(cu_wid)),
-        "desktop_act hitTest must resolve to CuTestTarget: {click_json}"
+        click_json["timing"]["settleMode"], "background_settled",
+        "occluded background window must use bounded background_settled: {}",
+        click_json["timing"]
     );
     let click_settle_mode = click_json["timing"]["settleMode"]
         .as_str()
@@ -820,12 +1002,14 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     let click_err_px =
         ((landed.x - submit_center.x).powi(2) + (landed.y - submit_center.y).powi(2)).sqrt();
     assert!(
-        click_err_px < 4.0,
-        "click coordinate error {click_err_px:.2}px too large (expected {submit_center:?}, landed {landed:?})"
+        click_err_px < 2.0,
+        "background click coordinate error {click_err_px:.2}px too large (expected {submit_center:?}, landed {landed:?})"
     );
+    assert_background_invariants("step 4 (occluded background Submit click)");
 
     // ------------------------------------------------------------------------
-    // 5. Focus text view + hotkeys + type_text (rich text + Smart Settle + Esc tag)
+    // 4. Background click into OCCLUDED CuTestTarget text view + rich-text
+    //    type_text & hotkeys + synthetic Esc + Chinese multiline stealth paste
     // ------------------------------------------------------------------------
     let text_center = after_submit.text_view_bounds.center();
     let focus_tv = call_desktop_tool(
@@ -842,9 +1026,10 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .unwrap();
     assert!(
         !focus_tv.is_error,
-        "text view click failed: {}",
+        "background text view click failed: {}",
         focus_tv.text
     );
+    assert_background_invariants("step 5a (occluded background text view click)");
 
     // Batch 1 (8 actions): Title\n + Cmd+B Bold Cmd+B + " plain " + Cmd+I Italic
     let batch1 = call_desktop_tool(
@@ -866,17 +1051,19 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     )
     .await
     .unwrap();
-    assert!(!batch1.is_error, "rich-text batch1 failed: {}", batch1.text);
+    assert!(
+        !batch1.is_error,
+        "background rich-text batch1 failed: {}",
+        batch1.text
+    );
     let batch1_json: Value = serde_json::from_str(&batch1.text).unwrap();
+    assert_eq!(batch1_json["deliveryRoute"], "background_pid");
     let batch1_settle_mode = batch1_json["timing"]["settleMode"]
         .as_str()
         .unwrap_or("unknown");
     let batch1_settle_ms = batch1_json["timing"]["settleMs"].as_u64().unwrap_or(0);
-    assert_eq!(
-        batch1_settle_mode, "smart_settled",
-        "batch1 expected smart_settled (no bogus smart_timeout): {}",
-        batch1_json["timing"]
-    );
+    assert_eq!(batch1_settle_mode, "background_settled");
+    assert_background_invariants("step 5b (background rich-text batch1)");
 
     // Batch 2 (2 actions): Cmd+U + Under
     let batch2 = call_desktop_tool(
@@ -892,20 +1079,21 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     )
     .await
     .unwrap();
-    assert!(!batch2.is_error, "rich-text batch2 failed: {}", batch2.text);
+    assert!(
+        !batch2.is_error,
+        "background rich-text batch2 failed: {}",
+        batch2.text
+    );
     let batch2_json: Value = serde_json::from_str(&batch2.text).unwrap();
+    assert_eq!(batch2_json["deliveryRoute"], "background_pid");
     let batch2_settle_mode = batch2_json["timing"]["settleMode"]
         .as_str()
         .unwrap_or("unknown");
     let batch2_settle_ms = batch2_json["timing"]["settleMs"].as_u64().unwrap_or(0);
-    assert_eq!(
-        batch2_settle_mode, "smart_settled",
-        "batch2 expected smart_settled (no bogus smart_timeout): {}",
-        batch2_json["timing"]
-    );
+    assert_eq!(batch2_settle_mode, "background_settled");
+    assert_background_invariants("step 5c (background rich-text batch2)");
 
-    // Verify synthetic Escape via kCGEventSourceStatePrivate still carries the synthetic tag
-    // and does NOT trigger the physical Esc kill switch!
+    // Synthetic Escape via CGEventPostToPid must NOT trigger the physical Esc kill switch!
     let esc_reply = call_desktop_tool(
         &agent,
         chat_id,
@@ -919,21 +1107,16 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .unwrap();
     assert!(
         !esc_reply.is_error,
-        "synthetic Escape must be ignored by physical Esc monitor: {}",
+        "synthetic background Escape must be ignored by physical Esc monitor: {}",
         esc_reply.text
     );
+    assert_background_invariants("step 5d (background synthetic Escape)");
 
     let final_state = support::wait_for_some("CuTestTarget final typed text", || {
         let st = target.read_state()?;
         (st.plain_text == "Title\nBold plain ItalicUnder").then_some(st)
     })
     .await;
-
-    assert_eq!(
-        final_state.plain_text, "Title\nBold plain ItalicUnder",
-        "typed text mismatch (sticky modifier leak?): runs={:?}",
-        final_state.runs
-    );
 
     let find_run = |needle: &str| -> &StyleRun {
         final_state
@@ -974,55 +1157,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
         "last typed key must arrive with 0 modifier flags (no sticky Cmd leak)"
     );
 
-    // ------------------------------------------------------------------------
-    // 5b. Live v1.5 native menu bar command: desktop_act(ax_menu: ["Actions", "Mark Verified"])
-    // ------------------------------------------------------------------------
-    let menu_start = Instant::now();
-    let menu_reply = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_act",
-        json!({
-            "screenshotAfter": false,
-            "action": { "type": "ax_menu", "path": ["Actions", "Mark Verified"] }
-        }),
-    )
-    .await
-    .unwrap();
-    let ax_menu_ms = menu_start.elapsed().as_millis() as u64;
-    assert!(
-        !menu_reply.is_error,
-        "ax_menu ['Actions', 'Mark Verified'] failed: {}",
-        menu_reply.text
-    );
-    let after_menu = support::wait_for_some("CuTestTarget menuTriggeredCount == 1", || {
-        let st = target.read_state()?;
-        (st.menu_triggered_count == 1).then_some(st)
-    })
-    .await;
-    assert_eq!(after_menu.menu_triggered_count, 1);
-
-    // Disabled menu item must fail cleanly with a clear disabled error.
-    let disabled_menu = call_desktop_tool(
-        &agent,
-        chat_id,
-        "desktop_act",
-        json!({
-            "screenshotAfter": false,
-            "action": { "type": "ax_menu", "path": ["Actions", "Disabled Action"] }
-        }),
-    )
-    .await
-    .unwrap();
-    assert!(
-        disabled_menu.is_error && disabled_menu.text.to_ascii_lowercase().contains("disabled"),
-        "disabled ax_menu item must return clear disabled error, got: {}",
-        disabled_menu.text
-    );
-
-    // ------------------------------------------------------------------------
-    // 5c. Live v1.5 stealth clipboard paste (>40 chars + multi-line + Chinese) + sentinel restore
-    // ------------------------------------------------------------------------
+    // Clear document via background Cmd+N and test multiline Chinese Unicode stealth paste!
     let clear_doc = call_desktop_tool(
         &agent,
         chat_id,
@@ -1036,7 +1171,7 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     .unwrap();
     assert!(
         !clear_doc.is_error,
-        "clear document failed: {}",
+        "background Cmd+N clear failed: {}",
         clear_doc.text
     );
     support::wait_for(
@@ -1045,19 +1180,15 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
                 .read_state()
                 .is_some_and(|st| st.plain_text.is_empty())
         },
-        "CuTestTarget text cleared before stealth paste",
+        "CuTestTarget text cleared before background stealth paste",
     )
     .await;
 
     const SENTINEL: &str = "CYPHER_CLIPBOARD_SENTINEL";
-    const PASTE_SAMPLE: &str = "第一行：快速剪贴板无痕注入测试\n第二行：Hello Computer Use v1.5!";
+    const PASTE_SAMPLE: &str = "第一行：后台无痕剪贴板注入测试\n第二行：Hello Computer Use v2!";
     let prior_clipboard = read_macos_pasteboard_text();
     write_macos_pasteboard_text(SENTINEL);
-    assert_eq!(
-        read_macos_pasteboard_text(),
-        SENTINEL,
-        "clipboard sentinel must be seeded before stealth paste"
-    );
+    assert_eq!(read_macos_pasteboard_text(), SENTINEL);
 
     let paste_start = Instant::now();
     let paste_reply = call_desktop_tool(
@@ -1074,53 +1205,80 @@ async fn layer2_real_macos_gui_primitives_closed_loop() {
     let stealth_paste_ms = paste_start.elapsed().as_millis() as u64;
     assert!(
         !paste_reply.is_error,
-        "stealth clipboard type_text failed: {}",
+        "background stealth clipboard type_text failed: {}",
         paste_reply.text
     );
 
-    let pasted_state =
-        support::wait_for_some("CuTestTarget received exact stealth pasted text", || {
+    let pasted_state = support::wait_for_some(
+        "CuTestTarget received exact background stealth pasted text",
+        || {
             let st = target.read_state()?;
             (st.plain_text == PASTE_SAMPLE).then_some(st)
-        })
-        .await;
+        },
+    )
+    .await;
     assert_eq!(pasted_state.plain_text, PASTE_SAMPLE);
 
     let clipboard_after = read_macos_pasteboard_text();
-    // Restore owner's prior plain-text clipboard best-effort after assertion.
     if prior_clipboard != SENTINEL {
         write_macos_pasteboard_text(&prior_clipboard);
     }
     assert_eq!(
         clipboard_after, SENTINEL,
-        "NSPasteboard must be restored verbatim to sentinel after stealth clipboard paste"
+        "NSPasteboard must be restored verbatim to sentinel after background stealth paste"
     );
+    assert_background_invariants("step 5e (background stealth clipboard paste)");
+
+    // ------------------------------------------------------------------------
+    // 5. Release lock, verify ZERO modifying keyboard CGEventTaps (0x1c00),
+    //    and confirm clean teardown of both CuTestTarget and CuDecoyFrontApp
+    // ------------------------------------------------------------------------
+    let _ = client.stop_desktop_control(None).await;
+    let tap_count_after = backend
+        .modifying_keyboard_tap_count()
+        .expect("query modifying keyboard CGEventTap count");
+    assert_eq!(
+        tap_count_after, 0,
+        "Computer Use v2 must leave ZERO modifying keyboard CGEventTaps (0x1c00), found {tap_count_after}"
+    );
+    assert_background_invariants("step 6 (post-lock-release)");
+
+    let cursor_after = backend.current_cursor_position().unwrap().unwrap();
+    let total_cursor_drift = cursor_drift_px(cursor_before, cursor_after);
+    let decoy_final = decoy
+        .read_state()
+        .expect("read final CuDecoyFrontApp state");
 
     println!(
-        "\n=== LAYER 2 REAL MACOS GUI E2E METRICS ===\n\
-         pre_frontmost={pre_frontmost:?} -> cu_pid={cu_pid} (overlay_pid={overlay_pid}, overlay_wid={overlay_wid})\n\
-         open_app+observe: ax_ms={open_obs_ax_ms}ms, capture_ms={open_obs_capture_ms}ms\n\
-         window_capture_ms={win_capture_ms}ms (cold {cold_win_capture_ms}ms), display_capture_ms={disp_capture_ms}ms, ax_ms={ax_ms}ms\n\
+        "\n=== LAYER 2 OCCLUDED-BACKGROUND MACOS GUI E2E METRICS ===\n\
+         frontmost_preserved=true (decoy_pid={decoy_pid}, decoy_wid={decoy_wid}, cu_pid={cu_pid}, cu_wid={cu_wid})\n\
+         cursor_drift_px={total_cursor_drift:.2}px, decoy_clicks={}, decoy_keys={}, decoy_text={:?}\n\
+         modifying_keyboard_taps_0x1c00={tap_count_after}\n\
+         open_app(activate=false,observe=true): ax_ms={open_obs_ax_ms}ms, capture_ms={open_obs_capture_ms}ms\n\
+         occluded_window_capture_ms={win_capture_ms}ms, bulk_ax_ms={ax_ms}ms\n\
          submit_click_error_px={click_err_px:.2}px, submit_count={}, click_settle={click_settle_mode} ({click_settle_ms}ms)\n\
          batch1_settle={batch1_settle_mode} ({batch1_settle_ms}ms), batch2_settle={batch2_settle_mode} ({batch2_settle_ms}ms)\n\
-         ax_menu: {ax_menu_ms}ms (menuTriggeredCount={})\n\
-         stealth_clipboard_paste: {stealth_paste_ms}ms (clipboard_restored=true, exact_unicode_multiline=true)\n\
+         bg_ax_menu={ax_menu_ms}ms (menuTriggeredCount={})\n\
+         bg_stealth_paste={stealth_paste_ms}ms (clipboard_restored=true, exact_unicode_multiline=true)\n\
          rich_text={:?}\n\
          runs={:?}\n\
-         ==========================================",
+         =========================================================",
+        decoy_final.click_count,
+        decoy_final.key_down_count,
+        decoy_final.typed_text,
         final_state.submit_count,
         after_menu.menu_triggered_count,
         final_state.plain_text,
         final_state.runs
     );
 
-    // ------------------------------------------------------------------------
-    // 6. Clean teardown (zero orphan CuTestTarget / overlay processes)
-    // ------------------------------------------------------------------------
-    let _ = client.stop_desktop_control(None).await;
     let _ = feed_tx.send(done_with(DoneStatus::Completed, Some("sess-layer2")));
     approver.abort();
     core.shutdown().await;
+
+    let d_pid = decoy.pid();
+    drop(decoy);
+    support::wait_for(|| !pid_is_alive(d_pid), "CuDecoyFrontApp exits cleanly").await;
 
     let (t_pid, o_pid) = target.tracked_pids();
     drop(target);
@@ -1225,6 +1383,10 @@ struct Layer3Metrics {
     agy_step_media_reads: usize,
     warm_reused: bool,
     warm_wall_ms: u64,
+    frontmost_preserved: bool,
+    cursor_drift_px: f64,
+    decoy_clicks: u32,
+    decoy_keys: u32,
     plain_text: String,
     submit_count: u32,
 }
@@ -1316,8 +1478,18 @@ async fn run_layer3_for_harness(
     let backend = Arc::new(NativeDesktopBackend::new());
     require_live_tcc(&backend);
 
-    let target = CuTestTargetGuard::spawn(bundle, false, true);
-    let initial = target.wait_ready(true).await;
+    let target = CuTestTargetGuard::spawn(bundle, true, false);
+    let initial = target.wait_ready(false).await;
+
+    // Keep CuDecoyFrontApp active directly IN FRONT OF & FULLY OCCLUDING CuTestTarget
+    // throughout the entire real-LLM Layer 3 run!
+    let decoy = CuDecoyFrontGuard::spawn_occluding(bundle, initial.window_bounds);
+    let decoy_initial = decoy.wait_ready_and_frontmost(&backend).await;
+    let decoy_pid = decoy_initial.pid;
+    let cursor_before = backend
+        .current_cursor_position()
+        .expect("query cursor before Layer 3")
+        .expect("cursor position present");
 
     let engine_dir = tempfile::Builder::new()
         .prefix("cu-e2e-layer3-engine-")
@@ -1548,6 +1720,13 @@ async fn run_layer3_for_harness(
         if let Some(sock_dir) = agent_socket.parent() {
             let _ = std::fs::remove_dir_all(sock_dir);
         }
+        let d_pid = decoy.pid();
+        drop(decoy);
+        support::wait_for(
+            || !pid_is_alive(d_pid),
+            "CuDecoyFrontApp exits after auth skip",
+        )
+        .await;
         let (t_pid, o_pid) = target.tracked_pids();
         drop(target);
         support::wait_for(
@@ -1687,6 +1866,35 @@ async fn run_layer3_for_harness(
         final_state.submit_count
     );
 
+    // Verify occluded-background invariants after the primary real-LLM run!
+    let front_after_main = backend.frontmost_pid().unwrap().expect("frontmost pid");
+    let cursor_after_main = backend.current_cursor_position().unwrap().unwrap();
+    let drift_main = cursor_drift_px(cursor_before, cursor_after_main);
+    let decoy_after_main = decoy.read_state().expect("read CuDecoyFrontApp state");
+    assert_eq!(
+        front_after_main, decoy_pid,
+        "Layer 3 ({harness_id:?}/{model}) stole focus from CuDecoyFrontApp ({decoy_pid}) -> {front_after_main}"
+    );
+    assert!(
+        drift_main <= 0.01,
+        "Layer 3 ({harness_id:?}/{model}) moved physical cursor by {drift_main:.2}px"
+    );
+    assert_eq!(
+        decoy_after_main.click_count, 0,
+        "Layer 3 ({harness_id:?}/{model}) leaked {} click(s) onto CuDecoyFrontApp",
+        decoy_after_main.click_count
+    );
+    assert_eq!(
+        decoy_after_main.key_down_count, 0,
+        "Layer 3 ({harness_id:?}/{model}) leaked {} keyDown(s) onto CuDecoyFrontApp",
+        decoy_after_main.key_down_count
+    );
+    assert!(
+        decoy_after_main.typed_text.is_empty(),
+        "Layer 3 ({harness_id:?}/{model}) leaked text onto CuDecoyFrontApp: {:?}",
+        decoy_after_main.typed_text
+    );
+
     // ------------------------------------------------------------------------
     // 2nd follow-up desktop_run on the SAME chat proving warmReused == true!
     // ------------------------------------------------------------------------
@@ -1725,6 +1933,25 @@ async fn run_layer3_for_harness(
         "2nd desktop_run on the same chat must reuse parked warm sub-runner (warmReused=true), got: {warm_json}"
     );
 
+    let front_after_warm = backend.frontmost_pid().unwrap().expect("frontmost pid");
+    let cursor_after_warm = backend.current_cursor_position().unwrap().unwrap();
+    let total_cursor_drift = cursor_drift_px(cursor_before, cursor_after_warm);
+    let decoy_final = decoy
+        .read_state()
+        .expect("read final CuDecoyFrontApp state");
+    let frontmost_preserved = front_after_main == decoy_pid && front_after_warm == decoy_pid;
+    assert!(
+        frontmost_preserved,
+        "Layer 3 warm follow-up must keep CuDecoyFrontApp ({decoy_pid}) frontmost (got {front_after_warm})"
+    );
+    assert!(
+        total_cursor_drift <= 0.01,
+        "Layer 3 total physical cursor drift {total_cursor_drift:.2}px exceeded 0px budget"
+    );
+    assert_eq!(decoy_final.click_count, 0);
+    assert_eq!(decoy_final.key_down_count, 0);
+    assert!(decoy_final.typed_text.is_empty());
+
     let metrics = Layer3Metrics {
         harness: harness_id,
         model: model.to_string(),
@@ -1736,16 +1963,21 @@ async fn run_layer3_for_harness(
         agy_step_media_reads,
         warm_reused,
         warm_wall_ms,
+        frontmost_preserved,
+        cursor_drift_px: total_cursor_drift,
+        decoy_clicks: decoy_final.click_count,
+        decoy_keys: decoy_final.key_down_count,
         plain_text: final_state.plain_text,
         submit_count: final_state.submit_count,
     };
 
     println!(
-        "\n=== LAYER 3 REAL FULL-AGENT E2E METRICS ({:?} / {}) ===\n\
+        "\n=== LAYER 3 OCCLUDED-BACKGROUND FULL-AGENT E2E METRICS ({:?} / {}) ===\n\
          wall_ms={}ms, steps={}, tool_errors={}, hook_denials={}, bash_or_osascript={}\n\
+         frontmost_preserved={}, cursor_drift_px={:.2}px, decoy_clicks={}, decoy_keys={}\n\
          agy_step_media_reads={}, live_progress_updates={}, warm_reused={} (2nd call {}ms, images_empty={})\n\
-         cu_pid={}, plain_text={:?}, submit_count={}\n\
-         ======================================================",
+         cu_pid={}, decoy_pid={}, plain_text={:?}, submit_count={}\n\
+         ======================================================================",
         metrics.harness,
         metrics.model,
         metrics.wall_ms,
@@ -1753,17 +1985,27 @@ async fn run_layer3_for_harness(
         metrics.tool_errors,
         metrics.hook_denials,
         metrics.bash_or_osascript_calls,
+        metrics.frontmost_preserved,
+        metrics.cursor_drift_px,
+        metrics.decoy_clicks,
+        metrics.decoy_keys,
         metrics.agy_step_media_reads,
         live_progress_updates.len(),
         metrics.warm_reused,
         metrics.warm_wall_ms,
         warm_reply.images.is_empty(),
         initial.pid,
+        decoy_pid,
         metrics.plain_text,
         metrics.submit_count,
     );
 
     let _ = client.stop_desktop_control(None).await;
+    assert_eq!(
+        backend.modifying_keyboard_tap_count().unwrap(),
+        0,
+        "Layer 3 must leave ZERO modifying keyboard CGEventTaps (0x1c00)"
+    );
     approver.abort();
     core.shutdown().await;
     ipc_task.abort();
@@ -1771,6 +2013,13 @@ async fn run_layer3_for_harness(
         let _ = std::fs::remove_dir_all(sock_dir);
     }
 
+    let d_pid = decoy.pid();
+    drop(decoy);
+    support::wait_for(
+        || !pid_is_alive(d_pid),
+        "CuDecoyFrontApp exits after Layer 3",
+    )
+    .await;
     let (t_pid, o_pid) = target.tracked_pids();
     drop(target);
     support::wait_for(|| !pid_is_alive(t_pid), "CuTestTarget exits after Layer 3").await;

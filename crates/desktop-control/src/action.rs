@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::backend::DesktopBackend;
 use crate::error::{DesktopError, DesktopResult};
 use crate::policy::AccessPolicy;
-use crate::types::HitTestResult;
+use crate::types::{DeliveryRoute, HitTestResult};
 
 /// Maximum duration allowed for a single `Wait` or `Drag` action (5 seconds).
 pub const MAX_WAIT_MS: u64 = 5_000;
@@ -548,6 +548,9 @@ pub struct ActionOutcome {
     /// End-point hit-test for multi-point actions such as `drag`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_hit_test: Option<HitTestResult>,
+    /// Transport route used to deliver this action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_route: Option<DeliveryRoute>,
 }
 
 /// Outcome of a completed action batch.
@@ -804,6 +807,7 @@ where
                     action_kind: action.kind_name().to_string(),
                     hit_test: None,
                     end_hit_test: None,
+                    delivery_route: None,
                 }
             }
             _ => {

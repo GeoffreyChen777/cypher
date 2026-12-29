@@ -10,11 +10,11 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, BatchOutcome, BlockedReason,
-    CancellationToken, DesktopAction, DesktopBackend, DesktopError, EscMonitorGuard,
-    FrameSignature, HitTestResult, HudState, ImageFormat, MAX_SCREENSHOT_DIMENSION, OpenAppOutcome,
-    Point, ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput,
-    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
-    WindowInfo, normalize_app_name, validate_batch,
+    CancellationToken, DeliveryRoute, DesktopAction, DesktopBackend, DesktopError, DesktopTarget,
+    EscMonitorGuard, FocusMode, FrameSignature, HitTestResult, HudState, ImageFormat,
+    MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, Point, ResolvedAppInfo, ScreenshotCoordinateSpace,
+    ScreenshotMarker, ScreenshotOutput, ScreenshotRequest, ScreenshotTarget, SystemSettingsPane,
+    TccPermission, TccStatus, UiRefTable, WindowInfo, normalize_app_name, validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
@@ -37,12 +37,12 @@ use super::runner::{
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
     COMPUTER_USE_APPROVE_ALL_APPS_OPTION, COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode,
-    DEFAULT_FALLBACK_SETTLE_MS, DEFAULT_SMART_SETTLE_MAX_MS, MAX_POST_ACTION_SETTLE_MS,
-    OPEN_APP_POLL_INTERVAL_MS, POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS,
-    SMART_SETTLE_POLL_INTERVAL_MS, SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction,
-    app_approval_question, batch_has_mutating_action, display_capture_approval_question,
-    parse_act_args, parse_inspect_ui_args, parse_run_args, parse_screenshot_args,
-    parse_windows_args,
+    DEFAULT_BACKGROUND_SETTLE_CAP_MS, DEFAULT_BACKGROUND_SETTLE_MS, DEFAULT_FALLBACK_SETTLE_MS,
+    DEFAULT_SMART_SETTLE_MAX_MS, MAX_POST_ACTION_SETTLE_MS, OPEN_APP_POLL_INTERVAL_MS,
+    POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS, SMART_SETTLE_POLL_INTERVAL_MS,
+    SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction, app_approval_question,
+    batch_has_mutating_action, display_capture_approval_question, parse_act_args,
+    parse_inspect_ui_args, parse_run_args, parse_screenshot_args, parse_windows_args,
 };
 
 /// Default inactivity window before an idle desktop control lock is released.
@@ -242,6 +242,7 @@ struct ActiveDesktopLock {
     stream_active: bool,
     ui_refs: UiRefTable,
     active_window_id: Option<u32>,
+    active_window_pid: Option<u32>,
     last_screenshot: Option<SessionScreenshotSpace>,
     scratch_dir: PathBuf,
     next_screenshot_seq: u64,
@@ -774,6 +775,7 @@ impl DesktopController {
                     stream_active: false,
                     ui_refs: UiRefTable::new(),
                     active_window_id: None,
+                    active_window_pid: None,
                     last_screenshot: None,
                     scratch_dir,
                     next_screenshot_seq: 1,
@@ -1011,8 +1013,12 @@ impl DesktopController {
                     .check_window(&focused)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
 
-                self.inner
-                    .on_window_focused(guard.lock_id(), focused.window_id, guard.backend());
+                self.inner.on_window_focused(
+                    guard.lock_id(),
+                    focused.window_id,
+                    Some(focused.pid),
+                    guard.backend(),
+                );
                 guard.update_hud("Focused window", Some(focused.app_name.clone()));
 
                 let should_observe =
@@ -1061,6 +1067,7 @@ impl DesktopController {
             WindowsAction::OpenApp {
                 app_name,
                 bundle_id,
+                activate,
                 wait_ms,
                 observe,
             } => {
@@ -1068,6 +1075,7 @@ impl DesktopController {
                     guard,
                     app_name,
                     bundle_id,
+                    activate,
                     wait_ms,
                     observe,
                     tool_call_id,
@@ -1084,6 +1092,7 @@ impl DesktopController {
         guard: &DesktopGuard,
         app_name: Option<String>,
         bundle_id: Option<String>,
+        activate: bool,
         wait_ms: u64,
         observe: Option<bool>,
         tool_call_id: Option<String>,
@@ -1156,13 +1165,14 @@ impl DesktopController {
         let act_start = std::time::Instant::now();
         let backend = Arc::clone(guard.backend());
         let policy = guard.policy().clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || backend.open_app(&effective_query, &policy))
-                .await
-                .map_err(|err| {
-                    DesktopToolError::ToolFailed(format!("desktop open_app task failed: {err}"))
-                })?
-                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            backend.open_app_with_options(&effective_query, activate, &policy)
+        })
+        .await
+        .map_err(|err| {
+            DesktopToolError::ToolFailed(format!("desktop open_app task failed: {err}"))
+        })?
+        .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
         let act_ms = elapsed_ms(act_start);
 
         // Defense-in-depth policy check on launched/activated outcome.
@@ -1218,8 +1228,12 @@ impl DesktopController {
                 .policy()
                 .check_window(win)
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-            self.inner
-                .on_window_focused(guard.lock_id(), win.window_id, guard.backend());
+            self.inner.on_window_focused(
+                guard.lock_id(),
+                win.window_id,
+                Some(win.pid),
+                guard.backend(),
+            );
             guard.update_hud("Opened application", Some(win.app_name.clone()));
         }
 
@@ -1344,6 +1358,7 @@ impl DesktopController {
                                 entries,
                             );
                             active.active_window_id = Some(window_id);
+                            active.active_window_pid = Some(snapshot.pid);
                         }
                     }
                     obs.generation = Some(snapshot.generation);
@@ -1432,13 +1447,18 @@ impl DesktopController {
         self.inner.ensure_esc_monitor_for_accessibility(guard)?;
 
         let listed = self.list_windows_filtered(guard).await?;
+        let bound_window_id = {
+            let slot = lock(&self.inner.lock_state);
+            slot.as_ref()
+                .filter(|a| a.lock_id == guard.lock_id())
+                .and_then(|active| active.active_window_id)
+        };
         let window_id = match requested_window_id {
             Some(id) => id,
-            None => listed
-                .iter()
-                .find(|w| w.is_focused)
-                .or_else(|| listed.first())
-                .map(|w| w.window_id)
+            None => bound_window_id
+                .filter(|id| listed.iter().any(|w| w.window_id == *id))
+                .or_else(|| listed.iter().find(|w| w.is_focused).map(|w| w.window_id))
+                .or_else(|| listed.first().map(|w| w.window_id))
                 .ok_or_else(|| {
                     DesktopToolError::ToolFailed(
                         "no eligible visible window found to inspect; pass windowId explicitly"
@@ -1514,6 +1534,7 @@ impl DesktopController {
                     active.last_screenshot = None;
                     active.active_window_id = Some(window_id);
                 }
+                active.active_window_pid = Some(snapshot.pid);
             }
         }
 
@@ -1720,22 +1741,10 @@ impl DesktopController {
             .unwrap_or_else(|| batch_has_mutating_action(&actions));
         let requested_settle_ms = parsed.settle_ms;
 
-        // Pre-flight defense-in-depth policy & per-session app approval checks for all actions.
-        let preflight_focused_window = self
-            .preflight_actions(
-                guard,
-                &actions,
-                parsed.expected_generation,
-                tool_call_id.clone(),
-            )
-            .await?;
-        guard.ensure_not_cancelled()?;
-
-        // Snapshot expected target window before the batch mutates active_window_id, so we
-        // can detect clicks/drags that landed on desktop, Dock, or an unexpected window/app.
-        let has_click_or_drag = actions
-            .iter()
-            .any(|a| matches!(a, DesktopAction::Click { .. } | DesktopAction::Drag { .. }));
+        // Snapshot the session's bound target window upfront so background-mode preflight
+        // and PID-targeted execution can operate directly on an occluded window without
+        // rejecting clicks covered by the user's foreground app or stealing focus.
+        let focus_mode = parsed.focus_mode;
         let expected_window_id = {
             let slot = lock(&self.inner.lock_state);
             slot.as_ref()
@@ -1746,11 +1755,26 @@ impl DesktopController {
                         .or_else(|| active.last_screenshot.and_then(|s| s.window_id))
                 })
         };
-        let expected_window = if has_click_or_drag && let Some(exp_id) = expected_window_id {
-            self.find_listed_window(guard, exp_id).await.ok().flatten()
+        let bound_window = if let Some(exp_id) = expected_window_id {
+            self.find_listed_window(guard, exp_id).await?
         } else {
             None
         };
+
+        // Pre-flight defense-in-depth policy & per-session app approval checks for all actions.
+        let preflight_focused_window = self
+            .preflight_actions(
+                guard,
+                &actions,
+                focus_mode,
+                bound_window.as_ref(),
+                parsed.expected_generation,
+                tool_call_id.clone(),
+            )
+            .await?;
+        guard.ensure_not_cancelled()?;
+
+        let expected_window = bound_window.clone();
 
         // Sample pre-action baseline frame signature for Smart Settle when SCStream is active.
         let baseline_frame = if should_screenshot_after && requested_settle_ms != Some(0) {
@@ -1779,11 +1803,13 @@ impl DesktopController {
         let lock_id = guard.lock_id();
         let inner = Arc::clone(&self.inner);
         let actions_for_exec = actions;
+        let bound_window_for_exec = bound_window;
 
         let (outcome, ax_ms_opt): (BatchOutcome, Option<u64>) = tokio::task::spawn_blocking(move || {
             let mut completed = Vec::with_capacity(actions_for_exec.len());
             let mut ax_dur = Duration::ZERO;
             let mut ran_ax = false;
+            let mut live_bound_window = bound_window_for_exec;
             for (index, action) in actions_for_exec.iter().enumerate() {
                 if cancel.is_cancelled() {
                     return Err(DesktopError::Aborted {
@@ -1794,89 +1820,153 @@ impl DesktopController {
                     });
                 }
 
-                // Re-verify focused window before keyboard or menu bar input. If Cypher itself is
-                // frontmost (for example right after the user clicked Allow on an approval
-                // card), cooperatively refocus this lock's previously approved, policy-allowed
-                // target window when still on-screen; otherwise fail closed with SelfBlocked.
+                // Resolve PID-targeted background context when in background mode and the
+                // action targets our bound window (pointer coordinates inside its live frame,
+                // or keyboard / menu / AX actions).
+                let step_target: Option<DesktopTarget> = if focus_mode == FocusMode::Background {
+                    match (action, live_bound_window.as_ref()) {
+                        (
+                            DesktopAction::Click { x, y, .. }
+                            | DesktopAction::MoveMouse { x, y }
+                            | DesktopAction::Scroll { x, y, .. },
+                            Some(tw),
+                        ) if tw.bounds.contains_point(Point::new(*x, *y)) => {
+                            Some(DesktopTarget::from_window(tw, FocusMode::Background))
+                        }
+                        (
+                            DesktopAction::Drag {
+                                from_x,
+                                from_y,
+                                to_x,
+                                to_y,
+                                ..
+                            },
+                            Some(tw),
+                        ) if tw.bounds.contains_point(Point::new(*from_x, *from_y))
+                            && tw.bounds.contains_point(Point::new(*to_x, *to_y)) =>
+                        {
+                            Some(DesktopTarget::from_window(tw, FocusMode::Background))
+                        }
+                        (
+                            DesktopAction::TypeText { .. }
+                            | DesktopAction::Hotkey { .. }
+                            | DesktopAction::AxMenu { .. }
+                            | DesktopAction::AxPress { .. }
+                            | DesktopAction::AxSetValue { .. },
+                            Some(tw),
+                        ) => Some(DesktopTarget::from_window(tw, FocusMode::Background)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+
+                // Re-verify target policy & approval before keyboard or menu bar input.
                 if matches!(
                     action,
                     DesktopAction::TypeText { .. }
                         | DesktopAction::Hotkey { .. }
                         | DesktopAction::AxMenu { .. }
                 ) {
-                    if backend
-                        .frontmost_pid()?
-                        .is_some_and(|pid| policy.is_self_pid(pid))
-                    {
-                        let candidate_ids = {
-                            let slot = lock(&inner.lock_state);
-                            let (active_wid, shot_wid) = slot
-                                .as_ref()
-                                .filter(|a| a.lock_id == lock_id)
-                                .map(|active| {
-                                    (
-                                        active.active_window_id,
-                                        active.last_screenshot.and_then(|s| s.window_id),
-                                    )
-                                })
-                                .unwrap_or((None, None));
-                            [active_wid, preflight_focused_window, shot_wid]
-                        };
-                        let listed = backend.list_windows(&policy)?;
-                        let refocus_target = candidate_ids.into_iter().flatten().find_map(|wid| {
-                            listed.iter().find(|w| {
-                                w.window_id == wid
-                                    && policy.check_window(w).is_ok()
-                                    && inner.is_approved(
-                                        &chat_id,
-                                        &ApprovalKey::for_window(
-                                            w.pid,
-                                            &w.app_name,
-                                            w.bundle_id.as_deref(),
-                                        ),
-                                    )
-                            })
-                        });
-                        if let Some(target) = refocus_target {
-                            tracing::debug!(
-                                chat = %chat_id,
-                                window_id = target.window_id,
-                                app = %target.app_name,
-                                "Cypher is frontmost before keyboard action; auto-refocusing approved target window"
-                            );
-                            if backend.focus_window(target.window_id, &policy).is_ok() {
-                                let mut slot = lock(&inner.lock_state);
-                                if let Some(active) =
-                                    slot.as_mut().filter(|a| a.lock_id == lock_id)
-                                    && active.active_window_id.is_none()
-                                {
-                                    active.active_window_id = Some(target.window_id);
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(front_pid) = backend.frontmost_pid()?
-                        && policy.is_self_pid(front_pid)
-                    {
-                        return Err(DesktopError::SelfBlocked { pid: front_pid });
-                    }
-
-                    let listed = backend.list_windows(&policy)?;
-                    if let Some(focused) = listed.iter().find(|w| w.is_focused) {
-                        policy.check_window(focused)?;
+                    if let Some(ref bg_target) = step_target {
+                        // Background PID-targeted delivery: enforce hard policy + approval
+                        // strictly on the bound background target WITHOUT touching or
+                        // requiring frontmost focus.
+                        policy.check_target(bg_target.pid, bg_target.bundle_id.as_deref())?;
                         let key = ApprovalKey::for_window(
-                            focused.pid,
-                            &focused.app_name,
-                            focused.bundle_id.as_deref(),
+                            bg_target.pid,
+                            bg_target.app_name.as_deref().unwrap_or(""),
+                            bg_target.bundle_id.as_deref(),
                         );
                         if !inner.is_approved(&chat_id, &key) {
                             return Err(DesktopError::InvalidArgument {
                                 detail: format!(
-                                    "focused application '{}' is not approved for this session; focus or approve it before sending keyboard input",
-                                    focused.app_name
+                                    "target application '{}' is not approved for this session; open or approve it before sending input",
+                                    bg_target.app_name.as_deref().unwrap_or("Application")
                                 ),
                             });
+                        }
+                    } else {
+                        // Foreground / unbound path: if Cypher itself is frontmost (e.g. right
+                        // after the user clicked Allow on an approval card), cooperatively
+                        // refocus this lock's previously approved, policy-allowed target window
+                        // when still on-screen; otherwise fail closed with SelfBlocked.
+                        if backend
+                            .frontmost_pid()?
+                            .is_some_and(|pid| policy.is_self_pid(pid))
+                        {
+                            let candidate_ids = {
+                                let slot = lock(&inner.lock_state);
+                                let (active_wid, shot_wid) = slot
+                                    .as_ref()
+                                    .filter(|a| a.lock_id == lock_id)
+                                    .map(|active| {
+                                        (
+                                            active.active_window_id,
+                                            active.last_screenshot.and_then(|s| s.window_id),
+                                        )
+                                    })
+                                    .unwrap_or((None, None));
+                                [active_wid, preflight_focused_window, shot_wid]
+                            };
+                            let listed = backend.list_windows(&policy)?;
+                            let refocus_target =
+                                candidate_ids.into_iter().flatten().find_map(|wid| {
+                                    listed.iter().find(|w| {
+                                        w.window_id == wid
+                                            && policy.check_window(w).is_ok()
+                                            && inner.is_approved(
+                                                &chat_id,
+                                                &ApprovalKey::for_window(
+                                                    w.pid,
+                                                    &w.app_name,
+                                                    w.bundle_id.as_deref(),
+                                                ),
+                                            )
+                                    })
+                                });
+                            if let Some(target) = refocus_target {
+                                tracing::debug!(
+                                    chat = %chat_id,
+                                    window_id = target.window_id,
+                                    app = %target.app_name,
+                                    "Cypher is frontmost before foreground keyboard action; auto-refocusing approved target window"
+                                );
+                                if backend.focus_window(target.window_id, &policy).is_ok() {
+                                    let mut slot = lock(&inner.lock_state);
+                                    if let Some(active) =
+                                        slot.as_mut().filter(|a| a.lock_id == lock_id)
+                                        && active.active_window_id.is_none()
+                                    {
+                                        active.active_window_id = Some(target.window_id);
+                                        active.active_window_pid = Some(target.pid);
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(front_pid) = backend.frontmost_pid()?
+                            && policy.is_self_pid(front_pid)
+                        {
+                            return Err(DesktopError::SelfBlocked { pid: front_pid });
+                        }
+
+                        let listed = backend.list_windows(&policy)?;
+                        if let Some(focused) = listed.iter().find(|w| w.is_focused) {
+                            policy.check_window(focused)?;
+                            let key = ApprovalKey::for_window(
+                                focused.pid,
+                                &focused.app_name,
+                                focused.bundle_id.as_deref(),
+                            );
+                            if !inner.is_approved(&chat_id, &key) {
+                                return Err(DesktopError::InvalidArgument {
+                                    detail: format!(
+                                        "focused application '{}' is not approved for this session; focus or approve it before sending keyboard input",
+                                        focused.app_name
+                                    ),
+                                });
+                            }
                         }
                     }
                 }
@@ -1903,10 +1993,16 @@ impl DesktopController {
                             action_kind: action.kind_name().to_string(),
                             hit_test: None,
                             end_hit_test: None,
+                            delivery_route: None,
                         }
                     }
                     _ => {
-                        let mut out = match backend.perform_action(action, &policy, &cancel) {
+                        let mut out = match backend.perform_action_targeted(
+                            action,
+                            step_target.as_ref(),
+                            &policy,
+                            &cancel,
+                        ) {
                             Ok(out) => out,
                             Err(DesktopError::Aborted { reason, .. }) => {
                                 return Err(DesktopError::Aborted {
@@ -1917,6 +2013,21 @@ impl DesktopController {
                             Err(other) => return Err(other),
                         };
                         out.index = index;
+                        // If a foreground click/drag landed on a different window than our
+                        // bound target, switch subsequent actions in this batch to foreground
+                        // so follow-up TypeText/Hotkey hits the newly clicked window.
+                        if step_target.is_none()
+                            && matches!(
+                                action,
+                                DesktopAction::Click { .. } | DesktopAction::Drag { .. }
+                            )
+                            && let Some(hit_wid) = out.hit_test.as_ref().and_then(|h| h.window_id)
+                            && live_bound_window
+                                .as_ref()
+                                .is_some_and(|tw| tw.window_id != hit_wid)
+                        {
+                            live_bound_window = None;
+                        }
                         out
                     }
                 };
@@ -1940,6 +2051,8 @@ impl DesktopController {
         // fired as the last action completed aborts cleanly instead of skipping post-action settle.
         guard.ensure_not_cancelled()?;
 
+        let delivery_route = summarize_delivery_route(&outcome.completed);
+
         // Check landed click/drag hit-tests against desktop, Dock, or expected target window.
         let hit_mismatch = detect_hit_mismatch(
             &outcome.completed,
@@ -1960,7 +2073,7 @@ impl DesktopController {
                             && !is_window_server_hit(hit)
                             && !is_finder_desktop_hit(hit, expected_window.as_ref())
                     })
-                    .and_then(|hit| hit.window_id)
+                    .and_then(|hit| hit.window_id.map(|wid| (wid, hit.pid)))
             } else {
                 None
             }
@@ -1975,16 +2088,17 @@ impl DesktopController {
                 })
                 .and_then(|hit| hit.window_id)
         });
-        if let Some(target_window_id) = clicked_window {
+        if let Some((target_window_id, target_pid)) = clicked_window {
             self.inner.on_window_targeted_by_act(
                 guard.lock_id(),
                 target_window_id,
+                target_pid,
                 guard.backend(),
             );
         }
 
         if should_screenshot_after
-            && let Some((target, target_display_id)) = self
+            && let Some((target, target_display_id, is_background_window)) = self
                 .resolve_post_action_screenshot_target(guard, last_pointer_window)
                 .await?
         {
@@ -1993,6 +2107,7 @@ impl DesktopController {
                     guard,
                     baseline_frame,
                     target_display_id,
+                    is_background_window,
                     requested_settle_ms,
                     trailing_wait_ms,
                 )
@@ -2104,6 +2219,11 @@ impl DesktopController {
                         "screenshot": shot_meta,
                         "timing": timing,
                     });
+                    if let Some(route) = delivery_route
+                        && let Some(obj) = payload.as_object_mut()
+                    {
+                        obj.insert("deliveryRoute".into(), serde_json::json!(route));
+                    }
                     attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
                     return Ok(DesktopToolReply::with_image(
                         payload.to_string(),
@@ -2144,6 +2264,11 @@ impl DesktopController {
             "completed": outcome.completed,
             "timing": timing,
         });
+        if let Some(route) = delivery_route
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("deliveryRoute".into(), serde_json::json!(route));
+        }
         attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
         Ok(DesktopToolReply::ok(payload.to_string()))
     }
@@ -2162,6 +2287,7 @@ impl DesktopController {
         guard: &DesktopGuard,
         baseline: Option<FrameSignature>,
         target_display_id: Option<u32>,
+        is_background_window: bool,
         requested_settle_ms: Option<u64>,
         trailing_wait_ms: u64,
     ) -> Result<(u64, SettleMode), DesktopToolError> {
@@ -2170,6 +2296,24 @@ impl DesktopController {
         }
 
         let start = std::time::Instant::now();
+
+        // Full-display SCStream observes the user's frontmost occluding window rather than
+        // pixel updates inside a background window. Use a short bounded settle so occluded
+        // background windows never stall for `SmartTimeout` (1200ms) or a large `maxSettleMs`.
+        if is_background_window {
+            let target_ms = match requested_settle_ms {
+                Some(ms) => ms
+                    .min(DEFAULT_BACKGROUND_SETTLE_CAP_MS)
+                    .saturating_sub(trailing_wait_ms),
+                None => DEFAULT_BACKGROUND_SETTLE_MS.saturating_sub(trailing_wait_ms),
+            };
+            if target_ms > 0 {
+                cancellable_sleep(guard, Duration::from_millis(target_ms)).await?;
+            }
+            guard.ensure_not_cancelled()?;
+            return Ok((elapsed_ms(start), SettleMode::BackgroundSettled));
+        }
+
         let skip_initial_wait = trailing_wait_ms >= SMART_SETTLE_INITIAL_WAIT_MS;
         let baseline_usable = baseline.as_ref().is_some_and(|base| {
             target_display_id.is_none_or(|tid| base.display_id.is_none_or(|bid| bid == tid))
@@ -2266,7 +2410,7 @@ impl DesktopController {
         &self,
         guard: &DesktopGuard,
         last_pointer_window: Option<u32>,
-    ) -> Result<Option<(ScreenshotTarget, Option<u32>)>, DesktopToolError> {
+    ) -> Result<Option<(ScreenshotTarget, Option<u32>, bool)>, DesktopToolError> {
         let (active_window_id, last_screenshot) = {
             let slot = lock(&self.inner.lock_state);
             match slot.as_ref().filter(|a| a.lock_id == guard.lock_id()) {
@@ -2302,6 +2446,7 @@ impl DesktopController {
                         window_id: candidate_id,
                     },
                     Some(win.display_id),
+                    !win.is_focused,
                 )));
             }
         }
@@ -2319,6 +2464,7 @@ impl DesktopController {
                     display_id: Some(last.display_id),
                 },
                 Some(last.display_id),
+                false,
             )));
         }
 
@@ -2332,11 +2478,16 @@ impl DesktopController {
                     window_id: focused.window_id,
                 },
                 Some(focused.display_id),
+                false,
             )));
         }
 
         if display_approved {
-            return Ok(Some((ScreenshotTarget::Display { display_id: None }, None)));
+            return Ok(Some((
+                ScreenshotTarget::Display { display_id: None },
+                None,
+                false,
+            )));
         }
 
         Ok(None)
@@ -2441,6 +2592,8 @@ impl DesktopController {
         &self,
         guard: &DesktopGuard,
         actions: &[DesktopAction],
+        focus_mode: FocusMode,
+        bound_window: Option<&WindowInfo>,
         expected_generation: Option<u64>,
         tool_call_id: Option<String>,
     ) -> Result<Option<u32>, DesktopToolError> {
@@ -2492,8 +2645,28 @@ impl DesktopController {
                 | DesktopAction::MoveMouse { x, y }
                 | DesktopAction::Scroll { x, y, .. } => {
                     saw_pointer_or_ax = true;
-                    self.preflight_point(guard, *x, *y, tool_call_id.clone())
+                    if focus_mode == FocusMode::Background
+                        && let Some(tw) = bound_window
+                        && tw.bounds.contains_point(Point::new(*x, *y))
+                    {
+                        guard
+                            .policy()
+                            .check_window(tw)
+                            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                        self.ensure_app_approved(
+                            guard,
+                            tw.pid,
+                            &tw.app_name,
+                            tw.bundle_id.as_deref(),
+                            "send pointer input",
+                            "desktop_act",
+                            tool_call_id.clone(),
+                        )
                         .await?;
+                    } else {
+                        self.preflight_point(guard, *x, *y, tool_call_id.clone())
+                            .await?;
+                    }
                 }
                 DesktopAction::Drag {
                     from_x,
@@ -2503,15 +2676,53 @@ impl DesktopController {
                     ..
                 } => {
                     saw_pointer_or_ax = true;
-                    self.preflight_point(guard, *from_x, *from_y, tool_call_id.clone())
+                    if focus_mode == FocusMode::Background
+                        && let Some(tw) = bound_window
+                        && tw.bounds.contains_point(Point::new(*from_x, *from_y))
+                        && tw.bounds.contains_point(Point::new(*to_x, *to_y))
+                    {
+                        guard
+                            .policy()
+                            .check_window(tw)
+                            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                        self.ensure_app_approved(
+                            guard,
+                            tw.pid,
+                            &tw.app_name,
+                            tw.bundle_id.as_deref(),
+                            "send pointer input",
+                            "desktop_act",
+                            tool_call_id.clone(),
+                        )
                         .await?;
-                    self.preflight_point(guard, *to_x, *to_y, tool_call_id.clone())
-                        .await?;
+                    } else {
+                        self.preflight_point(guard, *from_x, *from_y, tool_call_id.clone())
+                            .await?;
+                        self.preflight_point(guard, *to_x, *to_y, tool_call_id.clone())
+                            .await?;
+                    }
                 }
                 DesktopAction::TypeText { .. }
                 | DesktopAction::Hotkey { .. }
                 | DesktopAction::AxMenu { .. } => {
-                    if !saw_pointer_or_ax {
+                    if focus_mode == FocusMode::Background
+                        && let Some(tw) = bound_window
+                    {
+                        guard
+                            .policy()
+                            .check_window(tw)
+                            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                        self.ensure_app_approved(
+                            guard,
+                            tw.pid,
+                            &tw.app_name,
+                            tw.bundle_id.as_deref(),
+                            "send keyboard input",
+                            "desktop_act",
+                            tool_call_id.clone(),
+                        )
+                        .await?;
+                    } else if !saw_pointer_or_ax {
                         keyboard_seen_without_prior_focus_target = true;
                     }
                 }
@@ -3189,20 +3400,32 @@ impl DesktopInner {
         &self,
         lock_id: u64,
         focused_window_id: u32,
+        focused_pid: Option<u32>,
         backend: &Arc<dyn DesktopBackend>,
     ) {
         let mut invalidate_backend = false;
+        let mut release_bg_focus = false;
         {
             let mut slot = lock(&self.lock_state);
             if let Some(active) = slot.as_mut()
                 && active.lock_id == lock_id
-                && active.active_window_id != Some(focused_window_id)
             {
-                active.ui_refs.invalidate();
-                active.last_screenshot = None;
-                active.active_window_id = Some(focused_window_id);
-                invalidate_backend = true;
+                if active.active_window_id != Some(focused_window_id) {
+                    if active.active_window_id.is_some() {
+                        release_bg_focus = true;
+                    }
+                    active.ui_refs.invalidate();
+                    active.last_screenshot = None;
+                    active.active_window_id = Some(focused_window_id);
+                    invalidate_backend = true;
+                }
+                if focused_pid.is_some() {
+                    active.active_window_pid = focused_pid;
+                }
             }
+        }
+        if release_bg_focus {
+            let _ = backend.release_background_focus();
         }
         if invalidate_backend {
             backend.invalidate_refs();
@@ -3213,9 +3436,11 @@ impl DesktopInner {
         &self,
         lock_id: u64,
         target_window_id: u32,
+        target_pid: Option<u32>,
         backend: &Arc<dyn DesktopBackend>,
     ) {
         let mut invalidate_backend = false;
+        let mut release_bg_focus = false;
         {
             let mut slot = lock(&self.lock_state);
             if let Some(active) = slot.as_mut()
@@ -3227,13 +3452,20 @@ impl DesktopInner {
                         active.last_screenshot = None;
                         active.active_window_id = Some(target_window_id);
                         invalidate_backend = true;
+                        release_bg_focus = true;
                     }
                     None => {
                         active.active_window_id = Some(target_window_id);
                     }
                     Some(_) => {}
                 }
+                if target_pid.is_some() {
+                    active.active_window_pid = target_pid;
+                }
             }
+        }
+        if release_bg_focus {
+            let _ = backend.release_background_focus();
         }
         if invalidate_backend {
             backend.invalidate_refs();
@@ -3322,6 +3554,9 @@ fn teardown_lock(mut active: ActiveDesktopLock, reason: ReleaseReason, from_esca
     active.ui_refs.invalidate();
     active.last_screenshot = None;
     active.backend.invalidate_refs();
+    if let Err(err) = active.backend.release_background_focus() {
+        tracing::debug!(error = %err, "background focus release failed on lock release");
+    }
     if let Err(err) = active.backend.stop_capture_stream() {
         tracing::debug!(error = %err, "persistent SCStream stop failed on lock release");
     }
@@ -3802,6 +4037,16 @@ fn attach_window_observation(
         payload.insert("screenshot".into(), screenshot);
     }
     obs.image
+}
+
+fn summarize_delivery_route(completed: &[ActionOutcome]) -> Option<DeliveryRoute> {
+    if completed
+        .iter()
+        .any(|step| step.delivery_route == Some(DeliveryRoute::GuardedForegroundFallback))
+    {
+        return Some(DeliveryRoute::GuardedForegroundFallback);
+    }
+    completed.iter().rev().find_map(|step| step.delivery_route)
 }
 
 fn attach_hit_mismatch(payload: &mut Value, mismatch: Option<&HitMismatchWarning>) {

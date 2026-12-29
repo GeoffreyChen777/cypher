@@ -11,18 +11,205 @@
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 
+#import <dlfcn.h>
 #import <math.h>
 #import <os/lock.h>
 #import <pthread.h>
 #import <stdatomic.h>
 #import <stdlib.h>
 #import <string.h>
+#import <time.h>
 #import <unistd.h>
 
-// Private-but-standard ApplicationServices symbol mapping an AXUIElement window to its CGWindowID.
-// Weak-imported so we cleanly fall back to bounds/title matching if ever unavailable.
-extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *out)
-    __attribute__((weak_import));
+// ============================================================================
+// Clean-Room Dynamic macOS SPI Soft-Link Table (dlopen/dlsym, dispatch_once)
+// ============================================================================
+
+typedef uint32_t CypherCGSConnectionID;
+typedef void (*CypherCGSConnectionNotifyProc)(
+    uint32_t type,
+    void *data,
+    size_t dataLength,
+    void *userParameter,
+    CypherCGSConnectionID cid
+);
+
+typedef struct {
+    // CoreGraphics
+    void (*CGEventSetWindowLocation)(CGEventRef event, CGPoint location);
+    CypherCGSConnectionID (*CGSMainConnectionID)(void);
+    CGError (*CGSRegisterConnectionNotifyProc)(
+        CypherCGSConnectionID cid,
+        CypherCGSConnectionNotifyProc proc,
+        uint32_t event,
+        void *context
+    );
+    CGError (*CGSRemoveConnectionNotifyProc)(
+        CypherCGSConnectionID cid,
+        CypherCGSConnectionNotifyProc proc,
+        uint32_t event,
+        void *context
+    );
+    CGError (*CGSRequestNotificationsForWindows)(
+        CypherCGSConnectionID cid,
+        const CGWindowID *windowList,
+        int32_t count
+    );
+    CGError (*CGSGetWindowBounds)(
+        CypherCGSConnectionID cid,
+        CGWindowID wid,
+        CGRect *outBounds
+    );
+    CGError (*CGSGetScreenRectForWindow)(
+        CypherCGSConnectionID cid,
+        CGWindowID wid,
+        CGRect *outRect
+    );
+
+    // HIServices
+    AXError (*AXUIElementCopyHierarchy)(
+        AXUIElementRef element,
+        CFArrayRef attributes,
+        CFDictionaryRef options,
+        CFTypeRef *outHierarchy
+    );
+    CFStringRef kSkipInspectionForAttributesKey;
+    CFStringRef kArrayAttributesKey;
+    CFStringRef kTruncateStringsKey;
+    CFStringRef kMaxArrayCountKey;
+    CFStringRef kResultValueKey;
+    CFStringRef kResultCountKey;
+    CFStringRef kIncompleteResultKey;
+    AXError (*AXUIElementGetWindow)(AXUIElementRef element, CGWindowID *outWindow);
+    AXError (*AXUIElementGetActualPid)(AXUIElementRef element, pid_t *outPid);
+    OSStatus (*SetApplicationDesiresAttention)(
+        const ProcessSerialNumber *psn,
+        Boolean desiresAttention
+    );
+    OSStatus (*GetProcessForPID)(pid_t pid, ProcessSerialNumber *psn);
+
+    // SkyLight
+    CGError (*SLSDisableUpdate)(CypherCGSConnectionID cid);
+    CGError (*SLSReenableUpdate)(CypherCGSConnectionID cid);
+    CFArrayRef (*SLSHWCaptureWindowListInRect)(
+        CypherCGSConnectionID cid,
+        const CGWindowID *windowList,
+        uint32_t count,
+        CGRect rect,
+        uint32_t options
+    );
+} CypherSpiTable;
+
+static CFStringRef load_cfstring_symbol(void *handle, const char *name) {
+    if (!handle || !name) {
+        return NULL;
+    }
+    CFStringRef *sym = (CFStringRef *)dlsym(handle, name);
+    return (sym != NULL) ? *sym : NULL;
+}
+
+static const CypherSpiTable *cypher_spi(void) {
+    static CypherSpiTable table;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        memset(&table, 0, sizeof(table));
+
+        void *cg = dlopen(
+            "/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+            RTLD_LAZY | RTLD_LOCAL
+        );
+        if (cg) {
+            table.CGEventSetWindowLocation =
+                (void (*)(CGEventRef, CGPoint))dlsym(cg, "CGEventSetWindowLocation");
+            table.CGSMainConnectionID =
+                (CypherCGSConnectionID (*)(void))dlsym(cg, "CGSMainConnectionID");
+            table.CGSRegisterConnectionNotifyProc =
+                (CGError (*)(CypherCGSConnectionID, CypherCGSConnectionNotifyProc, uint32_t, void *))
+                dlsym(cg, "CGSRegisterConnectionNotifyProc");
+            table.CGSRemoveConnectionNotifyProc =
+                (CGError (*)(CypherCGSConnectionID, CypherCGSConnectionNotifyProc, uint32_t, void *))
+                dlsym(cg, "CGSRemoveConnectionNotifyProc");
+            table.CGSRequestNotificationsForWindows =
+                (CGError (*)(CypherCGSConnectionID, const CGWindowID *, int32_t))
+                dlsym(cg, "CGSRequestNotificationsForWindows");
+            table.CGSGetWindowBounds =
+                (CGError (*)(CypherCGSConnectionID, CGWindowID, CGRect *))
+                dlsym(cg, "CGSGetWindowBounds");
+            table.CGSGetScreenRectForWindow =
+                (CGError (*)(CypherCGSConnectionID, CGWindowID, CGRect *))
+                dlsym(cg, "CGSGetScreenRectForWindow");
+        }
+
+        void *hi = dlopen(
+            "/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices",
+            RTLD_LAZY | RTLD_LOCAL
+        );
+        if (hi) {
+            table.AXUIElementCopyHierarchy =
+                (AXError (*)(AXUIElementRef, CFArrayRef, CFDictionaryRef, CFTypeRef *))
+                dlsym(hi, "AXUIElementCopyHierarchy");
+            table.kSkipInspectionForAttributesKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchySkipInspectionForAttributesKey"
+            );
+            table.kArrayAttributesKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchyArrayAttributesKey"
+            );
+            table.kTruncateStringsKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchyTruncateStringsKey"
+            );
+            table.kMaxArrayCountKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchyMaxArrayCountKey"
+            );
+            table.kResultValueKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchyResultValueKey"
+            );
+            table.kResultCountKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchyResultCountKey"
+            );
+            table.kIncompleteResultKey = load_cfstring_symbol(
+                hi, "kAXUIElementCopyHierarchyIncompleteResultKey"
+            );
+            table.AXUIElementGetWindow =
+                (AXError (*)(AXUIElementRef, CGWindowID *))dlsym(hi, "_AXUIElementGetWindow");
+            table.AXUIElementGetActualPid =
+                (AXError (*)(AXUIElementRef, pid_t *))dlsym(hi, "_AXUIElementGetActualPid");
+            table.SetApplicationDesiresAttention =
+                (OSStatus (*)(const ProcessSerialNumber *, Boolean))
+                dlsym(hi, "_SetApplicationDesiresAttention");
+            table.GetProcessForPID =
+                (OSStatus (*)(pid_t, ProcessSerialNumber *))dlsym(hi, "GetProcessForPID");
+        }
+
+        void *sl = dlopen(
+            "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+            RTLD_LAZY | RTLD_LOCAL
+        );
+        if (sl) {
+            table.SLSDisableUpdate =
+                (CGError (*)(CypherCGSConnectionID))dlsym(sl, "SLSDisableUpdate");
+            table.SLSReenableUpdate =
+                (CGError (*)(CypherCGSConnectionID))dlsym(sl, "SLSReenableUpdate");
+            table.SLSHWCaptureWindowListInRect =
+                (CFArrayRef (*)(CypherCGSConnectionID, const CGWindowID *, uint32_t, CGRect, uint32_t))
+                dlsym(sl, "SLSHWCaptureWindowListInRect");
+        }
+    });
+    return &table;
+}
+
+static void suppress_dock_attention_for_pid(pid_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    const CypherSpiTable *spi = cypher_spi();
+    if (!spi->GetProcessForPID || !spi->SetApplicationDesiresAttention) {
+        return;
+    }
+    ProcessSerialNumber psn = { 0, 0 };
+    if (spi->GetProcessForPID(pid, &psn) == noErr) {
+        (void)spi->SetApplicationDesiresAttention(&psn, false);
+    }
+}
 
 // ============================================================================
 // String / JSON / Policy Helpers
@@ -254,6 +441,127 @@ void cypher_dc_tcc_status(bool *accessibility, bool *screen_recording, bool *mac
     }
 }
 
+CypherDcStatus cypher_dc_spi_capabilities(char **json_out, char **err_out) {
+    @autoreleasepool {
+        if (!json_out) {
+            set_error(err_out, @"json_out is NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        *json_out = NULL;
+        const CypherSpiTable *spi = cypher_spi();
+        BOOL cgWindowLocation = (spi->CGEventSetWindowLocation != NULL);
+        BOOL cgConnection = (spi->CGSMainConnectionID != NULL);
+        BOOL cgOrdering = (spi->CGSRegisterConnectionNotifyProc != NULL &&
+                           spi->CGSRemoveConnectionNotifyProc != NULL &&
+                           spi->CGSRequestNotificationsForWindows != NULL);
+        BOOL cgBounds = (spi->CGSGetWindowBounds != NULL &&
+                         spi->CGSGetScreenRectForWindow != NULL);
+        BOOL hiCopyHierarchy = (spi->AXUIElementCopyHierarchy != NULL);
+        BOOL hiCopyHierarchyKeys = (spi->kSkipInspectionForAttributesKey != NULL &&
+                                    spi->kArrayAttributesKey != NULL &&
+                                    spi->kTruncateStringsKey != NULL &&
+                                    spi->kMaxArrayCountKey != NULL &&
+                                    spi->kResultValueKey != NULL &&
+                                    spi->kResultCountKey != NULL &&
+                                    spi->kIncompleteResultKey != NULL);
+        BOOL hiGetWindow = (spi->AXUIElementGetWindow != NULL);
+        BOOL hiGetActualPid = (spi->AXUIElementGetActualPid != NULL);
+        BOOL hiDesiresAttention = (spi->SetApplicationDesiresAttention != NULL);
+        BOOL hiGetProcessForPid = (spi->GetProcessForPID != NULL);
+        BOOL slUpdateControl = (spi->SLSDisableUpdate != NULL && spi->SLSReenableUpdate != NULL);
+        BOOL slHwCapture = (spi->SLSHWCaptureWindowListInRect != NULL);
+
+        NSDictionary *caps = @{
+            @"coreGraphicsWindowLocation": cgWindowLocation ? @YES : @NO,
+            @"coreGraphicsConnection": cgConnection ? @YES : @NO,
+            @"coreGraphicsWindowOrdering": cgOrdering ? @YES : @NO,
+            @"coreGraphicsWindowBounds": cgBounds ? @YES : @NO,
+            @"hiServicesCopyHierarchy": hiCopyHierarchy ? @YES : @NO,
+            @"hiServicesCopyHierarchyKeys": hiCopyHierarchyKeys ? @YES : @NO,
+            @"hiServicesGetWindow": hiGetWindow ? @YES : @NO,
+            @"hiServicesGetActualPid": hiGetActualPid ? @YES : @NO,
+            @"hiServicesDesiresAttention": hiDesiresAttention ? @YES : @NO,
+            @"hiServicesGetProcessForPid": hiGetProcessForPid ? @YES : @NO,
+            @"skyLightUpdateControl": slUpdateControl ? @YES : @NO,
+            @"skyLightHwCaptureWindowListInRect": slHwCapture ? @YES : @NO,
+        };
+        return serialize_json(caps, json_out, err_out);
+    }
+}
+
+bool cypher_dc_current_cursor_position(double *x_out, double *y_out) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) {
+        return false;
+    }
+    CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+    if (x_out) *x_out = pt.x;
+    if (y_out) *y_out = pt.y;
+    return true;
+}
+
+CypherDcStatus cypher_dc_count_modifying_keyboard_taps(uint32_t *count_out, char **err_out) {
+    if (!count_out) {
+        set_error(err_out, @"count_out is NULL");
+        return CYPHER_DC_ERR_INVALID_ARGUMENT;
+    }
+    *count_out = 0;
+
+    uint32_t tapCount = 0;
+    CGError err = CGGetEventTapList(0, NULL, &tapCount);
+    if (err != kCGErrorSuccess) {
+        set_error(err_out, [NSString stringWithFormat:@"CGGetEventTapList failed (%d)", (int)err]);
+        return CYPHER_DC_ERR_SYSTEM;
+    }
+    if (tapCount == 0) {
+        return CYPHER_DC_OK;
+    }
+
+    uint32_t capacity = tapCount + 16;
+    CGEventTapInformation *list =
+        (CGEventTapInformation *)calloc(capacity, sizeof(CGEventTapInformation));
+    if (!list) {
+        set_error(err_out, @"failed to allocate CGEventTapInformation buffer");
+        return CYPHER_DC_ERR_SYSTEM;
+    }
+    uint32_t actual = 0;
+    err = CGGetEventTapList(capacity, list, &actual);
+    if (err != kCGErrorSuccess) {
+        free(list);
+        set_error(err_out, [NSString stringWithFormat:@"CGGetEventTapList(list) failed (%d)", (int)err]);
+        return CYPHER_DC_ERR_SYSTEM;
+    }
+
+    // Modifying keyboard tap mask: keyDown (1<<10) | keyUp (1<<11) | flagsChanged (1<<12) = 0x1c00.
+    // Ignore listen-only taps (like our physical Esc monitor).
+    const CGEventMask kModifyingKbdMask =
+        CGEventMaskBit(kCGEventKeyDown) |
+        CGEventMaskBit(kCGEventKeyUp) |
+        CGEventMaskBit(kCGEventFlagsChanged);
+    pid_t selfPid = getpid();
+    uint32_t modifyingCount = 0;
+    for (uint32_t i = 0; i < actual; i++) {
+        const CGEventTapInformation *info = &list[i];
+        if (!info->enabled) {
+            continue;
+        }
+        if ((info->options & kCGEventTapOptionListenOnly) != 0) {
+            continue;
+        }
+        if ((info->eventsOfInterest & kModifyingKbdMask) == 0) {
+            continue;
+        }
+        // Count every modifying keyboard tap installed by our process (or targeting a specific PID).
+        if (info->tappingProcess == selfPid || info->processBeingTapped > 0) {
+            modifyingCount += 1;
+        }
+    }
+    free(list);
+    *count_out = modifyingCount;
+    return CYPHER_DC_OK;
+}
+
 CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
     @autoreleasepool {
         NSString *urlString = nil;
@@ -380,14 +688,15 @@ static AXUIElementRef copy_ax_window_for_cg_window(
     CFIndex count = CFArrayGetCount(axWindows);
     AXUIElementRef bestMatch = NULL;
 
+    const CypherSpiTable *spi = cypher_spi();
     for (CFIndex i = 0; i < count; i++) {
         AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(axWindows, i);
         if (!candidate) {
             continue;
         }
-        if (_AXUIElementGetWindow != NULL) {
+        if (spi->AXUIElementGetWindow != NULL) {
             CGWindowID candidateWid = 0;
-            if (_AXUIElementGetWindow(candidate, &candidateWid) == kAXErrorSuccess &&
+            if (spi->AXUIElementGetWindow(candidate, &candidateWid) == kAXErrorSuccess &&
                 candidateWid == targetWindowId) {
                 bestMatch = (AXUIElementRef)CFRetain(candidate);
                 break;
@@ -1055,9 +1364,93 @@ CypherDcStatus cypher_dc_resolve_app(
     }
 }
 
+static BOOL pid_has_on_screen_window(pid_t pid) {
+    if (pid <= 0) {
+        return NO;
+    }
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!rawList) {
+        return NO;
+    }
+    NSArray *windows = (__bridge_transfer NSArray *)rawList;
+    for (NSDictionary *info in windows) {
+        NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
+        if (layerNum && [layerNum intValue] != 0) {
+            continue;
+        }
+        NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
+        if (pidNum && (pid_t)[pidNum intValue] == pid) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static CGWindowID focused_window_id_for_pid(pid_t pid) {
+    if (pid <= 0) {
+        return 0;
+    }
+    const CypherSpiTable *spi = cypher_spi();
+    if (AXIsProcessTrusted() && spi->AXUIElementGetWindow != NULL) {
+        AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+        if (appElem) {
+            AXUIElementSetMessagingTimeout(appElem, 0.2f);
+            CFTypeRef focusedWin = NULL;
+            CGWindowID wid = 0;
+            if (AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute, &focusedWin) == kAXErrorSuccess &&
+                focusedWin && CFGetTypeID(focusedWin) == AXUIElementGetTypeID()) {
+                if (spi->AXUIElementGetWindow((AXUIElementRef)focusedWin, &wid) == kAXErrorSuccess && wid != 0) {
+                    CFRelease(focusedWin);
+                    CFRelease(appElem);
+                    return wid;
+                }
+            }
+            if (focusedWin) CFRelease(focusedWin);
+            CFRelease(appElem);
+        }
+    }
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (rawList) {
+        NSArray *windows = (__bridge_transfer NSArray *)rawList;
+        for (NSDictionary *info in windows) {
+            NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
+            if (layerNum && [layerNum intValue] != 0) {
+                continue;
+            }
+            NSNumber *pidNum = info[(__bridge NSString *)kCGWindowOwnerPID];
+            if (pidNum && (pid_t)[pidNum intValue] == pid) {
+                NSNumber *widNum = info[(__bridge NSString *)kCGWindowNumber];
+                if (widNum && [widNum unsignedIntValue] != 0) {
+                    return (CGWindowID)[widNum unsignedIntValue];
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void raise_window_by_ax(pid_t pid, CGWindowID wid) {
+    if (pid <= 0 || wid == 0 || !AXIsProcessTrusted()) {
+        return;
+    }
+    AXUIElementRef axWin = copy_ax_window_for_cg_window(pid, wid, CGRectZero, nil);
+    if (axWin) {
+        AXUIElementSetMessagingTimeout(axWin, 0.2f);
+        (void)AXUIElementPerformAction(axWin, kAXRaiseAction);
+        CFRelease(axWin);
+    }
+}
+
 CypherDcStatus cypher_dc_open_app(
     const char *app_name,
     const char *bundle_id,
+    bool activate,
     uint32_t exclude_pid,
     const char *const *blocked_bundle_ids,
     size_t blocked_len,
@@ -1103,13 +1496,64 @@ CypherDcStatus cypher_dc_open_app(
         BOOL wasRunning = (running != nil && !running.isTerminated);
         NSRunningApplication *finalApp = running;
 
-        if (appUrl != nil) {
-            if (running != nil && !running.isTerminated) {
+        // Record the user's current frontmost app before non-activating open so a
+        // self-activating app (e.g. Safari/Electron) can be immediately pushed back.
+        NSRunningApplication *priorFrontApp = !activate ? live_frontmost_application() : nil;
+        pid_t priorFrontPid = priorFrontApp ? priorFrontApp.processIdentifier : 0;
+        CGWindowID priorFrontWid = (priorFrontPid > 0) ? focused_window_id_for_pid(priorFrontPid) : 0;
+
+        // Fast non-activating attach when the target is already running with an open window:
+        // avoid calling NSWorkspace openApplicationAtURL (which can trigger self-activation
+        // or reopen blank documents) and suppress Dock attention bounce.
+        BOOL alreadyRunningWithWindow =
+            (!activate && wasRunning && running != nil && pid_has_on_screen_window(running.processIdentifier));
+
+        id launchGuardObserver = nil;
+        NSOperationQueue *launchGuardQueue = nil;
+        NSString *expectedBundleLower = resolvedBundleId ? [resolvedBundleId lowercaseString] : nil;
+
+        if (!activate && !alreadyRunningWithWindow && priorFrontApp != nil && priorFrontPid > 0) {
+            launchGuardQueue = [[NSOperationQueue alloc] init];
+            launchGuardQueue.name = @"ai.mvplab.cypher.dc.launch-focus-guard";
+            launchGuardQueue.maxConcurrentOperationCount = 1;
+            NSNotificationCenter *wsCenter = [[NSWorkspace sharedWorkspace] notificationCenter];
+            launchGuardObserver = [wsCenter
+                addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                            object:nil
+                             queue:launchGuardQueue
+                        usingBlock:^(NSNotification *note) {
+                            NSRunningApplication *activatedApp = note.userInfo[NSWorkspaceApplicationKey];
+                            if (!activatedApp || activatedApp.processIdentifier == priorFrontPid) {
+                                return;
+                            }
+                            BOOL isTarget = NO;
+                            if (expectedBundleLower.length > 0 && activatedApp.bundleIdentifier.length > 0 &&
+                                [[activatedApp.bundleIdentifier lowercaseString] isEqualToString:expectedBundleLower]) {
+                                isTarget = YES;
+                            } else if (running != nil && activatedApp.processIdentifier == running.processIdentifier) {
+                                isTarget = YES;
+                            }
+                            if (isTarget) {
+                                suppress_dock_attention_for_pid(activatedApp.processIdentifier);
+                                [priorFrontApp activateWithOptions:0];
+                                if (priorFrontWid != 0) {
+                                    raise_window_by_ax(priorFrontPid, priorFrontWid);
+                                }
+                            }
+                        }];
+        }
+
+        if (alreadyRunningWithWindow) {
+            suppress_dock_attention_for_pid(running.processIdentifier);
+            finalApp = running;
+        } else if (appUrl != nil) {
+            if (activate && running != nil && !running.isTerminated) {
                 yield_activation_if_self_active(running);
             }
             NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
-            config.activates = YES;
+            config.activates = activate ? YES : NO;
             config.createsNewApplicationInstance = NO;
+            config.allowsRunningApplicationSubstitution = NO;
 
             // Heap-owned box shared safely with the async completion handler so even a
             // timeout never touches stack memory.
@@ -1162,21 +1606,64 @@ CypherDcStatus cypher_dc_open_app(
             if (opened) {
                 finalApp = opened;
             } else if (wasRunning) {
-                activate_running_app_compat(running);
+                if (activate) {
+                    activate_running_app_compat(running);
+                }
                 finalApp = running;
             } else if (openErr) {
+                if (launchGuardObserver) {
+                    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:launchGuardObserver];
+                }
                 set_error(err_out, openErr.localizedDescription ?: @"failed to open application");
                 return CYPHER_DC_ERR_SYSTEM;
             } else if (!done) {
+                if (launchGuardObserver) {
+                    [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:launchGuardObserver];
+                }
                 set_error(err_out, @"timed out waiting for NSWorkspace to open application");
                 return CYPHER_DC_ERR_SYSTEM;
             }
         } else if (running != nil) {
-            activate_running_app_compat(running);
+            if (activate) {
+                activate_running_app_compat(running);
+            }
             finalApp = running;
         } else {
+            if (launchGuardObserver) {
+                [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:launchGuardObserver];
+            }
             set_error(err_out, @"resolved application has neither running instance nor bundle URL");
             return CYPHER_DC_ERR_NOT_FOUND;
+        }
+
+        if (!activate) {
+            if (finalApp && finalApp.processIdentifier > 0) {
+                suppress_dock_attention_for_pid(finalApp.processIdentifier);
+            }
+            // Immediate post-open check in case the app self-activated synchronously.
+            if (priorFrontApp != nil && priorFrontPid > 0 && finalApp != nil &&
+                finalApp.processIdentifier != priorFrontPid) {
+                NSRunningApplication *nowFront = live_frontmost_application();
+                if (nowFront && nowFront.processIdentifier == finalApp.processIdentifier) {
+                    [priorFrontApp activateWithOptions:0];
+                    if (priorFrontWid != 0) {
+                        raise_window_by_ax(priorFrontPid, priorFrontWid);
+                    }
+                }
+            }
+            // Keep the self-activating guard observer armed for ~500ms after open, then detach cleanly.
+            if (launchGuardObserver) {
+                id observerToRemove = launchGuardObserver;
+                NSOperationQueue *queueKeepAlive = launchGuardQueue;
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC),
+                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0),
+                    ^{
+                        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:observerToRemove];
+                        (void)queueKeepAlive;
+                    }
+                );
+            }
         }
 
         NSString *finalName = finalApp.localizedName;
@@ -1190,7 +1677,7 @@ CypherDcStatus cypher_dc_open_app(
         NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{
             @"appName": finalName,
             @"launched": !wasRunning ? @YES : @NO,
-            @"activated": @YES,
+            @"activated": activate ? @YES : @NO,
         }];
         if (finalBundle.length > 0) {
             out[@"bundleId"] = finalBundle;
@@ -1451,6 +1938,254 @@ static NSDictionary *walk_ax_element(AXUIElementRef elem, uint32_t depth, AxWalk
     return node;
 }
 
+static void enable_enhanced_ax_for_pid(pid_t pid) {
+    if (pid <= 0) {
+        return;
+    }
+    AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+    if (!appElem) {
+        return;
+    }
+    AXUIElementSetMessagingTimeout(appElem, 0.25f);
+    (void)AXUIElementSetAttributeValue(appElem, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+    (void)AXUIElementSetAttributeValue(appElem, CFSTR("AXManualAccessibility"), kCFBooleanTrue);
+    CFRelease(appElem);
+}
+
+static NSString *cf_value_to_string(CFTypeRef val) {
+    if (!val) {
+        return nil;
+    }
+    CFTypeID tid = CFGetTypeID(val);
+    if (tid == CFStringGetTypeID()) {
+        return [(__bridge NSString *)val copy];
+    } else if (tid == CFNumberGetTypeID()) {
+        return [(__bridge NSNumber *)val stringValue];
+    } else if (tid == CFBooleanGetTypeID()) {
+        return CFBooleanGetValue((CFBooleanRef)val) ? @"true" : @"false";
+    }
+    return nil;
+}
+
+static CFTypeRef bulk_attr_value(CFDictionaryRef snap, CFStringRef attrKey, CFStringRef valueKey) {
+    if (!snap || !attrKey || !valueKey) {
+        return NULL;
+    }
+    CFTypeRef wrapper = CFDictionaryGetValue(snap, attrKey);
+    if (!wrapper || CFGetTypeID(wrapper) != CFDictionaryGetTypeID()) {
+        return NULL;
+    }
+    return CFDictionaryGetValue((CFDictionaryRef)wrapper, valueKey);
+}
+
+static BOOL bulk_snapshot_is_incomplete(CFDictionaryRef snap, CFStringRef incompleteKey) {
+    if (!snap) {
+        return YES;
+    }
+    if (incompleteKey && CFDictionaryGetCount(snap) <= 1) {
+        CFTypeRef flag = CFDictionaryGetValue(snap, incompleteKey);
+        if (flag && CFGetTypeID(flag) == CFBooleanGetTypeID() &&
+            CFBooleanGetValue((CFBooleanRef)flag)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSDictionary *walk_bulk_ax_hierarchy(
+    CFDictionaryRef hierarchy,
+    AXUIElementRef elem,
+    uint32_t depth,
+    AxWalkCtx *ctx,
+    CFMutableSetRef seenElements,
+    const CypherSpiTable *spi
+) {
+    if (!elem || !hierarchy || ctx->visited >= ctx->max_nodes) {
+        return nil;
+    }
+    if (seenElements) {
+        if (CFSetContainsValue(seenElements, elem)) {
+            return nil;
+        }
+        CFSetAddValue(seenElements, elem);
+    }
+
+    CFTypeRef snapRef = CFDictionaryGetValue(hierarchy, elem);
+    if (!snapRef || CFGetTypeID(snapRef) != CFDictionaryGetTypeID() ||
+        bulk_snapshot_is_incomplete((CFDictionaryRef)snapRef, spi->kIncompleteResultKey)) {
+        if (depth == 0) {
+            return nil;
+        }
+        return walk_ax_element(elem, depth, ctx);
+    }
+    CFDictionaryRef snap = (CFDictionaryRef)snapRef;
+    CFStringRef valKey = spi->kResultValueKey;
+
+    ctx->visited += 1;
+    uint64_t token = ctx->next_token++;
+    ctx->elements[@(token)] = (__bridge id)elem;
+
+    NSString *role = cf_value_to_string(bulk_attr_value(snap, kAXRoleAttribute, valKey)) ?: @"AXUnknown";
+    NSString *subrole = cf_value_to_string(bulk_attr_value(snap, kAXSubroleAttribute, valKey));
+    NSString *title = cf_value_to_string(bulk_attr_value(snap, kAXTitleAttribute, valKey));
+    NSString *label = cf_value_to_string(bulk_attr_value(snap, kAXDescriptionAttribute, valKey));
+    BOOL isSecure = ([role isEqualToString:@"AXSecureTextField"] ||
+                     [subrole isEqualToString:@"AXSecureTextField"]);
+    NSString *value = isSecure ? nil : cf_value_to_string(bulk_attr_value(snap, kAXValueAttribute, valKey));
+
+    BOOL enabled = YES;
+    CFTypeRef enabledVal = bulk_attr_value(snap, kAXEnabledAttribute, valKey);
+    if (enabledVal && CFGetTypeID(enabledVal) == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)enabledVal) ? YES : NO;
+    }
+    BOOL focused = NO;
+    CFTypeRef focusedVal = bulk_attr_value(snap, kAXFocusedAttribute, valKey);
+    if (focusedVal && CFGetTypeID(focusedVal) == CFBooleanGetTypeID()) {
+        focused = CFBooleanGetValue((CFBooleanRef)focusedVal) ? YES : NO;
+    }
+
+    NSDictionary *bounds = nil;
+    CFTypeRef posVal = bulk_attr_value(snap, kAXPositionAttribute, valKey);
+    CFTypeRef sizeVal = bulk_attr_value(snap, kAXSizeAttribute, valKey);
+    CGPoint pos = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL okPos = (posVal && CFGetTypeID(posVal) == AXValueGetTypeID() &&
+                  AXValueGetValue((AXValueRef)posVal, kAXValueTypeCGPoint, &pos));
+    BOOL okSize = (sizeVal && CFGetTypeID(sizeVal) == AXValueGetTypeID() &&
+                   AXValueGetValue((AXValueRef)sizeVal, kAXValueTypeCGSize, &sz));
+    if (okPos && okSize && isfinite(pos.x) && isfinite(pos.y) &&
+        isfinite(sz.width) && isfinite(sz.height) && sz.width > 0.0 && sz.height > 0.0) {
+        bounds = @{
+            @"x": @(pos.x),
+            @"y": @(pos.y),
+            @"width": @(sz.width),
+            @"height": @(sz.height),
+        };
+    }
+
+    NSMutableArray<NSString *> *actions = [NSMutableArray array];
+    CFTypeRef actionsVal = bulk_attr_value(snap, CFSTR("AXActions"), valKey);
+    if (actionsVal && CFGetTypeID(actionsVal) == CFArrayGetTypeID()) {
+        CFArrayRef actArr = (CFArrayRef)actionsVal;
+        CFIndex actCount = CFArrayGetCount(actArr);
+        for (CFIndex i = 0; i < actCount; i++) {
+            CFTypeRef item = CFArrayGetValueAtIndex(actArr, i);
+            if (item && CFGetTypeID(item) == CFStringGetTypeID()) {
+                [actions addObject:[(__bridge NSString *)item copy]];
+            }
+        }
+    }
+
+    NSMutableArray *children = [NSMutableArray array];
+    if (depth < ctx->max_depth && ctx->visited < ctx->max_nodes) {
+        CFTypeRef childrenVal = bulk_attr_value(snap, kAXChildrenAttribute, valKey);
+        if (childrenVal && CFGetTypeID(childrenVal) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)childrenVal;
+            CFIndex count = CFArrayGetCount(arr);
+            for (CFIndex i = 0; i < count && ctx->visited < ctx->max_nodes; i++) {
+                AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                if (child && CFGetTypeID(child) == AXUIElementGetTypeID()) {
+                    NSDictionary *childNode = walk_bulk_ax_hierarchy(
+                        hierarchy, child, depth + 1, ctx, seenElements, spi
+                    );
+                    if (childNode) {
+                        [children addObject:childNode];
+                    }
+                }
+            }
+        }
+    }
+
+    NSMutableDictionary *node = [NSMutableDictionary dictionaryWithDictionary:@{
+        @"role": role,
+        @"enabled": enabled ? @YES : @NO,
+        @"focused": focused ? @YES : @NO,
+        @"actions": actions,
+        @"nativeToken": @(token),
+        @"children": children,
+    }];
+    if (subrole.length > 0) node[@"subrole"] = subrole;
+    if (title.length > 0) node[@"title"] = title;
+    if (label.length > 0) node[@"label"] = label;
+    if (value.length > 0) node[@"value"] = value;
+    if (bounds) node[@"bounds"] = bounds;
+    return node;
+}
+
+static NSDictionary *try_bulk_inspect_ax_window(
+    AXUIElementRef axWin,
+    uint32_t max_depth,
+    uint32_t raw_limit,
+    NSMutableDictionary<NSNumber *, id> *elements
+) {
+    const CypherSpiTable *spi = cypher_spi();
+    if (!axWin || !spi->AXUIElementCopyHierarchy || !spi->kArrayAttributesKey ||
+        !spi->kResultValueKey || !spi->kIncompleteResultKey) {
+        return nil;
+    }
+
+    AXUIElementSetMessagingTimeout(axWin, 1.0f);
+
+    NSArray<NSString *> *attributes = @[
+        (__bridge NSString *)kAXRoleAttribute,
+        (__bridge NSString *)kAXSubroleAttribute,
+        (__bridge NSString *)kAXTitleAttribute,
+        (__bridge NSString *)kAXDescriptionAttribute,
+        (__bridge NSString *)kAXValueAttribute,
+        (__bridge NSString *)kAXIdentifierAttribute,
+        (__bridge NSString *)kAXEnabledAttribute,
+        (__bridge NSString *)kAXFocusedAttribute,
+        (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute,
+        (__bridge NSString *)kAXChildrenAttribute,
+        @"AXActions",
+    ];
+
+    NSMutableDictionary *options = [NSMutableDictionary dictionary];
+    options[(__bridge NSString *)spi->kArrayAttributesKey] = @[
+        (__bridge NSString *)kAXChildrenAttribute,
+    ];
+    if (spi->kTruncateStringsKey) {
+        options[(__bridge NSString *)spi->kTruncateStringsKey] = @YES;
+    }
+    if (spi->kMaxArrayCountKey) {
+        options[(__bridge NSString *)spi->kMaxArrayCountKey] = @((int)raw_limit);
+    }
+    options[@"AXCHMD"] = @((int)max_depth);
+
+    CFTypeRef rawHierarchy = NULL;
+    AXError err = spi->AXUIElementCopyHierarchy(
+        axWin,
+        (__bridge CFArrayRef)attributes,
+        (__bridge CFDictionaryRef)options,
+        &rawHierarchy
+    );
+    if (err != kAXErrorSuccess || !rawHierarchy) {
+        if (rawHierarchy) CFRelease(rawHierarchy);
+        return nil;
+    }
+    if (CFGetTypeID(rawHierarchy) != CFDictionaryGetTypeID()) {
+        CFRelease(rawHierarchy);
+        return nil;
+    }
+
+    CFDictionaryRef hierarchyDict = (CFDictionaryRef)rawHierarchy;
+    CFMutableSetRef seen = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
+    AxWalkCtx ctx = {
+        .max_depth = max_depth,
+        .max_nodes = raw_limit,
+        .visited = 0,
+        .next_token = 1,
+        .elements = elements,
+    };
+    NSDictionary *rootNode = walk_bulk_ax_hierarchy(hierarchyDict, axWin, 0, &ctx, seen, spi);
+    if (seen) {
+        CFRelease(seen);
+    }
+    CFRelease(rawHierarchy);
+    return rootNode;
+}
+
 CypherDcStatus cypher_dc_inspect_ui(
     uint32_t window_id,
     uint64_t generation,
@@ -1503,6 +2238,9 @@ CypherDcStatus cypher_dc_inspect_ui(
             return CYPHER_DC_ERR_APP_BLOCKED;
         }
 
+        // Best-effort enable Chromium / Electron full Accessibility tree exposure.
+        enable_enhanced_ax_for_pid(pid);
+
         CGRect bounds = CGRectZero;
         NSDictionary *boundsDict = found[(__bridge NSString *)kCGWindowBounds];
         if (boundsDict) {
@@ -1524,14 +2262,18 @@ CypherDcStatus cypher_dc_inspect_ui(
         if (rawLimit > 2000) rawLimit = 2000;
 
         NSMutableDictionary<NSNumber *, id> *elements = [NSMutableDictionary dictionaryWithCapacity:256];
-        AxWalkCtx ctx = {
-            .max_depth = max_depth,
-            .max_nodes = rawLimit,
-            .visited = 0,
-            .next_token = 1,
-            .elements = elements,
-        };
-        NSDictionary *rootNode = walk_ax_element(axWin, 0, &ctx);
+        NSDictionary *rootNode = try_bulk_inspect_ax_window(axWin, max_depth, rawLimit, elements);
+        if (!rootNode) {
+            [elements removeAllObjects];
+            AxWalkCtx ctx = {
+                .max_depth = max_depth,
+                .max_nodes = rawLimit,
+                .visited = 0,
+                .next_token = 1,
+                .elements = elements,
+            };
+            rootNode = walk_ax_element(axWin, 0, &ctx);
+        }
         CFRelease(axWin);
 
         if (!rootNode) {
@@ -1567,7 +2309,16 @@ CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, ch
             return CYPHER_DC_ERR_STALE_REF;
         }
         AXUIElementRef elem = (__bridge AXUIElementRef)obj;
-        AXError err = AXUIElementPerformAction(elem, kAXPressAction);
+        // Prefer AXPick when advertised (common for tabs, pickers, sidebar rows),
+        // transparently falling back to kAXPressAction.
+        NSArray<NSString *> *actions = copy_ax_actions(elem);
+        AXError err = kAXErrorActionUnsupported;
+        if ([actions containsObject:@"AXPick"]) {
+            err = AXUIElementPerformAction(elem, CFSTR("AXPick"));
+        }
+        if (err != kAXErrorSuccess && err != kAXErrorInvalidUIElement) {
+            err = AXUIElementPerformAction(elem, kAXPressAction);
+        }
         if (err == kAXErrorInvalidUIElement) {
             set_error(err_out, @"AXUIElement is no longer valid in target application");
             return CYPHER_DC_ERR_STALE_REF;
@@ -1753,6 +2504,7 @@ CypherDcStatus cypher_dc_ax_menu(
             set_error(err_out, @"failed to create AXUIElement for target application");
             return CYPHER_DC_ERR_SYSTEM;
         }
+        AXUIElementSetMessagingTimeout(appElem, 0.5f);
 
         CFTypeRef menuBarRef = NULL;
         AXError mbErr = AXUIElementCopyAttributeValue(appElem, kAXMenuBarAttribute, &menuBarRef);
@@ -2717,8 +3469,10 @@ CypherDcStatus cypher_dc_capture_screenshot(
             __block SCShareableContent *content = nil;
             __block NSError *contentErr = nil;
             dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+            // For single-window captures, include off-screen / minimized windows so we can
+            // inspect `isOnScreen` and cleanly fall back to SLSHWCaptureWindowListInRect.
             [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                       onScreenWindowsOnly:YES
+                                                       onScreenWindowsOnly:is_window ? NO : YES
                                                          completionHandler:^(SCShareableContent *sc, NSError *err) {
                 content = sc;
                 contentErr = err;
@@ -2750,6 +3504,7 @@ CypherDcStatus cypher_dc_capture_screenshot(
             CGDirectDisplayID displayId = CGMainDisplayID();
             uint32_t capturedWindowId = 0;
             size_t excludedCount = 0;
+            BOOL useOffscreenSlsFallback = NO;
 
             if (is_window) {
                 SCWindow *targetWin = nil;
@@ -2759,24 +3514,62 @@ CypherDcStatus cypher_dc_capture_screenshot(
                         break;
                     }
                 }
-                if (!targetWin) {
-                    set_error(err_out, [NSString stringWithFormat:@"window %u not found in ScreenCaptureKit", target_id]);
-                    return CYPHER_DC_ERR_NOT_FOUND;
+                if (targetWin) {
+                    SCRunningApplication *owner = targetWin.owningApplication;
+                    if (owner && (uint32_t)owner.processID == exclude_pid) {
+                        set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)owner.processID]);
+                        return CYPHER_DC_ERR_SELF_BLOCKED;
+                    }
+                    if (owner && is_bundle_blocked(owner.bundleIdentifier, blocked)) {
+                        set_error(err_out, owner.bundleIdentifier ?: @"");
+                        return CYPHER_DC_ERR_APP_BLOCKED;
+                    }
+                    targetBounds = targetWin.frame;
+                    displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
+                    capturedWindowId = target_id;
+                    excludedCount = 0;
+                    if (targetWin.isOnScreen) {
+                        filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
+                    } else {
+                        useOffscreenSlsFallback = YES;
+                    }
+                } else {
+                    // Window not in SCShareableContent: check CGWindowListOptionAll for minimized/
+                    // off-screen windows while strictly enforcing exclude_pid and blocked_bundle_ids.
+                    CFArrayRef allList = CGWindowListCopyWindowInfo(
+                        kCGWindowListOptionIncludingWindow,
+                        (CGWindowID)target_id
+                    );
+                    NSDictionary *cgFound = nil;
+                    if (allList) {
+                        NSArray *arr = (__bridge_transfer NSArray *)allList;
+                        if (arr.count > 0 && [arr[0] isKindOfClass:[NSDictionary class]]) {
+                            cgFound = arr[0];
+                        }
+                    }
+                    if (!cgFound) {
+                        set_error(err_out, [NSString stringWithFormat:@"window %u not found in ScreenCaptureKit", target_id]);
+                        return CYPHER_DC_ERR_NOT_FOUND;
+                    }
+                    pid_t ownerPid = (pid_t)[cgFound[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+                    if (ownerPid <= 0 || (uint32_t)ownerPid == exclude_pid) {
+                        set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)ownerPid]);
+                        return CYPHER_DC_ERR_SELF_BLOCKED;
+                    }
+                    NSString *ownerBundle = bundle_id_for_pid(ownerPid);
+                    if (is_bundle_blocked(ownerBundle, blocked)) {
+                        set_error(err_out, ownerBundle ?: @"");
+                        return CYPHER_DC_ERR_APP_BLOCKED;
+                    }
+                    NSDictionary *boundsDict = cgFound[(__bridge NSString *)kCGWindowBounds];
+                    if (boundsDict) {
+                        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &targetBounds);
+                    }
+                    displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
+                    capturedWindowId = target_id;
+                    excludedCount = 0;
+                    useOffscreenSlsFallback = YES;
                 }
-                SCRunningApplication *owner = targetWin.owningApplication;
-                if (owner && (uint32_t)owner.processID == exclude_pid) {
-                    set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)owner.processID]);
-                    return CYPHER_DC_ERR_SELF_BLOCKED;
-                }
-                if (owner && is_bundle_blocked(owner.bundleIdentifier, blocked)) {
-                    set_error(err_out, owner.bundleIdentifier ?: @"");
-                    return CYPHER_DC_ERR_APP_BLOCKED;
-                }
-                filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
-                targetBounds = targetWin.frame;
-                displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
-                capturedWindowId = target_id;
-                excludedCount = 0;
             } else {
                 SCDisplay *targetDisplay = nil;
                 CGDirectDisplayID wanted = (target_id == 0) ? CGMainDisplayID() : (CGDirectDisplayID)target_id;
@@ -2812,7 +3605,7 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 captureBounds = inter;
             }
 
-            double backingScale = filter.pointPixelScale > 0.0f
+            double backingScale = (filter && filter.pointPixelScale > 0.0f)
                 ? (double)filter.pointPixelScale
                 : display_backing_scale(displayId);
             if (!isfinite(backingScale) || backingScale <= 0.0) {
@@ -2834,42 +3627,87 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 if (outH > cap) outH = cap;
             }
 
-            SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-            config.width = outW;
-            config.height = outH;
-            config.showsCursor = include_cursor ? YES : NO;
-            config.scalesToFit = YES;
-            config.pixelFormat = (OSType)0x42475241; // 'BGRA'
-            config.captureResolution = SCCaptureResolutionBest;
-            if (has_region) {
-                config.sourceRect = CGRectMake(
-                    captureBounds.origin.x - targetBounds.origin.x,
-                    captureBounds.origin.y - targetBounds.origin.y,
-                    captureBounds.size.width,
-                    captureBounds.size.height
-                );
-            }
-
             __block CGImageRef capturedImage = NULL;
-            __block NSError *capErr = nil;
-            dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
-            [SCScreenshotManager captureImageWithFilter:filter
-                                          configuration:config
-                                      completionHandler:^(CGImageRef image, NSError *err) {
-                if (image) {
-                    capturedImage = CGImageRetain(image);
+            if (useOffscreenSlsFallback) {
+                const CypherSpiTable *spi = cypher_spi();
+                if (!spi->SLSHWCaptureWindowListInRect || !spi->CGSMainConnectionID) {
+                    set_error(err_out, [NSString stringWithFormat:
+                        @"window %u is off-screen or minimized and SkyLight off-screen capture SPI is unavailable; restore the window and retry",
+                        target_id]);
+                    return CYPHER_DC_ERR_NOT_FOUND;
                 }
-                capErr = err;
-                dispatch_semaphore_signal(capSem);
-            }];
-            if (dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
-                if (capturedImage) CGImageRelease(capturedImage);
-                set_error(err_out, @"timed out capturing ScreenCaptureKit screenshot");
-                return CYPHER_DC_ERR_SYSTEM;
-            }
-            if (!capturedImage) {
-                set_error(err_out, capErr.localizedDescription ?: @"SCScreenshotManager returned NULL image");
-                return CYPHER_DC_ERR_SYSTEM;
+                CypherCGSConnectionID cid = spi->CGSMainConnectionID();
+                CGWindowID wid = (CGWindowID)target_id;
+                // kCGSWindowCaptureIgnoreGlobalClipShape (1<<11) | BestResolution (1<<8) | FullSize (1<<19)
+                uint32_t slsOpts = (1u << 11) | (1u << 8) | (1u << 19);
+                CFArrayRef images = spi->SLSHWCaptureWindowListInRect(cid, &wid, 1, CGRectNull, slsOpts);
+                if (images && CFGetTypeID(images) == CFArrayGetTypeID() && CFArrayGetCount(images) > 0) {
+                    CFTypeRef first = CFArrayGetValueAtIndex(images, 0);
+                    if (first && CFGetTypeID(first) == CGImageGetTypeID()) {
+                        capturedImage = CGImageRetain((CGImageRef)first);
+                    }
+                }
+                if (images) {
+                    CFRelease(images);
+                }
+                if (!capturedImage) {
+                    set_error(err_out, [NSString stringWithFormat:
+                        @"window %u is off-screen or minimized and its backing store could not be captured; unminimize or restore the window and retry",
+                        target_id]);
+                    return CYPHER_DC_ERR_NOT_FOUND;
+                }
+                if (has_region && targetBounds.size.width > 0.0 && targetBounds.size.height > 0.0) {
+                    double imgScaleX = (double)CGImageGetWidth(capturedImage) / targetBounds.size.width;
+                    double imgScaleY = (double)CGImageGetHeight(capturedImage) / targetBounds.size.height;
+                    CGRect cropRect = CGRectMake(
+                        (captureBounds.origin.x - targetBounds.origin.x) * imgScaleX,
+                        (captureBounds.origin.y - targetBounds.origin.y) * imgScaleY,
+                        captureBounds.size.width * imgScaleX,
+                        captureBounds.size.height * imgScaleY
+                    );
+                    CGImageRef cropped = CGImageCreateWithImageInRect(capturedImage, cropRect);
+                    if (cropped) {
+                        CGImageRelease(capturedImage);
+                        capturedImage = cropped;
+                    }
+                }
+            } else {
+                SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+                config.width = outW;
+                config.height = outH;
+                config.showsCursor = include_cursor ? YES : NO;
+                config.scalesToFit = YES;
+                config.pixelFormat = (OSType)0x42475241; // 'BGRA'
+                config.captureResolution = SCCaptureResolutionBest;
+                if (has_region) {
+                    config.sourceRect = CGRectMake(
+                        captureBounds.origin.x - targetBounds.origin.x,
+                        captureBounds.origin.y - targetBounds.origin.y,
+                        captureBounds.size.width,
+                        captureBounds.size.height
+                    );
+                }
+
+                __block NSError *capErr = nil;
+                dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:config
+                                          completionHandler:^(CGImageRef image, NSError *err) {
+                    if (image) {
+                        capturedImage = CGImageRetain(image);
+                    }
+                    capErr = err;
+                    dispatch_semaphore_signal(capSem);
+                }];
+                if (dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)) != 0) {
+                    if (capturedImage) CGImageRelease(capturedImage);
+                    set_error(err_out, @"timed out capturing ScreenCaptureKit screenshot");
+                    return CYPHER_DC_ERR_SYSTEM;
+                }
+                if (!capturedImage) {
+                    set_error(err_out, capErr.localizedDescription ?: @"SCScreenshotManager returned NULL image");
+                    return CYPHER_DC_ERR_SYSTEM;
+                }
             }
 
             CGImageRef finalImage = resize_cgimage_if_needed(capturedImage, outW, outH);
@@ -3192,6 +4030,37 @@ CypherDcStatus cypher_dc_type_utf16_chunk(
     }
 }
 
+@interface CypherPasteboardProvider : NSObject <NSPasteboardItemDataProvider> {
+@public
+    _Atomic bool provided;
+}
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@end
+
+@implementation CypherPasteboardProvider
+
+- (void)pasteboard:(NSPasteboard *)pasteboard
+              item:(NSPasteboardItem *)item
+provideDataForType:(NSPasteboardType)type {
+    (void)pasteboard;
+    if ([type isEqualToString:NSPasteboardTypeString] && self.text) {
+        [item setString:self.text forType:NSPasteboardTypeString];
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&provided, &expected, true)) {
+            if (self.sem) {
+                dispatch_semaphore_signal(self.sem);
+            }
+        }
+    }
+}
+
+- (void)pasteboardFinishedWithDataProvider:(NSPasteboard *)pasteboard {
+    (void)pasteboard;
+}
+
+@end
+
 static void restore_pasteboard_snapshot(
     NSPasteboard *pb,
     NSArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot,
@@ -3200,7 +4069,7 @@ static void restore_pasteboard_snapshot(
     if (!pb || [pb changeCount] != expectedChangeCount) {
         return;
     }
-    [pb clearContents];
+    [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
     if (snapshot.count == 0) {
         return;
     }
@@ -3224,112 +4093,34 @@ static void restore_pasteboard_snapshot(
     }
 }
 
+// Forward declaration for background stealth paste target enforcement.
+static CypherDcStatus paste_text_stealth_impl(
+    const CypherDcTargetWindow *target,
+    const char *text_utf8,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+);
+
 CypherDcStatus cypher_dc_paste_text_stealth(
     const char *text_utf8,
     CypherDcCancelCheck cancel_check,
     void *cancel_ctx,
     char **err_out
 ) {
-    @autoreleasepool {
-        if (!AXIsProcessTrusted()) {
-            set_error(err_out, @"Accessibility permission is not granted");
-            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
-        }
-        if (!text_utf8) {
-            set_error(err_out, @"paste text must not be NULL");
-            return CYPHER_DC_ERR_INVALID_ARGUMENT;
-        }
-        NSString *targetText = [NSString stringWithUTF8String:text_utf8];
-        if (!targetText) {
-            set_error(err_out, @"paste text is not valid UTF-8");
-            return CYPHER_DC_ERR_INVALID_ARGUMENT;
-        }
-        if (targetText.length == 0) {
-            return CYPHER_DC_OK;
-        }
-        if (cancel_check && cancel_check(cancel_ctx)) {
-            set_error(err_out, @"cancelled before clipboard paste");
-            return CYPHER_DC_ERR_ABORTED;
-        }
-
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        if (!pb) {
-            set_error(err_out, @"generalPasteboard unavailable");
-            return CYPHER_DC_ERR_SYSTEM;
-        }
-
-        // 1. Snapshot every existing pasteboard item (all types + raw NSData) without logging.
-        NSArray<NSPasteboardItem *> *existingItems = [pb pasteboardItems];
-        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot =
-            [NSMutableArray arrayWithCapacity:existingItems.count];
-        for (NSPasteboardItem *item in existingItems) {
-            NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
-            for (NSPasteboardType type in item.types) {
-                NSData *data = [item dataForType:type];
-                if (data) {
-                    entry[type] = [data copy];
-                }
-            }
-            if (entry.count > 0) {
-                [snapshot addObject:entry];
-            }
-        }
-
-        // 2. Write target UTF-8 text and record post-write changeCount.
-        [pb clearContents];
-        BOOL wrote = [pb setString:targetText forType:NSPasteboardTypeString];
-        NSInteger postWriteCount = [pb changeCount];
-        if (!wrote) {
-            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
-            set_error(err_out, @"failed to write text to generalPasteboard");
-            return CYPHER_DC_ERR_SYSTEM;
-        }
-
-        if (cancel_check && cancel_check(cancel_ctx)) {
-            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
-            set_error(err_out, @"cancelled before Cmd+V");
-            return CYPHER_DC_ERR_ABORTED;
-        }
-
-        // 3. Send Cmd+V (kVK_ANSI_V = 0x09) via isolated tagged private event source.
-        CGEventSourceRef source = create_tagged_source();
-        CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)0x09, true);
-        CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)0x09, false);
-        if (!down || !up) {
-            if (down) CFRelease(down);
-            if (up) CFRelease(up);
-            if (source) CFRelease(source);
-            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
-            set_error(err_out, @"CGEventCreateKeyboardEvent(Cmd+V) failed");
-            return CYPHER_DC_ERR_SYSTEM;
-        }
-        CGEventSetFlags(down, kCGEventFlagMaskCommand);
-        CGEventSetFlags(up, kCGEventFlagMaskCommand);
-        tag_and_post(down);
-        tag_and_post(up);
-        CFRelease(down);
-        CFRelease(up);
-        if (source) CFRelease(source);
-
-        // 4. Wait ~50ms (10 x 5ms slices, cancellable by Esc) for the target app to read pasteboard.
-        BOOL cancelled = NO;
-        for (int i = 0; i < 10; i++) {
-            if (cancel_check && cancel_check(cancel_ctx)) {
-                cancelled = YES;
-                break;
-            }
-            usleep(5000);
-        }
-
-        // 5. Restore original pasteboard ONLY if changeCount still equals our post-write count.
-        restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
-
-        if (cancelled) {
-            set_error(err_out, @"cancelled during clipboard paste");
-            return CYPHER_DC_ERR_ABORTED;
-        }
-        return CYPHER_DC_OK;
-    }
+    return paste_text_stealth_impl(
+        NULL,
+        text_utf8,
+        0,
+        NULL,
+        0,
+        cancel_check,
+        cancel_ctx,
+        err_out
+    );
 }
 
 CypherDcStatus cypher_dc_press_hotkey(
@@ -3361,6 +4152,1429 @@ CypherDcStatus cypher_dc_press_hotkey(
         if (source) CFRelease(source);
         return CYPHER_DC_OK;
     }
+}
+
+// ============================================================================
+// Computer Use v2: Clean-Room SyntheticAppFocusEnforcer, WindowOrderingObserver,
+// PID-Targeted Background Input & Guarded Chromium/Electron Fallback
+// ============================================================================
+
+static _Atomic int64_t g_bg_event_number = 1000;
+
+static int64_t next_bg_event_number(void) {
+    return atomic_fetch_add(&g_bg_event_number, 1);
+}
+
+static os_unfair_lock g_bg_focus_lock = OS_UNFAIR_LOCK_INIT;
+static _Atomic bool g_bg_enforcing_focus = false;
+static pid_t g_bg_user_front_pid = 0;
+static CGWindowID g_bg_user_focused_wid = 0;
+static NSMutableSet<NSNumber *> *g_bg_activated_pids = nil;
+static NSMutableDictionary<NSNumber *, NSNumber *> *g_bg_activated_win_by_pid = nil;
+static NSMutableSet<NSNumber *> *g_bg_watched_wids = nil;
+static BOOL g_bg_ordering_observer_registered = NO;
+static CypherCGSConnectionID g_bg_observer_cid = 0;
+
+static dispatch_queue_t bg_ordering_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("ai.mvplab.cypher.dc.window-ordering", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static BOOL is_chromium_family_bundle(NSString *bundleId) {
+    if (bundleId.length == 0) {
+        return NO;
+    }
+    NSString *lower = [bundleId lowercaseString];
+    static NSSet<NSString *> *known = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        known = [NSSet setWithArray:@[
+            @"com.google.chrome",
+            @"com.google.chrome.canary",
+            @"com.google.chrome.beta",
+            @"com.google.chrome.dev",
+            @"org.chromium.chromium",
+            @"com.brave.browser",
+            @"com.brave.browser.beta",
+            @"com.brave.browser.nightly",
+            @"com.microsoft.edgemac",
+            @"com.microsoft.edgemac.beta",
+            @"com.microsoft.edgemac.dev",
+            @"company.thebrowser.browser",
+            @"company.thebrowser.dia",
+            @"com.vivaldi.vivaldi",
+            @"com.operasoftware.opera",
+            @"com.github.electron",
+            @"com.hnc.discord",
+            @"com.tinyspeck.slackmacgap",
+            @"com.microsoft.vscode",
+            @"com.microsoft.vscodeinsiders",
+            @"com.todesktop.230313mzl4w4u92",
+            @"notion.id",
+            @"com.linear",
+            @"md.obsidian",
+            @"com.figma.desktop",
+            @"com.spotify.client",
+        ]];
+    });
+    if ([known containsObject:lower]) {
+        return YES;
+    }
+    return ([lower containsString:@".chromium"] || [lower containsString:@".electron"]);
+}
+
+static CypherDcStatus validate_bg_target_policy(
+    pid_t pid,
+    uint32_t exclude_pid,
+    NSSet<NSString *> *blocked,
+    char **err_out
+) {
+    if (pid <= 0) {
+        set_error(err_out, @"background target PID must be > 0");
+        return CYPHER_DC_ERR_INVALID_ARGUMENT;
+    }
+    if (exclude_pid != 0 && (uint32_t)pid == exclude_pid) {
+        set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)pid]);
+        return CYPHER_DC_ERR_SELF_BLOCKED;
+    }
+    NSString *bundleId = bundle_id_for_pid(pid);
+    if (is_bundle_blocked(bundleId, blocked)) {
+        set_error(err_out, bundleId ?: @"blocked");
+        return CYPHER_DC_ERR_APP_BLOCKED;
+    }
+    return CYPHER_DC_OK;
+}
+
+static CGRect resolve_live_window_bounds(CGWindowID wid, CGRect fallbackBounds) {
+    const CypherSpiTable *spi = cypher_spi();
+    if (wid != 0 && spi->CGSMainConnectionID && spi->CGSGetWindowBounds) {
+        CypherCGSConnectionID cid = spi->CGSMainConnectionID();
+        CGRect cgsRect = CGRectZero;
+        if (cid != 0 && spi->CGSGetWindowBounds(cid, wid, &cgsRect) == kCGErrorSuccess &&
+            isfinite(cgsRect.origin.x) && isfinite(cgsRect.origin.y) &&
+            cgsRect.size.width > 0.0 && cgsRect.size.height > 0.0) {
+            return cgsRect;
+        }
+    }
+    if (wid != 0) {
+        CFArrayRef rawList = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid);
+        if (rawList) {
+            NSArray *arr = (__bridge_transfer NSArray *)rawList;
+            if (arr.count > 0 && [arr[0] isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *boundsDict = arr[0][(__bridge NSString *)kCGWindowBounds];
+                CGRect cgBounds = CGRectZero;
+                if (boundsDict &&
+                    CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &cgBounds) &&
+                    cgBounds.size.width > 0.0 && cgBounds.size.height > 0.0) {
+                    return cgBounds;
+                }
+            }
+        }
+    }
+    return fallbackBounds;
+}
+
+static BOOL copy_window_ax_activation_point(
+    pid_t pid,
+    CGWindowID wid,
+    CGRect bounds,
+    CGPoint *outPt
+) {
+    if (!outPt || pid <= 0 || wid == 0 || !AXIsProcessTrusted()) {
+        return NO;
+    }
+    AXUIElementRef axWin = copy_ax_window_for_cg_window(pid, wid, bounds, nil);
+    if (!axWin) {
+        return NO;
+    }
+    AXUIElementSetMessagingTimeout(axWin, 0.25f);
+    CFTypeRef ptRef = NULL;
+    CGPoint pt = CGPointZero;
+    BOOL ok = (AXUIElementCopyAttributeValue(axWin, CFSTR("AXActivationPoint"), &ptRef) == kAXErrorSuccess &&
+               ptRef && CFGetTypeID(ptRef) == AXValueGetTypeID() &&
+               AXValueGetValue((AXValueRef)ptRef, kAXValueTypeCGPoint, &pt) &&
+               isfinite(pt.x) && isfinite(pt.y));
+    if (ptRef) CFRelease(ptRef);
+    CFRelease(axWin);
+    if (ok) {
+        *outPt = pt;
+    }
+    return ok;
+}
+
+static BOOL is_window_above_targets(CGWindowID userWid, NSSet<NSNumber *> *watchedWids) {
+    if (userWid == 0 || watchedWids.count == 0) {
+        return YES;
+    }
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID
+    );
+    if (!rawList) {
+        return YES;
+    }
+    NSArray *windows = (__bridge_transfer NSArray *)rawList;
+    for (NSDictionary *info in windows) {
+        NSNumber *widNum = info[(__bridge NSString *)kCGWindowNumber];
+        if (!widNum) continue;
+        CGWindowID wid = (CGWindowID)[widNum unsignedIntValue];
+        if (wid == userWid) {
+            return YES;
+        }
+        if ([watchedWids containsObject:@(wid)]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+static void restore_user_front_window_order(pid_t userPid, CGWindowID userWid) {
+    if (userPid <= 0) {
+        return;
+    }
+    NSRunningApplication *userApp =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:userPid];
+    if (!userApp || userApp.isTerminated) {
+        return;
+    }
+    NSSet<NSNumber *> *watchedCopy = nil;
+    os_unfair_lock_lock(&g_bg_focus_lock);
+    watchedCopy = g_bg_watched_wids ? [g_bg_watched_wids copy] : [NSSet set];
+    os_unfair_lock_unlock(&g_bg_focus_lock);
+
+    for (int i = 0; i < 20; i++) {
+        NSRunningApplication *front = live_frontmost_application();
+        BOOL frontOk = (front != nil && front.processIdentifier == userPid);
+        BOOL orderOk = is_window_above_targets(userWid, watchedCopy);
+        if (frontOk && orderOk) {
+            break;
+        }
+        if (!frontOk) {
+            [userApp activateWithOptions:0];
+        }
+        if (userWid != 0 && !orderOk) {
+            raise_window_by_ax(userPid, userWid);
+        }
+        usleep(5000);
+    }
+}
+
+static void bg_window_ordering_notify_proc(
+    uint32_t type,
+    void *data,
+    size_t dataLength,
+    void *userParameter,
+    CypherCGSConnectionID cid
+) {
+    (void)userParameter;
+    (void)cid;
+    // WindowServer event 808 = window ordered. Keep callback lock-free/minimal on _NSEventThread.
+    if (type != 808 || !atomic_load(&g_bg_enforcing_focus)) {
+        return;
+    }
+    CGWindowID orderedWid = 0;
+    if (data != NULL && dataLength >= sizeof(CGWindowID)) {
+        memcpy(&orderedWid, data, sizeof(CGWindowID));
+    }
+    pid_t userPid = 0;
+    CGWindowID userWid = 0;
+    BOOL match = NO;
+    os_unfair_lock_lock(&g_bg_focus_lock);
+    if (g_bg_user_front_pid > 0 &&
+        (orderedWid == 0 || [g_bg_watched_wids containsObject:@(orderedWid)])) {
+        match = YES;
+        userPid = g_bg_user_front_pid;
+        userWid = g_bg_user_focused_wid;
+    }
+    os_unfair_lock_unlock(&g_bg_focus_lock);
+    if (!match || userPid <= 0) {
+        return;
+    }
+    dispatch_async(bg_ordering_queue(), ^{
+        @autoreleasepool {
+            if (!atomic_load(&g_bg_enforcing_focus)) {
+                return;
+            }
+            restore_user_front_window_order(userPid, userWid);
+        }
+    });
+}
+
+static void start_or_update_window_ordering_observer_locked(CGWindowID wid) {
+    const CypherSpiTable *spi = cypher_spi();
+    if (!spi->CGSMainConnectionID || !spi->CGSRegisterConnectionNotifyProc ||
+        !spi->CGSRequestNotificationsForWindows) {
+        return;
+    }
+    if (!g_bg_watched_wids) {
+        g_bg_watched_wids = [NSMutableSet set];
+    }
+    if (wid != 0) {
+        [g_bg_watched_wids addObject:@(wid)];
+    }
+    CypherCGSConnectionID cid = g_bg_observer_cid != 0 ? g_bg_observer_cid : spi->CGSMainConnectionID();
+    if (cid == 0) {
+        return;
+    }
+    g_bg_observer_cid = cid;
+    if (!g_bg_ordering_observer_registered) {
+        if (spi->CGSRegisterConnectionNotifyProc(cid, bg_window_ordering_notify_proc, 808, NULL) == kCGErrorSuccess) {
+            g_bg_ordering_observer_registered = YES;
+        }
+    }
+    NSUInteger count = g_bg_watched_wids.count;
+    if (count > 0) {
+        CGWindowID *wids = (CGWindowID *)calloc(count, sizeof(CGWindowID));
+        if (wids) {
+            NSUInteger idx = 0;
+            for (NSNumber *n in g_bg_watched_wids) {
+                wids[idx++] = (CGWindowID)[n unsignedIntValue];
+            }
+            (void)spi->CGSRequestNotificationsForWindows(cid, wids, (int32_t)count);
+            free(wids);
+        }
+    }
+    atomic_store(&g_bg_enforcing_focus, true);
+}
+
+static void post_bg_appkit_activation_event(pid_t targetPid, CGWindowID wid, short subtype) {
+    NSEvent *nsEv = [NSEvent otherEventWithType:NSEventTypeAppKitDefined
+                                       location:NSZeroPoint
+                                  modifierFlags:0xC0000
+                                      timestamp:0
+                                   windowNumber:(NSInteger)wid
+                                        context:nil
+                                        subtype:subtype
+                                          data1:0
+                                          data2:0];
+    if (!nsEv) {
+        return;
+    }
+    CGEventRef raw = [nsEv CGEvent];
+    if (!raw) {
+        return;
+    }
+    CGEventRef ev = CGEventCreateCopy(raw);
+    if (!ev) {
+        return;
+    }
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+    CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    CGEventPostToPid(targetPid, ev);
+    CFRelease(ev);
+}
+
+static void ns_mouse_event_types_for_button(
+    int32_t button,
+    NSEventType *downType,
+    NSEventType *upType,
+    NSEventType *dragType,
+    int64_t *buttonNum
+) {
+    switch (button) {
+        case CYPHER_DC_MOUSE_RIGHT:
+            *downType = NSEventTypeRightMouseDown;
+            *upType = NSEventTypeRightMouseUp;
+            *dragType = NSEventTypeRightMouseDragged;
+            *buttonNum = 1;
+            break;
+        case CYPHER_DC_MOUSE_MIDDLE:
+            *downType = NSEventTypeOtherMouseDown;
+            *upType = NSEventTypeOtherMouseUp;
+            *dragType = NSEventTypeOtherMouseDragged;
+            *buttonNum = 2;
+            break;
+        default:
+            *downType = NSEventTypeLeftMouseDown;
+            *upType = NSEventTypeLeftMouseUp;
+            *dragType = NSEventTypeLeftMouseDragged;
+            *buttonNum = 0;
+            break;
+    }
+}
+
+static BOOL post_bg_mouse_event_raw(
+    pid_t targetPid,
+    CGWindowID wid,
+    CGRect winBounds,
+    NSEventType nsType,
+    double screenX,
+    double screenY,
+    int64_t buttonNumber,
+    int64_t eventNumber,
+    NSInteger clickCount,
+    float pressure
+) {
+    // Window-local CG coordinates (top-left origin, +Y down) for CGEventSetWindowLocation,
+    // and AppKit bottom-left window-local coordinates for NSEvent creation.
+    double localX = screenX - winBounds.origin.x;
+    double localCgY = screenY - winBounds.origin.y;
+    double localAppKitY = winBounds.size.height - localCgY;
+
+    NSEvent *nsEv = [NSEvent mouseEventWithType:nsType
+                                       location:NSMakePoint((CGFloat)localX, (CGFloat)localAppKitY)
+                                  modifierFlags:0
+                                      timestamp:0
+                                   windowNumber:(NSInteger)wid
+                                        context:nil
+                                    eventNumber:(NSInteger)eventNumber
+                                     clickCount:clickCount
+                                       pressure:pressure];
+    if (!nsEv) {
+        return NO;
+    }
+    CGEventRef raw = [nsEv CGEvent];
+    if (!raw) {
+        return NO;
+    }
+    CGEventRef ev = CGEventCreateCopy(raw);
+    if (!ev) {
+        return NO;
+    }
+
+    const CypherSpiTable *spi = cypher_spi();
+    CGEventSetLocation(ev, CGPointMake(screenX, screenY));
+    CGEventSetIntegerValueField(ev, (CGEventField)3, buttonNumber);     // kCGMouseEventButtonNumber
+    CGEventSetIntegerValueField(ev, (CGEventField)7, 3);                // kCGMouseEventSubtype
+    CGEventSetIntegerValueField(ev, (CGEventField)91, (int64_t)wid);    // window under mouse pointer
+    CGEventSetIntegerValueField(ev, (CGEventField)92, (int64_t)wid);    // window handling mouse event
+    CGEventSetIntegerValueField(ev, kCGMouseEventClickState, (int64_t)clickCount);
+    CGEventSetIntegerValueField(ev, kCGMouseEventNumber, eventNumber);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+    if (spi->CGEventSetWindowLocation != NULL) {
+        spi->CGEventSetWindowLocation(ev, CGPointMake(localX, localCgY));
+    }
+    CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    CGEventPostToPid(targetPid, ev);
+    CFRelease(ev);
+    return YES;
+}
+
+static BOOL post_bg_mouse_click_raw(
+    pid_t targetPid,
+    CGWindowID wid,
+    CGRect winBounds,
+    double screenX,
+    double screenY,
+    int32_t button,
+    uint32_t clicks
+) {
+    NSEventType downType, upType, dragType;
+    int64_t btnNum = 0;
+    ns_mouse_event_types_for_button(button, &downType, &upType, &dragType, &btnNum);
+    uint32_t count = clicks == 0 ? 1 : (clicks > 3 ? 3 : clicks);
+    for (uint32_t i = 1; i <= count; i++) {
+        int64_t evNum = next_bg_event_number();
+        if (!post_bg_mouse_event_raw(
+                targetPid, wid, winBounds, downType, screenX, screenY, btnNum, evNum, (NSInteger)i, 1.0f)) {
+            return NO;
+        }
+        if (!post_bg_mouse_event_raw(
+                targetPid, wid, winBounds, upType, screenX, screenY, btnNum, evNum, (NSInteger)i, 0.0f)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+CypherDcStatus cypher_dc_enforce_bg_focus(
+    uint32_t target_pid,
+    uint32_t window_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        CypherDcStatus pol = validate_bg_target_policy((pid_t)target_pid, exclude_pid, blocked, err_out);
+        if (pol != CYPHER_DC_OK) {
+            return pol;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        // If target is already genuinely frontmost, no synthetic activation is needed.
+        NSRunningApplication *userFront = live_frontmost_application();
+        pid_t userFrontPid = userFront ? userFront.processIdentifier : 0;
+        if (userFrontPid == (pid_t)target_pid) {
+            return CYPHER_DC_OK;
+        }
+
+        CGWindowID userFocusedWid = (userFrontPid > 0) ? focused_window_id_for_pid(userFrontPid) : 0;
+
+        // Check whether we already synthetically activated this exact (pid, window_id),
+        // and deactivate any previously synthetically-activated *other* PID.
+        BOOL alreadyActivatedSameWindow = NO;
+        NSMutableArray<NSNumber *> *pidsToDeactivate = [NSMutableArray array];
+        os_unfair_lock_lock(&g_bg_focus_lock);
+        if (!g_bg_activated_pids) {
+            g_bg_activated_pids = [NSMutableSet set];
+        }
+        if (!g_bg_activated_win_by_pid) {
+            g_bg_activated_win_by_pid = [NSMutableDictionary dictionary];
+        }
+        if (userFrontPid > 0 && userFrontPid != (pid_t)target_pid) {
+            g_bg_user_front_pid = userFrontPid;
+            g_bg_user_focused_wid = userFocusedWid;
+        }
+        for (NSNumber *oldPidNum in g_bg_activated_pids) {
+            if ([oldPidNum unsignedIntValue] != target_pid) {
+                [pidsToDeactivate addObject:oldPidNum];
+            }
+        }
+        for (NSNumber *oldPidNum in pidsToDeactivate) {
+            [g_bg_activated_pids removeObject:oldPidNum];
+            [g_bg_activated_win_by_pid removeObjectForKey:oldPidNum];
+        }
+        NSNumber *prevWid = g_bg_activated_win_by_pid[@(target_pid)];
+        if ([g_bg_activated_pids containsObject:@(target_pid)] &&
+            prevWid != nil && [prevWid unsignedIntValue] == window_id) {
+            alreadyActivatedSameWindow = YES;
+        }
+        [g_bg_activated_pids addObject:@(target_pid)];
+        g_bg_activated_win_by_pid[@(target_pid)] = @(window_id);
+        start_or_update_window_ordering_observer_locked((CGWindowID)window_id);
+        os_unfair_lock_unlock(&g_bg_focus_lock);
+
+        for (NSNumber *oldPidNum in pidsToDeactivate) {
+            pid_t oldPid = (pid_t)[oldPidNum unsignedIntValue];
+            if (oldPid > 0 && oldPid != userFrontPid) {
+                post_bg_appkit_activation_event(oldPid, 0, 2);
+            }
+        }
+
+        if (alreadyActivatedSameWindow) {
+            // Keep target app's AppKit active flag fresh without clicking AXActivationPoint again
+            // (re-clicking the titlebar could drop first-responder status on NSTextField/NSTextView).
+            post_bg_appkit_activation_event((pid_t)target_pid, (CGWindowID)window_id, 1);
+            return CYPHER_DC_OK;
+        }
+
+        const CypherSpiTable *spi = cypher_spi();
+        CypherCGSConnectionID cid = spi->CGSMainConnectionID ? spi->CGSMainConnectionID() : 0;
+        BOOL updatesDisabled = NO;
+        @try {
+            if (cid != 0 && spi->SLSDisableUpdate && spi->SLSReenableUpdate) {
+                if (spi->SLSDisableUpdate(cid) == kCGErrorSuccess) {
+                    updatesDisabled = YES;
+                }
+            }
+            // 1. Tell target AppKit process it is active (NSEventTypeAppKitDefined subtype 1).
+            post_bg_appkit_activation_event((pid_t)target_pid, (CGWindowID)window_id, 1);
+
+            // 2. If AXActivationPoint lies inside the live window frame, post a background
+            //    left click there so AppKit makes the window key & main without orderFront.
+            CGRect winBounds = resolve_live_window_bounds((CGWindowID)window_id, CGRectZero);
+            CGPoint actPt = CGPointZero;
+            if (winBounds.size.width > 0.0 && winBounds.size.height > 0.0 &&
+                copy_window_ax_activation_point((pid_t)target_pid, (CGWindowID)window_id, winBounds, &actPt) &&
+                CGRectContainsPoint(winBounds, actPt)) {
+                (void)post_bg_mouse_click_raw(
+                    (pid_t)target_pid,
+                    (CGWindowID)window_id,
+                    winBounds,
+                    actPt.x,
+                    actPt.y,
+                    CYPHER_DC_MOUSE_LEFT,
+                    1
+                );
+            }
+        } @finally {
+            if (updatesDisabled && spi->SLSReenableUpdate) {
+                (void)spi->SLSReenableUpdate(cid);
+            }
+        }
+
+        // Brief bounded verification poll (up to 200ms, 10ms interval) that userFrontPid
+        // stayed frontmost; immediately restore if displaced.
+        if (userFront != nil && userFrontPid > 0) {
+            BOOL displaced = NO;
+            for (int tick = 0; tick < 20; tick++) {
+                NSRunningApplication *nowFront = live_frontmost_application();
+                if (nowFront && nowFront.processIdentifier != userFrontPid) {
+                    displaced = YES;
+                    [userFront activateWithOptions:0];
+                    if (userFocusedWid != 0) {
+                        raise_window_by_ax(userFrontPid, userFocusedWid);
+                    }
+                } else if (!displaced && tick >= 4) {
+                    // Undisturbed across 40ms of WindowServer settlement; exit early.
+                    break;
+                } else if (displaced && nowFront && nowFront.processIdentifier == userFrontPid) {
+                    break;
+                }
+                usleep(10000);
+            }
+        }
+        return CYPHER_DC_OK;
+    }
+}
+
+void cypher_dc_release_bg_focus(void) {
+    @autoreleasepool {
+        atomic_store(&g_bg_enforcing_focus, false);
+
+        NSSet<NSNumber *> *pidsToDeactivate = nil;
+        CypherCGSConnectionID cid = 0;
+        BOOL wasRegistered = NO;
+
+        os_unfair_lock_lock(&g_bg_focus_lock);
+        pidsToDeactivate = g_bg_activated_pids ? [g_bg_activated_pids copy] : [NSSet set];
+        [g_bg_activated_pids removeAllObjects];
+        [g_bg_activated_win_by_pid removeAllObjects];
+        [g_bg_watched_wids removeAllObjects];
+        g_bg_user_front_pid = 0;
+        g_bg_user_focused_wid = 0;
+        cid = g_bg_observer_cid;
+        wasRegistered = g_bg_ordering_observer_registered;
+        g_bg_ordering_observer_registered = NO;
+        os_unfair_lock_unlock(&g_bg_focus_lock);
+
+        const CypherSpiTable *spi = cypher_spi();
+        if (cid != 0) {
+            if (spi->CGSRequestNotificationsForWindows) {
+                (void)spi->CGSRequestNotificationsForWindows(cid, NULL, 0);
+            }
+            if (wasRegistered && spi->CGSRemoveConnectionNotifyProc) {
+                (void)spi->CGSRemoveConnectionNotifyProc(cid, bg_window_ordering_notify_proc, 808, NULL);
+            }
+        }
+
+        NSRunningApplication *front = live_frontmost_application();
+        pid_t frontPid = front ? front.processIdentifier : 0;
+        for (NSNumber *pidNum in pidsToDeactivate) {
+            pid_t pid = (pid_t)[pidNum unsignedIntValue];
+            if (pid > 0 && pid != frontPid) {
+                NSRunningApplication *app =
+                    [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if (app && !app.isTerminated) {
+                    post_bg_appkit_activation_event(pid, 0, 2);
+                }
+            }
+        }
+    }
+}
+
+static CypherDcStatus resolve_keyboard_target_pid(
+    const CypherDcTargetWindow *target,
+    uint32_t exclude_pid,
+    NSSet<NSString *> *blocked,
+    pid_t *resolved_pid_out,
+    char **err_out
+) {
+    if (!target || target->pid == 0 || !resolved_pid_out) {
+        set_error(err_out, @"background target window is missing PID");
+        return CYPHER_DC_ERR_INVALID_ARGUMENT;
+    }
+    pid_t basePid = (pid_t)target->pid;
+    CypherDcStatus pol = validate_bg_target_policy(basePid, exclude_pid, blocked, err_out);
+    if (pol != CYPHER_DC_OK) {
+        return pol;
+    }
+
+    pid_t resolved = basePid;
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef appElem = AXUIElementCreateApplication(basePid);
+        if (appElem) {
+            AXUIElementSetMessagingTimeout(appElem, 0.25f);
+            CFTypeRef focusedElem = NULL;
+            if (AXUIElementCopyAttributeValue(appElem, kAXFocusedUIElementAttribute, &focusedElem) == kAXErrorSuccess &&
+                focusedElem && CFGetTypeID(focusedElem) == AXUIElementGetTypeID()) {
+                pid_t subPid = 0;
+                const CypherSpiTable *spi = cypher_spi();
+                if (spi->AXUIElementGetActualPid &&
+                    spi->AXUIElementGetActualPid((AXUIElementRef)focusedElem, &subPid) == kAXErrorSuccess &&
+                    subPid > 0) {
+                    resolved = subPid;
+                } else if (AXUIElementGetPid((AXUIElementRef)focusedElem, &subPid) == kAXErrorSuccess &&
+                           subPid > 0) {
+                    resolved = subPid;
+                }
+            }
+            if (focusedElem) CFRelease(focusedElem);
+            CFRelease(appElem);
+        }
+    }
+
+    // Defense-in-depth: validate the resolved actual PID (e.g. out-of-process WebKit/ViewBridge)
+    // against SelfBlocked and blockedBundleIds as well.
+    pol = validate_bg_target_policy(resolved, exclude_pid, blocked, err_out);
+    if (pol != CYPHER_DC_OK) {
+        return pol;
+    }
+    *resolved_pid_out = resolved;
+    return CYPHER_DC_OK;
+}
+
+static BOOL needs_chromium_guarded_fallback(pid_t targetPid, CGWindowID wid, CGRect bounds) {
+    NSRunningApplication *front = live_frontmost_application();
+    if (front && front.processIdentifier == targetPid) {
+        return NO;
+    }
+    NSString *bundleId = bundle_id_for_pid(targetPid);
+    if (!is_chromium_family_bundle(bundleId)) {
+        return NO;
+    }
+    CGPoint actPt = CGPointZero;
+    BOOL hasValidActPt =
+        (copy_window_ax_activation_point(targetPid, wid, bounds, &actPt) &&
+         CGRectContainsPoint(bounds, actPt));
+    // Chromium/Electron windows with acceptsFirstMouse=NO or out-of-frame AXActivationPoint
+    // drop background coordinate clicks unless briefly brought forward during HID idle.
+    return !hasValidActPt || is_chromium_family_bundle(bundleId);
+}
+
+static CypherDcStatus guarded_brief_bring_forward_click(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    int32_t button,
+    uint32_t clicks,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+) {
+    // Wait up to 1500ms (Esc-cancellable in 25ms slices) for physical HID idle >= 0.4s
+    // so we never steal an active user keystroke or pointer drag.
+    BOOL hidIdle = NO;
+    for (int i = 0; i < 60; i++) {
+        if (cancel_check && cancel_check(cancel_ctx)) {
+            set_error(err_out, @"cancelled waiting for HID idle before Chromium fallback click");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+        CFTimeInterval idleSec = CGEventSourceSecondsSinceLastEventType(
+            kCGEventSourceStateHIDSystemState,
+            kCGAnyInputEventType
+        );
+        if (idleSec >= 0.4) {
+            hidIdle = YES;
+            break;
+        }
+        usleep(25000);
+    }
+    if (!hidIdle) {
+        set_error(
+            err_out,
+            @"Target Chromium/Electron window requires a brief foreground click, but physical keyboard/mouse activity did not pause (HID idle < 0.4s for 1500ms). Retry after pausing input, use semantic AX actions (ax_press), or pass focusMode: \"foreground\"."
+        );
+        return CYPHER_DC_ERR_SYSTEM;
+    }
+
+    NSRunningApplication *userFront = live_frontmost_application();
+    pid_t userFrontPid = userFront ? userFront.processIdentifier : 0;
+    CGWindowID userFocusedWid = (userFrontPid > 0) ? focused_window_id_for_pid(userFrontPid) : 0;
+
+    NSRunningApplication *targetApp =
+        [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)target->pid];
+    if (!targetApp || targetApp.isTerminated) {
+        set_error(err_out, @"target Chromium/Electron application is no longer running");
+        return CYPHER_DC_ERR_NOT_FOUND;
+    }
+
+    (void)activate_running_app_compat(targetApp);
+    raise_window_by_ax((pid_t)target->pid, (CGWindowID)target->window_id);
+    usleep(30000);
+
+    CypherDcStatus clickStatus = cypher_dc_mouse_click(x, y, button, clicks, err_out);
+    usleep(20000);
+
+    if (userFront != nil && userFrontPid > 0 && userFrontPid != (pid_t)target->pid) {
+        [userFront activateWithOptions:0];
+        if (userFocusedWid != 0) {
+            raise_window_by_ax(userFrontPid, userFocusedWid);
+        }
+    }
+    return clickStatus;
+}
+
+CypherDcStatus cypher_dc_mouse_click_bg(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    int32_t button,
+    uint32_t clicks,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    int32_t *route_out,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (route_out) {
+            *route_out = CYPHER_DC_ROUTE_BACKGROUND_PID;
+        }
+        if (!target || target->pid == 0 || target->window_id == 0) {
+            set_error(err_out, @"background mouse click requires valid target pid and window_id");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        CypherDcStatus pol = validate_bg_target_policy((pid_t)target->pid, exclude_pid, blocked, err_out);
+        if (pol != CYPHER_DC_OK) {
+            return pol;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        CGRect fallbackBounds = CGRectMake(target->origin_x, target->origin_y, target->width, target->height);
+        CGRect winBounds = resolve_live_window_bounds((CGWindowID)target->window_id, fallbackBounds);
+
+        if (needs_chromium_guarded_fallback((pid_t)target->pid, (CGWindowID)target->window_id, winBounds)) {
+            if (route_out) {
+                *route_out = CYPHER_DC_ROUTE_GUARDED_FOREGROUND_FALLBACK;
+            }
+            return guarded_brief_bring_forward_click(
+                target, x, y, button, clicks, cancel_check, cancel_ctx, err_out
+            );
+        }
+
+        CypherDcStatus focStatus = cypher_dc_enforce_bg_focus(
+            target->pid,
+            target->window_id,
+            exclude_pid,
+            blocked_bundle_ids,
+            blocked_len,
+            err_out
+        );
+        if (focStatus != CYPHER_DC_OK) {
+            return focStatus;
+        }
+
+        if (!post_bg_mouse_click_raw(
+                (pid_t)target->pid,
+                (CGWindowID)target->window_id,
+                winBounds,
+                x,
+                y,
+                button,
+                clicks)) {
+            set_error(err_out, @"failed to synthesize PID-targeted background mouse click");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        return CYPHER_DC_OK;
+    }
+}
+
+CypherDcStatus cypher_dc_mouse_move_bg(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!target || target->pid == 0 || target->window_id == 0) {
+            set_error(err_out, @"background mouse move requires valid target pid and window_id");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        CypherDcStatus pol = validate_bg_target_policy((pid_t)target->pid, exclude_pid, blocked, err_out);
+        if (pol != CYPHER_DC_OK) {
+            return pol;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        CGRect fallbackBounds = CGRectMake(target->origin_x, target->origin_y, target->width, target->height);
+        CGRect winBounds = resolve_live_window_bounds((CGWindowID)target->window_id, fallbackBounds);
+        int64_t evNum = next_bg_event_number();
+        if (!post_bg_mouse_event_raw(
+                (pid_t)target->pid,
+                (CGWindowID)target->window_id,
+                winBounds,
+                NSEventTypeMouseMoved,
+                x,
+                y,
+                0,
+                evNum,
+                0,
+                0.0f)) {
+            set_error(err_out, @"failed to synthesize PID-targeted background mouse move");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        return CYPHER_DC_OK;
+    }
+}
+
+CypherDcStatus cypher_dc_mouse_drag_bg(
+    const CypherDcTargetWindow *target,
+    double from_x,
+    double from_y,
+    double to_x,
+    double to_y,
+    int32_t button,
+    uint64_t duration_ms,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!target || target->pid == 0 || target->window_id == 0) {
+            set_error(err_out, @"background mouse drag requires valid target pid and window_id");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        CypherDcStatus pol = validate_bg_target_policy((pid_t)target->pid, exclude_pid, blocked, err_out);
+        if (pol != CYPHER_DC_OK) {
+            return pol;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        CypherDcStatus focStatus = cypher_dc_enforce_bg_focus(
+            target->pid,
+            target->window_id,
+            exclude_pid,
+            blocked_bundle_ids,
+            blocked_len,
+            err_out
+        );
+        if (focStatus != CYPHER_DC_OK) {
+            return focStatus;
+        }
+
+        CGRect fallbackBounds = CGRectMake(target->origin_x, target->origin_y, target->width, target->height);
+        CGRect winBounds = resolve_live_window_bounds((CGWindowID)target->window_id, fallbackBounds);
+
+        NSEventType downType, upType, dragType;
+        int64_t btnNum = 0;
+        ns_mouse_event_types_for_button(button, &downType, &upType, &dragType, &btnNum);
+
+        int64_t downUpEventNum = next_bg_event_number();
+        int64_t dragEventNum = next_bg_event_number(); // N + 1 shared across all drag events
+
+        if (!post_bg_mouse_event_raw(
+                (pid_t)target->pid, (CGWindowID)target->window_id, winBounds,
+                downType, from_x, from_y, btnNum, downUpEventNum, 1, 1.0f)) {
+            set_error(err_out, @"failed to synthesize background drag mouseDown");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        // Start drag event at start point.
+        (void)post_bg_mouse_event_raw(
+            (pid_t)target->pid, (CGWindowID)target->window_id, winBounds,
+            dragType, from_x, from_y, btnNum, dragEventNum, 1, 1.0f
+        );
+
+        uint32_t steps = (uint32_t)(duration_ms / 16);
+        if (steps < 2) steps = 2; // At least mid + end
+        if (steps > 60) steps = 60;
+        useconds_t stepUs = (useconds_t)((duration_ms * 1000ULL) / steps);
+
+        double curX = from_x;
+        double curY = from_y;
+        bool aborted = false;
+        for (uint32_t i = 1; i <= steps; i++) {
+            if (cancel_check && cancel_check(cancel_ctx)) {
+                aborted = true;
+                break;
+            }
+            double t = (double)i / (double)steps;
+            curX = from_x + (to_x - from_x) * t;
+            curY = from_y + (to_y - from_y) * t;
+            (void)post_bg_mouse_event_raw(
+                (pid_t)target->pid, (CGWindowID)target->window_id, winBounds,
+                dragType, curX, curY, btnNum, dragEventNum, 1, 1.0f
+            );
+            if (stepUs > 0 && i < steps) {
+                usleep(stepUs);
+            }
+        }
+
+        // Always release mouseUp at the last reached coordinate so target app is never stuck.
+        (void)post_bg_mouse_event_raw(
+            (pid_t)target->pid, (CGWindowID)target->window_id, winBounds,
+            upType, aborted ? curX : to_x, aborted ? curY : to_y, btnNum, downUpEventNum, 1, 0.0f
+        );
+
+        if (aborted) {
+            set_error(err_out, @"background drag aborted by cancellation");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+        return CYPHER_DC_OK;
+    }
+}
+
+CypherDcStatus cypher_dc_mouse_scroll_bg(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    int32_t delta_x,
+    int32_t delta_y,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!target || target->pid == 0 || target->window_id == 0) {
+            set_error(err_out, @"background scroll requires valid target pid and window_id");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        CypherDcStatus pol = validate_bg_target_policy((pid_t)target->pid, exclude_pid, blocked, err_out);
+        if (pol != CYPHER_DC_OK) {
+            return pol;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        CGRect fallbackBounds = CGRectMake(target->origin_x, target->origin_y, target->width, target->height);
+        CGRect winBounds = resolve_live_window_bounds((CGWindowID)target->window_id, fallbackBounds);
+        CGPoint localPt = CGPointMake(x - winBounds.origin.x, y - winBounds.origin.y);
+
+        CGEventSourceRef source = create_tagged_source();
+        uint32_t wheelCount = (delta_x != 0) ? 2u : 1u;
+        CGEventRef scroll = CGEventCreateScrollWheelEvent2(
+            source,
+            kCGScrollEventUnitPixel,
+            wheelCount,
+            delta_y,
+            delta_x,
+            0
+        );
+        if (!scroll) {
+            if (source) CFRelease(source);
+            set_error(err_out, @"CGEventCreateScrollWheelEvent2 failed");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+
+        const CypherSpiTable *spi = cypher_spi();
+        CGEventSetLocation(scroll, CGPointMake(x, y));
+        CGEventSetIntegerValueField(scroll, (CGEventField)51, (int64_t)target->window_id);
+        CGEventSetIntegerValueField(scroll, (CGEventField)91, (int64_t)target->window_id);
+        CGEventSetIntegerValueField(scroll, (CGEventField)92, (int64_t)target->window_id);
+        CGEventSetIntegerValueField(scroll, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        if (spi->CGEventSetWindowLocation != NULL) {
+            spi->CGEventSetWindowLocation(scroll, localPt);
+        }
+        CGEventSetTimestamp(scroll, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+        CGEventPostToPid((pid_t)target->pid, scroll);
+
+        CFRelease(scroll);
+        if (source) CFRelease(source);
+        return CYPHER_DC_OK;
+    }
+}
+
+CypherDcStatus cypher_dc_type_utf16_chunk_bg(
+    const CypherDcTargetWindow *target,
+    const uint16_t *units,
+    size_t len,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!units || len == 0) {
+            return CYPHER_DC_OK;
+        }
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        pid_t resolvedPid = 0;
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, &resolvedPid, err_out);
+        if (res != CYPHER_DC_OK) {
+            return res;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        CypherDcStatus focStatus = cypher_dc_enforce_bg_focus(
+            target->pid,
+            target->window_id,
+            exclude_pid,
+            blocked_bundle_ids,
+            blocked_len,
+            err_out
+        );
+        if (focStatus != CYPHER_DC_OK) {
+            return focStatus;
+        }
+
+        CGEventSourceRef source = create_tagged_source();
+        CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)0, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)0, false);
+        if (!down || !up) {
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            if (source) CFRelease(source);
+            set_error(err_out, @"CGEventCreateKeyboardEvent(bg unicode) failed");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        CGEventSetFlags(down, (CGEventFlags)0);
+        CGEventSetFlags(up, (CGEventFlags)0);
+        CGEventKeyboardSetUnicodeString(down, (UniCharCount)len, (const UniChar *)units);
+        CGEventKeyboardSetUnicodeString(up, (UniCharCount)len, (const UniChar *)units);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CGEventSetTimestamp(down, ts);
+        CGEventSetTimestamp(up, ts + 1000ULL);
+        CGEventPostToPid(resolvedPid, down);
+        CGEventPostToPid(resolvedPid, up);
+        CFRelease(down);
+        CFRelease(up);
+        if (source) CFRelease(source);
+        return CYPHER_DC_OK;
+    }
+}
+
+CypherDcStatus cypher_dc_press_hotkey_bg(
+    const CypherDcTargetWindow *target,
+    uint16_t key_code,
+    uint64_t modifier_flags,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+) {
+    @autoreleasepool {
+        NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+        pid_t resolvedPid = 0;
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, &resolvedPid, err_out);
+        if (res != CYPHER_DC_OK) {
+            return res;
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+
+        CypherDcStatus focStatus = cypher_dc_enforce_bg_focus(
+            target->pid,
+            target->window_id,
+            exclude_pid,
+            blocked_bundle_ids,
+            blocked_len,
+            err_out
+        );
+        if (focStatus != CYPHER_DC_OK) {
+            return focStatus;
+        }
+
+        CGEventSourceRef source = create_tagged_source();
+        CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)key_code, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)key_code, false);
+        if (!down || !up) {
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            if (source) CFRelease(source);
+            set_error(err_out, @"CGEventCreateKeyboardEvent(bg hotkey) failed");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        CGEventSetFlags(down, (CGEventFlags)modifier_flags);
+        CGEventSetFlags(up, (CGEventFlags)modifier_flags);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CGEventSetTimestamp(down, ts);
+        CGEventSetTimestamp(up, ts + 1000ULL);
+        CGEventPostToPid(resolvedPid, down);
+        CGEventPostToPid(resolvedPid, up);
+        CFRelease(down);
+        CFRelease(up);
+        if (source) CFRelease(source);
+        return CYPHER_DC_OK;
+    }
+}
+
+static CypherDcStatus paste_text_stealth_impl(
+    const CypherDcTargetWindow *target,
+    const char *text_utf8,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+) {
+    @autoreleasepool {
+        if (!text_utf8) {
+            set_error(err_out, @"paste text must not be NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        NSString *targetText = [NSString stringWithUTF8String:text_utf8];
+        if (!targetText) {
+            set_error(err_out, @"paste text is not valid UTF-8");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        if (targetText.length == 0) {
+            return CYPHER_DC_OK;
+        }
+        if (cancel_check && cancel_check(cancel_ctx)) {
+            set_error(err_out, @"cancelled before clipboard paste");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+
+        pid_t resolvedPid = 0;
+        if (target != NULL && target->pid > 0) {
+            NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
+            CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, &resolvedPid, err_out);
+            if (res != CYPHER_DC_OK) {
+                return res;
+            }
+        }
+        if (!AXIsProcessTrusted()) {
+            set_error(err_out, @"Accessibility permission is not granted");
+            return CYPHER_DC_ERR_PERMISSION_ACCESSIBILITY;
+        }
+        if (target != NULL && target->pid > 0) {
+            CypherDcStatus focStatus = cypher_dc_enforce_bg_focus(
+                target->pid,
+                target->window_id,
+                exclude_pid,
+                blocked_bundle_ids,
+                blocked_len,
+                err_out
+            );
+            if (focStatus != CYPHER_DC_OK) {
+                return focStatus;
+            }
+        }
+
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (!pb) {
+            set_error(err_out, @"generalPasteboard unavailable");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+
+        // 1. Snapshot every existing pasteboard item (all types + raw NSData) without logging.
+        NSArray<NSPasteboardItem *> *existingItems = [pb pasteboardItems];
+        NSMutableArray<NSDictionary<NSPasteboardType, NSData *> *> *snapshot =
+            [NSMutableArray arrayWithCapacity:existingItems.count];
+        for (NSPasteboardItem *item in existingItems) {
+            NSMutableDictionary<NSPasteboardType, NSData *> *entry = [NSMutableDictionary dictionary];
+            for (NSPasteboardType type in item.types) {
+                NSData *data = [item dataForType:type];
+                if (data) {
+                    entry[type] = [data copy];
+                }
+            }
+            if (entry.count > 0) {
+                [snapshot addObject:entry];
+            }
+        }
+
+        // 2. Stage text with NSPasteboardContentsCurrentHostOnly (blocks Universal Clipboard /
+        //    Handoff sync). Use NSPasteboardItemDataProvider when the main CFRunLoop / NSApp
+        //    is actively pumping (detecting the exact moment the target app reads the clipboard);
+        //    fall back to eager host-only staging on headless worker threads (e.g. `cargo test`)
+        //    where CFRunLoopGetMain() is not running to service CFPasteboard promise callbacks.
+        BOOL onMainThread = [NSThread isMainThread];
+        BOOL useMainQueueProvider = NO;
+        BOOL canUsePromisedProvider = onMainThread;
+        if (!onMainThread && NSApp != nil) {
+            dispatch_semaphore_t probeSem = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                dispatch_semaphore_signal(probeSem);
+            });
+            if (dispatch_semaphore_wait(probeSem, dispatch_time(DISPATCH_TIME_NOW, 50LL * NSEC_PER_MSEC)) == 0) {
+                canUsePromisedProvider = YES;
+                useMainQueueProvider = YES;
+            }
+        }
+
+        CypherPasteboardProvider *provider = nil;
+        __block BOOL wrote = NO;
+        __block NSInteger postWriteCount = 0;
+
+        if (canUsePromisedProvider) {
+            provider = [[CypherPasteboardProvider alloc] init];
+            provider.text = targetText;
+            provider.sem = dispatch_semaphore_create(0);
+            atomic_init(&provider->provided, false);
+
+            void (^stagePromise)(void) = ^{
+                [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+                NSPasteboardItem *promised = [[NSPasteboardItem alloc] init];
+                [promised setDataProvider:provider forTypes:@[NSPasteboardTypeString]];
+                wrote = [pb writeObjects:@[promised]];
+                postWriteCount = [pb changeCount];
+            };
+
+            if (useMainQueueProvider) {
+                dispatch_sync(dispatch_get_main_queue(), stagePromise);
+            } else {
+                stagePromise();
+            }
+        } else {
+            [pb prepareForNewContentsWithOptions:NSPasteboardContentsCurrentHostOnly];
+            wrote = [pb setString:targetText forType:NSPasteboardTypeString];
+            postWriteCount = [pb changeCount];
+        }
+
+        if (!wrote) {
+            if (useMainQueueProvider) {
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+                });
+            } else {
+                restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            }
+            set_error(err_out, @"failed to stage text on generalPasteboard");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+
+        if (cancel_check && cancel_check(cancel_ctx)) {
+            if (useMainQueueProvider) {
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+                });
+            } else {
+                restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            }
+            set_error(err_out, @"cancelled before Cmd+V");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+
+        // 3. Send Cmd+V (kVK_ANSI_V = 0x09) via isolated tagged private event source
+        //    (directly via CGEventPostToPid in background mode, or CGEventPost in foreground).
+        CGEventSourceRef source = create_tagged_source();
+        CGEventRef down = CGEventCreateKeyboardEvent(source, (CGKeyCode)0x09, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(source, (CGKeyCode)0x09, false);
+        if (!down || !up) {
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            if (source) CFRelease(source);
+            if (useMainQueueProvider) {
+                dispatch_sync(dispatch_get_main_queue(), ^{
+                    restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+                });
+            } else {
+                restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            }
+            set_error(err_out, @"CGEventCreateKeyboardEvent(Cmd+V) failed");
+            return CYPHER_DC_ERR_SYSTEM;
+        }
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, CYPHER_DC_SYNTHETIC_EVENT_TAG);
+        uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        CGEventSetTimestamp(down, ts);
+        CGEventSetTimestamp(up, ts + 1000ULL);
+        if (resolvedPid > 0) {
+            CGEventPostToPid(resolvedPid, down);
+            CGEventPostToPid(resolvedPid, up);
+        } else {
+            CGEventPost(kCGHIDEventTap, down);
+            CGEventPost(kCGHIDEventTap, up);
+        }
+        CFRelease(down);
+        CFRelease(up);
+        if (source) CFRelease(source);
+
+        // 4. Wait for the target app to consume the clipboard payload (Esc-cancellable 15ms slices).
+        BOOL cancelled = NO;
+        if (canUsePromisedProvider && provider != nil) {
+            BOOL readConfirmed = NO;
+            const int maxSlices = 134; // 134 * 15ms ~= 2010ms
+            for (int i = 0; i < maxSlices; i++) {
+                if (cancel_check && cancel_check(cancel_ctx)) {
+                    cancelled = YES;
+                    break;
+                }
+                if (atomic_load(&provider->provided)) {
+                    readConfirmed = YES;
+                    break;
+                }
+                if (useMainQueueProvider) {
+                    if (dispatch_semaphore_wait(
+                            provider.sem,
+                            dispatch_time(DISPATCH_TIME_NOW, 15LL * NSEC_PER_MSEC)) == 0) {
+                        readConfirmed = YES;
+                        break;
+                    }
+                } else {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.015, true);
+                    if (atomic_load(&provider->provided)) {
+                        readConfirmed = YES;
+                        break;
+                    }
+                }
+            }
+
+            if (!cancelled && readConfirmed) {
+                // 40ms settle after the target app reads the promised clipboard payload.
+                for (int j = 0; j < 4; j++) {
+                    if (cancel_check && cancel_check(cancel_ctx)) {
+                        cancelled = YES;
+                        break;
+                    }
+                    usleep(10000);
+                }
+            }
+        } else {
+            // Bounded 150ms settle (10 * 15ms Esc-cancellable slices) for eager host-only paste.
+            for (int i = 0; i < 10; i++) {
+                if (cancel_check && cancel_check(cancel_ctx)) {
+                    cancelled = YES;
+                    break;
+                }
+                usleep(15000);
+            }
+        }
+
+        // 5. Restore original pasteboard ONLY if changeCount still equals our post-write count.
+        if (useMainQueueProvider) {
+            dispatch_sync(dispatch_get_main_queue(), ^{
+                restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+            });
+        } else {
+            restore_pasteboard_snapshot(pb, snapshot, postWriteCount);
+        }
+
+        if (cancelled) {
+            set_error(err_out, @"cancelled during clipboard paste");
+            return CYPHER_DC_ERR_ABORTED;
+        }
+        return CYPHER_DC_OK;
+    }
+}
+
+CypherDcStatus cypher_dc_paste_text_stealth_bg(
+    const CypherDcTargetWindow *target,
+    const char *text_utf8,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+) {
+    return paste_text_stealth_impl(
+        target,
+        text_utf8,
+        exclude_pid,
+        blocked_bundle_ids,
+        blocked_len,
+        cancel_check,
+        cancel_ctx,
+        err_out
+    );
 }
 
 // ============================================================================

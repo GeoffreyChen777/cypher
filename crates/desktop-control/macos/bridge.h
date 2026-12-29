@@ -36,6 +36,22 @@ typedef enum {
     CYPHER_DC_MOUSE_MIDDLE = 2,
 } CypherDcMouseButton;
 
+typedef enum {
+    CYPHER_DC_ROUTE_BACKGROUND_AX = 0,
+    CYPHER_DC_ROUTE_BACKGROUND_PID = 1,
+    CYPHER_DC_ROUTE_GUARDED_FOREGROUND_FALLBACK = 2,
+    CYPHER_DC_ROUTE_FOREGROUND = 3,
+} CypherDcDeliveryRoute;
+
+typedef struct {
+    uint32_t pid;
+    uint32_t window_id;
+    double origin_x;
+    double origin_y;
+    double width;
+    double height;
+} CypherDcTargetWindow;
+
 typedef struct {
     uint8_t *bytes;
     size_t len;
@@ -61,6 +77,9 @@ void cypher_dc_free_string(char *ptr);
 void cypher_dc_free_bytes(uint8_t *ptr);
 
 void cypher_dc_tcc_status(bool *accessibility, bool *screen_recording, bool *macos_supported);
+CypherDcStatus cypher_dc_spi_capabilities(char **json_out, char **err_out);
+bool cypher_dc_current_cursor_position(double *x_out, double *y_out);
+CypherDcStatus cypher_dc_count_modifying_keyboard_taps(uint32_t *count_out, char **err_out);
 CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out);
 
 CypherDcStatus cypher_dc_list_windows(
@@ -192,6 +211,101 @@ CypherDcStatus cypher_dc_press_hotkey(
     char **err_out
 );
 
+CypherDcStatus cypher_dc_enforce_bg_focus(
+    uint32_t target_pid,
+    uint32_t window_id,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+
+void cypher_dc_release_bg_focus(void);
+
+CypherDcStatus cypher_dc_mouse_click_bg(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    int32_t button,
+    uint32_t clicks,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    int32_t *route_out,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_mouse_move_bg(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_mouse_drag_bg(
+    const CypherDcTargetWindow *target,
+    double from_x,
+    double from_y,
+    double to_x,
+    double to_y,
+    int32_t button,
+    uint64_t duration_ms,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_mouse_scroll_bg(
+    const CypherDcTargetWindow *target,
+    double x,
+    double y,
+    int32_t delta_x,
+    int32_t delta_y,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_type_utf16_chunk_bg(
+    const CypherDcTargetWindow *target,
+    const uint16_t *units,
+    size_t len,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_paste_text_stealth_bg(
+    const CypherDcTargetWindow *target,
+    const char *text_utf8,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    CypherDcCancelCheck cancel_check,
+    void *cancel_ctx,
+    char **err_out
+);
+
+CypherDcStatus cypher_dc_press_hotkey_bg(
+    const CypherDcTargetWindow *target,
+    uint16_t key_code,
+    uint64_t modifier_flags,
+    uint32_t exclude_pid,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
+    char **err_out
+);
+
 CypherDcStatus cypher_dc_esc_monitor_start(
     CypherDcEscCallback callback,
     void *ctx,
@@ -237,6 +351,7 @@ CypherDcStatus cypher_dc_resolve_app(
 CypherDcStatus cypher_dc_open_app(
     const char *app_name,
     const char *bundle_id,
+    bool activate,
     uint32_t exclude_pid,
     const char *const *blocked_bundle_ids,
     size_t blocked_len,

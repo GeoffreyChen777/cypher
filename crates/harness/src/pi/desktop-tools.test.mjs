@@ -117,6 +117,8 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   // clickWarning, default image coords, inspect/windows, region zoom, and Esc abort.
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_windows.*desktop_inspect_ui/);
   assert.match(DESKTOP_CONTROL_PROMPT, /open_app/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /activate: false/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /focusMode/);
   assert.match(DESKTOP_CONTROL_PROMPT, /observe/);
   assert.match(DESKTOP_CONTROL_PROMPT, /ax_menu/);
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
@@ -131,8 +133,10 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   const byName = Object.fromEntries(DESKTOP_TOOL_DESCRIPTORS.map((t) => [t.name, t.parameters]));
   assert.deepEqual(Object.keys(byName.desktop_windows.properties).sort(), [
     "action",
+    "activate",
     "appName",
     "bundleId",
+    "focusMode",
     "observe",
     "windowId",
   ]);
@@ -168,6 +172,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "actions",
     "coordinateSpace",
     "expectedGeneration",
+    "focusMode",
     "maxSettleMs",
     "screenshotAfter",
     "settleMs",

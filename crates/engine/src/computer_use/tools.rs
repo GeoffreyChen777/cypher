@@ -2,8 +2,8 @@
 
 use cypher_desktop_control::{
     AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, DEFAULT_JPEG_QUALITY,
-    DesktopAction, DesktopError, HotkeySpec, ImageFormat, MAX_AX_REFS, MAX_SCREENSHOT_DIMENSION,
-    MouseButton, Rect, ScreenshotRequest, ScreenshotTarget,
+    DesktopAction, DesktopError, FocusMode, HotkeySpec, ImageFormat, MAX_AX_REFS,
+    MAX_SCREENSHOT_DIMENSION, MouseButton, Rect, ScreenshotRequest, ScreenshotTarget,
 };
 use cypher_proto::{
     CardDetails, CardLasting, CardSegment, CardTarget, CardText, CardTexts, PermissionCard,
@@ -24,6 +24,12 @@ pub const COMPUTER_USE_DENY_OPTION: &str = "Deny";
 pub(crate) const DEFAULT_SMART_SETTLE_MAX_MS: u64 = 1_200;
 /// Default fallback settle sleep (ms) when `SCStream` frame signatures are unavailable.
 pub(crate) const DEFAULT_FALLBACK_SETTLE_MS: u64 = 200;
+/// Default bounded settle sleep (ms) for occluded/background windows where full-display
+/// `SCStream` sees the user's foreground window rather than pixel changes inside the background app.
+pub(crate) const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 180;
+/// Cap (ms) on background-window settle sleep so callers passing a large `maxSettleMs`
+/// never stall staring at a static foreground occluder.
+pub(crate) const DEFAULT_BACKGROUND_SETTLE_CAP_MS: u64 = 300;
 /// Maximum allowed settle bound (ms) before a post-action screenshot (`settleMs` / `maxSettleMs`).
 pub(crate) const MAX_POST_ACTION_SETTLE_MS: u64 = 5_000;
 /// Minimum initial wait (ms) before Smart Settle polls for UI frame changes.
@@ -110,6 +116,7 @@ pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError
 pub(crate) enum SettleMode {
     SmartSettled,
     SmartTimeout,
+    BackgroundSettled,
     FallbackSleep,
     Skipped,
 }
@@ -119,6 +126,7 @@ impl SettleMode {
         match self {
             Self::SmartSettled => "smart_settled",
             Self::SmartTimeout => "smart_timeout",
+            Self::BackgroundSettled => "background_settled",
             Self::FallbackSleep => "fallback_sleep",
             Self::Skipped => "skipped",
         }
@@ -135,6 +143,7 @@ pub(crate) enum WindowsAction {
     OpenApp {
         app_name: Option<String>,
         bundle_id: Option<String>,
+        activate: bool,
         wait_ms: u64,
         observe: Option<bool>,
     },
@@ -151,10 +160,29 @@ struct RawWindowsArgs {
     app_name: Option<String>,
     #[serde(default, alias = "bundle_id")]
     bundle_id: Option<String>,
+    #[serde(default)]
+    activate: Option<bool>,
+    #[serde(default, alias = "focus_mode")]
+    focus_mode: Option<String>,
     #[serde(default, alias = "wait_ms", alias = "timeoutMs", alias = "timeout_ms")]
     wait_ms: Option<u64>,
     #[serde(default)]
     observe: Option<bool>,
+}
+
+fn parse_focus_mode(raw: Option<&str>) -> Result<Option<FocusMode>, DesktopError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "background" | "bg" => Ok(Some(FocusMode::Background)),
+        "foreground" | "fg" => Ok(Some(FocusMode::Foreground)),
+        other => Err(DesktopError::InvalidArgument {
+            detail: format!(
+                "unsupported focusMode '{other}' (expected 'background' or 'foreground')"
+            ),
+        }),
+    }
 }
 
 pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopError> {
@@ -162,6 +190,7 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
         serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
             detail: format!("invalid desktop_windows arguments: {e}"),
         })?;
+    let parsed_focus_mode = parse_focus_mode(raw.focus_mode.as_deref())?;
     let action = raw
         .action
         .as_deref()
@@ -198,6 +227,9 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
                         .into(),
                 });
             }
+            let activate = raw
+                .activate
+                .unwrap_or_else(|| parsed_focus_mode == Some(FocusMode::Foreground));
             let wait_ms = raw
                 .wait_ms
                 .unwrap_or(DEFAULT_OPEN_APP_WINDOW_WAIT_MS)
@@ -205,6 +237,7 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
             Ok(WindowsAction::OpenApp {
                 app_name,
                 bundle_id,
+                activate,
                 wait_ms,
                 observe: raw.observe,
             })
@@ -355,6 +388,7 @@ pub(crate) enum CoordinateSpaceMode {
 pub(crate) struct ActArgs {
     pub actions: Vec<DesktopAction>,
     pub coordinate_space: CoordinateSpaceMode,
+    pub focus_mode: FocusMode,
     pub expected_generation: Option<u64>,
     pub screenshot_after: Option<bool>,
     /// Explicit settle cap in ms (`None` = use Smart Settle 1200ms max or 200ms fallback;
@@ -371,6 +405,8 @@ struct RawActArgs {
     action: Option<RawDesktopAction>,
     #[serde(default, alias = "coordinate_space")]
     coordinate_space: Option<String>,
+    #[serde(default, alias = "focus_mode")]
+    focus_mode: Option<String>,
     #[serde(default, alias = "expected_generation")]
     expected_generation: Option<u64>,
     #[serde(default, alias = "screenshot_after")]
@@ -646,6 +682,7 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
             });
         }
     };
+    let focus_mode = parse_focus_mode(raw.focus_mode.as_deref())?.unwrap_or_default();
     let settle_ms = raw
         .max_settle_ms
         .or(raw.settle_ms)
@@ -653,6 +690,7 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
     Ok(ActArgs {
         actions,
         coordinate_space,
+        focus_mode,
         expected_generation: raw.expected_generation,
         screenshot_after: raw.screenshot_after,
         settle_ms,

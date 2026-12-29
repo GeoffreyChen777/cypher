@@ -10,8 +10,8 @@ use crate::esc::EscMonitorGuard;
 use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
 use crate::types::{
-    AppTargetQuery, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
-    ResolvedAppInfo, SystemSettingsPane, TccStatus, WindowInfo,
+    AppTargetQuery, DesktopTarget, FrameSignature, HitTestResult, HudState, OpenAppOutcome,
+    OverlayEffect, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 /// Zero-dependency stub backend returning [`DesktopError::Unsupported`] for all operations.
@@ -84,6 +84,20 @@ impl DesktopBackend for UnsupportedDesktopBackend {
         Err(unsupported())
     }
 
+    fn perform_action_targeted(
+        &self,
+        _action: &DesktopAction,
+        _target: Option<&DesktopTarget>,
+        _policy: &AccessPolicy,
+        _cancel: &CancellationToken,
+    ) -> DesktopResult<ActionOutcome> {
+        Err(unsupported())
+    }
+
+    fn spi_capabilities(&self) -> DesktopResult<SpiCapabilities> {
+        Err(unsupported())
+    }
+
     fn invalidate_refs(&self) {}
 
     fn start_esc_monitor(
@@ -130,9 +144,10 @@ impl DesktopBackend for UnsupportedDesktopBackend {
         Err(unsupported())
     }
 
-    fn open_app(
+    fn open_app_with_options(
         &self,
         _query: &AppTargetQuery,
+        _activate: bool,
         _policy: &AccessPolicy,
     ) -> DesktopResult<OpenAppOutcome> {
         Err(unsupported())

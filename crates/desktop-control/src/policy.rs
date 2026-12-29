@@ -134,6 +134,52 @@ pub fn is_default_blocked_app_name(app_name: &str) -> bool {
         .any(|blocked| blocked.eq_ignore_ascii_case(normalized))
 }
 
+/// Known Chromium / Electron macOS bundle IDs whose `acceptsFirstMouse: NO` windows may drop
+/// background coordinate clicks and require the HID-idle guarded brief bring-forward fallback.
+pub const CHROMIUM_FAMILY_BUNDLE_IDS: &[&str] = &[
+    "com.google.Chrome",
+    "com.google.Chrome.canary",
+    "com.google.Chrome.beta",
+    "com.google.Chrome.dev",
+    "org.chromium.Chromium",
+    "com.brave.Browser",
+    "com.brave.Browser.beta",
+    "com.brave.Browser.nightly",
+    "com.microsoft.edgemac",
+    "com.microsoft.edgemac.Beta",
+    "com.microsoft.edgemac.Dev",
+    "company.thebrowser.Browser",
+    "company.thebrowser.dia",
+    "com.vivaldi.Vivaldi",
+    "com.operasoftware.Opera",
+    "com.github.Electron",
+    "com.hnc.Discord",
+    "com.tinyspeck.slackmacgap",
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "com.todesktop.230313mzl4w4u92",
+    "notion.id",
+    "com.linear",
+    "md.obsidian",
+    "com.figma.Desktop",
+    "com.spotify.client",
+];
+
+/// Returns true if `bundle_id` identifies a known Chromium or Electron application.
+pub fn is_chromium_family_bundle_id(bundle_id: Option<&str>) -> bool {
+    let Some(raw) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if CHROMIUM_FAMILY_BUNDLE_IDS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(raw))
+    {
+        return true;
+    }
+    let lower = raw.to_ascii_lowercase();
+    lower.contains(".chromium") || lower.contains(".electron")
+}
+
 /// Isolation policy enforced across every desktop-control operation.
 ///
 /// Always blocks `exclude_pid` (defaults to `std::process::id()`) and

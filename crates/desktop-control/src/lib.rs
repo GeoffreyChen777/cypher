@@ -41,8 +41,9 @@ pub use error::{DesktopError, DesktopResult, TccPermission};
 pub use esc::EscMonitorGuard;
 pub use mock::{ActionHook, FrameSignatureHook, MockDesktopBackend, MockDisplay, MockInstalledApp};
 pub use policy::{
-    AccessPolicy, DEFAULT_BLOCKED_APP_NAMES, DEFAULT_BLOCKED_BUNDLE_IDS,
-    TRANSPARENT_SYSTEM_OVERLAY_APP_NAMES, TRANSPARENT_SYSTEM_OVERLAY_BUNDLE_IDS,
+    AccessPolicy, CHROMIUM_FAMILY_BUNDLE_IDS, DEFAULT_BLOCKED_APP_NAMES,
+    DEFAULT_BLOCKED_BUNDLE_IDS, TRANSPARENT_SYSTEM_OVERLAY_APP_NAMES,
+    TRANSPARENT_SYSTEM_OVERLAY_BUNDLE_IDS, is_chromium_family_bundle_id,
     is_default_blocked_app_name, is_default_blocked_bundle_id, is_transparent_system_overlay,
     normalize_app_name,
 };
@@ -53,10 +54,10 @@ pub use screenshot::{
 };
 pub use types::{
     AppTargetQuery, BlockedReason, DEFAULT_FRAME_CHANGE_BLOCK_DIFF, DEFAULT_FRAME_CHANGE_MEAN_DIFF,
-    DEFAULT_FRAME_STABLE_BLOCK_DIFF, DEFAULT_FRAME_STABLE_MEAN_DIFF, FRAME_SIGNATURE_GRID_H,
-    FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FrameDiffMetrics, FrameSignature, HitTestResult,
-    HudState, OpenAppOutcome, OverlayEffect, Point, Rect, ResolvedAppInfo, SystemSettingsPane,
-    TccStatus, WindowInfo,
+    DEFAULT_FRAME_STABLE_BLOCK_DIFF, DEFAULT_FRAME_STABLE_MEAN_DIFF, DeliveryRoute, DesktopTarget,
+    FRAME_SIGNATURE_GRID_H, FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FocusMode,
+    FrameDiffMetrics, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
+    Point, Rect, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
 };
 
 /// Construct the platform-native [`DesktopBackend`] (macOS Obj-C ARC bridge on macOS,
