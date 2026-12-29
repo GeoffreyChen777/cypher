@@ -16,6 +16,7 @@
 //! - Returns a concise structured JSON summary, privacy-safe action log, and final
 //!   local scratch screenshot path + inline image without syncing images to `ChatRoom`.
 
+use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -163,6 +164,7 @@ pub(crate) struct SubRunTracker {
     pub abort_reason: Option<String>,
     pub force_stop: AsyncCancellationToken,
     refusal: Option<Refusal>,
+    error_keys: RandomState,
 }
 
 // Never persist the raw error, ref, coordinates, value, URL or model arguments.
@@ -170,12 +172,19 @@ pub(crate) struct SubRunTracker {
 struct Refusal {
     code: &'static str,
     window: Option<(u32, u32)>,
+    key: u64,
+    action: bool,
     count: u8,
 }
 
 const REPEATED_REFUSAL_LIMIT: u8 = 3;
 
 fn refusal_code(error: &str) -> &'static str {
+    let detail = error.strip_prefix("invalid argument: ").unwrap_or(error);
+    let tag = detail
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .map(|(tag, _)| tag);
     for code in [
         "keyboard.identity-unavailable",
         "keyboard.binding-changed",
@@ -189,7 +198,7 @@ fn refusal_code(error: &str) -> &'static str {
         "keyboard.focus-changed",
         "pointer.focus-unconfirmed",
     ] {
-        if error.contains(&format!("[{code}]")) {
+        if tag == Some(code) {
             return code;
         }
     }
@@ -209,29 +218,44 @@ fn refusal_code(error: &str) -> &'static str {
 }
 
 impl SubRunTracker {
-    pub(super) fn record_action(
+    pub(super) fn record_result(
         &mut self,
+        action: bool,
         window: Option<(u32, u32)>,
         result: &Result<DesktopToolReply, DesktopToolError>,
     ) {
         if self.force_stop.is_cancelled() || self.limit_reached {
             return;
         }
-        let code = match result {
+        let error = match result {
             Ok(reply) if !reply.is_error => {
-                self.refusal = None;
+                if action || self.refusal.is_some_and(|last| !last.action) {
+                    self.refusal = None;
+                }
                 return;
             }
-            Ok(_) => "action.failed",
-            Err(error) => refusal_code(&error.to_string()),
+            Ok(reply) => &reply.text,
+            Err(DesktopToolError::ToolFailed(error) | DesktopToolError::Ineligible(error)) => error,
         };
+        let code = refusal_code(error);
+        // Distinguish unrelated, unclassified failures without retaining their
+        // contents. This run-local key is never included in the response.
+        let key = self
+            .error_keys
+            .hash_one(if code == "action.failed" || code == "access.denied" {
+                error.as_str()
+            } else {
+                code
+            });
         let count = self
             .refusal
-            .filter(|last| code != "action.failed" && last.code == code && last.window == window)
+            .filter(|last| last.key == key && last.window == window && last.action == action)
             .map_or(1, |last| last.count.saturating_add(1));
         self.refusal = Some(Refusal {
             code,
             window,
+            key,
+            action,
             count,
         });
         if count >= REPEATED_REFUSAL_LIMIT {
@@ -259,6 +283,7 @@ impl SubRunTracker {
             abort_reason: None,
             force_stop: AsyncCancellationToken::new(),
             refusal: None,
+            error_keys: RandomState::new(),
         }
     }
 }
@@ -1062,6 +1087,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unfamiliar_repeated_failures_are_bounded_without_exposing_the_detail() {
+        let mut tracker = SubRunTracker::new(
+            25,
+            None,
+            None,
+            cypher_desktop_control::CancellationToken::new(),
+        );
+        for i in [1, 2, 3, 4, 4, 4] {
+            assert!(!tracker.force_stop.is_cancelled());
+            tracker.record_result(
+                false,
+                None,
+                &Err(DesktopToolError::ToolFailed(format!("sensitive-{i}"))),
+            );
+        }
+        assert!(tracker.force_stop.is_cancelled());
+        assert_eq!(tracker.refusal.unwrap().code, "action.failed");
+    }
+
+    #[test]
     fn refusal_streak_is_scoped_to_failure_and_target_and_resets_on_progress() {
         let mut tracker = SubRunTracker::new(
             25,
@@ -1081,20 +1126,21 @@ mod tests {
             is_error: false,
         });
         for i in 0..10 {
-            tracker.record_action(Some((5, i)), &denied);
+            tracker.record_result(true, Some((5, i)), &denied);
         }
         let same = Some((5, 9));
-        tracker.record_action(same, &denied);
-        tracker.record_action(same, &obscured);
+        tracker.record_result(true, same, &denied);
+        tracker.record_result(true, same, &obscured);
         for _ in 0..8 {
-            tracker.record_action(same, &success);
+            tracker.record_result(true, same, &success);
         }
         assert!(tracker.refusal.is_none());
         for _ in 0..2 {
-            tracker.record_action(same, &denied);
+            tracker.record_result(true, same, &denied);
+            tracker.record_result(false, same, &success);
         }
         assert!(!tracker.force_stop.is_cancelled());
-        tracker.record_action(same, &denied);
+        tracker.record_result(true, same, &denied);
         assert!(tracker.force_stop.is_cancelled());
         assert_eq!(tracker.refusal.unwrap().code, "keyboard.no-unique-focus");
     }

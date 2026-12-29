@@ -1100,7 +1100,7 @@ impl DesktopController {
                 "Desktop interaction blocked in read-only mode.".into(),
             ));
         }
-        let track_action = if tool == "desktop_act" {
+        let actionable = if tool == "desktop_act" {
             let parsed = parse_act_args(args.clone())
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
             validate_batch(&parsed.actions).map_err(failed)?;
@@ -1127,9 +1127,7 @@ impl DesktopController {
         self.bind_principal(&guard, tool, grant)?;
         // Keep the exact tracker across the await: a late result cannot affect
         // a newer run on this chat. Inspections and waits are not progress.
-        let tracker = track_action
-            .then(|| lock(&self.inner.active_subruns).get(chat_id).cloned())
-            .flatten();
+        let tracker = lock(&self.inner.active_subruns).get(chat_id).cloned();
         let window = tracker.as_ref().and_then(|_| {
             lock(&self.inner.lock_state)
                 .as_ref()?
@@ -1216,7 +1214,7 @@ impl DesktopController {
             guard.ensure_not_cancelled()?;
         }
         if let Some(tracker) = tracker {
-            lock(&tracker).record_action(window, &result);
+            lock(&tracker).record_result(actionable, window, &result);
         }
         result
     }
