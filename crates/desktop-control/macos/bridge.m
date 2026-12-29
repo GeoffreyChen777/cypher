@@ -4267,6 +4267,7 @@ typedef struct {
     __unsafe_unretained NSMutableArray *matches;
     const CGPoint *click;
     BOOL embedded;
+    BOOL check_control;
 } ReceiverSearch;
 
 static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElementRef parent,
@@ -4281,7 +4282,11 @@ static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElem
         NSDictionary *r = copy_ax_bounds(elem);
         if (r && !CGRectContainsPoint(ax_rect(r),*search->click)) return YES;
         if (host != (pid_t)op.target.pid) search->embedded = YES;
-        if (r && text_role(copy_ax_string_attr(elem,kAXRoleAttribute)))
+        NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+        if (r && search->check_control && (text_role(role) || [role isEqual:@"AXButton"] ||
+            [role isEqual:@"AXSecureTextField"]) && (!unprotected_control(elem,role) ||
+            !copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))) return NO;
+        if (r && text_role(role))
             [search->matches addObject:(__bridge id)elem];
     } else if (parent) {
         CFTypeRef focus = NULL;
@@ -4312,7 +4317,8 @@ static BOOL scan_window(NSSet *blocked, const CGPoint *click, id *unique, BOOL *
     AXUIElementRef root = copy_ax_window_for_cg_window(op.target.pid,op.target.window_id,CGRectZero,nil);
     if (!root) return NO;
     NSMutableArray *matches = [NSMutableArray array];
-    ReceiverSearch search = {{root,blocked},clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,400,matches,click,NO};
+    ReceiverSearch search = {{root,blocked},clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,
+                             400,matches,click,NO,click && unique};
     BOOL complete = scan_receivers(&search,root,NULL,0,0) &&
         clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < search.deadline && owns_element(root,op.target.pid,YES);
     CFRelease(root);
@@ -4321,10 +4327,16 @@ static BOOL scan_window(NSSet *blocked, const CGPoint *click, id *unique, BOOL *
     return complete;
 }
 
-static id unique_receiver(NSSet *blocked, const CGPoint *click) {
+static id unique_receiver(NSSet *blocked) {
     id match = nil;
-    scan_window(blocked,click,&match,NULL);
+    scan_window(blocked,NULL,&match,NULL);
     return match;
+}
+
+static CypherDcStatus pointer_denied(char **err_out) {
+    set_error(err_out,@"[pointer.unverified-target] No event sent. The control is protected, disabled "
+        "or its ownership could not be verified. Inspect the bound window; do not activate or retry.");
+    return CYPHER_DC_ERR_INVALID_ARGUMENT;
 }
 
 static CypherDcStatus keyboard_denied(char **err_out, NSString *reason) {
@@ -4371,7 +4383,7 @@ static CypherDcStatus resolve_keyboard_target_pid(
         CFRelease(app);
         return keyboard_denied(err_out,@"receiver-query");
     }
-    id receiver = direct ? reported : unique_receiver(blocked,NULL);
+    id receiver = direct ? reported : unique_receiver(blocked);
     if (!receiver || (status == kAXErrorSuccess && ![reported isEqual:receiver])) {
         CFRelease(app);
         return keyboard_denied(err_out,status == kAXErrorNoValue ? @"no-unique-focus" : @"foreign-receiver");
@@ -4452,8 +4464,11 @@ CypherDcStatus cypher_dc_mouse_click_bg(
         // A non-key window can consume first-mouse without reaching the view.
         // A known editor must really acquire focus before a batch can type.
         CGPoint point = CGPointMake(x,y);
-        id expected = !op.foreground && button == CYPHER_DC_MOUSE_LEFT
-            ? unique_receiver(blocked,&point) : nil;
+        id editor = nil;
+        // An incomplete or forbidden subtree is not equivalent to a
+        // successful scan with no editor. Never send input on scan failure.
+        if (!scan_window(blocked,&point,&editor,NULL)) return pointer_denied(err_out);
+        id expected = !op.foreground && button == CYPHER_DC_MOUSE_LEFT ? editor : nil;
         if (!post_bg_mouse_click_raw(
                 (pid_t)target->pid,
                 (CGWindowID)target->window_id,
@@ -4511,6 +4526,8 @@ CypherDcStatus cypher_dc_mouse_move_bg(
         CGRect winBounds = CGRectMake(target->origin_x, target->origin_y, target->width, target->height);
         if (!window_matches(target->pid, target->window_id, YES) || !cypher_spi()->CGEventSetWindowLocation)
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        CGPoint point = CGPointMake(x,y);
+        if (!scan_window(blocked,&point,NULL,NULL)) return pointer_denied(err_out);
         int64_t evNum = next_bg_event_number();
         if (!post_bg_mouse_event_raw(
                 (pid_t)target->pid,
@@ -4668,6 +4685,8 @@ CypherDcStatus cypher_dc_mouse_scroll_bg(
         CGRect winBounds = CGRectMake(target->origin_x, target->origin_y, target->width, target->height);
         if (!window_matches(target->pid, target->window_id, YES) || !cypher_spi()->CGEventSetWindowLocation)
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        CGPoint point = CGPointMake(x,y);
+        if (!scan_window(blocked,&point,NULL,NULL)) return pointer_denied(err_out);
         CGPoint localPt = CGPointMake(x - winBounds.origin.x, y - winBounds.origin.y);
 
         CGEventSourceRef source = create_tagged_source();

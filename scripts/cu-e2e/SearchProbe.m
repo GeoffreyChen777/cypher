@@ -15,6 +15,8 @@ static NSTask *child, *shield;
 static NSString *bundle;
 static _Atomic bool interrupted;
 static bool escaped;
+static bool veto;
+static int vetoes;
 static int failures, posts, directed, rejected;
 static CypherDcTargetWindow target;
 static BOOL coldOnly, rawButton, keyboardButton, strictDrag, cycles;
@@ -84,6 +86,9 @@ static bool stop(void *ctx) {
 }
 
 static bool admit(void *ctx, void (*send)(void *), void *block) {
+    // Independent safety stop for negative tests. Reaching it is a failure:
+    // the bridge must already have refused without attempting delivery.
+    if (veto) { vetoes++; return false; }
     NSDictionary *s = state();
     if (!s || op.foreground || !approved_bundle(bundle) || !identity(child,bundle) ||
         (op.target.window_id != [s[@"window"] unsignedIntValue] &&
@@ -161,6 +166,47 @@ static int press(uint64_t generation, uint64_t token) {
     int status = cypher_dc_ax_press(generation,token,getpid(),NULL,0,&err);
     if (err) { puts(err); free(err); }
     return status;
+}
+
+static void check_renderer_denials(pid_t renderer, NSDictionary *page) {
+    SecCodeRef code = NULL;
+    CFDictionaryRef info = NULL;
+    NSDictionary *guest = @{(__bridge id)kSecGuestAttributePid:@(renderer)};
+    if (!check(trusted_renderer(renderer,nil) && !SecCodeCopyGuestWithAttributes(NULL,
+        (__bridge CFDictionaryRef)guest,kSecCSDefaultFlags,&code) &&
+        !SecCodeCopySigningInformation(code,kSecCSSigningInformation,&info),"fixture renderer identity")) {
+        if (code) CFRelease(code);
+        return;
+    }
+    NSString *identifier = ((__bridge NSDictionary *)info)[(__bridge id)kSecCodeInfoIdentifier];
+    CFRelease(info);
+    CFRelease(code);
+    if (!check(identifier.length && !trusted_renderer(renderer,[NSSet setWithObject:identifier.lowercaseString]),
+               "explicit renderer block applies to signature")) return;
+    const char *deny[] = {identifier.UTF8String};
+    int start = directed;
+    veto = true;
+    uint64_t button = [node(page,@"Find locally")[@"nativeToken"] unsignedLongLongValue];
+    check(button && cypher_dc_ax_press(4,button,getpid(),deny,1,NULL) != 0 && !vetoes,
+          "blocked renderer AXPress rejected before gate");
+    vetoes = 0;
+    double x = target.origin_x+80, y = target.origin_y+target.height-245;
+    check(cypher_dc_mouse_click_bg(&target,x,y,CYPHER_DC_MOUSE_LEFT,1,getpid(),deny,1,
+        stop,NULL,NULL,NULL,NULL) != 0 && !vetoes,"blocked renderer click rejected before gate");
+    vetoes = 0;
+    check(cypher_dc_mouse_scroll_bg(&target,x,y,0,-10,getpid(),deny,1,NULL) != 0 && !vetoes,
+          "blocked renderer scroll rejected before gate");
+    vetoes = 0;
+    check(cypher_dc_mouse_move_bg(&target,x,y,getpid(),deny,1,NULL) != 0 && !vetoes,
+          "blocked renderer move rejected before gate");
+    vetoes = 0;
+    CGRect r = ax_rect(node(page,@"Unavailable")[@"bounds"]);
+    check(!CGRectIsEmpty(r) && cypher_dc_mouse_click_bg(&target,CGRectGetMidX(r),CGRectGetMidY(r),
+        CYPHER_DC_MOUSE_LEFT,1,getpid(),NULL,0,stop,NULL,NULL,NULL,NULL) != 0 && !vetoes,
+        "disabled button click rejected before gate");
+    vetoes = 0;
+    veto = false;
+    check(start == directed,"zero events in policy probes");
 }
 
 static void on_escape(void *ctx) { escaped = true; }
@@ -407,7 +453,7 @@ static void run(void) {
     if (value) CFRelease(value);
     CFRelease(axApp);
     printf("focusedWindow=%d applicationReceiverStatus=%d\n",focused_window_id_for_pid(pid)==primary,error);
-    id field = unique_receiver(nil,NULL);
+    id field = unique_receiver(nil);
     pid_t actual = 0;
     check(field && !cypher_spi()->AXUIElementGetActualPid((__bridge AXUIElementRef)field,&actual) &&
           actual > 0 && actual != pid && !valid_ax_action((__bridge AXUIElementRef)field),
@@ -422,6 +468,8 @@ static void run(void) {
     if (!check(!key(36,0) && until(^BOOL { return [dom()[@"result"] isEqual:result] &&
         [dom()[@"submits"] intValue] == 1; }),"web Return actually submitted")) return;
     NSDictionary *page = inspect(4);
+    if (field && embedded_in_window((__bridge AXUIElementRef)field,pid,primary,nil))
+        check_renderer_denials(actual,page);
     check(node(page,result) != nil,"result readable via production AX");
     int down = [dom()[@"downs"] intValue], events = directed;
     if (rawButton) {
