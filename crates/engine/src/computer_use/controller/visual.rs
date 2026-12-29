@@ -11,12 +11,24 @@ pub(super) fn capture(
     request: ScreenshotRequest,
     epoch: Option<u64>,
 ) -> Result<(ScreenshotOutput, Option<VisualFrame>), DesktopError> {
+    let unchanged = || -> Result<(), DesktopError> {
+        if let Some(w) = win.filter(|w| w.surface.is_some()) {
+            let mut verified = verify_window(backend, policy, w)?;
+            verified.surface = backend.resolve_surface(&verified, policy, cancel)?;
+            if !surface::same_surface(w, &verified) {
+                return Err(stale_window());
+            }
+        }
+        Ok(())
+    };
+    unchanged()?;
     let target = win.filter(|w| w.is_on_screen && epoch.is_some() && !request.include_cursor);
     let observed = std::time::Instant::now();
     let before = target.and_then(|w| backend.system_environment(w));
     let image = approved_operation(cancel, win, None, || {
         backend.capture_screenshot(&request, policy)
     })?;
+    unchanged()?;
     let frame = before
         .filter(|e| {
             Some(e.process) == epoch && target.and_then(|w| backend.system_environment(w)) == before
@@ -37,6 +49,51 @@ fn fresh_required() -> DesktopToolError {
 }
 
 impl DesktopController {
+    /// An input can legitimately open/close a sheet. Carry the original
+    /// physical-activity fence across that transition, but never refresh it
+    /// from a new screenshot or silently acquire a sibling app/window.
+    pub(super) async fn transition_system_target(
+        &self,
+        guard: &DesktopGuard,
+        previous: &WindowInfo,
+        selected: &WindowInfo,
+    ) -> Result<(), DesktopToolError> {
+        let prior = lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|s| s.lock_id == guard.lock_id)
+            .and_then(|s| s.system_target.clone());
+        let Some((old, activity)) = prior else {
+            return Ok(());
+        };
+        if !same_window(&old, previous) {
+            return self.check_handoff(guard).await;
+        }
+        let backend = guard.backend.clone();
+        let next = selected.clone();
+        let actual = tokio::task::spawn_blocking(move || backend.system_environment(&next))
+            .await
+            .ok()
+            .flatten();
+        let mut slot = lock(&self.inner.lock_state);
+        let active = slot
+            .as_mut()
+            .filter(|s| s.lock_id == guard.lock_id)
+            .ok_or_else(unauthorized)?;
+        if !active.yielded
+            && actual.is_some_and(|e| {
+                e.activity == activity
+                    && e.front == selected.pid
+                    && e.focused_window == selected.window_id
+                    && Some(e.process) == selected.surface.map(|s| s.epoch)
+            })
+        {
+            active.system_target = Some((selected.clone(), activity));
+            return Ok(());
+        }
+        active.yielded = true;
+        Err(DesktopToolError::ToolFailed("[system.yielded] User activity or focus changed during surface transition. No further input; stop.".into()))
+    }
+
     /// Do not turn a later screenshot into permission to take control back
     /// from a user who intervened between tools. This includes explicit focus.
     pub(super) async fn check_handoff(&self, guard: &DesktopGuard) -> Result<(), DesktopToolError> {
@@ -177,6 +234,7 @@ impl DesktopController {
                 .map_err(|_| fresh_required())?;
             let frame = s.visual.take().ok_or_else(fresh_required)?;
             s.last_screenshot = None;
+            s.image_generation = None;
             s.awaiting_observation = Some(id);
             (frame, s.run.clone(), worker)
         };
@@ -190,6 +248,7 @@ impl DesktopController {
         let step = action.clone();
         let grant = grant.map(str::to_owned);
         let activity = frame.environment.activity;
+        let input_attempted = guard.input_attempted.clone();
         let stream = lock(&self.inner.lock_state)
             .as_ref()
             .is_some_and(|s| s.lock_id == lock_id && s.stream_active);
@@ -238,14 +297,19 @@ impl DesktopController {
             if !authorized() {
                 return Err(stale_window());
             }
-            backend.perform_system_input(&SystemInput {
+            input_attempted.store(true, std::sync::atomic::Ordering::Release);
+            let result = backend.perform_system_input(&SystemInput {
                 window: &expected,
                 action: &step,
                 policy: &policy,
                 cancel: &cancel,
                 frame: &frame,
                 authorized: &authorized,
-            })
+            });
+            if matches!(result, Ok(SystemResult::Reobserve) | Err(_)) {
+                input_attempted.store(false, std::sync::atomic::Ordering::Release);
+            }
+            result
         })
         .await;
         guard.update_hud("System input ended", None);

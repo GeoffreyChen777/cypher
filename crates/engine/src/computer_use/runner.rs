@@ -156,8 +156,9 @@ pub(crate) struct CapturedScreenshot {
 
 /// Shared mutable state for an active `desktop_run` sub-run on a parent chat.
 pub(crate) struct SubRunTracker {
-    pub(super) deadline: tokio::time::Instant,
+    pub(super) deadline: Option<tokio::time::Instant>,
     pub(super) finished: AsyncCancellationToken,
+    pub(super) checkpoint_stop: Option<(&'static str, &'static str)>,
     needs_progress: bool,
     last_target: Option<TargetKey>,
     pub(super) browser_url: Option<String>,
@@ -230,7 +231,7 @@ pub(super) fn blocked_reply(code: &'static str) -> DesktopToolReply {
     }
 }
 
-fn refusal_code(error: &str) -> &'static str {
+pub(super) fn refusal_code(error: &str) -> &'static str {
     // A re-localization carries a fresh screenshot handle each time. Do
     // not let varying observation text bypass the repeated refusal bound.
     if error.starts_with('{')
@@ -268,6 +269,9 @@ fn refusal_code(error: &str) -> &'static str {
         "decision.timeout",
         "decision.target-changed",
         "decision.focus-changed",
+        "decision.cancelled",
+        "decision.session-changed",
+        "decision.unavailable",
         "ax.generation-required",
         "ax.press-only",
         "ax.press-unconfirmed",
@@ -306,19 +310,17 @@ impl SubRunTracker {
         }
         let error = match result {
             Ok(reply) if !reply.is_error => {
-                if reply.text.contains("resumed_reobserve")
-                    || reply.text.contains("surface_changed")
+                if (reply.text.contains("resumed_reobserve")
+                    || reply.text.contains("surface_changed"))
+                    && let Ok(payload) = serde_json::from_str::<Value>(&reply.text)
+                    && matches!(
+                        payload["status"].as_str(),
+                        Some("resumed_reobserve" | "surface_changed")
+                    )
                 {
-                    if let Ok(payload) = serde_json::from_str::<Value>(&reply.text)
-                        && matches!(
-                            payload["status"].as_str(),
-                            Some("resumed_reobserve" | "surface_changed")
-                        )
-                    {
-                        self.needs_progress = true;
-                        self.refusal = None;
-                        return;
-                    }
+                    self.needs_progress = true;
+                    self.refusal = None;
+                    return;
                 }
                 if action {
                     self.needs_progress = false;
@@ -369,8 +371,9 @@ impl SubRunTracker {
         lock_cancel: cypher_desktop_control::CancellationToken,
     ) -> Self {
         Self {
-            deadline: tokio::time::Instant::now() + super::controller::surface::CALL_BUDGET,
+            deadline: None,
             finished: AsyncCancellationToken::new(),
+            checkpoint_stop: None,
             needs_progress: false,
             last_target: None,
             browser_url: None,
@@ -760,7 +763,7 @@ impl DesktopController {
         let parent_deadline =
             tokio::time::Instant::from_std(call_start) + super::controller::surface::CALL_BUDGET;
         if parent_harness == HarnessId::Antigravity {
-            lock(&tracker).deadline = parent_deadline;
+            lock(&tracker).deadline = Some(parent_deadline);
         }
         {
             let mut active = lock(&self.inner.active_subruns);
@@ -1058,6 +1061,7 @@ impl DesktopController {
                 && done_error.is_none()
                 && !lock(&tracker).limit_reached
                 && lock(&tracker).refusal.is_none()
+                && !lock(&tracker).needs_progress
                 && stream_error.is_none()
                 && !sub_interrupt.is_cancelled()
                 && !guard.is_cancelled()
@@ -1170,10 +1174,8 @@ impl DesktopController {
                         | "pointer.unverified-target"
                 ))
         {
-            let target = lock(&tracker)
-                .last_target
-                .clone()
-                .or_else(|| self.bound(&guard).as_ref().map(TargetKey::from));
+            let last_target = lock(&tracker).last_target.clone();
+            let target = last_target.or_else(|| self.bound(&guard).as_ref().map(TargetKey::from));
             let mut stalls = lock(&self.inner.stalls);
             let list = stalls.entry(parent_chat_id.into()).or_default();
             list.retain(|s| s.principal == parent_run && s.task != task);
@@ -1242,7 +1244,17 @@ impl DesktopController {
         payload.insert("summary".into(), Value::String(summary));
         // `completed` describes the run, never an independent verification of the user's goal.
         payload.insert("goalVerified".into(), Value::Bool(false));
-        if let Some(r) = refusal {
+        if let Some((code, dispatch)) = lock(&tracker).checkpoint_stop {
+            payload.insert("dispatch".into(), dispatch.into());
+            payload.insert(
+                "refusal".into(),
+                serde_json::json!({"code":code,"count":1,"repeated":false}),
+            );
+            payload.insert(
+                "summary".into(),
+                "Stopped at a user decision. No further input. Do not retry or reopen.".into(),
+            );
+        } else if let Some(r) = refusal {
             payload.insert(
                 "refusal".into(),
                 serde_json::json!({"code":r.code,"count":r.count,"repeated":repeated}),

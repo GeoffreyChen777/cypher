@@ -126,12 +126,19 @@ impl DesktopController {
         if !self.inner.is_approved(guard.chat_id(), &key) {
             return Err(unauthorized());
         }
+        let epoch = lock(&self.inner.approvals)
+            .get(guard.chat_id())
+            .and_then(|set| set.epochs.get(&key))
+            .copied();
         let backend = guard.backend.clone();
         let policy = guard.policy.clone();
         let cancel = guard.cancel.clone();
         let requested = original.clone();
         let selected = tokio::task::spawn_blocking(move || {
             let mut live = verify_window(backend.as_ref(), &policy, &requested)?;
+            if epoch.is_some() && backend.process_epoch(live.pid) != epoch {
+                return Err(stale_window());
+            }
             let Some(surface) = backend.resolve_surface(&live, &policy, &cancel)? else {
                 if requested.surface.is_some() {
                     return Err(stale_window());
@@ -155,6 +162,8 @@ impl DesktopController {
                 return Err(stale_window());
             }
             live.surface = Some(surface);
+            live.is_focused = surface.focused_id == live.window_id
+                && backend.frontmost_pid().ok().flatten() == Some(live.pid);
             Ok(live)
         })
         .await
@@ -216,12 +225,13 @@ impl DesktopController {
         } else {
             old.root_id
         };
-        let root = self
-            .require_window(guard, requested)
-            .await
-            .inspect_err(|_| {
-                let _ = self.inner.bind(guard, None, true);
-            })?;
+        let root = match self.require_window(guard, requested).await {
+            Err(_) if requested != old.root_id => self.require_window(guard, old.root_id).await,
+            result => result,
+        }
+        .inspect_err(|_| {
+            let _ = self.inner.bind(guard, None, true);
+        })?;
         if ApprovalKey::window(&root) != ApprovalKey::window(previous)
             || guard.backend.process_epoch(root.pid) != Some(old.epoch)
         {
@@ -239,6 +249,11 @@ impl DesktopController {
             self.inner.bind(guard, None, true)?;
             return Err(failed(stale_window()));
         }
+        self.transition_system_target(guard, previous, &selected)
+            .await
+            .inspect_err(|_| {
+                let _ = self.inner.bind(guard, None, true);
+            })?;
         self.fresh_observation(guard, &selected, "surface_changed", dispatch)
             .await
             .map(Some)
@@ -263,7 +278,9 @@ impl DesktopController {
         }
         let obs = self.observe_window(guard, win).await;
         guard.ensure_not_cancelled()?;
-        let fresh = self.probe_surface(guard, win).await?;
+        let fresh = self.probe_surface(guard, win).await.inspect_err(|_| {
+            let _ = self.inner.bind(guard, None, true);
+        })?;
         if !same_surface(win, &fresh)
             || (obs.generation.is_none() && obs.image.is_none())
             || (status == "resumed_reobserve"
@@ -305,6 +322,7 @@ impl DesktopController {
         if (run.is_none() && self.inner.runtime_links().is_some())
             || !Arc::ptr_eq(&backend, &guard.backend)
             || policy != guard.policy
+            || !backend.tcc_status().is_ok_and(|t| t.accessibility)
             || self.inner.is_read_only_session(guard.chat_id())
             || !self
                 .inner

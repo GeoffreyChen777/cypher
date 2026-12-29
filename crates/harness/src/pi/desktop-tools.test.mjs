@@ -457,6 +457,24 @@ test("AX generation and uncertain-result guidance reach the model without replay
   assert.equal(calls.length, 2);
 });
 
+test("local handoff returns a fresh observation, not an automatic replay or model approval", async () => {
+  const calls = [];
+  const result = JSON.stringify({ status: "resumed_reobserve", dispatch: "not_sent",
+    completed: false, generation: 71, screenshot: { imageGeneration: 2 ** 50 + 101 } });
+  globalThis.desktopEngine = async (_, params) => {
+    calls.push(params);
+    return { text: result, images: [], isError: false };
+  };
+  const tools = registerWithEnv({});
+  const args = { action: { type: "ax_press", refId: "e1" }, expectedGeneration: 22 };
+  const reply = await tools.get("desktop_act").execute("one", args);
+  assert.equal(reply.content[0].text, result);
+  assert.deepEqual(calls.map(c => c.args), [args]);
+  assert.equal(tools.has("desktop_continue"), false);
+  assert.match(DESKTOP_TOOL_DESCRIPTORS.find(d => d.name === "desktop_act")
+    .parameters.properties.expectedGeneration.description, /imageGeneration/);
+});
+
 test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards DesktopTool RPC", async () => {
   assert.deepEqual(
     DESKTOP_RUN_TOOL_DESCRIPTORS.map((t) => t.name),

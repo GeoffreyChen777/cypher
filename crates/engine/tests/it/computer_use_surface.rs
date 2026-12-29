@@ -511,6 +511,95 @@ async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
 }
 
 #[tokio::test]
+async fn focus_failure_retires_old_context_and_movement_requires_fresh_observation() {
+    let m = build_mock_backend();
+    m.set_windows(windows(false, None));
+    let (_dir, d, _rx) = rig(&m);
+    let old = inspect(&d).await;
+    let mut moved = windows(false, None);
+    moved
+        .iter_mut()
+        .find(|w| w.window_id == WIN_SAFARI)
+        .unwrap()
+        .bounds
+        .x += 43.;
+    m.set_windows(moved);
+    let press =
+        json!({"action":{"type":"ax_press","refId":"e1"},"expectedGeneration":old["generation"]});
+    let moved = d
+        .execute_tool(CHAT, "desktop_act", press.clone(), None)
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_str(&moved.text).unwrap();
+    assert_eq!(state["status"], "surface_changed");
+    assert_eq!(state["dispatch"], "not_sent");
+    assert_ne!(state["generation"], old["generation"]);
+    assert!(
+        d.execute_tool(CHAT, "desktop_act", press, None)
+            .await
+            .is_err()
+    );
+    m.set_focus_fails(true);
+    assert!(
+        d.execute_tool(
+            CHAT,
+            "desktop_windows",
+            json!({"action":"focus","windowId":WIN_NOTES}),
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert!(d.active_coordinate_space(CHAT).is_none());
+    assert!(
+        d.execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({"expectedGeneration":state["generation"],
+        "action":{"type":"ax_press","refId":"e1"}}),
+            None
+        )
+        .await
+        .is_err()
+    );
+    assert!(m.recorded_actions().is_empty());
+    assert!(m.sink.lock().unwrap().events.is_empty());
+}
+
+#[tokio::test]
+async fn post_visual_activity_is_not_cleared_by_an_ordinary_sheet_transition() {
+    let m = build_mock_backend();
+    m.set_windows(windows(false, None));
+    m.sink.lock().unwrap().visual = true;
+    let (_dir, d, _rx) = rig(&m);
+    let r = d
+        .execute_tool(
+            CHAT,
+            "desktop_screenshot",
+            json!({"windowId":WIN_SAFARI}),
+            None,
+        )
+        .await
+        .unwrap();
+    let state: Value = serde_json::from_str(&r.text).unwrap();
+    let intent = json!({"expectedGeneration":state["visualGeneration"],"action":{"type":"click","x":50,"y":50}});
+    let click = d
+        .execute_tool(CHAT, "desktop_act", intent.clone(), None)
+        .await
+        .unwrap();
+    assert!(!click.is_error, "{}", click.text);
+    m.sink.lock().unwrap().activity += 1;
+    m.set_windows(windows(true, None));
+    let e = d
+        .execute_tool(CHAT, "desktop_act", intent, None)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("[system.yielded]"));
+    assert!(d.active_coordinate_space(CHAT).is_none());
+    assert_eq!(m.sink.lock().unwrap().events.len(), 2);
+}
+
+#[tokio::test]
 async fn ordinary_sheet_auto_visual_is_child_relative_and_switches_retire_generations() {
     let m = build_mock_backend();
     m.set_windows(windows(true, None));

@@ -108,9 +108,39 @@ pub fn desktop_safe_output(v: &Value) -> Value {
     project_route(v, &mut out);
     if matches!(
         v["status"].as_str(),
-        Some("dispatched_unverified" | "waited" | "observed" | "not_sent_reobserve")
+        Some(
+            "dispatched_unverified"
+                | "waited"
+                | "observed"
+                | "not_sent_reobserve"
+                | "resumed_reobserve"
+                | "surface_changed"
+        )
     ) {
         out["status"] = v["status"].clone();
+    }
+    if matches!(
+        v["dispatch"].as_str(),
+        Some("not_sent" | "dispatched_unverified" | "possibly_partial")
+    ) {
+        out["dispatch"] = v["dispatch"].clone();
+    }
+    if let Some(
+        code @ ("decision.stopped"
+        | "decision.cancelled"
+        | "decision.timeout"
+        | "decision.target-changed"
+        | "decision.focus-changed"
+        | "decision.still-blocked"
+        | "decision.session-changed"
+        | "decision.unavailable"
+        | "surface.unverified"
+        | "surface.generation"
+        | "window.unbound"
+        | "system.not-sent"),
+    ) = v["refusal"]["code"].as_str()
+    {
+        out["refusal"] = json!({"code":code,"repeated":v["refusal"]["repeated"].as_bool()});
     }
     for k in [
         "windowId",
@@ -234,6 +264,23 @@ mod tests {
         );
         assert!(desktop_safe_progress("Step 1/25 · Isolated Chrome").is_some());
     }
+    #[test]
+    fn desktop_checkpoint_excludes_window_content_refs_and_decision_details() {
+        let safe = desktop_safe_output(&json!({"status":"resumed_reobserve","dispatch":"not_sent",
+            "surface":{"stamp":"PRIVATE","decision":"PRIVATE"},"generation":431,
+            "imageGeneration":456,"outline":"PRIVATE","summary":"PRIVATE",
+            "refusal":{"code":"decision.stopped","repeated":true,"text":"PRIVATE"}}));
+        assert_eq!(
+            safe,
+            json!({"status":"resumed_reobserve","dispatch":"not_sent",
+            "refusal":{"code":"decision.stopped","repeated":true}})
+        );
+        assert_eq!(
+            desktop_safe_output(&json!({"dispatch":"PRIVATE","refusal":{"code":"PRIVATE"}})),
+            json!({})
+        );
+    }
+
     #[test]
     fn desktop_system_input_does_not_persist_the_observation_or_ticket() {
         let out = desktop_safe_output(&json!({
