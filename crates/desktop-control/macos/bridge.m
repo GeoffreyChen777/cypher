@@ -10,6 +10,7 @@
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <Security/Security.h>
 
 #import <dlfcn.h>
 #import <math.h>
@@ -629,17 +630,24 @@ typedef struct {
     CypherDcCancelCheck check;
     CypherDcAdmit admit;
     void *ctx;
+    CypherDcHitCheck hit;
+    const void *policy;
 } Operation;
 static _Thread_local Operation op;
 
 bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
                      CypherDcCancelCheck check, CypherDcAdmit admit, void *ctx) {
     if (op.check || !check || !admit) return false;
-    op = (Operation){target, bundle, foreground, check, admit, ctx};
+    op = (Operation){target, bundle, foreground, check, admit, ctx, NULL, NULL};
     return true;
 }
 
 void cypher_dc_leave(void) { op = (Operation){0}; }
+
+void cypher_dc_set_hit_check(CypherDcHitCheck check, const void *policy) {
+    op.hit = check;
+    op.policy = policy;
+}
 
 static BOOL cancelled(void) { return !op.check || op.check(op.ctx); }
 
@@ -692,23 +700,9 @@ static BOOL pointer_matches(pid_t pid, CGWindowID wid, CGPoint pt) {
     if (!cypher_spi()->CGEventSetWindowLocation ||
         !CGRectContainsPoint(CGRectMake(op.target.origin_x, op.target.origin_y,
             op.target.width, op.target.height), pt)) return NO;
-    if (op.foreground) {
-        NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-        BOOL found = NO;
-        for (NSDictionary *row in rows) {
-            uint32_t candidate = [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
-            if (candidate == atomic_load(&g_overlay_window_number) ||
-                candidate == atomic_load(&g_hud_window_number)) continue;
-            CGRect bounds;
-            if (!CGRectMakeWithDictionaryRepresentation(
-                (__bridge CFDictionaryRef)row[(__bridge NSString *)kCGWindowBounds], &bounds)) return NO;
-            if (!CGRectContainsPoint(bounds, pt)) continue;
-            found = candidate == wid && [row[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid;
-            break;
-        }
-        if (!found) return NO;
-    }
+    // Re-query with exactly the preflight policy, including every drag point,
+    // before acquiring the delivery gate. Raw CG z-order alone is insufficient.
+    if (op.foreground && (!op.hit || !op.policy || !op.hit(op.policy,pt.x,pt.y,pid,wid))) return NO;
     return window_matches(pid, wid, YES);
 }
 
@@ -762,6 +756,16 @@ CypherDcStatus cypher_dc_list_windows(
     }
 }
 
+// Reject foreign and self-hosted proxies before invoking any AppKit-backed
+// window query. Neither an AXWindows entry nor a focused window is trusted.
+static BOOL direct_ax_owner(AXUIElementRef elem, pid_t pid) {
+    const CypherSpiTable *spi = cypher_spi();
+    pid_t logical = 0, actual = 0;
+    return pid > 0 && pid != getpid() && elem && CFGetTypeID(elem) == AXUIElementGetTypeID() &&
+        !AXUIElementGetPid(elem,&logical) && logical == pid && spi->AXUIElementGetActualPid &&
+        !spi->AXUIElementGetActualPid(elem,&actual) && actual == pid;
+}
+
 static AXUIElementRef copy_ax_window_for_cg_window(
     pid_t pid,
     CGWindowID targetWindowId,
@@ -778,6 +782,7 @@ static AXUIElementRef copy_ax_window_for_cg_window(
         return NULL;
     }
 
+    AXUIElementSetMessagingTimeout(appElem,0.25f);
     CFTypeRef windowsRef = NULL;
     AXError err = AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &windowsRef);
     CFRelease(appElem);
@@ -796,7 +801,7 @@ static AXUIElementRef copy_ax_window_for_cg_window(
     const CypherSpiTable *spi = cypher_spi();
     for (CFIndex i = 0; i < count; i++) {
         AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(axWindows, i);
-        if (!candidate) {
+        if (!direct_ax_owner(candidate,pid)) {
             continue;
         }
         if (spi->AXUIElementGetWindow != NULL) {
@@ -1340,7 +1345,7 @@ static CGWindowID focused_window_id_for_pid(pid_t pid) {
             CFTypeRef focusedWin = NULL;
             CGWindowID wid = 0;
             if (AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute, &focusedWin) == kAXErrorSuccess &&
-                focusedWin && CFGetTypeID(focusedWin) == AXUIElementGetTypeID()) {
+                direct_ax_owner((AXUIElementRef)focusedWin,pid)) {
                 if (spi->AXUIElementGetWindow((AXUIElementRef)focusedWin, &wid) == kAXErrorSuccess && wid != 0) {
                     CFRelease(focusedWin);
                     CFRelease(appElem);
@@ -1543,6 +1548,72 @@ CypherDcStatus cypher_dc_open_app(
 // Pre-click Top-Window Hit-Test
 // ============================================================================
 
+// Never capture the worker's TLS, cancellation token or out pointers. A queued
+// query expires without touching AX; a late result lives only in the block's
+// retained storage. No dispatch_sync, state mutex or delivery lock here.
+static BOOL bounded_main_hit(BOOL (^query)(void)) {
+    if (NSThread.isMainThread) return query();
+    const int64_t budget = 160 * NSEC_PER_MSEC;
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + budget;
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block BOOL matched = NO;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) matched = query();
+            dispatch_semaphore_signal(ready);
+        }
+    });
+    return !dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,budget)) &&
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline && matched;
+}
+
+static BOOL exact_ax_window(AXUIElementRef hit, pid_t pid, CGWindowID window) {
+    CGWindowID wid = 0;
+    const CypherSpiTable *spi = cypher_spi();
+    return window && direct_ax_owner(hit,pid) && spi->AXUIElementGetWindow &&
+        !spi->AXUIElementGetWindow(hit,&wid) && wid == window;
+}
+
+static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window) {
+    if (pid <= 0 || !window || pid == getpid() || !AXIsProcessTrusted()) return NO;
+    return bounded_main_hit(^BOOL {
+        AXUIElementRef system = AXUIElementCreateSystemWide();
+        if (!system) return NO;
+        AXUIElementSetMessagingTimeout(system,0.07f);
+        AXUIElementRef hit = NULL;
+        AXError status = AXUIElementCopyElementAtPosition(system,point.x,point.y,&hit);
+        CFRelease(system);
+        if (!hit) return NO;
+        AXUIElementSetMessagingTimeout(hit,0.06f);
+        BOOL matches = !status && exact_ax_window(hit,pid,window);
+        CFRelease(hit);
+        return matches;
+    });
+}
+
+// A bundle/display-name allowlist alone could be spoofed. Require Apple
+// signing in addition to the allowlist and an exact underlying AX hit.
+static BOOL apple_signed_overlays(NSArray *candidates) {
+    static SecRequirementRef requirement;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecRequirementCreateWithString(CFSTR("anchor apple"),kSecCSDefaultFlags,&requirement);
+    });
+    for (NSDictionary *candidate in candidates) {
+        if ([candidate[@"layer"] intValue] == 0) break;
+        pid_t pid = [candidate[@"pid"] intValue];
+        if (!requirement || pid <= 0 || pid == getpid()) return NO;
+        NSDictionary *guest = @{(__bridge id)kSecGuestAttributePid:@(pid)};
+        SecCodeRef code = NULL;
+        if (SecCodeCopyGuestWithAttributes(NULL,(__bridge CFDictionaryRef)guest,
+                                          kSecCSDefaultFlags,&code) != errSecSuccess) return NO;
+        BOOL valid = SecCodeCheckValidity(code,kSecCSDefaultFlags,requirement) == errSecSuccess;
+        CFRelease(code);
+        if (!valid) return NO;
+    }
+    return YES;
+}
+
 CypherDcStatus cypher_dc_hit_test(
     double x,
     double y,
@@ -1610,24 +1681,10 @@ CypherDcStatus cypher_dc_hit_test(
         // Only query macOS Accessibility's real hit-tester when the topmost hit is an
         // elevated-layer (`layer > 0`) window that could be a transparent system overlay.
         pid_t axPid = 0;
-        if ([NSThread isMainThread] && candidates.count > 0 && AXIsProcessTrusted()) {
-            NSNumber *topLayer = candidates[0][@"layer"];
-            if (topLayer && [topLayer intValue] > 0) {
-                AXUIElementRef systemWide = AXUIElementCreateSystemWide();
-                if (systemWide) {
-                    AXUIElementSetMessagingTimeout(systemWide, 0.25f);
-                    AXUIElementRef hitElem = NULL;
-                    if (AXUIElementCopyElementAtPosition(systemWide, (float)x, (float)y, &hitElem) == kAXErrorSuccess &&
-                        hitElem != NULL) {
-                        pid_t resolvedPid = 0;
-                        if (AXUIElementGetPid(hitElem, &resolvedPid) == kAXErrorSuccess && resolvedPid > 0) {
-                            axPid = resolvedPid;
-                        }
-                        CFRelease(hitElem);
-                    }
-                    CFRelease(systemWide);
-                }
-            }
+        NSDictionary *under = candidates.lastObject;
+        if (candidates.count > 1 && [under[@"layer"] intValue] == 0 && apple_signed_overlays(candidates) &&
+            exact_ax_hit(pt,[under[@"pid"] intValue],[under[@"windowId"] unsignedIntValue])) {
+            axPid = [under[@"pid"] intValue];
         }
 
         NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -1721,6 +1778,12 @@ static NSArray<NSString *> *copy_ax_actions(AXUIElementRef elem) {
 }
 
 typedef struct {
+    AXUIElementRef root;
+    NSSet<NSString *> *blocked;
+} AxScope;
+
+typedef struct {
+    AxScope scope;
     uint32_t max_depth;
     uint32_t max_nodes;
     uint32_t visited;
@@ -1730,16 +1793,8 @@ typedef struct {
 
 // A remote AX proxy or a self-hosted element is not the approved receiver.
 static BOOL owns_element(AXUIElementRef elem, pid_t pid, BOOL requireWindow) {
-    pid_t owner = 0;
-    CGWindowID wid = 0;
-    const CypherSpiTable *spi = cypher_spi();
-    if (cancelled() || pid <= 0 || pid == getpid() || !elem ||
-        CFGetTypeID(elem) != AXUIElementGetTypeID() ||
-        AXUIElementGetPid(elem, &owner) != kAXErrorSuccess || owner != pid) return NO;
-    if (spi->AXUIElementGetActualPid &&
-        (spi->AXUIElementGetActualPid(elem, &owner) != kAXErrorSuccess || owner != pid)) return NO;
-    return !requireWindow || (spi->AXUIElementGetWindow &&
-        spi->AXUIElementGetWindow(elem, &wid) == kAXErrorSuccess && wid == op.target.window_id);
+    return !cancelled() && (requireWindow ? exact_ax_window(elem,pid,op.target.window_id)
+                                          : direct_ax_owner(elem,pid));
 }
 
 static BOOL valid_ax_action(AXUIElementRef elem) {
@@ -1747,28 +1802,106 @@ static BOOL valid_ax_action(AXUIElementRef elem) {
         window_matches(op.target.pid, op.target.window_id, YES);
 }
 
-static NSDictionary *walk_ax_element(AXUIElementRef elem, uint32_t depth, AxWalkCtx *ctx) {
-    if (!owns_element(elem, op.target.pid, NO) || ctx->visited >= ctx->max_nodes) {
+static NSArray *ax_copy_children_array(AXUIElementRef elem);
+
+// A process name, a parent PID or even a logical AX PID is NOT an embedding
+// credential. Require an OS-signed rendering service, then prove its live AX
+// edges to this exact window. Never use its PID as an event destination.
+static BOOL trusted_renderer(pid_t pid, NSSet *blocked) {
+    if (pid <= 0 || pid == getpid() || is_bundle_blocked(bundle_id_for_pid(pid), blocked)) return NO;
+    static SecRequirementRef requirement;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        SecRequirementCreateWithString(CFSTR("anchor apple and entitlement[\"com.apple.private.webkit.use-xpc-endpoint\"] exists"),
+                                       kSecCSDefaultFlags, &requirement);
+    });
+    SecCodeRef code = NULL;
+    NSDictionary *guest = @{(__bridge id)kSecGuestAttributePid:@(pid)};
+    if (!requirement || SecCodeCopyGuestWithAttributes(NULL, (__bridge CFDictionaryRef)guest,
+        kSecCSDefaultFlags, &code) != errSecSuccess) return NO;
+    CFDictionaryRef info = NULL;
+    BOOL valid = SecCodeCheckValidity(code, kSecCSDefaultFlags, requirement) == errSecSuccess &&
+        SecCodeCopySigningInformation(code, kSecCSSigningInformation, &info) == errSecSuccess;
+    if (valid) {
+        NSString *identifier = ((__bridge NSDictionary *)info)[(__bridge id)kSecCodeInfoIdentifier];
+        valid = identifier.length && !is_bundle_blocked(identifier, blocked);
+    }
+    if (info) CFRelease(info);
+    CFRelease(code);
+    return valid;
+}
+
+static BOOL ax_link(AXUIElementRef elem, CFStringRef attribute, AXUIElementRef expected) {
+    CFTypeRef value = NULL;
+    BOOL matches = expected && AXUIElementCopyAttributeValue(elem, attribute, &value) == kAXErrorSuccess &&
+        value && CFGetTypeID(value) == AXUIElementGetTypeID() && CFEqual(value, expected);
+    if (value) CFRelease(value);
+    return matches;
+}
+
+// Called only for a child enumerated by its verified parent. Crossing into
+// another renderer mid-subtree or bouncing back through a proxy is forbidden.
+static pid_t element_host(AxScope scope, AXUIElementRef elem, AXUIElementRef parent, pid_t parentHost) {
+    pid_t pid = op.target.pid, logical = 0, actual = 0;
+    const CypherSpiTable *spi = cypher_spi();
+    if (cancelled() || pid <= 0 || pid == getpid() || !elem ||
+        CFGetTypeID(elem) != AXUIElementGetTypeID() ||
+        AXUIElementGetPid(elem,&logical) || logical != pid || !spi->AXUIElementGetActualPid ||
+        spi->AXUIElementGetActualPid(elem,&actual) || actual <= 0 || actual == getpid()) return 0;
+    if (!parent) return elem == scope.root && owns_element(elem,pid,YES) ? pid : 0;
+    if (actual == pid) return parentHost == pid && owns_element(elem,pid,YES) ? pid : 0;
+    if (parentHost == pid) {
+        if (!trusted_renderer(actual,scope.blocked) || !owns_element(parent,pid,YES) ||
+            ![ax_copy_children_array(parent) containsObject:(__bridge id)elem]) return 0;
+    } else if (actual != parentHost) return 0;
+    return ax_link(elem,kAXWindowAttribute,scope.root) && ax_link(elem,kAXParentAttribute,parent)
+        ? actual : 0;
+}
+
+static BOOL secure_role(NSString *role, NSString *subrole) {
+    return [role isEqual:@"AXSecureTextField"] || [subrole isEqual:@"AXSecureTextField"];
+}
+
+static BOOL text_role(NSString *role) {
+    return [role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"] ||
+        [role isEqual:@"AXSearchField"] || [role isEqual:@"AXComboBox"];
+}
+
+// Missing subroles are normal for AppKit text views. An IPC failure while
+// checking a subrole, on the other hand, must not be interpreted as "plain".
+static BOOL unprotected_control(AXUIElementRef elem, NSString *role) {
+    if (!role.length || [role isEqual:@"AXUnknown"] || [role isEqual:@"AXSecureTextField"]) return NO;
+    CFTypeRef value = NULL;
+    AXError err = AXUIElementCopyAttributeValue(elem,kAXSubroleAttribute,&value);
+    id subrole = CFBridgingRelease(value);
+    return err == kAXErrorAttributeUnsupported || err == kAXErrorNoValue ||
+        (!err && [subrole isKindOfClass:NSString.class] && !secure_role(role,subrole));
+}
+
+static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
+                                     pid_t parentHost, uint32_t depth, AxWalkCtx *ctx) {
+    pid_t host = element_host(ctx->scope,elem,parent,parentHost);
+    if (!host || ctx->visited >= ctx->max_nodes) {
         return nil;
     }
     ctx->visited += 1;
-    uint64_t token = ctx->next_token++;
-    ctx->elements[@(token)] = (__bridge id)elem;
-
     NSString *role = copy_ax_string_attr(elem, kAXRoleAttribute) ?: @"AXUnknown";
     NSString *subrole = copy_ax_string_attr(elem, kAXSubroleAttribute);
-    NSString *title = copy_ax_string_attr(elem, kAXTitleAttribute);
-    NSString *label = copy_ax_string_attr(elem, kAXDescriptionAttribute);
-    BOOL isSecure = (!subrole.length || [role isEqualToString:@"AXUnknown"] || [role isEqualToString:@"AXSecureTextField"] ||
-                     [subrole isEqualToString:@"AXSecureTextField"]);
-    NSString *value = isSecure ? nil : copy_ax_string_attr(elem, kAXValueAttribute);
+    BOOL secure = secure_role(role,subrole) || (text_role(role) && !unprotected_control(elem,role));
+    uint64_t token = !secure && host == (pid_t)op.target.pid ? ctx->next_token++ : 0;
+    if (token) ctx->elements[@(token)] = (__bridge id)elem;
+    NSString *title = secure ? nil : copy_ax_string_attr(elem, kAXTitleAttribute);
+    NSString *label = secure ? nil : copy_ax_string_attr(elem, kAXDescriptionAttribute);
+    BOOL readable = !secure && ![role isEqual:@"AXUnknown"] &&
+        (subrole.length || [role isEqual:@"AXStaticText"]);
+    NSString *value = readable ? copy_ax_string_attr(elem, kAXValueAttribute) : nil;
     BOOL enabled = copy_ax_bool_attr(elem, kAXEnabledAttribute, YES);
     BOOL focused = copy_ax_bool_attr(elem, kAXFocusedAttribute, NO);
     NSDictionary *bounds = copy_ax_bounds(elem);
-    NSArray<NSString *> *actions = copy_ax_actions(elem);
+    NSArray<NSString *> *actions = token ? copy_ax_actions(elem) : @[];
 
     NSMutableArray *children = [NSMutableArray array];
-    if (depth < ctx->max_depth && ctx->visited < ctx->max_nodes) {
+    if (!secure && depth < ctx->max_depth && ctx->visited < ctx->max_nodes) {
         CFTypeRef childrenRef = NULL;
         if (AXUIElementCopyAttributeValue(elem, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess &&
             childrenRef && CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
@@ -1777,7 +1910,7 @@ static NSDictionary *walk_ax_element(AXUIElementRef elem, uint32_t depth, AxWalk
             for (CFIndex i = 0; i < count && ctx->visited < ctx->max_nodes; i++) {
                 AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
                 if (child && CFGetTypeID(child) == AXUIElementGetTypeID()) {
-                    NSDictionary *childNode = walk_ax_element(child, depth + 1, ctx);
+                    NSDictionary *childNode = walk_ax_element(child, elem, host, depth + 1, ctx);
                     if (childNode) {
                         [children addObject:childNode];
                     }
@@ -1863,14 +1996,18 @@ static BOOL valid_bulk_array(CFDictionaryRef snap, CFStringRef key, const Cypher
 static NSDictionary *walk_bulk_ax_hierarchy(
     CFDictionaryRef hierarchy,
     AXUIElementRef elem,
+    AXUIElementRef parent,
     uint32_t depth,
     AxWalkCtx *ctx,
     CFMutableSetRef seenElements,
     const CypherSpiTable *spi
 ) {
-    if (!owns_element(elem, op.target.pid, NO) || !hierarchy || ctx->visited >= ctx->max_nodes) {
+    if (!hierarchy || ctx->visited >= ctx->max_nodes) {
         return nil;
     }
+    // Bulk snapshots aren't a proof of embedding. Re-read across the boundary.
+    if (!owns_element(elem, op.target.pid, YES))
+        return walk_ax_element(elem,parent,op.target.pid,depth,ctx);
     if (seenElements) {
         if (CFSetContainsValue(seenElements, elem)) {
             return nil;
@@ -1884,7 +2021,7 @@ static NSDictionary *walk_bulk_ax_hierarchy(
         if (depth == 0) {
             return nil;
         }
-        return walk_ax_element(elem, depth, ctx);
+        return walk_ax_element(elem,parent,op.target.pid,depth,ctx);
     }
     CFDictionaryRef snap = (CFDictionaryRef)snapRef;
     CFStringRef valKey = spi->kResultValueKey;
@@ -1894,14 +2031,16 @@ static NSDictionary *walk_bulk_ax_hierarchy(
         (subroleValue && CFGetTypeID(subroleValue) != CFStringGetTypeID()) ||
         (depth < ctx->max_depth && !valid_bulk_array(snap, kAXChildrenAttribute, spi, ctx->max_nodes)) ||
         !valid_bulk_array(snap, CFSTR("AXActions"), spi, 128))
-        return walk_ax_element(elem, depth, ctx);
-
-    ctx->visited += 1;
-    uint64_t token = ctx->next_token++;
-    ctx->elements[@(token)] = (__bridge id)elem;
+        return walk_ax_element(elem,parent,op.target.pid,depth,ctx);
 
     NSString *role = cf_value_to_string(bulk_attr_value(snap, kAXRoleAttribute, valKey)) ?: @"AXUnknown";
     NSString *subrole = cf_value_to_string(bulk_attr_value(snap, kAXSubroleAttribute, valKey));
+    if (secure_role(role,subrole) || (text_role(role) && !subrole.length)) {
+        return walk_ax_element(elem,parent,op.target.pid,depth,ctx);
+    }
+    ctx->visited += 1;
+    uint64_t token = ctx->next_token++;
+    ctx->elements[@(token)] = (__bridge id)elem;
     NSString *title = cf_value_to_string(bulk_attr_value(snap, kAXTitleAttribute, valKey));
     NSString *label = cf_value_to_string(bulk_attr_value(snap, kAXDescriptionAttribute, valKey));
     BOOL isSecure = (!subrole.length || [role isEqualToString:@"AXUnknown"] || [role isEqualToString:@"AXSecureTextField"] ||
@@ -1961,7 +2100,7 @@ static NSDictionary *walk_bulk_ax_hierarchy(
                 AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
                 if (child && CFGetTypeID(child) == AXUIElementGetTypeID()) {
                     NSDictionary *childNode = walk_bulk_ax_hierarchy(
-                        hierarchy, child, depth + 1, ctx, seenElements, spi
+                        hierarchy, child, elem, depth + 1, ctx, seenElements, spi
                     );
                     if (childNode) {
                         [children addObject:childNode];
@@ -1989,6 +2128,7 @@ static NSDictionary *walk_bulk_ax_hierarchy(
 
 static NSDictionary *try_bulk_inspect_ax_window(
     AXUIElementRef axWin,
+    NSSet *blocked,
     uint32_t max_depth,
     uint32_t raw_limit,
     NSMutableDictionary<NSNumber *, id> *elements
@@ -2052,13 +2192,14 @@ static NSDictionary *try_bulk_inspect_ax_window(
     }
     CFMutableSetRef seen = CFSetCreateMutable(kCFAllocatorDefault, 0, &kCFTypeSetCallBacks);
     AxWalkCtx ctx = {
+        .scope = {axWin,blocked},
         .max_depth = max_depth,
         .max_nodes = raw_limit,
         .visited = 0,
         .next_token = 1,
         .elements = elements,
     };
-    NSDictionary *rootNode = walk_bulk_ax_hierarchy(hierarchyDict, axWin, 0, &ctx, seen, spi);
+    NSDictionary *rootNode = walk_bulk_ax_hierarchy(hierarchyDict, axWin, NULL, 0, &ctx, seen, spi);
     if (seen) {
         CFRelease(seen);
     }
@@ -2085,8 +2226,7 @@ CypherDcStatus cypher_dc_inspect_ui(
 
         NSSet<NSString *> *blocked = build_blocked_set(blocked_bundle_ids, blocked_len);
         CFArrayRef rawList = CGWindowListCopyWindowInfo(
-            kCGWindowListOptionAll | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID
+            kCGWindowListOptionIncludingWindow, window_id
         );
         if (!rawList) {
             set_error(err_out, @"CGWindowListCopyWindowInfo returned NULL");
@@ -2141,17 +2281,18 @@ CypherDcStatus cypher_dc_inspect_ui(
         if (rawLimit > 2000) rawLimit = 2000;
 
         NSMutableDictionary<NSNumber *, id> *elements = [NSMutableDictionary dictionaryWithCapacity:256];
-        NSDictionary *rootNode = try_bulk_inspect_ax_window(axWin, max_depth, rawLimit, elements);
+        NSDictionary *rootNode = try_bulk_inspect_ax_window(axWin, blocked, max_depth, rawLimit, elements);
         if (!rootNode) {
             [elements removeAllObjects];
             AxWalkCtx ctx = {
+                .scope = {axWin,blocked},
                 .max_depth = max_depth,
                 .max_nodes = rawLimit,
                 .visited = 0,
                 .next_token = 1,
                 .elements = elements,
             };
-            rootNode = walk_ax_element(axWin, 0, &ctx);
+            rootNode = walk_ax_element(axWin,NULL,0,0,&ctx);
         }
         CFRelease(axWin);
 
@@ -2192,6 +2333,8 @@ CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, ch
         // Prefer AXPick when advertised (common for tabs, pickers, sidebar rows),
         // transparently falling back to kAXPressAction.
         if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
+        if (!unprotected_control(elem,copy_ax_string_attr(elem,kAXRoleAttribute)))
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
         NSArray<NSString *> *actions = copy_ax_actions(elem);
         AXUIElementSetMessagingTimeout(elem, 0.5f);
         __block AXError err = kAXErrorActionUnsupported;
@@ -2241,6 +2384,8 @@ CypherDcStatus cypher_dc_ax_set_value(
         }
         AXUIElementRef elem = (__bridge AXUIElementRef)obj;
         if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
+        if (!unprotected_control(elem,copy_ax_string_attr(elem,kAXRoleAttribute)))
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
         AXUIElementSetMessagingTimeout(elem, 0.5f);
         __block AXError err;
         if (!deliver(^{ err = AXUIElementSetAttributeValue(
@@ -3911,10 +4056,78 @@ static BOOL post_bg_mouse_click_raw(
     return YES;
 }
 
+// A background app may return kAXErrorNoValue for AXFocusedUIElement
+// while the focused window contains a uniquely focused web text control.
+// Never infer a focus from the previous click, a saved ref, or PID ancestry.
+typedef struct {
+    AxScope scope;
+    uint64_t deadline;
+    unsigned remaining;
+    __unsafe_unretained NSMutableArray *matches;
+    const CGPoint *click;
+} ReceiverSearch;
+
+static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElementRef parent,
+                           pid_t parentHost, unsigned depth) {
+    if (!search->remaining || depth > 24 || clock_gettime_nsec_np(CLOCK_UPTIME_RAW) >= search->deadline)
+        return NO;
+    --search->remaining;
+    pid_t host = element_host(search->scope,elem,parent,parentHost);
+    if (!host) return NO;
+    AXUIElementSetMessagingTimeout(elem,0.08f);
+    if (search->click && parent) {
+        NSDictionary *r = copy_ax_bounds(elem);
+        if (r && !CGRectContainsPoint(CGRectMake([r[@"x"] doubleValue],[r[@"y"] doubleValue],
+            [r[@"width"] doubleValue],[r[@"height"] doubleValue]), *search->click)) return YES;
+        if (r && text_role(copy_ax_string_attr(elem,kAXRoleAttribute)))
+            [search->matches addObject:(__bridge id)elem];
+    } else if (parent) {
+        CFTypeRef focus = NULL;
+        AXError status = AXUIElementCopyAttributeValue(elem,kAXFocusedAttribute,&focus);
+        BOOL valid = status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue ||
+            (status == kAXErrorSuccess && focus && CFGetTypeID(focus) == CFBooleanGetTypeID());
+        if (focus == kCFBooleanTrue) [search->matches addObject:(__bridge id)elem];
+        if (focus) CFRelease(focus);
+        if (!valid || search->matches.count > 1) return NO;
+    }
+    // Never descend through a protected editor, even if it supplies children.
+    NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+    if ([role isEqual:@"AXSecureTextField"] || (text_role(role) && !unprotected_control(elem,role)))
+        return YES;
+    CFTypeRef raw = NULL;
+    AXError status = AXUIElementCopyAttributeValue(elem,kAXChildrenAttribute,&raw);
+    id children = CFBridgingRelease(raw);
+    if (status == kAXErrorAttributeUnsupported || status == kAXErrorNoValue) return YES;
+    if (status != kAXErrorSuccess || ![children isKindOfClass:NSArray.class] ||
+        [children count] > search->remaining) return NO;
+    for (id child in children) {
+        if (!scan_receivers(search,(__bridge AXUIElementRef)child,elem,host,depth+1)) return NO;
+    }
+    return YES;
+}
+
+static id unique_receiver(NSSet *blocked, const CGPoint *click) {
+    AXUIElementRef root = copy_ax_window_for_cg_window(op.target.pid,op.target.window_id,CGRectZero,nil);
+    if (!root) return nil;
+    NSMutableArray *matches = [NSMutableArray array];
+    ReceiverSearch search = {{root,blocked},clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,400,matches,click};
+    BOOL complete = scan_receivers(&search,root,NULL,0,0) &&
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < search.deadline && owns_element(root,op.target.pid,YES);
+    CFRelease(root);
+    return complete && matches.count == 1 ? matches.firstObject : nil;
+}
+
+static CypherDcStatus keyboard_denied(char **err_out, NSString *reason) {
+    set_error(err_out, [NSString stringWithFormat:
+        @"[keyboard.%@] No key sent. Inspect the bound window; use a verified AX control or stop.",reason]);
+    return CYPHER_DC_ERR_INVALID_ARGUMENT;
+}
+
 static CypherDcStatus resolve_keyboard_target_pid(
     const CypherDcTargetWindow *target,
     uint32_t exclude_pid,
     NSSet<NSString *> *blocked,
+    BOOL buttonNavigation,
     pid_t *resolved_pid_out,
     char **err_out
 ) {
@@ -3928,25 +4141,43 @@ static CypherDcStatus resolve_keyboard_target_pid(
         return pol;
     }
 
-    if (!window_matches(basePid, target->window_id, YES) ||
-        focused_window_id_for_pid(basePid) != target->window_id ||
-        !cypher_spi()->AXUIElementGetActualPid || cancelled()) {
-        set_error(err_out, @"Cannot confirm keyboard window; inspect or explicitly focus first");
-        return CYPHER_DC_ERR_INVALID_ARGUMENT;
-    }
+    if (cancelled()) return CYPHER_DC_ERR_ABORTED;
+    if (!cypher_spi()->AXUIElementGetActualPid) return keyboard_denied(err_out,@"identity-unavailable");
+    if (!window_matches(basePid, target->window_id, YES)) return keyboard_denied(err_out,@"binding-changed");
+    CGWindowID keyWindow = focused_window_id_for_pid(basePid);
+    if (!keyWindow) return keyboard_denied(err_out,@"no-key-window");
+    if (keyWindow != target->window_id) return keyboard_denied(err_out,@"different-window");
     AXUIElementRef app = AXUIElementCreateApplication(basePid);
     if (!app) return CYPHER_DC_ERR_NOT_FOUND;
     AXUIElementSetMessagingTimeout(app, 0.25f);
     CFTypeRef focused = NULL;
-    BOOL valid = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &focused) == kAXErrorSuccess &&
-                 owns_element((AXUIElementRef)focused, basePid, YES);
-    if (focused) CFRelease(focused);
-    CFRelease(app);
-    if (!valid || focused_window_id_for_pid(basePid) != target->window_id ||
-        !window_matches(basePid, target->window_id, YES)) {
-        set_error(err_out, @"Unverified keyboard receiver; use an approved AX action instead");
-        return CYPHER_DC_ERR_INVALID_ARGUMENT;
+    AXError status = AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute,&focused);
+    id reported = CFBridgingRelease(focused);
+    BOOL direct = status == kAXErrorSuccess && owns_element((__bridge AXUIElementRef)reported,basePid,YES);
+    if (status != kAXErrorSuccess && status != kAXErrorNoValue) {
+        CFRelease(app);
+        return keyboard_denied(err_out,@"receiver-query");
     }
+    id receiver = direct ? reported : unique_receiver(blocked,NULL);
+    if (!receiver || (status == kAXErrorSuccess && ![reported isEqual:receiver])) {
+        CFRelease(app);
+        return keyboard_denied(err_out,status == kAXErrorNoValue ? @"no-unique-focus" : @"foreign-receiver");
+    }
+    AXUIElementRef elem = (__bridge AXUIElementRef)receiver;
+    NSString *role = copy_ax_string_attr(elem,kAXRoleAttribute);
+    BOOL unprotected = unprotected_control(elem,role);
+    CFTypeRef last = NULL;
+    AXError finalStatus = AXUIElementCopyAttributeValue(app,kAXFocusedUIElementAttribute,&last);
+    BOOL stable = status == finalStatus && (status == kAXErrorNoValue || (last && CFEqual(last,elem)));
+    if (last) CFRelease(last);
+    CFRelease(app);
+    if (!unprotected) return keyboard_denied(err_out,@"protected-receiver");
+    if (!direct && !text_role(role) && !(buttonNavigation && [role isEqual:@"AXButton"] &&
+        copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))) return keyboard_denied(err_out,@"unverified-control");
+    if (!stable || !copy_ax_bool_attr(elem,kAXFocusedAttribute,NO) ||
+        focused_window_id_for_pid(basePid) != target->window_id ||
+        !window_matches(basePid, target->window_id, YES)) return keyboard_denied(err_out,@"focus-changed");
+    // Even for a verified embedded receiver the ONLY event destination is the host.
     *resolved_pid_out = basePid;
     return CYPHER_DC_OK;
 }
@@ -3993,6 +4224,11 @@ CypherDcStatus cypher_dc_mouse_click_bg(
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
 
+        // A non-key window can consume first-mouse without reaching the view.
+        // A known editor must really acquire focus before a batch can type.
+        CGPoint point = CGPointMake(x,y);
+        id expected = !op.foreground && button == CYPHER_DC_MOUSE_LEFT
+            ? unique_receiver(blocked,&point) : nil;
         if (!post_bg_mouse_click_raw(
                 (pid_t)target->pid,
                 (CGWindowID)target->window_id,
@@ -4003,6 +4239,20 @@ CypherDcStatus cypher_dc_mouse_click_bg(
                 clicks)) {
             set_error(err_out, @"failed to synthesize PID-targeted background mouse click");
             return CYPHER_DC_ERR_SYSTEM;
+        }
+        if (expected) {
+            AXUIElementRef field = (__bridge AXUIElementRef)expected;
+            uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 150000000;
+            while (!cancelled() && !copy_ax_bool_attr(field,kAXFocusedAttribute,NO) &&
+                   clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) usleep(10000);
+            if (cancelled()) return CYPHER_DC_ERR_ABORTED;
+            if (!copy_ax_bool_attr(field,kAXFocusedAttribute,NO) ||
+                focused_window_id_for_pid(target->pid) != target->window_id ||
+                !window_matches(target->pid,target->window_id,YES)) {
+                set_error(err_out,@"[pointer.focus-unconfirmed] Click posted, editor did not confirm focus. "
+                    "Do not type or repeat the click. Inspect focus; navigate from a verified control with Tab.");
+                return CYPHER_DC_ERR_INVALID_ARGUMENT;
+            }
         }
         return CYPHER_DC_OK;
     }
@@ -4258,7 +4508,7 @@ CypherDcStatus cypher_dc_type_utf16_chunk_bg(
         uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         CGEventSetTimestamp(down, ts);
         CGEventSetTimestamp(up, ts + 1000ULL);
-        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, &resolvedPid, err_out);
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, NO, &resolvedPid, err_out);
         if (res != CYPHER_DC_OK || cancelled()) {
             CFRelease(down); CFRelease(up);
             if (source) CFRelease(source);
@@ -4310,7 +4560,9 @@ CypherDcStatus cypher_dc_press_hotkey_bg(
         uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         CGEventSetTimestamp(down, ts);
         CGEventSetTimestamp(up, ts + 1000ULL);
-        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, &resolvedPid, err_out);
+        BOOL buttonNavigation = (key_code == 49 && !modifier_flags) ||
+            (key_code == 48 && !(modifier_flags & ~(kCGEventFlagMaskShift | kCGEventFlagMaskAlternate)));
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, buttonNavigation, &resolvedPid, err_out);
         if (res != CYPHER_DC_OK || cancelled()) {
             CFRelease(down); CFRelease(up);
             if (source) CFRelease(source);

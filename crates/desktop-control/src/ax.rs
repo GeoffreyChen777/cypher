@@ -511,7 +511,9 @@ fn emit_bounded(mut node: UiNode, state: &mut EmitState) -> Option<UiNode> {
     }
     state.node_count += 1;
 
-    let should_ref = node.is_interactive();
+    // Native token 0 denotes an observation-only node (embedded renderer or
+    // protected field). None is also used by non-native backends.
+    let should_ref = node.is_interactive() && node.native_token != Some(0);
     if should_ref {
         if state.ref_count < state.opts.max_refs {
             state.ref_count += 1;

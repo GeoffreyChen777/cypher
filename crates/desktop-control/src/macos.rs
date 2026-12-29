@@ -128,7 +128,26 @@ unsafe extern "C" {
         ctx: *mut c_void,
     ) -> bool;
     fn cypher_dc_leave();
+    fn cypher_dc_set_hit_check(
+        check: extern "C" fn(*const c_void, f64, f64, u32, u32) -> bool,
+        policy: *const c_void,
+    );
     fn cypher_dc_resolve_window(wid: u32, json: *mut *mut c_char, err: *mut *mut c_char) -> i32;
+}
+
+extern "C" fn verify_foreground_hit(
+    policy: *const c_void,
+    x: f64,
+    y: f64,
+    pid: u32,
+    window_id: u32,
+) -> bool {
+    // SAFETY: installed only inside perform_action_targeted, synchronously on
+    // that thread, and cleared by OperationScope before its policy borrow ends.
+    let policy = unsafe { &*policy.cast::<AccessPolicy>() };
+    NativeDesktopBackend::new()
+        .hit_test(x, y, policy)
+        .is_ok_and(|hit| hit.allowed && hit.pid == Some(pid) && hit.window_id == Some(window_id))
 }
 
 extern "C" fn admit_post(
@@ -752,6 +771,11 @@ impl DesktopBackend for NativeDesktopBackend {
                 detail: "Input requires a verified window target".into(),
             })?;
         let _scope = OperationScope::enter(cancel, Some(t), None)?;
+        if t.focus_mode == FocusMode::Foreground {
+            unsafe {
+                cypher_dc_set_hit_check(verify_foreground_hit, ptr::from_ref(policy).cast());
+            }
+        }
         let checked_hit = |x, y| -> DesktopResult<Option<HitTestResult>> {
             if t.focus_mode == FocusMode::Background {
                 return Ok(None);

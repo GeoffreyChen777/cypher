@@ -392,6 +392,11 @@ impl AccessPolicy {
         candidates: &[WindowInfo],
         ax_pid: Option<u32>,
     ) -> HitTestResult {
+        let ax_pid = ax_pid.filter(|&pid| {
+            candidates
+                .last()
+                .is_some_and(|under| under.layer == 0 && under.pid == pid)
+        });
         let resolved = candidates
             .iter()
             .find(|win| !self.should_skip_transparent_overlay(win, ax_pid));
@@ -460,6 +465,24 @@ mod tests {
             is_on_screen: true,
             is_focused: false,
             layer,
+        }
+    }
+
+    #[test]
+    fn elevated_dock_requires_confirmation_of_the_actual_underlying_candidate() {
+        let policy = AccessPolicy::with_exclude_pid(9_999);
+        let windows = [
+            win(10, 410, "Dock", Some("com.apple.dock"), 20),
+            win(11, 505, "Fixture", Some("test.fixture"), 0),
+        ];
+        let resolve = |ax| {
+            policy
+                .classify_hit_candidates(Point::new(1.0, 1.0), &windows, ax)
+                .window_id
+        };
+        assert_eq!(resolve(Some(505)), Some(11));
+        for ax in [None, Some(0), Some(410), Some(506), Some(9_999)] {
+            assert_eq!(resolve(ax), Some(10));
         }
     }
 

@@ -1371,6 +1371,23 @@ fn keyboard_actions_reject_blocked_or_self_frontmost_windows() {
 }
 
 #[test]
+fn embedded_controls_are_visible_but_never_issue_mutation_refs() {
+    let tree = UiNode::new("AXWindow").with_children(vec![
+        UiNode::new("AXButton")
+            .with_title("Find locally")
+            .with_native_token(0),
+        UiNode::new("AXTextField")
+            .with_title("Address")
+            .with_native_token(3),
+    ]);
+    let out = prune_and_cap_tree(tree, 42, 3, Some(4), None, &AxInspectOptions::default());
+    assert_eq!(out.root.children.len(), 2);
+    assert_eq!(out.root.children[0].ref_id, None);
+    assert_eq!(out.refs.len(), 1);
+    assert_eq!(out.refs[0].native_token, Some(3));
+}
+
+#[test]
 fn ax_pruning_respects_include_non_interactive_false_and_subrole_secure_redaction() {
     let mut subrole_secure = UiNode::new("AXTextField")
         .with_title("PIN")

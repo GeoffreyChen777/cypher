@@ -42,6 +42,7 @@ fn compile_macos_bridge() {
         "Foundation",
         "ImageIO",
         "QuartzCore",
+        "Security",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }

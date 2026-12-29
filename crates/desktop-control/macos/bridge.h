@@ -164,6 +164,8 @@ CypherDcStatus cypher_dc_capture_screenshot(
 );
 
 typedef bool (*CypherDcAdmit)(void *ctx, void (*send)(void *), void *block);
+typedef bool (*CypherDcHitCheck)(const void *policy, double x, double y, uint32_t pid, uint32_t wid);
+void cypher_dc_set_hit_check(CypherDcHitCheck check, const void *policy);
 bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
                      CypherDcCancelCheck check, CypherDcAdmit admit, void *ctx);
 void cypher_dc_leave(void);
