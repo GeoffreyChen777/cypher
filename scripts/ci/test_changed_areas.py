@@ -61,12 +61,30 @@ class Areas(unittest.TestCase):
 
 
 class Inputs(unittest.TestCase):
-    def test_the_swift_sources_the_macos_stage_compiles_count_as_rust(self):
+    def test_wire_changes_always_check_both_languages_without_rebuilding_both(self):
+        for path in ("crates/e2e/src/envelope.rs", "crates/sync/src/stream_preview.rs",
+                     "crates/doc/src/command_auth.rs", "crates/trust/src/lib.rs",
+                     "crates/proto/src/bot_records.rs", "scripts/tests/e2e-vectors.swift"):
+            self.assertEqual(changed_areas.vector_stages([path]),
+                             {"rust_vectors": False, "swift_vectors": True}, path)
+        for path in ("apps/ios/Cypher/Sync/DeviceTrust.swift", "apps/ios/Cypher/Bots/BotRecords.swift"):
+            self.assertEqual(changed_areas.vector_stages([path]),
+                             {"rust_vectors": True, "swift_vectors": False}, path)
+        for files in ([], ["apps/ios/Cypher/Home/HomeView.swift"], ["crates/engine/src/lib.rs"],
+                      ["protocol/vectors/device-trust-v1.json"],
+                      ["crates/e2e/src/lib.rs", "apps/ios/Cypher/Sync/E2EKeys.swift"]):
+            self.assertFalse(any(changed_areas.vector_stages(files).values()), files)
+        self.assertTrue(changed_areas.vector_stages(None)["swift_vectors"])
+        self.assertTrue(changed_areas.vector_stages(
+            ["apps/ios/App.swift", "scripts/tests/command-signing-vectors.swift"])["swift_vectors"])
+
+    def test_all_standalone_swift_inputs_have_a_rust_counterpart(self):
         check = (ROOT / "scripts/check.sh").read_text()
-        stage = check[check.index("stage_macos_test() {"):check.index("stage_macos() {")]
+        stage = check[check.index("stage_macos_vectors()"):check.index("stage_macos()")]
         compiled = set(re.findall(r"apps/\S+\.swift", stage))
-        self.assertEqual(compiled, {path for path in changed_areas.RUST_READS
-                                    if path.endswith(".swift")})
+        self.assertTrue(compiled)
+        for path in compiled:
+            self.assertTrue(changed_areas.vector_stages([path])["rust_vectors"], path)
 
     def test_files_rust_sources_include_from_outside_count_as_rust(self):
         # include_str!/include_bytes! of a path that leaves crates/ or apps/cypher/.

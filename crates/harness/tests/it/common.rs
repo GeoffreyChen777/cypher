@@ -1,6 +1,4 @@
-//! Helpers shared by the harness integration-test binaries. Each binary uses
-//! a subset, hence the blanket `dead_code` allowance.
-#![allow(dead_code)]
+//! Shared fixtures for the harness integration tests.
 
 use std::path::PathBuf;
 use std::time::Duration;

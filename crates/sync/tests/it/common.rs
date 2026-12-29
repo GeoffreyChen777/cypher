@@ -1,16 +1,17 @@
-//! Fixtures shared by the registry integration-test binaries. Each binary
-//! uses a subset, hence the blanket `dead_code` allowance.
-#![allow(dead_code)]
+//! Shared fixtures for the registry integration tests.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use cypher_proto::{Chat, Device};
+use cypher_proto::Chat;
+#[cfg(feature = "mock-server")]
+use cypher_proto::Device;
 
 pub fn ts(ms: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(ms).unwrap_or(DateTime::UNIX_EPOCH)
 }
 
+#[cfg(feature = "mock-server")]
 pub fn device(id: &str) -> Device {
     Device {
         id: id.into(),

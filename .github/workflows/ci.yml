@@ -26,6 +26,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Manual runs exercise the full wheel, permissions and nonce budgets.
+  CYPHER_STRESS_TESTS: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+  PERMISSIONS_DEEP: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
   # No debug info for workspace crates: it costs about a tenth of the build,
   # and a failing test still reports its file and line.
   CARGO_PROFILE_DEV_DEBUG: 0
@@ -38,6 +41,8 @@ jobs:
     outputs:
       rust: ${{ steps.areas.outputs.rust }}
       ios: ${{ steps.areas.outputs.ios }}
+      rust_vectors: ${{ steps.areas.outputs.rust_vectors }}
+      swift_vectors: ${{ steps.areas.outputs.swift_vectors }}
     steps:
       # Two commits deep: a pull request's merge commit with its base, or a
       # pushed commit with the one before it.
@@ -193,7 +198,7 @@ jobs:
   test-linux:
     name: Test (Linux)
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.rust_vectors == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -211,7 +216,12 @@ jobs:
         uses: ./.github/actions/setup-rust
 
       - name: Test the headless crates
+        if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh rust-test
+
+      - name: Check Rust vectors for a Swift-only change
+        if: needs.changes.outputs.rust_vectors == 'true'
+        run: bash scripts/check.sh rust-vectors
 
   build-linux:
     name: Build (Linux)
@@ -273,6 +283,10 @@ jobs:
 
       - name: Test the desktop app
         run: bash scripts/check.sh macos-test
+
+      - name: Check standalone Swift vectors
+        if: needs.changes.outputs.swift_vectors == 'true'
+        run: bash scripts/check.sh macos-vectors
 
   test-ios:
     name: Test (iOS)
