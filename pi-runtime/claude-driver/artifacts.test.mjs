@@ -261,3 +261,34 @@ test("policy: publish, delete and another person's page ask every call even at F
     else process.env.CYPHER_PERMISSION_LEVEL = before;
   }
 });
+
+test("Artifact delete asks the owner even with permission control off at Full access (D4)", async () => {
+  const before = process.env.CYPHER_PERMISSION_LEVEL;
+  process.env.CYPHER_PERMISSION_LEVEL = "full-access";
+  try {
+    const agentDir = join(scratch, `agent-${Math.random()}`);
+    mkdirSync(agentDir, { recursive: true });
+    const { driver, state, out } = harness({ permissions: (config) => chatPermissions({ agentDir, cwd: config.cwd, enabled: false }) });
+    await driver.handle({ type: "start", config: { cwd: scratch } });
+    const preToolUse = state.options.hooks.PreToolUse[0].hooks[0];
+    for (const [id, input, label, behavior] of [
+      ["toolu_del", { action: "delete", url: "https://claude.ai/artifact/abc" }, "Deny", "deny"],
+      ["toolu_pub", { file_path: join(scratch, "page.html") }, "Allow once", "allow"],
+    ]) {
+      const hook = await preToolUse({ hook_event_name: "PreToolUse", tool_name: "Artifact", tool_input: input }, id, {});
+      assert.equal(hook.hookSpecificOutput.permissionDecision, "ask", id);
+      const ask = out.filter((frame) => frame.type === "policyAsk").at(-1);
+      assert.equal(ask.toolUseId, id);
+      assert.match(ask.questions[0].question, /^Allow the agent to use Artifact\?/);
+      if (id === "toolu_del") assert.match(ask.questions[0].question, /"action": "delete",\n  "url": "https:\/\/claude\.ai\/artifact\/abc"/);
+      const decided = state.options.canUseTool("Artifact", input, { toolUseID: id });
+      const option = ask.questions[0].options.find((o) => o.startsWith(label)) ?? label;
+      await driver.handle({ type: "answer", requestId: ask.requestId, answers: [{ questionId: ask.requestId, labels: [option] }] });
+      assert.equal((await decided).behavior, behavior, `${id}: ${ask.questions[0].options.join(" | ")}`);
+    }
+    await driver.close();
+  } finally {
+    if (before === undefined) delete process.env.CYPHER_PERMISSION_LEVEL;
+    else process.env.CYPHER_PERMISSION_LEVEL = before;
+  }
+});

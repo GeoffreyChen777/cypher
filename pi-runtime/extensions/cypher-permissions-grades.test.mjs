@@ -3,7 +3,13 @@
 // (floor.ts `FLOOR`). Property tests draw from a
 // seeded PRNG: PERMISSIONS_SEED reseeds them, and a failure names the seed.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { spawnSync } from "node:child_process";
+import { after, test } from "node:test";
+
+import { Permissions } from "../policy/core.ts";
 
 import { describeGrade, GRADES, gradeOf, gradesOf, judgeDecides, TARGET_GRADES } from "../policy/grades.ts";
 import { FLOOR, floorOf } from "../policy/floor.ts";
@@ -363,5 +369,52 @@ test(`transfers, property (seed ${SEED}): a remote destination makes any scp/rsy
     const verdict = assess([program, ...flags, ...sources, dest], machine);
     if (remote) assert.equal(verdict.tier, "danger", `seed ${SEED} #${i}: ${JSON.stringify(verdict)}`);
     else assert.ok(!/sends files/.test(verdict.kind ?? ""), `seed ${SEED} #${i}`);
+  }
+});
+
+// --- Push refspec naming without repository facts (fixes 2026-12 item 5) ----------------------
+
+test("item 5: a push names the branch its refspec names, even where Cypher can't read the repository", () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cypher-grades-")));
+  try {
+    const home = join(scratch, "home");
+    const workspace = join(home, "Developer", "app");
+    const agentDir = join(home, ".cypher", "pi-runtime", "agent");
+    const put = (path, content = "x") => {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    };
+    put(join(workspace, "README.md"), "# app");
+    put(join(agentDir, "permissions.json"), "{}");
+    spawnSync("git", ["init", "-q", "-b", "main", workspace]);
+    spawnSync("git", ["-C", workspace, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
+    const engine = (cwd = workspace) => {
+      const permissions = new Permissions({ agentDir, chatId: `grades-${cwd}`, cwd, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [] });
+      permissions.appendEntry = () => {};
+      return permissions;
+    };
+    // A directory git facts can't be read for (a scratch worktree, an agy cwd): no repository here.
+    const bare = join(home, "scratch", "no-facts");
+    mkdirSync(bare, { recursive: true });
+    const permissions = engine(bare);
+    const kind = (line) => permissions.assess(line, bare).kind ?? "";
+    for (const line of ["git push origin main", "git push -u origin main", "git push origin HEAD:main", "git push origin refs/heads/main", "git push origin feature:refs/heads/main", "git push origin master"]) {
+      assert.match(kind(line), /^publishes to (main|master)$/, line);
+    }
+    for (const line of ["git push -u origin cypher/sync-fixes", "git push origin HEAD:cypher/sync-fixes", "git push origin refs/heads/cypher/sync-fixes", "git push origin wip:cypher/sync-fixes"]) {
+      const said = kind(line);
+      assert.match(said, /cypher\/sync-fixes/, line);
+      assert.doesNotMatch(said, /cannot tell|can't tell/, line);
+      assert.equal(permissions.assess(line, bare).tier, "danger", `${line}: unchecked, it stays for the reviewing model`);
+    }
+    // A protected target by its name is publishing too.
+    assert.match(kind("git push origin prod"), /prod/);
+    // Only what it truly can't name stays so.
+    assert.match(kind("git push origin HEAD"), /cannot tell|known only when it runs/);
+    assert.match(kind("git push"), /known only when it runs/);
+    // With facts, as before: the repository's own default is publishing.
+    assert.match(engine().assess("git push origin main", workspace).kind ?? "", /^publishes to main$/);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
   }
 });

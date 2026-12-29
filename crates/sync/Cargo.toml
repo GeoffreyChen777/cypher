@@ -28,17 +28,9 @@ uuid.workspace = true
 # infrastructure for this crate's tests and cypher-engine's integration tests.
 mock-server = []
 
-# These two drive the in-process registry server, which only exists behind
-# `mock-server`. Declaring it keeps `--all-targets` (clippy, cargo test)
-# working without the feature instead of failing to resolve the import, and
-# names what the target actually needs.
-[[test]]
-name = "registry_client"
-required-features = ["mock-server"]
-
-[[test]]
-name = "registry_transport"
-required-features = ["mock-server"]
+# `tests/it` gates `registry_client` and `registry_transport` behind
+# `#[cfg(feature = "mock-server")]` so `--all-targets` builds without the
+# feature while `--features mock-server` runs the full suite in one binary.
 
 # C1 cold-open latency against the in-process servers.
 [[example]]

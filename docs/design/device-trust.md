@@ -301,7 +301,8 @@ Checks:
 - `apps/edge/test/workerd/device-room.workerd.test.ts`: what the `DeviceRoom`
   tells clients when the host's socket is replaced or the last host leaves.
 - `scripts/tests/device-trust-vectors.swift`: the vectors without a simulator
-  (macOS stage of `scripts/check.sh`).
+  (`bash scripts/check.sh macos-vectors`, on Rust-only mirror changes,
+  standalone runner changes and manual CI runs).
 - End to end, Development builds only: launch the Dev app with
   `-dev-trust-interop` and `CYPHER_DEV_PAIRING_CODE` (a code from a desktop's
   `StartDevicePairing`) and `CYPHER_DEV_TRUST_HOST` (that desktop's device id)

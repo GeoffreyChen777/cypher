@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the iOS unit tests (CypherTests) on an iPhone simulator.
+# Run hosted unit tests and one real, offline app launch on an iPhone simulator.
 #
 #   bash scripts/ci/ios-unit-tests.sh
 #
@@ -30,9 +30,19 @@ else
   destination="platform=iOS Simulator,name=$simulator"
 fi
 echo "destination: $destination"
-xcodebuild -project apps/ios/Cypher.xcodeproj -scheme Cypher \
-  -destination "$destination" -derivedDataPath target/ios-unit-tests \
-  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
-  -only-testing:CypherTests \
-  CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- \
-  test
+common=(
+  -project apps/ios/Cypher.xcodeproj -destination "$destination"
+  -derivedDataPath "${IOS_TEST_DERIVED_DATA:-target/ios-unit-tests}"
+  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile
+  CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-
+)
+# Manual full CI also compiles unit tests against the non-DEBUG Dev app.
+if [[ "${CYPHER_STRESS_TESTS:-0}" == 1 ]]; then
+  xcodebuild "${common[@]}" -scheme CypherDev -only-testing:CypherTests build-for-testing
+fi
+xcodebuild "${common[@]}" -scheme Cypher -skip-testing:CypherTests/AppLaunchTests test
+
+# Reuse the same products in a fresh process. This scheme runs the actual
+# app with an offline route, not the blank host or an external UI driver.
+xcodebuild "${common[@]}" -scheme CypherLaunch \
+  -only-testing:CypherTests/AppLaunchTests test-without-building

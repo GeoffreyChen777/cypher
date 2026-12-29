@@ -1,5 +1,5 @@
 #!/bin/sh
-# A scripted Claude runtime driver for crates/harness/tests/claude.rs: speaks
+# A scripted Claude runtime driver for crates/harness/tests/it/claude.rs: speaks
 # the wire of protocol/vectors/agent-events-v1.json without Node or the SDK.
 # argv: <log file> [wire major]. Every stdin line is appended to the log.
 # The scenario is the word after "scenario:" in the first `send`'s text.

@@ -3,18 +3,35 @@
 // withdrawn), tool progress, the options it sets, a stray init tool, bash process groups and
 // the pid file (docs/design/runtimes.md §2, §3, §5.2, §6.2, §6.3).
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 
+import { askUserTool, FREEFORM_SENTINEL } from "../tools/ask-user.ts";
 import { Driver, judgeModel, transcriptDir } from "./driver.ts";
 import { ProcessGroups } from "./pgroups.ts";
 import { FILE_REFERENCES } from "../features/prompt-blocks.ts";
+import { FAILURE_LIMIT_MS, progress } from "../test-support/waits.mjs";
 
-
+const { bump, until } = progress();
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const scratch = mkdtempSync(join(tmpdir(), "cypher-claude-driver-test-"));
+
+/** A named pipe: `closedByAll` resolves to `{ ended }`, which resolves once every writer has closed it. */
+const fifo = (name) => {
+  const path = join(scratch, `${name}-${Math.random()}.fifo`);
+  execFileSync("mkfifo", [path]);
+  return path;
+};
+const closedByAll = (path) =>
+  new Promise((opened, failed) => {
+    const stream = createReadStream(path);
+    const ended = new Promise((resolve, reject) => stream.on("end", resolve).on("error", reject));
+    stream.on("open", () => opened({ ended })).on("error", failed).resume();
+  });
 
 /** A chainable stand-in for zod: every call returns another. */
 function fakeZ() {
@@ -27,13 +44,17 @@ function fakeZ() {
 
 /** A fake Agent SDK query: records what the driver pushes, yields what the test feeds. */
 function fakeSdk() {
-  const state = { options: undefined, pushed: [], interrupts: 0, closed: false, feed: undefined, tools: new Map() };
+  const state = { options: undefined, pushed: [], consumed: 0, interrupts: 0, closed: false, feed: undefined, tools: new Map() };
   const queue = [];
   let wake;
   const iterator = {
     async *[Symbol.asyncIterator]() {
       while (!state.closed) {
-        while (queue.length) yield queue.shift();
+        while (queue.length) {
+          yield queue.shift();
+          state.consumed++;
+          bump();
+        }
         await new Promise((resolve) => (wake = resolve));
       }
     },
@@ -45,7 +66,10 @@ function fakeSdk() {
   const query = ({ prompt, options }) => {
     state.options = options;
     (async () => {
-      for await (const message of prompt) state.pushed.push(message);
+      for await (const message of prompt) {
+        state.pushed.push(message);
+        bump();
+      }
     })();
     return {
       [Symbol.asyncIterator]: () => iterator[Symbol.asyncIterator](),
@@ -114,7 +138,10 @@ function harness(overrides = {}) {
   const driver = new Driver({
     query: sdk.query,
     sdk: sdk.sdk,
-    write: (frame) => out.push(JSON.parse(JSON.stringify(frame))),
+    write: (frame) => {
+      out.push(JSON.parse(JSON.stringify(frame)));
+      bump();
+    },
     versions: { sdk: "0.3.321", cli: "2.1.321" },
     tools: async () => [progressTool],
     permissions: () => fakePermissions(),
@@ -506,5 +533,151 @@ test("a one-shot start keeps nothing: persistSession false and no sidecar; a cha
     chat.driver.chatHost.appendEntry("cypher-test", { x: 1 });
     assert.equal(existsSync(join(transcriptDir("/w", configDir), `chat-sess-${persistSession}.cypher.jsonl`)), true, "the chat's sidecar");
     chat.driver.close();
+  }
+});
+
+test("ask_user: a batch with comments asks each stage as the Pi harness's question; the model reads pi-ask-user's text", async () => {
+  const { driver, sdk, out } = harness({ tools: async () => [askUserTool()] });
+  await driver.handle({ type: "start", config: { cwd: scratch } });
+  const callTool = (name, args, id) => sdk.state.tools.get(name).handler(args, { _meta: { "claudecode/toolUseId": id }, signal: new AbortController().signal });
+  const pending = callTool("ask_user", { question: "Two things", allowComment: true, questions: [{ question: "Colour?", context: "for the logo", options: ["red", { title: "blue", description: "calm" }] }, { question: "Size?", options: [{ title: "S" }, { title: "L" }], allowMultiple: true }] }, "toolu_ask");
+  const answers = ["blue", "looks calm", "S, L", ""];
+  const asked = [];
+  for (const label of answers) {
+    const nth = () => out.filter((f) => f.type === "policyAsk")[asked.length];
+    await until(nth, `ask ${asked.length + 1}`);
+    const frame = nth();
+    asked.push(frame);
+    await driver.handle({ type: "answer", requestId: frame.requestId, answers: [{ questionId: frame.requestId, labels: [label] }] });
+  }
+  const result = await pending;
+  const questions = asked.map((frame) => {
+    assert.equal(frame.toolUseId, "toolu_ask");
+    assert.equal(frame.questions.length, 1);
+    const { id, ...rest } = frame.questions[0];
+    assert.equal(id, frame.requestId);
+    return rest;
+  });
+  const colour = "Two things\n(1/2) Colour?\n\nContext:\nfor the logo";
+  const size = "Two things\n(2/2) Size?";
+  assert.deepEqual(questions, [
+    { header: colour, question: colour, options: ["red", "blue", FREEFORM_SENTINEL], multiSelect: false },
+    { header: "Optional comment", question: `${colour}\n\nSelected option:\n- blue`, options: [], multiSelect: false },
+    { header: "Your answer", question: `${size}\n\nOptions (select one or more):\n1. S\n2. L`, options: [], multiSelect: false },
+    { header: "Optional comment", question: `${size}\n\nSelected options:\n- S\n- L`, options: [], multiSelect: false },
+  ]);
+  assert.deepEqual(result, { content: [{ type: "text", text: "Two things\nUser answered 2 of 2 questions:\n1. Colour? → blue — looks calm\n2. Size? → S, L" }] });
+
+  // One question, cancelled at the comment stage: pi-ask-user's cancel text.
+  const single = callTool("ask_user", { question: "Ship?", options: ["yes", "no"], allowComment: true }, "toolu_one");
+  for (const labels of [["yes"], []]) {
+    const seen = asked.length;
+    const nth = () => out.filter((f) => f.type === "policyAsk")[seen];
+    await until(nth, `ask ${seen + 1}`);
+    const frame = nth();
+    asked.push(frame);
+    await driver.handle({ type: "answer", requestId: frame.requestId, answers: labels.length ? [{ questionId: frame.requestId, labels }] : [] });
+  }
+  assert.deepEqual(await single, { content: [{ type: "text", text: "User cancelled the question" }] });
+  await driver.close();
+});
+
+test("fork: the parent's policy sidecar is copied to the fork's session, read once", async () => {
+  const configDir = join(scratch, `cc-${Math.random()}`);
+  const dir = transcriptDir(scratch, configDir);
+  mkdirSync(dir, { recursive: true });
+  const parent = join(dir, "sess-0.cypher.jsonl");
+  writeFileSync(parent, `${JSON.stringify({ type: "cypher-permissions-grant", data: { path: "/w/a" }, time: "2026-11-27T00:00:00.000Z" })}\n`);
+  const { driver, sdk } = harness({ tools: async () => [] });
+  await driver.handle({ type: "start", config: { cwd: scratch, resume: "sess-0", forkSession: true, configDir } });
+  await driver.handle({ type: "send", uuid: "u-1", text: "hi" });
+  sdk.state.feed({ type: "system", subtype: "init", session_id: "sess-fork", model: "claude-haiku-5-5", cwd: scratch, tools: ["Read"], slash_commands: [] });
+  await until(() => sdk.state.consumed === 1, "the driver to process init");
+  const fork = join(dir, "sess-fork.cypher.jsonl");
+  assert.ok(existsSync(fork));
+  assert.equal(readFileSync(fork, "utf8"), readFileSync(parent, "utf8"));
+  const custom = driver.chatHost.transcript().filter((entry) => entry.type === "custom");
+  assert.deepEqual(custom, [{ type: "custom", customType: "cypher-permissions-grant", data: { path: "/w/a" } }]);
+  // Later entries go to the fork's file only.
+  driver.chatHost.appendEntry("cypher-permissions-note", { n: 1 });
+  assert.equal(readFileSync(parent, "utf8").trim().split("\n").length, 1);
+  assert.equal(readFileSync(fork, "utf8").trim().split("\n").length, 2);
+  await driver.close();
+});
+
+test("bash: `sleep 30 &` survives its call (recorded, not exited), interrupt leaves it, the driver's close kills it", async () => {
+  const pidFile = join(scratch, `bg-${Math.random()}.jsonl`);
+  const marker = join(scratch, `bg-${Math.random()}.pid`);
+  // The sleep holds this pipe open for writing until it dies: its end is the sleep's death.
+  const held = fifo("bg");
+  const { driver, out } = harness({ pidFile, tools: async () => [] });
+  await driver.handle({ type: "start", config: { cwd: scratch } });
+  const ops = driver.groups.operations("toolu_bg", "/bin/sh");
+  const chunks = [];
+  const done = await ops.exec(`sleep 30 > ${held} & echo $! > ${marker}; echo started`, scratch, { onData: (data) => chunks.push(String(data)) });
+  // Open before anything may kill it: a writer killed before it opened the pipe would never close it.
+  const { ended: died } = await closedByAll(held);
+  assert.equal(done.exitCode, 0);
+  assert.match(chunks.join(""), /started/);
+  const sleeper = Number(readFileSync(marker, "utf8").trim());
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    assert.ok(alive(sleeper), "the background sleep outlives the call");
+    const lines = () => readFileSync(pidFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const [spawned] = lines();
+    assert.equal(spawned.op, "spawn");
+    assert.ok(!lines().some((line) => line.op === "exit"), "its group stays recorded");
+    assert.deepEqual(driver.groups.background(), [spawned.pgid]);
+    // An interrupt stops running calls only.
+    driver.groups.reapRunning();
+    assert.ok(alive(sleeper));
+    await driver.close();
+    const reaped = out.find((frame) => frame.type === "reaped");
+    assert.deepEqual(reaped.groups, [{ pgid: spawned.pgid, toolUseId: "toolu_bg", signal: "SIGKILL" }]);
+    // Closing the driver killed it: the pipe it held is closed (its exit, not a time).
+    await died;
+    assert.deepEqual(lines().at(-1), { op: "exit", pgid: spawned.pgid });
+    assert.deepEqual(driver.groups.groups(), []);
+  } finally {
+    if (alive(sleeper)) process.kill(sleeper, "SIGKILL");
+  }
+});
+
+test("bash: a background job that ends on its own closes its record", async () => {
+  const pidFile = join(scratch, `bg2-${Math.random()}.jsonl`);
+  // The job is `cat` between two pipes: it ends when the test closes the first, and its end
+  // closes the second. The 2 s watch over background groups is the driver's own timer: mocked.
+  const input = fifo("in");
+  const output = fifo("out");
+  mock.timers.enable({ apis: ["setInterval"] });
+  try {
+    const { driver } = harness({ pidFile, tools: async () => [] });
+    await driver.handle({ type: "start", config: { cwd: scratch } });
+    await driver.groups.operations("toolu_short", "/bin/sh").exec(`cat ${input} > ${output} &`, scratch, { onData() {} });
+    assert.equal(driver.groups.background().length, 1);
+    const { ended } = await closedByAll(output);
+    await writeFile(input, "");
+    await ended;
+    mock.timers.tick(2000);
+    // The watch asks the kernel whether the group is gone; an orphan's exit is reaped by
+    // launchd/init, outside this process, so a zombie can still answer for a moment: a watch
+    // tick per event-loop turn until it is reaped (bounded only by the failure limit).
+    const limit = Date.now() + FAILURE_LIMIT_MS;
+    while (driver.groups.background().length && Date.now() < limit) {
+      await tick();
+      mock.timers.tick(2000);
+    }
+    assert.deepEqual(driver.groups.background(), []);
+    assert.equal(readFileSync(pidFile, "utf8").trim().split("\n").at(-1), JSON.stringify({ op: "exit", pgid: JSON.parse(readFileSync(pidFile, "utf8").split("\n")[0]).pgid }));
+    await driver.close();
+  } finally {
+    mock.timers.reset();
   }
 });

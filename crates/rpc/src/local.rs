@@ -144,7 +144,19 @@ async fn connect_stream(path: &Path) -> io::Result<UnixStream> {
     Ok(stream)
 }
 
+/// Default timeout for the local Unix-socket WebSocket handshake.
+pub const LOCAL_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub async fn connect_local(path: &Path) -> Result<RpcClient, RpcError> {
+    connect_local_with_timeout(path, LOCAL_HANDSHAKE_TIMEOUT).await
+}
+
+/// [`connect_local`] with an explicit WebSocket handshake timeout (tests pass
+/// a short timeout to exercise stalled/stranger listeners without waiting 5s).
+pub async fn connect_local_with_timeout(
+    path: &Path,
+    handshake_timeout: std::time::Duration,
+) -> Result<RpcClient, RpcError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     let stream = connect_stream(path)
         .await
@@ -168,7 +180,7 @@ pub async fn connect_local(path: &Path) -> Result<RpcClient, RpcError> {
         request.headers_mut().insert(KEY_HEADER, value);
     }
     let (ws, response) = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+        handshake_timeout,
         tokio_tungstenite::client_async(request, stream),
     )
     .await

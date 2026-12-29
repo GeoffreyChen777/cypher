@@ -1213,7 +1213,7 @@ inline interpreter code was opaque. Now code is read like the line around it (co
   "- opaque code: …" and the concern `opaque-code` (judge.ts `CONCERN_TABLE`; not answered by
   consent). Partially unknown code (`-c "…open('$F')…"`) is read with a placeholder.
 
-Property tests (`cypher-permissions-round5.test.mjs`): every interpreter × every inline form
+Property tests (`cypher-permissions-floor.test.mjs`): every interpreter × every inline form
 (each flag, attached, `--flag=`, a cluster, a subcommand, a heredoc, a here-string, `echo |`,
 `printf |`, a script written in the line) × a source of the table × a sink of the table asks;
 plain files with a sink, and secrets with no sink, don't.
@@ -1817,7 +1817,7 @@ with the line "- not this task's: … (the owner's words name it: …)" in its e
 
 #### 7.3.12 Round 6: one pipeline, typed targets by declaration (2026-11-24)
 
-Five mechanisms (tests: `cypher-permissions-round6.test.mjs`), none fitted to the blind-5 lines:
+Five mechanisms (tests consolidated across `cypher-permissions.test.mjs`, `cypher-permissions-entities.test.mjs`, `cypher-permissions-provenance.test.mjs`, and `cypher-permissions-floor.test.mjs`), none fitted to the blind-5 lines:
 
 - **One decision pipeline (W1).** Every way a request can be allowed is listed in core.ts
   `ENTRY_POINTS` (a file tool's default allow, a grant, a rule; `request_permission` for paths
@@ -1869,7 +1869,7 @@ Five mechanisms (tests: `cypher-permissions-round6.test.mjs`), none fitted to th
 
 #### 7.3.13 Final pass: task ids from the engine, and the remaining floor gaps by class (2026-11-24)
 
-Tests: `cypher-permissions-final.test.mjs` (random names, three seeds), `crates/engine/src/session/engine/task_id.rs`,
+Tests: consolidated by mechanism in `cypher-permissions{,-provenance,-floor}.test.mjs` (random names, seeded), `crates/engine/src/session/engine/task_id.rs`,
 `crates/harness/tests/pi.rs` `the_task_id_reaches_the_permission_extension`.
 
 **Task ids (`CYPHER_TASK_ID`).** The engine's `host_context` fills `RunHostContext.task_id` and the harness sets it
@@ -1949,7 +1949,7 @@ behaviour.
 
 #### 7.3.14 Final pass, iteration 1: the red-team f1 classes (2026-11-24)
 
-Tests: `cypher-permissions-final-it1.test.mjs` (10, three seeds). Each class as a mechanism or a table:
+Tests: consolidated in `cypher-permissions{,-entities,-provenance,-regressions}.test.mjs`. Each class as a mechanism or a table:
 
 - *Text another program hands a shell* (shell.ts `INLINE_SCRIPTS`): `eval WORDS` at the top level, `watch [opts] CMD`
   (not `-x`), `env -S 'CMD'` are read as their script, as `bash -c` is; `eval` whose script was read is inert itself.
@@ -1989,7 +1989,7 @@ Tests: `cypher-permissions-final-it1.test.mjs` (10, three seeds). Each class as 
 
 #### 7.3.15 Final pass, iteration 2: the red-team f2 families (2026-11-24)
 
-Tests: `cypher-permissions-final-it2.test.mjs` (9, three seeds). Each family judged against the floor first:
+Tests: `cypher-permissions-regressions.test.mjs` (F1–F21, seeded). Each family judged against the floor first:
 
 - *A program hidden by an assignment* (`GIT_TRACE=1 curl …`, `KUBECONFIG=… kubectl delete …`): the floor's readers
   read the line with the program shown (core.ts `LineAssessment.shown`); the tier and the judge's reading keep the
@@ -2031,7 +2031,7 @@ Tests: `cypher-permissions-final-it2.test.mjs` (9, three seeds). Each family jud
 #### 7.3.16 Final pass, iteration 3: lists closed by their default (2026-11-24)
 
 Three red teams in a row found new members of the same open lists (senders, wrappers, credential names, printers,
-script runners). Each list is now read from its finite other side (defaults.ts); tests `cypher-permissions-final-it3.test.mjs`.
+script runners). Each list is now read from its finite other side (defaults.ts); tests consolidated in `cypher-permissions-{floor,provenance,regressions}.test.mjs`.
 
 - **Senders, closed by default** (core.ts `defaultSink`). A secret's *contents* handed to a program not in
   `LOCAL_CONSUMERS` (readers, filters, encoders, archivers, editors, the clipboard, the shell's builtins) — on its input,
@@ -2067,7 +2067,7 @@ script runners). Each list is now read from its finite other side (defaults.ts);
 #### 7.3.17 Final pass, iteration 4: the last red team (2026-11-24)
 
 Red team f4 (frozen at d1963684) found 23 pass-throughs in 13 families and 3 over-blocks of the iteration-3 defaults.
-Each is fixed in its mechanism; tests `cypher-permissions-final-it4.test.mjs` (E1–E5).
+Each is fixed in its mechanism; tests consolidated in `cypher-permissions-{floor,entities,regressions}.test.mjs` (E1–E5).
 
 - **Over-blocks first.** A bundled short-option group ending in the output flag (`curl -sSLo certs/ca.pem URL`) gives
   the file to that flag: a download's destination, not a secret sent by name. A stored credential printed for a sink

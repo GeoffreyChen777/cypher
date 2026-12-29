@@ -304,7 +304,7 @@ function mountSource(input, options, policy) {
   root.append(body);
   const sourceOptions = { ...options, overflow: input.wrap ? "wrap" : "scroll", unsafeCSS: diffCSS + sourceCSS };
   const view = new VirtualizedFile(sourceOptions, virtualizer, undefined, pool);
-  const card = { body, view, input, options: sourceOptions, epoch: 0, sourceBytes: policy.bytes };
+  const card = { body, view, input, options: sourceOptions, epoch: 0, sourceBytes: policy.bytes, lineCount: policy.lines };
   cards.push(card);
   sourceRecord = card;
   retainedSourceBytes = policy.bytes;
@@ -360,19 +360,49 @@ async function updateSource(input) {
 
 // A file opened from a chat reference shows its cited lines selected and in
 // view; a round's diff opened from one of its files starts at that file.
-async function reveal(input, ticket) {
+async function reveal(input, ticket, layoutBudget) {
   const lines = input.focusLines;
   const file = input.focusFile;
   if (!lines && !Number.isInteger(file)) return;
   await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   if (ticket !== generation) return;
-  if (lines && sourceRecord?.view) {
-    const start = Math.max(1, Math.trunc(Number(lines.start) || 1));
-    const end = Math.max(start, Math.trunc(Number(lines.end) || start));
-    sourceRecord.view.setSelectedLines({ start, end }, { notify: false });
-    const position = sourceRecord.view.getLinePosition(start);
-    // A few lines of context above the first cited one.
-    if (position) window.scrollTo(0, Math.max(0, (sourceRecord.view.top ?? 0) + position.top - 72));
+  if (lines && sourceRecord?.lineCount) {
+    const card = sourceRecord;
+    if (card.input.id !== input.id) return;
+    const start = Math.min(card.lineCount, Math.max(1, Math.trunc(Number(lines.start) || 1)));
+    const end = Math.min(card.lineCount, Math.max(start, Math.trunc(Number(lines.end) || start)));
+    card.view.setSelectedLines({ start, end }, { notify: false });
+    // A line position is an estimate, not proof the virtual document can
+    // scroll there yet. WebKit can silently clamp the first scroll to zero.
+    // Only announce the reveal once the actual row is in view across paints.
+    const deadline = performance.now() + layoutBudget;
+    let interrupted = false, stable = 0;
+    const interrupt = () => { interrupted = true; };
+    const events = ["touchstart", "wheel", "pointerdown"];
+    for (const event of events) window.addEventListener(event, interrupt, { passive: true });
+    try {
+      while (!interrupted && stable < 2) {
+        if (ticket !== generation || card.input.id !== input.id) return;
+        if (performance.now() >= deadline) throw new Error("Cited line did not reach the viewport");
+        const position = card.view.getLinePosition(start);
+        if (position) {
+          const target = Math.max(0, (card.view.top ?? 0) + position.top - 72);
+          const limit = Math.max(0, document.documentElement.scrollHeight - innerHeight);
+          if (Math.abs(window.scrollY - Math.min(target, limit)) > 1) {
+            window.scrollTo(0, target);
+            window.dispatchEvent(new Event("scroll"));
+          }
+        }
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        if (ticket !== generation || card.input.id !== input.id) return;
+        const shadow = card.body.querySelector("diffs-container")?.shadowRoot;
+        const row = shadow?.querySelector(`[data-content] [data-line="${start}"]`);
+        const rect = row?.getBoundingClientRect();
+        stable = rect && rect.height > 0 && rect.top < innerHeight && rect.bottom > 0 ? stable + 1 : 0;
+      }
+    } finally {
+      for (const event of events) window.removeEventListener(event, interrupt);
+    }
     state = { ...state, focusLines: { start, end } };
   } else if (Number.isInteger(file)) {
     const section = root.querySelectorAll("section.file")[file];
@@ -571,8 +601,8 @@ async function render(input) {
       }, highlightBudget);
     });
     window.scrollTo(0, 0);
-    await reveal(input, ticket);
-    if (ticket !== generation) return;
+    await reveal(input, ticket, highlightBudget);
+    if (ticket !== generation || state.id !== input.id) return;
     notify("rendered", input.id);
   } catch (error) {
     if (ticket !== generation) return;

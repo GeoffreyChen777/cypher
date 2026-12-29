@@ -33,7 +33,7 @@ thiserror.workspace = true
 zeroize = "1"
 
 [dev-dependencies]
-# tests/fields_complete.rs parses the registry row structs (already in the
+# tests/it/fields_complete.rs parses the registry row structs (already in the
 # graph through serde_derive and thiserror).
 syn = { version = "2", features = ["full"] }
 quote = "1"

@@ -225,18 +225,30 @@ impl EngineHandle {
     /// Must run on the tokio runtime (`Tokio::spawn`): both transports spawn
     /// tokio tasks.
     pub async fn bootstrap(config: EngineBootConfig) -> anyhow::Result<EngineHandle> {
+        Self::bootstrap_with_handshake_timeout(config, cypher_rpc::LOCAL_HANDSHAKE_TIMEOUT).await
+    }
+
+    pub(super) async fn bootstrap_with_handshake_timeout(
+        config: EngineBootConfig,
+        handshake_timeout: std::time::Duration,
+    ) -> anyhow::Result<EngineHandle> {
         anyhow::ensure!(
             config.ipc_socket == cypher_env::ipc_socket(&config.data_dir)?,
             "Engine IPC socket does not match the selected data directory"
         );
-        // Invariant: at most one bootstrap in this process runs probe+embed at
-        // a time. The winner binds the deferred IPC listener before releasing
-        // the gate, so a concurrent viewport's probe finds it and attaches as
-        // Remote instead of racing it for the data dir.
-        static BOOTSTRAP_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-        let _gate = BOOTSTRAP_GATE.lock().await;
+        // Invariant: at most one bootstrap per data directory (identified by
+        // its canonical IPC socket) runs probe+embed at a time. The winner
+        // binds the deferred IPC listener before releasing the gate, so a
+        // concurrent viewport's probe finds it and attaches as Remote instead
+        // of racing it for the data dir. Keying per socket also prevents
+        // independent data dirs (for example parallel unit tests) from queuing
+        // behind each other.
+        let gate = bootstrap_gate_for(&config.ipc_socket);
+        let _gate = gate.lock().await;
 
-        if let Some(handle) = Self::attach_to_daemon(&config.ipc_socket, &config.data_dir).await? {
+        if let Some(handle) =
+            Self::attach_to_daemon(&config.ipc_socket, &config.data_dir, handshake_timeout).await?
+        {
             return Ok(handle);
         }
 
@@ -266,9 +278,12 @@ impl EngineHandle {
                         return Err(err.into());
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                    if let Some(handle) =
-                        Self::attach_to_daemon(&engine_config.ipc_socket, &engine_config.data_dir)
-                            .await?
+                    if let Some(handle) = Self::attach_to_daemon(
+                        &engine_config.ipc_socket,
+                        &engine_config.data_dir,
+                        handshake_timeout,
+                    )
+                    .await?
                     {
                         return Ok(handle);
                     }
@@ -375,19 +390,19 @@ impl EngineHandle {
         Ok(handle)
     }
 
-    /// Probe the IPC socket and, if a live engine answers, attach as a remote
-    /// viewport. `None` means embed: nothing listening, a non-engine listener,
-    /// or a listener without an identity.
+    /// Embed only if no listener is present. A failed handshake or missing
+    /// identity is an error, never permission to start a second engine.
     async fn attach_to_daemon(
         ipc_socket: &std::path::Path,
         data_dir: &std::path::Path,
+        handshake_timeout: std::time::Duration,
     ) -> anyhow::Result<Option<EngineHandle>> {
         let url = format!("unix:{}", ipc_socket.display());
         if !cypher_rpc::probe_local(ipc_socket).await? {
             return Ok(None);
         }
         tracing::info!(%url, "engine daemon detected; connecting");
-        match cypher_rpc::connect_local(ipc_socket).await {
+        match cypher_rpc::connect_local_with_timeout(ipc_socket, handshake_timeout).await {
             Ok(client) => match query_engine_info(&client).await {
                 Ok(engine_info) => {
                     let expected = std::fs::read_to_string(data_dir.join("device-id"))?;
@@ -470,6 +485,25 @@ impl EngineHandle {
     }
 }
 
+/// Per-IPC-socket bootstrap mutex. The next lookup prunes idle entries.
+fn bootstrap_gate_for(ipc_socket: &std::path::Path) -> Arc<tokio::sync::Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock, Weak};
+
+    static GATES: OnceLock<Mutex<HashMap<PathBuf, Weak<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let mut map = GATES
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(existing) = map.get(ipc_socket).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    map.insert(ipc_socket.to_path_buf(), Arc::downgrade(&gate));
+    gate
+}
+
 /// Query the current protocol first, with a conservative fallback for daemons
 /// from before `EngineInfo` existed. Old daemons are always treated as synced.
 /// How long a restarted engine gets to finish assembling before a redial
@@ -518,4 +552,26 @@ pub(super) async fn query_engine_info(client: &RpcClient) -> Result<EngineInfo, 
     )
     .await
     .map_err(|_| RpcError::Transport("Engine identity check timed out".into()))?
+}
+
+#[tokio::test]
+async fn bootstrap_gates_isolate_sockets_and_survive_a_cancelled_waiter() {
+    use futures::FutureExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("first");
+    let gate = bootstrap_gate_for(&socket);
+    let held = gate.lock().await;
+    let other = bootstrap_gate_for(&dir.path().join("second"));
+    assert!(
+        other.try_lock().is_ok(),
+        "an unrelated socket must not wait"
+    );
+
+    // Poll once while held, then cancel by dropping the pending lock future.
+    assert!(bootstrap_gate_for(&socket).lock().now_or_never().is_none());
+    let next = bootstrap_gate_for(&socket);
+    assert!(Arc::ptr_eq(&gate, &next));
+    drop(held);
+    assert!(next.try_lock().is_ok(), "cancelled waiter kept the gate");
 }

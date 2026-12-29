@@ -1,5 +1,5 @@
 #!/bin/sh
-# A scripted Antigravity driver for crates/harness/tests/agy.rs: speaks the
+# A scripted Antigravity driver for crates/harness/tests/it/agy.rs: speaks the
 # wire of protocol/vectors/agy-acp-v1.json (agent-events-v1.json plus the
 # additions of docs/design/antigravity.md §4) without Node or agy.
 # argv: <log file> <lines file>. Every stdin line is appended to the log.
