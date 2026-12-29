@@ -632,17 +632,22 @@ typedef struct {
     void *ctx;
     CypherDcHitCheck hit;
     const void *policy;
+    AXUIElementRef textReceiver;
 } Operation;
 static _Thread_local Operation op;
 
 bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
                      CypherDcCancelCheck check, CypherDcAdmit admit, void *ctx) {
     if (op.check || !check || !admit) return false;
-    op = (Operation){target, bundle, foreground, check, admit, ctx, NULL, NULL};
+    op = (Operation){.target=target, .bundle=bundle, .foreground=foreground,
+                     .check=check, .admit=admit, .ctx=ctx};
     return true;
 }
 
-void cypher_dc_leave(void) { op = (Operation){0}; }
+void cypher_dc_leave(void) {
+    if (op.textReceiver) CFRelease(op.textReceiver);
+    op = (Operation){0};
+}
 
 void cypher_dc_set_hit_check(CypherDcHitCheck check, const void *policy) {
     op.hit = check;
@@ -696,6 +701,8 @@ static BOOL window_matches(pid_t pid, CGWindowID wid, BOOL requireVisible) {
         (!op.foreground || verified_front(pid,wid)) && !cancelled();
 }
 
+static BOOL input_geometry_matches(pid_t pid, CGWindowID wid);
+
 static BOOL pointer_matches(pid_t pid, CGWindowID wid, CGPoint pt) {
     if (!cypher_spi()->CGEventSetWindowLocation ||
         !CGRectContainsPoint(CGRectMake(op.target.origin_x, op.target.origin_y,
@@ -703,7 +710,7 @@ static BOOL pointer_matches(pid_t pid, CGWindowID wid, CGPoint pt) {
     // Re-query with exactly the preflight policy, including every drag point,
     // before acquiring the delivery gate. Raw CG z-order alone is insufficient.
     if (op.foreground && (!op.hit || !op.policy || !op.hit(op.policy,pt.x,pt.y,pid,wid))) return NO;
-    return window_matches(pid, wid, YES);
+    return input_geometry_matches(pid,wid) && window_matches(pid, wid, YES);
 }
 
 CypherDcStatus cypher_dc_list_windows(
@@ -1574,9 +1581,12 @@ static BOOL exact_ax_window(AXUIElementRef hit, pid_t pid, CGWindowID window) {
         !spi->AXUIElementGetWindow(hit,&wid) && wid == window;
 }
 
-static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window) {
+static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, NSSet *blocked);
+
+static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window, NSSet *blocked) {
     if (pid <= 0 || !window || pid == getpid() || !AXIsProcessTrusted()) return NO;
-    return bounded_main_hit(^BOOL {
+    __block id resolved = nil;
+    BOOL ready = bounded_main_hit(^BOOL {
         AXUIElementRef system = AXUIElementCreateSystemWide();
         if (!system) return NO;
         AXUIElementSetMessagingTimeout(system,0.07f);
@@ -1584,11 +1594,19 @@ static BOOL exact_ax_hit(CGPoint point, pid_t pid, CGWindowID window) {
         AXError status = AXUIElementCopyElementAtPosition(system,point.x,point.y,&hit);
         CFRelease(system);
         if (!hit) return NO;
-        AXUIElementSetMessagingTimeout(hit,0.06f);
-        BOOL matches = !status && exact_ax_window(hit,pid,window);
+        pid_t logical = 0, actual = 0;
+        const CypherSpiTable *spi = cypher_spi();
+        BOOL matches = !status && !AXUIElementGetPid(hit,&logical) && logical == pid &&
+            spi->AXUIElementGetActualPid && !spi->AXUIElementGetActualPid(hit,&actual) &&
+            actual > 0 && actual != getpid();
+        if (matches) resolved = (__bridge id)hit;
         CFRelease(hit);
         return matches;
     });
+    if (!ready) return NO;
+    AXUIElementRef hit = (__bridge AXUIElementRef)resolved;
+    AXUIElementSetMessagingTimeout(hit,0.06f);
+    return exact_ax_window(hit,pid,window) || embedded_in_window(hit,pid,window,blocked);
 }
 
 // A bundle/display-name allowlist alone could be spoofed. Require Apple
@@ -1617,6 +1635,8 @@ static BOOL apple_signed_overlays(NSArray *candidates) {
 CypherDcStatus cypher_dc_hit_test(
     double x,
     double y,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
     char **json_out,
     char **err_out
 ) {
@@ -1683,7 +1703,8 @@ CypherDcStatus cypher_dc_hit_test(
         pid_t axPid = 0;
         NSDictionary *under = candidates.lastObject;
         if (candidates.count > 1 && [under[@"layer"] intValue] == 0 && apple_signed_overlays(candidates) &&
-            exact_ax_hit(pt,[under[@"pid"] intValue],[under[@"windowId"] unsignedIntValue])) {
+            exact_ax_hit(pt,[under[@"pid"] intValue],[under[@"windowId"] unsignedIntValue],
+                         build_blocked_set(blocked_bundle_ids,blocked_len))) {
             axPid = [under[@"pid"] intValue];
         }
 
@@ -1762,6 +1783,23 @@ static NSDictionary *copy_ax_bounds(AXUIElementRef elem) {
     };
 }
 
+// WindowServer can still report the old rect just after the target has
+// moved its NSWindow. Check the owning app's live AX geometry independently,
+// then require the exact CG binding again at the post boundary.
+static BOOL input_geometry_matches(pid_t pid, CGWindowID wid) {
+    if (cancelled() || pid != (pid_t)op.target.pid || wid != op.target.window_id) return NO;
+    AXUIElementRef root = copy_ax_window_for_cg_window(pid,wid,CGRectZero,nil);
+    if (!root) return NO;
+    AXUIElementSetMessagingTimeout(root,0.1f);
+    NSDictionary *bounds = copy_ax_bounds(root);
+    CFRelease(root);
+    // AX returns floats; CG can round fractional points at backing scale.
+    return bounds && fabs([bounds[@"x"] doubleValue]-op.target.origin_x) < 1 &&
+        fabs([bounds[@"y"] doubleValue]-op.target.origin_y) < 1 &&
+        fabs([bounds[@"width"] doubleValue]-op.target.width) < 1 &&
+        fabs([bounds[@"height"] doubleValue]-op.target.height) < 1;
+}
+
 static NSArray<NSString *> *copy_ax_actions(AXUIElementRef elem) {
     CFArrayRef actionsRef = NULL;
     if (AXUIElementCopyActionNames(elem, &actionsRef) != kAXErrorSuccess || !actionsRef) {
@@ -1837,6 +1875,43 @@ static BOOL ax_link(AXUIElementRef elem, CFStringRef attribute, AXUIElementRef e
         value && CFGetTypeID(value) == AXUIElementGetTypeID() && CFEqual(value, expected);
     if (value) CFRelease(value);
     return matches;
+}
+
+// A hit or focused element obtained independently of a tree traversal needs
+// the reverse proof: walk live parent edges back to a real host element. Do
+// not trust AXWindow alone. This is also the final check after a focus scan.
+static BOOL embedded_in_window(AXUIElementRef elem, pid_t pid, CGWindowID wid, NSSet *blocked) {
+    const CypherSpiTable *spi = cypher_spi();
+    pid_t logical = 0, renderer = 0;
+    if (!elem || pid <= 0 || pid == getpid() || !spi->AXUIElementGetActualPid ||
+        AXUIElementGetPid(elem,&logical) || logical != pid ||
+        spi->AXUIElementGetActualPid(elem,&renderer) || renderer == pid ||
+        !trusted_renderer(renderer,blocked)) return NO;
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 120000000;
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(elem,kAXWindowAttribute,&value)) return NO;
+    __attribute__((objc_precise_lifetime)) id window = CFBridgingRelease(value);
+    AXUIElementRef root = (__bridge AXUIElementRef)window;
+    if (!exact_ax_window(root,pid,wid)) return NO;
+    id current = (__bridge id)elem;
+    for (unsigned depth = 0; depth < 24 && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline; depth++) {
+        AXUIElementRef child = (__bridge AXUIElementRef)current;
+        if (!ax_link(child,kAXWindowAttribute,root)) return NO;
+        CFTypeRef parentValue = NULL;
+        if (AXUIElementCopyAttributeValue(child,kAXParentAttribute,&parentValue)) return NO;
+        id next = CFBridgingRelease(parentValue);
+        AXUIElementRef parent = (__bridge AXUIElementRef)next;
+        pid_t actual = 0;
+        if (!parent || CFGetTypeID(parent) != AXUIElementGetTypeID() ||
+            AXUIElementGetPid(parent,&logical) || logical != pid ||
+            spi->AXUIElementGetActualPid(parent,&actual) || (actual != pid && actual != renderer)) return NO;
+        AXUIElementSetMessagingTimeout(parent,0.04f);
+        if (actual == pid && !exact_ax_window(parent,pid,wid)) return NO;
+        if (![ax_copy_children_array(parent) containsObject:current]) return NO;
+        if (actual == pid) return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline;
+        current = next;
+    }
+    return NO;
 }
 
 // Called only for a child enumerated by its verified parent. Crossing into
@@ -4019,7 +4094,8 @@ static BOOL post_bg_mouse_event_raw(
     CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
     BOOL cleanup = nsType == NSEventTypeLeftMouseUp || nsType == NSEventTypeRightMouseUp ||
                    nsType == NSEventTypeOtherMouseUp;
-    if (!cleanup && !pointer_matches(targetPid, wid, CGPointMake(screenX, screenY))) {
+    if (!cleanup && (CGEventGetIntegerValueField(ev,kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent) != wid ||
+                     !pointer_matches(targetPid, wid, CGPointMake(screenX, screenY)))) {
         CFRelease(ev);
         return NO;
     }
@@ -4123,11 +4199,13 @@ static CypherDcStatus keyboard_denied(char **err_out, NSString *reason) {
     return CYPHER_DC_ERR_INVALID_ARGUMENT;
 }
 
+typedef enum { KeyboardText, KeyboardNavigation, KeyboardShortcut } KeyboardIntent;
+
 static CypherDcStatus resolve_keyboard_target_pid(
     const CypherDcTargetWindow *target,
     uint32_t exclude_pid,
     NSSet<NSString *> *blocked,
-    BOOL buttonNavigation,
+    KeyboardIntent intent,
     pid_t *resolved_pid_out,
     char **err_out
 ) {
@@ -4172,11 +4250,20 @@ static CypherDcStatus resolve_keyboard_target_pid(
     if (last) CFRelease(last);
     CFRelease(app);
     if (!unprotected) return keyboard_denied(err_out,@"protected-receiver");
-    if (!direct && !text_role(role) && !(buttonNavigation && [role isEqual:@"AXButton"] &&
+    if (!direct && !text_role(role) && !(intent == KeyboardNavigation && [role isEqual:@"AXButton"] &&
         copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))) return keyboard_denied(err_out,@"unverified-control");
-    if (!stable || !copy_ax_bool_attr(elem,kAXFocusedAttribute,NO) ||
+    if (!stable || (!exact_ax_window(elem,basePid,target->window_id) &&
+        !embedded_in_window(elem,basePid,target->window_id,blocked)) ||
+        !input_geometry_matches(basePid,target->window_id) || !copy_ax_bool_attr(elem,kAXFocusedAttribute,NO) ||
         focused_window_id_for_pid(basePid) != target->window_id ||
         !window_matches(basePid, target->window_id, YES)) return keyboard_denied(err_out,@"focus-changed");
+    // Rust enters a single scope per type_text, not per UTF-16 chunk. A form
+    // can auto-advance focus after the first chunk without changing windows.
+    if (intent == KeyboardText) {
+        if (op.textReceiver && !CFEqual(op.textReceiver,elem))
+            return keyboard_denied(err_out,@"focus-changed");
+        if (!op.textReceiver) op.textReceiver = (AXUIElementRef)CFRetain(elem);
+    }
     // Even for a verified embedded receiver the ONLY event destination is the host.
     *resolved_pid_out = basePid;
     return CYPHER_DC_OK;
@@ -4459,7 +4546,10 @@ CypherDcStatus cypher_dc_mouse_scroll_bg(
             spi->CGEventSetWindowLocation(scroll, localPt);
         }
         CGEventSetTimestamp(scroll, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-        BOOL valid = pointer_matches(target->pid, target->window_id, CGPointMake(x,y));
+        // Fields 91/92 are mouse-only. A real scroll event must preserve the
+        // window-number field independently; never degrade to PID-only scroll.
+        BOOL valid = CGEventGetIntegerValueField(scroll,(CGEventField)51) == target->window_id &&
+            pointer_matches(target->pid, target->window_id, CGPointMake(x,y));
         if (valid) valid = deliver(^{ CGEventPostToPid((pid_t)target->pid, scroll); });
 
         CFRelease(scroll);
@@ -4508,7 +4598,7 @@ CypherDcStatus cypher_dc_type_utf16_chunk_bg(
         uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         CGEventSetTimestamp(down, ts);
         CGEventSetTimestamp(up, ts + 1000ULL);
-        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, NO, &resolvedPid, err_out);
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, KeyboardText, &resolvedPid, err_out);
         if (res != CYPHER_DC_OK || cancelled()) {
             CFRelease(down); CFRelease(up);
             if (source) CFRelease(source);
@@ -4562,7 +4652,8 @@ CypherDcStatus cypher_dc_press_hotkey_bg(
         CGEventSetTimestamp(up, ts + 1000ULL);
         BOOL buttonNavigation = (key_code == 49 && !modifier_flags) ||
             (key_code == 48 && !(modifier_flags & ~(kCGEventFlagMaskShift | kCGEventFlagMaskAlternate)));
-        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, buttonNavigation, &resolvedPid, err_out);
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked,
+            buttonNavigation ? KeyboardNavigation : KeyboardShortcut, &resolvedPid, err_out);
         if (res != CYPHER_DC_OK || cancelled()) {
             CFRelease(down); CFRelease(up);
             if (source) CFRelease(source);

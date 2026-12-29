@@ -227,6 +227,8 @@ unsafe extern "C" {
     fn cypher_dc_hit_test(
         x: c_double,
         y: c_double,
+        blocked_bundle_ids: *const *const c_char,
+        blocked_len: usize,
         json_out: *mut *mut c_char,
         err_out: *mut *mut c_char,
     ) -> i32;
@@ -718,7 +720,17 @@ impl DesktopBackend for NativeDesktopBackend {
         }
         let mut json_ptr: *mut c_char = ptr::null_mut();
         let mut err_ptr: *mut c_char = ptr::null_mut();
-        let status = unsafe { cypher_dc_hit_test(x, y, &mut json_ptr, &mut err_ptr) };
+        let blocked = BlockedCList::from_policy(policy);
+        let status = unsafe {
+            cypher_dc_hit_test(
+                x,
+                y,
+                blocked.as_ptr(),
+                blocked.len(),
+                &mut json_ptr,
+                &mut err_ptr,
+            )
+        };
         map_status(status, err_ptr, None)?;
 
         let json = take_c_string(json_ptr).ok_or_else(|| DesktopError::Platform {
@@ -1602,7 +1614,8 @@ mod tests {
         {
             let mut json_ptr: *mut c_char = ptr::null_mut();
             let mut err_ptr: *mut c_char = ptr::null_mut();
-            let status = unsafe { cypher_dc_hit_test(x, y, &mut json_ptr, &mut err_ptr) };
+            let status =
+                unsafe { cypher_dc_hit_test(x, y, ptr::null(), 0, &mut json_ptr, &mut err_ptr) };
             map_status(status, err_ptr, None)
                 .unwrap_or_else(|e| panic!("cypher_dc_hit_test({x}, {y}) failed: {e}"));
             let raw = take_c_string(json_ptr).expect("cypher_dc_hit_test returned non-empty JSON");

@@ -110,6 +110,8 @@ CypherDcStatus cypher_dc_frontmost_app(
 CypherDcStatus cypher_dc_hit_test(
     double x,
     double y,
+    const char *const *blocked_bundle_ids,
+    size_t blocked_len,
     char **json_out,
     char **err_out
 );
