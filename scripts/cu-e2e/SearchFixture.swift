@@ -15,7 +15,9 @@ private let page = """
 <div id=pad style="position:absolute;top:210px;left:8px;width:180px;height:40px;user-select:none">Drag surface</div>
 <script>
 let submits=0, downs=0, padDown=0, padUp=0, distance=0, start=0, offClicks=0, moves=0, buttons=-1, lastX=0, upX=0;
-addEventListener('mousedown',()=>{downs++;report()});
+let metaDowns=0, metaClicks=0;
+addEventListener('mousedown',e=>{downs++;if(e.metaKey)metaDowns++;report()});
+addEventListener('click',e=>{if(e.metaKey)metaClicks++;report()});
 pad.onmousedown=e=>{start=e.clientX;padDown++;report()};
 pad.onmousemove=e=>{moves++;buttons=e.buttons;lastX=e.clientX;if(e.buttons===1)distance=e.clientX-start;report()};
 pad.onmouseup=e=>{padUp++;upX=e.clientX;report()};
@@ -23,7 +25,7 @@ off.onclick=()=>{offClicks++;report()};
 const report=()=>webkit.messageHandlers.receipt.postMessage({
   query:q.value, notes:notes.value, result:result.textContent, submits,
   active:document.activeElement.id, scroll:scrollY, downs, padDown, padUp, distance, offClicks,
-  moves, buttons, lastX, upX
+  moves, buttons, lastX, upX, metaDowns, metaClicks
 });
 document.querySelector('form').onsubmit=e=>{
   e.preventDefault(); submits++; result.textContent='Found: '+q.value; report();
@@ -68,6 +70,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     var moved = false
     var opens = 0, submissions = 0, keys = 0, clicks = 0, activations = 0
     var scrolls = 0
+    var becameKey = 0
     var interrupted = false
     let cursor = NSEvent.mouseLocation
     var drags = 0, dragX = 0
@@ -103,7 +106,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             "scrolls": scrolls, "moved": moved, "mouse": mouse, "loaded": loaded,
             "drags": drags, "dragX": dragX, "interrupted": interrupted,
             "padDown": pad.downs, "padUp": pad.ups, "padMoves": pad.moves, "distance": pad.distance,
-            "revision": revision
+            "revision": revision, "becameKey": becameKey
         ]
         let data = try! JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         if data != last {
@@ -113,6 +116,8 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NotificationCenter.default.addObserver(self, selector: #selector(recordKey),
+            name: NSWindow.didBecomeKeyNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(interrupt),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         if shield {
@@ -132,6 +137,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
                 let p = event.locationInWindow
                 let hit = event.window?.contentView?.hitTest(p)
                 self?.mouse = ["x": p.x, "y": p.y, "key": event.window?.isKeyWindow == true,
+                               "command": event.modifierFlags.contains(.command),
                                "active": NSApp.isActive, "primary": event.window === self?.window,
                                "web": hit is WKWebView, "subtype": event.subtype.rawValue]
             }
@@ -146,6 +152,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     func applicationDidBecomeActive(_ notification: Notification) { activations += 1 }
+    @objc func recordKey() { becameKey += 1 }
     @objc func interrupt() { interrupted = true }
 
     func makeWindow() -> NSWindow {

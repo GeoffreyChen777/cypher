@@ -3,7 +3,8 @@
 #import <ApplicationServices/ApplicationServices.h>
 static void checked_post(pid_t pid, CGEventRef event);
 // Assert at the last boundary, including the release events outside admit().
-// Do not redirect, edit or simulate events. An accidental global post must
+// Never redirect posts. The separate --command-first experiment changes
+// only the flags on the requested down/up pair. An accidental global post must
 // fail compilation, not turn into input on the developer's desktop.
 #define CGEventPostToPid checked_post
 #define CGEventPost(...) _Static_assert(0, "global post forbidden")
@@ -20,6 +21,21 @@ static int vetoes;
 static int failures, posts, directed, rejected;
 static CypherDcTargetWindow target;
 static BOOL coldOnly, rawButton, keyboardButton, strictDrag, cycles;
+static BOOL commandFirst, testingPair;
+static _Atomic uint32_t watchedWindow, watchedCover;
+static _Atomic unsigned orderSamples, orderViolations;
+
+// No metadata, titles, captures, or AX queries for other applications.
+static void checkCover(void) {
+    uint32_t wid = watchedWindow;
+    if (!wid) return;
+    CFArrayRef above = CGWindowListCreate(kCGWindowListOptionOnScreenAboveWindow,wid);
+    BOOL ok = above && CFArrayContainsValue(above,CFRangeMake(0,CFArrayGetCount(above)),
+        (const void *)(uintptr_t)watchedCover);
+    if (above) CFRelease(above);
+    orderSamples++;
+    if (!ok) { orderViolations++; interrupted = true; }
+}
 
 static BOOL check(BOOL ok, const char *name) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -75,6 +91,12 @@ static void checked_post(pid_t pid, CGEventRef event) {
         rejected++;
         interrupted = true;
         return;
+    }
+    if (testingPair && commandFirst) {
+        // Standard AppKit inactive-window command-click convention. No key
+        // events, focus requests or primer. Not equivalent to a plain click.
+        if (kind != kCGEventLeftMouseDown && kind != kCGEventLeftMouseUp) abort();
+        CGEventSetFlags(event,kCGEventFlagMaskCommand);
     }
     directed++;
     CGEventPostToPid(pid,event);
@@ -358,8 +380,10 @@ static void run(void) {
     BOOL covered = above && CFArrayContainsValue(above,CFRangeMake(0,CFArrayGetCount(above)),
         (const void *)(uintptr_t)cover);
     if (above) CFRelease(above);
-    check(covered && [window_info(cover)[@"bounds"] isEqual:window_info(primary)[@"bounds"]],
-          "opaque fixture above target, identical geometry");
+    if (!check(covered && [window_info(cover)[@"bounds"] isEqual:window_info(primary)[@"bounds"]],
+          "opaque fixture above target, identical geometry")) return;
+    watchedCover = cover;
+    watchedWindow = primary;
     double start = NSProcessInfo.processInfo.systemUptime;
     NSDictionary *cold = inspect(1);
     printf("cold=%d ageMs=%.1f inspectMs=%.1f\n",node(cold,@"Find locally") != nil,
@@ -433,9 +457,13 @@ static void run(void) {
     if (!check(!key(36,0) && until(^BOOL { return [state()[@"submitted"] isEqual:@"abc"]; }),
                "AppKit Return receipt")) return;
 
+    testingPair = YES;
     int status = click(80,245);
+    testingPair = NO;
     usleep(200000);
     BOOL focused = [dom()[@"active"] isEqual:@"q"];
+    printf("web editor focused=%d downs=%d metaDowns=%d\n",focused,[dom()[@"downs"] intValue],
+           [dom()[@"metaDowns"] intValue]);
     check((!status && focused) || (status == CYPHER_DC_ERR_INVALID_ARGUMENT && !focused),
           "editor click result agrees with DOM focus");
     // desktop_act drops the binding on errors. Observe and rebind explicitly,
@@ -474,9 +502,18 @@ static void run(void) {
     int down = [dom()[@"downs"] intValue], events = directed;
     if (rawButton) {
         diagnose_hit(295,245);
-        check(!click(295,245) && until(^BOOL { return [dom()[@"submits"] intValue] == 2 &&
+        checkCover();
+        if (interrupted) return;
+        testingPair = YES;
+        int rc = click(295,245);
+        testingPair = NO;
+        checkCover();
+        check(!rc && until(^BOOL { return [dom()[@"submits"] intValue] == 2 &&
             [dom()[@"downs"] intValue] == down+1; }),"web button mouse submission");
-        printf("AppKit mouse %s\n",[state()[@"mouse"] description].UTF8String);
+        printf("AppKit mouse %s DOM metaDowns=%d metaClicks=%d\n",[state()[@"mouse"] description].UTF8String,
+               [dom()[@"metaDowns"] intValue],[dom()[@"metaClicks"] intValue]);
+        check(directed == events+2 && [state()[@"mouse"][@"command"] boolValue] == commandFirst,
+              "one mouse pair, receiver confirms requested modifier");
     } else if (keyboardButton) {
         if (!check(!key(48,kCGEventFlagMaskAlternate) && until(^BOOL {
             return [dom()[@"active"] isEqual:@"find"];
@@ -500,7 +537,7 @@ static void run(void) {
               "one-shot press cannot replay, zero CG events");
     }
     printf("button=%s events=%d downsDelta=%d submits=%d queryFocus=%d buttonFocus=%d\n",
-        rawButton?"mouse":keyboardButton?"keyboard":"AXPress",directed-events,
+        commandFirst?"command":rawButton?"mouse":keyboardButton?"keyboard":"AXPress",directed-events,
         [dom()[@"downs"] intValue]-down,[dom()[@"submits"] intValue],
         [dom()[@"active"] isEqual:@"q"],[dom()[@"active"] isEqual:@"find"]);
     if (!check([dom()[@"submits"] intValue] == 2 && [dom()[@"result"] isEqual:result],
@@ -528,7 +565,10 @@ static void run(void) {
     NSDictionary *notesBounds = node(inspect(5),@"Notes")[@"bounds"];
     double notesY = target.origin_y+target.height-[notesBounds[@"y"] doubleValue]-[notesBounds[@"height"] doubleValue]/2;
     printf("textarea y=%.1f\n",notesY);
-    if (!check(!(viaKey ? key(48,0) : click(80,notesY)) &&
+    testingPair = !viaKey;
+    int notesStatus = viaKey ? key(48,0) : click(80,notesY);
+    testingPair = NO;
+    if (!check(!notesStatus &&
                until(^BOOL { return [dom()[@"active"] isEqual:@"notes"]; }),
                viaKey ? "Tab focuses textarea" : "click focuses textarea")) return;
     NSString *prefix = @"你好🙂\nabcdefghijklmno";
@@ -576,7 +616,8 @@ int main(int argc, char **argv) {
         if (argc < 2 || !AXIsProcessTrusted()) { puts("BLOCKED: AX"); return 2; }
         bundle = @(argv[1]);
         coldOnly = argc == 3 && !strcmp(argv[2],"--cold-only");
-        rawButton = argc == 3 && (!strcmp(argv[2],"--raw") || !strcmp(argv[2],"--accept-first"));
+        commandFirst = argc == 3 && !strcmp(argv[2],"--command-first");
+        rawButton = commandFirst || (argc == 3 && (!strcmp(argv[2],"--raw") || !strcmp(argv[2],"--accept-first")));
         keyboardButton = argc == 3 && !strcmp(argv[2],"--keyboard");
         cycles = argc == 3 && !strcmp(argv[2],"--cycles");
         strictDrag = argc == 3 && !strcmp(argv[2],"--strict-drag");
@@ -600,7 +641,7 @@ int main(int argc, char **argv) {
         while (!done) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.008]];
         done = NO;
         shield = launch(@"Shield.app/Contents/MacOS/Search",@[@"--shield"]);
-        child = launch(@"Search.app/Contents/MacOS/Search",strictDrag ? @[@"--accept-first"] :
+        child = launch(@"Search.app/Contents/MacOS/Search",commandFirst ? @[] : strictDrag ? @[@"--accept-first"] :
             (argc == 3 ? @[@(argv[2])] : @[]));
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             @autoreleasepool {
@@ -615,6 +656,7 @@ int main(int argc, char **argv) {
         while (!done) {
             @autoreleasepool {
                 [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.008]];
+                checkCover();
                 double sx,sy;
                 if (!cypher_dc_current_cursor_position(&sx,&sy) || sx != x || sy != y) interrupted = true;
                 uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -624,6 +666,10 @@ int main(int argc, char **argv) {
             }
         }
         NSDictionary *s = receipt(shield);
+        printf("orderSamples=%u violations=%u becameKey=%d coverKey=%d\n",orderSamples,orderViolations,
+               [state()[@"becameKey"] intValue],[s[@"becameKey"] intValue]);
+        check(orderSamples && !orderViolations && ![state()[@"becameKey"] intValue] &&
+              ![s[@"becameKey"] intValue],"fixture order preserved and neither window became key");
         check(s && ![s[@"clicks"] intValue] && ![s[@"keys"] intValue] && ![s[@"scrolls"] intValue],
               "shield zero input");
         check(!interrupted && ![state()[@"activations"] intValue] && ![s[@"activations"] intValue],
