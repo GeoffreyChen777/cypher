@@ -135,7 +135,8 @@ EOF
 if ((SCHEMA_ONLY)); then
   stage_isolated_runtime
   CYPHER_PI_RUNTIME_STAGE="$CYPHER_PI_RUNTIME_DIR" run_layer node --test \
-    --test-name-pattern='staged SDK adapter: every Claude tool' pi-runtime/claude-driver/driver.staged.test.mjs
+    --test-name-pattern='staged SDK adapter: every Claude tool|staged isolated Chrome:' \
+    pi-runtime/claude-driver/driver.staged.test.mjs pi-runtime/agy-driver/runtime.staged.test.mjs
   exit
 fi
 export CYPHER_CU_RUN_ROOT="$WORK_TMP"

@@ -53,6 +53,21 @@ test("N5: the agy runtime's Cypher tools are request_permission, the goal tools,
   }
 });
 
+test("staged isolated Chrome: Agy receives the same page, input and delegated selectors", async () => {
+  const { agyTools } = await import("./runtime.ts");
+  const desktopToolsModule = join(import.meta.dirname, "../../crates/harness/src/pi/desktop-tools.ts");
+  const get = async (desktopMode) => Object.fromEntries(
+    (await agyTools({ cwd: scratch, desktopToolsModule, desktopMode })).map((tool) => [tool.name, tool.parameters.properties]),
+  );
+  const direct = await get("direct");
+  assert.ok(direct.desktop_windows.action.anyOf.some((v) => v.const === "open_browser"));
+  assert.equal(direct.desktop_windows.url.maxLength, 200);
+  assert.equal(direct.desktop_act.target.const, "isolated_browser");
+  const delegated = await get("run");
+  assert.equal(delegated.desktop_run.browserUrl.maxLength, 200);
+  assert.equal(delegated.desktop_act, undefined);
+});
+
 test("A11: with no reviewing model set up, agy's judge says so (the policy's `none`), never a silent nothing read as an error", async () => {
   const { judge, NO_REVIEWING_MODEL } = await import("./runtime.ts");
   const signal = new AbortController().signal;

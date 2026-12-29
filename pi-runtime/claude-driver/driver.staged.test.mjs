@@ -135,6 +135,13 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   const focus = { action: "focus", windowId: 10, observe: false };
   assert.deepEqual(wins.parse(focus), focus);
   const delegated = z.object(shapeOf(z, desktop.DESKTOP_RUN_TOOL_DESCRIPTORS[0].parameters));
+  const url = "https://fixture.cu22.test/";
+  const page = { action: "open_browser", url };
+  const draw = { target: "isolated_browser", expectedGeneration: 19, action: { type: "drag", fromX: 50, fromY: 150, toX: 250, toY: 150 } };
+  const isolated = { browserUrl: url, goal: "draw on the isolated page" };
+  assert.deepEqual(wins.parse(page), page);
+  assert.deepEqual(act.parse(draw), draw);
+  assert.deepEqual(delegated.parse(isolated), isolated);
   const task = { app: "Notes", goal: "inspect window", maxSteps: 3 };
   assert.deepEqual(delegated.parse(task), task);
 });

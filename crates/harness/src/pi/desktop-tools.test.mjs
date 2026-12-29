@@ -140,12 +140,13 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "bundleId",
     "focusMode",
     "observe",
+    "url",
     "waitMs",
     "windowId",
   ]);
   assert.deepEqual(
     byName.desktop_windows.properties.action.anyOf.map((v) => v.const),
-    ["list", "focus", "open_app"],
+    ["list", "focus", "open_app", "open_browser", "observe_browser", "close_browser"],
   );
   assert.deepEqual(Object.keys(byName.desktop_inspect_ui.properties).sort(), [
     "includeNonInteractive",
@@ -179,6 +180,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "maxSettleMs",
     "screenshotAfter",
     "settleMs",
+    "target",
   ]);
   assert.equal(byName.desktop_act.properties.settleMs.maximum, 5000);
   assert.match(byName.desktop_act.properties.expectedGeneration.description, /Required for ax_press/);
@@ -412,6 +414,26 @@ test("forwards desktop_windows open_app and desktop_act maxSettleMs cleanly", as
   });
 });
 
+test("isolated Chrome uses the same Pi RPC; keeps generation, one action, image and refusal without replay", async () => {
+  const calls = [];
+  globalThis.desktopEngine = async (_, params) => {
+    calls.push(params);
+    if (calls.length > 1) return { text: "Stale page", images: [], isError: true };
+    return { text: '{"generation":73}', images: [{ data: SAMPLE_PNG_B64, mimeType: "image/png" }] };
+  };
+  const tools = registerWithEnv({});
+  const open = { action: "open_browser", url: "https://fixture.cu22.test/" };
+  const page = await tools.get("desktop_windows").execute("page", open);
+  assert.equal(page.content[1].data, SAMPLE_PNG_B64);
+  const input = {
+    target: "isolated_browser", expectedGeneration: 73,
+    action: { type: "drag", fromX: 50, fromY: 150, toX: 251, toY: 150 },
+  };
+  const refused = await tools.get("desktop_act").execute("draw", input);
+  assert.equal(refused.isError, true);
+  assert.deepEqual(calls.map(c => [c.tool, c.args]), [["desktop_windows", open], ["desktop_act", input]]);
+});
+
 test("AX generation and uncertain-result guidance reach the model without replay", async () => {
   const calls = [];
   const dispatch = JSON.stringify({
@@ -440,7 +462,7 @@ test("Mode B (CYPHER_DESKTOP_CONTROL=run) exposes ONLY desktop_run and forwards 
   );
   const runDesc = DESKTOP_RUN_TOOL_DESCRIPTORS[0];
   assert.equal(runDesc.exposure, "model-only");
-  assert.deepEqual(Object.keys(runDesc.parameters.properties).sort(), ["app", "goal", "maxSteps"]);
+  assert.deepEqual(Object.keys(runDesc.parameters.properties).sort(), ["app", "browserUrl", "goal", "maxSteps"]);
   assert.deepEqual(runDesc.parameters.required, ["goal"]);
   assert.equal(runDesc.parameters.properties.maxSteps.minimum, 1);
   assert.equal(runDesc.parameters.properties.maxSteps.maximum, 40);

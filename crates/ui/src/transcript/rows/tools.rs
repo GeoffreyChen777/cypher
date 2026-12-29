@@ -334,6 +334,18 @@ fn desktop_screenshot_detail(
 }
 
 fn desktop_windows_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Option<ToolDetail> {
+    if obj.get("deliveryRoute").and_then(serde_json::Value::as_str) == Some("isolated_chrome") {
+        return Some(ToolDetail::Output {
+            lines: vec![SharedString::from(
+                if obj.get("closed").and_then(serde_json::Value::as_bool) == Some(true) {
+                    "Isolated Chrome closed"
+                } else {
+                    "Isolated Chrome · offline page · no existing login"
+                },
+            )],
+            truncated_by: 0,
+        });
+    }
     if obj.contains_key("launched") {
         let mut lines = vec![SharedString::from(
             if obj.get("launched").and_then(serde_json::Value::as_bool) == Some(true) {

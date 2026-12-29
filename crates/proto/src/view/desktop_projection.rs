@@ -34,6 +34,9 @@ fn action(item: &Value) -> Value {
 
 pub fn desktop_safe_input(input: &Value) -> Value {
     let mut out = json!({});
+    if input["target"] == "isolated_browser" || input["browserUrl"].is_string() {
+        out["target"] = json!("isolated_browser");
+    }
     for key in [
         "windowId",
         "displayId",
@@ -57,7 +60,18 @@ pub fn desktop_safe_input(input: &Value) -> Value {
         out["focusMode"] = input["focusMode"].clone();
     }
     if let Some(raw) = input.get("action") {
-        out["action"] = if matches!(raw.as_str(), Some("open_app" | "open" | "focus" | "list")) {
+        out["action"] = if matches!(
+            raw.as_str(),
+            Some(
+                "open_app"
+                    | "open"
+                    | "focus"
+                    | "list"
+                    | "open_browser"
+                    | "observe_browser"
+                    | "close_browser"
+            )
+        ) {
             raw.clone()
         } else {
             action(raw)
@@ -76,7 +90,7 @@ fn target(v: &Value) -> Value {
 fn project_route(source: &Value, out: &mut Value) {
     if matches!(
         source["deliveryRoute"].as_str(),
-        Some("background_ax" | "background_pid" | "foreground" | "mixed")
+        Some("background_ax" | "background_pid" | "foreground" | "mixed" | "isolated_chrome")
     ) {
         out["deliveryRoute"] = source["deliveryRoute"].clone();
     }
@@ -87,7 +101,7 @@ pub fn desktop_safe_output(v: &Value) -> Value {
     project_route(v, &mut out);
     if matches!(
         v["status"].as_str(),
-        Some("dispatched_unverified" | "waited")
+        Some("dispatched_unverified" | "waited" | "observed")
     ) {
         out["status"] = v["status"].clone();
     }
@@ -117,6 +131,7 @@ pub fn desktop_safe_output(v: &Value) -> Value {
         "requestedActivation",
         "effectVerified",
         "goalVerified",
+        "closed",
     ] {
         if let Some(b) = v[k].as_bool() {
             out[k] = json!(b);
@@ -179,6 +194,7 @@ pub fn desktop_safe_progress(line: &str) -> Option<&str> {
     let valid = matches!(
         label,
         "Listing windows"
+            | "Isolated Chrome"
             | "Opening application"
             | "Focusing window"
             | "desktop_act"
@@ -199,6 +215,18 @@ pub fn desktop_safe_progress(line: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn desktop_browser_only_projects_route_and_operation() {
+        let open = json!({"action":"open_browser","url":"https://private/path"});
+        assert_eq!(desktop_safe_input(&open), json!({"action":"open_browser"}));
+        let page = json!({"deliveryRoute":"isolated_chrome","status":"observed","url":"private",
+            "outline":[{"name":"private"}],"focusedRole":"private","generation":999});
+        assert_eq!(
+            desktop_safe_output(&page),
+            json!({"deliveryRoute":"isolated_chrome","status":"observed"})
+        );
+        assert!(desktop_safe_progress("Step 1/25 · Isolated Chrome").is_some());
+    }
     #[test]
     fn desktop_route_is_allowlisted_without_receipt_or_error_text() {
         let value = json!({"status":"dispatched_unverified","effectVerified":false,

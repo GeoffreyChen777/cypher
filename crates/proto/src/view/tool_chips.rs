@@ -378,6 +378,7 @@ impl DesktopToolKind {
                 .is_some_and(|a| {
                     a.eq_ignore_ascii_case("focus")
                         || a.eq_ignore_ascii_case("open_app")
+                        || matches!(a, "open_browser" | "close_browser")
                         || a.eq_ignore_ascii_case("open")
                 }),
             Self::InspectUi | Self::Screenshot => false,
@@ -430,6 +431,9 @@ fn desktop_chip_detail(kind: DesktopToolKind, input: Option<&serde_json::Value>)
                 (Some(act), _) if act.eq_ignore_ascii_case("focus") => "focus".to_string(),
                 (Some(act), _) if act.eq_ignore_ascii_case("list") => "list".to_string(),
                 (Some("open_app" | "open"), _) => "open_app".into(),
+                (Some("open_browser"), _) => "Open isolated Chrome".into(),
+                (Some("observe_browser"), _) => "Observe isolated Chrome".into(),
+                (Some("close_browser"), _) => "Close isolated Chrome".into(),
                 (Some(_), _) => "windows".into(),
                 (None, Some(id)) => format!("window #{id}"),
                 (None, None) => String::new(),
