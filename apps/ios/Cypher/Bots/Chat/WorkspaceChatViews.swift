@@ -108,9 +108,37 @@ struct WorkspaceStatusAccessory: View {
     }
 }
 
-/// Shortcuts over the composer: each chip sends its request as if typed
-/// (the draft stays); one with a blank asks for its text first, which may be
-/// left empty. Long press moves or deletes it. Only the agent makes shortcuts.
+/// One confirmation for the chat strip, sidebar and workspace overview.
+/// Capture the request the owner saw, including any optional blanks.
+struct ShortcutSendConfirmation: ViewModifier {
+    @Binding var pending: BotShortcut?
+    let send: (BotShortcut, String) -> Void
+    @State private var input = ""
+
+    func body(content: Content) -> some View {
+        content
+            .alert(
+                pending.map { "Send “\($0.label)”?" } ?? "Send shortcut?",
+                isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+                presenting: pending
+            ) { shortcut in
+                if shortcut.wantsInput {
+                    TextField(shortcut.request(with: "").isEmpty ? "Text" : "Optional text", text: $input)
+                }
+                Button("Cancel", role: .cancel) {}
+                Button("Send") { send(shortcut, shortcut.request(with: input)) }
+                    .disabled(shortcut.request(with: input).isEmpty)
+            } message: { shortcut in
+                Text(verbatim: shortcut.request)
+            }
+            .onChange(of: pending?.id) {
+                if pending == nil { input = "" }
+            }
+    }
+}
+
+/// Shortcuts over the composer: tap to review and confirm (the draft stays).
+/// Long press moves or deletes a shortcut. Only the agent makes shortcuts.
 struct ShortcutBar: View {
     let shortcuts: [BotShortcut]
     /// Sends a request; false when it couldn't be queued.
@@ -119,7 +147,6 @@ struct ShortcutBar: View {
     let delete: (BotShortcut) -> Void
 
     @State private var asking: BotShortcut?
-    @State private var input = ""
     /// The chip whose request just went out: its check, briefly.
     @State private var sent: String?
     @State private var failure: String?
@@ -151,20 +178,7 @@ struct ShortcutBar: View {
                     .onTapGesture { self.failure = nil }
             }
         }
-        .alert(
-            asking?.label ?? "Shortcut",
-            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
-            presenting: asking
-        ) { shortcut in
-            TextField("Optional text", text: $input)
-            Button("Cancel", role: .cancel) {}
-            // The text is optional: left empty, the blank drops out. Only a
-            // request that is nothing but its blank needs some.
-            Button("Send") { fire(shortcut, input: input) }
-                .disabled(shortcut.request(with: input).isEmpty)
-        } message: { shortcut in
-            Text(clip(shortcut.request, max: 160))
-        }
+        .modifier(ShortcutSendConfirmation(pending: $asking, send: fire))
         .accessibilityIdentifier("workspace-shortcuts")
     }
 
@@ -172,12 +186,7 @@ struct ShortcutBar: View {
         let ids = shortcuts.map(\.id)
         let done = sent == shortcut.id
         return Button {
-            if shortcut.wantsInput {
-                input = ""
-                asking = shortcut
-            } else {
-                fire(shortcut, input: "")
-            }
+            asking = shortcut
         } label: {
             Label {
                 Text(shortcut.label).lineLimit(1)
@@ -199,12 +208,11 @@ struct ShortcutBar: View {
             Divider()
             Button("Delete", systemImage: "trash", role: .destructive) { delete(shortcut) }
         }
-        .accessibilityHint(shortcut.wantsInput ? "Asks for optional text, then sends" : "Sends this request")
+        .accessibilityHint("Shows the request for confirmation before sending")
         .accessibilityIdentifier("shortcut-\(shortcut.id)")
     }
 
-    private func fire(_ shortcut: BotShortcut, input: String) {
-        let request = shortcut.wantsInput ? shortcut.request(with: input) : shortcut.request
+    private func fire(_ shortcut: BotShortcut, request: String) {
         guard send(request) else {
             failure = "Couldn't send \(shortcut.label). Please retry."
             return

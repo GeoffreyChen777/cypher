@@ -33,7 +33,6 @@ struct BotOverviewPage: View {
     @State private var selectedTab: WorkspaceBoardTab = .topics
     @State private var actions = BotActionRunner()
     @State private var askingShortcut: BotShortcut?
-    @State private var shortcutInput = ""
     @State private var confirmNewTopic = false
 
     /// Routines it lists before "All routines".
@@ -91,23 +90,11 @@ struct BotOverviewPage: View {
         .toolbar {
             ToolbarItem(placement: .principal) { Text("") }
         }
-        .alert(
-            askingShortcut?.label ?? "Shortcut",
-            isPresented: Binding(get: { askingShortcut != nil }, set: { if !$0 { askingShortcut = nil } }),
-            presenting: askingShortcut
-        ) { shortcut in
-            TextField("Optional text", text: $shortcutInput)
-            Button("Cancel", role: .cancel) {}
-            Button("Send") {
-                let text = shortcut.request(with: shortcutInput)
-                if model.sendWorkspaceShortcutRequest(text, bot: bot) {
-                    dismiss()
-                }
+        .modifier(
+            ShortcutSendConfirmation(pending: $askingShortcut) { _, request in
+                if model.sendWorkspaceShortcutRequest(request, bot: bot) { dismiss() }
             }
-            .disabled(shortcut.request(with: shortcutInput).isEmpty)
-        } message: { shortcut in
-            Text(clip(shortcut.request, max: 160))
-        }
+        )
         .confirmationDialog(
             "Start a new topic?",
             isPresented: $confirmNewTopic,
@@ -578,12 +565,7 @@ struct BotOverviewPage: View {
                 WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                     ForEach(shortcuts) { shortcut in
                         Button {
-                            if shortcut.wantsInput {
-                                shortcutInput = ""
-                                askingShortcut = shortcut
-                            } else if model.sendWorkspaceShortcutRequest(shortcut.request, bot: bot) {
-                                dismiss()
-                            }
+                            askingShortcut = shortcut
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: BotStyle.shortcutSymbol(shortcut.icon))
@@ -598,6 +580,7 @@ struct BotOverviewPage: View {
                             .background(Theme.groupedInset, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint("Shows the request for confirmation before sending")
                         .accessibilityIdentifier("board-shortcut-\(shortcut.id)")
                     }
                 }

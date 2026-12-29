@@ -1608,7 +1608,6 @@ private struct SidebarShortcutsFooter: View {
     let delete: (BotShortcut) -> Void
 
     @State private var asking: BotShortcut?
-    @State private var input = ""
     @State private var sent: String?
     @State private var failure: String?
 
@@ -1637,18 +1636,7 @@ private struct SidebarShortcutsFooter: View {
         .padding(.top, 8)
         .padding(.bottom, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .alert(
-            asking?.label ?? "Shortcut",
-            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
-            presenting: asking
-        ) { shortcut in
-            TextField("Optional text", text: $input)
-            Button("Cancel", role: .cancel) {}
-            Button("Send") { fire(shortcut, input: input) }
-                .disabled(shortcut.request(with: input).isEmpty)
-        } message: { shortcut in
-            Text(clip(shortcut.request, max: 160))
-        }
+        .modifier(ShortcutSendConfirmation(pending: $asking, send: fire))
         .accessibilityIdentifier("workspace-shortcuts")
     }
 
@@ -1657,12 +1645,7 @@ private struct SidebarShortcutsFooter: View {
         let done = sent == shortcut.id
 
         return Button {
-            if shortcut.wantsInput {
-                input = ""
-                asking = shortcut
-            } else {
-                fire(shortcut, input: "")
-            }
+            asking = shortcut
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: done ? "checkmark" : BotStyle.shortcutSymbol(shortcut.icon))
@@ -1692,12 +1675,11 @@ private struct SidebarShortcutsFooter: View {
             Divider()
             Button("Delete", systemImage: "trash", role: .destructive) { delete(shortcut) }
         }
-        .accessibilityHint(shortcut.wantsInput ? "Asks for optional text, then sends" : "Sends this request")
+        .accessibilityHint("Shows the request for confirmation before sending")
         .accessibilityIdentifier("shortcut-\(shortcut.id)")
     }
 
-    private func fire(_ shortcut: BotShortcut, input: String) {
-        let request = shortcut.wantsInput ? shortcut.request(with: input) : shortcut.request
+    private func fire(_ shortcut: BotShortcut, request: String) {
         guard send(request) else {
             failure = "Couldn't send \(shortcut.label). Please retry."
             return
