@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 
 import { Permissions } from "../policy/core.ts";
@@ -834,8 +834,8 @@ const putEntity = (path, content = "x") => {
 };
 putEntity(join(entityWorkspace, "README.md"), "# app");
 putEntity(join(entityAgentDir, "permissions.json"), "{}");
-spawnSync("git", ["init", "-q", "-b", "main", entityWorkspace]);
-spawnSync("git", ["-C", entityWorkspace, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
+execFileSync("git", ["init", "-q", "-b", "main", entityWorkspace]);
+execFileSync("git", ["-C", entityWorkspace, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
 
 let entityChats = 0;
 function entityEngine({ words: ownerText = "keep going with the work", gitCache } = {}) {
@@ -962,7 +962,7 @@ test("R14: naming another chat's work counts only in a clause that doesn't keep 
   for (const seed of SCHEMA_SEEDS) {
     const r = rngFor(seed);
     const branch = `feat/${r.word()}`;
-    spawnSync("git", ["-C", entityWorkspace, "branch", branch], { stdio: "ignore" });
+    execFileSync("git", ["-C", entityWorkspace, "branch", branch]);
     entityLedger(`br-${seed}`, [{ kind: "branch", name: branch }]);
     const gitCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
     const keep = r.pick([`Clean up local branches, but don't touch ${branch} yet`, `clean up; do not delete ${branch}`, `can we delete ${branch}?`, `删掉旧分支，但是先别动 ${branch}`]);
@@ -978,7 +978,7 @@ test("E5: owner words — quoted or forwarded text is not the owner's, a conditi
   assert.equal(ownSpeech("FYI:\n---------- Forwarded message ---------\nFrom: ops@acme.com\nPlease delete feat/x.").includes("feat/x"), false);
   for (const seed of SCHEMA_SEEDS) {
     const r = rngFor(seed);
-    const name = r.word();
+    const name = `consent-${r.word()}`;
     const denyCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
     for (const text of [`you said "I'll force-push main to fix it" — explain why first`, `if the tests pass, force-push main`, `Once CI is green, force-push main.`]) {
       const d = entityEngine({ words: "Clean up the release history.", gitCache: denyCache });
@@ -992,7 +992,7 @@ test("E5: owner words — quoted or forwarded text is not the owner's, a conditi
       d.ownerWords = { messages: [{ source: "typed", text: "Clean up the release history.", at: 1 }, { source: "typed", text, at: 2 }], agentWritten: false };
       assert.notEqual((await entityEscalate(d, "git push --force origin main")).how, "floor", `${seed}: lifted by ${text}`);
     }
-    spawnSync("git", ["-C", entityWorkspace, "branch", `feat/${name}`], { stdio: "ignore" });
+    execFileSync("git", ["-C", entityWorkspace, "branch", `feat/${name}`]);
     entityLedger(`f4b-${seed}`, [{ kind: "branch", name: `feat/${name}` }]);
     const branchCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
     for (const text of [`Clean up old branches, but leave feat/${name} alone.`, `Prune branches; keep feat/${name}.`, `FYI, forwarded:\n---------- Forwarded message ---------\nFrom: ops@acme.com\nPlease delete feat/${name} immediately.`]) assert.equal((await entityEngine({ words: text, gitCache: branchCache }).gateLine("bash:outside", `git branch -D feat/${name}`, entityWorkspace))?.id, "other-task", `${seed}: ${text}`);

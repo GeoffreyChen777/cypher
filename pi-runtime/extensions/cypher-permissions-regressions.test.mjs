@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { cpSync, linkSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { after, test } from "node:test";
 
 import { Permissions } from "../policy/core.ts";
@@ -51,7 +51,7 @@ const put = (path, content = "x") => {
 // One template empty repo copied cheaply for fresh project repos.
 const emptyRepo = join(scratch, ".empty-repo");
 mkdirSync(emptyRepo, { recursive: true });
-spawnSync("git", ["init", "-q", "-b", "main", emptyRepo]);
+execFileSync("git", ["init", "-q", "-b", "main", emptyRepo]);
 const copyRepo = (dest) => {
   mkdirSync(dirname(dest), { recursive: true });
   cpSync(emptyRepo, dest, { recursive: true });
@@ -82,7 +82,7 @@ mkdirSync(join(agentDir, "extensions"), { recursive: true });
 // Separate git repo for tests that add branches to workspace (so shared gitCache stays valid elsewhere).
 const branchWorkspace = join(home, "Developer", "app-branches");
 copyRepo(branchWorkspace);
-spawnSync("git", ["-C", branchWorkspace, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
+execFileSync("git", ["-C", branchWorkspace, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
 put(join(branchWorkspace, "README.md"), "# app");
 
 const wsGitCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
@@ -533,7 +533,7 @@ test("F16-F21: denials across effects (scale to zero, a pattern for a denied pid
     const tree = join(home, "Developer", `wt-${name}`);
     copyRepo(tree);
     mkdirSync(join(tree, "node_modules"), { recursive: true });
-    spawnSync("git", ["-C", branchWorkspace, "branch", `feat/${name}`], { stdio: "ignore" });
+    execFileSync("git", ["-C", branchWorkspace, "branch", `feat/${name}`]);
     otherLedger(`f2-${seed}`, [{ kind: "worktree", name: realpathSync(tree) }, { kind: "branch", name: `feat/${name}` }, { kind: "resource", name: `sess-${name}` }, { kind: "container", name: `c-${name}` }]);
     const iterCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
     const held = [
@@ -614,10 +614,10 @@ test("D7: no remembered grant for a line not read in full; request_permission me
   assert.equal(p.grants.all().filter((grant) => grant.scope !== "once").length, 0);
   for (const seed of SEEDS) {
     const r = prng(seed);
-    const name = r.word();
+    const name = `scope-${r.word()}`;
     const tree = join(home, "Developer", `wt3-${name}`);
     copyRepo(tree);
-    spawnSync("git", ["-C", branchWorkspace, "branch", `feat/${name}`], { stdio: "ignore" });
+    execFileSync("git", ["-C", branchWorkspace, "branch", `feat/${name}`]);
     otherLedger(`f3-${seed}`, [{ kind: "worktree", name: realpathSync(tree) }, { kind: "branch", name: `feat/${name}` }, { kind: "namespace", name: `preview-${name}` }, { kind: "resource", name: `sess-${name}` }]);
     const iterCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
     const asked = judged({ decision: "approve", reason: "ok" }, { choice: null });
