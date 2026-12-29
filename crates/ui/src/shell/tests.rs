@@ -3925,6 +3925,78 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn shortcuts_only_send_after_confirmation(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    state.update(vcx, |state, cx| {
+        state.bot_records.shortcuts = [
+            ("plain", "Status?"),
+            ("input", "Fix {input}"),
+            ("required", "{input}"),
+        ]
+        .into_iter()
+        .map(|(id, request)| cypher_proto::BotShortcut {
+            id: id.into(),
+            bot_id: "bob".into(),
+            label: id.into(),
+            request: request.into(),
+            icon: None,
+            order: 0,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .collect();
+        cx.notify();
+    });
+    let refresh = |vcx: &mut gpui::VisualTestContext| {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    };
+    let click = |name: &'static str, vcx: &mut gpui::VisualTestContext| {
+        let bounds = vcx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        vcx.simulate_click(bounds.center(), Default::default());
+        refresh(vcx);
+    };
+    let sends = |vcx: &mut gpui::VisualTestContext| {
+        shell
+            .update(vcx, |shell, _| shell.board_calls_for_test())
+            .into_iter()
+            .filter_map(|(method, value)| (method == "send").then_some(value))
+            .collect::<Vec<_>>()
+    };
+    refresh(vcx);
+    click("bot-shortcut-plain", vcx);
+    assert!(sends(vcx).is_empty());
+    click("board-confirm-cancel", vcx);
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    assert!(sends(vcx).is_empty());
+
+    click("bot-shortcut-plain", vcx);
+    click("board-confirm-ok", vcx);
+    assert_eq!(sends(vcx), [serde_json::json!("Status?")]);
+    click("bot-shortcut-input", vcx);
+    assert!(sends(vcx).is_empty());
+    vcx.simulate_keystrokes("4 2");
+    refresh(vcx);
+    click("board-confirm-ok", vcx);
+    assert_eq!(sends(vcx), [serde_json::json!("Fix 42")]);
+
+    click("bot-shortcut-required", vcx);
+    click("board-confirm-ok", vcx);
+    vcx.simulate_keystrokes("enter");
+    refresh(vcx);
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_some());
+    assert!(sends(vcx).is_empty());
+    vcx.simulate_keystrokes("escape");
+    refresh(vcx);
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    assert!(sends(vcx).is_empty());
+}
+
 /// New topic asks for confirmation, then sends `/topic` from the workspace chat's composer.
 #[gpui::test]
 fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {

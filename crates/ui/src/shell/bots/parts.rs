@@ -8,8 +8,8 @@ use super::*;
 use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
 
 /// What the confirm dialog asks before it does it.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Confirm {
+    SendShortcut(shortcuts::ShortcutConfirmation),
     DeleteRoutine {
         id: String,
         name: String,
@@ -428,9 +428,16 @@ impl Shell {
         cx.notify();
     }
 
-    fn run_confirm(&mut self, confirm: Confirm, cx: &mut Context<Self>) {
-        self.board.confirm = None;
+    pub(super) fn run_confirm(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.board.confirm, Some(Confirm::SendShortcut(pending)) if !pending.can_send(cx))
+        {
+            return;
+        }
+        let Some(confirm) = self.board.confirm.take() else {
+            return;
+        };
         match confirm {
+            Confirm::SendShortcut(pending) => self.send_shortcut(pending, cx),
             Confirm::DeleteRoutine { id, .. } => {
                 self.board_mutate(
                     serde_json::json!({ "op": "deleteBotRoutine", "routineId": id }),
@@ -479,8 +486,22 @@ impl Shell {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let confirm = self.board.confirm.clone()?;
-        let (title, body, verb, destructive) = match &confirm {
+        let confirm = self.board.confirm.as_ref()?;
+        let shortcut_title;
+        let mut input = None;
+        let mut enabled = true;
+        let (title, body, verb, destructive) = match confirm {
+            Confirm::SendShortcut(pending) => {
+                shortcut_title = format!("Send “{}”?", pending.shortcut.label);
+                input = pending.input.as_ref();
+                enabled = pending.can_send(cx);
+                (
+                    shortcut_title.as_str(),
+                    pending.shortcut.request.clone(),
+                    "Send",
+                    false,
+                )
+            }
             Confirm::DeleteRoutine { name, .. } => (
                 "Delete routine?",
                 format!(
@@ -540,7 +561,17 @@ impl Shell {
         let card = popover::dialog_card(theme)
             .debug_selector(|| "board-confirm-dialog".into())
             .child(popover::dialog_title(theme, title))
-            .child(div().mt(px(6.0)).child(popover::dialog_body(theme, body)))
+            .child(
+                div()
+                    .id("board-confirm-body")
+                    .mt(px(6.0))
+                    .max_h(viewport.height * 0.4)
+                    .overflow_y_scroll()
+                    .child(popover::dialog_body(theme, body)),
+            )
+            .when_some(input, |card, field| {
+                card.child(popover::dialog_field(field.clone().into_any_element()).mt(px(12.0)))
+            })
             .child(
                 div()
                     .mt(px(16.0))
@@ -561,9 +592,10 @@ impl Shell {
                         confirm_btn
                             .id("board-confirm-ok")
                             .debug_selector(|| "board-confirm-ok".into())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.run_confirm(confirm.clone(), cx)
-                            })),
+                            .when(!enabled, |btn| btn.opacity(0.4).cursor_default())
+                            .when(enabled, |btn| {
+                                btn.on_click(cx.listener(|this, _, _, cx| this.run_confirm(cx)))
+                            }),
                     ),
             )
             .into_any_element();

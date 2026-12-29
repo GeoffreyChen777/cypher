@@ -6,6 +6,39 @@ import XCTest
 /// turns it into running work (the card's Stop replaces its decision).
 @MainActor
 final class WorkspaceChatUITests: XCTestCase {
+    func testShortcutRequiresConfirmation() {
+        continueAfterFailure = false
+        let app = XCUIApplication.launchDemo(["-route", "bot:bot-atlas"])
+        let status = app.buttons["shortcut-shortcut-status"]
+        XCTAssertTrue(status.waitForHittable(timeout: 10))
+        status.tap()
+        let dialog = app.alerts.firstMatch
+        XCTAssertTrue(dialog.waitForExistence(timeout: 5))
+        let request = "What's running in my projects right now, and what needs me?"
+        XCTAssertTrue(dialog.staticTexts[request].exists)
+        XCTAssertFalse(dialog.textFields.firstMatch.exists)
+        dialog.buttons["Cancel"].tap()
+        XCTAssertTrue(dialog.waitForNonExistence(timeout: 5))
+        let messages = app.textViews.matching(NSPredicate(format: "label == %@", request))
+        XCTAssertEqual(messages.count, 0)
+        status.tap()
+        dialog.buttons["Send"].tap()
+        XCTAssertTrue(messages.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(messages.count, 1)
+
+        let fix = app.buttons["shortcut-shortcut-fix-tests"]
+        fix.tap()
+        let field = dialog.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        field.typeText("Only iOS")
+        dialog.buttons["Send"].tap()
+        XCTAssertTrue(dialog.waitForNonExistence(timeout: 5))
+        let message = app.textViews.matching(
+            NSPredicate(format: "label == %@", "Start a session in cypher to fix the failing tests. Only iOS")
+        ).firstMatch
+        XCTAssertTrue(message.waitForExistence(timeout: 5))
+    }
+
     func testApprovingThePlanCardStartsTheWork() {
         let app = XCUIApplication.launchDemo()
         let row = app.descendants(matching: .any).matching(identifier: "workspace-row-bot-atlas").firstMatch
