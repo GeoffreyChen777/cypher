@@ -464,3 +464,215 @@ async fn real_agent_rpc_principal_app_card_and_native_event_sink() {
     assert_eq!(m.sink.lock().unwrap().events.len(), 2);
     core.desktop.stop_desktop_control(Some(chat));
 }
+
+#[tokio::test]
+async fn zoomed_retina_negative_origin_is_bound_to_the_newest_crop() {
+    let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+    let mut windows = sample_windows();
+    let win = windows
+        .iter_mut()
+        .find(|w| w.window_id == WIN_SAFARI)
+        .unwrap();
+    win.bounds = Rect::new(-1200., -180., 600., 400.);
+    win.display_id = 19;
+    m.set_windows(windows);
+    let old = shot(&d).await;
+    let r = d
+        .execute_tool(
+            "visual",
+            "desktop_screenshot",
+            json!({
+                "windowId":WIN_SAFARI,"maxDimension":300,
+                "region":{"x":-1100.,"y":-120.,"width":200.,"height":120.}
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let crop: Value = serde_json::from_str(&r.text).unwrap();
+    let g = crop["visualGeneration"].as_u64().unwrap();
+    assert_eq!(crop["displayId"], 19);
+    assert_eq!(crop["coordinateSpace"]["imageWidth"], 300);
+    assert!(act(&d, click(old)).await.is_err());
+    assert!(
+        act(
+            &d,
+            json!({"expectedGeneration":g,"action":{"type":"click","x":300,"y":90}})
+        )
+        .await
+        .is_err()
+    );
+    let r = act(
+        &d,
+        json!({"expectedGeneration":g,"action":{"type":"click","x":150,"y":90}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r["deliveryRoute"], "system_input");
+    let sink = m.sink.lock().unwrap();
+    assert_eq!(sink.events.len(), 2);
+    assert!(
+        sink.events
+            .iter()
+            .all(|e| e.point.x == -1000. && e.point.y == -60.)
+    );
+}
+
+#[tokio::test]
+async fn intervening_during_notice_or_after_dispatch_cannot_reacquire() {
+    for when in ["waiting", "after"] {
+        let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+        let g = shot(&d).await;
+        if when == "waiting" {
+            m.sink.lock().unwrap().busy = true;
+            let task = tokio::spawn({
+                let d = d.clone();
+                async move { act(&d, click(g)).await }
+            });
+            wait_for(|| m.sink.lock().unwrap().warnings == 1, "visible warning").await;
+            let mut windows = sample_windows();
+            for w in &mut windows {
+                w.is_focused = w.window_id == WIN_NOTES;
+            }
+            m.set_windows(windows);
+            m.sink.lock().unwrap().busy = false;
+            assert!(task.await.unwrap().is_err());
+        } else {
+            act(&d, click(g)).await.unwrap();
+            m.sink.lock().unwrap().activity += 1;
+        }
+        let count = m.sink.lock().unwrap().events.len();
+        assert_eq!(count, if when == "waiting" { 0 } else { 2 });
+        let g = shot(&d).await;
+        assert!(act(&d, click(g)).await.is_err());
+        assert!(
+            d.execute_tool(
+                "visual",
+                "desktop_windows",
+                json!({"action":"focus","windowId":WIN_SAFARI}),
+                None
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(m.sink.lock().unwrap().events.len(), count);
+        assert_eq!(m.sink.lock().unwrap().activations, 0);
+    }
+}
+
+#[tokio::test]
+async fn capabilities_do_not_override_explicit_mode_or_denied_end_point() {
+    for mode in ["background", "foreground"] {
+        let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+        let g = shot(&d).await;
+        let mut args = click(g);
+        args["focusMode"] = mode.into();
+        let r = act(&d, args).await.unwrap();
+        assert_eq!(
+            r["deliveryRoute"],
+            if mode == "background" {
+                "background_pid"
+            } else {
+                "foreground"
+            }
+        );
+        assert_eq!(m.sink.lock().unwrap().warnings, 0);
+    }
+    let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+    let mut windows = sample_windows();
+    let mut popup = windows
+        .iter()
+        .find(|w| w.window_id == WIN_SAFARI)
+        .unwrap()
+        .clone();
+    popup.window_id += 777;
+    popup.bounds = Rect::new(230., 450., 100., 100.);
+    popup.is_focused = false;
+    windows.insert(0, popup);
+    m.set_windows(windows);
+    let g = shot(&d).await;
+    assert!(act(&d, drag(g, 100)).await.is_err());
+    assert!(m.sink.lock().unwrap().events.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_nonactivating_open_restricts_later_input_and_chromium_is_selected_before_post() {
+    let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+    let mut windows = sample_windows();
+    for w in &mut windows {
+        if w.window_id == WIN_SAFARI {
+            w.bundle_id = Some("com.google.Chrome".into());
+        }
+    }
+    m.set_windows(windows);
+    m.sink.lock().unwrap().visual = false;
+    let g = shot(&d).await;
+    assert_eq!(
+        act(&d, click(g)).await.unwrap()["deliveryRoute"],
+        "system_input"
+    );
+    assert!(m.recorded_actions().is_empty());
+    let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+    let open = d
+        .execute_tool(
+            "visual",
+            "desktop_windows",
+            json!({
+                "action":"open_app","appName":"Notes","activate":false,"observe":true
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!open.text.contains("visualGeneration"));
+    let _ = act(&d, click(1)).await;
+    assert_eq!(m.sink.lock().unwrap().warnings, 0);
+    assert!(
+        d.execute_tool(
+            "visual",
+            "desktop_windows",
+            json!({"action":"focus","windowId":WIN_NOTES}),
+            None
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn denied_chords_or_mid_text_input_cannot_spill_into_a_second_field() {
+    for spec in [
+        "cmd+v",
+        "cmd+c",
+        "cmd+q",
+        "cmd+space",
+        "ctrl+left",
+        "cmd+shift+3",
+        "escape",
+    ] {
+        let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+        let g = shot(&d).await;
+        assert!(
+            act(
+                &d,
+                json!({"expectedGeneration":g,"action":{"type":"hotkey","spec":spec}})
+            )
+            .await
+            .is_err()
+        );
+        assert!(m.sink.lock().unwrap().events.is_empty());
+    }
+    let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+    let g = shot(&d).await;
+    m.sink.lock().unwrap().intervene_after = Some(1);
+    let action = json!({"type":"type_text","text":"not-for-diagnostics, and another chunk"});
+    let err = act(&d, json!({"expectedGeneration":g,"action":action}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("interrupted") && !err.contains("diagnostics"));
+    let s = m.sink.lock().unwrap();
+    assert_eq!(s.events.len(), 2);
+    assert_eq!(s.events[1].kind, "keyUp");
+    assert!(s.events[1].cleanup);
+    assert_eq!(s.events[1].flags, 0);
+}

@@ -1,10 +1,7 @@
 //! Opt-in engine → native backend → disposable inactive WKWebView. No model,
 //! global window list, HUD, screenshots, system settings or foreground paths.
 use cypher_desktop_control::*;
-use cypher_engine::{
-    DesktopController, DesktopHostConfig,
-    computer_use::{COMPUTER_USE_APPROVE_OPTION, COMPUTER_USE_DENY_OPTION},
-};
+use cypher_engine::{DesktopController, DesktopHostConfig, computer_use::COMPUTER_USE_DENY_OPTION};
 use cypher_proto::{ComputerUseSettings, UserInputAnswer};
 use serde_json::{Value, json};
 use std::{
@@ -117,6 +114,10 @@ impl Restricted {
 }
 
 impl DesktopBackend for Restricted {
+    fn await_window_content(&self, budget_ms: u64) {
+        assert!(self.window().is_ok());
+        self.native.await_window_content(budget_ms);
+    }
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
         self.native.tcc_status()
     }
@@ -322,7 +323,7 @@ async fn isolated_engine_search() {
                     t.mark.as_deref()==Some(format!("pid:{}",allowed.app.pid).as_str()))
                 });
         let option = if allow {
-            COMPUTER_USE_APPROVE_OPTION
+            cypher_proto::CU_BACKGROUND_OPTION
         } else {
             COMPUTER_USE_DENY_OPTION
         };
@@ -364,6 +365,34 @@ async fn isolated_engine_search() {
         .list_windows(&AccessPolicy::with_exclude_pid(std::process::id()))
         .unwrap()
         .remove(0);
+    // Classification only: neither the wrapper nor this call can dispatch
+    // system input. Use the same AppKit and WKWebView points as SearchProbe.
+    let policy = AccessPolicy::with_exclude_pid(std::process::id());
+    let plan = |x: f64, y: f64| {
+        b.native
+            .needs_system_input(
+                &w,
+                &DesktopAction::Click {
+                    x: w.bounds.x + x,
+                    y: w.bounds.y + w.bounds.height - y,
+                    button: MouseButton::Left,
+                    clicks: 1,
+                },
+                &policy,
+                &CancellationToken::new(),
+            )
+            .unwrap()
+    };
+    assert!(b.native.process_epoch(w.pid).is_some());
+    assert!(
+        !plan(80., 291.),
+        "native editor should retain targeted delivery"
+    );
+    assert!(
+        plan(295., 245.),
+        "raw web mouse needs system state before first post"
+    );
+    println!("capability: native editor=targeted, WKWebView button=system; no probe clicks");
     act(
         &d,
         json!({"type":"click","x":w.bounds.x+80.0,"y":w.bounds.y+w.bounds.height-291.0}),

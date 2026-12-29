@@ -5645,13 +5645,28 @@ async fn per_session_computer_use_config_modes_and_parked_run_retirement() {
 
 #[tokio::test]
 async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_screenshot() {
+    exercise_cross_harness(false, false).await;
+}
+
+#[tokio::test]
+async fn desktop_run_visual_uses_actor_grant_and_parent_approval_without_claiming_effect() {
+    exercise_cross_harness(true, false).await;
+}
+
+#[tokio::test]
+async fn desktop_run_background_only_restricts_even_an_enhanced_actor() {
+    exercise_cross_harness(true, true).await;
+}
+
+async fn exercise_cross_harness(visual: bool, background_only: bool) {
     use cypher_harness::{
         DEFAULT_DESKTOP_IMAGE_WINDOW, DesktopControlMode, RunHostContext, RunProfile,
     };
 
     let dir = tempfile::tempdir().unwrap();
     let mock = build_mock_backend();
-    let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
+    mock.sink.lock().unwrap().visual = visual;
+    let desktop_slot: Arc<Mutex<Option<Arc<RpcClient>>>> = Arc::new(Mutex::new(None));
     let sub_captured: Arc<Mutex<Option<(RunRequest, RunHostContext)>>> = Arc::new(Mutex::new(None));
 
     // Parent coding chat runs on HarnessId::Antigravity.
@@ -5674,6 +5689,7 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
     let sub_harness = TestHarness::new(HarnessId::Pi, "FakeFastPi", move |req, controls| {
         *sub_cap.lock().unwrap() = Some((req.clone(), controls.host.clone()));
         let desktop = sub_desktop.lock().unwrap().clone().expect("desktop ready");
+        let grant = controls.host.desktop_grant.as_ref().unwrap().expose_to_driver().to_owned();
         let parent_chat = controls.host.chat_id.clone().expect("parent chat_id");
         let (tx, rx) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -5685,53 +5701,58 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
                 "sub-msg-1",
             ));
             // Step 1: list windows (no approval needed).
-            let list = desktop
-                .execute_tool(
-                    &parent_chat,
-                    "desktop_windows",
-                    json!({}),
-                    Some("sub-c1".into()),
+            let call = |tool: &str, args: Value| {
+                desktop.call_as::<DesktopToolReply>(
+                    methods::DESKTOP_TOOL,
+                    json!({"chatId":parent_chat,"tool":tool,"args":args,
+                        "desktopGrant":grant,"toolCallId":format!("sub-{tool}")}),
                 )
+            };
+            let list = call("desktop_windows", json!({}))
                 .await
                 .expect("list");
             assert!(!list.is_error, "{list:?}");
 
             // Step 2: screenshot Safari (triggers per-session Safari approval on PARENT chat!).
-            let shot = desktop
-                .execute_tool(
-                    &parent_chat,
-                    "desktop_screenshot",
-                    json!({ "windowId": WIN_SAFARI }),
-                    Some("sub-c2".into()),
-                )
+            let shot = call("desktop_screenshot", json!({ "windowId": WIN_SAFARI }))
                 .await
                 .expect("shot");
             assert!(!shot.is_error, "{shot:?}");
 
             // Step 3: click + type_text in Safari (reuses shared Safari approval, produces post-action screenshot).
-            let act = desktop
-                .execute_tool(
-                    &parent_chat,
-                    "desktop_act",
-                    json!({
-                        "settleMs": 0,
-                        "actions": [
-                            { "type": "click", "x": 40, "y": 40 },
-                            { "type": "type_text", "text": "top-secret-password" }
-                        ]
-                    }),
-                    Some("sub-c3".into()),
-                )
+            let args = if visual {
+                let shot: Value = serde_json::from_str(&shot.text).unwrap();
+                json!({"expectedGeneration":shot["visualGeneration"],"action":{"type":"click","x":100,"y":100}})
+            } else {
+                json!({
+                    "settleMs": 0,
+                    "actions": [
+                        { "type": "click", "x": 40, "y": 40 },
+                        { "type": "type_text", "text": "top-secret-password" }
+                    ]
+                })
+            };
+            let act = call("desktop_act", args)
                 .await
                 .expect("act");
             assert!(!act.is_error, "{act:?}");
+            if visual {
+                let body: Value = serde_json::from_str(&act.text).unwrap();
+                assert_eq!(body["deliveryRoute"], if background_only {"background_pid"} else {"system_input"});
+                assert_eq!(body["effectVerified"], false);
+            }
 
+            let summary = if visual {
+                "Dispatch only; result unknown."
+            } else {
+                "Clicked Safari and typed input."
+            };
             let _ = tx.send(AgentEvent::TextDelta {
-                text: "Clicked Safari and typed input.".into(),
+                text: summary.into(),
             });
             let _ = tx.send(done_with(
                 DoneStatus::Completed,
-                Some("Clicked Safari and typed input."),
+                Some(summary),
             ));
         });
         Ok(support::channel_stream(rx))
@@ -5753,7 +5774,7 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         )
         .unwrap(),
     );
-    *desktop_slot.lock().unwrap() = Some(core.desktop.clone());
+    *desktop_slot.lock().unwrap() = Some(Arc::new(memory_client(core.agent_rpc_service())));
 
     let client = memory_client(core.rpc_service());
     let agent = memory_client(core.agent_rpc_service());
@@ -5765,7 +5786,13 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         .await
         .unwrap();
 
-    let parent_chat_id = "chat-parent-agy";
+    let parent_chat_id = if background_only {
+        "chat-parent-restricted"
+    } else if visual {
+        "chat-parent-visual"
+    } else {
+        "chat-parent-agy"
+    };
     core.workspace
         .create_chat(
             parent_chat_id,
@@ -5854,7 +5881,11 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
             &core_for_approver,
             parent_chat_id,
             &mut parent_events,
-            COMPUTER_USE_APPROVE_OPTION,
+            if visual {
+                cypher_proto::CU_SYSTEM_ACK
+            } else {
+                COMPUTER_USE_APPROVE_OPTION
+            },
         )
         .await;
         approvals_seen_task.lock().unwrap().push(q.question);
@@ -5873,6 +5904,7 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         json!({
             "goal": "Click Submit in Safari and report result",
             "app": "Safari",
+            "backgroundOnly": background_only,
             "maxSteps": 10
         }),
     )
@@ -5900,16 +5932,31 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
             .any(|(_, out)| out == "Step 1/10 · Listing windows"),
         "expected step 1 live progress: {live_progress:?}"
     );
+    let step = if visual {
+        "desktop_act(click)"
+    } else {
+        "desktop_act(click, type_text)"
+    };
     assert!(
         live_progress
             .iter()
-            .any(|(_, out)| out == "Step 3/10 · desktop_act(click, type_text)"),
+            .any(|(_, out)| *out == format!("Step 3/10 · {step}")),
         "expected step 3 live progress: {live_progress:?}"
     );
 
     assert!(!reply.is_error, "desktop_run succeeded: {reply:?}");
     let body: Value = serde_json::from_str(&reply.text).expect("structured JSON reply");
-    assert_eq!(body["summary"], "Clicked Safari and typed input.");
+    if visual {
+        assert_eq!(body["summary"], "Dispatch only; result unknown.");
+        assert_eq!(body["goalVerified"], false);
+        assert_eq!(
+            mock.sink.lock().unwrap().events.len(),
+            if background_only { 0 } else { 2 }
+        );
+        assert_eq!(mock.recorded_actions().len(), usize::from(background_only));
+    } else {
+        assert_eq!(body["summary"], "Clicked Safari and typed input.");
+    }
     assert!(body.get("goal").is_none());
     assert_eq!(body["completed"], true);
     assert_eq!(body["app"], "Safari");
@@ -5929,7 +5976,7 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         vec![
             "desktop_windows(list)".to_string(),
             format!("desktop_screenshot(window #{WIN_SAFARI})"),
-            "desktop_act(click, type_text)".to_string(),
+            step.to_string(),
         ]
     );
     assert!(!reply.text.contains("top-secret-password"));
