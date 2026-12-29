@@ -5895,6 +5895,16 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
 
 #[tokio::test]
 async fn desktop_run_enforces_max_steps_cap_cleanly() {
+    exercise_run_cap(None).await;
+}
+
+#[tokio::test]
+async fn desktop_run_refusals_override_completed_even_with_observations_between_attempts() {
+    exercise_run_cap(Some(1)).await;
+    exercise_run_cap(Some(5)).await;
+}
+
+async fn exercise_run_cap(rejections: Option<usize>) {
     let dir = tempfile::tempdir().unwrap();
     let mock = build_mock_backend();
     let desktop_slot: Arc<Mutex<Option<DesktopController>>> = Arc::new(Mutex::new(None));
@@ -5927,15 +5937,19 @@ async fn desktop_run_enforces_max_steps_cap_cleanly() {
                 "sub-cap",
                 "sub-cap-msg",
             ));
-            // Attempt 4 calls against maxSteps=2: calls 1 & 2 succeed; 3 & 4 fail with step limit.
-            for idx in 1..=4 {
-                let res = desktop
-                    .execute_tool(
-                        &parent_chat,
-                        "desktop_windows",
-                        json!({}),
-                        Some(format!("c{idx}")),
+            // Either overflow maxSteps with successful reads or interleave
+            // refused submissions and successful reads, then claim completion.
+            for idx in 1..=rejections.map_or(4, |n| 2 * n) {
+                let (tool, args) = if rejections.is_some() && idx % 2 == 0 {
+                    (
+                        "desktop_act",
+                        json!({"action":{"type":"type_text","text":"PRIVATE_PROBE"}}),
                     )
+                } else {
+                    ("desktop_windows", json!({}))
+                };
+                let res = desktop
+                    .execute_tool(&parent_chat, tool, args, Some(format!("c{idx}")))
                     .await;
                 if let Err(err) = res {
                     errs.lock().unwrap().push(err.to_string());
@@ -5977,7 +5991,12 @@ async fn desktop_run_enforces_max_steps_cap_cleanly() {
         .await
         .unwrap();
 
-    let chat_id = "chat-max-steps";
+    // Test harness grants are indexed by chat across parallel tests.
+    let chat_id = match rejections {
+        None => "chat-max-steps",
+        Some(1) => "chat-single-refusal",
+        Some(_) => "chat-repeated-refusal",
+    };
     core.workspace
         .create_chat(
             chat_id,
@@ -6004,7 +6023,7 @@ async fn desktop_run_enforces_max_steps_cap_cleanly() {
         &agent,
         chat_id,
         "desktop_run",
-        json!({ "goal": "Inspect windows repeatedly", "maxSteps": 2 }),
+        json!({ "goal": "Inspect windows repeatedly", "maxSteps": if rejections.is_some() {20} else {2} }),
     )
     .await
     .unwrap();
@@ -6012,16 +6031,28 @@ async fn desktop_run_enforces_max_steps_cap_cleanly() {
         reply.is_error,
         "hitting maxSteps cannot be a clean completion: {reply:?}"
     );
-    let body: Value = serde_json::from_str(&reply.text).unwrap();
-    assert_eq!(body["steps"], 2);
-    assert_eq!(body["maxSteps"], 2);
-    assert_eq!(body["limitReached"], true);
+    let body: Value =
+        serde_json::from_str(&reply.text).unwrap_or_else(|e| panic!("{e}: {reply:?}"));
     assert_eq!(body["aborted"], false);
+    assert_eq!(body["completed"], false);
+    assert_eq!(body["goalVerified"], false);
     let recorded_errs = step_errors.lock().unwrap().clone();
-    assert!(
-        !recorded_errs.is_empty() && recorded_errs[0].contains("step limit (2) reached"),
-        "expected step limit refusal, got {recorded_errs:?}"
-    );
+    if let Some(attempts) = rejections {
+        assert_eq!(body["steps"], 2 * attempts.min(3));
+        assert_eq!(body["limitReached"], false);
+        assert_eq!(body["refusal"]["code"], "window.unbound");
+        assert_eq!(body["refusal"]["count"], attempts.min(3));
+        assert_eq!(body["refusal"]["repeated"], attempts >= 3);
+        assert!(!reply.text.contains("PRIVATE_PROBE"));
+    } else {
+        assert_eq!(body["steps"], 2);
+        assert_eq!(body["maxSteps"], 2);
+        assert_eq!(body["limitReached"], true);
+        assert!(
+            !recorded_errs.is_empty() && recorded_errs[0].contains("step limit (2) reached"),
+            "expected step limit refusal, got {recorded_errs:?}"
+        );
+    }
 
     parent_tx
         .send(done_with(DoneStatus::Completed, None))

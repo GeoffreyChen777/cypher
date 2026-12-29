@@ -1100,11 +1100,19 @@ impl DesktopController {
                 "Desktop interaction blocked in read-only mode.".into(),
             ));
         }
-        if tool == "desktop_act" {
+        let track_action = if tool == "desktop_act" {
             let parsed = parse_act_args(args.clone())
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
             validate_batch(&parsed.actions).map_err(failed)?;
-        }
+            parsed.actions.iter().any(|action| {
+                !matches!(
+                    action,
+                    DesktopAction::Wait { .. } | DesktopAction::MoveMouse { .. }
+                )
+            })
+        } else {
+            false
+        };
         // Serialize only primitives: delegated runs call these re-entrantly.
         let guard = self.acquire_guard(chat_id)?;
         let serial = lock(&self.inner.lock_state)
@@ -1117,6 +1125,18 @@ impl DesktopController {
         guard.ensure_not_cancelled()?;
         let mut pending = PendingCall(Some(&guard));
         self.bind_principal(&guard, tool, grant)?;
+        // Keep the exact tracker across the await: a late result cannot affect
+        // a newer run on this chat. Inspections and waits are not progress.
+        let tracker = track_action
+            .then(|| lock(&self.inner.active_subruns).get(chat_id).cloned())
+            .flatten();
+        let window = tracker.as_ref().and_then(|_| {
+            lock(&self.inner.lock_state)
+                .as_ref()?
+                .bound
+                .as_ref()
+                .map(|w| (w.pid, w.window_id))
+        });
         let result = async {
         // If this call originates from an active `desktop_run` sub-runner, enforce its
         // step cap (`maxSteps`) and append a privacy-safe action summary.
@@ -1194,6 +1214,9 @@ impl DesktopController {
         pending.0 = None;
         if result.is_ok() {
             guard.ensure_not_cancelled()?;
+        }
+        if let Some(tracker) = tracker {
+            lock(&tracker).record_action(window, &result);
         }
         result
     }
@@ -2470,6 +2493,7 @@ impl DesktopController {
                     );
                     let mut payload = serde_json::json!({
                         "completed": outcome.completed,
+                        "effectVerified": false,
                         "screenshot": shot_meta,
                         "timing": timing,
                     });
@@ -2517,6 +2541,7 @@ impl DesktopController {
         );
         let mut payload = serde_json::json!({
             "completed": outcome.completed,
+            "effectVerified": false,
             "timing": timing,
         });
         if let Some(route) = delivery_route
@@ -3092,6 +3117,11 @@ impl DesktopInner {
         };
         let (step, max_steps, parent_tool_call_id, progress_line) = {
             let mut st = lock(&tracker);
+            if st.force_stop.is_cancelled() {
+                return Err(DesktopToolError::ToolFailed(
+                    "Desktop run stopped; no further actions allowed.".into(),
+                ));
+            }
             if st.steps_executed >= st.max_steps {
                 st.limit_reached = true;
                 st.overflow_attempts = st.overflow_attempts.saturating_add(1);

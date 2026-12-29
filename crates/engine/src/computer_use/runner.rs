@@ -53,6 +53,8 @@ You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `des
 - Do NOT append long `wait` actions. `maxSettleMs` includes trailing waits. Smart Settle is adaptive only with an approved display stream. Fixed delays (background 180ms, cap 300ms; fallback 200ms default) do not prove stability. Mutating batches default to `screenshotAfter: true`; verify the resulting observation, not a marker or absence of `clickWarning`.
 - When calling `desktop_screenshot` for a specific window or region, pass `windowId` whenever known so you do not trigger an extra full-display approval prompt.
 - Batch at most 8 predictable sequential actions, validating results before the next batch.
+- Posted input is not proof of receipt. After a focus change inspect the focused control before typing or submitting; verify the result in the app/page. Embedded controls without refs are observation-only. If first-mouse fails, do not click again: from a verified field, Tab can navigate without activation. Inspect after each change. Never blindly press Return.
+- Do not repeat a refusal. If the goal is unverified, say so and report the last confirmed state, not just tool completion.
 - Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `open_app`/`focus` or `desktop_inspect_ui` are known, prefer `ax_menu` (e.g., `path: [\"Format\", \"Bulleted List\"]`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or use image pixel coordinates from the latest screenshot.
 - Stay strictly within the step budget (`maxSteps`). Never invent observations or actions you did not perform.
 - Never suggest or attempt workarounds via `bash`, `osascript`, AppleScript, or UI scripting — use only the `desktop_*` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly in your summary.
@@ -160,9 +162,83 @@ pub(crate) struct SubRunTracker {
     pub last_screenshot: Option<CapturedScreenshot>,
     pub abort_reason: Option<String>,
     pub force_stop: AsyncCancellationToken,
+    refusal: Option<Refusal>,
+}
+
+// Never persist the raw error, ref, coordinates, value, URL or model arguments.
+#[derive(Clone, Copy)]
+struct Refusal {
+    code: &'static str,
+    window: Option<(u32, u32)>,
+    count: u8,
+}
+
+const REPEATED_REFUSAL_LIMIT: u8 = 3;
+
+fn refusal_code(error: &str) -> &'static str {
+    for code in [
+        "keyboard.identity-unavailable",
+        "keyboard.binding-changed",
+        "keyboard.no-key-window",
+        "keyboard.different-window",
+        "keyboard.receiver-query",
+        "keyboard.no-unique-focus",
+        "keyboard.foreign-receiver",
+        "keyboard.protected-receiver",
+        "keyboard.unverified-control",
+        "keyboard.focus-changed",
+        "pointer.focus-unconfirmed",
+    ] {
+        if error.contains(&format!("[{code}]")) {
+            return code;
+        }
+    }
+    if error.contains("Foreground hit") {
+        "pointer.obscured"
+    } else if error.contains("Foreground target is not focused") {
+        "window.not-focused"
+    } else if error.contains("No verified window binding") {
+        "window.unbound"
+    } else if error.contains("stale UI ref") || error.contains("unknown UI ref") {
+        "ax.invalid-ref"
+    } else if error.contains("denied Computer Use") || error.contains("blocklist") {
+        "access.denied"
+    } else {
+        "action.failed"
+    }
 }
 
 impl SubRunTracker {
+    pub(super) fn record_action(
+        &mut self,
+        window: Option<(u32, u32)>,
+        result: &Result<DesktopToolReply, DesktopToolError>,
+    ) {
+        if self.force_stop.is_cancelled() || self.limit_reached {
+            return;
+        }
+        let code = match result {
+            Ok(reply) if !reply.is_error => {
+                self.refusal = None;
+                return;
+            }
+            Ok(_) => "action.failed",
+            Err(error) => refusal_code(&error.to_string()),
+        };
+        let count = self
+            .refusal
+            .filter(|last| code != "action.failed" && last.code == code && last.window == window)
+            .map_or(1, |last| last.count.saturating_add(1));
+        self.refusal = Some(Refusal {
+            code,
+            window,
+            count,
+        });
+        if count >= REPEATED_REFUSAL_LIMIT {
+            self.force_stop.cancel();
+        }
+    }
+
     pub(crate) fn new(
         max_steps: u32,
         parent_tool_call_id: Option<String>,
@@ -182,6 +258,7 @@ impl SubRunTracker {
             last_screenshot: None,
             abort_reason: None,
             force_stop: AsyncCancellationToken::new(),
+            refusal: None,
         }
     }
 }
@@ -774,6 +851,7 @@ impl DesktopController {
                 && done_status == Some(DoneStatus::Completed)
                 && done_error.is_none()
                 && !lock(&tracker).limit_reached
+                && lock(&tracker).refusal.is_none()
                 && stream_error.is_none()
                 && !sub_interrupt.is_cancelled()
                 && !guard.is_cancelled()
@@ -845,7 +923,7 @@ impl DesktopController {
             }
         }
 
-        let (steps, limit_reached, actions, last_screenshot, tracker_abort_reason) = {
+        let (steps, limit_reached, actions, last_screenshot, tracker_abort_reason, refusal) = {
             let st = lock(&tracker);
             (
                 st.steps_executed,
@@ -853,14 +931,18 @@ impl DesktopController {
                 st.actions.clone(),
                 st.last_screenshot.clone(),
                 st.abort_reason.clone(),
+                st.refusal,
             )
         };
         drop(cleanup);
 
         let guard_reason = guard.cancel_token().reason();
+        let repeated = refusal.is_some_and(|r| r.count >= REPEATED_REFUSAL_LIMIT);
         let aborted = guard.is_cancelled()
             || tracker_abort_reason.is_some()
-            || (!limit_reached && matches!(done_status, Some(DoneStatus::Interrupted)));
+            || (!repeated
+                && !limit_reached
+                && matches!(done_status, Some(DoneStatus::Interrupted)));
         let abort_reason = if aborted {
             guard_reason
                 .or(tracker_abort_reason)
@@ -871,11 +953,13 @@ impl DesktopController {
 
         let failed_msg = (!aborted
             && !limit_reached
-            && (done_status != Some(DoneStatus::Completed)
+            && (refusal.is_some()
+                || done_status != Some(DoneStatus::Completed)
                 || done_error.is_some()
                 || stream_error.is_some()))
-        .then(|| match done_status {
-            None => "Desktop stream ended without a terminal result".to_string(),
+        .then(|| match (refusal, done_status) {
+            (Some(r), _) => format!("Desktop action failed [{}] ({} occurrence(s)). Goal not verified. Do not repeat the rejected action.", r.code, r.count),
+            (_, None) => "Desktop stream ended without a terminal result".to_string(),
             _ => "Desktop sub-runner failed".to_string(),
         });
 
@@ -895,12 +979,22 @@ impl DesktopController {
         } else {
             // Only the authorized parent model receives this text. The journal and
             // transcript use the allowlisted projection, never this summary.
-            raw_summary.unwrap_or_else(|| format!("Completed desktop_run in {steps} step(s)."))
+            raw_summary.unwrap_or_else(|| {
+                format!("Runner ended after {steps} step(s); goal not verified.")
+            })
         };
 
         let total_ms = call_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let mut payload = serde_json::Map::new();
         payload.insert("summary".into(), Value::String(summary));
+        // `completed` describes the run, never an independent verification of the user's goal.
+        payload.insert("goalVerified".into(), Value::Bool(false));
+        if let Some(r) = refusal {
+            payload.insert(
+                "refusal".into(),
+                serde_json::json!({"code":r.code,"count":r.count,"repeated":repeated}),
+            );
+        }
         payload.insert(
             "completed".into(),
             Value::Bool(!aborted && !limit_reached && failed_msg.is_none()),
@@ -966,6 +1060,44 @@ impl DesktopController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refusal_streak_is_scoped_to_failure_and_target_and_resets_on_progress() {
+        let mut tracker = SubRunTracker::new(
+            25,
+            None,
+            None,
+            cypher_desktop_control::CancellationToken::new(),
+        );
+        let denied = Err(DesktopToolError::ToolFailed(
+            "invalid argument: [keyboard.no-unique-focus] private".into(),
+        ));
+        let obscured = Err(DesktopToolError::ToolFailed(
+            "Foreground hit is obscured or changed".into(),
+        ));
+        let success = Ok(DesktopToolReply {
+            text: String::new(),
+            images: vec![],
+            is_error: false,
+        });
+        for i in 0..10 {
+            tracker.record_action(Some((5, i)), &denied);
+        }
+        let same = Some((5, 9));
+        tracker.record_action(same, &denied);
+        tracker.record_action(same, &obscured);
+        for _ in 0..8 {
+            tracker.record_action(same, &success);
+        }
+        assert!(tracker.refusal.is_none());
+        for _ in 0..2 {
+            tracker.record_action(same, &denied);
+        }
+        assert!(!tracker.force_stop.is_cancelled());
+        tracker.record_action(same, &denied);
+        assert!(tracker.force_stop.is_cancelled());
+        assert_eq!(tracker.refusal.unwrap().code, "keyboard.no-unique-focus");
+    }
 
     #[test]
     fn resolve_subrunner_target_defaults_harness_and_low_reasoning() {
