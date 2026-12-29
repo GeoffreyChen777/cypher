@@ -575,6 +575,7 @@ fn ui_ref_table_invalidation_distinguishes_stale_vs_unknown_refs() {
         title: Some("New".to_string()),
         bounds: None,
         actions: vec!["AXPress".to_string()],
+        press_only: false,
         native_token: Some(1),
     };
 

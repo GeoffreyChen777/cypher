@@ -421,7 +421,7 @@ enum RawHotkeySpec {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum RawDesktopAction {
     AxPress {
         #[serde(alias = "refId", alias = "ref")]
@@ -638,7 +638,7 @@ pub(crate) fn batch_has_mutating_action(actions: &[DesktopAction]) -> bool {
 pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
     let raw: RawActArgs =
         serde_json::from_value(args).map_err(|_| DesktopError::InvalidArgument {
-            detail: "invalid desktop_act arguments".into(),
+            detail: "Invalid desktop_act fields. Use only fields for that action; modifiers are supported for hotkey only. No input sent.".into(),
         })?;
     let raw_actions = match (raw.actions, raw.action) {
         (Some(list), None) => list,

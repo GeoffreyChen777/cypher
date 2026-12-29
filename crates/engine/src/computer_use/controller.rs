@@ -2146,6 +2146,7 @@ impl DesktopController {
             .and_then(|a| a.bound.clone());
         let mutating = batch_has_mutating_action(&actions);
         let mut ax_identities = vec![None; actions.len()];
+        let mut consume_refs = false;
         if mutating && bound_window.is_none() && focus_mode == FocusMode::Foreground {
             if let Some(pid) = guard.backend.frontmost_pid().map_err(failed)? {
                 let app = guard.backend.app_identity_for_pid(pid).map_err(failed)?;
@@ -2177,6 +2178,26 @@ impl DesktopController {
                         .ui_refs
                         .resolve_with_generation(ref_id, parsed.expected_generation)
                         .map_err(failed)?;
+                    // A reused e1 is not an identity: even an embedded button
+                    // can become an unrelated native field on the next page.
+                    if parsed.expected_generation != Some(entry.generation) {
+                        return Err(DesktopToolError::ToolFailed(
+                            "[ax.generation-required] No input sent. Pass expectedGeneration from the same observation as the ref.".into(),
+                        ));
+                    }
+                    if entry.press_only {
+                        if !matches!(action, DesktopAction::AxPress { .. })
+                            || actions.len() != 1
+                            || entry.role != "AXButton"
+                            || entry.actions != ["AXPress"]
+                            || !entry.native_token.is_some_and(|t| t > 0)
+                        {
+                            return Err(DesktopToolError::ToolFailed(
+                                "[ax.press-only] No input sent. Use one ax_press by itself with expectedGeneration; inspect the result before continuing.".into(),
+                            ));
+                        }
+                        consume_refs = true;
+                    }
                     ax_identities[index] = Some((entry.generation, entry.native_token));
                     if entry.window_id != Some(win.window_id)
                         || entry.pid != win.pid
@@ -2379,6 +2400,9 @@ impl DesktopController {
             let _ = self.inner.bind(guard, None, true);
             failed(err)
         })?;
+        if consume_refs {
+            self.inner.clear_refs(guard);
+        }
         let act_ms = elapsed_ms(act_start);
 
         // Check cancellation right after the batch finishes so physical Esc / StopDesktopControl
@@ -2491,6 +2515,8 @@ impl DesktopController {
                     );
                     let mut payload = serde_json::json!({
                         "completed": outcome.completed,
+                        "status": if mutating { "dispatched_unverified" } else { "waited" },
+                        "guidance": DISPATCH_GUIDANCE,
                         "effectVerified": false,
                         "screenshot": shot_meta,
                         "timing": timing,
@@ -2539,6 +2565,8 @@ impl DesktopController {
         );
         let mut payload = serde_json::json!({
             "completed": outcome.completed,
+            "status": if mutating { "dispatched_unverified" } else { "waited" },
+            "guidance": DISPATCH_GUIDANCE,
             "effectVerified": false,
             "timing": timing,
         });
@@ -4015,6 +4043,8 @@ fn attach_window_observation(
     }
     obs.image
 }
+
+const DISPATCH_GUIDANCE: &str = "Completed steps describe dispatch, not receipt or goal success. Check the actual result and focus in the bound window. If uncertain, stop; never replay via another route or activate the app.";
 
 fn summarize_delivery_route(completed: &[ActionOutcome]) -> Option<DeliveryRoute> {
     let mut routes = completed.iter().filter_map(|s| s.delivery_route);

@@ -258,6 +258,67 @@ fn isolated_controller(mock: Arc<MockDesktopBackend>) -> (tempfile::TempDir, Des
 }
 
 #[tokio::test]
+async fn semantic_press_requires_exact_generation_single_intent_and_no_replay() {
+    let mock = build_mock_backend();
+    let mut tree = sample_ui_tree();
+    tree.children[0] = serde_json::from_value(json!({
+        "role":"AXButton","title":"Submit","pressOnly":true,"actions":["AXPress"],"nativeToken":9
+    }))
+    .unwrap();
+    mock.set_ui_tree(WIN_SAFARI, tree);
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    let inspect = desktop
+        .execute_tool(
+            "safe",
+            "desktop_inspect_ui",
+            json!({"windowId":WIN_SAFARI}),
+            None,
+        )
+        .await
+        .unwrap();
+    let observation: Value = serde_json::from_str(&inspect.text).unwrap();
+    let generation = observation["generation"].as_u64().unwrap();
+    let button = json!({"type":"ax_press","refId":"e1"});
+    let press = json!({"action":button,"expectedGeneration":generation,"screenshotAfter":false});
+    for bad in [
+        json!({"action":button}),
+        json!({"action":button,"expectedGeneration":generation+1}),
+        json!({"action":{"type":"ax_set_value","refId":"e1","value":"PRIVATE"},"expectedGeneration":generation}),
+        json!({"actions":[button,button],"expectedGeneration":generation}),
+        json!({"action":{"type":"ax_press","refId":"e1","clicks":2},"expectedGeneration":generation}),
+        json!({"action":{"type":"click","x":200,"y":500,"modifiers":["cmd"]}}),
+    ] {
+        let err = desktop
+            .execute_tool("safe", "desktop_act", bad.clone(), None)
+            .await
+            .expect_err("must reject");
+        assert!(!err.to_string().contains("PRIVATE"));
+        assert!(mock.recorded_actions().is_empty(), "{bad}");
+    }
+    assert!(
+        observation["outline"]
+            .as_str()
+            .unwrap()
+            .contains("[ax_press only]")
+    );
+    let reply = desktop
+        .execute_tool("safe", "desktop_act", press.clone(), None)
+        .await
+        .unwrap();
+    let result: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(result["deliveryRoute"], "background_ax");
+    assert_eq!(result["effectVerified"], false);
+    assert_eq!(result["status"], "dispatched_unverified");
+    assert!(
+        desktop
+            .execute_tool("safe", "desktop_act", press, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(mock.recorded_actions().len(), 1);
+}
+
+#[tokio::test]
 async fn unverified_or_reused_window_never_captures_or_rebinds_input() {
     let mock = build_mock_backend();
     let (_dir, desktop) = isolated_controller(mock.clone());
@@ -490,12 +551,13 @@ async fn dropped_call_and_revocation_cancel_worker_and_cannot_rebind_e1() {
         })));
         let worker = desktop.clone();
         let guard = desktop.acquire_guard("safe").unwrap();
+        let generation = desktop.active_ref_generation("safe").unwrap();
         let handle = tokio::spawn(async move {
             worker
                 .execute_tool(
                     "safe",
                     "desktop_act",
-                    json!({"actions":[
+                    json!({"expectedGeneration":generation,"actions":[
                         {"type":"click","x":200,"y":500},{"type":"ax_press","refId":"e1"}
                     ]}),
                     None,
@@ -1765,7 +1827,7 @@ async fn per_app_approval_denial_caching_and_session_isolation_via_input_request
         &agent,
         "chat-1",
         "desktop_act",
-        json!({ "actions": [{ "type": "ax_press", "refId": "e1" }] }),
+        json!({ "expectedGeneration":inspect_json["generation"],"actions": [{ "type": "ax_press", "refId": "e1" }] }),
     )
     .await
     .unwrap();
@@ -5241,6 +5303,7 @@ async fn structured_latency_trace_metadata_across_all_four_desktop_tools() {
         "desktop_act",
         json!({
             "settleMs": 0,
+            "expectedGeneration": inspect_json["generation"],
             "actions": [{ "type": "ax_press", "refId": "e1" }]
         }),
     )

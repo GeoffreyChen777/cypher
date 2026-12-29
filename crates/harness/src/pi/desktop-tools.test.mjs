@@ -124,6 +124,8 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
   assert.match(DESKTOP_CONTROL_PROMPT, /maxSettleMs/);
   assert.match(DESKTOP_CONTROL_PROMPT, /clickWarning/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /expectedGeneration.*ax_press.*BEFORE/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /dispatched_unverified.*Never replay/);
   assert.match(DESKTOP_CONTROL_PROMPT, /coordinateSpace.*"image"/);
   assert.match(DESKTOP_CONTROL_PROMPT, /region/);
   assert.match(DESKTOP_CONTROL_PROMPT, /desktop_act/);
@@ -179,6 +181,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "settleMs",
   ]);
   assert.equal(byName.desktop_act.properties.settleMs.maximum, 5000);
+  assert.match(byName.desktop_act.properties.expectedGeneration.description, /Required for ax_press/);
   assert.equal(byName.desktop_act.properties.maxSettleMs.maximum, 5000);
 
   // Flat DesktopActionSchema keeps a single object schema with all 10 action types and passthrough aliases.

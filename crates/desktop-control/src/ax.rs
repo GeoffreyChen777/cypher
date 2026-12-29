@@ -78,6 +78,9 @@ pub struct UiNode {
     pub bounds: Option<Rect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<String>,
+    /// An embedded button has no general-purpose AX mutation capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub press_only: bool,
     /// Opaque handle token linking this node back to a native `AXUIElementRef` in the
     /// active snapshot generation. Populated by the macOS bridge; never exposed to callers.
     #[serde(default, skip_serializing)]
@@ -104,6 +107,7 @@ impl UiNode {
             focused: false,
             bounds: None,
             actions: Vec::new(),
+            press_only: false,
             native_token: None,
             children: Vec::new(),
         }
@@ -220,6 +224,9 @@ fn write_node_outline(node: &UiNode, indent: usize, out: &mut String) {
     if !node.enabled {
         out.push_str(" [disabled]");
     }
+    if node.press_only && node.ref_id.is_some() {
+        out.push_str(" [ax_press only]");
+    }
     out.push('\n');
     for child in &node.children {
         write_node_outline(child, indent + 1, out);
@@ -239,6 +246,8 @@ pub struct UiRefEntry {
     pub title: Option<String>,
     pub bounds: Option<Rect>,
     pub actions: Vec<String>,
+    #[serde(default)]
+    pub press_only: bool,
     #[serde(skip)]
     pub native_token: Option<u64>,
 }
@@ -529,6 +538,7 @@ fn emit_bounded(mut node: UiNode, state: &mut EmitState) -> Option<UiNode> {
                 title: node.title.clone().or_else(|| node.label.clone()),
                 bounds: node.bounds,
                 actions: node.actions.clone(),
+                press_only: node.press_only,
                 native_token: node.native_token,
             });
         } else {

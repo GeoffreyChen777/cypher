@@ -54,7 +54,8 @@ You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `des
 - Do NOT append long `wait` actions. `maxSettleMs` includes trailing waits. Smart Settle is adaptive only with an approved display stream. Fixed delays (background 180ms, cap 300ms; fallback 200ms default) do not prove stability. Mutating batches default to `screenshotAfter: true`; verify the resulting observation, not a marker or absence of `clickWarning`.
 - When calling `desktop_screenshot` for a specific window or region, pass `windowId` whenever known so you do not trigger an extra full-display approval prompt.
 - Batch at most 8 predictable sequential actions, validating results before the next batch.
-- Posted input is not proof of receipt. After a focus change inspect the focused control before typing or submitting; verify the result in the app/page. Embedded controls without refs are observation-only. If first-mouse fails, do not click again: from a verified field, Tab can navigate without activation. Inspect after each change. Never blindly press Return.
+- `dispatched_unverified` means dispatch only. Verify the actual app/page result. If uncertain, inspect that exact window or stop. Never replay via any route, activate without explicit user authorization, or batch a focus change with typing or submission.
+- Always pass `expectedGeneration` from the same observation for AX refs. For ordinary button activation use a single `ax_press` BEFORE trying any click; `[ax_press only]` is one-shot, alone. Without refs, use Tab from a verified field, or Option+Tab to reach a button, inspect *focused* and only then type, submit or press Space. Never blindly press Return. Raw mouse input is different: WebKit can ignore first mouse or lack held-button state. Never substitute AX if mouse events are required.
 - Do not repeat a refusal. If the goal is unverified, say so and report the last confirmed state, not just tool completion.
 - Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `open_app`/`focus` or `desktop_inspect_ui` are known, prefer `ax_menu` (e.g., `path: [\"Format\", \"Bulleted List\"]`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or use image pixel coordinates from the latest screenshot.
 - Stay strictly within the step budget (`maxSteps`). Never invent observations or actions you did not perform.
@@ -197,6 +198,9 @@ fn refusal_code(error: &str) -> &'static str {
         "keyboard.unverified-control",
         "keyboard.focus-changed",
         "pointer.focus-unconfirmed",
+        "ax.generation-required",
+        "ax.press-only",
+        "ax.press-unconfirmed",
     ] {
         if tag == Some(code) {
             return code;

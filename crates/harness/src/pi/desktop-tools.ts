@@ -38,7 +38,9 @@ Local macOS desktop control is active for this session (\`desktop_windows\`, \`d
 - \`type_text\` uses targeted Unicode chunks including multiline, Chinese and emoji. Omit \`paste\` or pass false; true is unsupported and rejects the whole batch. Never use clipboard workarounds.
 - Do NOT append long \`wait\` actions. \`maxSettleMs\` includes trailing waits. Smart Settle is adaptive only with an approved display stream. Fixed delays (background 180ms, cap 300ms; fallback 200ms default) do not prove stability. Mutating batches default to \`screenshotAfter: true\`; verify the resulting observation, not a marker or absence of \`clickWarning\`.
 - Do NOT fall back to \`bash\` with \`osascript\`, AppleScript, JXA, or UI scripting to drive or automate macOS apps when Computer Use is enabled — use the \`desktop_*\` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly to the user instead of working around it via shell scripting.
-- Minimize round trips: batch predictable sequential steps into one \`desktop_act\` call (up to 8 actions per call, e.g. click + type_text + hotkey).
+- Batch only independent predictable steps (up to 8). After changing focus, inspect the exact window and confirm the intended field is *focused* before typing or submitting. From a verified field, Tab can navigate; Option+Tab may reach a web button. Confirm focus after navigation.
+- For AX refs always send \`expectedGeneration\` from the same observation. For ordinary button activation choose a single \`ax_press\` BEFORE any click. \`[ax_press only]\` is one-shot, alone. Raw \`click\` and drag are not AX: web views can ignore first mouse or lack held-button state. Never substitute AX for required pointer events.
+- \`dispatched_unverified\` is NOT receipt. Verify the app/page result, not a cursor marker. If uncertain, inspect the same window or stop. Never replay, switch routes after an attempt, or activate without explicit user authorization.
 - A region uses global logical points. Check the returned capture and action routes.
 - Call \`desktop_windows\` or \`desktop_inspect_ui\` when you need a \`windowId\` or ephemeral AX refs (\`e1..e150\`); prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) when a ref is already known, prefer \`ax_menu\` (e.g. \`path: ["Format", "Bulleted List"]\`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or click directly using image pixel coordinates from the latest screenshot (\`coordinateSpace\` defaults to \`"image"\` once a screenshot is active, falling back to \`"screen"\` before any capture).
 - Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions (including \`focus\` and \`open_app\`) are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
@@ -362,7 +364,7 @@ const DesktopActionSchema = Type.Object(
     refId: Type.Optional(
       Type.String({
         minLength: 1,
-        description: 'Ephemeral AX element ref from desktop_inspect_ui (e.g. "e1"), for ax_press / ax_set_value',
+        description: 'AX ref (e.g. "e1"); supply expectedGeneration at top level. [ax_press only] requires one ax_press by itself.',
       }),
     ),
     value: Type.Optional(Type.String({ description: "Text value to set on the AX element, for ax_set_value" })),
@@ -575,13 +577,13 @@ const TOOLS = [
     description:
       'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`, `ax_menu`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and rare mid-batch cancellable `wait` (<= 5000ms). Background mode requires binding and never falls back to global input; explicitly focus before foreground delivery. A mutating batch defaults to screenshotAfter=true. Smart Settle requires an approved stream; fixed background or fallback delays do not verify stability. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
     promptSnippet:
-      "Run 1..8 sequential desktop actions (AX, menu bar, pointer, keyboard) and automatically return a settled, click-marked post-action screenshot",
+      "Dispatch 1..8 desktop actions. AX refs require expectedGeneration. Inspect the result; dispatch is not confirmation.",
     promptGuidelines: [
-      "Batch related sequential steps into a single actions array (up to 8 actions) and rely on the automatic Smart Settle post-action screenshot instead of calling desktop_screenshot separately.",
-      "Do NOT append long wait actions at the end of a batch for page loads or UI transitions — omit trailing wait and pass maxSettleMs (e.g. 2500–3500) so Smart Settle returns early as soon as the screen stabilizes.",
+      "Do not batch a focus change with dependent typing or submission. Confirm focus first. Use modifiers only on hotkey.",
+      "Prefer a single ax_press with expectedGeneration for a named enabled button before any click. Never replace a required mouse event with AX.",
       'Prefer ax_menu (e.g. { type: "ax_menu", path: ["Format", "Bulleted List"] }) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts.',
       'When coordinateSpace is omitted, pointer coordinates default to "image" whenever a screenshot is active in the session (or pass "screen" explicitly for global logical points).',
-      "Check the returned target marker and any `clickWarning` / `hitMismatch` field to verify clicks landed inside the intended window.",
+      "A marker is not a receipt. Check the actual effect. Never repeat uncertain input by another route.",
       "Respect physical Esc aborts: if a call returns an Esc/abort error, stop immediately and check with the user before taking further desktop actions.",
     ],
     parameters: Type.Object({
@@ -608,7 +610,7 @@ const TOOLS = [
       expectedGeneration: Type.Optional(
         Type.Integer({
           minimum: 0,
-          description: "Optional AX snapshot generation from desktop_inspect_ui to guard against stale refs",
+          description: "Required for ax_press and ax_set_value: generation from the same AX observation as refId.",
         }),
       ),
       screenshotAfter: Type.Optional(
