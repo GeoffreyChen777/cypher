@@ -199,6 +199,7 @@ fn refusal_code(error: &str) -> &'static str {
         "keyboard.focus-changed",
         "pointer.focus-unconfirmed",
         "pointer.drag-unavailable",
+        "effect.unobserved",
         "ax.generation-required",
         "ax.press-only",
         "ax.press-unconfirmed",
@@ -981,13 +982,15 @@ impl DesktopController {
             None
         };
 
+        let unobserved = guard.awaiting_observation().is_some();
         let failed_msg = (!aborted
             && !limit_reached
-            && (refusal.is_some()
+            && (unobserved || refusal.is_some()
                 || done_status != Some(DoneStatus::Completed)
                 || done_error.is_some()
                 || stream_error.is_some()))
         .then(|| match (refusal, done_status) {
+            _ if unobserved => "Desktop input dispatched without a result observation. Goal not verified. Do not replay.".to_string(),
             (Some(r), _) => format!("Desktop action failed [{}] ({} occurrence(s)). Goal not verified. Do not repeat the rejected action.", r.code, r.count),
             (_, None) => "Desktop stream ended without a terminal result".to_string(),
             _ => "Desktop sub-runner failed".to_string(),

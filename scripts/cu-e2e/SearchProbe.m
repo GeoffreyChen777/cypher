@@ -17,7 +17,7 @@ static _Atomic bool interrupted;
 static bool escaped;
 static int failures, posts, directed, rejected;
 static CypherDcTargetWindow target;
-static BOOL coldOnly, rawButton, keyboardButton, strictDrag;
+static BOOL coldOnly, rawButton, keyboardButton, strictDrag, cycles;
 
 static BOOL check(BOOL ok, const char *name) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -151,7 +151,7 @@ static int type(NSString *text) {
 static int click(double x, double y) {
     char *err = NULL;
     int status = cypher_dc_mouse_click_bg(&target,target.origin_x+x,target.origin_y+target.height-y,
-        CYPHER_DC_MOUSE_LEFT,1,getpid(),NULL,0,stop,NULL,NULL,&err);
+        CYPHER_DC_MOUSE_LEFT,1,getpid(),NULL,0,stop,NULL,NULL,NULL,&err);
     if (err) { puts(err); free(err); }
     return status;
 }
@@ -165,7 +165,48 @@ static int press(uint64_t generation, uint64_t token) {
 
 static void on_escape(void *ctx) { escaped = true; }
 
+static BOOL refresh_cycle(int revision) {
+    uint64_t gen = 10*revision;
+    NSDictionary *old = inspect(gen);
+    uint64_t prior = [node(old,@"Find locally")[@"nativeToken"] unsignedLongLongValue];
+    uint64_t address = [node(old,@"Local address")[@"nativeToken"] unsignedLongLongValue];
+    NSString *local = [NSString stringWithFormat:@"local-%d",revision];
+    if (!check(prior && address && !cypher_dc_ax_set_value(gen,address,"",NULL) &&
+        until(^BOOL { return [state()[@"address"] isEqual:@""]; }) &&
+        !click(80,291) && !type(local) && until(^BOOL { return [state()[@"address"] isEqual:local]; }),
+        "fresh local address input")) return NO;
+    if (!check(!key(36,0) && until(^BOOL { return [state()[@"revision"] intValue] == revision &&
+        [state()[@"submitted"] isEqual:local] && [dom()[@"submits"] isEqual:@0]; }),
+        "address Return loads local form once")) return NO;
+    int before = posts;
+    if (!check(press(gen,prior) == CYPHER_DC_ERR_STALE_REF && posts == before,
+        "old document button rejected even without another inspect")) return NO;
+    double start = NSProcessInfo.processInfo.systemUptime;
+    NSDictionary *page = inspect(++gen);
+    NSDictionary *button = node(page,@"Find locally");
+    CGRect b = ax_rect(button[@"bounds"]);
+    printf("revision=%d first=%d inspectMs=%.1f buttonX=%.0f buttonY=%.0f\n",revision,
+        !!button,(NSProcessInfo.processInfo.systemUptime-start)*1000,
+        b.origin.x-target.origin_x,target.origin_y+target.height-CGRectGetMidY(b));
+    if (!check(button && [node(page,@"Local address")[@"focused"] boolValue] &&
+        !key(48,0) && until(^BOOL { return [dom()[@"active"] isEqual:@"q"]; }),
+        "refresh first inspection and verified Tab")) return NO;
+    NSString *query = @[@"English only", @"中文🙂测试", @"mixed🙂汉字"][revision-1];
+    NSString *result = [@"Found: " stringByAppendingString:query];
+    if (!check([node(inspect(++gen),@"Page query")[@"focused"] boolValue] && !type(query) &&
+        until(^BOOL { return [dom()[@"query"] isEqual:query]; }),"new query, correct focus and value")) return NO;
+    uint64_t token = [node(inspect(++gen),@"Find locally")[@"nativeToken"] unsignedLongLongValue];
+    int events = directed;
+    if (!check(token && !press(gen,token) && until(^BOOL { return [dom()[@"result"] isEqual:result]; }) &&
+        directed == events && [dom()[@"submits"] intValue] == 1 && node(inspect(++gen),result),
+        "refresh AXPress once with DOM and AX result, zero CG")) return NO;
+    return check([state()[@"address"] isEqual:local] && [state()[@"submissions"] intValue] == revision+1 &&
+        [dom()[@"query"] isEqual:query] && [dom()[@"submits"] intValue] == 1,"refresh receipts isolated");
+}
+
 static void negative_cases(CGWindowID primary, CGWindowID cover) {
+    uint64_t button = [node(inspect(99),@"Find locally")[@"nativeToken"] unsignedLongLongValue];
+    if (!check(button > 0,"live visible button before wrong-window and move tests")) return;
     AXUIElementRef root = copy_ax_window_for_cg_window(target.pid,primary,CGRectZero,nil);
     AXUIElementRef other = copy_ax_window_for_cg_window(shield.processIdentifier,cover,CGRectZero,nil);
     int before = posts;
@@ -181,6 +222,8 @@ static void negative_cases(CGWindowID primary, CGWindowID cover) {
     if (!check(until(^BOOL { return [state()[@"second"] intValue] > 0; }),"second window created")) return;
     usleep(300000);
     if (!check(bind_window([state()[@"second"] unsignedIntValue]),"bind second same-PID window")) return;
+    check(press(99,button) == CYPHER_DC_ERR_STALE_REF && posts == before,
+          "live remote button cannot cross to second same-PID window");
     AXUIElementRef second = copy_ax_window_for_cg_window(target.pid,target.window_id,CGRectZero,nil);
     check(second && exact_ax_window(second,target.pid,target.window_id) &&
           !exact_ax_window(second,target.pid,primary),"AX hit distinguishes same-PID windows");
@@ -207,7 +250,12 @@ static void negative_cases(CGWindowID primary, CGWindowID cover) {
     if (!check(until(^BOOL { return [state()[@"moved"] boolValue]; }),"application confirms frame change")) return;
     // No settle delay or additional AX/CG observation before the stale click.
     check(click(80,291) != 0 && posts == before,"moved window invalidates pointer");
+    check(press(99,button) == CYPHER_DC_ERR_STALE_REF && posts == before,
+          "moved window invalidates button");
     if (!check(bind_window(primary),"bind refreshed geometry")) return;
+    check(press(99,button) == CYPHER_DC_ERR_STALE_REF && posts == before,
+          "old button geometry not revived by rebinding");
+    button = [node(inspect(100),@"Find locally")[@"nativeToken"] unsignedLongLongValue];
     before = posts;
     // Invoke the production callback locally. Never install a tap or post Esc.
     EscMonitorState monitor = {.callback = on_escape};
@@ -223,7 +271,7 @@ static void negative_cases(CGWindowID primary, CGWindowID cover) {
     esc_event_tap_callback(NULL,kCGEventKeyDown,event,&monitor);
     CFRelease(event);
     CFRelease(plain);
-    check(escaped && click(80,291) != 0 && key(36,0) != 0 && posts == before,
+    check(escaped && button && press(100,button) != 0 && click(80,291) != 0 && key(36,0) != 0 && posts == before,
           "Esc callback cancels further delivery");
 }
 
@@ -395,6 +443,7 @@ static void run(void) {
         check(press(2,[find[@"nativeToken"] unsignedLongLongValue]) == CYPHER_DC_ERR_STALE_REF &&
             cypher_dc_ax_set_value(4,button,"INVALID",NULL) == CYPHER_DC_ERR_INVALID_ARGUMENT &&
             cypher_dc_ax_press(4,button,getpid(),deny,1,NULL) == CYPHER_DC_ERR_APP_BLOCKED &&
+            actual > 0 && cypher_dc_ax_press(4,button,actual,NULL,0,NULL) == CYPHER_DC_ERR_STALE_REF &&
             cypher_dc_ax_press(4,button,pid,NULL,0,NULL) == CYPHER_DC_ERR_SELF_BLOCKED && posts == before,
             "stale / write / blocked / self denied before press");
         check(!press(4,button) && until(^BOOL { return [dom()[@"submits"] intValue] == 2; }),
@@ -449,9 +498,18 @@ static void run(void) {
     check([dom()[@"submits"] intValue] == 2 && [dom()[@"query"] isEqual:query] &&
         ![dom()[@"offClicks"] intValue] && [dom()[@"result"] isEqual:result],
         "no late or disabled submit and no cross-write");
+    // Start fresh at the top after the prior scroll; do not address a
+    // control outside the visible viewport.
+    if (!check(!cypher_dc_mouse_scroll_bg(&target,target.origin_x+80,target.origin_y+150,0,500,
+        getpid(),NULL,0,NULL) && until(^BOOL { return [dom()[@"scroll"] isEqual:@0]; }),
+        "return to visible controls")) return;
+    if (cycles) {
+        for (int i=1;i<=3;i++) if (!refresh_cycle(i)) return;
+    }
     negative_cases(primary,cover);
     cypher_dc_leave();
-    check([state()[@"submissions"] intValue] == 1 && [state()[@"address"] isEqual:@"abc"] &&
+    check([state()[@"submissions"] intValue] == (cycles ? 4 : 1) &&
+          [state()[@"address"] isEqual:cycles ? @"local-3" : @"abc"] &&
           [state()[@"next"] isEqual:@""] &&
           [state()[@"other"] isEqual:@"second"],"no cross-field or duplicate address submission");
 }
@@ -472,6 +530,7 @@ int main(int argc, char **argv) {
         coldOnly = argc == 3 && !strcmp(argv[2],"--cold-only");
         rawButton = argc == 3 && (!strcmp(argv[2],"--raw") || !strcmp(argv[2],"--accept-first"));
         keyboardButton = argc == 3 && !strcmp(argv[2],"--keyboard");
+        cycles = argc == 3 && !strcmp(argv[2],"--cycles");
         strictDrag = argc == 3 && !strcmp(argv[2],"--strict-drag");
         [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
             object:nil queue:nil usingBlock:^(NSNotification *note) { interrupted = true; }];
@@ -528,6 +587,6 @@ int main(int argc, char **argv) {
             if (task.running) [task terminate];
             [task waitUntilExit];
         }
-        return failures ? 1 : 0;
+        return interrupted || rejected ? 3 : failures ? 1 : 0;
     }
 }

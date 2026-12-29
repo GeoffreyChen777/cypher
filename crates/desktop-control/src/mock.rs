@@ -918,6 +918,7 @@ impl DesktopBackend for MockDesktopBackend {
             action_kind: action.kind_name().to_string(),
             hit_test,
             end_hit_test,
+            requires_observation: false,
             delivery_route,
         })
     }

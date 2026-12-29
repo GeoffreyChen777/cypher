@@ -185,6 +185,7 @@ CypherDcStatus cypher_dc_mouse_click_bg(
     CypherDcCancelCheck cancel_check,
     void *cancel_ctx,
     int32_t *route_out,
+    bool *editor_focus_out,
     char **err_out
 );
 

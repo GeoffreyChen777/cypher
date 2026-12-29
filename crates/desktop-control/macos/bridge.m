@@ -4340,6 +4340,7 @@ static CypherDcStatus resolve_keyboard_target_pid(
     uint32_t exclude_pid,
     NSSet<NSString *> *blocked,
     KeyboardIntent intent,
+    AXUIElementRef expected,
     pid_t *resolved_pid_out,
     char **err_out
 ) {
@@ -4383,6 +4384,7 @@ static CypherDcStatus resolve_keyboard_target_pid(
     BOOL stable = status == finalStatus && (status == kAXErrorNoValue || (last && CFEqual(last,elem)));
     if (last) CFRelease(last);
     CFRelease(app);
+    if (expected && !CFEqual(elem,expected)) return keyboard_denied(err_out,@"focus-changed");
     if (!unprotected) return keyboard_denied(err_out,@"protected-receiver");
     if (!direct && !text_role(role) && !(intent == KeyboardNavigation && [role isEqual:@"AXButton"] &&
         copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))) return keyboard_denied(err_out,@"unverified-control");
@@ -4415,9 +4417,11 @@ CypherDcStatus cypher_dc_mouse_click_bg(
     CypherDcCancelCheck cancel_check,
     void *cancel_ctx,
     int32_t *route_out,
+    bool *editor_focus_out,
     char **err_out
 ) {
     @autoreleasepool {
+        if (editor_focus_out) *editor_focus_out = false;
         if (route_out) {
             *route_out = CYPHER_DC_ROUTE_BACKGROUND_PID;
         }
@@ -4467,13 +4471,14 @@ CypherDcStatus cypher_dc_mouse_click_bg(
             while (!cancelled() && !copy_ax_bool_attr(field,kAXFocusedAttribute,NO) &&
                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < deadline) usleep(10000);
             if (cancelled()) return CYPHER_DC_ERR_ABORTED;
-            if (!copy_ax_bool_attr(field,kAXFocusedAttribute,NO) ||
-                focused_window_id_for_pid(target->pid) != target->window_id ||
-                !window_matches(target->pid,target->window_id,YES)) {
+            pid_t receiver = 0;
+            if (resolve_keyboard_target_pid(target,exclude_pid,blocked,KeyboardNavigation,
+                                            field,&receiver,NULL) != CYPHER_DC_OK) {
                 set_error(err_out,@"[pointer.focus-unconfirmed] Click posted, editor did not confirm focus. "
                     "Do not type or repeat the click. Inspect focus; navigate from a verified control with Tab.");
                 return CYPHER_DC_ERR_INVALID_ARGUMENT;
             }
+            if (editor_focus_out) *editor_focus_out = true;
         }
         return CYPHER_DC_OK;
     }
@@ -4743,7 +4748,7 @@ CypherDcStatus cypher_dc_type_utf16_chunk_bg(
         uint64_t ts = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         CGEventSetTimestamp(down, ts);
         CGEventSetTimestamp(up, ts + 1000ULL);
-        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, KeyboardText, &resolvedPid, err_out);
+        CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked, KeyboardText, NULL, &resolvedPid, err_out);
         if (res != CYPHER_DC_OK || cancelled()) {
             CFRelease(down); CFRelease(up);
             if (source) CFRelease(source);
@@ -4798,7 +4803,7 @@ CypherDcStatus cypher_dc_press_hotkey_bg(
         BOOL buttonNavigation = (key_code == 49 && !modifier_flags) ||
             (key_code == 48 && !(modifier_flags & ~(kCGEventFlagMaskShift | kCGEventFlagMaskAlternate)));
         CypherDcStatus res = resolve_keyboard_target_pid(target, exclude_pid, blocked,
-            buttonNavigation ? KeyboardNavigation : KeyboardShortcut, &resolvedPid, err_out);
+            buttonNavigation ? KeyboardNavigation : KeyboardShortcut, NULL, &resolvedPid, err_out);
         if (res != CYPHER_DC_OK || cancelled()) {
             CFRelease(down); CFRelease(up);
             if (source) CFRelease(source);

@@ -56,6 +56,9 @@ final class DragPad: NSView {
 final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     let parent = getppid()
     let shield = CommandLine.arguments.contains("--shield")
+    let cycles = CommandLine.arguments.contains("--cycles")
+    var webView: WKWebView?
+    var revision = 0
     let address = NSTextField(frame: NSRect(x: 12, y: 278, width: 410, height: 28))
     var window: NSWindow?
     var second: NSWindow?
@@ -99,7 +102,8 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             "nextFocused": next.currentEditor() != nil, "next": next.stringValue,
             "scrolls": scrolls, "moved": moved, "mouse": mouse, "loaded": loaded,
             "drags": drags, "dragX": dragX, "interrupted": interrupted,
-            "padDown": pad.downs, "padUp": pad.ups, "padMoves": pad.moves, "distance": pad.distance
+            "padDown": pad.downs, "padUp": pad.ups, "padMoves": pad.moves, "distance": pad.distance,
+            "revision": revision
         ]
         let data = try! JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         if data != last {
@@ -170,6 +174,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
         let web = CommandLine.arguments.contains("--accept-first") ?
             FirstMouseWeb(frame: frame, configuration: config) : WKWebView(frame: frame, configuration: config)
         web.navigationDelegate = self
+        webView = web
         w.contentView!.addSubview(web)
         w.orderBack(nil)
         web.loadHTMLString(page, baseURL: nil)
@@ -179,6 +184,18 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     @objc func submit() {
         submissions += 1
         submitted = address.stringValue
+        // The local address bar can navigate only to a new in-memory copy
+        // of the same form. No network URL, scripted focus or input.
+        if cycles && submitted == "local-\(revision + 1)" {
+            revision += 1
+            dom = [:]
+            loaded = 0
+            let dx = [8, 24, 42, 8][revision % 4]
+            let dy = [8, 19, 12, 8][revision % 4]
+            let html = page.replacingOccurrences(of: "body{height:", with:
+                "body{margin:\(dy)px 0 0 \(dx)px;height:")
+            webView?.loadHTMLString(html, baseURL: nil)
+        }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,

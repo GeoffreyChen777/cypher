@@ -244,11 +244,22 @@ struct ActiveDesktopLock {
     stream_active: bool,
     ui_refs: UiRefTable,
     bound: Option<WindowInfo>,
+    // A dispatch without editor proof or a one-shot press needs a new
+    // observation, not another input. Rebinding alone cannot satisfy it.
+    awaiting_observation: Option<(u32, u32)>,
     serial: Arc<tokio::sync::Mutex<()>>,
     last_screenshot: Option<SessionScreenshotSpace>,
     scratch_dir: PathBuf,
     next_screenshot_seq: u64,
     rt_handle: Option<tokio::runtime::Handle>,
+}
+
+impl ActiveDesktopLock {
+    fn observed(&mut self, win: &WindowInfo) {
+        if self.awaiting_observation == Some((win.pid, win.window_id)) {
+            self.awaiting_observation = None;
+        }
+    }
 }
 
 impl Drop for ActiveDesktopLock {
@@ -459,6 +470,13 @@ impl std::fmt::Debug for DesktopGuard {
 }
 
 impl DesktopGuard {
+    pub(super) fn awaiting_observation(&self) -> Option<(u32, u32)> {
+        lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|a| a.lock_id == self.lock_id)
+            .and_then(|a| a.awaiting_observation)
+    }
+
     pub fn lock_id(&self) -> u64 {
         self.lock_id
     }
@@ -935,6 +953,7 @@ impl DesktopController {
                     stream_active: false,
                     ui_refs: UiRefTable::new(),
                     bound: None,
+                    awaiting_observation: None,
                     serial: Arc::new(tokio::sync::Mutex::new(())),
                     last_screenshot: None,
                     scratch_dir,
@@ -1737,6 +1756,7 @@ impl DesktopController {
                             && active.lock_id == guard.lock_id()
                         {
                             let entries: Vec<_> = ref_table.entries().cloned().collect();
+                            active.observed(win);
                             active.ui_refs.replace(
                                 snapshot.generation,
                                 snapshot.pid,
@@ -1812,7 +1832,10 @@ impl DesktopController {
         };
         let window_id = match requested_window_id {
             Some(id) => id,
-            None => bound_window_id
+            None => guard
+                .awaiting_observation()
+                .map(|(_, id)| id)
+                .or(bound_window_id)
                 .or_else(|| listed.iter().find(|w| w.is_focused).map(|w| w.window_id))
                 .or_else(|| listed.first().map(|w| w.window_id))
                 .ok_or_else(|| {
@@ -1886,6 +1909,7 @@ impl DesktopController {
                 && active.lock_id == guard.lock_id()
             {
                 let entries: Vec<_> = ref_table.entries().cloned().collect();
+                active.observed(&listed_win);
                 active.ui_refs.replace(
                     snapshot.generation,
                     snapshot.pid,
@@ -2086,6 +2110,9 @@ impl DesktopController {
                 return Err(failed(stale_window()));
             };
             active.bound = expected.cloned();
+            if let Some(win) = expected {
+                active.observed(win);
+            }
             active.last_screenshot = Some(SessionScreenshotSpace {
                 coordinate_space: output.coordinate_space,
                 window_id: output.window_id,
@@ -2145,6 +2172,11 @@ impl DesktopController {
             .filter(|a| a.lock_id == guard.lock_id)
             .and_then(|a| a.bound.clone());
         let mutating = batch_has_mutating_action(&actions);
+        if mutating && let Some((_, wid)) = guard.awaiting_observation() {
+            return Err(DesktopToolError::ToolFailed(format!(
+                "[effect.unobserved] No new input sent. Inspect windowId {wid} for the previous result and focused field. Never repeat uncertain input."
+            )));
+        }
         let mut ax_identities = vec![None; actions.len()];
         let mut consume_refs = false;
         if mutating && bound_window.is_none() && focus_mode == FocusMode::Foreground {
@@ -2361,6 +2393,7 @@ impl DesktopController {
                             hit_test: None,
                             end_hit_test: None,
                             delivery_route: None,
+                            requires_observation: false,
                         }
                     }
                     _ => {
@@ -2379,6 +2412,23 @@ impl DesktopController {
                             }
                             Err(other) => return Err(other),
                         };
+                        if out.requires_observation || consume_refs {
+                            let win = bound_window_for_exec.as_ref().ok_or_else(stale_window)?;
+                            let mut slot = lock(&inner.lock_state);
+                            let active = slot.as_mut()
+                                .filter(|a| a.lock_id == lock_id)
+                                .ok_or_else(stale_window)?;
+                            active.awaiting_observation = Some((win.pid, win.window_id));
+                            out.requires_observation = true;
+                            if batch_has_mutating_action(&actions_for_exec[index + 1..]) {
+                                return Err(DesktopError::InvalidArgument {
+                                    detail: format!(
+                                        "[effect.unobserved] Step {} dispatched via {}; no dependent steps sent. Inspect windowId {} and confirm focus and result. Do not replay.",
+                                        index + 1, out.delivery_route.map_or("unknown", |r| r.as_str()), win.window_id
+                                    ),
+                                });
+                            }
+                        }
                         out.index = index;
                         out
                     }
@@ -2397,6 +2447,18 @@ impl DesktopController {
         .await
         .map_err(|_| DesktopToolError::ToolFailed("desktop_act task failed".into()))?;
         let (outcome, ax_ms_opt) = batch.map_err(|err| {
+            // These native errors follow an actual dispatch. Keep the
+            // observation target even when retiring the input binding.
+            if let DesktopError::InvalidArgument { detail } = &err
+                && (detail.starts_with("[pointer.focus-unconfirmed]")
+                    || detail.starts_with("[ax.press-unconfirmed]"))
+                && let Some(win) = &expected_window
+                && let Some(active) = lock(&self.inner.lock_state)
+                    .as_mut()
+                    .filter(|a| a.lock_id == guard.lock_id)
+            {
+                active.awaiting_observation = Some((win.pid, win.window_id));
+            }
             let _ = self.inner.bind(guard, None, true);
             failed(err)
         })?;

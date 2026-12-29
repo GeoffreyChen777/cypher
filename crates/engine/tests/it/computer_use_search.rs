@@ -266,7 +266,7 @@ async fn act(d: &DesktopController, action: Value, generation: Option<u64>) {
     assert_eq!(r["deliveryRoute"], route);
     assert_eq!(r["effectVerified"], false);
     assert_eq!(r["status"], "dispatched_unverified");
-    println!("{} via {route}", r["completed"][0]["actionKind"]);
+    assert_eq!(r["completed"][0]["deliveryRoute"], route);
 }
 
 #[tokio::test]
@@ -337,13 +337,22 @@ async fn isolated_engine_search() {
         .unwrap();
         Ok(rx)
     })));
-    let open =
-        json!({"action":"open_app","bundleId":b.app.bundle,"activate":false,"observe":false});
-    for _ in 0..2 {
+    let open = json!({"action":"open_app","bundleId":b.app.bundle,"activate":false,"observe":true});
+    for i in 0..2 {
+        let start = Instant::now();
         let result = call(&d, "desktop_windows", open.clone()).await;
         assert_eq!(result["activated"], false);
         assert_eq!(result["windowStatus"], "bound");
         assert_eq!(b.app.state().unwrap()["opens"], 1);
+        let seen = result["outline"]
+            .as_str()
+            .is_some_and(|s| s.contains("Find locally"));
+        println!(
+            "open={i} ms={} loadReceipt={} button={seen}",
+            start.elapsed().as_millis(),
+            b.app.state().unwrap()["dom"]["submits"] == 0
+        );
+        assert!(seen, "initial open_app observation omitted the local form");
     }
     let id = b.window().unwrap();
     b.app.until(|s| s["dom"]["submits"] == 0).await;
@@ -418,5 +427,31 @@ async fn isolated_engine_search() {
     assert_eq!(s["submissions"], 1);
     assert_eq!(s["address"], "local");
     assert_eq!(b.window().unwrap(), id);
+    // A non-editor hit on a background surface must never authorize the
+    // following text to flow into a previously focused address field.
+    act(
+        &d,
+        json!({"type":"click","x":w.bounds.x+80.0,"y":w.bounds.y+w.bounds.height-291.0}),
+        None,
+    )
+    .await;
+    assert!(focused(&inspect().await, "Local address"));
+    let before = b.app.state().unwrap();
+    let blind=d.execute_tool("fixture","desktop_act",json!({
+        "actions":[{"type":"click","x":w.bounds.x+30.0,"y":w.bounds.y+w.bounds.height-35.0},
+            {"type":"type_text","text":"INVALID"}],"coordinateSpace":"screen","screenshotAfter":false
+    }),None).await;
+    // Use the same-process AX read as a barrier, never resend any action.
+    let _ = inspect().await;
+    let after = b.app.state().unwrap();
+    println!(
+        "blind rejected={} addressUnchanged={} keyCountUnchanged={}",
+        blind.is_err(),
+        after["address"] == before["address"],
+        after["keys"] == before["keys"]
+    );
+    assert!(
+        blind.is_err() && after["address"] == before["address"] && after["keys"] == before["keys"]
+    );
     d.shutdown();
 }

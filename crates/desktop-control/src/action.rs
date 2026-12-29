@@ -526,6 +526,10 @@ pub struct ActionOutcome {
     /// Transport route used to deliver this action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_route: Option<DeliveryRoute>,
+    /// No subsequent input may depend on this step until the same window
+    /// is observed. In particular a posted click need not have moved focus.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_observation: bool,
 }
 
 /// Outcome of a completed action batch.
@@ -807,6 +811,7 @@ where
                     hit_test: None,
                     end_hit_test: None,
                     delivery_route: None,
+                    requires_observation: false,
                 }
             }
             _ => {

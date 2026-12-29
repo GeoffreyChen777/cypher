@@ -9,6 +9,8 @@
 
 ## 迭代中发现
 
+- 真 engine 跑完搜索后再切回地址栏，给非编辑区一个 `click + type_text` 批次。修前实际为 `blind rejected=false addressUnchanged=false keyCountUnchanged=false`：标准 WKWebView 没获得焦点，旧地址栏误收了键。此前针对「已知文本框」的保护不覆盖空白、无 AX 目标、树不完整或歧义。负例无重发。
+
 - 只在遍历的工作线程、可信宿主组声明子项能力却返回 NoValue 时按子项数等待挂接，整树共享 80 ms 检查预算，重新验证同一边，未改超时或修改 AX 设置。独立首检复测 24/24。
 - 标准页明确 `ax_press` 第一次提交成功（0 CG，WebKit 自己生成了 1 次 DOM mousedown，不能算原始鼠标）。仅此动作，未重发。`--raw` 单独重测仍然 2 CG、0 DOM down、0 新提交，退出 1。应用级点查不可靠，故**不**把 `click` 猜成语义动作。
 - 新负例：旧 controller 在没有 `expectedGeneration` 时接受重用的 e1；新 `semantic_press_requires_exact_generation_single_intent_and_no_replay` 初测红（实际返回 background_ax），修复后 engine IT 51/51 通过。原来的宽松反序列化也会忽略普通点击附带的 modifiers 或按压附带的 clicks。

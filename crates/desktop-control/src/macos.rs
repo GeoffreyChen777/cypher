@@ -301,6 +301,7 @@ unsafe extern "C" {
         cancel_check: CypherDcCancelCheck,
         cancel_ctx: *mut c_void,
         route_out: *mut i32,
+        editor_focus_out: *mut bool,
         err_out: *mut *mut c_char,
     ) -> i32;
 
@@ -818,6 +819,7 @@ impl DesktopBackend for NativeDesktopBackend {
         let mut hit_test = None;
         let mut end_hit_test = None;
         let mut delivery_route = None;
+        let mut requires_observation = false;
 
         match action {
             DesktopAction::AxPress { ref_id } => {
@@ -827,6 +829,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 };
                 policy.check_target(entry.pid, entry.bundle_id.as_deref())?;
                 t.check_ref(&entry)?;
+                requires_observation = entry.press_only;
                 let token = entry.native_token.ok_or_else(|| DesktopError::StaleRef {
                     ref_id: ref_id.clone(),
                     detail: "AX ref has no native element handle".to_string(),
@@ -932,6 +935,7 @@ impl DesktopBackend for NativeDesktopBackend {
                 let blocked = BlockedCList::from_policy(policy);
                 let cancel_ptr = (cancel as *const CancellationToken) as *mut c_void;
                 let mut route_c: i32 = CYPHER_DC_ROUTE_BACKGROUND_PID;
+                let mut editor_focus = false;
                 let mut err_ptr: *mut c_char = ptr::null_mut();
                 let status = unsafe {
                     cypher_dc_mouse_click_bg(
@@ -946,6 +950,7 @@ impl DesktopBackend for NativeDesktopBackend {
                         check_cancellation_token,
                         cancel_ptr,
                         &mut route_c,
+                        &mut editor_focus,
                         &mut err_ptr,
                     )
                 };
@@ -954,6 +959,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
                 }
                 delivery_route = Some(map_route(route_c));
+                requires_observation = t.focus_mode == FocusMode::Background && !editor_focus;
             }
             DesktopAction::MoveMouse { x, y } => {
                 hit_test = checked_hit(*x, *y)?;
@@ -1113,6 +1119,7 @@ impl DesktopBackend for NativeDesktopBackend {
             action_kind: action.kind_name().to_string(),
             hit_test,
             end_hit_test,
+            requires_observation,
             delivery_route: delivery_route.map(|route| {
                 if t.focus_mode == FocusMode::Foreground && route != DeliveryRoute::BackgroundAx {
                     DeliveryRoute::Foreground
@@ -1841,6 +1848,7 @@ mod tests {
                 check_cancellation_token,
                 cancel_ptr,
                 &mut route_c,
+                ptr::null_mut(),
                 &mut err_ptr,
             )
         };
@@ -1866,6 +1874,7 @@ mod tests {
                 check_cancellation_token,
                 cancel_ptr,
                 &mut route_c,
+                ptr::null_mut(),
                 &mut err,
             )
         };
