@@ -198,6 +198,7 @@ fn refusal_code(error: &str) -> &'static str {
         "keyboard.unverified-control",
         "keyboard.focus-changed",
         "pointer.focus-unconfirmed",
+        "pointer.drag-unavailable",
         "ax.generation-required",
         "ax.press-only",
         "ax.press-unconfirmed",

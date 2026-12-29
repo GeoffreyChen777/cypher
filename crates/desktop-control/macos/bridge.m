@@ -4266,6 +4266,7 @@ typedef struct {
     unsigned remaining;
     __unsafe_unretained NSMutableArray *matches;
     const CGPoint *click;
+    BOOL embedded;
 } ReceiverSearch;
 
 static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElementRef parent,
@@ -4278,8 +4279,8 @@ static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElem
     AXUIElementSetMessagingTimeout(elem,0.08f);
     if (search->click && parent) {
         NSDictionary *r = copy_ax_bounds(elem);
-        if (r && !CGRectContainsPoint(CGRectMake([r[@"x"] doubleValue],[r[@"y"] doubleValue],
-            [r[@"width"] doubleValue],[r[@"height"] doubleValue]), *search->click)) return YES;
+        if (r && !CGRectContainsPoint(ax_rect(r),*search->click)) return YES;
+        if (host != (pid_t)op.target.pid) search->embedded = YES;
         if (r && text_role(copy_ax_string_attr(elem,kAXRoleAttribute)))
             [search->matches addObject:(__bridge id)elem];
     } else if (parent) {
@@ -4307,15 +4308,23 @@ static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElem
     return YES;
 }
 
-static id unique_receiver(NSSet *blocked, const CGPoint *click) {
+static BOOL scan_window(NSSet *blocked, const CGPoint *click, id *unique, BOOL *embedded) {
     AXUIElementRef root = copy_ax_window_for_cg_window(op.target.pid,op.target.window_id,CGRectZero,nil);
-    if (!root) return nil;
+    if (!root) return NO;
     NSMutableArray *matches = [NSMutableArray array];
-    ReceiverSearch search = {{root,blocked},clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,400,matches,click};
+    ReceiverSearch search = {{root,blocked},clock_gettime_nsec_np(CLOCK_UPTIME_RAW)+350000000,400,matches,click,NO};
     BOOL complete = scan_receivers(&search,root,NULL,0,0) &&
         clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < search.deadline && owns_element(root,op.target.pid,YES);
     CFRelease(root);
-    return complete && matches.count == 1 ? matches.firstObject : nil;
+    if (embedded) *embedded = search.embedded;
+    if (unique) *unique = complete && matches.count == 1 ? matches.firstObject : nil;
+    return complete;
+}
+
+static id unique_receiver(NSSet *blocked, const CGPoint *click) {
+    id match = nil;
+    scan_window(blocked,click,&match,NULL);
+    return match;
 }
 
 static CypherDcStatus keyboard_denied(char **err_out, NSString *reason) {
@@ -4555,6 +4564,17 @@ CypherDcStatus cypher_dc_mouse_drag_bg(
             !pointer_matches(target->pid, target->window_id, CGPointMake(from_x,from_y)) ||
             !pointer_matches(target->pid, target->window_id, CGPointMake(to_x,to_y))) {
             set_error(err_out, @"Cannot safely deliver drag; verify both endpoints or use AX");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        // PID-targeted drags do not change the system pressed-button mask.
+        // WebKit can see all move events with buttons=0, falsely completing
+        // a drag or performing a click instead. Refuse before mouseDown.
+        CGPoint from = CGPointMake(from_x,from_y), to = CGPointMake(to_x,to_y);
+        BOOL embedded = NO;
+        if (!scan_window(blocked,&from,NULL,&embedded) || embedded ||
+            !scan_window(blocked,&to,NULL,&embedded) || embedded) {
+            set_error(err_out,@"[pointer.drag-unavailable] No drag sent. A targeted drag cannot "
+                "prove held-button state on embedded or unresolved surfaces. Stop; do not retry globally.");
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
         NSEventType downType, upType, dragType;

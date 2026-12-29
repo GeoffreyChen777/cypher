@@ -17,7 +17,7 @@ static _Atomic bool interrupted;
 static bool escaped;
 static int failures, posts, directed, rejected;
 static CypherDcTargetWindow target;
-static BOOL coldOnly, rawButton, keyboardButton;
+static BOOL coldOnly, rawButton, keyboardButton, strictDrag;
 
 static BOOL check(BOOL ok, const char *name) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -185,6 +185,12 @@ static void negative_cases(CGWindowID primary, CGWindowID cover) {
     check(second && exact_ax_window(second,target.pid,target.window_id) &&
           !exact_ax_window(second,target.pid,primary),"AX hit distinguishes same-PID windows");
     if (second) CFRelease(second);
+    double x = target.origin_x+30, y = target.origin_y+target.height-125;
+    check(!cypher_dc_mouse_drag_bg(&target,x,y,x+100,y,CYPHER_DC_MOUSE_LEFT,128,
+        getpid(),NULL,0,stop,NULL,NULL) && until(^BOOL {
+        return [state()[@"padDown"] intValue] == 1 && [state()[@"padUp"] intValue] == 1 &&
+            [state()[@"padMoves"] intValue] > 0 && [state()[@"distance"] intValue] == 100;
+    }),"native mouse-only pad receives one drag of 100pt");
     if (!check(!click(80,291) && !type(@"second") && until(^BOOL {
         return [state()[@"other"] isEqual:@"second"];
     }),"second window receives its own input")) return;
@@ -402,14 +408,19 @@ static void run(void) {
         [dom()[@"active"] isEqual:@"q"],[dom()[@"active"] isEqual:@"find"]);
     if (!check([dom()[@"submits"] intValue] == 2 && [dom()[@"result"] isEqual:result],
                "exactly one button submit with correct result")) return;
-    if (rawButton) {
+    if (rawButton || strictDrag) {
         double x = target.origin_x+30, y = target.origin_y+target.height-35;
         int before = directed;
-        check(!cypher_dc_mouse_drag_bg(&target,x,y,x+100,y,CYPHER_DC_MOUSE_LEFT,128,
-            getpid(),NULL,0,stop,NULL,NULL) && until(^BOOL {
+        char *err = NULL;
+        int status = cypher_dc_mouse_drag_bg(&target,x,y,x+100,y,CYPHER_DC_MOUSE_LEFT,128,
+            getpid(),NULL,0,stop,NULL,&err);
+        if (err) { puts(err); free(err); }
+        if (strictDrag) check(!status && until(^BOOL {
                 return [dom()[@"padDown"] intValue] == 1 && [dom()[@"padUp"] intValue] == 1 &&
                        [dom()[@"distance"] intValue] == 100;
             }) && directed-before > 2, "mouse-only surface gets down, drag to exact end and up");
+        else check(status == CYPHER_DC_ERR_INVALID_ARGUMENT && directed == before &&
+                   ![dom()[@"padDown"] intValue],"embedded drag rejected before mouseDown");
         printf("drag events=%d padDown=%d padUp=%d distance=%d\n",directed-before,
             [dom()[@"padDown"] intValue],[dom()[@"padUp"] intValue],[dom()[@"distance"] intValue]);
         printf("AppKit drags=%d x=%d DOM moves=%d lastX=%d upX=%d buttons=%d\n",
@@ -461,6 +472,7 @@ int main(int argc, char **argv) {
         coldOnly = argc == 3 && !strcmp(argv[2],"--cold-only");
         rawButton = argc == 3 && (!strcmp(argv[2],"--raw") || !strcmp(argv[2],"--accept-first"));
         keyboardButton = argc == 3 && !strcmp(argv[2],"--keyboard");
+        strictDrag = argc == 3 && !strcmp(argv[2],"--strict-drag");
         [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
             object:nil queue:nil usingBlock:^(NSNotification *note) { interrupted = true; }];
         double x,y;
@@ -481,7 +493,8 @@ int main(int argc, char **argv) {
         while (!done) [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:.008]];
         done = NO;
         shield = launch(@"Shield.app/Contents/MacOS/Search",@[@"--shield"]);
-        child = launch(@"Search.app/Contents/MacOS/Search",argc == 3 ? @[@(argv[2])] : @[]);
+        child = launch(@"Search.app/Contents/MacOS/Search",strictDrag ? @[@"--accept-first"] :
+            (argc == 3 ? @[@(argv[2])] : @[]));
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
             @autoreleasepool {
                 run();

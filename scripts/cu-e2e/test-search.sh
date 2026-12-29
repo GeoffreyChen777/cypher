@@ -6,7 +6,7 @@ umask 077
 dir=$(mktemp -d /tmp/cu-search.XXXXXXXX)
 trap 'rm -rf -- "$dir"' EXIT
 if [[ $# -gt 1 ]]; then exit 2; fi
-case ${1:-} in ""|--accept-first|--raw|--keyboard|--cold-only) ;; *) exit 2;; esac
+case ${1:-} in ""|--accept-first|--raw|--keyboard|--cold-only|--strict-drag) ;; *) exit 2;; esac
 rounds=${CU_ROUNDS:-1}
 [[ $rounds =~ ^([1-9]|[12][0-9]|30)$ ]] || exit 2
 swiftc SearchFixture.swift -o "$dir/Search"

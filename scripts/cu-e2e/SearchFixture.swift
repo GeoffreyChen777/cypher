@@ -37,6 +37,21 @@ final class FirstMouseWeb: WKWebView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+// No AX action: this receiver needs real NSWindow routing and drag events.
+final class DragPad: NSView {
+    var downs = 0, ups = 0, moves = 0, distance = 0, start = 0
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        downs += 1
+        start = Int(event.locationInWindow.x)
+    }
+    override func mouseDragged(with event: NSEvent) {
+        moves += 1
+        distance = Int(event.locationInWindow.x) - start
+    }
+    override func mouseUp(with event: NSEvent) { ups += 1 }
+}
+
 @MainActor
 final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
     let parent = getppid()
@@ -46,9 +61,12 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     var second: NSWindow?
     let other = NSTextField(frame: NSRect(x: 12, y: 278, width: 410, height: 28))
     let next = NSTextField(frame: NSRect(x: 12, y: 220, width: 410, height: 28))
+    let pad = DragPad(frame: NSRect(x: 12, y: 100, width: 200, height: 50))
     var moved = false
     var opens = 0, submissions = 0, keys = 0, clicks = 0, activations = 0
     var scrolls = 0
+    var interrupted = false
+    let cursor = NSEvent.mouseLocation
     var drags = 0, dragX = 0
     var mouse: [String: Any] = [:]
     var loaded = 0.0
@@ -57,11 +75,13 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     var last: Data?
 
     func publish() {
+        if NSEvent.mouseLocation != cursor { interrupted = true }
         if !shield {
             if second == nil && FileManager.default.fileExists(atPath: "add-window") {
                 let extra = makeWindow()
                 extra.contentView!.addSubview(other)
                 extra.contentView!.addSubview(next)
+                extra.contentView!.addSubview(pad)
                 other.nextKeyView = next
                 extra.orderBack(nil)
                 second = extra
@@ -78,7 +98,8 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             "second": second?.windowNumber ?? 0, "other": other.stringValue,
             "nextFocused": next.currentEditor() != nil, "next": next.stringValue,
             "scrolls": scrolls, "moved": moved, "mouse": mouse, "loaded": loaded,
-            "drags": drags, "dragX": dragX
+            "drags": drags, "dragX": dragX, "interrupted": interrupted,
+            "padDown": pad.downs, "padUp": pad.ups, "padMoves": pad.moves, "distance": pad.distance
         ]
         let data = try! JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         if data != last {
@@ -88,6 +109,8 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(interrupt),
+            name: NSWorkspace.didActivateApplicationNotification, object: nil)
         if shield {
             window = makeWindow()
             window?.title = "Inactive cover"
@@ -119,6 +142,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     }
 
     func applicationDidBecomeActive(_ notification: Notification) { activations += 1 }
+    @objc func interrupt() { interrupted = true }
 
     func makeWindow() -> NSWindow {
         let w = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 440, height: 320),
