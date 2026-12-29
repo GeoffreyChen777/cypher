@@ -42,6 +42,8 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
     var moved = false
     var opens = 0, submissions = 0, keys = 0, clicks = 0, activations = 0
     var scrolls = 0
+    var mouse: [String: Any] = [:]
+    var loaded = 0.0
     var submitted = ""
     var dom: [String: Any] = [:]
     var last: Data?
@@ -67,7 +69,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             "keys": keys, "clicks": clicks, "activations": activations, "dom": dom,
             "second": second?.windowNumber ?? 0, "other": other.stringValue,
             "nextFocused": next.currentEditor() != nil, "next": next.stringValue,
-            "scrolls": scrolls, "moved": moved
+            "scrolls": scrolls, "moved": moved, "mouse": mouse, "loaded": loaded
         ]
         let data = try! JSONSerialization.data(withJSONObject: state, options: .sortedKeys)
         if data != last {
@@ -86,7 +88,13 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
             switch event.type {
             case .keyDown: self?.keys += 1
             case .scrollWheel: self?.scrolls += 1
-            default: self?.clicks += 1
+            default:
+                self?.clicks += 1
+                let p = event.locationInWindow
+                let hit = event.window?.contentView?.hitTest(p)
+                self?.mouse = ["x": p.x, "y": p.y, "key": event.window?.isKeyWindow == true,
+                               "active": NSApp.isActive, "primary": event.window === self?.window,
+                               "web": hit is WKWebView, "subtype": event.subtype.rawValue]
             }
             return event
         }
@@ -144,6 +152,7 @@ final class SearchFixture: NSObject, NSApplicationDelegate, WKScriptMessageHandl
 
     func userContentController(_ userContentController: WKUserContentController,
                                didReceive message: WKScriptMessage) {
+        if loaded == 0 { loaded = ProcessInfo.processInfo.systemUptime }
         dom = message.body as! [String: Any]
     }
 }

@@ -17,6 +17,7 @@ static _Atomic bool interrupted;
 static bool escaped;
 static int failures, posts, directed, rejected;
 static CypherDcTargetWindow target;
+static BOOL coldOnly;
 
 static BOOL check(BOOL ok, const char *name) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", name);
@@ -213,6 +214,22 @@ static void negative_cases(CGWindowID primary, CGWindowID cover) {
           "Esc callback cancels further delivery");
 }
 
+static void diagnose_hit(double x, double y) {
+    AXUIElementRef root = AXUIElementCreateApplication(target.pid);
+    AXUIElementRef hit = NULL;
+    AXError status = AXUIElementCopyElementAtPosition(root,target.origin_x+x,target.origin_y+target.height-y,&hit);
+    CFRelease(root);
+    if (!hit) { printf("hit status=%d\n",status); return; }
+    BOOL embedded = embedded_in_window(hit,target.pid,target.window_id,nil);
+    BOOL direct = exact_ax_window(hit,target.pid,target.window_id);
+    if (embedded || direct) {
+        printf("hit status=%d embedded=%d role=%s actions=%s enabled=%d bounds=%s\n",status,embedded,
+               copy_ax_string_attr(hit,kAXRoleAttribute).UTF8String,copy_ax_actions(hit).description.UTF8String,
+               copy_ax_bool_attr(hit,kAXEnabledAttribute,NO),copy_ax_bounds(hit).description.UTF8String);
+    } else puts("unbound hit");
+    CFRelease(hit);
+}
+
 static void run(void) {
     if (!check(until(^BOOL { return state() && receipt(shield); }),"disposable children ready")) return;
     pid_t pid = child.processIdentifier;
@@ -236,10 +253,36 @@ static void run(void) {
     if (above) CFRelease(above);
     check(covered && [window_info(cover)[@"bounds"] isEqual:window_info(primary)[@"bounds"]],
           "opaque fixture above target, identical geometry");
+    double start = NSProcessInfo.processInfo.systemUptime;
     NSDictionary *cold = inspect(1);
+    printf("cold=%d ageMs=%.1f inspectMs=%.1f\n",node(cold,@"Find locally") != nil,
+        (start-[state()[@"loaded"] doubleValue])*1000,(NSProcessInfo.processInfo.systemUptime-start)*1000);
     uint64_t address = [node(cold,@"Local address")[@"nativeToken"] unsignedLongLongValue];
     check(address != 0,"native field actionable");
     check(node(cold,@"Find locally") != nil,"cold web inspection");
+    if (!node(cold,@"Find locally")) {
+        AXUIElementRef w = copy_ax_window_for_cg_window(pid,primary,CGRectZero,nil);
+        for (id host in ax_copy_children_array(w)) {
+            AXUIElementRef e = (__bridge AXUIElementRef)host;
+            if (!owns_element(e,pid,YES) || ![copy_ax_string_attr(e,kAXRoleAttribute) isEqual:@"AXGroup"]) continue;
+            double mark = NSProcessInfo.processInfo.systemUptime;
+            CFIndex count = 0;
+            int polls = 0;
+            AXError err;
+            do {
+                err = AXUIElementGetAttributeValueCount(e,kAXChildrenAttribute,&count);
+                polls++;
+                if (!err && count) break;
+                usleep(3000);
+            } while (NSProcessInfo.processInfo.systemUptime-mark < .12);
+            id childNode = ax_copy_children_array(e).firstObject;
+            pid_t hostPid = element_host((AxScope){w,nil},(__bridge AXUIElementRef)childNode,e,pid);
+            printf("after first inspect deltaMs=%.1f polls=%d count=%ld err=%d attached=%d\n",
+                (NSProcessInfo.processInfo.systemUptime-mark)*1000,polls,count,err,hostPid && hostPid!=pid);
+        }
+        if (w) CFRelease(w);
+    }
+    if (coldOnly) return;
     usleep(300000);
     NSDictionary *warm = inspect(2);
     NSDictionary *find = node(warm,@"Find locally");
@@ -315,8 +358,10 @@ static void run(void) {
     if (!check(!key(36,0) && until(^BOOL { return [dom()[@"result"] isEqual:result] &&
         [dom()[@"submits"] intValue] == 1; }),"web Return actually submitted")) return;
     check(node(inspect(4),result) != nil,"result readable via production AX");
+    diagnose_hit(295,245);
     check(!click(295,245) && until(^BOOL { return [dom()[@"submits"] intValue] == 2; }),
           "web button mouse submission");
+    printf("AppKit mouse %s\n",[state()[@"mouse"] description].UTF8String);
     printf("DOM mouseDown=%d submits=%d\n",[dom()[@"downs"] intValue],[dom()[@"submits"] intValue]);
     if ([dom()[@"active"] isEqual:@"q"]) {
         if (!check(!key(48,kCGEventFlagMaskAlternate) && until(^BOOL {
@@ -365,6 +410,7 @@ int main(int argc, char **argv) {
         setbuf(stdout,NULL);
         if (argc < 2 || !AXIsProcessTrusted()) { puts("BLOCKED: AX"); return 2; }
         bundle = @(argv[1]);
+        coldOnly = argc == 3 && !strcmp(argv[2],"--cold-only");
         [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidActivateApplicationNotification
             object:nil queue:nil usingBlock:^(NSNotification *note) { interrupted = true; }];
         double x,y;
@@ -412,7 +458,7 @@ int main(int argc, char **argv) {
               "shield zero input");
         check(!interrupted && ![state()[@"activations"] intValue] && ![s[@"activations"] intValue],
               "no activation or cursor drift");
-        check(directed > 0 && !rejected,"all tagged event destinations verified");
+        check((coldOnly ? directed == 0 : directed > 0) && !rejected,"all tagged event destinations verified");
         printf("samples=%d maxGapMs=%.1f directed=%d rejected=%d failures=%d\n",
                samples,maxGap/1e6,directed,rejected,failures);
         for (NSTask *task in @[child,shield]) {
