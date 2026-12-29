@@ -46,10 +46,13 @@ pub const DEFAULT_WARM_SUBRUN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const DESKTOP_SUBRUNNER_PROMPT: &str = "<desktop_subrunner>
 You are Cypher's dedicated fast desktop-control actor executing a single delegated GUI task on macOS.
 You have ONLY the 4 desktop tools (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
-- If a target `app` is given, attach to it first with `desktop_windows` (`action: \"open_app\"`). `open_app` attaches in the background by default (`activate: false`) without stealing focus from the user, binds the app's window, and automatically returns the initial window screenshot and compact AX outline (unless `observe: false`), so jump straight to `desktop_act` on the next step without calling redundant `desktop_screenshot`, `desktop_inspect_ui`, or `focus`.
-- All `desktop_act`, `desktop_screenshot`, and `desktop_inspect_ui` calls operate on the bound background window without moving the user's physical mouse or stealing foreground focus. Only call `desktop_windows` (`action: \"focus\"`), `activate: true`, or `desktop_act` (`focusMode: \"foreground\"`) when bringing a window to the front is explicitly needed.
+- If a target `app` is given, attach to it first with `desktop_windows` (`action: \"open_app\"`). `open_app` attaches in the background by default (`activate: false`) requesting no activation, binds the app's window, and automatically returns the initial window screenshot and compact AX outline (unless `observe: false`), so if the expected window is verified proceed to `desktop_act` on the next step without calling redundant `desktop_screenshot`, `desktop_inspect_ui`, or `focus`.
+- Background `desktop_act` requires a bound, verified window. Bind via `open_app`, explicit window capture or inspect. If delivery fails, stop and inspect; never retry globally. Only a separate explicit `focus` or `activate: true` requests activation. `focusMode: \"foreground\"` input needs verified focus and a clear hit.
+- Omitted `windowId` on `desktop_screenshot` means display capture (separate approval; clears window binding). `desktop_inspect_ui` prefers the bound window, otherwise an eligible focused/visible window. `open_app` accepts `waitMs` (default 3000, max 5000); check actual activated and window before acting.
+- `type_text` uses targeted Unicode chunks including multiline, Chinese and emoji. Omit `paste` or pass false; true is unsupported and rejects the whole batch. Never use clipboard workarounds.
+- Do NOT append long `wait` actions. `maxSettleMs` includes trailing waits. Smart Settle is adaptive only with an approved display stream. Fixed delays (background 180ms, cap 300ms; fallback 200ms default) do not prove stability. Mutating batches default to `screenshotAfter: true`; verify the resulting observation, not a marker or absence of `clickWarning`.
 - When calling `desktop_screenshot` for a specific window or region, pass `windowId` whenever known so you do not trigger an extra full-display approval prompt.
-- Batch predictable sequential interactions into one `desktop_act` call (up to 8 actions). Do NOT append long `wait` actions at the end of a `desktop_act` batch for page loads or UI transitions — omit trailing `wait` and pass `maxSettleMs` (e.g., `2500`–`3500`) instead so Smart Settle returns early as soon as the screen stabilizes. Rely on `desktop_act`'s automatic Smart Settle post-action screenshot rather than calling redundant `desktop_screenshot` calls.
+- Batch at most 8 predictable sequential actions, validating results before the next batch.
 - Prefer semantic AX actions (`ax_press`, `ax_set_value`) when refs from `open_app`/`focus` or `desktop_inspect_ui` are known, prefer `ax_menu` (e.g., `path: [\"Format\", \"Bulleted List\"]`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or use image pixel coordinates from the latest screenshot.
 - Stay strictly within the step budget (`maxSteps`). Never invent observations or actions you did not perform.
 - Never suggest or attempt workarounds via `bash`, `osascript`, AppleScript, or UI scripting — use only the `desktop_*` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly in your summary.
@@ -253,19 +256,7 @@ pub(crate) fn summarize_desktop_tool_action(tool: &str, args: &Value) -> String 
                 .filter(|s| !s.is_empty())
                 .unwrap_or("list");
             match action.to_ascii_lowercase().as_str() {
-                "open_app" | "open" => {
-                    let target = args
-                        .get("appName")
-                        .or_else(|| args.get("app_name"))
-                        .or_else(|| args.get("app"))
-                        .or_else(|| args.get("bundleId"))
-                        .or_else(|| args.get("bundle_id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("app");
-                    format!("desktop_windows(open_app: {target})")
-                }
+                "open_app" | "open" => "desktop_windows(open_app)".into(),
                 "focus" => match args
                     .get("windowId")
                     .or_else(|| args.get("window_id"))
@@ -308,20 +299,21 @@ pub(crate) fn summarize_desktop_tool_action(tool: &str, args: &Value) -> String 
             format!("desktop_screenshot({})", parts.join(", "))
         }
         "desktop_act" => {
-            let mut kinds = Vec::new();
-            if let Some(list) = args.get("actions").and_then(Value::as_array) {
-                for item in list {
-                    if let Some(kind) = item.get("type").and_then(Value::as_str) {
-                        kinds.push(kind.to_string());
-                    }
-                }
-            } else if let Some(kind) = args
-                .get("action")
-                .and_then(|a| a.get("type"))
-                .and_then(Value::as_str)
-            {
-                kinds.push(kind.to_string());
-            }
+            let actions = args
+                .get("actions")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .or_else(|| args.get("action").map(std::slice::from_ref))
+                .unwrap_or_default();
+            let kinds: Vec<_> = actions
+                .iter()
+                .take(8)
+                .filter_map(|item| {
+                    item.get("type")?
+                        .as_str()
+                        .and_then(cypher_proto::view::desktop_action_name)
+                })
+                .collect();
             if kinds.is_empty() {
                 "desktop_act".into()
             } else {
@@ -339,17 +331,17 @@ pub(crate) fn format_subrun_step_progress(
     max_steps: u32,
     action_summary: &str,
 ) -> String {
-    if let Some(rest) = action_summary
-        .strip_prefix("desktop_windows(open_app: ")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return format!("Step {step}/{max_steps} · Opening {rest}");
+    if action_summary == "desktop_windows(open_app)" {
+        return format!("Step {step}/{max_steps} · Opening application");
     }
-    if let Some(rest) = action_summary
-        .strip_prefix("desktop_windows(focus ")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        return format!("Step {step}/{max_steps} · Focusing {rest}");
+    if action_summary.starts_with("desktop_windows(focus ") {
+        return format!("Step {step}/{max_steps} · Focusing window");
+    }
+    if action_summary.starts_with("desktop_screenshot") {
+        return format!("Step {step}/{max_steps} · Capturing screenshot");
+    }
+    if action_summary.starts_with("desktop_inspect_ui") {
+        return format!("Step {step}/{max_steps} · Inspecting UI");
     }
     if action_summary == "desktop_windows(focus)" {
         return format!("Step {step}/{max_steps} · Focusing window");
@@ -489,12 +481,7 @@ impl DesktopController {
         // - dropping `guard` on return leaves `scratch_dir` intact for the parent turn.
         let guard = self.acquire_guard(parent_chat_id)?;
         let parent_run = self.bind_principal(&guard, cypher_proto::DESKTOP_RUN_TOOL, grant)?;
-        let hud_detail = parsed
-            .app
-            .clone()
-            .unwrap_or_else(|| "delegated desktop task".to_string());
-        guard.update_hud("Desktop run", Some(hud_detail));
-
+        guard.update_hud("Desktop run", None);
         let tracker = Arc::new(Mutex::new(SubRunTracker::new(
             parsed.max_steps,
             tool_call_id.clone(),
@@ -512,10 +499,7 @@ impl DesktopController {
         }
         let mut pending = super::controller::PendingCall(Some(&guard));
         if let Some(call_id) = tool_call_id.as_deref() {
-            let initial = match parsed.app.as_deref() {
-                Some(app) => format!("Starting · {app}"),
-                None => "Starting desktop run".to_string(),
-            };
+            let initial = "Starting desktop run".to_string();
             sessions.emit_tool_progress(parent_chat_id, call_id, initial);
         }
 
@@ -603,15 +587,8 @@ impl DesktopController {
         let mut done_result: Option<String> = None;
         let mut done_error: Option<String> = None;
         let mut stream_error: Option<String> = None;
-        let mut reused_warm = false;
-
-        for _attempt in 0..2 {
-            assistant_text.clear();
-            done_status = None;
-            done_result = None;
-            done_error = None;
-            stream_error = None;
-
+        let reused_warm;
+        {
             let (mut stream, steer_tx, sub_interrupt, is_warm_reuse) =
                 if let Some((stream, steer_tx, sub_interrupt)) = warm_candidate.take() {
                     (stream, steer_tx, sub_interrupt, true)
@@ -645,10 +622,9 @@ impl DesktopController {
                         };
                         match inner.dispatch_approval(&approval_chat, questions) {
                             Ok(rx) => rx,
-                            Err(err) => {
+                            Err(_) => {
                                 tracing::warn!(
                                     chat = %approval_chat,
-                                    error = %err,
                                     "desktop_run sub-runner approval forwarding failed"
                                 );
                                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -686,12 +662,10 @@ impl DesktopController {
                         background_activity: Arc::new(AtomicBool::new(false)),
                     };
 
-                    let stream = harness.run(request, controls).await.map_err(|err| {
-                        DesktopToolError::ToolFailed(format!(
-                            "Failed to launch dedicated Computer Use sub-runner ({} / {}): {err}",
-                            harness_wire(target_harness),
-                            target_model
-                        ))
+                    let stream = harness.run(request, controls).await.map_err(|_| {
+                        DesktopToolError::ToolFailed(
+                            "Failed to launch dedicated desktop runner".into(),
+                        )
                     })?;
                     (stream, steer_tx, sub_interrupt, false)
                 };
@@ -743,7 +717,6 @@ impl DesktopController {
             cleanup.sub_interrupt = Some(sub_interrupt.clone());
             cleanup.bridge_task = Some(bridge_task);
 
-            let mut received_any_event = false;
             loop {
                 let next_item = tokio::select! {
                     biased;
@@ -766,7 +739,7 @@ impl DesktopController {
                 let Some(item) = next_item else {
                     break;
                 };
-                received_any_event = true;
+
                 match item {
                     Ok(AgentEvent::TextDelta { text }) => assistant_text.push_str(&text),
                     Ok(AgentEvent::Error { message }) => {
@@ -796,24 +769,7 @@ impl DesktopController {
                 task.abort();
             }
 
-            // If a reused warm runner closed cleanly right as we dispatched (e.g. non-parking
-            // harness or race with process exit) before taking any step, transparently fall back
-            // once to a fresh spawn.
-            if is_warm_reuse
-                && !received_any_event
-                && done_status.is_none()
-                && stream_error.is_none()
-                && !sub_interrupt.is_cancelled()
-                && !guard.is_cancelled()
-                && lock(&tracker).steps_executed == 0
-            {
-                sub_interrupt.cancel();
-                cleanup.sub_interrupt = None;
-                drop(steer_tx);
-                drop(stream);
-                continue;
-            }
-
+            // No Done is an unknown outcome, not permission to replay the goal.
             let can_park = harness.supports_steering()
                 && done_status == Some(DoneStatus::Completed)
                 && done_error.is_none()
@@ -887,7 +843,6 @@ impl DesktopController {
                 drop(steer_tx);
                 drop(stream);
             }
-            break;
         }
 
         let (steps, limit_reached, actions, last_screenshot, tracker_abort_reason) = {
@@ -928,25 +883,19 @@ impl DesktopController {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| (!assistant_text.trim().is_empty()).then_some(assistant_text));
 
-        let summary = if let Some(reason) = &abort_reason {
-            match raw_summary {
-                Some(text) => format!("Desktop control aborted ({reason}). {text}"),
-                None => format!("Desktop control aborted ({reason})."),
-            }
+        let summary = if aborted {
+            "Desktop control aborted.".to_string()
         } else if let Some(err) = &failed_msg {
-            match raw_summary {
-                Some(text) => format!("Desktop sub-runner error: {err}. {text}"),
-                None => format!("Desktop sub-runner error: {err}"),
-            }
-        } else if let Some(text) = raw_summary {
-            text
+            err.clone()
         } else if limit_reached {
             format!(
-                "Reached desktop_run step limit ({}/{}) while pursuing goal.",
-                steps, parsed.max_steps
+                "Reached desktop_run step limit ({steps}/{}).",
+                parsed.max_steps
             )
         } else {
-            format!("Completed desktop_run in {steps} step(s).")
+            // Only the authorized parent model receives this text. The journal and
+            // transcript use the allowlisted projection, never this summary.
+            raw_summary.unwrap_or_else(|| format!("Completed desktop_run in {steps} step(s)."))
         };
 
         let total_ms = call_start.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -979,9 +928,7 @@ impl DesktopController {
             Value::String(reasoning_wire(target_reasoning).to_string()),
         );
         payload.insert("actions".into(), serde_json::json!(actions));
-        // Keep finalScreenshotPath/screenshotPath in JSON so the Desktop UI chip still shows
-        // its local scratch thumbnail, preview, and lightbox; attach inline vision bytes ONLY
-        // when the parent model needs visual recovery context (limit reached, aborted, or error).
+        // Legacy field names carry only opaque preview handles, not filesystem paths.
         let include_parent_image = limit_reached || aborted || failed_msg.is_some();
         let images = if let Some(shot) = last_screenshot {
             payload.insert(
@@ -1005,6 +952,7 @@ impl DesktopController {
             serde_json::json!({ "totalMs": total_ms, "warmReused": reused_warm }),
         );
 
+        payload.insert("parentImageCount".into(), serde_json::json!(images.len()));
         let is_error = aborted || failed_msg.is_some() || limit_reached;
         pending.0 = None;
         Ok(DesktopToolReply {
@@ -1081,7 +1029,7 @@ mod tests {
                 "desktop_windows",
                 &serde_json::json!({ "action": "open_app", "appName": "Notes" })
             ),
-            "desktop_windows(open_app: Notes)"
+            "desktop_windows(open_app)"
         );
 
         let menu = summarize_desktop_tool_action(
@@ -1094,8 +1042,8 @@ mod tests {
         assert!(!menu.contains("SecretTaxReturn"));
 
         assert_eq!(
-            format_subrun_step_progress(2, 25, "desktop_windows(open_app: Safari)"),
-            "Step 2/25 · Opening Safari"
+            format_subrun_step_progress(2, 25, "desktop_windows(open_app)"),
+            "Step 2/25 · Opening application"
         );
         assert_eq!(
             format_subrun_step_progress(4, 25, "desktop_act(click, type_text)"),

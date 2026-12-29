@@ -187,15 +187,15 @@ pub struct SessionScreenshotSpace {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum ApprovalKey {
-    BundleId(String),
+    BundleId(String, u32),
     Process { pid: u32, app_name_lower: String },
-    DisplayCapture,
+    DisplayCapture(Option<u32>),
 }
 
 impl ApprovalKey {
     fn for_window(pid: u32, app_name: &str, bundle_id: Option<&str>) -> Self {
         if let Some(bid) = bundle_id.map(str::trim).filter(|s| !s.is_empty()) {
-            Self::BundleId(bid.to_ascii_lowercase())
+            Self::BundleId(bid.to_ascii_lowercase(), pid)
         } else {
             Self::Process {
                 pid,
@@ -273,6 +273,7 @@ pub(super) struct DesktopInner {
     runtime: Mutex<Option<RuntimeLinks>>,
     approval_override: Mutex<Option<ApprovalBridge>>,
     lock_state: Mutex<Option<ActiveDesktopLock>>,
+    retiring: std::sync::atomic::AtomicBool,
     next_lock_id: Mutex<u64>,
     approvals: Mutex<HashMap<String, SessionApprovals>>,
     pub(super) active_subruns: Mutex<HashMap<String, Arc<Mutex<SubRunTracker>>>>,
@@ -557,6 +558,7 @@ impl DesktopController {
                 runtime: Mutex::new(None),
                 approval_override: Mutex::new(None),
                 lock_state: Mutex::new(None),
+                retiring: std::sync::atomic::AtomicBool::new(false),
                 next_lock_id: Mutex::new(1),
                 approvals: Mutex::new(HashMap::new()),
                 active_subruns: Mutex::new(HashMap::new()),
@@ -569,9 +571,14 @@ impl DesktopController {
     /// Replace host desktop configuration (e.g., headed desktop startup or test injection).
     /// Switching off `local_desktop_mode` immediately releases any active lock.
     pub fn configure(&self, host: DesktopHostConfig) {
-        let local_desktop_mode = host.local_desktop_mode;
+        let changed = {
+            let previous = lock(&self.inner.host);
+            previous.host_pid != host.host_pid
+                || !Arc::ptr_eq(&previous.backend, &host.backend)
+                || !host.local_desktop_mode
+        };
         *lock(&self.inner.host) = host;
-        if !local_desktop_mode {
+        if changed {
             self.inner
                 .release_lock(None, ReleaseReason::SettingsDisabled, false);
         }
@@ -622,8 +629,9 @@ impl DesktopController {
         &self,
         settings: &ComputerUseSettings,
     ) -> Result<ComputerUseSettings, EngineError> {
+        let previous = self.inner.settings.load()?;
         let saved = self.inner.settings.save(settings)?;
-        if !saved.enabled || self.active_lock_holder().is_some() {
+        if !saved.enabled || previous != saved {
             self.inner
                 .release_lock(None, ReleaseReason::SettingsDisabled, false);
         }
@@ -866,6 +874,15 @@ impl DesktopController {
 
         let (lock_id, cancel, async_cancel, newly_acquired, guard_label) = {
             let mut slot = lock(&self.inner.lock_state);
+            if self
+                .inner
+                .retiring
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return Err(DesktopToolError::ToolFailed(
+                    "Desktop control is stopping".into(),
+                ));
+            }
             if let Some(active) = slot.as_mut() {
                 if active.chat_id != chat_id {
                     return Err(DesktopToolError::ToolFailed(format!(
@@ -1478,6 +1495,29 @@ impl DesktopController {
         {
             return Err(failed(stale_window()));
         }
+        // A cold-launch approval covers only the process that actually started,
+        // not every process with that bundle ID for the rest of the session.
+        if resolved.pid.is_none() {
+            let slot = lock(&self.inner.lock_state);
+            if !slot
+                .as_ref()
+                .is_some_and(|a| a.lock_id == guard.lock_id && !a.cancel.is_cancelled())
+            {
+                return Err(failed(stale_window()));
+            }
+            if let Some(set) = lock(&self.inner.approvals).get_mut(guard.chat_id()) {
+                set.approved.remove(&ApprovalKey::for_window(
+                    0,
+                    &resolved.app_name,
+                    resolved.bundle_id.as_deref(),
+                ));
+                set.approved.insert(ApprovalKey::for_window(
+                    outcome.pid.unwrap(),
+                    &outcome.app_name,
+                    outcome.bundle_id.as_deref(),
+                ));
+            }
+        }
 
         // Wait briefly (bounded, immediately cancellable by Esc) for a visible window to appear.
         let settle_start = std::time::Instant::now();
@@ -1675,21 +1715,11 @@ impl DesktopController {
                         "observe_window AX snapshot rejected by policy; omitting"
                     );
                 }
-                Ok(Err(err)) => {
-                    tracing::debug!(
-                        chat = %guard.chat_id(),
-                        window_id,
-                        error = %err,
-                        "observe_window AX inspect skipped"
-                    );
+                Ok(Err(_)) => {
+                    tracing::debug!(window_id, "observe_window AX inspect skipped");
                 }
-                Err(err) => {
-                    tracing::debug!(
-                        chat = %guard.chat_id(),
-                        window_id,
-                        error = %err,
-                        "observe_window AX task failed"
-                    );
+                Err(_) => {
+                    tracing::debug!(window_id, "observe_window AX task failed");
                 }
             }
 
@@ -1703,30 +1733,15 @@ impl DesktopController {
                         });
                         obs.capture_ms = Some(capture_ms);
                     }
-                    Err(err) => {
-                        tracing::debug!(
-                            chat = %guard.chat_id(),
-                            window_id,
-                            error = %err,
-                            "observe_window screenshot persist skipped"
-                        );
+                    Err(_) => {
+                        tracing::debug!(window_id, "observe_window screenshot persist skipped");
                     }
                 },
-                Ok(Err(err)) => {
-                    tracing::debug!(
-                        chat = %guard.chat_id(),
-                        window_id,
-                        error = %err,
-                        "observe_window screenshot capture skipped"
-                    );
+                Ok(Err(_)) => {
+                    tracing::debug!(window_id, "observe_window screenshot capture skipped");
                 }
-                Err(err) => {
-                    tracing::debug!(
-                        chat = %guard.chat_id(),
-                        window_id,
-                        error = %err,
-                        "observe_window screenshot task failed"
-                    );
+                Err(_) => {
+                    tracing::debug!(window_id, "observe_window screenshot task failed");
                 }
             }
         }
@@ -1744,8 +1759,6 @@ impl DesktopController {
     ) -> Result<DesktopToolReply, DesktopToolError> {
         let call_start = std::time::Instant::now();
         guard.ensure_not_cancelled()?;
-        self.inner.ensure_esc_monitor_for_accessibility(guard)?;
-
         let listed = self.list_windows_filtered(guard).await?;
         let bound_window_id = {
             let slot = lock(&self.inner.lock_state);
@@ -1917,12 +1930,23 @@ impl DesktopController {
                 self.ensure_display_capture_approved(guard, display_id, tool_call_id)
                     .await?;
                 guard.update_hud("Capturing screenshot", Some("display".into()));
-                self.inner.ensure_capture_stream_started(guard);
+                // The persistent stream targets the main display only.
+                if display_id.is_none() {
+                    self.inner.ensure_capture_stream_started(guard);
+                }
                 None
             }
         };
         guard.ensure_not_cancelled()?;
-        self.inner.bind(guard, expected.as_ref(), false)?;
+        if !lock(&self.inner.lock_state).as_ref().is_some_and(|a| {
+            a.lock_id == guard.lock_id
+                && a.bound
+                    .as_ref()
+                    .zip(expected.as_ref())
+                    .is_some_and(|(a, b)| same_window(a, b))
+        }) {
+            self.inner.bind(guard, None, true)?;
+        }
         self.inner.clear_screenshot(guard);
 
         let capture_start = std::time::Instant::now();
@@ -2007,8 +2031,8 @@ impl DesktopController {
         };
 
         let screenshot_path = save_scratch_screenshot(&scratch_dir, &file_name, &output.bytes)
-            .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-        {
+            .map_err(|_| DesktopToolError::ToolFailed("Cannot save the local screenshot".into()))?;
+        let preview = {
             let mut slot = lock(&self.inner.lock_state);
             let Some(active) = slot
                 .as_mut()
@@ -2017,23 +2041,29 @@ impl DesktopController {
                 let _ = std::fs::remove_file(&screenshot_path);
                 return Err(failed(stale_window()));
             };
+            active.bound = expected.cloned();
             active.last_screenshot = Some(SessionScreenshotSpace {
                 coordinate_space: output.coordinate_space,
                 window_id: output.window_id,
                 display_id: output.display_id,
             });
-        }
+            super::preview::stage(
+                guard.chat_id(),
+                active.run.as_deref().unwrap_or_default(),
+                &output.bytes,
+            )
+        };
         let mime_type = output.format.mime_type().to_string();
         let encoded = BASE64_STANDARD.encode(&output.bytes);
         self.inner.record_subrun_screenshot(
             guard.chat_id(),
-            screenshot_path.to_string_lossy().into_owned(),
+            preview.clone(),
             encoded.clone(),
             mime_type.clone(),
         );
 
         let metadata = serde_json::json!({
-            "screenshotPath": screenshot_path.to_string_lossy(),
+            "screenshotPath": preview,
             "mimeType": mime_type,
             "bytesLen": output.bytes.len(),
             "displayId": output.display_id,
@@ -2071,6 +2101,7 @@ impl DesktopController {
             .filter(|a| a.lock_id == guard.lock_id)
             .and_then(|a| a.bound.clone());
         let mutating = batch_has_mutating_action(&actions);
+        let mut ax_identities = vec![None; actions.len()];
         if mutating && bound_window.is_none() && focus_mode == FocusMode::Foreground {
             if let Some(pid) = guard.backend.frontmost_pid().map_err(failed)? {
                 let app = guard.backend.app_identity_for_pid(pid).map_err(failed)?;
@@ -2089,7 +2120,7 @@ impl DesktopController {
             let win = bound_window
                 .as_ref()
                 .ok_or_else(|| failed(stale_window()))?;
-            for action in &actions {
+            for (index, action) in actions.iter().enumerate() {
                 if let DesktopAction::AxPress { ref_id }
                 | DesktopAction::AxSetValue { ref_id, .. } = action
                 {
@@ -2102,6 +2133,7 @@ impl DesktopController {
                         .ui_refs
                         .resolve_with_generation(ref_id, parsed.expected_generation)
                         .map_err(failed)?;
+                    ax_identities[index] = Some((entry.generation, entry.native_token));
                     if entry.window_id != Some(win.window_id)
                         || entry.pid != win.pid
                         || entry.bundle_id != win.bundle_id
@@ -2236,7 +2268,9 @@ impl DesktopController {
                             reason: "desktop control stopped".into(),
                         });
                     }
-                    Some(DesktopTarget::from_window(win, focus_mode))
+                    let mut target = DesktopTarget::from_window(win, focus_mode);
+                    target.ax_identity = ax_identities[index];
+                    Some(target)
                 };
 
                 let is_ax = matches!(
@@ -2452,8 +2486,8 @@ impl DesktopController {
             completed = outcome.completed.len(),
             act_ms,
             ax_ms = ?ax_ms_opt,
-            settle_ms = 0u64,
-            settle_mode = SettleMode::Skipped.as_str(),
+            settle_ms = settle,
+            settle_mode = mode.as_str(),
             total_ms,
             has_warning = hit_mismatch.is_some(),
             "desktop_act completed"
@@ -2804,7 +2838,7 @@ impl DesktopController {
     ) -> Result<(), DesktopToolError> {
         if self
             .inner
-            .is_approved(guard.chat_id(), &ApprovalKey::DisplayCapture)
+            .is_approved(guard.chat_id(), &ApprovalKey::DisplayCapture(display_id))
         {
             return Ok(());
         }
@@ -2813,7 +2847,7 @@ impl DesktopController {
             display_capture_approval_question(question_id.clone(), display_id, tool_call_id);
         self.request_approval(
             guard,
-            ApprovalKey::DisplayCapture,
+            ApprovalKey::DisplayCapture(display_id),
             question_id,
             question,
             "display capture",
@@ -2850,7 +2884,7 @@ impl DesktopController {
             }
         };
 
-        let approved_all_apps = !matches!(key, ApprovalKey::DisplayCapture)
+        let approved_all_apps = !matches!(key, ApprovalKey::DisplayCapture(_))
             && answers.iter().any(|ans| {
                 (ans.question_id == question_id || ans.question_id.is_empty())
                     && ans
@@ -2977,7 +3011,8 @@ impl DesktopInner {
     fn is_approved(&self, chat_id: &str, key: &ApprovalKey) -> bool {
         lock(&self.approvals).get(chat_id).is_some_and(|set| {
             set.approved.contains(key)
-                || (set.allow_all_non_sensitive_apps && !matches!(key, ApprovalKey::DisplayCapture))
+                || (set.allow_all_non_sensitive_apps
+                    && !matches!(key, ApprovalKey::DisplayCapture(_)))
         })
     }
 
@@ -3397,6 +3432,8 @@ impl DesktopInner {
                 lock(&self.approvals).retain(|key, _| only_chat_id.is_some_and(|chat| chat != key));
             }
             if matches {
+                self.retiring
+                    .store(true, std::sync::atomic::Ordering::Release);
                 if let Some(active) = slot.as_ref() {
                     active.cancel.cancel(reason.message());
                     active.async_cancel.cancel();
@@ -3411,6 +3448,8 @@ impl DesktopInner {
             self.evict_warm_subruns(Some(&chat_id));
         }
         teardown_lock(removed, reason, from_escape_callback);
+        self.retiring
+            .store(false, std::sync::atomic::Ordering::Release);
         Some(chat_id)
     }
 
@@ -3423,6 +3462,8 @@ impl DesktopInner {
         let removed = {
             let mut slot = lock(&self.lock_state);
             if let Some(active) = slot.as_ref().filter(|a| a.lock_id == lock_id) {
+                self.retiring
+                    .store(true, std::sync::atomic::Ordering::Release);
                 active.cancel.cancel(reason.message());
                 active.async_cancel.cancel();
                 if !matches!(
@@ -3444,6 +3485,8 @@ impl DesktopInner {
             self.evict_warm_subruns(Some(&chat_id));
         }
         teardown_lock(removed, reason, from_escape_callback);
+        self.retiring
+            .store(false, std::sync::atomic::Ordering::Release);
         Some(chat_id)
     }
 }
@@ -3475,14 +3518,8 @@ fn teardown_lock(mut active: ActiveDesktopLock, reason: ReleaseReason, from_esca
     if let Err(err) = active.backend.hide_hud() {
         tracing::debug!(error = %err, "desktop HUD hide failed on lock release");
     }
-    if active.scratch_dir.exists()
-        && let Err(err) = std::fs::remove_dir_all(&active.scratch_dir)
-    {
-        tracing::warn!(
-            path = %active.scratch_dir.display(),
-            error = %err,
-            "failed to remove desktop scratch directory"
-        );
+    if active.scratch_dir.exists() && std::fs::remove_dir_all(&active.scratch_dir).is_err() {
+        tracing::warn!("failed to remove desktop scratch directory");
     }
     if let Some(esc_guard) = active.esc_guard.take() {
         if from_escape_callback {
@@ -3561,12 +3598,8 @@ fn sweep_stale_scratch(scratch_root: &Path) {
         } else {
             std::fs::remove_file(&path)
         };
-        if let Err(err) = res {
-            tracing::warn!(
-                path = %path.display(),
-                error = %err,
-                "failed to sweep stale desktop scratch entry"
-            );
+        if res.is_err() {
+            tracing::warn!("failed to sweep stale desktop scratch entry");
         }
     }
 }

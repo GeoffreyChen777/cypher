@@ -863,6 +863,7 @@ export async function createRealSessionOpener(runtimeDir) {
       agentDir,
       packageDir,
       env: envWithDesktop,
+      desktopGrant: typeof frame.desktopGrant === "string" ? frame.desktopGrant : undefined,
       hasToolAllowlist: lockedTools !== undefined,
       lockedTools,
       mcpEnabled: !noMcp,

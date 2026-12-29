@@ -83,6 +83,34 @@ pub struct RpcClient {
     redial: Option<Redialer>,
 }
 
+// Unlike ordinary unary writes, desktop operations become unsafe when their
+// caller leaves. Mirror engine-client.mjs's explicit AbortSignal cancellation.
+struct CancelDesktopCall<'a>(&'a Conn, u64);
+
+impl Drop for CancelDesktopCall<'_> {
+    fn drop(&mut self) {
+        let Self(conn, id) = *self;
+        if conn.shared.lock().remove(&id).is_none() {
+            return; // route_frame already delivered the response
+        }
+        let frame = ClientFrame {
+            id,
+            method: None,
+            params: serde_json::Value::Null,
+            cancel: true,
+        };
+        if let Ok(line) = serde_json::to_string(&frame)
+            && let Err(mpsc::error::TrySendError::Full(line)) = conn.out.try_send(line)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let out = conn.out.clone();
+            handle.spawn(async move {
+                let _ = out.send(line).await;
+            });
+        }
+    }
+}
+
 impl Conn {
     fn new(out: mpsc::Sender<String>, mut inbound: mpsc::Receiver<String>) -> Self {
         let shared = Arc::new(Shared {
@@ -135,6 +163,7 @@ impl Conn {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.shared.lock().insert(id, Pending::Call(tx));
+        let _cancel = (method == crate::methods::DESKTOP_TOOL).then(|| CancelDesktopCall(self, id));
         self.send(ClientFrame {
             id,
             method: Some(method.into()),

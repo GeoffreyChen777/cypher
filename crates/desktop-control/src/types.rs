@@ -429,7 +429,7 @@ pub enum FocusMode {
     /// Sky-style background delivery (PID-targeted events & AX without focus stealing).
     #[default]
     Background,
-    /// Explicit foreground delivery (activating target window and posting global events).
+    /// Explicit foreground delivery to a verified focused target; never auto-activate.
     Foreground,
 }
 
@@ -446,6 +446,9 @@ impl FocusMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopTarget {
+    /// Pinned by the controller, not available to model-supplied JSON.
+    #[serde(skip)]
+    pub ax_identity: Option<(u64, Option<u64>)>,
     pub pid: u32,
     pub window_id: u32,
     pub origin_x: f64,
@@ -463,6 +466,7 @@ pub struct DesktopTarget {
 impl DesktopTarget {
     pub fn from_window(win: &WindowInfo, focus_mode: FocusMode) -> Self {
         Self {
+            ax_identity: None,
             pid: win.pid,
             window_id: win.window_id,
             origin_x: win.bounds.x,
@@ -477,6 +481,20 @@ impl DesktopTarget {
 
     pub const fn bounds(&self) -> Rect {
         Rect::new(self.origin_x, self.origin_y, self.width, self.height)
+    }
+
+    pub fn check_ref(&self, entry: &crate::UiRefEntry) -> crate::DesktopResult<()> {
+        if self.pid != entry.pid
+            || Some(self.window_id) != entry.window_id
+            || self.bundle_id != entry.bundle_id
+            || self.ax_identity != Some((entry.generation, entry.native_token))
+        {
+            return Err(crate::DesktopError::StaleRef {
+                ref_id: entry.ref_id.clone(),
+                detail: "Target or AX generation changed".into(),
+            });
+        }
+        Ok(())
     }
 }
 

@@ -376,6 +376,11 @@ pub fn kept_args(value: &Value) -> Option<Value> {
 /// MCP call without a row the generic argument summary, else nothing.
 pub fn kept_input(call: &crate::ToolCall) -> Option<Value> {
     use crate::ToolCall;
+    if super::desktop_tool_kind(call).is_some()
+        && let ToolCall::Unknown { input, .. } = call
+    {
+        return input.as_ref().map(super::desktop_safe_input);
+    }
     match call {
         ToolCall::Mcp { input, .. } => input.as_ref().and_then(kept_args),
         ToolCall::Unknown { name, input } => {

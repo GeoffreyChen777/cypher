@@ -141,6 +141,13 @@ impl<'a> Segment<'a> {
 
     /// Finalize the entry with `status`; an entry that never streamed is not written.
     fn finish(&mut self, status: MessageStatus) -> Result<(), DocError> {
+        for part in &mut self.folded {
+            if let MessagePart::Tool { call, progress, .. } = part
+                && cypher_proto::view::desktop_tool_kind(call).is_some()
+            {
+                *progress = None;
+            }
+        }
         let writer = self.writer.take();
         let rendered = render_parts(&self.folded);
         let mut writer = match writer {
@@ -257,6 +264,7 @@ struct RunLoop<'r> {
     /// echo would mint an orphan chip mid-text in the NEXT segment — the
     /// mid-word transcript splits.
     seen_tools: std::collections::HashSet<String>,
+    desktop_calls: std::collections::HashSet<String>,
     /// Set when the engine interrupts the run: the harness gets this long to
     /// end its own stream (its token was cancelled); past it, a terminal Done
     /// is synthesized.
@@ -456,6 +464,7 @@ impl<'r> RunLoop<'r> {
             doc,
             seg: Segment::new(doc, device_id),
             seen_tools: std::collections::HashSet::new(),
+            desktop_calls: Default::default(),
             interrupt_deadline: None,
             interrupted: false,
             saw_session_started: false,
@@ -777,8 +786,55 @@ impl<'r> RunLoop<'r> {
 
     /// Process one event: projections, filters, the startup retry, steer
     /// boundaries, then publish + fold, settling a terminal Done.
-    fn handle(&mut self, event: AgentEvent) -> Flow {
+    fn handle(&mut self, mut event: AgentEvent) -> Flow {
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
+        // The authorized harness already received the full RPC response. Nothing
+        // downstream (journal, subscribers, sidecars, synced doc) needs its text.
+        match &mut event {
+            AgentEvent::ToolCall { id, call }
+                if cypher_proto::view::desktop_tool_kind(call).is_some() =>
+            {
+                self.desktop_calls.insert(id.clone());
+                *call = sanitize_tool_call(call);
+            }
+            AgentEvent::ToolResult {
+                id,
+                output,
+                diff,
+                permission,
+                ..
+            } if self.desktop_calls.contains(id) => {
+                let raw = output
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let mut safe = cypher_proto::view::desktop_safe_output(&raw);
+                if let Some(handle) = safe["screenshotPath"].as_str()
+                    && !crate::computer_use::preview::claim(
+                        handle,
+                        chat_id,
+                        self.scope.run_id,
+                        self.seg.device_id,
+                        &self.seg.entry_id,
+                    )
+                {
+                    safe.as_object_mut().unwrap().remove("screenshotPath");
+                }
+                *output = Some(safe.to_string());
+                *diff = None;
+                if let Some(p) = permission {
+                    p.purpose = None;
+                    p.rule = None;
+                }
+            }
+            AgentEvent::ToolProgress { id, output }
+                if self.desktop_calls.contains(id)
+                    && cypher_proto::view::desktop_safe_progress(output).is_none() =>
+            {
+                return Flow::Continue;
+            }
+            _ => {}
+        }
         if apply_projection(&self.scope, self.doc, &event) {
             return Flow::Continue;
         }

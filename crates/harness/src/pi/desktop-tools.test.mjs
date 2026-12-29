@@ -138,6 +138,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "bundleId",
     "focusMode",
     "observe",
+    "waitMs",
     "windowId",
   ]);
   assert.deepEqual(
@@ -291,11 +292,11 @@ test("preserves isError on engine refusals and wraps IPC errors with tool label 
   // Thrown IPC error returns isError naming the tool label and resets the connection for redial.
   const connectsBefore = globalThis.desktopConnects.length;
   globalThis.desktopEngine = async () => {
-    throw new Error("Engine IPC closed");
+    throw new Error("Engine IPC closed /private/path");
   };
   const failed = await tools.get("desktop_windows").execute("call-ipc-drop", {});
   assert.equal(failed.isError, true);
-  assert.deepEqual(failed.content, [{ type: "text", text: "Desktop windows failed: Engine IPC closed" }]);
+  assert.deepEqual(failed.content, [{ type: "text", text: "Desktop windows failed: desktop RPC unavailable or interrupted" }]);
 
   globalThis.desktopEngine = async () => ({ text: "[]" });
   const recovered = await tools.get("desktop_windows").execute("call-redial", {});
@@ -339,6 +340,7 @@ test("multiplexed worker AsyncLocalStorage gating isolates desktopControlEnabled
     const enabledTools = new Map();
     const ctx = {
       chatId: "chat-worker-A",
+      desktopGrant: "test-grant-A",
       desktopControlEnabled: true,
       engineClientModule: client,
       engineSocket: "/tmp/worker-a.sock",
@@ -354,6 +356,8 @@ test("multiplexed worker AsyncLocalStorage gating isolates desktopControlEnabled
     };
     await storage.run(ctx, () => enabledTools.get("desktop_windows").execute("w-1", { action: "list" }));
     assert.equal(seenParams.chatId, "chat-worker-A");
+    assert.equal(seenParams.desktopGrant, "test-grant-A");
+    assert.ok(!JSON.stringify(seenParams.args).includes("test-grant-A"));
 
     assert.equal(closeHooks.length, 1);
     await closeHooks[0]();

@@ -8,7 +8,6 @@
 //! app's HTTP client (no cookies or credentials); `data:` URIs decode in
 //! place. Every source stops at [`image_source::MAX_BYTES`].
 
-use std::path::Path;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -363,51 +362,52 @@ impl Transcript {
         }
     }
 
-    /// Load a local-only Computer Use screenshot from the engine's
-    /// `<engine_data_dir>/desktop-scratch` directory. Strictly refuses remote
-    /// chats, paths outside the canonical scratch root, symlinks escaping the
-    /// scratch root, non-image extensions, and SVG/non-raster payloads. Never
-    /// syncs bytes over RPC or `ChatRoom`.
-    pub(super) fn load_local_desktop_screenshot(
-        &self,
-        path: &str,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<Loaded, LoadError>> {
-        let state = self.state.read(cx);
-        if is_remote_chat(state) {
-            return Task::ready(Err(LoadError::Failed(
-                "Local screenshot preview unavailable (captured on another device)".into(),
-            )));
-        }
-        let Some(scratch_root) = state.desktop_scratch_root() else {
-            return Task::ready(Err(LoadError::Failed(
-                "Local screenshot preview unavailable".into(),
-            )));
-        };
-        let path = path.to_owned();
-        cx.spawn(async move |_, cx| {
-            cx.background_executor()
-                .spawn(async move { read_local_desktop_screenshot(&scratch_root, &path) })
-                .await
-                .map_err(LoadError::Failed)
-        })
-    }
-
-    /// Ensure a local `desktop_screenshot` path is queued for local-only
-    /// loading and return its current cache key and render state.
+    /// Resolve a process-local preview. Never dereference a string in a transcript as a file.
     pub(super) fn request_desktop_screenshot(
         &self,
-        path: &str,
+        handle: &str,
         row_id: &SharedString,
         cx: &mut Context<Self>,
     ) -> (Key, Shown) {
-        let key = desktop_screenshot_key(self.image_scope(cx), path);
+        let state = self.state.read(cx);
+        let scope = self.image_scope(cx);
+        let unavailable = || {
+            (
+                desktop_screenshot_key(scope.clone(), handle),
+                Shown::Failed("Local screenshot preview unavailable".into()),
+            )
+        };
+        let (Some(chat), Some(device), Some((entry, _))) = (
+            state.selected_chat_row(),
+            state.local_device_id.as_deref(),
+            row_id.rsplit_once("#g"),
+        ) else {
+            return unavailable();
+        };
+        if chat.device_id != device
+            || device.is_empty()
+            || !state
+                .transcript
+                .iter()
+                .any(|e| e.id == entry && e.device_id == device)
+        {
+            return unavailable();
+        }
+        let Some(bytes) =
+            cypher_engine::computer_use::preview::lookup(handle, &chat.id, device, entry)
+        else {
+            return unavailable();
+        };
+        let key = desktop_screenshot_key(scope, handle);
         let row = row_id.clone();
         image::request(
             key.clone(),
             0.0,
             cx,
-            |cx| self.load_local_desktop_screenshot(path, cx),
+            move |cx| {
+                cx.background_executor()
+                    .spawn(async move { decode_preview(&bytes).map_err(LoadError::Failed) })
+            },
             move |this: &mut Self, cx| this.remeasure_row(&row, cx),
         );
         let shown = image::lookup(&key);
@@ -874,20 +874,7 @@ fn desktop_screenshot_notice_row(
         .into_any_element()
 }
 
-/// Whether the currently selected chat belongs to a remote device (never read
-/// local scratch screenshot paths for another device's chat).
-fn is_remote_chat(state: &crate::state::AppState) -> bool {
-    let Some(chat) = state.selected_chat_row() else {
-        return false;
-    };
-    let Some(local) = state.local_device_id.as_deref() else {
-        return false;
-    };
-    !chat.device_id.is_empty() && chat.device_id != local
-}
-
-/// Cache key for a local `desktop_screenshot` scratch file, namespaced away
-/// from normal markdown/file image paths so it never crosses security domains.
+/// Process-local opaque handle; never a scratch path.
 pub(super) fn desktop_screenshot_key(scope: SharedString, path: &str) -> Key {
     Key {
         scope,
@@ -916,39 +903,13 @@ pub(super) fn desktop_screenshot_path(tool: &ToolItem) -> Option<&str> {
     }
 }
 
-/// Read and decode a local `desktop_screenshot` file, strictly confined to the
-/// canonical `<engine_data_dir>/desktop-scratch` directory and raster PNG/JPEG
-/// formats only.
-pub(crate) fn read_local_desktop_screenshot(
-    scratch_root: &Path,
-    path: &str,
-) -> Result<Loaded, SharedString> {
-    const UNAVAILABLE: &str = "Local screenshot preview unavailable";
-    let target = Path::new(path);
-    if !target.is_absolute() {
-        return Err(SharedString::from(UNAVAILABLE));
+fn decode_preview(bytes: &[u8]) -> Result<Loaded, SharedString> {
+    if !matches!(Format::sniff(bytes), Some(Format::Png | Format::Jpeg))
+        || bytes.len() as u64 > MAX_BYTES
+    {
+        return Err("Local screenshot preview unavailable".into());
     }
-    let ext_ok = target
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
-    if !ext_ok {
-        return Err(SharedString::from(UNAVAILABLE));
-    }
-    let canonical_root = std::fs::canonicalize(scratch_root).map_err(|_| UNAVAILABLE)?;
-    let canonical_target = std::fs::canonicalize(target).map_err(|_| UNAVAILABLE)?;
-    if canonical_target == canonical_root || !canonical_target.starts_with(&canonical_root) {
-        return Err(SharedString::from(UNAVAILABLE));
-    }
-    let meta = std::fs::metadata(&canonical_target).map_err(|_| UNAVAILABLE)?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_BYTES {
-        return Err(SharedString::from(UNAVAILABLE));
-    }
-    let bytes = std::fs::read(&canonical_target).map_err(|_| UNAVAILABLE)?;
-    if !matches!(Format::sniff(&bytes), Some(Format::Png | Format::Jpeg)) {
-        return Err(SharedString::from(UNAVAILABLE));
-    }
-    measure(bytes, Origin::Inline, 0.0).map_err(|_| SharedString::from(UNAVAILABLE))
+    measure(bytes.to_vec(), Origin::Inline, 0.0)
 }
 
 /// The image a finished call read or wrote (a `readFile` of a png, a
@@ -1631,10 +1592,7 @@ mod tests {
                 screenshot_path,
                 summary_lines,
             } => {
-                assert_eq!(
-                    screenshot_path.as_deref(),
-                    Some("/tmp/scratch/screenshot-0001.png")
-                );
+                assert_eq!(screenshot_path.as_deref(), None);
                 assert_eq!(
                     summary_lines.first().map(|s| s.as_ref()),
                     Some("1200×800 px · 45 KB · 2 blocked windows excluded")
@@ -1681,7 +1639,7 @@ mod tests {
         match win_detail {
             ToolDetail::Output { lines, .. } => {
                 assert_eq!(lines[0].as_ref(), "1 visible window");
-                assert_eq!(lines[1].as_ref(), "#42 · Safari — Example · focused");
+                assert_eq!(lines[1].as_ref(), "Window #42 · focused");
             }
             other => panic!("expected Output, got {other:?}"),
         }
@@ -1701,8 +1659,8 @@ mod tests {
             .expect("inspect detail");
         match ax_detail {
             ToolDetail::Output { lines, .. } => {
-                assert_eq!(lines[0].as_ref(), "Safari · 14 nodes · 5 refs");
-                assert_eq!(lines[1].as_ref(), "e1 Button \"Reload\"");
+                assert_eq!(lines[0].as_ref(), "14 nodes · 5 refs");
+                assert_eq!(lines.len(), 1);
             }
             other => panic!("expected Output, got {other:?}"),
         }
@@ -1735,7 +1693,7 @@ mod tests {
             .expect("act detail");
         match act_detail {
             ToolDetail::Output { lines, .. } => {
-                assert_eq!(lines[0].as_ref(), "1. ax_press · Safari");
+                assert_eq!(lines[0].as_ref(), "1. ax_press");
                 assert_eq!(lines[1].as_ref(), "2. hotkey");
             }
             other => panic!("expected Output, got {other:?}"),
@@ -1755,8 +1713,15 @@ mod tests {
         // Valid PNG inside scratch root loads cleanly with Origin::Inline.
         let valid = session.join("screenshot-0001.png");
         std::fs::write(&valid, &png_bytes).unwrap();
-        let loaded = read_local_desktop_screenshot(&scratch, valid.to_str().unwrap())
-            .expect("valid scratch screenshot loads");
+        use cypher_engine::computer_use::preview;
+        let token = preview::register_local("chat", "dev", "turn", &png_bytes);
+        let read_local_desktop_screenshot = |_: &std::path::Path, handle: &str| {
+            let bytes = preview::lookup(handle, "chat", "dev", "turn")
+                .ok_or_else(|| SharedString::from("unknown"))?;
+            decode_preview(&bytes)
+        };
+        assert!(read_local_desktop_screenshot(&scratch, valid.to_str().unwrap()).is_err());
+        let loaded = read_local_desktop_screenshot(&scratch, &token).expect("registered pixels");
         assert_eq!((loaded.width, loaded.height), (1.0, 1.0));
         assert_eq!(loaded.origin, Origin::Inline);
 
@@ -1788,6 +1753,7 @@ mod tests {
         let fake_png = session.join("fake.png");
         std::fs::write(&fake_png, b"<svg width=\"16\" height=\"16\"/>").unwrap();
         assert!(read_local_desktop_screenshot(&scratch, fake_png.to_str().unwrap()).is_err());
+        assert!(decode_preview(b"<svg/>").is_err());
     }
 
     #[gpui::test]
@@ -1897,13 +1863,19 @@ mod tests {
             models: Vec::new(),
             comments: Vec::new(),
             continuation_of: None,
-            device_id: String::new(),
+            device_id: "local-mac".into(),
             turn_changes: None,
             recovery: None,
         }
         };
 
-        let existing_str = existing_path.to_str().unwrap().to_owned();
+        let existing_str = cypher_engine::computer_use::preview::register_local(
+            "c-local",
+            "local-mac",
+            "m1",
+            &png_bytes,
+        );
+        std::fs::remove_file(existing_path).unwrap();
         let missing_str = missing_path.to_str().unwrap().to_owned();
         let state = cx.update(|cx| {
             cx.set_reduce_motion(true);
@@ -2023,10 +1995,7 @@ mod tests {
             w.refresh();
             w.draw(cx).clear();
         });
-        let remote_key = desktop_screenshot_key("c-remote".into(), &existing_str);
-        wait_for(&mut visual, &|_| {
-            matches!(image::lookup(&remote_key), Shown::Failed(_))
-        });
+        // Remote and unknown owners are refused before reading even the decoded cache.
         assert!(visual.debug_bounds("m2#g0#d1-thumb").is_none());
         let remote_chip = visual
             .debug_bounds("m2#g0#d1")
@@ -2064,7 +2033,7 @@ mod tests {
             "model": "openai-codex/gpt-6.1-terra",
             "reasoning": "low",
             "aborted": false,
-            "finalScreenshotPath": "/tmp/scratch/final-0003.png"
+            "finalScreenshotPath": "cu-preview:12345678-0000-0000-0000-000000000003"
         })
         .to_string();
         let detail = tool_detail_for_call(&run_call, false, Some(&ok_json), None, None)
@@ -2076,16 +2045,10 @@ mod tests {
             } => {
                 assert_eq!(
                     screenshot_path.as_deref(),
-                    Some("/tmp/scratch/final-0003.png")
+                    Some("cu-preview:12345678-0000-0000-0000-000000000003")
                 );
-                assert_eq!(
-                    summary_lines[0].as_ref(),
-                    "3/15 steps · openai-codex/gpt-6.1-terra · Low"
-                );
-                assert_eq!(
-                    summary_lines[1].as_ref(),
-                    "Opened Safari and loaded example.com."
-                );
+                assert_eq!(summary_lines[0].as_ref(), "3/15 steps");
+                assert_eq!(summary_lines.len(), 1);
             }
             other => panic!("expected DesktopScreenshot, got {other:?}"),
         }
@@ -2100,7 +2063,7 @@ mod tests {
             "reasoning": "minimal",
             "aborted": true,
             "abortReason": "Esc pressed",
-            "finalScreenshotPath": "/tmp/scratch/aborted-0002.png"
+            "finalScreenshotPath": "cu-preview:12345678-0000-0000-0000-000000000002"
         })
         .to_string();
         let aborted = tool_detail_for_call(&run_call, true, Some(&aborted_json), None, None)
@@ -2112,16 +2075,10 @@ mod tests {
             } => {
                 assert_eq!(
                     screenshot_path.as_deref(),
-                    Some("/tmp/scratch/aborted-0002.png")
+                    Some("cu-preview:12345678-0000-0000-0000-000000000002")
                 );
-                assert_eq!(
-                    summary_lines[0].as_ref(),
-                    "Aborted (Esc pressed) · 2/15 steps · gemini-4-flash · Minimal"
-                );
-                assert_eq!(
-                    summary_lines[1].as_ref(),
-                    "Desktop control aborted (Esc pressed)."
-                );
+                assert_eq!(summary_lines[0].as_ref(), "Aborted · 2/15 steps");
+                assert_eq!(summary_lines.len(), 1);
             }
             other => panic!("expected DesktopScreenshot for aborted run, got {other:?}"),
         }
@@ -2139,11 +2096,8 @@ mod tests {
             .expect("no-shot detail");
         match no_shot {
             ToolDetail::Output { lines, .. } => {
-                assert_eq!(
-                    lines[0].as_ref(),
-                    "1 step · openai-codex/gpt-6.1-terra · Medium"
-                );
-                assert_eq!(lines[1].as_ref(), "Verified window list.");
+                assert_eq!(lines[0].as_ref(), "1 step");
+                assert_eq!(lines.len(), 1);
             }
             other => panic!("expected Output, got {other:?}"),
         }
@@ -2284,13 +2238,24 @@ mod tests {
                 models: Vec::new(),
                 comments: Vec::new(),
                 continuation_of: None,
-                device_id: String::new(),
+                device_id: "local-mac".into(),
                 turn_changes: None,
                 recovery: None,
             };
 
-        let ok_str = ok_shot.to_str().unwrap().to_owned();
-        let aborted_str = aborted_shot.to_str().unwrap().to_owned();
+        let ok_str = cypher_engine::computer_use::preview::register_local(
+            "c-run-local",
+            "local-mac",
+            "mr1",
+            &png_bytes,
+        );
+        let aborted_str = cypher_engine::computer_use::preview::register_local(
+            "c-run-local",
+            "local-mac",
+            "mr1",
+            &png_bytes,
+        );
+        std::fs::remove_dir_all(&scratch).unwrap();
         let outside_str = outside_shot.to_str().unwrap().to_owned();
         let state = cx.update(|cx| {
             cx.set_reduce_motion(true);
@@ -2409,10 +2374,7 @@ mod tests {
             w.refresh();
             w.draw(cx).clear();
         });
-        let remote_key = desktop_screenshot_key("c-run-remote".into(), &ok_str);
-        wait_for(&mut visual, &|_| {
-            matches!(image::lookup(&remote_key), Shown::Failed(_))
-        });
+        // Remote and unknown owners are refused before reading even the decoded cache.
         assert!(visual.debug_bounds("mr2#g0#d0-thumb").is_none());
         let remote_chip = visual
             .debug_bounds("mr2#g0#d0")
@@ -2475,7 +2437,7 @@ mod tests {
         // Row model & fingerprint unit checks: in-flight progress populates `desktop_run_live_progress`,
         // advancing the step changes row version/fingerprint, and resolving clears progress cleanly.
         let mut parse = |_id: &str, text: &str| Arc::new(crate::markdown::parser::parse_full(text));
-        let step1 = make_live_entry(Some("Step 1/25 · Opening Safari"), false, None);
+        let step1 = make_live_entry(Some("Step 1/25 · Opening application"), false, None);
         let step2 = make_live_entry(Some("Step 2/25 · desktop_act(click)"), false, None);
         let rows1 = super::super::rows::rows_for_entry(&step1, false, &mut parse);
         let rows2 = super::super::rows::rows_for_entry(&step2, false, &mut parse);
@@ -2488,9 +2450,16 @@ mod tests {
         };
         assert_eq!(
             super::super::desktop_run_live_progress(&tools1[0]),
-            Some("Step 1/25 · Opening Safari")
+            Some("Step 1/25 · Opening application")
         );
 
+        let mut interrupted = step2.clone();
+        interrupted.status = Some(MessageStatus::Aborted);
+        let interrupted_rows = super::super::rows::rows_for_entry(&interrupted, false, &mut parse);
+        let super::super::rows::RowKind::ToolGroup { tools, .. } = &interrupted_rows[0].kind else {
+            panic!()
+        };
+        assert!(super::super::desktop_run_live_progress(&tools[0]).is_none());
         let finished = make_live_entry(
             None,
             true,

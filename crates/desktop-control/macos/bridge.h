@@ -163,8 +163,9 @@ CypherDcStatus cypher_dc_capture_screenshot(
     char **err_out
 );
 
+typedef bool (*CypherDcAdmit)(void *ctx, void (*send)(void *), void *block);
 bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
-                     CypherDcCancelCheck check, void *ctx);
+                     CypherDcCancelCheck check, CypherDcAdmit admit, void *ctx);
 void cypher_dc_leave(void);
 
 CypherDcStatus cypher_dc_mouse_click_bg(

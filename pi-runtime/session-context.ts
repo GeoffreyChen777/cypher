@@ -84,6 +84,7 @@ export interface SessionContextInit {
   agentDir: string;
   packageDir?: string;
   env?: Record<string, string | undefined>;
+  desktopGrant?: string;
   hasToolAllowlist?: boolean;
   lockedTools?: readonly string[];
   mcpEnabled?: boolean;
@@ -206,7 +207,6 @@ export function createSessionContext(init: SessionContextInit): PiSessionContext
       if (typeof value === "string") overlay[key] = value;
     }
   }
-  const desktopGrant = overlay.CYPHER_DESKTOP_GRANT;
   delete overlay.CYPHER_DESKTOP_GRANT;
   overlay.PI_CODING_AGENT_DIR = init.agentDir;
   if (init.packageDir) overlay.PI_PACKAGE_DIR = init.packageDir;
@@ -257,7 +257,7 @@ export function createSessionContext(init: SessionContextInit): PiSessionContext
     botWorkspaceRoots: overlay.CYPHER_BOT_WORKSPACE_ROOTS,
     memoryEnabled: Boolean(nonEmpty(overlay.CYPHER_MEMORY)),
     desktopControlEnabled: Boolean(desktopControlRaw),
-    desktopGrant,
+    desktopGrant: desktopControlRaw ? init.desktopGrant : undefined,
     desktopControlMode,
     desktopImageWindow,
     mcpEnabled: init.mcpEnabled ?? true,

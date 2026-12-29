@@ -144,6 +144,7 @@ struct MockState {
     frame_signature_probe_count: usize,
     esc_monitor: Option<ActiveEscMonitor>,
     next_esc_id: u64,
+    esc_unavailable: bool,
     injected_errors: VecDeque<DesktopError>,
     action_hook: Option<ActionHook>,
     ax_hit_pid: Option<u32>,
@@ -188,6 +189,7 @@ impl Default for MockState {
             frame_signature_probe_count: 0,
             esc_monitor: None,
             next_esc_id: 1,
+            esc_unavailable: false,
             injected_errors: VecDeque::new(),
             action_hook: None,
             ax_hit_pid: None,
@@ -271,6 +273,10 @@ impl MockDesktopBackend {
     }
 
     /// Simulate `focus_window` failing to move frontmost activation to the target window.
+    pub fn set_esc_unavailable(&self, unavailable: bool) {
+        self.lock().esc_unavailable = unavailable;
+    }
+
     pub fn set_focus_fails(&self, fails: bool) {
         self.lock().focus_fails = fails;
     }
@@ -462,6 +468,20 @@ impl DesktopBackend for MockDesktopBackend {
         }
         let windows = guard.windows.clone();
         Ok(policy.filter_windows(windows))
+    }
+
+    fn resolve_window(&self, id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+        let win = self
+            .lock()
+            .windows
+            .iter()
+            .find(|w| w.window_id == id)
+            .cloned()
+            .ok_or_else(|| DesktopError::NotFound {
+                detail: "window not found".into(),
+            })?;
+        policy.check_window(&win)?;
+        Ok(win)
     }
 
     fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
@@ -724,21 +744,28 @@ impl DesktopBackend for MockDesktopBackend {
         let mut overlay_effect: Option<OverlayEffect> = None;
         let mut delivery_route = None;
 
-        let make_bg_hit = |pt: Point, t: &DesktopTarget| HitTestResult {
-            point: pt,
-            window_id: Some(t.window_id),
-            pid: Some(t.pid),
-            bundle_id: t.bundle_id.clone(),
-            app_name: t.app_name.clone(),
-            window_title: None,
-            allowed: true,
-            blocked_reason: None,
-        };
+        if let Some(t) = target {
+            policy.check_target(t.pid, t.bundle_id.as_deref())?;
+            let win = self.resolve_window(t.window_id, policy)?;
+            if win.pid != t.pid
+                || win.bundle_id != t.bundle_id
+                || win.bounds != t.bounds()
+                || !win.is_on_screen
+                || (t.focus_mode == FocusMode::Foreground && !win.is_focused)
+            {
+                return Err(DesktopError::InvalidArgument {
+                    detail: "Window changed before delivery".into(),
+                });
+            }
+        }
 
         match action {
             DesktopAction::AxPress { ref_id } | DesktopAction::AxSetValue { ref_id, .. } => {
                 let guard = self.lock();
                 let entry = guard.ref_table.resolve(ref_id)?;
+                if let Some(t) = target {
+                    t.check_ref(entry)?;
+                }
                 policy.check_target(entry.pid, entry.bundle_id.as_deref())?;
                 if let Some(bounds) = entry.bounds
                     && bounds.is_valid()
@@ -750,7 +777,6 @@ impl DesktopBackend for MockDesktopBackend {
             DesktopAction::Click { x, y, clicks, .. } => {
                 if let Some(t) = bg_target {
                     policy.check_target(t.pid, t.bundle_id.as_deref())?;
-                    hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
                     if crate::policy::is_chromium_family_bundle_id(t.bundle_id.as_deref()) {
                         return Err(DesktopError::InvalidArgument {
                             detail:
@@ -774,7 +800,6 @@ impl DesktopBackend for MockDesktopBackend {
             DesktopAction::MoveMouse { x, y } => {
                 if let Some(t) = bg_target {
                     policy.check_target(t.pid, t.bundle_id.as_deref())?;
-                    hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
                     delivery_route = Some(DeliveryRoute::BackgroundPid);
                 } else {
                     let hit = self.hit_test(*x, *y, policy)?;
@@ -792,7 +817,6 @@ impl DesktopBackend for MockDesktopBackend {
             } => {
                 if let Some(t) = bg_target {
                     policy.check_target(t.pid, t.bundle_id.as_deref())?;
-                    hit_test = Some(make_bg_hit(Point::new(*x, *y), t));
                     delivery_route = Some(DeliveryRoute::BackgroundPid);
                 } else {
                     let hit = self.hit_test(*x, *y, policy)?;
@@ -817,8 +841,6 @@ impl DesktopBackend for MockDesktopBackend {
             } => {
                 if let Some(t) = bg_target {
                     policy.check_target(t.pid, t.bundle_id.as_deref())?;
-                    hit_test = Some(make_bg_hit(Point::new(*from_x, *from_y), t));
-                    end_hit_test = Some(make_bg_hit(Point::new(*to_x, *to_y), t));
                     delivery_route = Some(DeliveryRoute::BackgroundPid);
                 } else {
                     let start_hit = self.hit_test(*from_x, *from_y, policy)?;
@@ -873,7 +895,7 @@ impl DesktopBackend for MockDesktopBackend {
             }
         }
 
-        {
+        if !cancel.deliver(|| {
             let mut guard = self.lock();
             if let Some(effect) = overlay_effect {
                 guard.overlay_visible = true;
@@ -881,6 +903,11 @@ impl DesktopBackend for MockDesktopBackend {
             }
             guard.recorded_actions.push(action.clone());
             guard.recorded_action_targets.push(target.cloned());
+        }) {
+            return Err(DesktopError::Aborted {
+                completed_actions: 0,
+                reason: "cancelled before dispatch".into(),
+            });
         }
         if let Some(hook) = hook {
             hook(action);
@@ -932,6 +959,11 @@ impl DesktopBackend for MockDesktopBackend {
                 return Err(DesktopError::PermissionDenied {
                     permission: TccPermission::Accessibility,
                     detail: "Accessibility permission not granted".to_string(),
+                });
+            }
+            if guard.esc_unavailable {
+                return Err(DesktopError::Platform {
+                    detail: "Esc monitor unavailable".into(),
                 });
             }
             let id = guard.next_esc_id;

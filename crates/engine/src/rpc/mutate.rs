@@ -220,7 +220,10 @@ impl EngineRpc {
                 self.doc_host
                     .record_chat_launch(&chat_id, false, true, false);
                 if let Some(desktop) = &self.desktop {
-                    desktop.evict_warm_subrun(&chat_id);
+                    desktop.release_for_chat(
+                        &chat_id,
+                        crate::computer_use::ReleaseReason::SettingsDisabled,
+                    );
                 }
                 if let Ok(handle) = tokio::runtime::Handle::try_current() {
                     let sessions = self.sessions.clone();
@@ -256,7 +259,10 @@ impl EngineRpc {
                 let ids = self.workspace.delete_chat_tree(&chat_id).map_err(failed)?;
                 if let Some(desktop) = &self.desktop {
                     for id in &ids {
-                        desktop.evict_warm_subrun(id);
+                        desktop.release_for_chat(
+                            id,
+                            crate::computer_use::ReleaseReason::SettingsDisabled,
+                        );
                     }
                 }
                 self.doc_host.purge_chat(&chat_id);

@@ -25,18 +25,20 @@ export const DESKTOP_RUN_PROMPT = `<computer_use>
 Local macOS desktop control is available via the dedicated \`desktop_run\` tool (\`goal\`, optional \`app\`, optional \`maxSteps\` default 25, max 40).
 - Delegate GUI or macOS app tasks to \`desktop_run\` with a clear, self-contained \`goal\` (and \`app\` when targeting a specific application) instead of running sandboxed \`bash open -a\` or asking the user to click manually.
 - Do NOT fall back to \`bash\` with \`osascript\`, AppleScript, JXA, or UI scripting to drive or automate macOS apps when Computer Use is enabled — use \`desktop_run\`, and if a desktop tool fails or cannot complete the task, report the failure honestly to the user instead of working around it via shell scripting.
-- \`desktop_run\` runs a dedicated fast desktop actor that shares this session's desktop lock, per-session app/display approvals (prompted directly to the user), and physical \`Esc\` abort, and returns a concise factual summary plus the final local screenshot.
+- \`desktop_run\` runs a dedicated fast desktop actor that shares this session's desktop lock, per-session app/display approvals (prompted directly to the user), and physical \`Esc\` abort, and returns a concise summary. Only failure, abort or step limit may return a recovery image. Background delivery never falls back to global input and typing never borrows the clipboard.
 - Cypher and sensitive credential/auth apps are blocked, mutating desktop actions are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
 
 export const DESKTOP_CONTROL_PROMPT = `<computer_use>
 Local macOS desktop control is active for this session (\`desktop_windows\`, \`desktop_inspect_ui\`, \`desktop_screenshot\`, \`desktop_act\`).
-- Attach to or launch apps in the background with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`, \`activate: false\` by default) instead of running sandboxed \`bash open -a\`; it enforces approvals, waits for the app window without stealing foreground focus, and binds it as the active target (pass \`observe: true\` to also receive an initial window screenshot and compact AX outline in the same call).
-- All \`desktop_act\`, \`desktop_screenshot\`, and \`desktop_inspect_ui\` calls operate on the bound background window without moving the user's physical mouse or stealing focus; only call \`focus\`, \`activate: true\`, or \`focusMode: "foreground"\` when bringing a window to the front is explicitly needed.
+- Attach to or launch apps in the background with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`, \`activate: false\` by default) instead of running sandboxed \`bash open -a\`; it enforces approvals, requests a non-activating launch, and binds it as the active target (pass \`observe: true\` to also receive an initial window screenshot and compact AX outline in the same call).
+- Background \`desktop_act\` requires a bound, verified window. Bind via \`open_app\`, explicit window capture or inspect. If delivery fails, stop and inspect; never retry globally. Only a separate explicit \`focus\` or \`activate: true\` requests activation. \`focusMode: "foreground"\` input needs verified focus and a clear hit.
+- Omitted \`windowId\` on \`desktop_screenshot\` means display capture (separate approval; clears window binding). \`desktop_inspect_ui\` prefers the bound window, otherwise an eligible focused/visible window. \`open_app\` accepts \`waitMs\` (default 3000, max 5000); check actual activated and window before acting.
+- \`type_text\` uses targeted Unicode chunks including multiline, Chinese and emoji. Omit \`paste\` or pass false; true is unsupported and rejects the whole batch. Never use clipboard workarounds.
+- Do NOT append long \`wait\` actions. \`maxSettleMs\` includes trailing waits. Smart Settle is adaptive only with an approved display stream. Fixed delays (background 180ms, cap 300ms; fallback 200ms default) do not prove stability. Mutating batches default to \`screenshotAfter: true\`; verify the resulting observation, not a marker or absence of \`clickWarning\`.
 - Do NOT fall back to \`bash\` with \`osascript\`, AppleScript, JXA, or UI scripting to drive or automate macOS apps when Computer Use is enabled — use the \`desktop_*\` tools, and if a desktop tool fails or cannot complete the task, report the failure honestly to the user instead of working around it via shell scripting.
 - Minimize round trips: batch predictable sequential steps into one \`desktop_act\` call (up to 8 actions per call, e.g. click + type_text + hotkey).
-- Do NOT append long \`wait\` actions at the end of a \`desktop_act\` batch for page loads or UI transitions — omit trailing \`wait\` and pass \`maxSettleMs\` (e.g., \`2500\`–\`3500\`) instead so Smart Settle returns early as soon as the screen stabilizes.
-- \`desktop_act\` automatically waits adaptively for UI changes to settle (\`settleMs\` / \`maxSettleMs\`), returns a compact post-action JPEG screenshot (\`screenshotAfter: true\` by default) marked with a target reticle at the last landed click/drag, updates the session coordinate space, and reports a \`clickWarning\` if a click missed the target window — do NOT call a redundant \`desktop_screenshot\` or \`desktop_windows\` after every action unless you need to switch windows or zoom into a dense \`region\` (global logical points).
+- A region uses global logical points. Check the returned capture and action routes.
 - Call \`desktop_windows\` or \`desktop_inspect_ui\` when you need a \`windowId\` or ephemeral AX refs (\`e1..e150\`); prefer semantic AX actions (\`ax_press\`, \`ax_set_value\`) when a ref is already known, prefer \`ax_menu\` (e.g. \`path: ["Format", "Bulleted List"]\`) for native macOS menu bar commands instead of clicking popovers or guessing shortcuts, or click directly using image pixel coordinates from the latest screenshot (\`coordinateSpace\` defaults to \`"image"\` once a screenshot is active, falling back to \`"screen"\` before any capture).
 - Each target app (and display-wide capture) requires per-session approval, Cypher and sensitive credential/auth apps are blocked, mutating actions (including \`focus\` and \`open_app\`) are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
@@ -382,7 +384,7 @@ const DesktopActionSchema = Type.Object(
     paste: Type.Optional(
       Type.Boolean({
         description:
-          "Override stealth clipboard paste (snapshot/Cmd+V/restore) for type_text; defaults to automatic (enabled for >30 chars, newlines, or non-ASCII text)",
+          "Omit or set false for targeted Unicode chunks including multiline and emoji. true is unsupported and rejects the whole batch before input.",
       }),
     ),
     spec: Type.Optional(
@@ -444,7 +446,7 @@ const TOOLS = [
       activate: Type.Optional(
         Type.Boolean({
           description:
-            'For action="open_app": whether to bring the app to the foreground (default false — attaches in background without stealing focus)',
+            'For open_app: request activation (default false). Overrides focusMode. Check actual activated in the reply.',
         }),
       ),
       focusMode: Type.Optional(
@@ -453,6 +455,7 @@ const TOOLS = [
             'Optional focus mode for action="open_app": "background" (default, non-activating) or "foreground" (bring to front)',
         }),
       ),
+      waitMs: Type.Optional(Type.Integer({ minimum: 0, maximum: 5000, description: "Wait for an unambiguous opened window (default 3000 ms)" })),
       observe: Type.Optional(
         Type.Boolean({
           description:
@@ -466,7 +469,7 @@ const TOOLS = [
     label: "Inspect UI",
     exposure: "model-only" as const,
     description:
-      "Read a bounded macOS Accessibility (AX) tree for a window (defaulting to the frontmost eligible window) and return a compact readable outline with ephemeral element refs (e1..e150) plus a generation number for semantic desktop_act actions. Pass verbose=true only if full structured node JSON is needed. Secure password fields are always redacted. Requires per-session app approval.",
+      "Read a bounded macOS Accessibility (AX) tree for a window (defaulting to the binding, then an eligible focused or first visible window) and return a compact readable outline with ephemeral element refs (e1..e150) plus a generation number for semantic desktop_act actions. Pass verbose=true only if full structured node JSON is needed. Secure password fields are always redacted. Requires per-session app approval.",
     promptSnippet: "Inspect a window's compact Accessibility outline and obtain ephemeral AX refs (e1..e150)",
     promptGuidelines: [
       "Prefer desktop_inspect_ui when you need semantic AX refs (e1..e150); default output is already compact.",
@@ -476,7 +479,7 @@ const TOOLS = [
       windowId: Type.Optional(
         Type.Integer({
           minimum: 0,
-          description: "Target window ID from desktop_windows (defaults to the frontmost eligible window)",
+          description: "Target window ID from desktop_windows (defaults to the binding, then a focused or first visible window)",
         }),
       ),
       maxDepth: Type.Optional(
@@ -555,7 +558,7 @@ const TOOLS = [
     label: "Desktop action",
     exposure: "model-only" as const,
     description:
-      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`, `ax_menu`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and rare mid-batch cancellable `wait` (<= 5000ms). Do NOT append trailing `wait` actions at the end of a batch for page loads or UI transitions — omit trailing `wait` and pass `maxSettleMs` (e.g. 2500–3500) so Smart Settle returns early as soon as the screen stabilizes. Prefer `ax_menu` (e.g. `path: ["Format", "Bulleted List"]`) for native macOS menu commands. Validates the full batch upfront, stops immediately on error/blocked target/Esc, adaptively waits for UI changes to settle (Smart Settle), and automatically captures & returns a compact post-action JPEG screenshot (`screenshotAfter: true` by default) annotated with a target reticle at the last landed click/drag while updating the session coordinate space and surfacing a `clickWarning` if a click landed on desktop, Dock, or another window. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
+      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`, `ax_menu`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and rare mid-batch cancellable `wait` (<= 5000ms). Background mode requires binding and never falls back to global input; explicitly focus before foreground delivery. A mutating batch defaults to screenshotAfter=true. Smart Settle requires an approved stream; fixed background or fallback delays do not verify stability. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
     promptSnippet:
       "Run 1..8 sequential desktop actions (AX, menu bar, pointer, keyboard) and automatically return a settled, click-marked post-action screenshot",
     promptGuidelines: [
@@ -584,7 +587,7 @@ const TOOLS = [
       focusMode: Type.Optional(
         Type.Union([Type.Literal("background"), Type.Literal("foreground")], {
           description:
-            'Delivery mode: "background" (default — PID-targeted background delivery to the bound window without moving the physical mouse or stealing focus) or "foreground" (traditional global input)',
+            'Default background requires a bound window. Foreground requires verified focus and unobscured pointer hits. Never auto-activates or retries globally.',
         }),
       ),
       expectedGeneration: Type.Optional(
@@ -604,7 +607,7 @@ const TOOLS = [
           minimum: 0,
           maximum: 5000,
           description:
-            "Maximum Smart Settle wait in ms before capturing the post-action screenshot (default 1200ms adaptive when SCStream is active, 200ms fallback sleep otherwise; 0 skips immediately; max 5000ms; cancellable by Esc)",
+            "Settle budget including trailing waits: 1200ms adaptive only with approved display stream, otherwise 200ms fallback or background delay 180ms (cap 300ms). Fixed delays do not verify stability. 0 skips.",
         }),
       ),
       maxSettleMs: Type.Optional(
@@ -624,7 +627,7 @@ const RUN_TOOLS = [
     label: "Desktop run",
     exposure: "model-only" as const,
     description:
-      "Delegate a local macOS GUI or application task to this session's dedicated fast desktop actor. Shares the session's desktop lock, per-session app/display approvals (prompted to the user), and physical Esc abort, and returns a concise factual summary, step/action log, and the final local screenshot without filling this session with intermediate pixel-clicking turns. Do NOT fall back to bash with osascript, AppleScript, JXA, or UI scripting to drive apps — use desktop_run and report any desktop tool failure honestly to the user. Blocked for Cypher and sensitive credential/auth apps; mutating actions are blocked in read-only mode.",
+      "Delegate a local macOS GUI or application task to this session's dedicated fast desktop actor. Shares the session's desktop lock, per-session app/display approvals (prompted to the user), and physical Esc abort, and returns a concise factual summary, step/action log, and an inline recovery image only for errors, interruption or limits. Do NOT fall back to bash with osascript, AppleScript, JXA, or UI scripting to drive apps — use desktop_run and report any desktop tool failure honestly to the user. Blocked for Cypher and sensitive credential/auth apps; mutating actions are blocked in read-only mode.",
     promptSnippet: "Delegate a local macOS GUI/app task to the dedicated fast desktop actor",
     promptGuidelines: [
       "Give a clear, self-contained `goal` describing the desired outcome and what to observe or report back.",
@@ -664,8 +667,8 @@ function buildToolDescriptors(
       try {
         const answer = await callDesktopTool(tool.name, args ?? {}, toolUseId, signal);
         return buildResult(answer);
-      } catch (error) {
-        return failure(`${tool.label} failed: ${error instanceof Error ? error.message : String(error)}`);
+      } catch {
+        return failure(`${tool.label} failed: desktop RPC unavailable or interrupted`);
       }
     },
   }));

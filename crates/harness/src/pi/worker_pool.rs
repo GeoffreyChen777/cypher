@@ -325,6 +325,7 @@ fn settings_has_unaudited_entries(path: &Path, runtime_dir: Option<&Path>) -> bo
 /// Per-session launch specification sent inside the worker's `open` frame.
 #[derive(Debug, Clone)]
 pub struct WorkerOpenSpec {
+    pub desktop_grant: Option<crate::DesktopGrant>,
     pub cwd: String,
     pub session_dir: String,
     pub agent_dir: Option<String>,
@@ -836,6 +837,7 @@ impl PiWorkerPool {
             "model": spec.model,
             "thinking": spec.thinking,
             "permissionLevelFile": spec.permission_level_file,
+            "desktopGrant": spec.desktop_grant.as_ref().map(crate::DesktopGrant::expose_to_driver),
             "env": spec.env,
         });
 

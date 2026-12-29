@@ -842,7 +842,9 @@ impl PiHarness {
             );
         }
         for (key, value) in profile.env {
-            env.insert(key.to_string(), value);
+            if key != "CYPHER_DESKTOP_GRANT" {
+                env.insert(key.to_string(), value);
+            }
         }
         let mut permission_level_file = None;
         if !host.is_ephemeral_sub_runner()
@@ -859,6 +861,10 @@ impl PiHarness {
             }
         }
         Ok(worker_pool::WorkerOpenSpec {
+            desktop_grant: host
+                .desktop_grant
+                .clone()
+                .filter(|_| host.desktop_control_enabled()),
             cwd: cwd.to_owned(),
             // Ephemeral desktop sub-runners use an in-memory Pi session.
             session_dir: if host.is_ephemeral_sub_runner() {

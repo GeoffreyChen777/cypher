@@ -2135,9 +2135,13 @@ fn chromium_family_classification_and_background_target_routing_contract() {
         )
         .unwrap();
     assert_eq!(click_out.delivery_route, Some(DeliveryRoute::BackgroundPid));
+    assert!(
+        click_out.hit_test.is_none(),
+        "PID submission is not a measured hit"
+    );
     assert_eq!(
-        click_out.hit_test.as_ref().and_then(|h| h.window_id),
-        Some(bg_notes.window_id)
+        backend.recorded_action_targets().last().unwrap().as_ref(),
+        Some(&notes_target)
     );
     assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
 
@@ -2176,6 +2180,7 @@ fn chromium_family_classification_and_background_target_routing_contract() {
 
     // SelfBlocked and AppBlocked are enforced on explicit background targets.
     let self_target = DesktopTarget {
+        ax_identity: None,
         pid: self_pid,
         window_id: 999,
         origin_x: 0.0,
@@ -2200,6 +2205,7 @@ fn chromium_family_classification_and_background_target_routing_contract() {
     );
 
     let blocked_target = DesktopTarget {
+        ax_identity: None,
         pid: 8888,
         window_id: 998,
         origin_x: 0.0,

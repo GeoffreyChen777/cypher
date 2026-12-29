@@ -880,14 +880,6 @@ impl AppState {
         self.bump_transcript();
     }
 
-    /// Root directory where the local engine stores ephemeral Computer Use
-    /// scratch screenshots (`<engine_data_dir>/desktop-scratch`).
-    pub fn desktop_scratch_root(&self) -> Option<PathBuf> {
-        self.engine_data_dir
-            .as_ref()
-            .map(|dir| dir.join("desktop-scratch"))
-    }
-
     /// Record a fresh local Computer Use status snapshot, returning whether
     /// anything changed.
     pub fn apply_computer_use(&mut self, status: cypher_proto::ComputerUseStatus) -> bool {

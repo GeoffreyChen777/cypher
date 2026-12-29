@@ -57,7 +57,7 @@ pub fn desktop_run_live_progress(tool: &ToolItem) -> Option<&str> {
     tool.progress
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(cypher_proto::view::desktop_safe_progress)
 }
 
 /// A chip's expandable detail payload.
@@ -125,14 +125,20 @@ pub fn tool_detail_for_call(
     diff: Option<&cypher_proto::ToolDiff>,
     diff_stats: Option<&[cypher_doc::ToolDiffStat]>,
 ) -> Option<ToolDetail> {
-    if diff.is_none()
-        && diff_stats.is_none_or(|s| s.is_empty())
-        && let Some(kind) = cypher_proto::view::desktop_tool_kind(call)
-        && (!is_error || kind == cypher_proto::view::DesktopToolKind::Run)
-        && let Some(output) = output
-        && let Some(detail) = desktop_tool_detail(kind, call, output)
-    {
-        return Some(detail);
+    if let Some(kind) = cypher_proto::view::desktop_tool_kind(call) {
+        let output = output?;
+        if let Some(detail) = desktop_tool_detail(kind, call, output) {
+            return Some(detail);
+        }
+        return tool_detail(
+            Some(if is_error {
+                "Desktop operation failed"
+            } else {
+                "Desktop operation finished"
+            }),
+            None,
+            None,
+        );
     }
     tool_detail(output, diff, diff_stats)
 }
@@ -144,42 +150,45 @@ fn desktop_tool_detail(
 ) -> Option<ToolDetail> {
     use cypher_proto::view::DesktopToolKind;
     let value: serde_json::Value = serde_json::from_str(output.trim()).ok()?;
+    let had_preview =
+        value.get("finalScreenshotPath").is_some() || value.get("screenshotPath").is_some();
+    let value = cypher_proto::view::desktop_safe_output(&value);
     let obj = value.as_object()?;
-    match kind {
+    let detail = match kind {
         DesktopToolKind::Screenshot => desktop_screenshot_detail(call, obj),
         DesktopToolKind::Windows => desktop_windows_detail(obj),
         DesktopToolKind::InspectUi => desktop_inspect_ui_detail(obj),
         DesktopToolKind::Act => desktop_act_detail(obj),
         DesktopToolKind::Run => desktop_run_detail(obj),
+    };
+    if let Some(path) = obj
+        .get("screenshotPath")
+        .and_then(serde_json::Value::as_str)
+        && !matches!(kind, DesktopToolKind::Screenshot | DesktopToolKind::Run)
+    {
+        let summary_lines = match detail {
+            Some(ToolDetail::Output { lines, .. }) => lines,
+            _ => Vec::new(),
+        };
+        return Some(ToolDetail::DesktopScreenshot {
+            screenshot_path: Some(path.to_string().into()),
+            summary_lines,
+        });
     }
-}
-
-fn format_desktop_reasoning(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" => "Minimal".to_owned(),
-        "low" => "Low".to_owned(),
-        "medium" => "Medium".to_owned(),
-        "high" => "High".to_owned(),
-        "xhigh" | "x-high" => "X-High".to_owned(),
-        "max" => "Max".to_owned(),
-        "ultra" => "Ultra".to_owned(),
-        "ultracode" => "Ultracode".to_owned(),
-        "ultrathink" => "Ultrathink".to_owned(),
-        _ => raw.trim().to_owned(),
+    if had_preview && kind == DesktopToolKind::Run && obj.get("screenshotPath").is_none() {
+        let summary_lines = match detail {
+            Some(ToolDetail::Output { lines, .. }) => lines,
+            _ => Vec::new(),
+        };
+        return Some(ToolDetail::DesktopScreenshot {
+            screenshot_path: None,
+            summary_lines,
+        });
     }
+    detail
 }
 
 fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Option<ToolDetail> {
-    let summary = obj
-        .get("summary")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let error_text = obj
-        .get("error")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let screenshot_path = obj
         .get("finalScreenshotPath")
         .or_else(|| obj.get("final_screenshot_path"))
@@ -189,18 +198,6 @@ fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| SharedString::from(s.to_owned()));
-    let model = obj
-        .get("model")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let reasoning = obj
-        .get("reasoning")
-        .or_else(|| obj.get("effort"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(format_desktop_reasoning);
     let steps = obj.get("steps").and_then(serde_json::Value::as_u64);
     let max_steps = obj
         .get("maxSteps")
@@ -210,12 +207,6 @@ fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
         .get("aborted")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let abort_reason = obj
-        .get("abortReason")
-        .or_else(|| obj.get("abort_reason"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let limit_reached = obj
         .get("limitReached")
         .or_else(|| obj.get("limit_reached"))
@@ -224,10 +215,7 @@ fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
 
     let mut meta = Vec::new();
     if aborted {
-        match abort_reason {
-            Some(reason) => meta.push(format!("Aborted ({reason})")),
-            None => meta.push("Aborted".to_owned()),
-        }
+        meta.push("Aborted".to_owned());
     } else if limit_reached {
         meta.push("Step limit reached".to_owned());
     }
@@ -238,27 +226,10 @@ fn desktop_run_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
             None => meta.push(format!("{s} steps")),
         }
     }
-    if let Some(m) = model {
-        meta.push(m.to_owned());
-    }
-    if let Some(effort) = reasoning {
-        meta.push(effort);
-    }
-
     let mut lines: Vec<SharedString> = Vec::new();
     if !meta.is_empty() {
         lines.push(SharedString::from(meta.join(" · ")));
     }
-    if let Some(text) = summary {
-        for line in text.lines() {
-            lines.extend(wrap_cols(line, CALL_WRAP_COLS));
-        }
-    } else if let Some(err) = error_text {
-        for line in err.lines() {
-            lines.extend(wrap_cols(line, CALL_WRAP_COLS));
-        }
-    }
-
     if let Some(path) = screenshot_path {
         lines.truncate(OUTPUT_DETAIL_MAX_LINES);
         return Some(ToolDetail::DesktopScreenshot {
@@ -363,6 +334,25 @@ fn desktop_screenshot_detail(
 }
 
 fn desktop_windows_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Option<ToolDetail> {
+    if obj.contains_key("launched") {
+        let mut lines = vec![SharedString::from(
+            if obj.get("launched").and_then(serde_json::Value::as_bool) == Some(true) {
+                "Launched application"
+            } else {
+                "Attached to application"
+            },
+        )];
+        if let Some(win) = obj.get("window").and_then(format_window_summary) {
+            lines.push(win.into());
+        }
+        if let Some(count) = obj.get("nodeCount").and_then(serde_json::Value::as_u64) {
+            lines.push(format!("Observed {count} nodes").into());
+        }
+        return Some(ToolDetail::Output {
+            lines,
+            truncated_by: 0,
+        });
+    }
     if let Some(windows) = obj.get("windows").and_then(serde_json::Value::as_array) {
         let mut lines: Vec<SharedString> = Vec::new();
         let count = windows.len();
@@ -401,28 +391,12 @@ fn format_window_summary(value: &serde_json::Value) -> Option<String> {
         .get("windowId")
         .or_else(|| map.get("window_id"))
         .and_then(serde_json::Value::as_u64)?;
-    let app = map
-        .get("appName")
-        .or_else(|| map.get("app_name"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("App");
-    let title = map
-        .get("title")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default();
     let focused = map
         .get("isFocused")
         .or_else(|| map.get("is_focused"))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
-    let mut line = if title.is_empty() {
-        format!("#{id} · {app}")
-    } else {
-        format!("#{id} · {app} — {}", cypher_proto::view::single_line(title))
-    };
+    let mut line = format!("Window #{id}");
     if focused {
         line.push_str(" · focused");
     }
@@ -440,24 +414,10 @@ fn desktop_inspect_ui_detail(
         .get("refCount")
         .or_else(|| obj.get("ref_count"))
         .and_then(serde_json::Value::as_u64);
-    let outline = obj
-        .get("outline")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    if node_count.is_none() && ref_count.is_none() && outline.is_none() {
+    if node_count.is_none() && ref_count.is_none() {
         return None;
     }
     let mut header_parts: Vec<String> = Vec::new();
-    if let Some(app) = obj
-        .get("appName")
-        .or_else(|| obj.get("app_name"))
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        header_parts.push(app.to_owned());
-    }
     if let Some(nodes) = node_count {
         header_parts.push(if nodes == 1 {
             "1 node".to_owned()
@@ -483,11 +443,6 @@ fn desktop_inspect_ui_detail(
     if !header_parts.is_empty() {
         lines.push(SharedString::from(header_parts.join(" · ")));
     }
-    if let Some(outline) = outline {
-        for line in outline.lines() {
-            lines.push(SharedString::from(line.to_owned()));
-        }
-    }
     let truncated_by = lines.len().saturating_sub(OUTPUT_DETAIL_MAX_LINES);
     lines.truncate(OUTPUT_DETAIL_MAX_LINES);
     Some(ToolDetail::Output {
@@ -508,17 +463,7 @@ fn desktop_act_detail(obj: &serde_json::Map<String, serde_json::Value>) -> Optio
                 .and_then(|m| m.get("actionKind").or_else(|| m.get("action_kind")))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("action");
-            let app = map
-                .and_then(|m| m.get("hitTest").or_else(|| m.get("hit_test")))
-                .and_then(serde_json::Value::as_object)
-                .and_then(|h| h.get("appName").or_else(|| h.get("app_name")))
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let label = match app {
-                Some(app) => format!("{}. {kind} · {app}", ix + 1),
-                None => format!("{}. {kind}", ix + 1),
-            };
+            let label = format!("{}. {kind}", ix + 1);
             lines.push(SharedString::from(label));
         }
     }
@@ -641,7 +586,23 @@ fn kept_text(call: &ToolCall) -> Option<String> {
 /// `displayId`, or a single `desktop_act` action name).
 fn desktop_kept_text(kind: cypher_proto::view::DesktopToolKind, call: &ToolCall) -> Option<String> {
     use cypher_proto::view::DesktopToolKind;
-    let lines = cypher_proto::view::kept_lines(call);
+    let safe = cypher_doc::sanitize_tool_call(call);
+    if kind == DesktopToolKind::Act
+        && let ToolCall::Unknown {
+            input: Some(input), ..
+        } = &safe
+    {
+        let actions = input["actions"].as_array()?;
+        return (actions.len() > 1).then(|| {
+            actions
+                .iter()
+                .enumerate()
+                .map(|(i, a)| format!("{}. {}", i + 1, a["type"].as_str().unwrap_or("action")))
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+    }
+    let lines = cypher_proto::view::kept_lines(&safe);
     let filtered: Vec<_> = lines
         .into_iter()
         .filter(|line| match kind {

@@ -40,6 +40,547 @@ const DEV_CYPHER_PID: u32 = 5003;
 const ONEPASS_PID: u32 = 6001;
 const EXTRA_BLOCKED_PID: u32 = 6002;
 
+#[tokio::test]
+async fn dropping_a_unary_rpc_sends_cancel_and_withdraws_approval_without_capture() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["drop-rpc"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    core.desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    create_chat(&core, "drop-rpc", "drop-rpc", SandboxLevel::WorkspaceWrite);
+    start_live_turn(
+        &core,
+        "drop-rpc",
+        SandboxLevel::WorkspaceWrite,
+        &senders["drop-rpc"],
+    )
+    .await;
+    let (_, mut events) = core.sessions.subscribe("drop-rpc", 0).unwrap();
+    let client = Arc::new(memory_client(core.agent_rpc_service()));
+    let in_flight = client.clone();
+    let handle = tokio::spawn(async move {
+        call_desktop_tool(
+            &in_flight,
+            "drop-rpc",
+            "desktop_screenshot",
+            json!({"windowId":WIN_SAFARI}),
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            events.recv().await.unwrap().event,
+            AgentEvent::InputRequested { .. }
+        ) {}
+    })
+    .await
+    .unwrap();
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+    wait_for(
+        || core.desktop.active_lock_holder().is_none(),
+        "server received unary cancel",
+    )
+    .await;
+    assert!(mock.recorded_screenshots().is_empty());
+    assert!(mock.recorded_actions().is_empty());
+    assert!(core.sessions.has_run("drop-rpc"));
+    drop(client);
+    core.shutdown().await;
+}
+
+#[tokio::test]
+async fn journal_and_doc_only_receive_safe_projection_preview_survives_scratch_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["projection"]);
+    let core = assemble_desktop_core(dir.path(), harness, mock, true, Duration::from_secs(60));
+    core.desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    create_chat(
+        &core,
+        "projection",
+        "projection",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let feed = &senders["projection"];
+    start_live_turn(&core, "projection", SandboxLevel::WorkspaceWrite, feed).await;
+    let (_, mut events) = core.sessions.subscribe("projection", 0).unwrap();
+    let agent = memory_client(core.agent_rpc_service());
+    let approval = spawn_auto_approver(core.clone(), "projection", COMPUTER_USE_APPROVE_OPTION);
+    let reply = call_desktop_tool(
+        &agent,
+        "projection",
+        "desktop_windows",
+        json!({"action":"focus","windowId":WIN_SAFARI,"observe":true}),
+    )
+    .await
+    .unwrap();
+    let mut observation: Value = serde_json::from_str(&reply.text).unwrap();
+    let token = observation["screenshot"]["screenshotPath"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let file = scratch_file(&core, &token);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(observation["outline"].is_string());
+    observation["outline"] = json!("PRIVATE_AX_TEXT");
+    for (name, input, output) in [
+        (
+            "desktop_windows",
+            json!({"action":"focus","observe":true}),
+            observation,
+        ),
+        (
+            "desktop_run",
+            json!({"goal":"PRIVATE_GOAL"}),
+            json!({"summary":"PRIVATE_SUMMARY","steps":2}),
+        ),
+        (
+            "desktop_act",
+            json!({"actions":[{"type":"type_text","text":"PRIVATE_INPUT"},
+            {"type":"ax_menu","path":["File","PRIVATE_FILE"]}]}),
+            json!({"error":"/PRIVATE_PATH"}),
+        ),
+    ] {
+        feed.send(AgentEvent::ToolCall {
+            id: name.into(),
+            call: cypher_proto::ToolCall::Unknown {
+                name: name.into(),
+                input: Some(input),
+            },
+        })
+        .unwrap();
+        feed.send(AgentEvent::ToolProgress {
+            id: name.into(),
+            output: "PRIVATE_PROGRESS".into(),
+        })
+        .unwrap();
+        feed.send(AgentEvent::ToolResult {
+            id: name.into(),
+            is_error: false,
+            output: Some(output.to_string()),
+            diff: None,
+            permission: None,
+        })
+        .unwrap();
+    }
+    feed.send(done_with(DoneStatus::Completed, None)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap().event;
+            assert!(!serde_json::to_string(&event).unwrap().contains("PRIVATE_"));
+            if matches!(event, AgentEvent::Done { .. }) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    wait_for(
+        || !core.sessions.has_run("projection"),
+        "projection persisted",
+    )
+    .await;
+    let doc = core.doc_host.open("projection").unwrap();
+    let entries = doc.doc().read_entries().unwrap();
+    let serialized = serde_json::to_string(&entries).unwrap();
+    assert!(!serialized.contains("PRIVATE_") && !serialized.contains("desktop-scratch"));
+    let turn = entries
+        .iter()
+        .find(|e| serde_json::to_string(e).unwrap().contains(&token))
+        .unwrap();
+    assert!(!file.exists());
+    let preview = cypher_engine::computer_use::preview::lookup(
+        &token,
+        "projection",
+        &core.device_id,
+        &turn.id,
+    )
+    .unwrap();
+    assert_eq!(preview.as_ref(), bytes.as_slice());
+    assert!(
+        cypher_engine::computer_use::preview::lookup(
+            &token,
+            "projection",
+            &core.device_id,
+            "wrong"
+        )
+        .is_none()
+    );
+    approval.abort();
+    core.shutdown().await;
+}
+
+fn isolated_controller(mock: Arc<MockDesktopBackend>) -> (tempfile::TempDir, DesktopController) {
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = DesktopController::new(
+        dir.path(),
+        DesktopHostConfig::local_desktop()
+            .with_backend(mock)
+            .with_host_pid(HOST_PID),
+    );
+    desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(
+            qs.into_iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id,
+                    labels: vec![COMPUTER_USE_APPROVE_OPTION.into()],
+                })
+                .collect(),
+        )
+        .unwrap();
+        Ok(rx)
+    })));
+    (dir, desktop)
+}
+
+#[tokio::test]
+async fn unverified_or_reused_window_never_captures_or_rebinds_input() {
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    for tool in ["desktop_screenshot", "desktop_inspect_ui"] {
+        assert!(
+            desktop
+                .execute_tool("safe", tool, json!({"windowId":9999}), None)
+                .await
+                .is_err()
+        );
+    }
+    assert!(mock.recorded_screenshots().is_empty());
+    assert_eq!(mock.capture_stream_start_count(), 0);
+    let swapped = mock.clone();
+    desktop.set_approval_bridge(Some(Arc::new(move |_, qs| {
+        let mut windows = sample_windows();
+        windows
+            .iter_mut()
+            .find(|w| w.window_id == WIN_SAFARI)
+            .unwrap()
+            .pid += 100;
+        swapped.set_windows(windows);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: qs[0].id.clone(),
+            labels: vec![COMPUTER_USE_APPROVE_OPTION.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_screenshot",
+                json!({"windowId":WIN_SAFARI}),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(mock.recorded_screenshots().is_empty());
+    assert!(desktop.active_coordinate_space("safe").is_none());
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({"action":{"type":"click","x":200,"y":500}}),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(mock.recorded_actions().is_empty());
+}
+
+#[tokio::test]
+async fn offscreen_capture_requires_approval_and_never_enables_background_input() {
+    let mock = build_mock_backend();
+    let mut windows = sample_windows();
+    windows
+        .iter_mut()
+        .find(|w| w.window_id == WIN_NOTES)
+        .unwrap()
+        .is_on_screen = false;
+    mock.set_windows(windows);
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(vec![UserInputAnswer {
+            question_id: qs[0].id.clone(),
+            labels: vec![COMPUTER_USE_DENY_OPTION.into()],
+        }])
+        .unwrap();
+        Ok(rx)
+    })));
+    for tool in ["desktop_screenshot", "desktop_inspect_ui"] {
+        let denial = desktop
+            .execute_tool("safe", tool, json!({"windowId":WIN_NOTES}), None)
+            .await
+            .unwrap_err();
+        assert!(denial.to_string().contains("denied"));
+    }
+    assert_eq!(mock.capture_stream_start_count(), 0);
+    assert!(mock.recorded_screenshots().is_empty());
+    desktop.shutdown();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    let shot = desktop
+        .execute_tool(
+            "safe",
+            "desktop_screenshot",
+            json!({"windowId":WIN_NOTES}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(shot.images.len(), 1);
+    assert_eq!(mock.recorded_screenshots().len(), 1);
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({"action":{"type":"hotkey","spec":"cmd+b"}}),
+                None
+            )
+            .await
+            .is_err()
+    );
+    assert!(mock.recorded_actions().is_empty());
+}
+
+#[tokio::test]
+async fn paste_true_and_missing_esc_monitor_stop_before_any_side_effect() {
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+    let error = desktop.execute_tool("safe","desktop_act",json!({"actions":[
+        {"type":"click","x":200,"y":500},{"type":"type_text","text":"private\n你好","paste":true}
+    ]}),None).await.unwrap_err();
+    assert!(error.to_string().contains("paste:true") && !error.to_string().contains("private"));
+    assert!(desktop.active_lock_holder().is_none());
+    mock.set_esc_unavailable(true);
+    for args in [
+        json!({"action":"focus","windowId":WIN_NOTES}),
+        json!({"action":"open_app","appName":"Notes"}),
+    ] {
+        let error = desktop
+            .execute_tool("safe", "desktop_windows", args, None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Esc listener"));
+    }
+    desktop
+        .execute_tool(
+            "safe",
+            "desktop_inspect_ui",
+            json!({"windowId":WIN_SAFARI}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({"action":{"type":"ax_press","refId":"e1"}}),
+                None
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Esc listener")
+    );
+    assert!(mock.recorded_open_apps().is_empty());
+    assert!(mock.recorded_actions().is_empty());
+    assert_eq!(mock.frontmost_pid().unwrap(), Some(SAFARI_PID));
+}
+
+#[tokio::test]
+async fn stale_geometry_and_pid_in_mid_batch_reject_remaining_steps_before_post() {
+    for reuse_pid in [true, false] {
+        let mock = build_mock_backend();
+        let (_dir, desktop) = isolated_controller(mock.clone());
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_screenshot",
+                json!({"windowId":WIN_SAFARI}),
+                None,
+            )
+            .await
+            .unwrap();
+        let weak = Arc::downgrade(&mock);
+        mock.set_action_hook(Some(Arc::new(move |_| {
+            let mut windows = sample_windows();
+            let win = windows
+                .iter_mut()
+                .find(|w| w.window_id == WIN_SAFARI)
+                .unwrap();
+            if reuse_pid {
+                win.pid += 1;
+            } else {
+                win.bounds.x += 1.;
+            }
+            weak.upgrade().unwrap().set_windows(windows);
+        })));
+        let result = desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({"actions":[
+                    {"type":"click","x":200,"y":100},{"type":"type_text","text":"never"}
+                ]}),
+                None,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(mock.recorded_actions().len(), 1);
+        assert_eq!(mock.recorded_screenshots().len(), 1);
+        assert!(desktop.active_coordinate_space("safe").is_none());
+    }
+}
+
+#[tokio::test]
+async fn dropped_call_and_revocation_cancel_worker_and_cannot_rebind_e1() {
+    for revoke in [false, true] {
+        let mock = build_mock_backend();
+        let (_dir, desktop) = isolated_controller(mock.clone());
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_inspect_ui",
+                json!({"windowId":WIN_SAFARI}),
+                None,
+            )
+            .await
+            .unwrap();
+        let started = Arc::new(Notify::new());
+        let signal = started.clone();
+        let (resume, rx) = std::sync::mpsc::channel();
+        let rx = Mutex::new(rx);
+        mock.set_action_hook(Some(Arc::new(move |_| {
+            signal.notify_one();
+            rx.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+        })));
+        let worker = desktop.clone();
+        let guard = desktop.acquire_guard("safe").unwrap();
+        let handle = tokio::spawn(async move {
+            worker
+                .execute_tool(
+                    "safe",
+                    "desktop_act",
+                    json!({"actions":[
+                        {"type":"click","x":200,"y":500},{"type":"ax_press","refId":"e1"}
+                    ]}),
+                    None,
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        assert!(
+            desktop
+                .execute_tool(
+                    "safe",
+                    "desktop_inspect_ui",
+                    json!({"windowId":WIN_NOTES}),
+                    None
+                )
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("in progress")
+        );
+        if revoke {
+            desktop
+                .set_settings(&ComputerUseSettings {
+                    enabled: true,
+                    blocked_bundle_ids: vec!["com.apple.Safari".into()],
+                })
+                .unwrap();
+        } else {
+            handle.abort();
+            tokio::task::yield_now().await;
+        }
+        assert!(guard.is_cancelled());
+        resume.send(()).unwrap();
+        if revoke {
+            assert!(handle.await.unwrap().is_err());
+        } else {
+            assert!(handle.await.unwrap_err().is_cancelled());
+        }
+        assert_eq!(mock.recorded_actions().len(), 1);
+        assert!(mock.recorded_screenshots().is_empty());
+        assert!(desktop.active_lock_holder().is_none());
+    }
+}
+
+#[tokio::test]
+async fn chat_id_and_a_different_live_roots_grant_are_not_rpc_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["grant-a", "grant-b"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    core.desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    for chat in ["grant-a", "grant-b"] {
+        create_chat(&core, chat, chat, SandboxLevel::WorkspaceWrite);
+        start_live_turn(&core, chat, SandboxLevel::WorkspaceWrite, &senders[chat]).await;
+    }
+    for client in [
+        memory_client(core.agent_rpc_service()),
+        memory_client(core.rpc_service()),
+    ] {
+        for token in [None, support::desktop_grant("grant-b")] {
+            let reply:DesktopToolReply=client.call_as(methods::DESKTOP_TOOL,json!({
+                "chatId":"grant-a","tool":"desktop_screenshot","args":{"windowId":WIN_SAFARI},"desktopGrant":token
+            })).await.unwrap();
+            assert!(reply.is_error && reply.images.is_empty());
+        }
+    }
+    assert!(core.desktop.active_lock_holder().is_none());
+    assert!(mock.recorded_screenshots().is_empty());
+    assert_eq!(mock.capture_stream_start_count(), 0);
+    core.shutdown().await;
+}
+
 const WIN_SELF: u32 = 100;
 const WIN_SAFARI: u32 = 200;
 const WIN_NOTES: u32 = 201;
@@ -211,6 +752,17 @@ async fn call_desktop_tool(
             }),
         )
         .await
+}
+
+fn scratch_file(core: &EngineCore, handle: &str) -> PathBuf {
+    assert!(handle.starts_with("cu-preview:") && !handle.contains('/'));
+    let mut files = std::fs::read_dir(core.desktop.scratch_root())
+        .unwrap()
+        .flat_map(|d| std::fs::read_dir(d.unwrap().path()).unwrap())
+        .map(|f| f.unwrap().path())
+        .collect::<Vec<_>>();
+    files.sort();
+    files.pop().expect("private scratch file")
 }
 
 async fn bind_window(agent: &RpcClient, chat: &str, window: u32) {
@@ -1439,7 +1991,7 @@ async fn scratch_only_screenshots_coordinate_mapping_and_ref_invalidation() {
     assert_eq!(shot.images[0].data, expected_b64);
 
     let meta: Value = serde_json::from_str(&shot.text).unwrap();
-    let scratch_path = PathBuf::from(meta["screenshotPath"].as_str().unwrap());
+    let scratch_path = scratch_file(&core, meta["screenshotPath"].as_str().unwrap());
     assert!(scratch_path.starts_with(core.desktop.scratch_root()));
     assert!(scratch_path.is_file());
     assert_eq!(std::fs::read(&scratch_path).unwrap(), custom_png);
@@ -1650,7 +2202,8 @@ async fn physical_esc_aborts_in_flight_batch_releases_lock_hides_hud_and_interru
     .await
     .unwrap();
     assert!(!shot.is_error);
-    let scratch_path = PathBuf::from(
+    let scratch_path = scratch_file(
+        &core,
         serde_json::from_str::<Value>(&shot.text).unwrap()["screenshotPath"]
             .as_str()
             .unwrap(),
@@ -2901,7 +3454,10 @@ async fn desktop_act_auto_screenshot_after_on_off_jpeg_updates_last_screenshot_a
     assert_eq!(body1["completed"].as_array().unwrap().len(), 1);
     assert_eq!(body1["screenshot"]["windowId"], WIN_SAFARI);
     assert_eq!(body1["screenshot"]["mimeType"], "image/jpeg");
-    let shot_path1 = PathBuf::from(body1["screenshot"]["screenshotPath"].as_str().unwrap());
+    let shot_path1 = scratch_file(
+        &core,
+        body1["screenshot"]["screenshotPath"].as_str().unwrap(),
+    );
     assert!(shot_path1.starts_with(core.desktop.scratch_root()));
     assert!(shot_path1.is_file());
     assert_eq!(
@@ -5230,8 +5786,9 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
         .as_str()
         .expect("finalScreenshotPath present");
     assert_eq!(body["screenshotPath"].as_str(), Some(final_path));
+    let scratch = scratch_file(&core, final_path);
     assert!(
-        PathBuf::from(final_path).is_file(),
+        scratch.is_file(),
         "final screenshot must persist on disk for parent turn preview: {final_path}"
     );
     assert!(
@@ -5287,7 +5844,7 @@ async fn desktop_run_cross_harness_end_to_end_with_approvals_lock_hud_and_final_
     )
     .await;
     assert!(
-        !PathBuf::from(final_path).exists(),
+        !scratch.exists(),
         "scratch screenshot swept on lock release"
     );
 
@@ -6195,28 +6752,31 @@ async fn desktop_run_warm_subrunner_reuses_process_and_tears_down_on_config_stop
         )
         .unwrap();
 
-    core.sessions
-        .dispatch(
-            chat_id,
-            HarnessId::Mock,
-            RunRequest {
-                prompt: "parent turn 1".into(),
-                cwd: "/tmp/cu-warm".into(),
-                sandbox: SandboxLevel::WorkspaceWrite,
-                model: Some("mock-1".into()),
-                reasoning: None,
-                model_options: Default::default(),
-                harness: Some(HarnessId::Mock),
-                resume: None,
-                auto_approve: false,
-                attachments: vec![],
-                pending_attachments: vec![],
-                worktree: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
+    let launch_parent = || async {
+        core.sessions
+            .dispatch(
+                chat_id,
+                HarnessId::Mock,
+                RunRequest {
+                    prompt: "parent turn 1".into(),
+                    cwd: "/tmp/cu-warm".into(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    model: Some("mock-1".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    harness: Some(HarnessId::Mock),
+                    resume: None,
+                    auto_approve: false,
+                    attachments: vec![],
+                    pending_attachments: vec![],
+                    worktree: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    };
+    launch_parent().await;
     wait_for(
         || {
             core.sessions
@@ -6350,6 +6910,22 @@ async fn desktop_run_warm_subrunner_reuses_process_and_tears_down_on_config_stop
     )
     .await;
 
+    wait_for(
+        || !core.sessions.has_run(chat_id),
+        "interrupted run retires",
+    )
+    .await;
+    let stale = support::desktop_grant(chat_id);
+    let expired = call_desktop_tool(&agent, chat_id, "desktop_run", json!({"goal":"expired"}))
+        .await
+        .unwrap();
+    assert!(expired.is_error && expired.text.contains("live"));
+    launch_parent().await;
+    wait_for(
+        || support::desktop_grant(chat_id) != stale,
+        "fresh root grant",
+    )
+    .await;
     // 6. Idle TTL automatically tears down a parked warm sub-runner after timeout expires.
     core.desktop.configure(
         DesktopHostConfig::local_desktop()
@@ -6997,7 +7573,7 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
             .as_str()
             .unwrap_or_else(|| panic!("{label}: expected finalScreenshotPath in {body}"));
         assert!(
-            PathBuf::from(final_path).is_file(),
+            scratch_file(&core, final_path).is_file(),
             "{label}: screenshot must exist on disk"
         );
 
@@ -7022,7 +7598,7 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
                     1,
                     "{label}: recovery path must return inline parent image"
                 );
-                let disk_bytes = std::fs::read(final_path).unwrap();
+                let disk_bytes = std::fs::read(scratch_file(&core, final_path)).unwrap();
                 let inline_bytes = BASE64_STANDARD.decode(&reply.images[0].data).unwrap();
                 assert_eq!(inline_bytes, disk_bytes);
             }

@@ -429,7 +429,8 @@ fn desktop_chip_detail(kind: DesktopToolKind, input: Option<&serde_json::Value>)
                 }
                 (Some(act), _) if act.eq_ignore_ascii_case("focus") => "focus".to_string(),
                 (Some(act), _) if act.eq_ignore_ascii_case("list") => "list".to_string(),
-                (Some(act), _) => act.to_string(),
+                (Some("open_app" | "open"), _) => "open_app".into(),
+                (Some(_), _) => "windows".into(),
                 (None, Some(id)) => format!("window #{id}"),
                 (None, None) => String::new(),
             }
@@ -466,102 +467,8 @@ fn desktop_chip_detail(kind: DesktopToolKind, input: Option<&serde_json::Value>)
             }
             String::new()
         }
-        DesktopToolKind::Run => {
-            let app = text("app")
-                .or_else(|| text("appName"))
-                .or_else(|| text("app_name"))
-                .map(|s| truncate_chip_text(&redact_sensitive_tokens(s), 40));
-            let goal = text("goal").map(|s| truncate_chip_text(&redact_sensitive_tokens(s), 80));
-            match (app, goal) {
-                (Some(app), Some(goal)) if !app.is_empty() && !goal.is_empty() => {
-                    format!("{app} · {goal}")
-                }
-                (Some(app), _) => app,
-                (_, Some(goal)) => goal,
-                (None, None) => String::new(),
-            }
-        }
+        DesktopToolKind::Run => "Delegated task".to_string(),
     }
-}
-
-/// Redact token-like or secret-looking words from a free-text desktop run summary
-/// so chip headers never leak credentials, API keys, or key=value secrets.
-fn redact_sensitive_tokens(raw: &str) -> String {
-    const SECRET_PREFIXES: &[&str] = &[
-        "password=",
-        "password:",
-        "passwd=",
-        "passwd:",
-        "passphrase=",
-        "passphrase:",
-        "secret=",
-        "secret:",
-        "token=",
-        "token:",
-        "api_key=",
-        "api_key:",
-        "apikey=",
-        "apikey:",
-        "bearer=",
-        "authorization:",
-    ];
-    let words: Vec<String> = raw
-        .split_whitespace()
-        .map(|word| {
-            let trimmed =
-                word.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')'));
-            let lower = trimmed.to_ascii_lowercase();
-            if SECRET_PREFIXES
-                .iter()
-                .any(|prefix| lower.starts_with(prefix))
-            {
-                return "[redacted]".to_string();
-            }
-            if looks_like_secret_token(trimmed) {
-                return "[redacted]".to_string();
-            }
-            word.to_string()
-        })
-        .collect();
-    words.join(" ")
-}
-
-fn looks_like_secret_token(word: &str) -> bool {
-    let lower = word.to_ascii_lowercase();
-    if lower.starts_with("sk-")
-        || lower.starts_with("pk_")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("gho_")
-        || lower.starts_with("xoxb-")
-        || lower.starts_with("xoxp-")
-        || lower.starts_with("akia")
-    {
-        return word.len() >= 12;
-    }
-    if word.len() < 24 {
-        return false;
-    }
-    let mut has_alpha = false;
-    let mut has_digit = false;
-    for ch in word.chars() {
-        if ch.is_ascii_alphabetic() {
-            has_alpha = true;
-        } else if ch.is_ascii_digit() {
-            has_digit = true;
-        } else if !matches!(ch, '_' | '-' | '+' | '=' | '/' | '.') {
-            return false;
-        }
-    }
-    has_alpha && has_digit
-}
-
-fn truncate_chip_text(text: &str, max_chars: usize) -> String {
-    let line = single_line(text);
-    if line.chars().count() <= max_chars {
-        return line;
-    }
-    let prefix: String = line.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{}…", prefix.trim_end())
 }
 
 fn action_kind_label(value: &serde_json::Value) -> Option<String> {
@@ -571,7 +478,7 @@ fn action_kind_label(value: &serde_json::Value) -> Option<String> {
         _ => return None,
     };
     let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    super::desktop_action_name(trimmed).map(str::to_owned)
 }
 
 /// Per-kind chip label + one-line detail. Labels match zeron's `describeTool`
@@ -1322,10 +1229,7 @@ mod tests {
         assert_eq!(desktop_tool_kind(&run_call), Some(DesktopToolKind::Run));
         assert_eq!(
             tool_chip_content(&run_call),
-            (
-                "Desktop run",
-                "Notes · Create a release checklist note".to_string()
-            )
+            ("Desktop run", "Delegated task".to_string())
         );
         let secret_run = bot_call(
             "desktop_run",
@@ -1336,10 +1240,10 @@ mod tests {
         );
         let (run_label, run_detail) = tool_chip_content(&secret_run);
         assert_eq!(run_label, "Desktop run");
-        assert!(run_detail.starts_with("Safari · "));
+        assert_eq!(run_detail, "Delegated task");
         assert!(!run_detail.contains("hunter2"));
         assert!(!run_detail.contains("sk-proj1234567890abcdef"));
-        assert!(run_detail.contains("[redacted]"));
+        assert!(!run_detail.contains("Log in"));
 
         // Summary counts desktop calls under the desktop group.
         assert_eq!(

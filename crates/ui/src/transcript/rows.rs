@@ -911,7 +911,10 @@ pub(super) fn entry_rows(
             || super::bot_plan::is_delegate_call(part, plan_calls)
             || super::bot_plan::saved_routine(part).is_some()
             || super::memory_card::is_card_call(part, memory_cards);
-        if !card && let Some((part_id, item)) = tool_item(part, &fold) {
+        if !card && let Some((part_id, mut item)) = tool_item(part, &fold) {
+            if !cx.streaming && cypher_proto::view::desktop_tool_kind(&item.call).is_some() {
+                item.progress = None;
+            }
             // Nothing is pushed until the group flushes, so the run's
             // rows start here.
             run.get_or_insert_with(|| (rows.len(), part_id.clone()));
@@ -1339,10 +1342,15 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
         }
         _ => output.clone(),
     };
+    let desktop = cypher_proto::view::desktop_tool_kind(call).is_some();
     Some((
         part_id.clone(),
         ToolItem {
-            call: call.clone(),
+            call: if desktop {
+                cypher_doc::sanitize_tool_call(call)
+            } else {
+                call.clone()
+            },
             // A plan or delegated work call that stayed a chip was refused,
             // flagged or not (an older build's refusal reads as one too).
             is_error: *is_error
@@ -1363,14 +1371,27 @@ fn tool_item(part: &MessagePart, fold: &PermissionFold) -> Option<(String, ToolI
             )
             .map(Arc::new),
             invocation: call_block(call).map(Arc::new),
-            output_ref: output_ref.clone().map(SharedString::from),
-            output_bytes: *output_bytes,
-            diff_ref: diff_ref.clone().map(SharedString::from),
+            output_ref: if desktop {
+                None
+            } else {
+                output_ref.clone().map(SharedString::from)
+            },
+            output_bytes: if desktop { None } else { *output_bytes },
+            diff_ref: if desktop {
+                None
+            } else {
+                diff_ref.clone().map(SharedString::from)
+            },
             depth: 0,
             permission,
             blocked_first: attempt.is_some(),
             progress: if *resolved {
                 None
+            } else if desktop {
+                progress
+                    .as_deref()
+                    .and_then(cypher_proto::view::desktop_safe_progress)
+                    .map(|p| SharedString::from(p.to_owned()))
             } else {
                 progress.as_deref().and_then(|raw| {
                     raw.lines()

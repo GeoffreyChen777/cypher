@@ -70,8 +70,8 @@ struct RawDesktopRunArgs {
 
 pub(crate) fn parse_run_args(args: Value) -> Result<DesktopRunArgs, DesktopError> {
     let raw: RawDesktopRunArgs =
-        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
-            detail: format!("invalid desktop_run arguments: {e}"),
+        serde_json::from_value(args).map_err(|_| DesktopError::InvalidArgument {
+            detail: "invalid desktop_run arguments".into(),
         })?;
     let goal = raw
         .goal
@@ -177,18 +177,16 @@ fn parse_focus_mode(raw: Option<&str>) -> Result<Option<FocusMode>, DesktopError
     match s.to_ascii_lowercase().as_str() {
         "background" | "bg" => Ok(Some(FocusMode::Background)),
         "foreground" | "fg" => Ok(Some(FocusMode::Foreground)),
-        other => Err(DesktopError::InvalidArgument {
-            detail: format!(
-                "unsupported focusMode '{other}' (expected 'background' or 'foreground')"
-            ),
+        _ => Err(DesktopError::InvalidArgument {
+            detail: "unsupported focusMode (expected 'background' or 'foreground')".into(),
         }),
     }
 }
 
 pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopError> {
     let raw: RawWindowsArgs =
-        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
-            detail: format!("invalid desktop_windows arguments: {e}"),
+        serde_json::from_value(args).map_err(|_| DesktopError::InvalidArgument {
+            detail: "invalid desktop_windows arguments".into(),
         })?;
     let parsed_focus_mode = parse_focus_mode(raw.focus_mode.as_deref())?;
     let action = raw
@@ -242,10 +240,9 @@ pub(crate) fn parse_windows_args(args: Value) -> Result<WindowsAction, DesktopEr
                 observe: raw.observe,
             })
         }
-        other => Err(DesktopError::InvalidArgument {
-            detail: format!(
-                "unsupported desktop_windows action '{other}' (expected 'list', 'focus', or 'open_app')"
-            ),
+        _ => Err(DesktopError::InvalidArgument {
+            detail: "unsupported desktop_windows action (expected 'list', 'focus', or 'open_app')"
+                .into(),
         }),
     }
 }
@@ -276,8 +273,8 @@ struct RawInspectUiArgs {
 
 pub(crate) fn parse_inspect_ui_args(args: Value) -> Result<InspectUiArgs, DesktopError> {
     let raw: RawInspectUiArgs =
-        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
-            detail: format!("invalid desktop_inspect_ui arguments: {e}"),
+        serde_json::from_value(args).map_err(|_| DesktopError::InvalidArgument {
+            detail: "invalid desktop_inspect_ui arguments".into(),
         })?;
     let options = AxInspectOptions {
         max_depth: raw.max_depth.unwrap_or(DEFAULT_AX_MAX_DEPTH),
@@ -321,8 +318,8 @@ enum RawImageFormat {
 
 pub(crate) fn parse_screenshot_args(args: Value) -> Result<ScreenshotRequest, DesktopError> {
     let raw: RawScreenshotArgs =
-        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
-            detail: format!("invalid desktop_screenshot arguments: {e}"),
+        serde_json::from_value(args).map_err(|_| DesktopError::InvalidArgument {
+            detail: "invalid desktop_screenshot arguments".into(),
         })?;
     if raw.window_id.is_some() && raw.display_id.is_some() {
         return Err(DesktopError::InvalidArgument {
@@ -354,11 +351,9 @@ pub(crate) fn parse_screenshot_args(args: Value) -> Result<ScreenshotRequest, De
             "jpg" | "jpeg" => ImageFormat::Jpeg {
                 quality: raw.jpeg_quality.unwrap_or(DEFAULT_JPEG_QUALITY),
             },
-            other => {
+            _ => {
                 return Err(DesktopError::InvalidArgument {
-                    detail: format!(
-                        "unsupported screenshot format '{other}' (expected 'png' or 'jpeg')"
-                    ),
+                    detail: "unsupported screenshot format (expected 'png' or 'jpeg')".into(),
                 });
             }
         },
@@ -642,8 +637,8 @@ pub(crate) fn batch_has_mutating_action(actions: &[DesktopAction]) -> bool {
 
 pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
     let raw: RawActArgs =
-        serde_json::from_value(args).map_err(|e| DesktopError::InvalidArgument {
-            detail: format!("invalid desktop_act arguments: {e}"),
+        serde_json::from_value(args).map_err(|_| DesktopError::InvalidArgument {
+            detail: "invalid desktop_act arguments".into(),
         })?;
     let raw_actions = match (raw.actions, raw.action) {
         (Some(list), None) => list,
@@ -674,11 +669,9 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
         None => CoordinateSpaceMode::Auto,
         Some("screen") | Some("logical") => CoordinateSpaceMode::Screen,
         Some("image") | Some("screenshot") => CoordinateSpaceMode::Image,
-        Some(other) => {
+        _ => {
             return Err(DesktopError::InvalidArgument {
-                detail: format!(
-                    "unsupported coordinateSpace '{other}' (expected 'screen' or 'image')"
-                ),
+                detail: "unsupported coordinateSpace (expected 'screen' or 'image')".into(),
             });
         }
     };

@@ -122,12 +122,21 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   assert.ok(!shot.safeParse({ region: { x: 10, y: 20, width: 0, height: 200 } }).success, "width must be > 0");
   assert.ok(!shot.safeParse({ format: "bmp" }).success);
   const act = z.object(shapeOf(z, tools.find((item) => item.name === "desktop_act").parameters));
-  assert.ok(act.safeParse({ actions: [{ type: "ax_press", refId: "e1" }, { type: "ax_menu", path: ["Format", "Bulleted List"] }, { type: "type_text", text: "hello", paste: true }, { type: "click", x: 10, y: 20, clicks: 2 }], coordinateSpace: "image" }).success);
+  const batch = { actions: [{ type: "ax_press", refId: "e1" }, { type: "ax_menu", path: ["Format", "Bulleted List"] }, { type: "type_text", text: "你好🚀\nhello", paste: false }, { type: "click", x: 10, y: 20, clicks: 2 }], coordinateSpace: "image", focusMode: "background", maxSettleMs: 1200, screenshotAfter: false, expectedGeneration: 7 };
+  assert.deepEqual(act.parse(batch), batch);
+  // Preserve explicit true so the engine can reject it rather than silently typing.
+  const unsupported = { action: { type: "type_text", text: "hello", paste: true }, focusMode: "foreground" };
+  assert.deepEqual(act.parse(unsupported), unsupported);
   assert.ok(!act.safeParse({ actions: [{ type: "click", x: 10, y: 20, clicks: 5 }] }).success, "clicks capped at 3");
   assert.ok(!act.safeParse({ actions: [] }).success, "actions requires minItems 1");
   const wins = z.object(shapeOf(z, tools.find((item) => item.name === "desktop_windows").parameters));
-  assert.ok(wins.safeParse({ action: "open_app", appName: "Notes", observe: true }).success);
-  assert.ok(wins.safeParse({ action: "focus", windowId: 10, observe: false }).success);
+  const open = { action: "open_app", appName: "Notes", observe: true, activate: false, focusMode: "background", waitMs: 3000 };
+  assert.deepEqual(wins.parse(open), open);
+  const focus = { action: "focus", windowId: 10, observe: false };
+  assert.deepEqual(wins.parse(focus), focus);
+  const delegated = z.object(shapeOf(z, desktop.DESKTOP_RUN_TOOL_DESCRIPTORS[0].parameters));
+  const task = { app: "Notes", goal: "inspect window", maxSteps: 3 };
+  assert.deepEqual(delegated.parse(task), task);
 });
 
 test("staged codemode: Cypher's codemode tool runs scripts in pi-codemode's real sandbox; nested calls take the host's check, then the tool", async () => {

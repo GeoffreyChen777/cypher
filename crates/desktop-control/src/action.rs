@@ -112,21 +112,19 @@ impl HotkeySpec {
             }
             if key.is_some() {
                 return Err(DesktopError::InvalidArgument {
-                    detail: format!(
-                        "hotkey '{input}' contains multiple non-modifier keys (unexpected '{token}')"
-                    ),
+                    detail: "hotkey contains multiple non-modifier keys".into(),
                 });
             }
             let canonical =
                 normalize_key_name(&token).ok_or_else(|| DesktopError::InvalidArgument {
-                    detail: format!("unknown hotkey key '{token}' in '{input}'"),
+                    detail: "unknown hotkey key".into(),
                 })?;
             key = Some(canonical.to_string());
         }
 
         let Some(key) = key else {
             return Err(DesktopError::InvalidArgument {
-                detail: format!("hotkey '{input}' must specify a non-modifier key"),
+                detail: "hotkey must specify a non-modifier key".into(),
             });
         };
 
@@ -141,7 +139,7 @@ impl HotkeySpec {
     ) -> DesktopResult<Self> {
         let canonical = normalize_key_name(key.as_ref().trim()).ok_or_else(|| {
             DesktopError::InvalidArgument {
-                detail: format!("unknown hotkey key '{}'", key.as_ref()),
+                detail: "unknown hotkey key".into(),
             }
         })?;
         let mut mods = Vec::new();
@@ -161,7 +159,7 @@ impl HotkeySpec {
     pub fn validate(&self) -> DesktopResult<()> {
         if self.virtual_key_code().is_none() {
             return Err(DesktopError::InvalidArgument {
-                detail: format!("unknown hotkey key '{}'", self.key),
+                detail: "unknown hotkey key".into(),
             });
         }
         Ok(())
@@ -214,14 +212,14 @@ fn split_hotkey_tokens(trimmed: &str) -> DesktopResult<Vec<String>> {
                     break;
                 }
                 return Err(DesktopError::InvalidArgument {
-                    detail: format!("invalid '+' placement in hotkey '{trimmed}'"),
+                    detail: "invalid '+' placement in hotkey".into(),
                 });
             }
             tokens.push(tok.to_string());
             current.clear();
             if chars.peek().is_none() {
                 return Err(DesktopError::InvalidArgument {
-                    detail: format!("trailing '+' in hotkey '{trimmed}'"),
+                    detail: "trailing '+' in hotkey".into(),
                 });
             }
         } else {
@@ -557,12 +555,25 @@ impl CancellationToken {
 
     /// Trip cancellation and wake every thread blocked in [`Self::wait_timeout`].
     pub fn cancel(&self, reason: impl Into<String>) {
+        // Close admission immediately, then wait for an already admitted OS post.
+        // No post may begin after cancel() returns.
+        self.inner.cancelled.store(true, Ordering::Release);
         let mut guard = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             *guard = Some(reason.into());
         }
-        self.inner.cancelled.store(true, Ordering::Release);
         self.inner.cv.notify_all();
+    }
+
+    /// Only the final synchronous post belongs here, never a focus/animation
+    /// wait, IPC completion, or an arbitrary backend hook.
+    pub(crate) fn deliver(&self, send: impl FnOnce()) -> bool {
+        let _admission = self.inner.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            return false;
+        }
+        send();
+        true
     }
 
     /// True once [`Self::cancel`] has been called.
@@ -618,9 +629,10 @@ impl CancellationToken {
 pub fn validate_action(action: &DesktopAction) -> DesktopResult<()> {
     match action {
         DesktopAction::AxPress { ref_id } | DesktopAction::AxSetValue { ref_id, .. } => {
-            if ref_id.trim().is_empty() {
+            if !ref_id.strip_prefix('e').and_then(|n|n.parse::<usize>().ok())
+                .is_some_and(|id| (1..=crate::MAX_AX_REFS).contains(&id)) {
                 return Err(DesktopError::InvalidArgument {
-                    detail: "AX action ref_id must not be empty".to_string(),
+                    detail: "Expected an AX ref from the current inspection (e1..e150)".into(),
                 });
             }
         }

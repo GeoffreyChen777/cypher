@@ -95,6 +95,7 @@ impl<'a> OperationScope<'a> {
                 bundle.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 target.is_some_and(|t| t.focus_mode == FocusMode::Foreground),
                 check_cancellation_token,
+                admit_post,
                 ptr::from_ref(cancel).cast_mut().cast(),
             )
         };
@@ -123,10 +124,21 @@ unsafe extern "C" {
         bundle: *const c_char,
         foreground: bool,
         check: CypherDcCancelCheck,
+        admit: extern "C" fn(*mut c_void, extern "C" fn(*mut c_void), *mut c_void) -> bool,
         ctx: *mut c_void,
     ) -> bool;
     fn cypher_dc_leave();
     fn cypher_dc_resolve_window(wid: u32, json: *mut *mut c_char, err: *mut *mut c_char) -> i32;
+}
+
+extern "C" fn admit_post(
+    ctx: *mut c_void,
+    send: extern "C" fn(*mut c_void),
+    block: *mut c_void,
+) -> bool {
+    // SAFETY: OperationScope borrows this token until the synchronous native call returns.
+    let cancel = unsafe { &*ctx.cast::<CancellationToken>() };
+    cancel.deliver(|| send(block))
 }
 
 #[repr(C)]
@@ -765,6 +777,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     guard.ref_table.resolve(ref_id)?.clone()
                 };
                 policy.check_target(entry.pid, entry.bundle_id.as_deref())?;
+                t.check_ref(&entry)?;
                 let token = entry.native_token.ok_or_else(|| DesktopError::StaleRef {
                     ref_id: ref_id.clone(),
                     detail: "AX ref has no native element handle".to_string(),
@@ -793,6 +806,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     guard.ref_table.resolve(ref_id)?.clone()
                 };
                 policy.check_target(entry.pid, entry.bundle_id.as_deref())?;
+                t.check_ref(&entry)?;
                 let token = entry.native_token.ok_or_else(|| DesktopError::StaleRef {
                     ref_id: ref_id.clone(),
                     detail: "AX ref has no native element handle".to_string(),
@@ -1802,6 +1816,7 @@ mod tests {
 
         // 2. Rust-side `perform_action_targeted` enforces SelfBlocked & AppBlocked before FFI.
         let blocked_target = DesktopTarget {
+            ax_identity: None,
             pid: self_pid.wrapping_add(1).max(1),
             window_id: 42,
             origin_x: 0.0,

@@ -191,6 +191,12 @@ thread_local! {
 
 /// What `key` shows now.
 pub fn lookup(key: &Key) -> Shown {
+    if let Some(handle) = key.src.strip_prefix("desktop-screenshot:")
+        && !cypher_engine::computer_use::preview::is_live(handle)
+    {
+        STORE.with(|s| s.borrow_mut().entries.remove(key));
+        return Shown::Failed("Local screenshot preview unavailable".into());
+    }
     STORE.with(|store| {
         let mut store = store.borrow_mut();
         store.clock += 1;

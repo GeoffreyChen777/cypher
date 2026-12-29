@@ -603,26 +603,53 @@ CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
 // ============================================================================
 
 static NSRunningApplication *live_frontmost_application(void);
+static CGWindowID focused_window_id_for_pid(pid_t pid);
+
+// Unlike the descriptive list_windows fallback, authorization may not rely on
+// NSWorkspace's cached frontmost app, or infer key focus from window ordering.
+static BOOL verified_front(pid_t pid, CGWindowID wid) {
+    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return NO;
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return NO;
+    AXUIElementSetMessagingTimeout(system, 0.2f);
+    CFTypeRef app = NULL;
+    pid_t actual = 0;
+    BOOL matches = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &app) == kAXErrorSuccess &&
+        app && CFGetTypeID(app) == AXUIElementGetTypeID() &&
+        AXUIElementGetPid((AXUIElementRef)app, &actual) == kAXErrorSuccess && actual == pid;
+    if (app) CFRelease(app);
+    CFRelease(system);
+    return matches && (!wid || focused_window_id_for_pid(pid) == wid);
+}
 
 typedef struct {
     CypherDcTargetWindow target;
     const char *bundle;
     bool foreground;
     CypherDcCancelCheck check;
+    CypherDcAdmit admit;
     void *ctx;
 } Operation;
 static _Thread_local Operation op;
 
 bool cypher_dc_enter(CypherDcTargetWindow target, const char *bundle, bool foreground,
-                     CypherDcCancelCheck check, void *ctx) {
-    if (op.check || !check) return false;
-    op = (Operation){target, bundle, foreground, check, ctx};
+                     CypherDcCancelCheck check, CypherDcAdmit admit, void *ctx) {
+    if (op.check || !check || !admit) return false;
+    op = (Operation){target, bundle, foreground, check, admit, ctx};
     return true;
 }
 
 void cypher_dc_leave(void) { op = (Operation){0}; }
 
 static BOOL cancelled(void) { return !op.check || op.check(op.ctx); }
+
+static void invoke_post(void *block) {
+    ((__bridge dispatch_block_t)block)();
+}
+
+static BOOL deliver(dispatch_block_t block) {
+    return !cancelled() && op.admit(op.ctx, invoke_post, (__bridge void *)block);
+}
 
 static NSDictionary *window_info(CGWindowID wid) {
     if (!wid) return nil;
@@ -658,7 +685,7 @@ static BOOL window_matches(pid_t pid, CGWindowID wid, BOOL requireVisible) {
         [win[@"layer"] intValue] == 0 && (!requireVisible || [win[@"isOnScreen"] boolValue]) &&
         [b[@"x"] doubleValue] == op.target.origin_x && [b[@"y"] doubleValue] == op.target.origin_y &&
         [b[@"width"] doubleValue] == op.target.width && [b[@"height"] doubleValue] == op.target.height &&
-        (!op.foreground || live_frontmost_application().processIdentifier == pid) && !cancelled();
+        (!op.foreground || verified_front(pid,wid)) && !cancelled();
 }
 
 static BOOL pointer_matches(pid_t pid, CGWindowID wid, CGPoint pt) {
@@ -861,12 +888,11 @@ static BOOL is_app_focused(NSRunningApplication *app, pid_t pid) {
     return front != nil && front.processIdentifier == pid;
 }
 
-static CGWindowID focused_window_id_for_pid(pid_t pid);
-
 static BOOL activate_running_app_compat(NSRunningApplication *app) {
     if (!app || app.processIdentifier == getpid() || cancelled()) return NO;
     if (is_app_focused(app, app.processIdentifier)) return YES;
-    if (cancelled() || ![app activateWithOptions:0]) return NO;
+    __block BOOL activated = NO;
+    if (!deliver(^{ activated = [app activateWithOptions:0]; }) || !activated) return NO;
     for (int i = 0; i < 15 && !cancelled(); ++i) {
         if (is_app_focused(app, app.processIdentifier)) return YES;
         usleep(10000);
@@ -929,11 +955,12 @@ CypherDcStatus cypher_dc_focus_window(
         if (!axWin) return CYPHER_DC_ERR_NOT_FOUND;
         BOOL activated = window_matches(pid, window_id, YES) && activate_running_app_compat(app);
         if (activated && window_matches(pid, window_id, YES) &&
-            live_frontmost_application().processIdentifier == pid && !cancelled()) {
-            AXUIElementPerformAction(axWin, kAXRaiseAction);
+            verified_front(pid,0) && !cancelled()) {
+            AXUIElementSetMessagingTimeout(axWin, 0.3f);
+            deliver(^{ AXUIElementPerformAction(axWin, kAXRaiseAction); });
         }
         CFRelease(axWin);
-        if (!activated || focused_window_id_for_pid(pid) != window_id || !window_matches(pid, window_id, YES)) {
+        if (!activated || !verified_front(pid,window_id) || !window_matches(pid, window_id, YES)) {
             set_error(err_out, @"Could not confirm focused window");
             return CYPHER_DC_ERR_SYSTEM;
         }
@@ -1297,8 +1324,7 @@ CypherDcStatus cypher_dc_resolve_app(
 
         NSDictionary *resolved = resolve_app_candidate(nsName, nsBundle, NULL, NULL);
         if (!resolved) {
-            set_error(err_out, [NSString stringWithFormat:@"application not found (appName=%@, bundleId=%@)",
-                                nsName ?: @"", nsBundle ?: @""]);
+            set_error(err_out, @"Application not found or ambiguous; use an exact bundle ID");
             return CYPHER_DC_ERR_NOT_FOUND;
         }
         return serialize_json(resolved, json_out, err_out);
@@ -1369,8 +1395,7 @@ CypherDcStatus cypher_dc_open_app(
         NSURL *appUrl = nil;
         NSDictionary *resolved = resolve_app_candidate(nsName, nsBundle, &running, &appUrl);
         if (!resolved) {
-            set_error(err_out, [NSString stringWithFormat:@"application not found (appName=%@, bundleId=%@)",
-                                nsName ?: @"", nsBundle ?: @""]);
+            set_error(err_out, @"Application not found or ambiguous; use an exact bundle ID");
             return CYPHER_DC_ERR_NOT_FOUND;
         }
 
@@ -1406,11 +1431,11 @@ CypherDcStatus cypher_dc_open_app(
             dispatch_semaphore_t sem = dispatch_semaphore_create(0);
             __block NSRunningApplication *launched = nil;
             if (cancelled()) return CYPHER_DC_ERR_ABORTED;
-            [[NSWorkspace sharedWorkspace] openApplicationAtURL:appUrl configuration:config
+            if (!deliver(^{ [[NSWorkspace sharedWorkspace] openApplicationAtURL:appUrl configuration:config
                 completionHandler:^(NSRunningApplication *opened, NSError *error) {
                     if (!error) launched = opened;
                     dispatch_semaphore_signal(sem);
-                }];
+                }]; })) return CYPHER_DC_ERR_ABORTED;
             if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0)
                 return CYPHER_DC_ERR_SYSTEM;
             finalApp = launched;
@@ -1419,7 +1444,7 @@ CypherDcStatus cypher_dc_open_app(
         if (!finalApp || finalApp.terminated || finalApp.processIdentifier <= 0 ||
             finalApp.processIdentifier == getpid() || (uint32_t)finalApp.processIdentifier == exclude_pid ||
             !approved_bundle(finalApp.bundleIdentifier)) return CYPHER_DC_ERR_NOT_FOUND;
-        BOOL actual = live_frontmost_application().processIdentifier == finalApp.processIdentifier;
+        BOOL actual = verified_front(finalApp.processIdentifier,0);
         if (activate && !actual) return CYPHER_DC_ERR_SYSTEM;
 
         NSString *finalName = finalApp.localizedName;
@@ -1651,7 +1676,8 @@ static BOOL owns_element(AXUIElementRef elem, pid_t pid, BOOL requireWindow) {
 }
 
 static BOOL valid_ax_action(AXUIElementRef elem) {
-    return owns_element(elem, op.target.pid, YES) && window_matches(op.target.pid, op.target.window_id, YES);
+    return cypher_spi()->AXUIElementGetActualPid && owns_element(elem, op.target.pid, YES) &&
+        window_matches(op.target.pid, op.target.window_id, YES);
 }
 
 static NSDictionary *walk_ax_element(AXUIElementRef elem, uint32_t depth, AxWalkCtx *ctx) {
@@ -2096,14 +2122,17 @@ CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, ch
         // transparently falling back to kAXPressAction.
         if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
         NSArray<NSString *> *actions = copy_ax_actions(elem);
-        AXError err = kAXErrorActionUnsupported;
+        AXUIElementSetMessagingTimeout(elem, 0.5f);
+        __block AXError err = kAXErrorActionUnsupported;
         if ([actions containsObject:@"AXPick"]) {
             if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-            err = AXUIElementPerformAction(elem, CFSTR("AXPick"));
+            if (!deliver(^{ err = AXUIElementPerformAction(elem, CFSTR("AXPick")); }))
+                return CYPHER_DC_ERR_ABORTED;
         }
         if (err == kAXErrorActionUnsupported) {
             if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-            err = AXUIElementPerformAction(elem, kAXPressAction);
+            if (!deliver(^{ err = AXUIElementPerformAction(elem, kAXPressAction); }))
+                return CYPHER_DC_ERR_ABORTED;
         }
         if (err == kAXErrorInvalidUIElement) {
             set_error(err_out, @"AXUIElement is no longer valid in target application");
@@ -2141,11 +2170,13 @@ CypherDcStatus cypher_dc_ax_set_value(
         }
         AXUIElementRef elem = (__bridge AXUIElementRef)obj;
         if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-        AXError err = AXUIElementSetAttributeValue(
+        AXUIElementSetMessagingTimeout(elem, 0.5f);
+        __block AXError err;
+        if (!deliver(^{ err = AXUIElementSetAttributeValue(
             elem,
             kAXValueAttribute,
             (__bridge CFStringRef)valStr
-        );
+        ); })) return CYPHER_DC_ERR_ABORTED;
         if (err == kAXErrorInvalidUIElement) {
             set_error(err_out, @"AXUIElement is no longer valid in target application");
             return CYPHER_DC_ERR_STALE_REF;
@@ -2201,9 +2232,10 @@ static NSArray *ax_copy_children_array(AXUIElementRef elem) {
 
 static id ax_find_child_menu(AXUIElementRef item) {
     NSArray *children = ax_copy_children_array(item);
+    if (children.count != 1) return nil;
     for (id obj in children) {
         AXUIElementRef child = (__bridge AXUIElementRef)obj;
-        if (!child || CFGetTypeID(child) != AXUIElementGetTypeID()) {
+        if (!owns_element(child,op.target.pid,NO)) {
             continue;
         }
         NSString *role = copy_ax_string_attr(child, kAXRoleAttribute);
@@ -2277,7 +2309,8 @@ CypherDcStatus cypher_dc_ax_menu(
             return CYPHER_DC_ERR_APP_BLOCKED;
         }
 
-        if (!window_matches(pid, op.target.window_id, YES)) return CYPHER_DC_ERR_NOT_FOUND;
+        if (!cypher_spi()->AXUIElementGetActualPid || !window_matches(pid, op.target.window_id, YES))
+            return CYPHER_DC_ERR_NOT_FOUND;
         AXUIElementRef appElem = AXUIElementCreateApplication(pid);
         if (!appElem) {
             set_error(err_out, @"failed to create AXUIElement for target application");
@@ -2326,10 +2359,14 @@ CypherDcStatus cypher_dc_ax_menu(
                 }
                 currentContainer = submenu;
             } else {
-                if (submenu || ![copy_ax_string_attr(item, kAXRoleAttribute) isEqualToString:@"AXMenuItem"] ||
+                if (submenu || ax_copy_children_array(item).count || ![copy_ax_string_attr(item, kAXRoleAttribute) isEqualToString:@"AXMenuItem"] ||
                     focused_window_id_for_pid(pid) != op.target.window_id ||
                     !window_matches(pid, op.target.window_id, YES)) return CYPHER_DC_ERR_INVALID_ARGUMENT;
-                if (AXUIElementPerformAction(item, kAXPressAction) != kAXErrorSuccess) {
+                AXUIElementSetMessagingTimeout(item, 0.5f);
+                __block AXError press;
+                if (!deliver(^{ press = AXUIElementPerformAction(item, kAXPressAction); }))
+                    return CYPHER_DC_ERR_ABORTED;
+                if (press != kAXErrorSuccess) {
                     set_error(err_out, @"Menu action failed or outcome unknown; inspect before retry");
                     return CYPHER_DC_ERR_SYSTEM;
                 }
@@ -3214,8 +3251,8 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 set_error(err_out, @"timed out querying ScreenCaptureKit shareable content");
                 return CYPHER_DC_ERR_SYSTEM;
             }
-            if (!content) {
-                set_error(err_out, contentErr.localizedDescription ?: @"failed to fetch shareable content");
+            if (!content || contentErr || cancelled()) {
+                set_error(err_out, @"failed to fetch shareable content");
                 return CYPHER_DC_ERR_SYSTEM;
             }
 
@@ -3699,9 +3736,10 @@ static BOOL post_bg_mouse_event_raw(
         CFRelease(ev);
         return NO;
     }
-    CGEventPostToPid(targetPid, ev);
+    BOOL posted = cleanup || deliver(^{ CGEventPostToPid(targetPid, ev); });
+    if (cleanup) CGEventPostToPid(targetPid, ev);
     CFRelease(ev);
-    return YES;
+    return posted;
 }
 
 static BOOL post_bg_mouse_click_raw(
@@ -3909,6 +3947,12 @@ CypherDcStatus cypher_dc_mouse_drag_bg(
         if (!window_matches(target->pid, target->window_id, YES) || !cypher_spi()->CGEventSetWindowLocation)
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
 
+        if ((!op.foreground && is_chromium_family_bundle(bundle_id_for_pid(target->pid))) ||
+            !pointer_matches(target->pid, target->window_id, CGPointMake(from_x,from_y)) ||
+            !pointer_matches(target->pid, target->window_id, CGPointMake(to_x,to_y))) {
+            set_error(err_out, @"Cannot safely deliver drag; verify both endpoints or use AX");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
         NSEventType downType, upType, dragType;
         int64_t btnNum = 0;
         ns_mouse_event_types_for_button(button, &downType, &upType, &dragType, &btnNum);
@@ -4024,7 +4068,7 @@ CypherDcStatus cypher_dc_mouse_scroll_bg(
         }
         CGEventSetTimestamp(scroll, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
         BOOL valid = pointer_matches(target->pid, target->window_id, CGPointMake(x,y));
-        if (valid) CGEventPostToPid((pid_t)target->pid, scroll);
+        if (valid) valid = deliver(^{ CGEventPostToPid((pid_t)target->pid, scroll); });
 
         CFRelease(scroll);
         if (source) CFRelease(source);
@@ -4078,12 +4122,14 @@ CypherDcStatus cypher_dc_type_utf16_chunk_bg(
             if (source) CFRelease(source);
             return res == CYPHER_DC_OK ? CYPHER_DC_ERR_ABORTED : res;
         }
-        CGEventPostToPid(resolvedPid, down);
-        CGEventPostToPid(resolvedPid, up);
+        BOOL posted = deliver(^{
+            CGEventPostToPid(resolvedPid, down);
+            CGEventPostToPid(resolvedPid, up);
+        });
         CFRelease(down);
         CFRelease(up);
         if (source) CFRelease(source);
-        return CYPHER_DC_OK;
+        return posted ? CYPHER_DC_OK : CYPHER_DC_ERR_ABORTED;
     }
 }
 
@@ -4128,12 +4174,14 @@ CypherDcStatus cypher_dc_press_hotkey_bg(
             if (source) CFRelease(source);
             return res == CYPHER_DC_OK ? CYPHER_DC_ERR_ABORTED : res;
         }
-        CGEventPostToPid(resolvedPid, down);
-        CGEventPostToPid(resolvedPid, up);
+        BOOL posted = deliver(^{
+            CGEventPostToPid(resolvedPid, down);
+            CGEventPostToPid(resolvedPid, up);
+        });
         CFRelease(down);
         CFRelease(up);
         if (source) CFRelease(source);
-        return CYPHER_DC_OK;
+        return posted ? CYPHER_DC_OK : CYPHER_DC_ERR_ABORTED;
     }
 }
 
@@ -4501,9 +4549,6 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
 
 void cypher_dc_hud_show(const char *session_label, const char *status, const char *detail) {
     @autoreleasepool {
-        if (NSApp == nil) {
-            return;
-        }
         NSString *nsSession = session_label ? [NSString stringWithUTF8String:session_label] : @"";
         NSString *nsStatus = status ? [NSString stringWithUTF8String:status] : @"";
         NSString *nsDetail = detail ? [NSString stringWithUTF8String:detail] : nil;
@@ -4521,9 +4566,6 @@ void cypher_dc_hud_show(const char *session_label, const char *status, const cha
 void cypher_dc_hud_hide(void) {
     @autoreleasepool {
         atomic_store(&g_hud_window_number, 0);
-        if (NSApp == nil) {
-            return;
-        }
         void (^hideBlock)(void) = ^{
             [g_hud_dot_layer removeAllAnimations];
             [g_hud_panel orderOut:nil];
@@ -4893,7 +4935,7 @@ static void overlay_highlight_rect_on_main(double cgX, double cgY, double cgW, d
 
 bool cypher_dc_overlay_move(double x, double y, uint32_t duration_ms) {
     @autoreleasepool {
-        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+        if (!isfinite(x) || !isfinite(y)) {
             return false;
         }
         bool significantHop = false;
@@ -4923,7 +4965,7 @@ bool cypher_dc_overlay_move(double x, double y, uint32_t duration_ms) {
 
 void cypher_dc_overlay_set_pos(double x, double y) {
     @autoreleasepool {
-        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+        if (!isfinite(x) || !isfinite(y)) {
             return;
         }
         os_unfair_lock_lock(&g_overlay_pos_lock);
@@ -4944,7 +4986,7 @@ void cypher_dc_overlay_set_pos(double x, double y) {
 
 void cypher_dc_overlay_click_ripple(double x, double y, uint32_t clicks) {
     @autoreleasepool {
-        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+        if (!isfinite(x) || !isfinite(y)) {
             return;
         }
         os_unfair_lock_lock(&g_overlay_pos_lock);
@@ -4967,7 +5009,7 @@ void cypher_dc_overlay_scroll_pulse(double x, double y, int32_t delta_x, int32_t
     (void)delta_x;
     (void)delta_y;
     @autoreleasepool {
-        if (NSApp == nil || !isfinite(x) || !isfinite(y)) {
+        if (!isfinite(x) || !isfinite(y)) {
             return;
         }
         os_unfair_lock_lock(&g_overlay_pos_lock);
@@ -4988,7 +5030,7 @@ void cypher_dc_overlay_scroll_pulse(double x, double y, int32_t delta_x, int32_t
 
 void cypher_dc_overlay_highlight_rect(double x, double y, double w, double h) {
     @autoreleasepool {
-        if (NSApp == nil || !isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
+        if (!isfinite(x) || !isfinite(y) || !isfinite(w) || !isfinite(h) ||
             w <= 0.0 || h <= 0.0) {
             return;
         }
@@ -5015,9 +5057,6 @@ void cypher_dc_overlay_hide(void) {
         g_overlay_has_pos = false;
         os_unfair_lock_unlock(&g_overlay_pos_lock);
 
-        if (NSApp == nil) {
-            return;
-        }
         void (^hideBlock)(void) = ^{
             g_overlay_gen += 1;
             g_overlay_cursor_visible = NO;
