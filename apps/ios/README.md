@@ -393,6 +393,11 @@ An unsigned test host (`CODE_SIGNING_ALLOWED=NO`) cannot access Keychain and
 returns `-34018`; no physical device or portal provisioning update is needed
 for these simulator tests.
 
+The `Cypher` and `CypherDev` unit-test schemes opt into a lightweight host.
+CI also runs `CypherLaunch` in a fresh process with the same build products.
+It checks that the real app restores and selects the offline demo chat. A manual CI run additionally
+builds the Development test configuration.
+
 Composer focus also has a real-tap regression test. Native
 `becomeFirstResponder()` unit tests alone do not reproduce the iOS 26
 `safeAreaBar` focus/layout issue. Run the separate UI-test scheme against an
@@ -511,8 +516,8 @@ Cypher/
 ```
 
 `Sync/ChatFrames.swift`, `Sync/StreamPreview.swift` and
-`Sync/PreviewProjection.swift` are also compiled standalone by CI against the
-shared vectors in `protocol/vectors` (`scripts/tests/stream-preview-vectors.swift`);
+`Sync/PreviewProjection.swift` also compile standalone in `bash scripts/check.sh macos-vectors`
+for Rust-only mirror changes, standalone runner changes and manual CI runs;
 keep them free of app-only dependencies and at these paths. The cross-language
 mirrors and their vectors are listed in [protocol/README.md](../../protocol/README.md).
 

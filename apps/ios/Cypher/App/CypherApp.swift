@@ -11,11 +11,14 @@ struct CypherApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
-        // Unit tests host their own views/windows via UIWindowScene; skip
-        // AppModel + RootView startup so the background app does not contend
-        // on the main thread during XCTest. XCUITest injects this variable
-        // into the test runner process, not the app under test.
-        let isUnitTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        // Only the two hosted unit-test schemes opt into the lightweight window.
+        // UI tests launch a separate app process, and Release always runs the real app.
+        #if DEBUG || CYPHER_DEVELOPMENT
+            let env = ProcessInfo.processInfo.environment
+            let isUnitTesting = env["CYPHER_UNIT_TEST_HOST"] == "1" && env["XCTestConfigurationFilePath"] != nil
+        #else
+            let isUnitTesting = false
+        #endif
         _model = State(initialValue: isUnitTesting ? nil : AppModel())
         guard !isUnitTesting else { return }
 

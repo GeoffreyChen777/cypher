@@ -120,12 +120,19 @@ final class DeviceTrustVectorTests: XCTestCase {
         let join = try XCTUnwrap(pairing["join"] as? [String: Any])
         let device = try decode(TrustDevicePublic.self, join["device"])
         XCTAssertEqual(TrustHex.encode(code.joinMac(device)), join["mac"] as? String)
+        let joinMAC = try XCTUnwrap(TrustHex.decode(try XCTUnwrap(join["mac"] as? String)))
+        let wrongCode = try XCTUnwrap(PairingCode("ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ"))
+        XCTAssertTrue(PairingCode.same(code.joinMac(device), joinMAC))
+        XCTAssertFalse(PairingCode.same(wrongCode.joinMac(device), joinMAC))
+        XCTAssertFalse(PairingCode.same(code.joinMac(device), joinMAC.dropLast()))
         let welcome = try XCTUnwrap(pairing["welcome"] as? [String: Any])
         let welcomeMac = code.welcomeMac(
             seq: try XCTUnwrap((welcome["seq"] as? NSNumber)?.uint64Value),
             entry: try XCTUnwrap(TrustHex.decode(welcome["entry"] as? String ?? "")),
             device: device)
         XCTAssertEqual(TrustHex.encode(welcomeMac), welcome["mac"] as? String)
+        let expected = try XCTUnwrap(TrustHex.decode(try XCTUnwrap(welcome["mac"] as? String)))
+        XCTAssertTrue(PairingCode.same(welcomeMac, expected))
         XCTAssertNil(PairingCode("0000-0000-0000-0000-000U"))
         XCTAssertNil(PairingCode("0000"))
 
@@ -300,23 +307,28 @@ final class DeviceTrustStoreTests: XCTestCase {
     func testSharedCommandSigningVectors() throws {
         let url = try TestSupport.repoRoot().appendingPathComponent("protocol/vectors/command-signing-v1.json")
         let file = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
-        func value(_ tagged: Any) -> CommandValue {
-            let (tag, inner) = (tagged as! [String: Any]).first!
+        enum VectorError: Error { case invalidTag }
+        func value(_ tagged: Any) throws -> CommandValue {
+            guard let object = tagged as? [String: Any], object.count == 1, let (tag, inner) = object.first
+            else { throw VectorError.invalidTag }
             switch tag {
             case "null": return .null
-            case "bool": return .bool(inner as! Bool)
-            case "i64": return .i64(Int64(inner as! String)!)
-            case "double": return .double((inner as! NSNumber).doubleValue)
-            case "string": return .string(inner as! String)
-            case "binary": return .binary(TrustHex.decode(inner as! String)!)
-            case "list": return .list((inner as! [Any]).map(value))
-            default: return .map((inner as! [String: Any]).mapValues(value))
+            case "bool": return .bool(try XCTUnwrap(inner as? Bool))
+            case "i64": return .i64(try XCTUnwrap(Int64(try XCTUnwrap(inner as? String))))
+            case "double": return .double(try XCTUnwrap(inner as? NSNumber).doubleValue)
+            case "string": return .string(try XCTUnwrap(inner as? String))
+            case "binary": return .binary(try XCTUnwrap(TrustHex.decode(try XCTUnwrap(inner as? String))))
+            case "list": return .list(try XCTUnwrap(inner as? [Any]).map(value))
+            case "map": return .map(try XCTUnwrap(inner as? [String: Any]).mapValues(value))
+            default: throw VectorError.invalidTag
             }
         }
+        XCTAssertThrowsError(try value(["unknown": [:] as [String: Any]]))
+        XCTAssertThrowsError(try value(["bool": false, "null": NSNull()] as [String: Any]))
         for testCase in try XCTUnwrap(file["cases"] as? [[String: Any]]) {
             let bytes = CommandSigning.signingBytes(
                 chatId: testCase["chatId"] as! String,
-                fields: (testCase["fields"] as! [String: Any]).mapValues(value))
+                fields: try XCTUnwrap(testCase["fields"] as? [String: Any]).mapValues(value))
             XCTAssertEqual(TrustHex.encode(bytes), testCase["signingBytes"] as? String, "\(testCase["name"]!)")
         }
     }

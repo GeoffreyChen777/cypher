@@ -42,11 +42,18 @@ final class WorkspaceDiffWebTests: XCTestCase {
     }
 
     override func tearDown() async throws {
-        if let host = Self.sharedHost {
-            await host.reset()
+        defer {
+            WorkspaceDiffWebView.renderDeadline = savedDeadline
+            WorkspaceDiffWebView.highlightDeadline = savedHighlightDeadline
         }
-        WorkspaceDiffWebView.renderDeadline = savedDeadline
-        WorkspaceDiffWebView.highlightDeadline = savedHighlightDeadline
+        guard let host = Self.sharedHost else { return }
+        do {
+            try await host.reset()
+        } catch {
+            host.close()
+            Self.sharedHost = nil
+            throw error
+        }
     }
 
     /// Reuses one class-level WKWebView host across tests while resetting DOM,
@@ -57,13 +64,14 @@ final class WorkspaceDiffWebTests: XCTestCase {
         source: WorkspaceSourceDocument? = nil, focusFile: Int? = nil,
         comment: ((String) -> Void)? = nil
     ) async throws -> Fixture {
-        if let existing = Self.sharedHost {
-            await existing.reset()
+        if let existing = Self.sharedHost, existing.pageReady {
             existing.configure(
                 patch: patch, entries: entries, loadSources: loadSources,
                 source: source, focusFile: focusFile, comment: comment)
             return existing
         }
+        Self.sharedHost?.close()
+        Self.sharedHost = nil
         let created = try Fixture(
             patch: patch, entries: entries, loadSources: loadSources,
             source: source, focusFile: focusFile, comment: comment)
@@ -113,7 +121,10 @@ final class WorkspaceDiffWebTests: XCTestCase {
             window.rootViewController = nil
             previous?.makeKey()
         }
-        func reset() async {
+        var pageReady: Bool {
+            (web()?.navigationDelegate as? WorkspaceDiffWebView.Coordinator)?.ready == true
+        }
+        func reset() async throws {
             statusGeneration += 1
             status = .loading
             let old = host.rootView
@@ -125,22 +136,20 @@ final class WorkspaceDiffWebTests: XCTestCase {
                 comment: nil, renderEpoch: old.renderEpoch, onStatus: { _ in })
             host.view.setNeedsLayout()
             host.view.layoutIfNeeded()
-            if let web = web() {
-                (web.navigationDelegate as? WorkspaceDiffWebView.Coordinator)?.rejectedNavigationURLs.removeAll()
-                _ = try? await web.evaluateJavaScript(
-                    """
-                    (() => {
-                      window.cypherDiff?.dispose();
-                      document.getSelection()?.removeAllRanges();
-                      window.scrollTo(0, 0);
-                      document.documentElement.style.colorScheme = '';
-                      delete window.PWNED;
-                      delete window.selectedRow;
-                      delete window.firstRow;
-                      return true;
-                    })()
-                    """)
-            }
+            let web = try XCTUnwrap(web())
+            _ = try await web.evaluateJavaScript(
+                """
+                (() => {
+                  window.cypherDiff.dispose();
+                  document.getSelection()?.removeAllRanges();
+                  window.scrollTo(0, 0);
+                  document.documentElement.style.colorScheme = '';
+                  delete window.PWNED;
+                  delete window.selectedRow;
+                  delete window.firstRow;
+                  return true;
+                })()
+                """)
         }
         func configure(
             patch: String, entries: [WorkspaceDiffEntry]? = nil,
@@ -242,11 +251,34 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(containers as? Int, 1)
     }
 
+    /// Observe the real policy callback without adding test state to the app.
+    @MainActor
+    private final class NavigationProbe: NSObject, WKNavigationDelegate {
+        let coordinator: WorkspaceDiffWebView.Coordinator
+        var rejectedURL: URL?
+
+        init(_ coordinator: WorkspaceDiffWebView.Coordinator) {
+            self.coordinator = coordinator
+        }
+
+        func webView(
+            _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+            decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void
+        ) {
+            let url = action.request.url
+            coordinator.webView(webView, decidePolicyFor: action) { policy in
+                if policy == .cancel { self.rejectedURL = url }
+                decisionHandler(policy)
+            }
+        }
+    }
+
     func testRepositoryTextIsDataAndNetworkAccessIsBlocked() async throws {
         let unsafe = patch.replacingOccurrences(
             of: "+let value = 2",
             with: #"+let value = "</script><img src='https://example.invalid/x' onerror='window.PWNED=1'>""#)
-        let fixture = try await sharedFixture(patch: unsafe)
+        let fixture = try Fixture(patch: unsafe)
+        defer { fixture.close() }
         let web = try await fixture.wait()
         let result =
             try await web.evaluateJavaScript(
@@ -272,10 +304,13 @@ final class WorkspaceDiffWebTests: XCTestCase {
         }
         XCTAssertEqual(blocked, "connect-src")
         let coordinator = try XCTUnwrap(web.navigationDelegate as? WorkspaceDiffWebView.Coordinator)
+        let probe = NavigationProbe(coordinator)
+        web.navigationDelegate = probe
+        defer { web.navigationDelegate = coordinator }
         let blockedURL = URL(string: "https://example.invalid/navigation")!
         web.load(URLRequest(url: blockedURL))
         try await waitUntil("the navigation policy to reject the external URL") {
-            coordinator.rejectedNavigationURLs.contains(blockedURL)
+            probe.rejectedURL == blockedURL
                 && !web.isLoading
                 && web.url == WorkspaceDiffWebView.resourceURL
         }
@@ -321,8 +356,21 @@ final class WorkspaceDiffWebTests: XCTestCase {
         XCTAssertEqual(fixture.status, .tooLarge)
     }
 
+    func testWebContentTerminationInvalidatesThePage() async throws {
+        let fixture = try Fixture(patch: patch)
+        defer { fixture.close() }
+        let web = try await fixture.wait()
+        let coordinator = try XCTUnwrap(web.navigationDelegate as? WorkspaceDiffWebView.Coordinator)
+        coordinator.webViewWebContentProcessDidTerminate(web)
+        XCTAssertFalse(fixture.pageReady)
+        XCTAssertEqual(fixture.status, .failed)
+    }
+
     func testLatestInputWinsWhileThePageAndWorkerAreStarting() async throws {
-        let fixture = try await sharedFixture(patch: patch)
+        let fixture = try Fixture(patch: patch)
+        defer { fixture.close() }
+        // No suspension before the first update: the page cannot have posted ready.
+        XCTAssertFalse(fixture.pageReady)
         for value in 10...17 {
             fixture.update(
                 patch: patch.replacingOccurrences(
