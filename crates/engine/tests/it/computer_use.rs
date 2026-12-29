@@ -309,6 +309,31 @@ async fn semantic_press_requires_exact_generation_single_intent_and_no_replay() 
     assert_eq!(result["deliveryRoute"], "background_ax");
     assert_eq!(result["effectVerified"], false);
     assert_eq!(result["status"], "dispatched_unverified");
+    assert_eq!(result["completed"][0]["requiresObservation"], true);
+    // An unrelated observation cannot unlock a retry, even by another route.
+    desktop
+        .execute_tool(
+            "safe",
+            "desktop_inspect_ui",
+            json!({"windowId":WIN_NOTES}),
+            None,
+        )
+        .await
+        .unwrap();
+    let another = json!({"action":{"type":"hotkey","key":"space"},"screenshotAfter":false});
+    let refusal = desktop
+        .execute_tool("safe", "desktop_act", another, None)
+        .await
+        .unwrap_err();
+    assert!(refusal.to_string().contains("[effect.unobserved]"));
+    let previous = desktop
+        .execute_tool("safe", "desktop_inspect_ui", json!({}), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&previous.text).unwrap()["windowId"],
+        WIN_SAFARI
+    );
     assert!(
         desktop
             .execute_tool("safe", "desktop_act", press, None)
@@ -7540,6 +7565,9 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
     #[derive(Clone, Copy)]
     enum Mode {
         CleanSuccess,
+        BlindDispatch,
+        ObservedDispatch,
+        InvalidAction,
         LimitReached,
         Aborted,
         SubRunnerError,
@@ -7550,6 +7578,9 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
 
     for (label, mode) in [
         ("clean", Mode::CleanSuccess),
+        ("blind-dispatch", Mode::BlindDispatch),
+        ("observed-dispatch", Mode::ObservedDispatch),
+        ("invalid-action", Mode::InvalidAction),
         ("limit", Mode::LimitReached),
         ("abort", Mode::Aborted),
         ("error", Mode::SubRunnerError),
@@ -7601,6 +7632,35 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
                 match mode {
                     Mode::CleanSuccess => {
                         let _ = tx.send(done_with(DoneStatus::Completed, Some("All done.")));
+                    }
+                    Mode::BlindDispatch | Mode::ObservedDispatch | Mode::InvalidAction => {
+                        let invalid = matches!(mode, Mode::InvalidAction);
+                        let action = if invalid {
+                            json!({"type":"click","x":170,"y":500,"modifiers":["cmd"]})
+                        } else {
+                            json!({"type":"hotkey","key":"return"})
+                        };
+                        let sent = desktop
+                            .execute_tool(
+                                &parent_chat,
+                                "desktop_act",
+                                json!({"action":action,"screenshotAfter":false}),
+                                Some("s2".into()),
+                            )
+                            .await;
+                        assert_eq!(sent.is_err(), invalid);
+                        if matches!(mode, Mode::ObservedDispatch) {
+                            desktop
+                                .execute_tool(
+                                    &parent_chat,
+                                    "desktop_inspect_ui",
+                                    json!({"windowId":WIN_SAFARI}),
+                                    Some("s3".into()),
+                                )
+                                .await
+                                .unwrap();
+                        }
+                        let _ = tx.send(done_with(DoneStatus::Completed, Some("Claimed success.")));
                     }
                     Mode::LimitReached => {
                         // maxSteps == 1 so 2nd call hits step limit cleanly.
@@ -7700,7 +7760,8 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
             &agent,
             &chat_id,
             "desktop_run",
-            json!({ "goal": "Check window", "maxSteps": 1 }),
+            json!({ "goal": "Check window", "maxSteps": if matches!(mode,
+                Mode::BlindDispatch|Mode::ObservedDispatch|Mode::InvalidAction) {3} else {1} }),
         )
         .await
         .unwrap();
@@ -7714,7 +7775,7 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
         );
 
         match mode {
-            Mode::CleanSuccess => {
+            Mode::CleanSuccess | Mode::ObservedDispatch => {
                 assert!(!reply.is_error);
                 assert!(
                     reply.images.is_empty(),
@@ -7722,6 +7783,8 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
                 );
             }
             Mode::LimitReached
+            | Mode::BlindDispatch
+            | Mode::InvalidAction
             | Mode::Aborted
             | Mode::SubRunnerError
             | Mode::EmptyError
@@ -7729,6 +7792,10 @@ async fn desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error
             | Mode::Contradictory => {
                 assert!(reply.is_error);
                 assert_eq!(body["completed"], false);
+                if matches!(mode, Mode::BlindDispatch | Mode::InvalidAction) {
+                    assert!(!reply.text.contains("Claimed success."));
+                    assert_eq!(body["steps"], 2);
+                }
                 assert_eq!(
                     reply.images.len(),
                     1,

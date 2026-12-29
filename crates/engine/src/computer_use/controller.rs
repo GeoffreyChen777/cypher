@@ -1119,19 +1119,29 @@ impl DesktopController {
                 "Desktop interaction blocked in read-only mode.".into(),
             ));
         }
-        let actionable = if tool == "desktop_act" {
-            let parsed = parse_act_args(args.clone())
-                .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-            validate_batch(&parsed.actions).map_err(failed)?;
-            parsed.actions.iter().any(|action| {
+        // Invalid direct requests never allocate a lock. A delegated run
+        // already owns one: charge even a malformed action against its step
+        // budget and track the refusal after verifying the run principal.
+        let act = (tool == "desktop_act").then(|| {
+            parse_act_args(args.clone()).and_then(|parsed| {
+                validate_batch(&parsed.actions)?;
+                Ok(parsed)
+            })
+        });
+        if let Some(Err(err)) = &act
+            && !self.inner.has_active_subrun(chat_id)
+        {
+            return Err(DesktopToolError::ToolFailed(err.to_string()));
+        }
+        let actionable = act.as_ref().is_some_and(|parsed| match parsed {
+            Err(_) => true,
+            Ok(p) => p.actions.iter().any(|action| {
                 !matches!(
                     action,
                     DesktopAction::Wait { .. } | DesktopAction::MoveMouse { .. }
                 )
-            })
-        } else {
-            false
-        };
+            }),
+        });
         // Serialize only primitives: delegated runs call these re-entrantly.
         let guard = self.acquire_guard(chat_id)?;
         let serial = lock(&self.inner.lock_state)
@@ -1216,8 +1226,7 @@ impl DesktopController {
                         "desktop_act is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to perform desktop actions.".into(),
                     ));
                 }
-                let parsed = parse_act_args(args)
-                    .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
+                let parsed = act.expect("desktop_act parsed before locking").map_err(failed)?;
                 if let Some((step, max_steps)) = subrun_step {
                     guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
                 }
@@ -2464,6 +2473,18 @@ impl DesktopController {
         })?;
         if consume_refs {
             self.inner.clear_refs(guard);
+        }
+        // A pre-action screenshot is not an observation of this dispatch.
+        // A successful post-action image or a later, matching AX observation
+        // clears this barrier; neither independently verifies the user's goal.
+        if mutating
+            && self.inner.has_active_subrun(guard.chat_id())
+            && let Some(win) = &expected_window
+            && let Some(active) = lock(&self.inner.lock_state)
+                .as_mut()
+                .filter(|a| a.lock_id == guard.lock_id)
+        {
+            active.awaiting_observation = Some((win.pid, win.window_id));
         }
         let act_ms = elapsed_ms(act_start);
 

@@ -10,6 +10,7 @@
 ## 迭代中发现
 
 - 真 engine 跑完搜索后再切回地址栏，给非编辑区一个 `click + type_text` 批次。修前实际为 `blind rejected=false addressUnchanged=false keyCountUnchanged=false`：标准 WKWebView 没获得焦点，旧地址栏误收了键。此前针对「已知文本框」的保护不覆盖空白、无 AX 目标、树不完整或歧义。负例无重发。
+- 离线 runner 新负例：旧截图 → Return（`screenshotAfter:false`）→ 直接声称 Completed。第一次 `desktop_run_returns_inline_image_only_on_limit_reached_aborted_or_error` 新断言 `reply.is_error` 失败。旧图不能证明新输入生效。另发现参数解析失败会早于子任务的步骤与拒绝计数返回。
 
 - 只在遍历的工作线程、可信宿主组声明子项能力却返回 NoValue 时按子项数等待挂接，整树共享 80 ms 检查预算，重新验证同一边，未改超时或修改 AX 设置。独立首检复测 24/24。
 - 标准页明确 `ax_press` 第一次提交成功（0 CG，WebKit 自己生成了 1 次 DOM mousedown，不能算原始鼠标）。仅此动作，未重发。`--raw` 单独重测仍然 2 CG、0 DOM down、0 新提交，退出 1。应用级点查不可靠，故**不**把 `click` 猜成语义动作。
