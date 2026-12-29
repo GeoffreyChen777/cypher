@@ -660,8 +660,12 @@ static void invoke_post(void *block) {
     ((__bridge dispatch_block_t)block)();
 }
 
+static BOOL live_input_surface(void);
 static BOOL deliver(dispatch_block_t block) {
-    return !cancelled() && op.admit(op.ctx, invoke_post, (__bridge void *)block);
+    // Includes AX, activation, menus, directed and system events. An existing
+    // coordinate, valid CG ID or AX ref cannot bypass a newly attached sheet.
+    return !cancelled() && (!op.target.window_id || live_input_surface()) &&
+        !cancelled() && op.admit(op.ctx, invoke_post, (__bridge void *)block);
 }
 
 static NSDictionary *window_info(CGWindowID wid) {
@@ -703,7 +707,8 @@ static BOOL window_matches(pid_t pid, CGWindowID wid, BOOL requireVisible) {
         !wid || wid != op.target.window_id) return NO;
     NSDictionary *win = window_info(wid);
     NSDictionary *b = win[@"bounds"];
-    return [win[@"pid"] intValue] == pid && approved_bundle(win[@"bundleId"]) &&
+    return (!op.target.epoch || op.target.epoch == cypher_dc_process_epoch(pid)) &&
+        [win[@"pid"] intValue] == pid && approved_bundle(win[@"bundleId"]) &&
         [win[@"layer"] intValue] == 0 && (!requireVisible || [win[@"isOnScreen"] boolValue]) &&
         [b[@"x"] doubleValue] == op.target.origin_x && [b[@"y"] doubleValue] == op.target.origin_y &&
         [b[@"width"] doubleValue] == op.target.width && [b[@"height"] doubleValue] == op.target.height &&
@@ -782,56 +787,19 @@ static BOOL direct_ax_owner(AXUIElementRef elem, pid_t pid) {
         !spi->AXUIElementGetActualPid(elem,&actual) && actual == pid;
 }
 
+#include "surface.inc"
+
 static AXUIElementRef copy_ax_window_for_cg_window(
     pid_t pid,
     CGWindowID targetWindowId,
     CGRect targetBounds,
     NSString *targetTitle
 ) {
-    // Calling AXUIElement APIs on our own PID bypasses Mach IPC and invokes AppKit
-    // synchronously on the calling thread, tripping main-thread assertions off-main.
-    if (pid <= 0 || (pid == getpid() && ![NSThread isMainThread])) {
-        return NULL;
-    }
-    AXUIElementRef appElem = AXUIElementCreateApplication(pid);
-    if (!appElem) {
-        return NULL;
-    }
-
-    AXUIElementSetMessagingTimeout(appElem,0.25f);
-    CFTypeRef windowsRef = NULL;
-    AXError err = AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &windowsRef);
-    CFRelease(appElem);
-    if (err != kAXErrorSuccess || !windowsRef) {
-        return NULL;
-    }
-    if (CFGetTypeID(windowsRef) != CFArrayGetTypeID()) {
-        CFRelease(windowsRef);
-        return NULL;
-    }
-
-    CFArrayRef axWindows = (CFArrayRef)windowsRef;
-    CFIndex count = CFArrayGetCount(axWindows);
-    AXUIElementRef bestMatch = NULL;
-
-    const CypherSpiTable *spi = cypher_spi();
-    for (CFIndex i = 0; i < count; i++) {
-        AXUIElementRef candidate = (AXUIElementRef)CFArrayGetValueAtIndex(axWindows, i);
-        if (!direct_ax_owner(candidate,pid)) {
-            continue;
-        }
-        if (spi->AXUIElementGetWindow != NULL) {
-            CGWindowID candidateWid = 0;
-            if (spi->AXUIElementGetWindow(candidate, &candidateWid) == kAXErrorSuccess &&
-                candidateWid == targetWindowId) {
-                bestMatch = (AXUIElementRef)CFRetain(candidate);
-                break;
-            }
-        }
-    }
-
-    CFRelease(windowsRef);
-    return bestMatch;
+    if (pid <= 0 || pid == getpid() || pid != (pid_t)op.target.pid ||
+        !targetWindowId || targetWindowId != op.target.window_id) return NULL;
+    NSDictionary *resolved = resolve_surface(pid,targetWindowId);
+    if (!surface_matches(resolved)) return NULL;
+    return (AXUIElementRef)CFBridgingRetain(resolved[@"element"]);
 }
 
 static NSRunningApplication *live_frontmost_application(void) {
@@ -2510,7 +2478,8 @@ CypherDcStatus cypher_dc_inspect_ui(
             return CYPHER_DC_ERR_SYSTEM;
         }
 
-        if (!window_matches(pid, window_id, NO)) return CYPHER_DC_ERR_ABORTED;
+        if (!window_matches(pid, window_id, NO) ||
+            (op.target.surface && !live_input_surface())) return CYPHER_DC_ERR_ABORTED;
         ax_store_reset(generation, elements);
 
         NSMutableDictionary *payload = [NSMutableDictionary dictionaryWithDictionary:@{
@@ -2786,7 +2755,9 @@ CypherDcStatus cypher_dc_ax_menu(
             return CYPHER_DC_ERR_APP_BLOCKED;
         }
 
-        if (!cypher_spi()->AXUIElementGetActualPid || !window_matches(pid, op.target.window_id, YES))
+        // A menu is app-wide, not a way to operate a sheet or dialog.
+        if (![resolve_surface(pid,op.target.window_id)[@"kind"] isEqual:@"window"] ||
+            !cypher_spi()->AXUIElementGetActualPid || !window_matches(pid, op.target.window_id, YES))
             return CYPHER_DC_ERR_NOT_FOUND;
         AXUIElementRef appElem = AXUIElementCreateApplication(pid);
         if (!appElem) {
@@ -4077,7 +4048,8 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 }
             }
 
-            if (cancelled() || (is_window && !window_matches(op.target.pid, target_id, NO))) {
+            if (cancelled() || (is_window && (!window_matches(op.target.pid, target_id, NO) ||
+                (op.target.surface && !live_input_surface())))) {
                 CGImageRelease(capturedImage);
                 return CYPHER_DC_ERR_ABORTED;
             }
@@ -4390,6 +4362,15 @@ static BOOL scan_receivers(ReceiverSearch *search, AXUIElementRef elem, AXUIElem
     if (status != kAXErrorSuccess || ![children isKindOfClass:NSArray.class] ||
         [children count] > search->remaining) return NO;
     for (id child in children) {
+        // Detached nonmodal popovers have a separate pixel space. Never
+        // attribute one of their controls to the underlying host. The
+        // surface resolver has already proved both edges and non-modality.
+        if (surface_id(child,op.target.pid) && surface_id(child,op.target.pid) != op.target.window_id &&
+            [copy_ax_string_attr(as_ax(child),kAXRoleAttribute) isEqual:@"AXPopover"]) {
+            NSDictionary *r = copy_ax_bounds(as_ax(child));
+            if (!r || (search->click && CGRectContainsPoint(ax_rect(r),*search->click))) return NO;
+            continue;
+        }
         if (!scan_receivers(search,(__bridge AXUIElementRef)child,elem,host,depth+1)) return NO;
     }
     return YES;

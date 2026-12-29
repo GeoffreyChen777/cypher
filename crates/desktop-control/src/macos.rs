@@ -49,6 +49,8 @@ struct CypherDcTargetWindow {
     origin_y: c_double,
     width: c_double,
     height: c_double,
+    epoch: u64,
+    surface: u64,
 }
 
 impl From<&DesktopTarget> for CypherDcTargetWindow {
@@ -60,6 +62,8 @@ impl From<&DesktopTarget> for CypherDcTargetWindow {
             origin_y: target.origin_y,
             width: target.width,
             height: target.height,
+            epoch: target.surface.map_or(0, |s| s.epoch),
+            surface: target.surface.map_or(0, |s| s.stamp),
         }
     }
 }
@@ -121,6 +125,7 @@ impl Drop for OperationScope<'_> {
 
 unsafe extern "C" {
     fn cypher_dc_process_epoch(pid: u32) -> u64;
+    fn cypher_dc_resolve_surface(json: *mut *mut c_char, err: *mut *mut c_char) -> i32;
     fn cypher_dc_await_window_content(budget_ms: u64);
     fn cypher_dc_enter(
         target: CypherDcTargetWindow,
@@ -518,6 +523,29 @@ impl DesktopBackend for NativeDesktopBackend {
     fn process_epoch(&self, pid: u32) -> Option<u64> {
         let epoch = unsafe { cypher_dc_process_epoch(pid) };
         (epoch != 0).then_some(epoch)
+    }
+
+    fn resolve_surface(
+        &self,
+        window: &WindowInfo,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<Option<crate::WindowSurface>> {
+        policy.check_window(window)?;
+        if !window.is_on_screen {
+            return Ok(None);
+        }
+        crate::approved_operation(cancel, Some(window), None, || {
+            let mut out = ptr::null_mut();
+            let mut err = ptr::null_mut();
+            let status = unsafe { cypher_dc_resolve_surface(&mut out, &mut err) };
+            map_status(status, err, None)?;
+            serde_json::from_str(&take_c_string(out).unwrap_or_default())
+                .map(Some)
+                .map_err(|_| DesktopError::Platform {
+                    detail: "[surface.unverified] Invalid native identity".into(),
+                })
+        })
     }
 
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
@@ -2043,6 +2071,7 @@ mod tests {
             origin_y: 0.0,
             width: 400.0,
             height: 300.0,
+            ..Default::default()
         };
         let mut route_c: i32 = -1;
         let mut err_ptr: *mut c_char = ptr::null_mut();
@@ -2097,6 +2126,7 @@ mod tests {
 
         // 2. Rust-side `perform_action_targeted` enforces SelfBlocked & AppBlocked before FFI.
         let blocked_target = DesktopTarget {
+            surface: None,
             ax_identity: None,
             pid: self_pid.wrapping_add(1).max(1),
             window_id: 42,

@@ -16,6 +16,11 @@ pub const DEFAULT_BLOCKED_BUNDLE_IDS: &[&str] = &[
     "com.apple.Passwords",
     "com.apple.keychainaccess",
     "com.apple.SecurityAgent",
+    "com.apple.CoreServicesUIAgent",
+    "com.apple.UserNotificationCenter",
+    "com.apple.usernotifications.UserNotificationsUI",
+    "com.apple.LocalAuthentication.UIAgent",
+    "com.apple.TCCUIService",
 ];
 
 /// Default sensitive application display names blocked from `open_app` even when
@@ -454,6 +459,7 @@ mod tests {
         layer: i32,
     ) -> WindowInfo {
         WindowInfo {
+            surface: None,
             window_id,
             pid,
             app_name: app_name.into(),

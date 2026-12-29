@@ -22,6 +22,17 @@ pub trait DesktopBackend: Send + Sync {
         None
     }
 
+    /// Authorized AX resolution, not part of metadata enumeration. Backends
+    /// without native child windows can only represent a single flat window.
+    fn resolve_surface(
+        &self,
+        window: &WindowInfo,
+        _policy: &AccessPolicy,
+        _cancel: &CancellationToken,
+    ) -> DesktopResult<Option<crate::WindowSurface>> {
+        Ok(window.surface)
+    }
+
     /// Opening a window may publish its native frame before an embedded
     /// document is attached. Wait on that edge *before* capturing either
     /// representation, without re-opening, inspecting twice or sending input.

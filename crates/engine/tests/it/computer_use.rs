@@ -681,6 +681,7 @@ const WIN_EXTRA_BLOCKED: u32 = 301;
 fn sample_windows() -> Vec<WindowInfo> {
     vec![
         WindowInfo {
+            surface: None,
             window_id: WIN_SELF,
             pid: HOST_PID,
             app_name: "Cypher".into(),
@@ -694,6 +695,7 @@ fn sample_windows() -> Vec<WindowInfo> {
             layer: 0,
         },
         WindowInfo {
+            surface: None,
             window_id: WIN_ONEPASS,
             pid: ONEPASS_PID,
             app_name: "1Password".into(),
@@ -707,6 +709,7 @@ fn sample_windows() -> Vec<WindowInfo> {
             layer: 0,
         },
         WindowInfo {
+            surface: None,
             window_id: WIN_EXTRA_BLOCKED,
             pid: EXTRA_BLOCKED_PID,
             app_name: "SecretWallet".into(),
@@ -720,6 +723,7 @@ fn sample_windows() -> Vec<WindowInfo> {
             layer: 0,
         },
         WindowInfo {
+            surface: None,
             window_id: WIN_SAFARI,
             pid: SAFARI_PID,
             app_name: "Safari".into(),
@@ -733,6 +737,7 @@ fn sample_windows() -> Vec<WindowInfo> {
             layer: 0,
         },
         WindowInfo {
+            surface: None,
             window_id: WIN_NOTES,
             pid: NOTES_PID,
             app_name: "Notes".into(),
@@ -746,6 +751,7 @@ fn sample_windows() -> Vec<WindowInfo> {
             layer: 0,
         },
         WindowInfo {
+            surface: None,
             window_id: WIN_DEV_CYPHER,
             pid: DEV_CYPHER_PID,
             app_name: "Cypher Dev".into(),
@@ -4466,6 +4472,7 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
     let dir = tempfile::tempdir().unwrap();
     let mock = build_mock_backend();
     let calc_window = WindowInfo {
+        surface: None,
         window_id: WIN_CALC,
         pid: CALC_PID,
         app_name: "Calculator".into(),
@@ -4741,6 +4748,7 @@ async fn open_app_esc_aborts_window_wait_immediately() {
     let mock = build_mock_backend();
     // App launches but its window takes 100 polls so it stays in the bounded wait loop.
     let slow_win = WindowInfo {
+        surface: None,
         window_id: 901,
         pid: 9010,
         app_name: "SlowApp".into(),
@@ -5027,6 +5035,7 @@ async fn desktop_act_rejects_desktop_dock_wrong_window_and_cross_window_drag_bef
     let dir = tempfile::tempdir().unwrap();
     let mut windows = sample_windows();
     windows.push(WindowInfo {
+        surface: None,
         window_id: WIN_SAFARI_2,
         pid: SAFARI_PID,
         app_name: "Safari".into(),
@@ -5040,6 +5049,7 @@ async fn desktop_act_rejects_desktop_dock_wrong_window_and_cross_window_drag_bef
         layer: 0,
     });
     windows.push(WindowInfo {
+        surface: None,
         window_id: WIN_DOCK,
         pid: 400,
         app_name: "Dock".into(),
@@ -5053,6 +5063,7 @@ async fn desktop_act_rejects_desktop_dock_wrong_window_and_cross_window_drag_bef
         layer: 20,
     });
     windows.push(WindowInfo {
+        surface: None,
         window_id: WIN_FINDER_DESKTOP,
         pid: 401,
         app_name: "Finder".into(),
@@ -6418,6 +6429,7 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
     let mut windows = Vec::new();
     // Notification Centre's full-height elevated transparent overlay sits ABOVE Notes!
     windows.push(WindowInfo {
+        surface: None,
         window_id: WIN_NC,
         pid: NC_PID,
         app_name: "Notification Centre".into(),
@@ -6556,6 +6568,7 @@ async fn hit_test_skips_transparent_notification_center_overlay_and_keeps_securi
 
     // 3. SecurityAgent elevated sheet above Notes MUST remain strictly blocked even if AX reports NOTES_PID.
     let mut with_sec = vec![WindowInfo {
+        surface: None,
         window_id: WIN_SEC,
         pid: SEC_PID,
         app_name: "SecurityAgent".into(),
@@ -8540,6 +8553,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
     // Decoy sits directly IN FRONT of and fully occludes Notes (identical screen rect)!
     let occluded_rect = Rect::new(100.0, 100.0, 700.0, 500.0);
     let decoy_win = WindowInfo {
+        surface: None,
         window_id: WIN_DECOY,
         pid: DECOY_PID,
         app_name: "DecoyFront".into(),
@@ -8553,6 +8567,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
         layer: 0,
     };
     let bg_notes = WindowInfo {
+        surface: None,
         window_id: WIN_NOTES,
         pid: NOTES_PID,
         app_name: "Notes".into(),
@@ -8566,6 +8581,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
         layer: 0,
     };
     let bg_chrome = WindowInfo {
+        surface: None,
         window_id: WIN_CHROME,
         pid: CHROME_PID,
         app_name: "Google Chrome".into(),
@@ -8579,6 +8595,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
         layer: 0,
     };
     let self_win = WindowInfo {
+        surface: None,
         window_id: WIN_SELF,
         pid: HOST_PID,
         app_name: "Cypher".into(),
@@ -8592,6 +8609,7 @@ async fn v2_occluded_background_control_routing_preflight_smart_settle_and_secur
         layer: 0,
     };
     let onepass_win = WindowInfo {
+        surface: None,
         window_id: WIN_ONEPASS,
         pid: ONEPASS_PID,
         app_name: "1Password".into(),

@@ -127,10 +127,50 @@ impl SystemSettingsPane {
     }
 }
 
+/// Only resolved *after* app consent. The serials are process-local AX
+/// identities, not capabilities supplied by a caller or persisted metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowSurface {
+    pub root_id: u32,
+    pub window_id: u32,
+    pub kind: SurfaceKind,
+    pub blocking: bool,
+    pub focused_id: u32,
+    pub decision: Option<UserDecision>,
+    #[serde(skip_serializing)]
+    pub epoch: u64,
+    #[serde(skip_serializing)]
+    pub stamp: u64,
+    #[serde(skip_serializing)]
+    pub root_stamp: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceKind {
+    Window,
+    Sheet,
+    Dialog,
+    Popover,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserDecision {
+    Notifications,
+    Location,
+    Sensitive,
+    System,
+    Uncertain,
+}
+
 /// Metadata for a visible desktop window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<WindowSurface>,
     pub window_id: u32,
     pub pid: u32,
     pub app_name: String,
@@ -446,6 +486,8 @@ impl FocusMode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DesktopTarget {
+    #[serde(skip)]
+    pub surface: Option<WindowSurface>,
     /// Pinned by the controller, not available to model-supplied JSON.
     #[serde(skip)]
     pub ax_identity: Option<(u64, Option<u64>)>,
@@ -467,6 +509,7 @@ impl DesktopTarget {
     pub fn from_window(win: &WindowInfo, focus_mode: FocusMode) -> Self {
         Self {
             ax_identity: None,
+            surface: win.surface,
             pid: win.pid,
             window_id: win.window_id,
             origin_x: win.bounds.x,

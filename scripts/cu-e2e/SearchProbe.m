@@ -128,7 +128,7 @@ static BOOL bind_window(CGWindowID wid) {
     if (!wid || (wid != [s[@"window"] unsignedIntValue] && wid != [s[@"second"] unsignedIntValue])) return NO;
     NSDictionary *b = window_info(wid)[@"bounds"];
     target = (CypherDcTargetWindow){child.processIdentifier,wid,[b[@"x"] doubleValue],[b[@"y"] doubleValue],
-        [b[@"width"] doubleValue],[b[@"height"] doubleValue]};
+        [b[@"width"] doubleValue],[b[@"height"] doubleValue],cypher_dc_process_epoch(child.processIdentifier),0};
     return cypher_dc_enter(target,bundle.UTF8String,false,stop,admit,NULL) &&
         window_matches(target.pid,wid,YES);
 }

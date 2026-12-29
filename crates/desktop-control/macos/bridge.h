@@ -49,9 +49,12 @@ typedef struct {
     double origin_y;
     double width;
     double height;
+    uint64_t epoch;
+    uint64_t surface;
 } CypherDcTargetWindow;
 
 CypherDcStatus cypher_dc_resolve_window(uint32_t wid, char **json_out, char **err_out);
+CypherDcStatus cypher_dc_resolve_surface(char **json_out, char **err_out);
 
 typedef struct {
     uint8_t *bytes;

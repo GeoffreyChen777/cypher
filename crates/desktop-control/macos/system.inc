@@ -96,13 +96,15 @@ static BOOL session_ready(void) {
         AXIsProcessTrusted() && CGPreflightScreenCaptureAccess() && CGPreflightPostEventAccess();
 }
 
-static BOOL ordinary_window(void) {
-    AXUIElementRef root = copy_ax_window_for_cg_window(op.target.pid,op.target.window_id,CGRectZero,nil);
-    if (!root) return NO;
+static BOOL verified_input_window(void) {
+    NSDictionary *surface = resolve_surface(op.target.pid,op.target.window_id);
+    if (!surface_matches(surface)) return NO;
+    AXUIElementRef root = as_ax(surface[@"element"]);
     AXUIElementSetMessagingTimeout(root,0.07f);
-    BOOL normal = [copy_ax_string_attr(root,kAXRoleAttribute) isEqual:@"AXWindow"] &&
+    BOOL normal = ![surface[@"kind"] isEqual:@"window"] ||
+        ([copy_ax_string_attr(root,kAXRoleAttribute) isEqual:@"AXWindow"] &&
         [copy_ax_string_attr(root,kAXSubroleAttribute) isEqual:@"AXStandardWindow"] &&
-        !copy_ax_bool_attr(root,kAXModalAttribute,YES);
+        !copy_ax_bool_attr(root,kAXModalAttribute,YES));
     // A sheet may leave the parent's CG window number and focus unchanged.
     if (normal) {
         CFTypeRef value = NULL;
@@ -117,7 +119,6 @@ static BOOL ordinary_window(void) {
                 [role isEqual:@"AXDialog"] || [role isEqual:@"AXMenu"]) { normal = NO; break; }
         }
     }
-    CFRelease(root);
     return normal;
 }
 
@@ -221,7 +222,7 @@ int32_t cypher_dc_system_plan(double x, double y, const char *const *deny, size_
         CFRelease(root);
         if (!complete) return -1;
         if (!search.embedded && !search.web && search.semantic) return 0;
-        return ordinary_window() ? 1 : -1;
+        return verified_input_window() ? 1 : -1;
     }
 }
 
@@ -279,14 +280,19 @@ bool cypher_dc_system_activate(SystemEnvironment env, SystemCheck check, const v
         // Activation is app-level. Don't raise or guess among sibling windows.
         NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,0));
-        unsigned matches = 0;
+        NSDictionary *surface = resolve_surface(pid,wid);
+        if (!surface_matches(surface)) return false;
+        uint32_t host = [surface[@"rootId"] unsignedIntValue];
+        BOOL seen = NO, seenHost = host == wid;
         for (NSDictionary *row in rows) {
             if ([row[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
                 [row[(__bridge NSString *)kCGWindowLayer] intValue] != 0) continue;
-            if ([row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid) return false;
-            ++matches;
+            uint32_t candidate = [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue];
+            if (candidate == wid) seen = YES;
+            else if (candidate == host && [surface[@"blocking"] boolValue]) seenHost = YES;
+            else return false;
         }
-        if (matches != 1 || !ordinary_window() || !check || !check(context) ||
+        if (!seen || !seenHost || !verified_input_window() || !check || !check(context) ||
             !cypher_dc_system_idle() || !same_environment(env) ||
             live_frontmost_application().processIdentifier != (pid_t)env.front ||
             live_key(env.front) != env.focused_window || !window_matches(pid,wid,YES)) return false;
@@ -343,7 +349,7 @@ static BOOL safe_point(CGPoint point, CGDirectDisplayID display, double scale, N
 bool cypher_dc_system_check_point(double x, double y, uint32_t display, double scale,
                                   const char *const *deny, size_t count) {
     @autoreleasepool {
-        return window_matches(op.target.pid,op.target.window_id,YES) && ordinary_window() &&
+        return window_matches(op.target.pid,op.target.window_id,YES) && verified_input_window() &&
             safe_point(CGPointMake(x,y),display,scale,build_blocked_set(deny,count));
     }
 }
@@ -385,7 +391,7 @@ static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env,
         double x = 0, y = 0;
         CGEventSetIntegerValueField(ev,kCGMouseEventClickState,0);
         if (env.activity == atomic_load(&g_input_activity) && env.layout == screen_layout() &&
-            ordinary_window() && window_matches(pid,wid,YES) &&
+            verified_input_window() && window_matches(pid,wid,YES) &&
             safe_point(CGPointMake(e.x,e.y),display,scale,blocked) &&
             input_geometry_matches(pid,wid) && window_matches(pid,wid,YES) &&
             cypher_dc_current_cursor_position(&x,&y) && fabs(e.x-x)<1 && fabs(e.y-y)<1 &&
@@ -420,7 +426,7 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
             CGWindowID wid = op.target.window_id;
             if (!op.foreground || env.front != (uint32_t)pid || env.focused_window != wid ||
                 !same_environment(env) || validate_bg_target_policy(pid,exclude,blocked,NULL) ||
-                !window_matches(pid,wid,YES) || !ordinary_window() || !input_geometry_matches(pid,wid)) return false;
+                !window_matches(pid,wid,YES) || !verified_input_window() || !input_geometry_matches(pid,wid)) return false;
             if (e.kind >= SysKeyDown) {
                 if (e.kind == SysKeyDown && CGEventSourceKeyState(kCGEventSourceStateHIDSystemState,e.code))
                     return false;
