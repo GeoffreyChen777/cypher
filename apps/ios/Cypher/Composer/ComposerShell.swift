@@ -90,12 +90,16 @@ struct ComposerShell<Chips: View>: View {
     @ViewBuilder var chips: Chips
 
     @State private var focus = ComposerFocus()
+    /// Holds `expanded` and `editing` steady during the brief `editorRevision`
+    /// UITextView swap after an accepted send so the shell never collapses and
+    /// bounces the keyboard mid-handoff.
+    @State private var reattachingFocus = false
     @State private var editorID = "composer-editor-\(UUID().uuidString)"
     /// Which ends of the chip row have content scrolled past them — each
     /// fades out only while there's more to reveal on that side.
     @State private var chipOverflow = ChipOverflow()
 
-    private var editing: Bool { focus.isFocused }
+    private var editing: Bool { focus.isFocused || reattachingFocus }
 
     /// Only show the busy "New topic" button when the composer is expanded
     /// (keyboard open or draft in progress), never crammed into the narrow
@@ -131,14 +135,22 @@ struct ComposerShell<Chips: View>: View {
             .padding(.horizontal, editing ? 10 : 16)
             .motionAnimation(Motion.resize, value: editing)
             .motionAnimation(Motion.collapse, value: expanded)
+            .onChange(of: editorRevision) { _, next in
+                guard next > 0, focus.isFocused else { return }
+                reattachingFocus = true
+            }
             .task(id: editorRevision) {
-                guard editorRevision > 0 else { return }
-                // Reattach keyboard focus to the new editor, not the retired
-                // UIKit instance. This task never writes the draft.
-                focus.isFocused = false
+                guard editorRevision > 0, reattachingFocus || focus.isFocused else { return }
+                reattachingFocus = true
+                defer { reattachingFocus = false }
+                // Hand keyboard focus directly to the replacement UITextView
+                // without pulsing `focus.isFocused = false`, avoiding shell
+                // collapse flicker and UIKit keyboard willHide/willShow races.
+                focus.isFocused = true
                 await Task.yield()
                 guard !Task.isCancelled else { return }
                 focus.isFocused = true
+                try? await Task.sleep(for: .milliseconds(100))
             }
             .onChange(of: focusRequests) { focus.isFocused = true }
             .onAppear {

@@ -22,6 +22,9 @@ struct ComposerView: View {
     var sideChat = false
     /// The `/` menu's height cap: what's free above the composer.
     var slashMenuMaxHeight = SlashMenuView.defaultMaxHeight
+    /// Called right after a send, steer, or `/compact` is successfully queued
+    /// so the hosting transcript re-pins and scrolls back to the bottom.
+    var onSent: (() -> Void)? = nil
 
     @State private var draftState = ComposerDraft()
     /// Bumped when a draft is handed back to keep writing (ComposerShell
@@ -129,9 +132,9 @@ struct ComposerView: View {
     /// attachments and pending comments stay where they are.
     private func compact() {
         guard compactAvailability == .ready else { return }
-        uploadError =
-            store.sendRun(prompt: "/compact", chat: chat)
-            ? nil : "Couldn't queue Compact. Please retry."
+        let queued = store.sendRun(prompt: "/compact", chat: chat)
+        uploadError = queued ? nil : "Couldn't queue Compact. Please retry."
+        if queued { onSent?() }
     }
 
     private func loadCommands(force: Bool = false, refresh: Bool = false) async {
@@ -758,6 +761,7 @@ struct ComposerView: View {
         } else {
             uploadError = nil
             if let batch { commentDrafts?.consume(batch) }
+            onSent?()
         }
         return queued
     }

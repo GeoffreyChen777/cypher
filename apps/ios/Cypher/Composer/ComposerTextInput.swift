@@ -96,6 +96,14 @@ final class ComposerLayoutManager: NSLayoutManager {
 final class ComposerUITextView: UITextView {
     var onCommandReturn: (() -> Void)?
     var onCommandPeriod: (() -> Void)?
+    var onDidMoveToWindow: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil {
+            onDidMoveToWindow?()
+        }
+    }
 
     override var keyCommands: [UIKeyCommand]? {
         var commands = super.keyCommands ?? []
@@ -157,6 +165,10 @@ struct ComposerTextInput: UIViewRepresentable {
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.typingAttributes = Coordinator.baseAttributes
         view.delegate = context.coordinator
+        view.onDidMoveToWindow = { [weak coordinator = context.coordinator, weak view] in
+            guard let coordinator, let view else { return }
+            coordinator.reconcileFocus(view, enabled: view.isEditable)
+        }
         context.coordinator.attach()
         return view
     }
@@ -165,6 +177,10 @@ struct ComposerTextInput: UIViewRepresentable {
         let coordinator = context.coordinator
         view.onCommandReturn = onCommandReturn
         view.onCommandPeriod = onCommandPeriod
+        view.onDidMoveToWindow = { [weak coordinator, weak view] in
+            guard let coordinator, let view else { return }
+            coordinator.reconcileFocus(view, enabled: view.isEditable)
+        }
         coordinator.text = $text
         coordinator.mentions = mentions
         mentions?.splice = { [weak coordinator, weak view] token, link in
@@ -203,6 +219,7 @@ struct ComposerTextInput: UIViewRepresentable {
     static func dismantleUIView(_ view: ComposerUITextView, coordinator: Coordinator) {
         coordinator.detach()
         coordinator.mentions?.publish(nil)
+        view.onDidMoveToWindow = nil
         view.delegate = nil
     }
 
