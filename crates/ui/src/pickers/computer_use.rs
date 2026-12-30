@@ -16,7 +16,9 @@ use super::render::{
     generic_provider_mark, rail_mark_color,
 };
 use super::slider::{
-    cu_icon_tile, cu_reasoning_levels_for_model, cu_stop_bar, render_thinking_slider,
+    CU_TOOLTIP_BACKGROUND_ONLY, CU_TOOLTIP_CURSOR, CU_TOOLTIP_DEFAULT,
+    CU_TOOLTIP_FOLLOW_CHAT_SESSION, CU_TOOLTIP_SETTINGS, CU_TOOLTIP_STOP, cu_icon_tile,
+    cu_option_tooltip, cu_reasoning_levels_for_model, cu_stop_bar, render_thinking_slider,
     soft_inset_tray,
 };
 use super::*;
@@ -898,6 +900,7 @@ impl Pickers {
             cu_stop_bar(&theme)
                 .id("cu-opt-stop")
                 .debug_selector(|| "cu-opt-stop".into())
+                .tooltip(cu_option_tooltip(CU_TOOLTIP_STOP.0, CU_TOOLTIP_STOP.1))
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
                     cx.stop_propagation();
@@ -915,6 +918,10 @@ impl Pickers {
         )
         .id("cu-opt-default")
         .debug_selector(|| "cu-opt-default".into())
+        .tooltip(cu_option_tooltip(
+            CU_TOOLTIP_DEFAULT.0,
+            CU_TOOLTIP_DEFAULT.1,
+        ))
         .when(!enabled, |el| el.opacity(0.55))
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|this, _, _, cx| {
@@ -932,6 +939,10 @@ impl Pickers {
         )
         .id("cu-opt-follow-chat")
         .debug_selector(|| "cu-opt-follow-chat".into())
+        .tooltip(cu_option_tooltip(
+            CU_TOOLTIP_FOLLOW_CHAT_SESSION.0,
+            CU_TOOLTIP_FOLLOW_CHAT_SESSION.1,
+        ))
         .when(enabled, |el| {
             el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -950,6 +961,10 @@ impl Pickers {
         )
         .id("cu-opt-background-only")
         .debug_selector(|| "cu-opt-background-only".into())
+        .tooltip(cu_option_tooltip(
+            CU_TOOLTIP_BACKGROUND_ONLY.0,
+            CU_TOOLTIP_BACKGROUND_ONLY.1,
+        ))
         .when(enabled, |el| {
             el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -968,6 +983,7 @@ impl Pickers {
         )
         .id("cu-opt-cursor")
         .debug_selector(|| "cu-opt-cursor".into())
+        .tooltip(cu_option_tooltip(CU_TOOLTIP_CURSOR.0, CU_TOOLTIP_CURSOR.1))
         .when(enabled, |el| {
             el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -1005,6 +1021,10 @@ impl Pickers {
             .debug_selector(|| "cu-opt-settings".into())
             .group("cu-opt-settings")
             .aria_label("Computer Use settings")
+            .tooltip(cu_option_tooltip(
+                CU_TOOLTIP_SETTINGS.0,
+                CU_TOOLTIP_SETTINGS.1,
+            ))
             .flex_none()
             .size(px(26.0))
             .rounded(px(7.0))

@@ -7,8 +7,8 @@ use std::{cell::Cell, rc::Rc, time::Instant};
 
 use cypher_proto::{Model, ReasoningLevel};
 use gpui::{
-    AnyElement, Bounds, Context, MouseButton, Pixels, SharedString, Window, div, prelude::*, px,
-    relative,
+    AnyElement, AnyView, App, Bounds, Context, MouseButton, Pixels, SharedString, Window, div,
+    prelude::*, px, relative,
 };
 
 use super::pure::reasoning_label;
@@ -242,6 +242,94 @@ pub(crate) fn soft_option_pill(theme: &Theme, active: bool, disabled: bool) -> g
             .hover(move |s| s.bg(hover_bg).text_color(hover_text));
     }
     pill
+}
+
+/// Shared tooltip copy `(title, detail)` for Computer Use option tiles, the
+/// active-lock `Stop` bar, and the `⚙` settings button.
+pub(crate) const CU_TOOLTIP_DEFAULT: (&str, &str) = (
+    "Use default settings",
+    "Reset this session to Settings → Computer Use defaults",
+);
+pub(crate) const CU_TOOLTIP_FOLLOW_CHAT_SESSION: (&str, &str) = (
+    "Follow chat model",
+    "Use this chat's model directly instead of a separate Computer Use model",
+);
+pub(crate) const CU_TOOLTIP_FOLLOW_CHAT_SETTINGS: (&str, &str) = (
+    "Follow chat model",
+    "Use each chat's own model instead of a separate default Computer Use model",
+);
+pub(crate) const CU_TOOLTIP_BACKGROUND_ONLY: (&str, &str) = (
+    "Background only",
+    "Operate windows in the background only — never steal focus or take over mouse & keyboard",
+);
+pub(crate) const CU_TOOLTIP_CURSOR: (&str, &str) = (
+    "Show virtual cursor",
+    "Display Cypher's on-screen pointer during actions (the top Esc bar always stays visible)",
+);
+pub(crate) const CU_TOOLTIP_STOP: (&str, &str) = (
+    "Stop Computer Use",
+    "Immediately stop active desktop control and release the lock",
+);
+pub(crate) const CU_TOOLTIP_SETTINGS: (&str, &str) = (
+    "Computer Use settings",
+    "Manage permissions, default model, and blocked apps",
+);
+
+/// Structured two-line hover tooltip card shared by the Computer Use session
+/// popover and `Settings → Computer Use` option buttons.
+pub(crate) struct CuOptionTooltip {
+    pub(crate) title: SharedString,
+    pub(crate) detail: SharedString,
+}
+
+impl gpui::Render for CuOptionTooltip {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        motion::fade_quick(
+            "cu-option-tooltip",
+            div()
+                .debug_selector(|| "cu-option-tooltip".into())
+                .max_w(px(232.0))
+                .px(px(10.0))
+                .py(px(7.0))
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.surface_overlay)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(theme.text)
+                        .child(self.title.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .line_height(px(15.0))
+                        .text_color(theme.text_muted)
+                        .child(self.detail.clone()),
+                ),
+        )
+    }
+}
+
+/// Build a GPUI `.tooltip(...)` view factory for a Computer Use option button.
+pub(crate) fn cu_option_tooltip(
+    title: &'static str,
+    detail: &'static str,
+) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    move |_, cx| {
+        cx.new(|_| CuOptionTooltip {
+            title: title.into(),
+            detail: detail.into(),
+        })
+        .into()
+    }
 }
 
 /// macOS Control Center–style vertical icon tile (`56px` height, `rounded(10px)`,
@@ -1165,5 +1253,133 @@ mod tests {
             assert!(!v.slider.dragging);
             assert_eq!(v.commits.len(), commits_before);
         });
+    }
+
+    #[gpui::test]
+    fn cu_option_tooltip_builds_and_renders_all_copy_entries(cx: &mut gpui::TestAppContext) {
+        let entries: [(&str, &str, &str); 7] = [
+            (
+                "default",
+                CU_TOOLTIP_DEFAULT.0,
+                CU_TOOLTIP_DEFAULT.1,
+            ),
+            (
+                "follow-session",
+                CU_TOOLTIP_FOLLOW_CHAT_SESSION.0,
+                CU_TOOLTIP_FOLLOW_CHAT_SESSION.1,
+            ),
+            (
+                "follow-settings",
+                CU_TOOLTIP_FOLLOW_CHAT_SETTINGS.0,
+                CU_TOOLTIP_FOLLOW_CHAT_SETTINGS.1,
+            ),
+            (
+                "background-only",
+                CU_TOOLTIP_BACKGROUND_ONLY.0,
+                CU_TOOLTIP_BACKGROUND_ONLY.1,
+            ),
+            ("cursor", CU_TOOLTIP_CURSOR.0, CU_TOOLTIP_CURSOR.1),
+            ("stop", CU_TOOLTIP_STOP.0, CU_TOOLTIP_STOP.1),
+            ("settings", CU_TOOLTIP_SETTINGS.0, CU_TOOLTIP_SETTINGS.1),
+        ];
+
+        assert_eq!(
+            CU_TOOLTIP_DEFAULT,
+            (
+                "Use default settings",
+                "Reset this session to Settings → Computer Use defaults",
+            )
+        );
+        assert_eq!(
+            CU_TOOLTIP_FOLLOW_CHAT_SESSION,
+            (
+                "Follow chat model",
+                "Use this chat's model directly instead of a separate Computer Use model",
+            )
+        );
+        assert_eq!(
+            CU_TOOLTIP_FOLLOW_CHAT_SETTINGS,
+            (
+                "Follow chat model",
+                "Use each chat's own model instead of a separate default Computer Use model",
+            )
+        );
+        assert_eq!(
+            CU_TOOLTIP_BACKGROUND_ONLY,
+            (
+                "Background only",
+                "Operate windows in the background only — never steal focus or take over mouse & keyboard",
+            )
+        );
+        assert_eq!(
+            CU_TOOLTIP_CURSOR,
+            (
+                "Show virtual cursor",
+                "Display Cypher's on-screen pointer during actions (the top Esc bar always stays visible)",
+            )
+        );
+        assert_eq!(
+            CU_TOOLTIP_STOP,
+            (
+                "Stop Computer Use",
+                "Immediately stop active desktop control and release the lock",
+            )
+        );
+        assert_eq!(
+            CU_TOOLTIP_SETTINGS,
+            (
+                "Computer Use settings",
+                "Manage permissions, default model, and blocked apps",
+            )
+        );
+
+        struct TooltipPreview {
+            tooltip: AnyView,
+        }
+
+        impl gpui::Render for TooltipPreview {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(360.0)).p(px(16.0)).child(self.tooltip.clone())
+            }
+        }
+
+        for appearance in [
+            crate::kit::theme::Appearance::Dark,
+            crate::kit::theme::Appearance::Light,
+        ] {
+            cx.update(|cx| {
+                cx.set_reduce_motion(true);
+                cx.set_global(Theme::for_appearance(appearance));
+            });
+
+            for (name, title, detail) in entries {
+                let factory = cu_option_tooltip(title, detail);
+                let window = cx.open_window(gpui::size(px(400.0), px(200.0)), |window, cx| {
+                    let tooltip = factory(window, cx);
+                    let entity = tooltip
+                        .clone()
+                        .downcast::<CuOptionTooltip>()
+                        .expect("factory must produce CuOptionTooltip view");
+                    assert_eq!(entity.read(cx).title.as_ref(), title, "{name} title");
+                    assert_eq!(entity.read(cx).detail.as_ref(), detail, "{name} detail");
+                    TooltipPreview { tooltip }
+                });
+                let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+                redraw_slider(&mut visual);
+                let bounds = visual
+                    .debug_bounds("cu-option-tooltip")
+                    .unwrap_or_else(|| panic!("{name} tooltip must render in {appearance:?}"));
+                assert!(
+                    f32::from(bounds.size.width) > 40.0 && f32::from(bounds.size.width) <= 232.5,
+                    "{name} tooltip width must respect max_w(232px), got {:?}",
+                    bounds.size.width
+                );
+                assert!(
+                    f32::from(bounds.size.height) >= 28.0,
+                    "{name} two-line tooltip height must be >= 28px, got {:?}",
+                    bounds.size.height
+                );
+            }
+        }
     }
 }

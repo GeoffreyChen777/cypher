@@ -36,7 +36,8 @@ use crate::{
         normalize_model_rows, offered_harnesses, provider_brand_icon, provider_display_name,
         rail_mark_color,
         slider::{
-            ThinkingSliderState, cu_icon_tile, cu_reasoning_levels_for_model,
+            CU_TOOLTIP_BACKGROUND_ONLY, CU_TOOLTIP_CURSOR, CU_TOOLTIP_FOLLOW_CHAT_SETTINGS,
+            ThinkingSliderState, cu_icon_tile, cu_option_tooltip, cu_reasoning_levels_for_model,
             render_thinking_slider, soft_inset_tray,
         },
     },
@@ -1503,6 +1504,10 @@ impl ComputerUsePage {
             )
             .id("settings-cu-opt-follow-chat")
             .debug_selector(|| "settings-cu-opt-follow-chat".into())
+            .tooltip(cu_option_tooltip(
+                CU_TOOLTIP_FOLLOW_CHAT_SETTINGS.0,
+                CU_TOOLTIP_FOLLOW_CHAT_SETTINGS.1,
+            ))
             .when(can_edit, |el| {
                 el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|page, _, _, cx| {
@@ -1521,6 +1526,10 @@ impl ComputerUsePage {
             )
             .id("settings-cu-opt-background-only")
             .debug_selector(|| "settings-cu-opt-background-only".into())
+            .tooltip(cu_option_tooltip(
+                CU_TOOLTIP_BACKGROUND_ONLY.0,
+                CU_TOOLTIP_BACKGROUND_ONLY.1,
+            ))
             .when(can_edit, |el| {
                 el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|page, _, _, cx| {
@@ -1539,6 +1548,7 @@ impl ComputerUsePage {
             )
             .id("settings-cu-opt-cursor")
             .debug_selector(|| "settings-cu-opt-cursor".into())
+            .tooltip(cu_option_tooltip(CU_TOOLTIP_CURSOR.0, CU_TOOLTIP_CURSOR.1))
             .when(can_edit, |el| {
                 el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|page, _, _, cx| {
