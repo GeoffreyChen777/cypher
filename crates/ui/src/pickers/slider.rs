@@ -11,7 +11,7 @@ use gpui::{
     relative,
 };
 
-use super::pure::{COMPUTER_USE_REASONING_LEVELS, reasoning_label};
+use super::pure::reasoning_label;
 use crate::kit::{
     icons, motion,
     theme::{Theme, ink},
@@ -166,24 +166,22 @@ pub(crate) fn reasoning_tick_label(level: ReasoningLevel, compact: bool) -> &'st
     }
 }
 
-/// Resolve the Thinking levels offered for a dedicated Computer Use model:
-/// narrows [`COMPUTER_USE_REASONING_LEVELS`] (`Minimal / Low / Medium`) to the
-/// model's advertised subset when the model advertises a non-empty intersection,
-/// otherwise uses all three standard Computer Use levels.
-pub(crate) fn cu_reasoning_levels_for_model(model: Option<&Model>) -> Vec<ReasoningLevel> {
-    if let Some(model) = model
-        && !model.reasoning_levels.is_empty()
-    {
-        let subset: Vec<ReasoningLevel> = COMPUTER_USE_REASONING_LEVELS
-            .iter()
-            .copied()
-            .filter(|level| model.reasoning_levels.contains(level))
-            .collect();
-        if !subset.is_empty() {
-            return subset;
-        }
+/// Resolve the Thinking levels offered for a dedicated Computer Use model,
+/// matching [`super::Pickers::trait_ladder`]: returns the model's advertised
+/// `reasoning_levels` verbatim (no Medium cap), falling back to
+/// `harness_levels` when the model omits its own list, or empty when Follow
+/// chat / disabled / ladder-less.
+pub(crate) fn cu_reasoning_levels_for_model(
+    model: Option<&Model>,
+    harness_levels: &[ReasoningLevel],
+) -> Vec<ReasoningLevel> {
+    let Some(model) = model else {
+        return Vec::new();
+    };
+    if !model.reasoning_levels.is_empty() {
+        return model.reasoning_levels.clone();
     }
-    COMPUTER_USE_REASONING_LEVELS.to_vec()
+    harness_levels.to_vec()
 }
 
 /// Divider-free soft inset tray (`ink(0.036)`, `rounded(10px)`, NO hairline
@@ -251,6 +249,7 @@ pub(crate) fn soft_option_pill(theme: &Theme, active: bool, disabled: bool) -> g
 /// and `Settings → Computer Use` (3-column grid).
 pub(crate) fn cu_icon_tile(
     theme: &Theme,
+    group: &'static str,
     icon_path: &'static str,
     label: &'static str,
     active: bool,
@@ -263,7 +262,16 @@ pub(crate) fn cu_icon_tile(
     } else {
         theme.text_muted
     };
+    let hover_text = theme.text;
+    let icon = icons::icon(icon_path)
+        .size(px(16.0))
+        .flex_none()
+        .text_color(text_color)
+        .when(!disabled, |s| {
+            s.group_hover(group, move |st| st.text_color(hover_text))
+        });
     let mut tile = div()
+        .group(group)
         .flex_1()
         .min_w_0()
         .h(px(56.0))
@@ -279,7 +287,7 @@ pub(crate) fn cu_icon_tile(
             ink(0.036)
         })
         .text_color(text_color)
-        .child(icons::icon(icon_path).size(px(16.0)).flex_none())
+        .child(icon)
         .child(
             div()
                 .text_size(px(11.0))
@@ -295,7 +303,6 @@ pub(crate) fn cu_icon_tile(
         tile = tile.opacity(0.45).cursor_default();
     } else {
         let hover_bg = if active { ink(0.16) } else { ink(0.075) };
-        let hover_text = theme.text;
         tile = tile
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg).text_color(hover_text));
@@ -320,7 +327,12 @@ pub(crate) fn cu_stop_bar(theme: &Theme) -> gpui::Div {
         .gap(px(6.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
-        .child(icons::icon(icons::CLOSE_CIRCLE).size(px(15.0)).flex_none())
+        .child(
+            icons::icon(icons::CLOSE_CIRCLE)
+                .size(px(15.0))
+                .flex_none()
+                .text_color(theme.danger),
+        )
         .child(
             div()
                 .text_size(px(12.0))
@@ -844,47 +856,86 @@ mod tests {
     }
 
     #[test]
-    fn cu_reasoning_levels_narrows_when_model_advertises_subset() {
-        let empty = Model {
-            id: "gemini-4-flash".into(),
-            label: "Gemini 4 Flash".into(),
+    fn cu_reasoning_levels_preserves_full_model_ladder_and_harness_fallback() {
+        let bare = Model {
+            id: "claude-haiku-5-5".into(),
+            label: "Claude Haiku 5.5".into(),
             description: None,
             group_detail: None,
             reasoning_levels: Vec::new(),
             options: Vec::new(),
         };
+
+        // Follow chat / disabled (`None`) always yields empty even if harness has levels.
         assert_eq!(
-            cu_reasoning_levels_for_model(Some(&empty)),
+            cu_reasoning_levels_for_model(None, &[ReasoningLevel::Low, ReasoningLevel::High]),
+            Vec::new()
+        );
+
+        // Model with full ladder preserves every level above Medium verbatim.
+        let five_step = Model {
+            reasoning_levels: vec![
+                ReasoningLevel::Minimal,
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
+            ],
+            ..bare.clone()
+        };
+        assert_eq!(
+            cu_reasoning_levels_for_model(Some(&five_step), &[ReasoningLevel::Low]),
             vec![
                 ReasoningLevel::Minimal,
                 ReasoningLevel::Low,
                 ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::XHigh,
             ]
         );
-        let narrowed = Model {
+
+        let high_tiers = Model {
             reasoning_levels: vec![
                 ReasoningLevel::Low,
                 ReasoningLevel::Medium,
                 ReasoningLevel::High,
+                ReasoningLevel::Max,
+                ReasoningLevel::Ultra,
+                ReasoningLevel::Ultracode,
+                ReasoningLevel::Ultrathink,
             ],
-            ..empty.clone()
+            ..bare.clone()
         };
         assert_eq!(
-            cu_reasoning_levels_for_model(Some(&narrowed)),
-            vec![ReasoningLevel::Low, ReasoningLevel::Medium]
-        );
-        let disjoint = Model {
-            reasoning_levels: vec![ReasoningLevel::High, ReasoningLevel::Max],
-            ..empty
-        };
-        assert_eq!(
-            cu_reasoning_levels_for_model(Some(&disjoint)),
+            cu_reasoning_levels_for_model(Some(&high_tiers), &[]),
             vec![
-                ReasoningLevel::Minimal,
                 ReasoningLevel::Low,
                 ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::Max,
+                ReasoningLevel::Ultra,
+                ReasoningLevel::Ultracode,
+                ReasoningLevel::Ultrathink,
             ]
         );
+
+        // Empty model levels falls back to harness levels, or empty when neither has levels.
+        assert_eq!(
+            cu_reasoning_levels_for_model(
+                Some(&bare),
+                &[
+                    ReasoningLevel::Low,
+                    ReasoningLevel::Medium,
+                    ReasoningLevel::High,
+                ]
+            ),
+            vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+            ]
+        );
+        assert_eq!(cu_reasoning_levels_for_model(Some(&bare), &[]), Vec::new());
     }
 
     #[test]

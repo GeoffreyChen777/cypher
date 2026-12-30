@@ -31,8 +31,8 @@ use crate::{
     pickers::{
         MODEL_RAIL_CARD_RADIUS, MODEL_RAIL_GAP, MODEL_RAIL_ICON, MODEL_RAIL_ITEM,
         MODEL_RAIL_MARGIN, MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, MODEL_TOP_HEIGHT,
-        computer_use_default_summary, computer_use_model_matches, empty_list_note,
-        generic_provider_mark, is_fast_computer_use_model, model_provider_id,
+        computer_use_default_summary, computer_use_model_matches, default_reasoning,
+        empty_list_note, generic_provider_mark, is_fast_computer_use_model, model_provider_id,
         normalize_model_rows, offered_harnesses, provider_brand_icon, provider_display_name,
         rail_mark_color,
         slider::{
@@ -179,6 +179,7 @@ pub(crate) fn reset_blocked_bundle_ids(current: &ComputerUseSettings) -> Compute
 #[derive(Debug, Clone, PartialEq)]
 struct DefaultModelOption {
     harness: HarnessId,
+    harness_reasoning_levels: Vec<ReasoningLevel>,
     provider_id: String,
     provider_title: SharedString,
     model: Model,
@@ -337,24 +338,31 @@ impl ComputerUsePage {
         let expected_gen = self.generation;
         self.models_task = Some(cx.spawn(async move |this, cx| {
             let client = engine.client();
-            let harnesses: Vec<HarnessId> = match client
+            let descriptors = client
                 .call(methods::LIST_HARNESSES, serde_json::json!({}))
                 .await
                 .ok()
-                .and_then(|v| serde_json::from_value::<Vec<HarnessDescriptor>>(v).ok())
-            {
-                Some(list) => offered_harnesses(&list).into_iter().map(|d| d.id).collect(),
-                None => vec![HarnessId::Pi],
+                .and_then(|v| serde_json::from_value::<Vec<HarnessDescriptor>>(v).ok());
+            let mut targets: Vec<(HarnessId, Vec<ReasoningLevel>)> = match descriptors.as_ref() {
+                Some(list) => offered_harnesses(list)
+                    .into_iter()
+                    .map(|d| (d.id, d.reasoning_levels))
+                    .collect(),
+                None => vec![(HarnessId::Pi, Vec::new())],
             };
-            let mut targets = harnesses;
-            if !targets.contains(&HarnessId::Antigravity) {
-                targets.push(HarnessId::Antigravity);
+            if !targets.iter().any(|(id, _)| *id == HarnessId::Antigravity) {
+                let agy_levels = descriptors
+                    .as_ref()
+                    .and_then(|list| list.iter().find(|d| d.id == HarnessId::Antigravity))
+                    .map(|d| d.reasoning_levels.clone())
+                    .unwrap_or_default();
+                targets.push((HarnessId::Antigravity, agy_levels));
             }
 
             let mut rows = Vec::new();
             let mut had_any_success = false;
             let mut last_error: Option<String> = None;
-            for harness in targets {
+            for (harness, harness_reasoning_levels) in targets {
                 match client
                     .call(
                         methods::LIST_MODELS,
@@ -369,6 +377,7 @@ impl ComputerUsePage {
                                 let provider_id = model_provider_id(harness, &model.id);
                                 rows.push(DefaultModelOption {
                                     harness,
+                                    harness_reasoning_levels: harness_reasoning_levels.clone(),
                                     provider_title: provider_display_name(&provider_id),
                                     provider_id,
                                     model,
@@ -602,33 +611,26 @@ impl ComputerUsePage {
             return;
         };
         let mut next = loaded.settings.normalized();
-        let picked_model = self
-            .models
-            .ready()
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|r| r.harness == harness && r.model.id == model_id)
-            })
-            .map(|r| &r.model);
-        let supported = cu_reasoning_levels_for_model(picked_model);
+        let picked_entry = self.models.ready().and_then(|rows| {
+            rows.iter()
+                .find(|r| r.harness == harness && r.model.id == model_id)
+        });
+        let supported = cu_reasoning_levels_for_model(
+            picked_entry.map(|r| &r.model),
+            picked_entry.map_or(&[], |r| r.harness_reasoning_levels.as_slice()),
+        );
         let effort = next
             .default_model
             .as_ref()
             .and_then(|m| m.reasoning)
             .filter(|level| supported.contains(level))
-            .or_else(|| {
-                supported
-                    .contains(&ReasoningLevel::Low)
-                    .then_some(ReasoningLevel::Low)
-            })
-            .or_else(|| supported.first().copied())
-            .unwrap_or(ReasoningLevel::Low);
+            .or_else(|| default_reasoning(&supported));
         self.selected_provider = Some(model_provider_id(harness, &model_id));
         self.thinking_slider.reset();
         next.default_model = Some(ComputerUseModelChoice::new(
             Some(harness),
             model_id,
-            Some(effort),
+            effort,
         ));
         self.save_settings(next, false, cx);
     }
@@ -1176,8 +1178,10 @@ impl ComputerUsePage {
             choice.as_ref().map(ComputerUseModelChoice::to_chat_config);
         let summary_text =
             computer_use_default_summary(choice.as_ref(), |id| self.lookup_model_label(id));
+        let selected_entry = self.selected_default_model_entry();
         let levels = cu_reasoning_levels_for_model(
-            self.selected_default_model_entry().map(|e| &e.model),
+            selected_entry.map(|e| &e.model),
+            selected_entry.map_or(&[], |e| e.harness_reasoning_levels.as_slice()),
         );
         let active_effort = choice
             .as_ref()
@@ -1188,8 +1192,7 @@ impl ComputerUsePage {
                     .contains(&ReasoningLevel::Low)
                     .then_some(ReasoningLevel::Low)
             })
-            .or_else(|| levels.first().copied())
-            .unwrap_or(ReasoningLevel::Low);
+            .or_else(|| default_reasoning(&levels));
         let bg_only = settings.effective_background_only();
         let show_cursor = settings.effective_show_cursor();
         let can_edit = !self.busy;
@@ -1473,7 +1476,7 @@ impl ComputerUsePage {
             let thinking_slider = render_thinking_slider(
                 "settings-cu-thinking",
                 &levels,
-                Some(active_effort),
+                active_effort,
                 slider_disabled,
                 &self.thinking_slider,
                 theme,
@@ -1482,14 +1485,17 @@ impl ComputerUsePage {
                 window,
                 cx,
             );
-            let thinking_block = soft_inset_tray()
-                .id("settings-cu-thinking-block")
-                .debug_selector(|| "settings-cu-thinking-block".into())
-                .children(thinking_slider);
+            let thinking_block = thinking_slider.map(|el| {
+                soft_inset_tray()
+                    .id("settings-cu-thinking-block")
+                    .debug_selector(|| "settings-cu-thinking-block".into())
+                    .child(el)
+            });
 
             // ── 3. Independent 3-column vertical icon tiles block (zero dividers)
             let follow_tile = cu_icon_tile(
                 theme,
+                "settings-cu-opt-follow-chat",
                 icons::CHAT_ROUND_LINE,
                 "Follow",
                 follow_selected,
@@ -1507,6 +1513,7 @@ impl ComputerUsePage {
 
             let bg_only_tile = cu_icon_tile(
                 theme,
+                "settings-cu-opt-background-only",
                 icons::WINDOW_FRAME,
                 "Bg only",
                 bg_only,
@@ -1524,6 +1531,7 @@ impl ComputerUsePage {
 
             let cursor_tile = cu_icon_tile(
                 theme,
+                "settings-cu-opt-cursor",
                 icons::TARGET,
                 "Cursor",
                 show_cursor,
@@ -1562,7 +1570,7 @@ impl ComputerUsePage {
                     .flex()
                     .flex_col()
                     .child(top_area)
-                    .child(thinking_block)
+                    .children(thinking_block)
                     .child(options_block),
             );
         }
@@ -2113,6 +2121,8 @@ mod tests {
                                     ReasoningLevel::Minimal,
                                     ReasoningLevel::Low,
                                     ReasoningLevel::Medium,
+                                    ReasoningLevel::High,
+                                    ReasoningLevel::XHigh,
                                 ],
                                 options: Vec::new(),
                             },
@@ -2130,7 +2140,12 @@ mod tests {
                             label: "Gemini 4 Flash".into(),
                             description: None,
                             group_detail: None,
-                            reasoning_levels: Vec::new(),
+                            reasoning_levels: vec![
+                                ReasoningLevel::Low,
+                                ReasoningLevel::Medium,
+                                ReasoningLevel::High,
+                                ReasoningLevel::Max,
+                            ],
                             options: Vec::new(),
                         }],
                         _ => Vec::new(),
@@ -2716,17 +2731,12 @@ mod tests {
         wait_until(&mut visual, |v| {
             v.debug_bounds("settings-cu-model-row-0").is_some()
         });
-        let thinking_block = visual
-            .debug_bounds("settings-cu-thinking-block")
-            .expect("independent Settings CU Thinking block");
-        let options_block = visual
-            .debug_bounds("settings-cu-options-block")
-            .expect("independent Settings CU options tile block");
+        // Follow chat (`default_model: None`) must NOT render an empty Thinking tray.
         assert!(
-            options_block.top() > thinking_block.bottom(),
-            "Settings CU options block must sit strictly below Thinking block without overlap"
+            visual.debug_bounds("settings-cu-thinking-block").is_none(),
+            "Follow chat must hide settings-cu-thinking-block instead of rendering an empty tray"
         );
-        assert!(visual.debug_bounds("settings-cu-thinking-slider").is_some());
+        assert!(visual.debug_bounds("settings-cu-thinking-slider").is_none());
         let tile_follow = visual
             .debug_bounds("settings-cu-opt-follow-chat")
             .expect("Settings Follow tile");
@@ -2763,21 +2773,43 @@ mod tests {
             row0.size.height
         );
 
-        // 1. Pick GPT-6.1 Terra (row 0) -> picker stays open for live Thinking & option tweaks.
+        // 1. Pick GPT-6.1 Terra (row 0, full 5-level ladder Minimal..XHigh) -> defaults to High
+        //    and reveals the independent Thinking block strictly above the 3-col tile block.
         visual.simulate_click(row0.center(), Default::default());
         wait_until(&mut visual, |v| {
             page.read_with(v, |p, _| {
                 !p.busy
                     && matches!(
                         &p.snapshot,
-                        Loadable::Ready(loaded) if loaded.settings.default_model.as_ref().map(|m| m.model.as_str()) == Some("openai-codex/gpt-6.1-terra")
+                        Loadable::Ready(loaded)
+                            if loaded.settings.default_model.as_ref().map(|m| (m.model.as_str(), m.reasoning))
+                                == Some(("openai-codex/gpt-6.1-terra", Some(ReasoningLevel::High)))
                     )
             })
         });
         assert!(visual.debug_bounds("computer-use-default-model-menu").is_some());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+        let thinking_block = visual
+            .debug_bounds("settings-cu-thinking-block")
+            .expect("independent Settings CU Thinking block");
+        let options_block = visual
+            .debug_bounds("settings-cu-options-block")
+            .expect("independent Settings CU options tile block");
+        assert!(
+            options_block.top() > thinking_block.bottom(),
+            "Settings CU options block must sit strictly below Thinking block without overlap"
+        );
+        assert!(visual.debug_bounds("settings-cu-thinking-slider").is_some());
+        assert!(
+            visual.debug_bounds("settings-cu-thinking-high").is_some(),
+            "High tick must be offered without Medium cap"
+        );
+        assert!(
+            visual.debug_bounds("settings-cu-thinking-xhigh").is_some(),
+            "XHigh tick must be offered without Medium cap"
+        );
 
-        // 2. Drag Thinking slider to Medium -> persists reasoning=Medium!
+        // 2. Drag Thinking slider to right edge -> persists reasoning=XHigh (above Medium)!
         let track = visual
             .debug_bounds("settings-cu-thinking-track")
             .expect("Settings Thinking slider track");
@@ -2791,7 +2823,9 @@ mod tests {
                 !p.busy
                     && matches!(
                         &p.snapshot,
-                        Loadable::Ready(loaded) if loaded.settings.default_model.as_ref().and_then(|m| m.reasoning) == Some(ReasoningLevel::Medium)
+                        Loadable::Ready(loaded)
+                            if loaded.settings.default_model.as_ref().and_then(|m| m.reasoning)
+                                == Some(ReasoningLevel::XHigh)
                     )
             })
         });
@@ -2824,7 +2858,8 @@ mod tests {
             })
         });
 
-        // 4. Switch provider via left icon rail to Antigravity, select Gemini 4 Flash -> ZERO hint!
+        // 4. Switch provider via left icon rail to Antigravity, select Gemini 4 Flash (Low..Max)
+        //    -> ZERO hint, defaults to High, and clicking Max tick persists Max!
         let agy_tab = visual
             .debug_bounds("settings-cu-provider-tab-antigravity")
             .expect("antigravity rail icon");
@@ -2841,7 +2876,24 @@ mod tests {
                 !p.busy
                     && matches!(
                         &p.snapshot,
-                        Loadable::Ready(loaded) if loaded.settings.default_model.as_ref().map(|m| m.model.as_str()) == Some("gemini-4-flash")
+                        Loadable::Ready(loaded)
+                            if loaded.settings.default_model.as_ref().map(|m| (m.model.as_str(), m.reasoning))
+                                == Some(("gemini-4-flash", Some(ReasoningLevel::High)))
+                    )
+            })
+        });
+        let max_tick = visual
+            .debug_bounds("settings-cu-thinking-max")
+            .expect("Max tick on Settings CU slider");
+        visual.simulate_click(max_tick.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded)
+                            if loaded.settings.default_model.as_ref().and_then(|m| m.reasoning)
+                                == Some(ReasoningLevel::Max)
                     )
             })
         });
@@ -2860,11 +2912,39 @@ mod tests {
                 Some(ComputerUseModelChoice::new(
                     Some(HarnessId::Antigravity),
                     "gemini-4-flash",
-                    Some(ReasoningLevel::Medium),
+                    Some(ReasoningLevel::Max),
                 )),
                 Some(true),
                 Some(false),
             )
+        );
+
+        // 4b. Pick a ladder-less model (Claude Haiku 5.5) -> persists reasoning=None and hides empty Thinking tray!
+        let claude_tab = visual
+            .debug_bounds("settings-cu-provider-tab-claude-bridge")
+            .expect("claude-bridge rail icon");
+        visual.simulate_click(claude_tab.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("settings-cu-model-row-0").is_some()
+        });
+        let haiku_row = visual
+            .debug_bounds("settings-cu-model-row-0")
+            .expect("Claude Haiku row");
+        visual.simulate_click(haiku_row.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded)
+                            if loaded.settings.default_model.as_ref().map(|m| (m.model.as_str(), m.reasoning))
+                                == Some(("claude-bridge/claude-haiku-5-5", None))
+                    )
+            })
+        });
+        assert!(
+            visual.debug_bounds("settings-cu-thinking-block").is_none(),
+            "ladder-less model must not render an empty Settings CU Thinking tray"
         );
 
         // 5. Click Follow chat -> clears default_model while preserving background_only & show_cursor!
@@ -2884,6 +2964,7 @@ mod tests {
                     )
             })
         });
+        assert!(visual.debug_bounds("settings-cu-thinking-block").is_none());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
     }
 }

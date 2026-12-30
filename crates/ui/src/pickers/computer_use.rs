@@ -321,11 +321,14 @@ impl Pickers {
         tabs
     }
 
-    /// Resolve the catalog `Model` entry matching the effective dedicated CU model.
-    fn cu_selected_model<'a>(&'a self, cx: &'a App) -> Option<&'a Model> {
+    /// Resolve the Thinking levels offered for the currently effective dedicated
+    /// Computer Use model, matching [`Pickers::trait_ladder`] (model levels
+    /// verbatim, falling back to the owning harness descriptor's levels, else
+    /// empty for Follow chat / disabled / ladder-less models).
+    fn cu_reasoning_levels(&self, cx: &App) -> Vec<ReasoningLevel> {
         let cu = self.effective_computer_use(cx);
         if !cu.is_dedicated_model() {
-            return None;
+            return Vec::new();
         }
         for descriptor in &self.cu_listed_descriptors(cx) {
             if let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready())
@@ -333,10 +336,25 @@ impl Pickers {
                     .iter()
                     .find(|m| computer_use_model_matches(&cu, descriptor.id, &m.id))
             {
-                return Some(found);
+                return cu_reasoning_levels_for_model(Some(found), &descriptor.reasoning_levels);
             }
         }
-        None
+        Vec::new()
+    }
+
+    /// Resolve a harness's advertised reasoning levels for dedicated CU picks.
+    fn cu_harness_reasoning_levels(&self, harness: HarnessId, cx: &App) -> Vec<ReasoningLevel> {
+        self.cu_listed_descriptors(cx)
+            .into_iter()
+            .find(|d| d.id == harness)
+            .map(|d| d.reasoning_levels)
+            .or_else(|| {
+                self.harnesses
+                    .ready()
+                    .and_then(|list| list.iter().find(|d| d.id == harness))
+                    .map(|d| d.reasoning_levels.clone())
+            })
+            .unwrap_or_default()
     }
 
     /// Provider id corresponding to the currently effective dedicated CU model.
@@ -630,17 +648,12 @@ impl Pickers {
             .get(&harness)
             .and_then(|slot| slot.ready())
             .and_then(|models| models.iter().find(|m| m.id == model_id));
-        let supported = cu_reasoning_levels_for_model(picked_model);
+        let harness_levels = self.cu_harness_reasoning_levels(harness, cx);
+        let supported = cu_reasoning_levels_for_model(picked_model, &harness_levels);
         let reasoning = current
             .reasoning
             .filter(|level| supported.contains(level))
-            .or_else(|| {
-                supported
-                    .contains(&ReasoningLevel::Low)
-                    .then_some(ReasoningLevel::Low)
-            })
-            .or_else(|| supported.first().copied())
-            .unwrap_or(ReasoningLevel::Low);
+            .or_else(|| default_reasoning(&supported));
         if let Some(label) = picked_model.map(|m| m.label.clone())
             && self.defaults.label_for(&model_id) != Some(label.as_str())
         {
@@ -650,7 +663,7 @@ impl Pickers {
         }
         self.cu_selected_provider = Some(model_provider_id(harness, &model_id));
         self.cu_thinking_slider.reset();
-        let mut next = ChatComputerUseConfig::dedicated(Some(harness), model_id, Some(reasoning));
+        let mut next = ChatComputerUseConfig::dedicated(Some(harness), model_id, reasoning);
         next.background_only = raw.as_ref().and_then(|c| c.background_only);
         next.show_cursor = raw.as_ref().and_then(|c| c.show_cursor);
         self.write_computer_use(Some(next), cx);
@@ -730,7 +743,7 @@ impl Pickers {
         let bg_only = self.effective_computer_use_background_only(cx);
         let show_cursor = self.effective_computer_use_show_cursor(cx);
 
-        let levels = cu_reasoning_levels_for_model(self.cu_selected_model(cx));
+        let levels = self.cu_reasoning_levels(cx);
         let active_effort = effective
             .reasoning
             .filter(|lvl| levels.contains(lvl))
@@ -739,8 +752,7 @@ impl Pickers {
                     .contains(&ReasoningLevel::Low)
                     .then_some(ReasoningLevel::Low)
             })
-            .or_else(|| levels.first().copied())
-            .unwrap_or(ReasoningLevel::Low);
+            .or_else(|| default_reasoning(&levels));
 
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
@@ -865,7 +877,7 @@ impl Pickers {
         let thinking_slider = render_thinking_slider(
             "cu-thinking",
             &levels,
-            Some(active_effort),
+            active_effort,
             slider_disabled,
             &self.cu_thinking_slider,
             &theme,
@@ -874,10 +886,12 @@ impl Pickers {
             window,
             cx,
         );
-        let thinking_block = soft_inset_tray()
-            .id("cu-thinking-block")
-            .debug_selector(|| "cu-thinking-block".into())
-            .children(thinking_slider);
+        let thinking_block = thinking_slider.map(|el| {
+            soft_inset_tray()
+                .id("cu-thinking-block")
+                .debug_selector(|| "cu-thinking-block".into())
+                .child(el)
+        });
 
         // ── 3. Independent CU option icon tiles block (4-col Control Center grid + conditional Stop bar)
         let stop_bar = holds_lock.then(|| {
@@ -891,18 +905,26 @@ impl Pickers {
                 }))
         });
 
-        let default_tile = cu_icon_tile(&theme, icons::RESTART, "Default", using_default, false)
-            .id("cu-opt-default")
-            .debug_selector(|| "cu-opt-default".into())
-            .when(!enabled, |el| el.opacity(0.55))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.pick_computer_use_default(cx);
-            }));
+        let default_tile = cu_icon_tile(
+            &theme,
+            "cu-opt-default",
+            icons::RESTART,
+            "Default",
+            using_default,
+            false,
+        )
+        .id("cu-opt-default")
+        .debug_selector(|| "cu-opt-default".into())
+        .when(!enabled, |el| el.opacity(0.55))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|this, _, _, cx| {
+            cx.stop_propagation();
+            this.pick_computer_use_default(cx);
+        }));
 
         let follow_tile = cu_icon_tile(
             &theme,
+            "cu-opt-follow-chat",
             icons::CHAT_ROUND_LINE,
             "Follow",
             is_follow_chat,
@@ -920,6 +942,7 @@ impl Pickers {
 
         let bg_only_tile = cu_icon_tile(
             &theme,
+            "cu-opt-background-only",
             icons::WINDOW_FRAME,
             "Bg only",
             enabled && bg_only,
@@ -937,6 +960,7 @@ impl Pickers {
 
         let cursor_tile = cu_icon_tile(
             &theme,
+            "cu-opt-cursor",
             icons::TARGET,
             "Cursor",
             enabled && show_cursor,
@@ -979,6 +1003,7 @@ impl Pickers {
         let settings_btn = div()
             .id("cu-opt-settings")
             .debug_selector(|| "cu-opt-settings".into())
+            .group("cu-opt-settings")
             .aria_label("Computer Use settings")
             .flex_none()
             .size(px(26.0))
@@ -996,7 +1021,14 @@ impl Pickers {
                 this.close(cx);
                 cx.emit(PickerEvent::OpenComputerUseSettings);
             }))
-            .child(icons::icon(icons::SETTINGS_MINIMALISTIC).size(px(14.0)));
+            .child(
+                icons::icon(icons::SETTINGS_MINIMALISTIC)
+                    .size(px(14.0))
+                    .text_color(theme.text_muted)
+                    .group_hover("cu-opt-settings", move |s| {
+                        s.text_color(settings_hover_text)
+                    }),
+            );
 
         let toggle_row = div()
             .id("cu-popover-footer-toggle")
@@ -1065,7 +1097,7 @@ impl Pickers {
             .flex()
             .flex_col()
             .child(top_area)
-            .child(thinking_block)
+            .children(thinking_block)
             .child(options_block)
             .child(toggle_row)
             .into_any_element()

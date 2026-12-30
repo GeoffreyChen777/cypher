@@ -1484,10 +1484,23 @@ fn seed_cu_catalog(pickers: &mut Pickers, cx: &App) {
     pickers.harnesses = Loadable::Ready(vec![descriptor(HarnessId::Pi, "Pi")]);
     let mut opus = bare_model("claude-bridge/claude-opus-5-5", "Claude Opus 5.5");
     opus.reasoning_levels = vec![ReasoningLevel::Medium, ReasoningLevel::High];
-    let terra = bare_model("openai-codex/gpt-6.1-terra", "GPT-6.1 Terra");
+    let mut terra = bare_model("openai-codex/gpt-6.1-terra", "GPT-6.1 Terra");
+    terra.reasoning_levels = vec![
+        ReasoningLevel::Minimal,
+        ReasoningLevel::Low,
+        ReasoningLevel::Medium,
+        ReasoningLevel::High,
+        ReasoningLevel::XHigh,
+    ];
     let haiku = bare_model("claude-bridge/claude-haiku-5-5", "Claude Haiku 5.5");
     pickers.store_models(HarnessId::Pi, Loadable::Ready(vec![opus, haiku, terra]));
-    let flash = bare_model("gemini-4-flash", "Gemini 4 Flash");
+    let mut flash = bare_model("gemini-4-flash", "Gemini 4 Flash");
+    flash.reasoning_levels = vec![
+        ReasoningLevel::Low,
+        ReasoningLevel::Medium,
+        ReasoningLevel::High,
+        ReasoningLevel::Max,
+    ];
     let neon = bare_model("gemini-4-neon", "Gemini 4 Neon");
     pickers.store_models(HarnessId::Antigravity, Loadable::Ready(vec![flash, neon]));
 }
@@ -2164,12 +2177,17 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
         assert_eq!(cu.show_cursor, Some(false));
     });
 
-    // 2. Click `Follow chat` -> switches to Follow chat while preserving background_only & show_cursor!
+    // 2. Click `Follow chat` -> switches to Follow chat while preserving background_only & show_cursor,
+    //    and hides cu-thinking-block (never renders an empty gray tray)!
     let follow = visual
         .debug_bounds("cu-opt-follow-chat")
         .expect("Follow chat pill");
     visual.simulate_click(follow.center(), Default::default());
     redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("cu-thinking-block").is_none(),
+        "Follow chat must not render an empty cu-thinking-block tray"
+    );
     state.read_with(&visual, |s, _| {
         let cu = s
             .selected_chat_row()
@@ -2182,8 +2200,8 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
         assert_eq!(cu.show_cursor, Some(false));
     });
 
-    // 3. Pick cross-harness Antigravity model -> exits Follow chat, NO Antigravity hint,
-    //    and draggable Thinking slider commits Medium!
+    // 3. Pick cross-harness Antigravity model (Low..Max) -> exits Follow chat, NO Antigravity hint,
+    //    defaults to High, and draggable Thinking slider commits Max (above Medium)!
     let agy_tab = visual
         .debug_bounds("cu-provider-tab-antigravity")
         .expect("antigravity tab");
@@ -2196,6 +2214,22 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
         visual.debug_bounds("cu-popover-antigravity-hint").is_none(),
         "Antigravity hint must never appear"
     );
+    assert!(
+        visual.debug_bounds("cu-thinking-high").is_some(),
+        "High tick must be offered for Gemini 4 Flash"
+    );
+    assert!(
+        visual.debug_bounds("cu-thinking-max").is_some(),
+        "Max tick must be offered without Medium cap"
+    );
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("session override");
+        assert_eq!(cu.reasoning, Some(ReasoningLevel::High));
+    });
     let track = visual
         .debug_bounds("cu-thinking-track")
         .expect("CU Thinking slider track");
@@ -2213,9 +2247,56 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
             .expect("session override");
         assert_eq!(cu.harness, Some(HarnessId::Antigravity));
         assert_eq!(cu.model.as_deref(), Some("gemini-4-flash"));
-        assert_eq!(cu.reasoning, Some(ReasoningLevel::Medium));
+        assert_eq!(cu.reasoning, Some(ReasoningLevel::Max));
         assert_eq!(cu.background_only, Some(true));
         assert_eq!(cu.show_cursor, Some(false));
+    });
+
+    // 3b. Pick ladder-less model (Claude Haiku 5.5) -> persists reasoning=None and hides cu-thinking-block!
+    let claude_tab = visual
+        .debug_bounds("cu-provider-tab-claude-bridge")
+        .expect("claude-bridge tab");
+    visual.simulate_click(claude_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let haiku_row = visual.debug_bounds("cu-model-row-1").expect("haiku row");
+    visual.simulate_click(haiku_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("cu-thinking-block").is_none(),
+        "ladder-less model must hide cu-thinking-block instead of rendering an empty tray"
+    );
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("haiku override");
+        assert_eq!(cu.model.as_deref(), Some("claude-bridge/claude-haiku-5-5"));
+        assert_eq!(cu.reasoning, None);
+    });
+
+    // 3c. Pick GPT-6.1 Terra (Minimal..XHigh) -> click XHigh tick -> persists XHigh!
+    let codex_tab = visual
+        .debug_bounds("cu-provider-tab-openai-codex")
+        .expect("openai-codex tab");
+    visual.simulate_click(codex_tab.center(), Default::default());
+    redraw_visual(&mut visual);
+    let terra_row = visual.debug_bounds("cu-model-row-0").expect("terra row");
+    visual.simulate_click(terra_row.center(), Default::default());
+    redraw_visual(&mut visual);
+    let xhigh_tick = visual
+        .debug_bounds("cu-thinking-xhigh")
+        .expect("XHigh tick for GPT-6.1 Terra");
+    visual.simulate_click(xhigh_tick.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("terra override");
+        assert_eq!(cu.model.as_deref(), Some("openai-codex/gpt-6.1-terra"));
+        assert_eq!(cu.reasoning, Some(ReasoningLevel::XHigh));
     });
 
     // 4. Active lock on this chat surfaces the full-width soft red `Stop` bar above the 4 tiles;

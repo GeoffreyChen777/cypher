@@ -694,13 +694,6 @@ pub fn group_detail<'a>(rows: impl IntoIterator<Item = &'a Model>) -> Option<&'a
 // Pure: Computer Use picker helpers
 // ---------------------------------------------------------------------------
 
-/// Compact reasoning effort choices offered for a dedicated Computer Use model.
-pub const COMPUTER_USE_REASONING_LEVELS: [ReasoningLevel; 3] = [
-    ReasoningLevel::Minimal,
-    ReasoningLevel::Low,
-    ReasoningLevel::Medium,
-];
-
 /// Canonicalize a `ChatComputerUseConfig` before persisting: trims a dedicated
 /// model id and strips `harness`/`reasoning` whenever disabled or following
 /// the chat model. Preserves explicit Follow chat (`enabled: true, model: None`)
