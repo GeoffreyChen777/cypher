@@ -234,6 +234,8 @@ pub struct SystemSink {
     pub busy_polls_before_idle: usize,
     pub hide_notice: bool,
     pub activate_fails: bool,
+    /// Simulate user mouse/keyboard activity arriving during activation (triggers `UserActive`).
+    pub activate_bumps_activity: bool,
     /// Simulate the target window shifting position when activated (triggers `Reobserve`).
     pub activate_geometry_changes: bool,
     pub activity: u64,
@@ -293,6 +295,9 @@ impl Driver for MockDesktopBackend {
             let (fails, geom_changed, activity_ok) = {
                 let mut s = self.sink.lock().unwrap();
                 s.activations += 1;
+                if s.activate_bumps_activity {
+                    s.activity = s.activity.saturating_add(1);
+                }
                 (
                     s.activate_fails,
                     s.activate_geometry_changes,
@@ -955,7 +960,13 @@ impl DesktopBackend for MockDesktopBackend {
         for w in &guard.windows {
             if w.is_on_screen && w.layer >= 0 && w.bounds.contains_point(point) {
                 candidates.push(w.clone());
-                if w.layer == 0 {
+                if w.layer == 0
+                    || ((0..=10).contains(&w.layer)
+                        && !crate::policy::is_transparent_system_overlay(
+                            w.bundle_id.as_deref(),
+                            &w.app_name,
+                        ))
+                {
                     break;
                 }
             }

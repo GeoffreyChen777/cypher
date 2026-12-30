@@ -991,68 +991,127 @@ impl DesktopController {
                 ));
             }
 
-            if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
-                record_stop_code(super::super::runner::refusal_code(&err.to_string()));
-                return Err(err);
-            }
-            let host = match self.require_window(guard, root_id).await {
-                Ok(host) => host,
-                Err(_) => {
+            const MAX_CONTINUE_SETTLE_RETRIES: usize = 3;
+            const CONTINUE_SETTLE_DELAY: Duration = Duration::from_millis(250);
+
+            let mut settle_attempt = 0usize;
+            let selected = loop {
+                if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
+                    record_stop_code(super::super::runner::refusal_code(&err.to_string()));
+                    return Err(err);
+                }
+                let can_retry = settle_attempt < MAX_CONTINUE_SETTLE_RETRIES
+                    && !guard.is_cancelled()
+                    && Instant::now() < until;
+
+                let host = match self.require_window(guard, root_id).await {
+                    Ok(host) => host,
+                    Err(_) => {
+                        if can_retry {
+                            let sleep_for = CONTINUE_SETTLE_DELAY
+                                .min(until.saturating_duration_since(Instant::now()));
+                            tokio::select! {
+                                biased;
+                                _ = guard.async_cancel_token().cancelled() => {}
+                                _ = finished.cancelled() => {}
+                                _ = tokio::time::sleep(sleep_for) => {}
+                            }
+                            settle_attempt += 1;
+                            continue;
+                        }
+                        record_stop_code("decision.target-changed");
+                        return Err(handoff_error(
+                            "decision.target-changed",
+                            "Target window is no longer available after permission prompt.",
+                        ));
+                    }
+                };
+                if ApprovalKey::window(&host) != ApprovalKey::window(&current_blocked) {
                     record_stop_code("decision.target-changed");
                     return Err(handoff_error(
                         "decision.target-changed",
-                        "Target window is no longer available after permission prompt.",
+                        "Target application identity changed after permission prompt.",
                     ));
                 }
-            };
-            if ApprovalKey::window(&host) != ApprovalKey::window(&current_blocked) {
-                record_stop_code("decision.target-changed");
-                return Err(handoff_error(
-                    "decision.target-changed",
-                    "Target application identity changed after permission prompt.",
-                ));
-            }
-            let selected = match self.probe_surface(guard, &host).await {
-                Ok(selected) => selected,
-                Err(_) => {
+                let selected = match self.probe_surface(guard, &host).await {
+                    Ok(selected) => selected,
+                    Err(_) => {
+                        if can_retry {
+                            let sleep_for = CONTINUE_SETTLE_DELAY
+                                .min(until.saturating_duration_since(Instant::now()));
+                            tokio::select! {
+                                biased;
+                                _ = guard.async_cancel_token().cancelled() => {}
+                                _ = finished.cancelled() => {}
+                                _ = tokio::time::sleep(sleep_for) => {}
+                            }
+                            settle_attempt += 1;
+                            continue;
+                        }
+                        record_stop_code("decision.target-changed");
+                        return Err(handoff_error(
+                            "decision.target-changed",
+                            "Target window surface is no longer available after permission prompt.",
+                        ));
+                    }
+                };
+                let Some(now) = selected.surface.as_ref() else {
+                    if can_retry {
+                        let sleep_for = CONTINUE_SETTLE_DELAY
+                            .min(until.saturating_duration_since(Instant::now()));
+                        tokio::select! {
+                            biased;
+                            _ = guard.async_cancel_token().cancelled() => {}
+                            _ = finished.cancelled() => {}
+                            _ = tokio::time::sleep(sleep_for) => {}
+                        }
+                        settle_attempt += 1;
+                        continue;
+                    }
                     record_stop_code("decision.target-changed");
                     return Err(handoff_error(
                         "decision.target-changed",
-                        "Target window surface is no longer available after permission prompt.",
+                        "Target window surface changed after permission prompt.",
+                    ));
+                };
+                if now.root_id != root_id || now.root_stamp != root_stamp {
+                    record_stop_code("decision.target-changed");
+                    return Err(handoff_error(
+                        "decision.target-changed",
+                        "Target window identity changed after permission prompt.",
                     ));
                 }
+                if let Some(next_decision) = now.decision {
+                    // Prompt is STILL present — keep waiting gently (never hard-terminate after 2 clicks!).
+                    current_decision = next_decision;
+                    current_blocked = selected;
+                    still_open = true;
+                    continue 'handoff;
+                }
+                if now.window_id != root_id
+                    || now.kind != SurfaceKind::Window
+                    || (now.focused_id != 0 && now.focused_id != root_id)
+                {
+                    if can_retry {
+                        let sleep_for = CONTINUE_SETTLE_DELAY
+                            .min(until.saturating_duration_since(Instant::now()));
+                        tokio::select! {
+                            biased;
+                            _ = guard.async_cancel_token().cancelled() => {}
+                            _ = finished.cancelled() => {}
+                            _ = tokio::time::sleep(sleep_for) => {}
+                        }
+                        settle_attempt += 1;
+                        continue;
+                    }
+                    record_stop_code("decision.focus-changed");
+                    return Err(handoff_error(
+                        "decision.focus-changed",
+                        "A different window took focus while paused on the permission prompt.",
+                    ));
+                }
+                break selected;
             };
-            let Some(now) = selected.surface.as_ref() else {
-                record_stop_code("decision.target-changed");
-                return Err(handoff_error(
-                    "decision.target-changed",
-                    "Target window surface changed after permission prompt.",
-                ));
-            };
-            if now.root_id != root_id || now.root_stamp != root_stamp {
-                record_stop_code("decision.target-changed");
-                return Err(handoff_error(
-                    "decision.target-changed",
-                    "Target window identity changed after permission prompt.",
-                ));
-            }
-            if let Some(next_decision) = now.decision {
-                // Prompt is STILL present — keep waiting gently (never hard-terminate after 2 clicks!).
-                current_decision = next_decision;
-                current_blocked = selected;
-                still_open = true;
-                continue;
-            }
-            if now.window_id != root_id
-                || now.kind != SurfaceKind::Window
-                || (now.focused_id != 0 && now.focused_id != root_id)
-            {
-                record_stop_code("decision.focus-changed");
-                return Err(handoff_error(
-                    "decision.focus-changed",
-                    "A different window took focus while paused on the permission prompt.",
-                ));
-            }
             let reply = match self
                 .fresh_observation(guard, &selected, "resumed_reobserve", dispatch)
                 .await

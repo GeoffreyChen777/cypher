@@ -141,6 +141,49 @@ static BOOL session_ready(void) {
 }
 
 // Lightweight shallow surface check for system input (no 400-child AX cap).
+// Consecutive SysKeyDown events on the same verified (pid, wid, surface stamp) within
+// 150ms reuse the surface verification while still enforcing window_matches, verified_front,
+// !system_decision_active(), and safe_system_keyboard() on every keystroke.
+static os_unfair_lock g_sys_surface_cache_lock = OS_UNFAIR_LOCK_INIT;
+static pid_t g_sys_surface_cache_pid = 0;
+static CGWindowID g_sys_surface_cache_wid = 0;
+static uint64_t g_sys_surface_cache_stamp = 0;
+static uint64_t g_sys_surface_cache_time_ns = 0;
+static const uint64_t kSysKeyDownSurfaceCacheNs = 150000000ULL;
+
+static void clear_verified_keydown_surface_cache(void) {
+    os_unfair_lock_lock(&g_sys_surface_cache_lock);
+    g_sys_surface_cache_pid = 0;
+    g_sys_surface_cache_wid = 0;
+    g_sys_surface_cache_stamp = 0;
+    g_sys_surface_cache_time_ns = 0;
+    os_unfair_lock_unlock(&g_sys_surface_cache_lock);
+}
+
+static void record_verified_keydown_surface_cache(pid_t pid, CGWindowID wid, uint64_t stamp) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_sys_surface_cache_lock);
+    g_sys_surface_cache_pid = pid;
+    g_sys_surface_cache_wid = wid;
+    g_sys_surface_cache_stamp = stamp;
+    g_sys_surface_cache_time_ns = now;
+    os_unfair_lock_unlock(&g_sys_surface_cache_lock);
+}
+
+static BOOL verified_keydown_surface_cache_valid(pid_t pid, CGWindowID wid, uint64_t stamp) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    os_unfair_lock_lock(&g_sys_surface_cache_lock);
+    BOOL hit = (pid > 0 && wid != 0 &&
+                g_sys_surface_cache_pid == pid &&
+                g_sys_surface_cache_wid == wid &&
+                g_sys_surface_cache_stamp == stamp &&
+                g_sys_surface_cache_time_ns > 0 &&
+                now >= g_sys_surface_cache_time_ns &&
+                (now - g_sys_surface_cache_time_ns) < kSysKeyDownSurfaceCacheNs);
+    os_unfair_lock_unlock(&g_sys_surface_cache_lock);
+    return hit;
+}
+
 static BOOL verified_input_window(void) {
     NSDictionary *surface = resolve_surface(op.target.pid, op.target.window_id);
     return surface_matches(surface);
@@ -180,7 +223,9 @@ static CGWindowID live_key(pid_t pid) {
 // physical user input still interrupts immediately via `g_input_time` / `g_input_activity`.
 static _Atomic uint64_t g_last_synthetic_hid_time = 0;
 
-void cypher_dc_clear_receiver(void) {}
+void cypher_dc_clear_receiver(void) {
+    clear_verified_keydown_surface_cache();
+}
 
 bool cypher_dc_system_environment(SystemEnvironment *out) {
     @autoreleasepool {
@@ -206,12 +251,19 @@ bool cypher_dc_system_environment(SystemEnvironment *out) {
 // compiled with -DCYPHER_DC_NO_SYSTEM_INPUT can still exercise the real planner.
 
 static BOOL notice_visible(void) {
-    return atomic_load(&g_system_notice_visible) &&
-        atomic_load(&g_hud_current_mode) == CYPHER_DC_HUD_MODE_SYSTEM_INPUT;
+    // Allow an already-visible HUD pill to survive ordinary background text refreshes
+    // without falsely killing an in-flight Tier 3 dispatch, while still failing closed
+    // whenever the HUD is hidden or switched to WAITING (permission/approval pause).
+    return atomic_load(&g_system_notice_visible) ||
+        (atomic_load(&g_hud_panel_visible) &&
+         atomic_load(&g_hud_current_mode) != CYPHER_DC_HUD_MODE_WAITING);
 }
 
 bool cypher_dc_system_warn(void) {
     @autoreleasepool {
+        // Every new Tier 3 action starts with a fresh keydown surface cache so the first
+        // keystroke always runs a full verified_input_window() surface resolution.
+        clear_verified_keydown_surface_cache();
         NSString *appName = hud_current_target_app();
         if (appName.length == 0 && op.target.pid > 0) {
             NSRunningApplication *app =
@@ -220,7 +272,9 @@ bool cypher_dc_system_warn(void) {
                 appName = app.localizedName;
             }
         }
-        if (notice_visible() && hud_system_app_matches(appName)) {
+        if (atomic_load(&g_system_notice_visible) &&
+            atomic_load(&g_hud_current_mode) == CYPHER_DC_HUD_MODE_SYSTEM_INPUT &&
+            hud_system_app_matches(appName)) {
             return true;
         }
         NSString *actionText = hud_format_system_input_action(appName);
@@ -383,7 +437,8 @@ int32_t cypher_dc_system_activate(SystemEnvironment env, SystemCheck check, cons
             return SysActivateFailed;
         }
 
-        CFTimeInterval end = CACurrentMediaTime() + 0.6;
+        clear_verified_keydown_surface_cache();
+        CFTimeInterval end = CACurrentMediaTime() + 1.5;
         BOOL raisedOnce = NO;
         int32_t result = SysActivateFailed;
         do {
@@ -562,16 +617,36 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
                 return false;
             }
             if (!isReleaseEvent) {
-                if (!verified_input_window()) {
-                    return false;
-                }
                 if (e.kind >= SysKeyDown) {
                     if (e.kind == SysKeyDown && e.code != 0 &&
                         CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, e.code)) {
                         return false;
                     }
-                    if (!safe_system_keyboard(blocked, exclude)) return false;
+                    BOOL useCachedSurface = (e.kind == SysKeyDown) &&
+                        verified_keydown_surface_cache_valid(pid, wid, op.target.surface);
+                    if (useCachedSurface) {
+                        if (system_decision_active()) {
+                            clear_verified_keydown_surface_cache();
+                            return false;
+                        }
+                    } else {
+                        if (!verified_input_window()) {
+                            clear_verified_keydown_surface_cache();
+                            return false;
+                        }
+                        if (e.kind == SysKeyDown) {
+                            record_verified_keydown_surface_cache(pid, wid, op.target.surface);
+                        }
+                    }
+                    if (!safe_system_keyboard(blocked, exclude)) {
+                        clear_verified_keydown_surface_cache();
+                        return false;
+                    }
                 } else {
+                    clear_verified_keydown_surface_cache();
+                    if (!verified_input_window()) {
+                        return false;
+                    }
                     if (!safe_point(CGPointMake(e.x, e.y), display, scale, exclude, blocked)) return false;
                 }
             }

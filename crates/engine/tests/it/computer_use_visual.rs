@@ -352,18 +352,30 @@ async fn stale_mapping_physical_intervention_and_no_replay() {
     }
     assert_eq!(m.sink.lock().unwrap().warnings, 0);
     // Mid-drag user intervention releases mouse cleanly (cleanup up) and sets yielded=true
-    // so blind follow-up actions are blocked until re-observed / new turn.
+    // plus awaiting_observation so blind follow-up actions are blocked until re-observed,
+    // while fresh observation heals the lock instead of permanently poisoning the session.
     m.sink.lock().unwrap().intervene_after = Some(3);
     let err = act(&d, drag(g, 240)).await.unwrap_err();
     assert!(err.contains("interrupted"), "{err}");
-    let g = shot(&d).await;
-    assert!(act(&d, click(g)).await.is_err());
-    let sink = m.sink.lock().unwrap();
-    assert_eq!(sink.events.len(), 4);
-    assert_eq!(sink.events[3].kind, "up");
-    assert!(sink.events[3].cleanup);
-    assert_eq!(sink.events[3].point, sink.events[2].point);
-    assert!(sink.events[3].point.x < 250.);
+    // (a) Unobserved follow-up desktop_act MUST still be blocked with [system.yielded]
+    //     and send zero additional events.
+    let yielded_err = act(&d, click(g)).await.unwrap_err();
+    assert!(yielded_err.contains("[system.yielded]"), "{yielded_err}");
+    {
+        let sink = m.sink.lock().unwrap();
+        assert_eq!(sink.events.len(), 4);
+        assert_eq!(sink.events[3].kind, "up");
+        assert!(sink.events[3].cleanup);
+        assert_eq!(sink.events[3].point, sink.events[2].point);
+        assert!(sink.events[3].point.x < 250.);
+    }
+    // (b) Re-observing the window clears yielded and allows subsequent desktop_act cleanly.
+    m.sink.lock().unwrap().intervene_after = None;
+    let g2 = shot(&d).await;
+    let recovered = act(&d, click(g2))
+        .await
+        .expect("fresh observation after [system.interrupted] must clear yielded");
+    assert_eq!(recovered["deliveryRoute"], "system_input");
 }
 
 #[tokio::test]
@@ -611,8 +623,8 @@ async fn intervening_during_notice_or_after_dispatch_cannot_reacquire() {
         assert_eq!(ok["status"], "dispatched_unverified");
         assert_eq!(m.sink.lock().unwrap().events.len(), 2);
     }
-    // 2. Mid-dispatch interruption (`SystemResult::Interrupted`) yields the lock and prevents
-    //    blind follow-up actions without re-acquiring.
+    // 2. Mid-dispatch interruption (`SystemResult::Interrupted`) yields the lock and blocks
+    //    blind follow-up actions until re-observed; fresh observation heals the lock.
     {
         let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
         let g = shot(&d).await;
@@ -620,10 +632,16 @@ async fn intervening_during_notice_or_after_dispatch_cannot_reacquire() {
         assert!(act(&d, drag(g, 240)).await.is_err());
         let count = m.sink.lock().unwrap().events.len();
         assert_eq!(count, 2);
-        let g2 = shot(&d).await;
-        assert!(act(&d, click(g2)).await.is_err());
+        // Without re-observing, follow-up desktop_act MUST fail with [system.yielded].
+        let yielded_err = act(&d, click(g)).await.unwrap_err();
+        assert!(yielded_err.contains("[system.yielded]"), "{yielded_err}");
         assert_eq!(m.sink.lock().unwrap().events.len(), count);
         assert_eq!(m.sink.lock().unwrap().activations, 0);
+        // Re-observing clears yielded and allows a fresh action cleanly.
+        m.sink.lock().unwrap().intervene_after = None;
+        let g2 = shot(&d).await;
+        let ok = act(&d, click(g2)).await.expect("fresh shot must heal yielded lock");
+        assert_eq!(ok["deliveryRoute"], "system_input");
     }
 }
 

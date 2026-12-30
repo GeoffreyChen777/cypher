@@ -226,8 +226,8 @@ impl<D: Driver> Sequence<'_, D> {
             return false;
         };
         !r.cancel.is_cancelled()
-            && self.started.elapsed() < Duration::from_secs(10)
-            && r.frame.observed.elapsed() < Duration::from_secs(60)
+            && self.started.elapsed() < Duration::from_secs(15)
+            && r.frame.observed.elapsed() < Duration::from_secs(120)
             && (r.authorized)()
             && self.driver.dispatch_env_matches(r.window, expected)
     }
@@ -340,7 +340,7 @@ impl<D: Driver> Sequence<'_, D> {
                     window_id: win.window_id,
                 })
             || r.frame.request.include_cursor
-            || r.frame.observed.elapsed() >= Duration::from_secs(60)
+            || r.frame.observed.elapsed() >= Duration::from_secs(120)
             || !(r.authorized)()
         {
             return Err(refused());
@@ -426,7 +426,12 @@ impl<D: Driver> Sequence<'_, D> {
                     if r.cancel.is_cancelled() {
                         return Err(self.aborted_err("cancelled during activation"));
                     }
-                    if !self.driver.quiet() {
+                    if !self.driver.quiet()
+                        || self
+                            .driver
+                            .system_environment(win)
+                            .is_some_and(|now| now.activity != live_env.activity)
+                    {
                         return Ok(SystemResult::UserActive);
                     }
                     return Err(refused());
@@ -768,5 +773,102 @@ pub(crate) fn execute<D: Driver>(
             Ok(SystemResult::UserActive)
         }
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mock::MockDesktopBackend;
+    use crate::screenshot::{ImageFormat, ScreenshotCoordinateSpace};
+
+    #[test]
+    fn activate_failed_with_user_activity_change_returns_user_active_and_accepts_90s_frame() {
+        let win = WindowInfo {
+            window_id: 501,
+            pid: 42,
+            app_name: "Weather".into(),
+            bundle_id: Some("com.apple.weather".into()),
+            title: "London".into(),
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: false,
+            layer: 3,
+            surface: None,
+        };
+        let other = WindowInfo {
+            window_id: 502,
+            pid: 100,
+            app_name: "Finder".into(),
+            bundle_id: Some("com.apple.finder".into()),
+            title: "Finder".into(),
+            bounds: Rect::new(0.0, 0.0, 800.0, 600.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: true,
+            layer: 0,
+            surface: None,
+        };
+        let mock = MockDesktopBackend::default().with_windows(vec![other, win.clone()]);
+        {
+            let mut sink = mock.sink.lock().unwrap();
+            sink.visual = true;
+            sink.activity = 5;
+            sink.activate_fails = true;
+            sink.activate_bumps_activity = true;
+        }
+        let policy = AccessPolicy::with_exclude_pid(9_999);
+        let cancel = CancellationToken::new();
+        let env = mock
+            .system_environment(&win)
+            .expect("mock system environment");
+        let frame = VisualFrame {
+            generation: 1,
+            // 90s old frame is valid under the 120s window (would have failed under 60s).
+            observed: Instant::now() - Duration::from_secs(90),
+            environment: env,
+            request: ScreenshotRequest {
+                target: ScreenshotTarget::Window { window_id: 501 },
+                region: None,
+                max_dimension: 1536,
+                format: ImageFormat::Jpeg { quality: 0.8 },
+                include_cursor: false,
+                include_child_windows: true,
+            },
+            image: ScreenshotOutput {
+                bytes: vec![1, 2, 3],
+                format: ImageFormat::Jpeg { quality: 0.8 },
+                coordinate_space: ScreenshotCoordinateSpace::compute(
+                    win.bounds,
+                    win.backing_scale,
+                    1536,
+                )
+                .unwrap(),
+                display_id: 1,
+                window_id: Some(501),
+                excluded_window_count: 0,
+            },
+        };
+        let action = DesktopAction::Click {
+            x: 100.0,
+            y: 100.0,
+            button: MouseButton::Left,
+            clicks: 1,
+        };
+        let auth = || true;
+        let input = SystemInput {
+            window: &win,
+            action: &action,
+            policy: &policy,
+            cancel: &cancel,
+            frame: &frame,
+            authorized: &auth,
+        };
+        let res = execute(&mock, &input)
+            .expect("user activity during activate must be recoverable");
+        assert_eq!(res, SystemResult::UserActive);
     }
 }

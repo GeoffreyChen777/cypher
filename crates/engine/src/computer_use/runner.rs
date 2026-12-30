@@ -186,17 +186,6 @@ struct Refusal {
 const REPEATED_REFUSAL_LIMIT: u8 = 3;
 const MAX_REFUSAL_DETAIL_CHARS: usize = 200;
 
-fn is_transient_refusal_code(code: &str) -> bool {
-    matches!(
-        code,
-        "surface.unverified"
-            | "window.unbound"
-            | "pointer.obscured"
-            | "ax.invalid-ref"
-            | "system.interrupted"
-    )
-}
-
 /// Produce a strictly privacy-safe diagnostic summary (<= 200 chars) containing only
 /// the error code and a canonical system reason — never echoing user input, typed text,
 /// clipboard content, passwords, window titles, URLs, or model arguments.
@@ -447,7 +436,10 @@ impl SubRunTracker {
                 if action
                     || self.refusal.is_some_and(|last| {
                         !last.action
-                            || (has_bound_observation && is_transient_refusal_code(last.code))
+                            || (has_bound_observation
+                                && last.code != "access.denied"
+                                && !last.code.starts_with("decision.")
+                                && last.count < REPEATED_REFUSAL_LIMIT)
                     })
                 {
                     self.refusal = None;
@@ -1819,5 +1811,66 @@ mod tests {
         ));
         tracker.record_result(false, target, &resumed);
         assert!(tracker.needs_progress);
+    }
+
+    #[test]
+    fn non_terminal_refusal_cleared_by_bound_observation_while_security_and_repeated_persist() {
+        let mut tracker = SubRunTracker::new(
+            25,
+            None,
+            None,
+            cypher_desktop_control::CancellationToken::new(),
+        );
+        let target = Some((42, 9378));
+        let bound_obs = Ok(DesktopToolReply::ok(
+            serde_json::json!({"windowId": 9378, "outline": "Weather: 7C Drizzle"}).to_string(),
+        ));
+
+        // Non-terminal single action failure (e.g. generic action.failed / system.not-sent)
+        // followed by valid bound observation clears refusal so the real answer is not swallowed.
+        let action_err: Result<DesktopToolReply, DesktopToolError> = Err(
+            DesktopToolError::ToolFailed("[system.not-sent] No input sent. Target busy.".into()),
+        );
+        tracker.record_result(true, target, &action_err);
+        assert_eq!(tracker.refusal.unwrap().count, 1);
+        tracker.record_result(false, target, &bound_obs);
+        assert!(tracker.refusal.is_none());
+        assert!(tracker.last_refusal_detail.is_none());
+
+        // Security / permission denials (`access.denied`, `decision.*`) are NOT cleared by observation.
+        let denied: Result<DesktopToolReply, DesktopToolError> = Err(DesktopToolError::ToolFailed(
+            "App is on the Computer Use blocklist".into(),
+        ));
+        tracker.record_result(true, target, &denied);
+        assert_eq!(tracker.refusal.unwrap().code, "access.denied");
+        tracker.record_result(false, target, &bound_obs);
+        assert_eq!(tracker.refusal.unwrap().code, "access.denied");
+
+        let mut dec_tracker = SubRunTracker::new(
+            25,
+            None,
+            None,
+            cypher_desktop_control::CancellationToken::new(),
+        );
+        let decision_err: Result<DesktopToolReply, DesktopToolError> = Err(
+            DesktopToolError::ToolFailed("[decision.stopped] Stopped by user.".into()),
+        );
+        dec_tracker.record_result(true, target, &decision_err);
+        assert_eq!(dec_tracker.refusal.unwrap().code, "decision.stopped");
+        dec_tracker.record_result(false, target, &bound_obs);
+        assert_eq!(dec_tracker.refusal.unwrap().code, "decision.stopped");
+
+        // Isolated browser mode preserves refusal on re-observation.
+        let mut browser_tracker = SubRunTracker::new(
+            25,
+            None,
+            None,
+            cypher_desktop_control::CancellationToken::new(),
+        );
+        browser_tracker.browser_url = Some("https://example.com".into());
+        browser_tracker.record_result(true, target, &action_err);
+        assert!(browser_tracker.refusal.is_some());
+        browser_tracker.record_result(false, target, &bound_obs);
+        assert!(browser_tracker.refusal.is_some());
     }
 }

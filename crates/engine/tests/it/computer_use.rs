@@ -309,14 +309,24 @@ async fn semantic_press_requires_exact_generation_single_intent_and_no_replay() 
             .contains("[ax_press only]")
     );
     let reply = desktop
-        .execute_tool("safe", "desktop_act", press.clone(), None)
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "actions": [button, {"type": "wait", "ms": 1}],
+                "expectedGeneration": generation,
+                "screenshotAfter": false
+            }),
+            None,
+        )
         .await
-        .unwrap();
+        .expect("press_only embedded button with matching generation and trailing wait must pass");
     let result: Value = serde_json::from_str(&reply.text).unwrap();
     assert_eq!(result["deliveryRoute"], "background_ax");
     assert_eq!(result["effectVerified"], false);
     assert_eq!(result["status"], "dispatched_unverified");
     assert_eq!(result["completed"][0]["requiresObservation"], true);
+    let _ = press;
     // An unrelated observation cannot unlock a retry, even by another route.
     desktop
         .execute_tool(
@@ -9254,7 +9264,8 @@ async fn v3_short_action_batches_across_tier2_and_tier3_without_generation_barri
         "all Tier 3 batch events dispatched"
     );
 
-    // AX ref actions STILL strictly require matching expectedGeneration.
+    // Ordinary AX ref actions auto-validate against the latest active generation when
+    // expectedGeneration is omitted, while an explicitly wrong expectedGeneration still fails!
     let ins = desktop
         .execute_tool(
             "cu-v3-batch",
@@ -9272,19 +9283,40 @@ async fn v3_short_action_batches_across_tier2_and_tier3_without_generation_barri
             .execute_tool(
                 "cu-v3-batch",
                 "desktop_act",
-                json!({ "action": { "type": "ax_press", "refId": "e1" } }),
+                json!({
+                    "expectedGeneration": ax_gen + 1,
+                    "action": { "type": "ax_press", "refId": "e1" },
+                    "settleMs": 0
+                }),
                 None,
             )
             .await
             .is_err(),
-        "AX ref action without expectedGeneration must fail"
+        "AX ref action with wrong expectedGeneration must fail"
     );
+    let ax_omitted_ok = desktop
+        .execute_tool(
+            "cu-v3-batch",
+            "desktop_act",
+            json!({
+                "action": { "type": "ax_press", "refId": "e1" },
+                "screenshotAfter": true,
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .expect("ordinary AX ref omitting expectedGeneration must auto-validate against latest generation");
+    assert!(!ax_omitted_ok.is_error, "{ax_omitted_ok:?}");
+    let ax_gen2 = serde_json::from_str::<Value>(&ax_omitted_ok.text).unwrap()["generation"]
+        .as_u64()
+        .expect("post-action AX refresh should return fresh generation");
     let ax_ok = desktop
         .execute_tool(
             "cu-v3-batch",
             "desktop_act",
             json!({
-                "expectedGeneration": ax_gen,
+                "expectedGeneration": ax_gen2,
                 "action": { "type": "ax_press", "refId": "e1" },
                 "settleMs": 0
             }),
@@ -11600,4 +11632,166 @@ async fn background_only_and_show_cursor_session_and_host_options_take_effect_li
 
     approver.abort();
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_app_adopts_process_started_during_approval_and_rejects_pid_change() {
+    use cypher_desktop_control::{MockInstalledApp, ResolvedAppInfo};
+
+    let mock = build_mock_backend();
+    mock.register_installed_app(MockInstalledApp {
+        app_name: "Weather".into(),
+        bundle_id: Some("com.apple.weather".into()),
+        bundle_path: Some("/System/Applications/Weather.app".into()),
+        launch_pid: 7777,
+        launch_window: None,
+        window_appear_delay_polls: 0,
+    });
+    let (_dir, desktop) = isolated_controller(mock.clone());
+
+    // Case 1: Weather is NOT running when open_app resolves it, then launches during the
+    // user approval wait with the same bundle_id and bundle_path -> smoothly adopted!
+    let m1 = mock.clone();
+    desktop.set_approval_bridge(Some(Arc::new(move |_chat, qs| {
+        let q = &qs[0];
+        let mut wins = m1.list_windows(&AccessPolicy::default()).unwrap();
+        wins.push(WindowInfo {
+            window_id: 7701,
+            pid: 7777,
+            app_name: "Weather".into(),
+            bundle_id: Some("com.apple.weather".into()),
+            title: "London".into(),
+            bounds: Rect::new(100.0, 100.0, 900.0, 700.0),
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: true,
+            layer: 0,
+            surface: None,
+        });
+        m1.set_windows(wins);
+        m1.set_app_identity_for_pid(
+            7777,
+            ResolvedAppInfo {
+                app_name: "Weather".into(),
+                bundle_id: Some("com.apple.weather".into()),
+                bundle_path: Some("/System/Applications/Weather.app".into()),
+                pid: Some(7777),
+                is_running: true,
+            },
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![cypher_proto::CU_SYSTEM_ACK.to_string()],
+        }]);
+        Ok(rx)
+    })));
+    let opened = desktop
+        .execute_tool(
+            "adopt-ok",
+            "desktop_windows",
+            json!({
+                "action": "open_app",
+                "bundleId": "com.apple.weather",
+                "activate": false,
+                "observe": false
+            }),
+            None,
+        )
+        .await
+        .expect("process started during cold-launch approval with same bundle must be adopted");
+    assert!(!opened.is_error, "{opened:?}");
+    let body: Value = serde_json::from_str(&opened.text).unwrap();
+    assert_eq!(body["pid"], 7777);
+
+    // Case 2: Weather IS already running (PID 7777), and during approval in a separate session
+    // its PID swaps to 8888 -> MUST still be strictly rejected!
+    let m2 = mock.clone();
+    desktop.set_approval_bridge(Some(Arc::new(move |_chat, qs| {
+        let q = &qs[0];
+        let mut wins = m2.list_windows(&AccessPolicy::default()).unwrap();
+        for w in &mut wins {
+            if w.pid == 7777 {
+                w.pid = 8888;
+            }
+        }
+        m2.set_windows(wins);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(vec![UserInputAnswer {
+            question_id: q.id.clone(),
+            labels: vec![cypher_proto::CU_SYSTEM_ACK.to_string()],
+        }]);
+        Ok(rx)
+    })));
+    let swapped = desktop
+        .execute_tool(
+            "adopt-pid-swap",
+            "desktop_windows",
+            json!({
+                "action": "open_app",
+                "bundleId": "com.apple.weather",
+                "activate": false,
+                "observe": false
+            }),
+            None,
+        )
+        .await;
+    assert!(
+        swapped.is_err(),
+        "PID swap when app was already running must still be strictly rejected: {swapped:?}"
+    );
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_act_exposes_observation_skipped_when_post_shot_and_ax_unavailable() {
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+
+    let ins = desktop
+        .execute_tool(
+            "obs-skip",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!ins.is_error, "{ins:?}");
+
+    // During the action, simulate post-action capture + AX both becoming unavailable while
+    // the window remains present (e.g., transient ScreenRecording/AX timeout).
+    let hook_mock = mock.clone();
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        hook_mock.set_tcc_status(TccStatus {
+            accessibility: false,
+            screen_recording: false,
+            macos_supported: true,
+        });
+    })));
+
+    let res = desktop
+        .execute_tool(
+            "obs-skip",
+            "desktop_act",
+            json!({
+                "action": { "type": "click", "x": 220.0, "y": 510.0 },
+                "screenshotAfter": true,
+                "settleMs": 0
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!res.is_error, "{res:?}");
+    let body: Value = serde_json::from_str(&res.text).unwrap();
+    assert_eq!(body["observationSkipped"], true, "{body}");
+    assert!(
+        body["guidance"]
+            .as_str()
+            .is_some_and(|g| g.contains("desktop_screenshot") && g.contains("desktop_inspect_ui")),
+        "guidance must instruct re-observing before next desktop_act: {body}"
+    );
+    desktop.shutdown();
 }

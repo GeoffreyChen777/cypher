@@ -612,7 +612,7 @@ static void inspect_attached_layer(AttachedInspect *ctx, id element, unsigned de
     if (!ax || !direct_ax_owner(ax, ctx->pid)) {
         return;
     }
-    AXUIElementSetMessagingTimeout(ax, 0.06f);
+    AXUIElementSetMessagingTimeout(ax, 0.12f);
     NSString *role = copy_ax_string_attr(ax, kAXRoleAttribute);
     if (!role.length) return;
 
@@ -681,7 +681,7 @@ static void evaluate_attached_node(NSMutableDictionary *node, pid_t pid) {
     NSMutableArray<NSString *> *identifiers = [NSMutableArray array];
     AttachedInspect ctx = {
         .pid = pid,
-        .deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 150000000ULL,
+        .deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 250000000ULL,
         .left = 96,
         .hasSecureField = NO,
         .isSystemDialog = NO,
@@ -791,11 +791,39 @@ static void probe_window_attached_layers(
             id child = children[i];
             AXUIElementRef childAx = as_ax(child);
             if (!direct_ax_owner(childAx, pid)) continue;
-            AXUIElementSetMessagingTimeout(childAx, 0.05f);
+            AXUIElementSetMessagingTimeout(childAx, 0.10f);
             NSString *role = copy_ax_string_attr(childAx, kAXRoleAttribute);
             if (is_attached_layer_role(role)) {
                 register_attached_layer(child, hostNode, pid, focusedWid, nodes, inlineAttached);
             }
+        }
+    }
+}
+
+static void build_surface_identity_and_occlusions(
+    NSDictionary *nodes,
+    NSArray<NSNumber *> *ids,
+    NSDictionary *choice,
+    NSDictionary *rootEntry,
+    uint64_t epoch,
+    NSMutableArray *occlusionsOut,
+    NSMutableArray *identityOut
+) {
+    [identityOut addObject:@(epoch)];
+    for (NSNumber *key in ids) {
+        NSDictionary *node = nodes[key];
+        if (!node) continue;
+        BOOL sameRoot = [node[@"rootId"] isEqual:choice[@"rootId"]];
+        BOOL blocking = [node[@"blocking"] boolValue];
+        BOOL hasDecision = (node[@"decision"] != nil);
+        if (node != choice && [node[@"kind"] isEqual:@"popover"] && sameRoot && !blocking) {
+            [occlusionsOut addObject:node[@"frame"]];
+        }
+        // Only hash the selected surface, its root window, and blocking/decision attached
+        // layers into `stamp`. Non-blocking, non-decision popovers (autocomplete dropdowns,
+        // hover tooltips) stay in `occlusions` for pointer safety without thrashing `stamp`.
+        if (node == choice || node == rootEntry || (sameRoot && (blocking || hasDecision))) {
+            [identityOut addObject:@[key, node[@"element"], node[@"frame"], node[@"kind"], node[@"blocking"]]];
         }
     }
 }
@@ -936,7 +964,7 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
     id focusedElem = surface_attr(as_ax(app), kAXFocusedUIElementAttribute);
     if (focusedElem && as_ax(focusedElem) && direct_ax_owner(as_ax(focusedElem), pid)) {
         AXUIElementRef fax = as_ax(focusedElem);
-        AXUIElementSetMessagingTimeout(fax, 0.06f);
+        AXUIElementSetMessagingTimeout(fax, 0.15f);
         NSString *fRole = copy_ax_string_attr(fax, kAXRoleAttribute);
         NSString *fSub = copy_ax_string_attr(fax, kAXSubroleAttribute);
         CGWindowID fWid = surface_id(focusedElem, pid);
@@ -1165,18 +1193,10 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         choice[@"rootId"] = onlyDocRoot[@"windowId"];
     }
 
+    NSDictionary *rootEntry = nodes[choice[@"rootId"]] ?: choice;
     NSMutableArray *occlusions = [NSMutableArray array];
-    NSMutableArray *identity = [NSMutableArray arrayWithObject:@(epoch)];
-    for (NSNumber *key in ids) {
-        NSDictionary *node = nodes[key];
-        if (node != choice && [node[@"kind"] isEqual:@"popover"] &&
-            [node[@"rootId"] isEqual:choice[@"rootId"]] && ![node[@"blocking"] boolValue]) {
-            [occlusions addObject:node[@"frame"]];
-        }
-        if ([node[@"rootId"] isEqual:choice[@"rootId"]] || node == choice) {
-            [identity addObject:@[key, node[@"element"], node[@"frame"], node[@"kind"], node[@"blocking"]]];
-        }
-    }
+    NSMutableArray *identity = [NSMutableArray array];
+    build_surface_identity_and_occlusions(nodes, ids, choice, rootEntry, epoch, occlusions, identity);
 
     if (cancelled() || epoch != cypher_dc_process_epoch(pid)) {
         return nil;
@@ -1186,7 +1206,6 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
     choice[@"occlusions"] = occlusions;
     choice[@"focusedId"] = @(focused);
     choice[@"stamp"] = @(surface_stamp([choice[@"windowId"] unsignedIntValue], identity));
-    NSDictionary *rootEntry = nodes[choice[@"rootId"]] ?: choice;
     choice[@"rootStamp"] = @(surface_stamp([choice[@"rootId"] unsignedIntValue] | (1ULL << 32),
         @[@(epoch), rootEntry[@"element"]]));
     return choice;

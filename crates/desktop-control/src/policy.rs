@@ -398,9 +398,12 @@ impl AccessPolicy {
         ax_pid: Option<u32>,
     ) -> HitTestResult {
         let ax_pid = ax_pid.filter(|&pid| {
-            candidates
-                .last()
-                .is_some_and(|under| under.layer == 0 && under.pid == pid)
+            candidates.last().is_some_and(|under| {
+                (0..=10).contains(&under.layer)
+                    && under.pid == pid
+                    && !self.is_self_pid(under.pid)
+                    && !self.is_blocked_bundle_id(under.bundle_id.as_deref())
+            })
         });
         let resolved = candidates
             .iter()
@@ -621,5 +624,56 @@ mod tests {
         let floating_safari = win(904, 810, "Safari", Some("com.apple.Safari"), 3);
         let float_hit = policy.classify_hit_candidates(pt, &[floating_safari, notes], Some(800));
         assert_eq!(float_hit.window_id, Some(904));
+    }
+
+    #[test]
+    fn skips_transparent_notification_center_overlay_over_layer3_sheet_and_guards_sensitive_under()
+    {
+        let policy = AccessPolicy::with_exclude_pid(9_999);
+        let nc = win(
+            28,
+            500,
+            "Notification Centre",
+            Some("com.apple.notificationcenterui"),
+            25,
+        );
+        let third_party_sheet = win(301, 700, "Weather", Some("com.example.ThirdParty"), 3);
+        let pt = Point::new(600.0, 400.0);
+
+        // AX confirms layer-3 sheet underneath transparent Notification Center -> overlay skipped!
+        let hit = policy.classify_hit_candidates(
+            pt,
+            &[nc.clone(), third_party_sheet.clone()],
+            Some(700),
+        );
+        assert!(hit.allowed);
+        assert_eq!(hit.window_id, Some(301));
+        assert_eq!(hit.pid, Some(700));
+        assert_eq!(hit.bundle_id.as_deref(), Some("com.example.ThirdParty"));
+
+        // Missing or mismatched ax_pid does NOT skip the overlay.
+        for bad_ax in [None, Some(0), Some(500), Some(701)] {
+            let unconfirmed = policy.classify_hit_candidates(
+                pt,
+                &[nc.clone(), third_party_sheet.clone()],
+                bad_ax,
+            );
+            assert_eq!(unconfirmed.window_id, Some(28), "ax={bad_ax:?}");
+        }
+
+        // Layer > 10 under window is NOT eligible for overlay passthrough.
+        let elevated_under = win(302, 700, "Weather", Some("com.example.ThirdParty"), 11);
+        let high_hit =
+            policy.classify_hit_candidates(pt, &[nc.clone(), elevated_under], Some(700));
+        assert_eq!(high_hit.window_id, Some(28));
+
+        // Self-PID or blocked bundle at layer 3 NEVER receives overlay passthrough confirmation.
+        let self_sheet = win(303, 9_999, "Cypher", Some("app.letscypher.desktop"), 3);
+        let self_hit = policy.classify_hit_candidates(pt, &[nc.clone(), self_sheet], Some(9_999));
+        assert_eq!(self_hit.window_id, Some(28));
+
+        let blocked_sheet = win(304, 777, "1Password", Some("com.1password.1password"), 3);
+        let blocked_hit = policy.classify_hit_candidates(pt, &[nc, blocked_sheet], Some(777));
+        assert_eq!(blocked_hit.window_id, Some(28));
     }
 }

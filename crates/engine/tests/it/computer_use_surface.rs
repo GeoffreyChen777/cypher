@@ -1377,6 +1377,8 @@ async fn fresh_observation_retries_sheet_animation_settle_binds_and_invalidates_
                     }
                 }
                 mock_for_probe.set_windows(settled);
+                let updated = mock_for_probe.resolve_window(win.window_id, policy)?;
+                return mock_for_probe.resolve_surface(&updated, policy, cancel);
             }
             mock_for_probe.resolve_surface(win, policy, cancel)
         })));
@@ -1802,4 +1804,52 @@ async fn desktop_run_completes_read_goal_after_dispatched_surface_changed_sheet_
         .send(done_with(DoneStatus::Completed, None))
         .unwrap();
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn continue_after_permission_prompt_retries_fading_sheet_until_window_settles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock = build_mock_backend();
+    mock.set_windows(windows(true, Some(UserDecision::Location)));
+    let wrapper = Arc::new(SurfaceHookBackend::new(mock.clone()));
+    let (_dir, d, mut rx) = rig_with_backend(wrapper.clone());
+
+    let probe_count = Arc::new(AtomicUsize::new(0));
+    let (reply, ()) = tokio::join!(
+        d.execute_tool(CHAT, "desktop_inspect_ui", json!({"windowId": WIN_SAFARI}), None),
+        async {
+            let q = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("permission pause card must appear")
+                .unwrap();
+
+            // Simulate a permission sheet whose decision already dismissed, but the sheet
+            // window is still fading out for 2 probes after the user clicks Continue before
+            // returning cleanly to the host SurfaceKind::Window.
+            mock.set_windows(windows(true, None));
+            let hook_mock = mock.clone();
+            let counter = probe_count.clone();
+            wrapper.set_resolve_surface_hook(Some(Arc::new(move |win, policy, cancel| {
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n >= 2 {
+                    hook_mock.set_windows(windows(false, None));
+                    let settled_win = hook_mock.resolve_window(WIN_SAFARI, policy)?;
+                    return hook_mock.resolve_surface(&settled_win, policy, cancel);
+                }
+                hook_mock.resolve_surface(win, policy, cancel)
+            })));
+            answer(q, &[CU_CONTINUE_ACK]);
+        }
+    );
+
+    let reply = reply.expect("Continue must retry fading sheet and resume cleanly");
+    assert!(!reply.is_error, "{}", reply.text);
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["status"], "resumed_reobserve");
+    assert_eq!(body["window"]["windowId"], WIN_SAFARI);
+    assert!(
+        probe_count.load(Ordering::SeqCst) >= 3,
+        "expected settle retries before window stabilized"
+    );
 }

@@ -365,6 +365,9 @@ impl ActiveDesktopLock {
         {
             self.awaiting_observation = None;
         }
+        if self.awaiting_observation.is_none() {
+            self.yielded = false;
+        }
     }
 
     fn clear_awaiting_if_closed(&mut self, listed: &[WindowInfo]) {
@@ -500,10 +503,9 @@ fn same_window(a: &WindowInfo, b: &WindowInfo) -> bool {
                     .as_deref()
                     .is_some_and(|other| other.eq_ignore_ascii_case(id))
         })
-        && a.bounds.is_valid()
-        && a.bounds == b.bounds
-        && a.layer == 0
-        && b.layer == 0
+        && cypher_desktop_control::system::bounds_consistent(a.bounds, b.bounds)
+        && (0..=10).contains(&a.layer)
+        && a.layer == b.layer
         && a.is_on_screen == b.is_on_screen
         && a.display_id == b.display_id
         && a.backing_scale == b.backing_scale
@@ -1538,7 +1540,7 @@ impl DesktopController {
             self.inner.bind(&guard,None,true)?;
         }
         let is_read_only = self.inner.is_read_only_session(chat_id);
-        if tool == "desktop_act" || switching {
+        if tool == "desktop_act" {
             self.check_handoff(&guard).await?;
         }
 
@@ -2042,11 +2044,20 @@ impl DesktopController {
         let act_start = std::time::Instant::now();
         let backend = Arc::clone(guard.backend());
         let policy = guard.policy().clone();
-        let launch = resolved.clone();
+        let mut launch = resolved.clone();
         let cancel = guard.cancel.clone();
         let outcome = tokio::task::spawn_blocking(move || {
             let current = backend.resolve_app(&effective_query)?;
-            if current.pid != launch.pid
+            let adopted_during_approval = launch.pid.is_none()
+                && current.pid.is_some_and(|pid| pid != 0)
+                && current.bundle_id == launch.bundle_id
+                && current.bundle_path == launch.bundle_path;
+            if adopted_during_approval {
+                if let Some(pid) = current.pid {
+                    policy.check_target(pid, current.bundle_id.as_deref())?;
+                }
+                launch = current;
+            } else if current.pid != launch.pid
                 || current.bundle_id != launch.bundle_id
                 || current.bundle_path != launch.bundle_path
             {
@@ -2105,12 +2116,15 @@ impl DesktopController {
         } else {
             scope
         };
+        guard.ensure_not_cancelled()?;
         {
             let slot = lock(&self.inner.lock_state);
             if !slot
                 .as_ref()
                 .is_some_and(|a| a.lock_id == guard.lock_id && !a.cancel.is_cancelled())
             {
+                drop(slot);
+                guard.ensure_not_cancelled()?;
                 return Err(failed(stale_window()));
             }
             let mut approvals = lock(&self.inner.approvals);
@@ -3045,14 +3059,34 @@ impl DesktopController {
                         .ui_refs
                         .resolve_with_generation(ref_id, parsed.expected_generation)
                         .map_err(failed)?;
-                    if parsed.expected_generation != Some(entry.generation) {
+                    if entry.window_id != Some(win.window_id)
+                        || entry.pid != win.pid
+                        || entry.bundle_id != win.bundle_id
+                    {
+                        return Err(failed(stale_window()));
+                    }
+                    if let Some(expected_gen) = parsed.expected_generation {
+                        if expected_gen != entry.generation {
+                            return Err(failed(DesktopError::StaleRef {
+                                ref_id: ref_id.clone(),
+                                detail: format!(
+                                    "ref belonged to snapshot generation {expected_gen}, current generation is {}",
+                                    entry.generation
+                                ),
+                            }));
+                        }
+                    } else if entry.press_only || entry.generation != active.ui_refs.generation() {
                         return Err(DesktopToolError::ToolFailed(
                             "[ax.generation-required] No input sent. Pass expectedGeneration from the same observation as the ref.".into(),
                         ));
                     }
                     if entry.press_only {
+                        let trailing_waits_only = index == 0
+                            && actions[1..]
+                                .iter()
+                                .all(|a| matches!(a, DesktopAction::Wait { .. }));
                         if !matches!(action, DesktopAction::AxPress { .. })
-                            || actions.len() != 1
+                            || !trailing_waits_only
                             || entry.role != "AXButton"
                             || entry.actions != ["AXPress"]
                             || !entry.native_token.is_some_and(|t| t > 0)
@@ -3064,12 +3098,6 @@ impl DesktopController {
                         consume_refs = true;
                     }
                     ax_identities[index] = Some((entry.generation, entry.native_token));
-                    if entry.window_id != Some(win.window_id)
-                        || entry.pid != win.pid
-                        || entry.bundle_id != win.bundle_id
-                    {
-                        return Err(failed(stale_window()));
-                    }
                 }
             }
             // Keep window binding alive (do not wipe reusable binding or screenshot space).
@@ -3788,14 +3816,22 @@ impl DesktopController {
             capture,
             total_ms,
         );
+        let observation_skipped = should_observe_after && post_shot.is_none() && post_ax.is_none();
         let mut payload = serde_json::json!({
             "completed": completed_json,
             "status": if mutating { "dispatched_unverified" } else { "waited" },
-            "guidance": DISPATCH_GUIDANCE,
+            "guidance": if observation_skipped {
+                OBSERVATION_SKIPPED_GUIDANCE
+            } else {
+                DISPATCH_GUIDANCE
+            },
             "effectVerified": false,
             "timing": timing,
         });
         if let Some(obj) = payload.as_object_mut() {
+            if observation_skipped {
+                obj.insert("observationSkipped".into(), serde_json::json!(true));
+            }
             if let Some(route) = delivery_route {
                 obj.insert("deliveryRoute".into(), serde_json::json!(route));
             }
@@ -5688,8 +5724,23 @@ fn attach_window_observation(
 }
 
 const DISPATCH_GUIDANCE: &str = "Check the post-action screenshot or outline to verify the intended effect before moving on.";
+const OBSERVATION_SKIPPED_GUIDANCE: &str = "Post-action screenshot and UI outline were both unavailable. Call desktop_screenshot or desktop_inspect_ui before issuing the next desktop_act.";
 
 fn is_tier2_fallback_eligible_error(err: &DesktopError) -> bool {
+    let blocked_detail = |detail: &str| {
+        let lower = detail.to_ascii_lowercase();
+        detail.contains("[keyboard.protected-receiver]")
+            || detail.contains("[pointer.protected-target]")
+            || lower.contains("secure")
+            || detail.contains("Pointer outside bound window")
+            || detail.contains("target coordinates lie outside bound window")
+            || detail.contains("paste:true")
+            || detail.contains("unknown hotkey")
+            || detail.contains("Desktop permission changed")
+            || detail.contains("No verified window binding")
+            || detail.contains("decision.")
+            || lower.contains("forbids")
+    };
     match err {
         DesktopError::SelfBlocked { .. }
         | DesktopError::AppBlocked { .. }
@@ -5698,28 +5749,9 @@ fn is_tier2_fallback_eligible_error(err: &DesktopError) -> bool {
         | DesktopError::NotFound { .. }
         | DesktopError::UnknownRef { .. }
         | DesktopError::StaleRef { .. } => false,
-        DesktopError::InvalidArgument { detail } => {
-            if detail.contains("[keyboard.protected-receiver]")
-                || detail.contains("[pointer.protected-target]")
-                || detail.to_ascii_lowercase().contains("secure")
-                || detail.contains("Pointer outside bound window")
-                || detail.contains("paste:true")
-                || detail.contains("unknown hotkey")
-                || detail.contains("Desktop permission changed")
-                || detail.contains("No verified window binding")
-            {
-                return false;
-            }
-            detail.contains("[pointer.focus-unconfirmed]")
-                || detail.contains("[pointer.drag-unavailable]")
-                || detail.contains("[pointer.unverified-target]")
-                || detail.contains("first-mouse")
-                || detail.contains("[keyboard.")
-                || (detail.contains("Background") && !detail.contains("forbids"))
-        }
-        DesktopError::Platform { detail } | DesktopError::Unsupported { reason: detail } => {
-            !detail.to_ascii_lowercase().contains("secure")
-        }
+        DesktopError::InvalidArgument { detail }
+        | DesktopError::Platform { detail }
+        | DesktopError::Unsupported { reason: detail } => !blocked_detail(detail),
     }
 }
 
@@ -5762,5 +5794,147 @@ fn attach_hit_mismatch(payload: &mut Value, mismatch: Option<&HitMismatchWarning
     {
         obj.insert("clickWarning".into(), Value::String(warn.message.clone()));
         obj.insert("hitMismatch".into(), warn.details.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cypher_desktop_control::{Rect, TccPermission};
+
+    fn sample_win(layer: i32, bounds: Rect) -> WindowInfo {
+        WindowInfo {
+            window_id: 42,
+            pid: 1001,
+            app_name: "Weather".into(),
+            bundle_id: Some("com.apple.weather".into()),
+            title: "London".into(),
+            bounds,
+            display_id: 1,
+            backing_scale: 2.0,
+            is_on_screen: true,
+            is_focused: true,
+            layer,
+            surface: None,
+        }
+    }
+
+    #[test]
+    fn same_window_allows_layers_0_to_10_and_sub_point_bounds_tolerance() {
+        let base = sample_win(3, Rect::new(100.0, 200.0, 400.0, 300.0));
+        let sub_pt = sample_win(3, Rect::new(100.4, 199.6, 400.5, 299.5));
+        assert!(same_window(&base, &sub_pt));
+
+        // Upper boundary layer 10 is accepted when matched; layer 11 or mismatched layer is rejected.
+        let layer10 = sample_win(10, Rect::new(100.0, 200.0, 400.0, 300.0));
+        assert!(same_window(&layer10, &layer10));
+        let layer11 = sample_win(11, Rect::new(100.0, 200.0, 400.0, 300.0));
+        assert!(!same_window(&layer11, &layer11));
+        let layer0 = sample_win(0, Rect::new(100.0, 200.0, 400.0, 300.0));
+        assert!(!same_window(&base, &layer0));
+
+        // Bounds shift >= 1.0pt is still rejected.
+        let moved = sample_win(3, Rect::new(101.0, 200.0, 400.0, 300.0));
+        assert!(!same_window(&base, &moved));
+
+        // Empty or mismatched bundle_id is strictly rejected.
+        let mut no_bundle = base.clone();
+        no_bundle.bundle_id = Some(String::new());
+        assert!(!same_window(&base, &no_bundle));
+        let mut upper_bundle = base.clone();
+        upper_bundle.bundle_id = Some("COM.APPLE.WEATHER".into());
+        assert!(same_window(&base, &upper_bundle));
+    }
+
+    #[test]
+    fn tier2_fallback_allows_general_delivery_errors_and_blocks_security_redlines() {
+        // General Tier 2 delivery failures escalate cleanly to Tier 3.
+        for eligible in [
+            DesktopError::InvalidArgument {
+                detail: "[surface.blocked] Target point is blocked by an active prompt or overlay"
+                    .into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "[pointer.unverified-target] Background scroll target window changed".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "[keyboard.surface-blocked] Background hotkey blocked".into(),
+            },
+            DesktopError::Platform {
+                detail: "CGEventPostToPid failed transiently".into(),
+            },
+            DesktopError::Unsupported {
+                reason: "CGEventSetWindowLocation SPI unavailable".into(),
+            },
+        ] {
+            assert!(
+                is_tier2_fallback_eligible_error(&eligible),
+                "expected eligible: {eligible:?}"
+            );
+        }
+
+        // Security red lines & non-escalatable errors are ALWAYS blocked.
+        for blocked in [
+            DesktopError::SelfBlocked { pid: 1 },
+            DesktopError::AppBlocked {
+                bundle_id: "com.1password.1password".into(),
+            },
+            DesktopError::PermissionDenied {
+                permission: TccPermission::Accessibility,
+                detail: "denied".into(),
+            },
+            DesktopError::Aborted {
+                completed_actions: 0,
+                reason: "esc".into(),
+            },
+            DesktopError::NotFound {
+                detail: "window gone".into(),
+            },
+            DesktopError::UnknownRef {
+                ref_id: "e1".into(),
+            },
+            DesktopError::StaleRef {
+                ref_id: "e1".into(),
+                detail: "stale".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "[keyboard.protected-receiver] secure field".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "[pointer.protected-target] AXSecureTextField".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "Target is a secure password control".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "Pointer outside bound window".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "paste:true is forbidden".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "unknown hotkey spec".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "Desktop permission changed".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "No verified window binding".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "[decision.required] permission dialog".into(),
+            },
+            DesktopError::InvalidArgument {
+                detail: "Background-only approval forbids activation".into(),
+            },
+            DesktopError::Platform {
+                detail: "Secure input active".into(),
+            },
+        ] {
+            assert!(
+                !is_tier2_fallback_eligible_error(&blocked),
+                "must NOT escalate: {blocked:?}"
+            );
+        }
     }
 }

@@ -23,24 +23,18 @@ pub(super) fn capture(
     request: ScreenshotRequest,
     epoch: Option<u64>,
 ) -> Result<(ScreenshotOutput, Option<VisualFrame>), DesktopError> {
-    let unchanged = || -> Result<(), DesktopError> {
-        if let Some(w) = win.filter(|w| w.surface.is_some()) {
-            let mut verified = verify_window(backend, policy, w)?;
-            verified.surface = backend.resolve_surface(&verified, policy, cancel)?;
-            if !surface::same_surface(w, &verified) {
-                return Err(stale_window());
-            }
-        }
-        Ok(())
-    };
-    unchanged()?;
+    if let Some(w) = win.filter(|w| w.surface.is_some()) {
+        let _ = verify_window(backend, policy, w)?;
+    }
     let target = win.filter(|w| w.is_on_screen && epoch.is_some() && !request.include_cursor);
     let observed = std::time::Instant::now();
     let before = target.and_then(|w| backend.system_environment(w));
     let image = approved_operation(cancel, win, None, || {
         backend.capture_screenshot(&request, policy)
     })?;
-    unchanged()?;
+    if let Some(w) = win.filter(|w| w.surface.is_some()) {
+        let _ = verify_window(backend, policy, w)?;
+    }
     let after = target.and_then(|w| backend.system_environment(w));
     let frame = before
         .filter(|b| {
@@ -86,7 +80,13 @@ impl DesktopController {
             return Ok(());
         };
         if !same_window(&old, previous) {
-            return self.check_handoff(guard).await;
+            if let Some(active) = lock(&self.inner.lock_state)
+                .as_mut()
+                .filter(|s| s.lock_id == guard.lock_id)
+            {
+                active.system_target = None;
+            }
+            return Ok(());
         }
         let backend = guard.backend.clone();
         let next = selected.clone();
@@ -99,11 +99,6 @@ impl DesktopController {
             .as_mut()
             .filter(|s| s.lock_id == guard.lock_id)
             .ok_or_else(unauthorized)?;
-        if active.yielded {
-            return Err(DesktopToolError::ToolFailed(
-                "[system.yielded] Previous system input was interrupted by user activity. Observe and start a fresh step.".into(),
-            ));
-        }
         if let Some(env) = actual {
             active.system_target = Some((selected.clone(), env.activity));
         } else {
@@ -163,7 +158,7 @@ impl DesktopController {
                 && f.image.window_id == Some(win.window_id)
                 && f.image.display_id == win.display_id
                 && !f.request.include_cursor
-                && f.observed.elapsed() < Duration::from_secs(45)
+                && f.observed.elapsed() < Duration::from_secs(110)
         });
         if need_fresh_frame {
             let backend = guard.backend.clone();
@@ -182,7 +177,8 @@ impl DesktopController {
                 include_cursor: false,
                 include_child_windows: true,
             };
-            let captured = tokio::task::spawn_blocking(move || {
+            let req_retry = req.clone();
+            let (image, mut frame_opt) = tokio::task::spawn_blocking(move || {
                 verify_window(backend.as_ref(), &policy, &target)?;
                 capture(
                     backend.as_ref(),
@@ -196,7 +192,43 @@ impl DesktopController {
             .await
             .map_err(|_| failed(stale_window()))?
             .map_err(failed)?;
-            let (_, frame_opt) = captured;
+            if frame_opt.is_none() && !guard.is_cancelled() && win.is_on_screen {
+                tokio::select! {
+                    biased;
+                    _ = guard.async_cancel_token().cancelled() => {
+                        guard.ensure_not_cancelled()?;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                }
+                guard.ensure_not_cancelled()?;
+                let backend = guard.backend.clone();
+                let policy = guard.policy.clone();
+                let cancel = guard.cancel.clone();
+                let target = win.clone();
+                frame_opt = tokio::task::spawn_blocking(move || {
+                    if cancel.is_cancelled() {
+                        return None;
+                    }
+                    if verify_window(backend.as_ref(), &policy, &target).is_err() {
+                        return None;
+                    }
+                    let env = backend.system_environment(&target)?;
+                    if env.process != epoch || env.layout == 0 {
+                        return None;
+                    }
+                    Some(VisualFrame {
+                        generation: (1 << 51)
+                            | (uuid::Uuid::new_v4().as_u128() as u64 & ((1 << 51) - 1)),
+                        observed: std::time::Instant::now(),
+                        environment: env,
+                        request: req_retry,
+                        image,
+                    })
+                })
+                .await
+                .ok()
+                .flatten();
+            }
             *cached_frame = frame_opt;
         }
         let frame = cached_frame.as_ref().map(clone_visual_frame).ok_or_else(|| {
@@ -206,16 +238,25 @@ impl DesktopController {
             )
         })?;
 
-        let worker = self
-            .inner
-            .input_worker
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| {
-                DesktopToolError::ToolFailed(
-                    "[system.not-sent] Another system input operation is still winding down.".into(),
-                )
-            })?;
+        let worker = tokio::select! {
+            biased;
+            _ = guard.async_cancel_token().cancelled() => {
+                guard.ensure_not_cancelled()?;
+                return Err(DesktopToolError::ToolFailed(
+                    "Desktop control aborted: cancelled while waiting for system input worker.".into(),
+                ));
+            }
+            acquired = tokio::time::timeout(
+                Duration::from_millis(500),
+                self.inner.input_worker.clone().lock_owned(),
+            ) => {
+                acquired.map_err(|_| {
+                    DesktopToolError::ToolFailed(
+                        "[system.not-sent] Another system input operation is still winding down.".into(),
+                    )
+                })?
+            }
+        };
 
         let backend = guard.backend.clone();
         let policy = guard.policy.clone();
@@ -246,8 +287,8 @@ impl DesktopController {
                     && verify_window(backend.as_ref(), &policy, &expected).is_ok()
             };
             let fast_authorized = || {
-                if started.elapsed() >= Duration::from_secs(8)
-                    || frame.observed.elapsed() >= Duration::from_secs(55)
+                if started.elapsed() >= Duration::from_secs(15)
+                    || frame.observed.elapsed() >= Duration::from_secs(115)
                 {
                     return false;
                 }
@@ -334,6 +375,7 @@ impl DesktopController {
                     .filter(|s| s.lock_id == lock_id)
                 {
                     s.yielded = true;
+                    s.awaiting_observation = Some(AwaitingObservation::for_window(win));
                 }
                 Err(DesktopToolError::ToolFailed(
                     "[system.interrupted] Input may be partial due to physical Esc or user interference. Observe this window; never replay.".into(),
@@ -361,6 +403,7 @@ impl DesktopController {
                     .filter(|s| s.lock_id == lock_id)
                 {
                     s.yielded = true;
+                    s.awaiting_observation = Some(AwaitingObservation::for_window(win));
                 }
                 Err(DesktopToolError::ToolFailed(
                     "[system.interrupted] System input task interrupted. Observe this window; never replay.".into(),
