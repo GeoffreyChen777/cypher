@@ -160,6 +160,12 @@ pub struct ChatComputerUseConfig {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningLevel>,
+    /// Per-session background-only override (`None` inherits host `ComputerUseSettings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_only: Option<bool>,
+    /// Per-session virtual cursor overlay override (`None` inherits host `ComputerUseSettings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cursor: Option<bool>,
 }
 
 impl ChatComputerUseConfig {
@@ -169,6 +175,8 @@ impl ChatComputerUseConfig {
             harness: None,
             model: None,
             reasoning: None,
+            background_only: None,
+            show_cursor: None,
         }
     }
 
@@ -178,6 +186,8 @@ impl ChatComputerUseConfig {
             harness: None,
             model: None,
             reasoning: None,
+            background_only: None,
+            show_cursor: None,
         }
     }
 
@@ -191,6 +201,8 @@ impl ChatComputerUseConfig {
             harness,
             model: Some(model.into()),
             reasoning,
+            background_only: None,
+            show_cursor: None,
         }
     }
 
@@ -1447,5 +1459,28 @@ mod tests {
         let blank = ChatComputerUseConfig::dedicated(None, "   ", None);
         assert!(!blank.is_dedicated_model());
         assert_eq!(blank.dedicated_model(), None);
+
+        // Per-session background_only & show_cursor round-trip and omit when None.
+        let mut with_opts = ChatComputerUseConfig::follow_chat();
+        with_opts.background_only = Some(true);
+        with_opts.show_cursor = Some(false);
+        let opts_json = serde_json::to_value(&with_opts).unwrap();
+        assert_eq!(
+            opts_json,
+            serde_json::json!({
+                "enabled": true,
+                "backgroundOnly": true,
+                "showCursor": false
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatComputerUseConfig>(opts_json).unwrap(),
+            with_opts
+        );
+        // Legacy JSON without backgroundOnly/showCursor decodes cleanly to None.
+        let legacy_cu: ChatComputerUseConfig =
+            serde_json::from_value(serde_json::json!({ "enabled": true })).unwrap();
+        assert_eq!(legacy_cu.background_only, None);
+        assert_eq!(legacy_cu.show_cursor, None);
     }
 }

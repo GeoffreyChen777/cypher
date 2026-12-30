@@ -7156,6 +7156,8 @@ fn desktop_control_status_bar_shows_holder_stops_lock_and_hides_on_computer_use_
                 reason: None,
                 active_lock: self.active_lock.lock().unwrap().clone(),
                 default_model: None,
+                background_only: None,
+                show_cursor: None,
             }
         }
     }

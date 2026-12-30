@@ -11223,3 +11223,275 @@ async fn host_default_model_inheritance_overrides_and_parked_run_retirement() {
 
     core.desktop.shutdown();
 }
+
+#[tokio::test]
+async fn background_only_and_show_cursor_session_and_host_options_take_effect_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let (harness, senders) = multi_chat_feed_harness(&["chat-cu-opts"]);
+    let core = assemble_desktop_core(
+        dir.path(),
+        harness,
+        mock.clone(),
+        true,
+        Duration::from_secs(60),
+    );
+    create_chat(
+        &core,
+        "chat-cu-opts",
+        "CU Options Test",
+        SandboxLevel::WorkspaceWrite,
+    );
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    start_live_turn(
+        &core,
+        "chat-cu-opts",
+        SandboxLevel::WorkspaceWrite,
+        &senders["chat-cu-opts"],
+    )
+    .await;
+    let approver = spawn_auto_approver(
+        Arc::clone(&core),
+        "chat-cu-opts",
+        cypher_proto::CU_ALLOW_SESSION_ACK,
+    );
+
+    bind_window(&agent, "chat-cu-opts", WIN_SAFARI).await;
+    assert!(mock.current_hud().is_some());
+
+    // 1. Default (`show_cursor: true`): foreground click renders click overlay + keeps HUD active.
+    let click1 = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "focusMode": "foreground",
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!click1.is_error, "{click1:?}");
+    assert!(mock.is_overlay_visible());
+    assert!(mock.current_hud().is_some());
+    let overlays_after_click1 = mock.recorded_overlay_effects().len();
+    assert!(overlays_after_click1 >= 1);
+
+    // 2. Host `show_cursor: Some(false)`: hides overlay immediately WITHOUT dropping active lock,
+    //    skips overlay on subsequent clicks, and ALWAYS keeps safety HUD active!
+    let saved = client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            show_cursor: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.show_cursor, Some(false));
+    assert_eq!(core.desktop.status().show_cursor, Some(false));
+    assert!(
+        core.desktop.active_lock_holder().is_some(),
+        "toggling show_cursor must not drop the active desktop lock"
+    );
+    assert!(!mock.is_overlay_visible());
+    assert!(mock.current_hud().is_some());
+
+    let click2 = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "focusMode": "foreground",
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 210.0, "y": 505.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!click2.is_error, "{click2:?}");
+    assert!(!mock.is_overlay_visible());
+    assert_eq!(
+        mock.recorded_overlay_effects().len(),
+        overlays_after_click1,
+        "show_cursor: false must skip overlay recording"
+    );
+    assert!(
+        mock.current_hud().is_some(),
+        "safety HUD must remain active even when show_cursor is false"
+    );
+
+    // 3. Per-session override `show_cursor: Some(true)` via SetChatConfig re-enables overlay
+    //    on the very next click WITHOUT dropping the active lock!
+    let set_session_cu = |cu: Option<ChatComputerUseConfig>| {
+        let rpc = core.rpc_service();
+        async move {
+            let c = memory_client(rpc);
+            let _: Value = c
+                .call_as(
+                    methods::MUTATE,
+                    json!({
+                        "op": "setChatConfig",
+                        "chatId": "chat-cu-opts",
+                        "config": {
+                            "harness": "pi",
+                            "model": "pi-main",
+                            "sandbox": "workspace-write",
+                            "computerUse": cu,
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let mut show_on = ChatComputerUseConfig::follow_chat();
+    show_on.show_cursor = Some(true);
+    set_session_cu(Some(show_on)).await;
+    assert!(
+        core.desktop.active_lock_holder().is_some(),
+        "per-session show_cursor override must not drop active lock"
+    );
+    let click3 = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "focusMode": "foreground",
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 220.0, "y": 510.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!click3.is_error, "{click3:?}");
+    assert!(mock.is_overlay_visible());
+    assert!(mock.recorded_overlay_effects().len() > overlays_after_click1);
+
+    // 4. Per-session `background_only: Some(true)` takes effect immediately WITHOUT dropping
+    //    the lock: blocks `focus`, activating `open_app`, foreground `desktop_act`, AND Tier 3
+    //    system input escalation while keeping background delivery working.
+    let mut bg_only = ChatComputerUseConfig::follow_chat();
+    bg_only.background_only = Some(true);
+    bg_only.show_cursor = Some(false);
+    set_session_cu(Some(bg_only)).await;
+    assert!(core.desktop.active_lock_holder().is_some());
+    assert!(!mock.is_overlay_visible());
+    assert!(mock.current_hud().is_some());
+
+    let focus_err = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        focus_err.is_error && focus_err.text.contains("forbids activation"),
+        "expected activation block, got: {focus_err:?}"
+    );
+
+    let open_act_err = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_windows",
+        json!({ "action": "open_app", "appName": "Safari", "activate": true }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        open_act_err.is_error && open_act_err.text.contains("forbids activation"),
+        "expected open_app activate block, got: {open_act_err:?}"
+    );
+
+    // Re-bind non-activatingly via desktop_inspect_ui (which works in background_only mode!).
+    let rebind = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_inspect_ui",
+        json!({ "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(!rebind.is_error, "background inspect_ui must bind cleanly: {rebind:?}");
+
+    let fg_err = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "focusMode": "foreground",
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 220.0, "y": 510.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        fg_err.is_error && fg_err.text.contains("Background-only"),
+        "expected foreground desktop_act block, got: {fg_err:?}"
+    );
+
+    // Even when target reports visual/unconfirmed focus, background_only blocks Tier 3 escalation.
+    mock.sink.lock().unwrap().visual = true;
+    mock.set_bg_click_focus_confirmed(Some(false));
+    let bg_click = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_act",
+        json!({
+            "screenshotAfter": false,
+            "coordinateSpace": "screen",
+            "actions": [{ "type": "click", "x": 220.0, "y": 510.0 }]
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(!bg_click.is_error, "{bg_click:?}");
+    let bg_json: Value = serde_json::from_str(&bg_click.text).unwrap();
+    assert_eq!(bg_json["deliveryRoute"], "background_pid");
+    assert_eq!(mock.sink.lock().unwrap().activations, 0);
+    assert!(mock.sink.lock().unwrap().events.is_empty());
+
+    // 5. Host-level `background_only: Some(true)` applies when session override is cleared (`None`).
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            background_only: Some(true),
+            show_cursor: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    set_session_cu(None).await;
+    assert_eq!(core.desktop.status().background_only, Some(true));
+    let host_focus_err = call_desktop_tool(
+        &agent,
+        "chat-cu-opts",
+        "desktop_windows",
+        json!({ "action": "focus", "windowId": WIN_SAFARI }),
+    )
+    .await
+    .unwrap();
+    assert!(
+        host_focus_err.is_error && host_focus_err.text.contains("forbids activation"),
+        "host background_only must block focus when session inherits default: {host_focus_err:?}"
+    );
+
+    approver.abort();
+    core.shutdown().await;
+}

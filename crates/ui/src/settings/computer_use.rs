@@ -25,20 +25,28 @@ use super::device_target::DeviceTarget;
 use super::widgets;
 use crate::{
     kit::icons,
+    kit::motion,
     kit::popover::{self, Loadable},
     kit::theme::{MonoStyled, Theme, ink},
     pickers::{
-        COMPUTER_USE_REASONING_LEVELS, CU_ANTIGRAVITY_HINT_TEXT, computer_use_default_summary,
-        computer_use_model_matches, effective_dedicated_cu_harness, is_fast_computer_use_model,
-        model_provider_id, normalize_model_rows, offered_harnesses, provider_brand_icon,
-        provider_display_name,
+        MODEL_RAIL_CARD_RADIUS, MODEL_RAIL_GAP, MODEL_RAIL_ICON, MODEL_RAIL_ITEM,
+        MODEL_RAIL_MARGIN, MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, MODEL_TOP_HEIGHT,
+        computer_use_default_summary, computer_use_model_matches, empty_list_note,
+        generic_provider_mark, is_fast_computer_use_model, model_provider_id,
+        normalize_model_rows, offered_harnesses, provider_brand_icon, provider_display_name,
+        rail_mark_color,
+        slider::{
+            ThinkingSliderState, cu_reasoning_levels_for_model, render_thinking_slider,
+            soft_inset_tray, soft_option_pill,
+        },
     },
     state::AppState,
     widgets::text_input::{TextInput, TextInputEvent},
 };
 
-/// Concise local-only scope & physical `Esc` safety note (shown once).
-pub(crate) const SCOPE_AND_ESC_NOTE: &str = "Local macOS desktop only — never active in headless mode, over remote relay, or on iOS. Screenshots stay in local scratch storage and never sync. Press physical Esc at any time to abort desktop control immediately.";
+/// Concise one-line local-only scope & physical `Esc` safety note.
+pub(crate) const SCOPE_AND_ESC_NOTE: &str =
+    "Local macOS only · screenshots never sync · press Esc anytime to stop.";
 
 /// What an unavailable Computer Use host explains to the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,12 +165,14 @@ pub(crate) fn remove_blocked_bundle_id(
 }
 
 /// Reset the blocklist back to the built-in protected defaults while preserving
-/// the master enable state and configured default execution model.
+/// the master enable state, default model, and CU options.
 pub(crate) fn reset_blocked_bundle_ids(current: &ComputerUseSettings) -> ComputerUseSettings {
     ComputerUseSettings {
         enabled: current.enabled,
         blocked_bundle_ids: default_computer_use_blocked_bundle_ids(),
         default_model: current.default_model.clone(),
+        background_only: current.background_only,
+        show_cursor: current.show_cursor,
     }
 }
 
@@ -187,7 +197,9 @@ pub struct ComputerUsePage {
     snapshot: Loadable<LoadedSnapshot>,
     models: Loadable<Vec<DefaultModelOption>>,
     model_picker_open: bool,
-    model_provider_filter: Option<String>,
+    selected_provider: Option<String>,
+    model_scroll: gpui::ScrollHandle,
+    thinking_slider: ThinkingSliderState,
     model_search: Entity<TextInput>,
     add_input: Entity<TextInput>,
     busy: bool,
@@ -243,7 +255,8 @@ impl ComputerUsePage {
                 page.stopping = false;
                 page.refreshing = false;
                 page.model_picker_open = false;
-                page.model_provider_filter = None;
+                page.selected_provider = None;
+                page.thinking_slider.reset();
                 page.error = None;
                 page.input_error = None;
                 page.load(cx);
@@ -285,7 +298,9 @@ impl ComputerUsePage {
             snapshot: Loadable::Idle,
             models: Loadable::Idle,
             model_picker_open: false,
-            model_provider_filter: None,
+            selected_provider: None,
+            model_scroll: gpui::ScrollHandle::new(),
+            thinking_slider: ThinkingSliderState::new(),
             model_search,
             add_input,
             busy: false,
@@ -560,7 +575,25 @@ impl ComputerUsePage {
         };
         let mut next = loaded.settings.normalized();
         next.default_model = None;
-        self.model_picker_open = false;
+        self.thinking_slider.reset();
+        self.save_settings(next, false, cx);
+    }
+
+    fn toggle_default_background_only(&mut self, cx: &mut Context<Self>) {
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return;
+        };
+        let mut next = loaded.settings.normalized();
+        next.background_only = Some(!next.effective_background_only());
+        self.save_settings(next, false, cx);
+    }
+
+    fn toggle_default_show_cursor(&mut self, cx: &mut Context<Self>) {
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return;
+        };
+        let mut next = loaded.settings.normalized();
+        next.show_cursor = Some(!next.effective_show_cursor());
         self.save_settings(next, false, cx);
     }
 
@@ -569,18 +602,34 @@ impl ComputerUsePage {
             return;
         };
         let mut next = loaded.settings.normalized();
+        let picked_model = self
+            .models
+            .ready()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|r| r.harness == harness && r.model.id == model_id)
+            })
+            .map(|r| &r.model);
+        let supported = cu_reasoning_levels_for_model(picked_model);
         let effort = next
             .default_model
             .as_ref()
             .and_then(|m| m.reasoning)
-            .filter(|level| COMPUTER_USE_REASONING_LEVELS.contains(level))
+            .filter(|level| supported.contains(level))
+            .or_else(|| {
+                supported
+                    .contains(&ReasoningLevel::Low)
+                    .then_some(ReasoningLevel::Low)
+            })
+            .or_else(|| supported.first().copied())
             .unwrap_or(ReasoningLevel::Low);
+        self.selected_provider = Some(model_provider_id(harness, &model_id));
+        self.thinking_slider.reset();
         next.default_model = Some(ComputerUseModelChoice::new(
             Some(harness),
             model_id,
             Some(effort),
         ));
-        self.model_picker_open = false;
         self.save_settings(next, false, cx);
     }
 
@@ -598,12 +647,20 @@ impl ComputerUsePage {
 
     fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.model_picker_open = !self.model_picker_open;
+        self.thinking_slider.reset();
         if self.model_picker_open {
             self.model_search.update(cx, |input, cx| {
                 if !input.text().is_empty() {
                     input.set_text("", cx);
                 }
             });
+            self.selected_provider = self.dedicated_default_provider().or_else(|| {
+                self.default_model_providers()
+                    .into_iter()
+                    .next()
+                    .map(|(pid, _)| pid)
+            });
+            self.model_scroll.set_offset(gpui::Point::default());
             let handle = self.model_search.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
             if matches!(self.models, Loadable::Idle | Loadable::Error(_)) {
@@ -611,6 +668,52 @@ impl ComputerUsePage {
             }
         }
         cx.notify();
+    }
+
+    fn selected_default_model_entry(&self) -> Option<&DefaultModelOption> {
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return None;
+        };
+        let choice = loaded
+            .settings
+            .default_model
+            .as_ref()
+            .and_then(|c| c.normalized())?;
+        let cfg = choice.to_chat_config();
+        self.models.ready()?.iter().find(|row| {
+            computer_use_model_matches(&cfg, row.harness, &row.model.id)
+        })
+    }
+
+    fn dedicated_default_provider(&self) -> Option<String> {
+        if let Some(entry) = self.selected_default_model_entry() {
+            return Some(entry.provider_id.clone());
+        }
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return None;
+        };
+        let choice = loaded
+            .settings
+            .default_model
+            .as_ref()
+            .and_then(|c| c.normalized())?;
+        let harness = choice.harness.unwrap_or(HarnessId::Pi);
+        Some(model_provider_id(harness, &choice.model))
+    }
+
+    fn viewed_provider(&self) -> Option<String> {
+        let providers = self.default_model_providers();
+        if let Some(pid) = self.selected_provider.as_ref()
+            && providers.iter().any(|(id, _)| id == pid)
+        {
+            return Some(pid.clone());
+        }
+        if let Some(pid) = self.dedicated_default_provider()
+            && providers.iter().any(|(id, _)| id == &pid)
+        {
+            return Some(pid);
+        }
+        providers.into_iter().next().map(|(id, _)| id)
     }
 
     fn default_model_providers(&self) -> Vec<(String, SharedString)> {
@@ -650,12 +753,9 @@ impl ComputerUsePage {
             ranked.sort_by_key(|(rank, not_fast, ix, _)| (*rank, *not_fast, *ix));
             return ranked.into_iter().map(|(_, _, _, row)| row).collect();
         }
+        let viewed = self.viewed_provider();
         rows.iter()
-            .filter(|row| {
-                self.model_provider_filter
-                    .as_deref()
-                    .is_none_or(|p| row.provider_id == p)
-            })
+            .filter(|row| viewed.as_deref().is_none_or(|p| row.provider_id == p))
             .cloned()
             .collect()
     }
@@ -1037,34 +1137,38 @@ impl ComputerUsePage {
         let choice = settings.default_model.as_ref().and_then(|c| c.normalized());
         let dedicated_cfg: Option<ChatComputerUseConfig> =
             choice.as_ref().map(ComputerUseModelChoice::to_chat_config);
-        let summary_text = if choice.is_some() {
-            computer_use_default_summary(choice.as_ref(), |id| self.lookup_model_label(id))
-        } else {
-            "Follow chat model".to_owned()
-        };
+        let summary_text =
+            computer_use_default_summary(choice.as_ref(), |id| self.lookup_model_label(id));
+        let levels = cu_reasoning_levels_for_model(
+            self.selected_default_model_entry().map(|e| &e.model),
+        );
         let active_effort = choice
             .as_ref()
             .and_then(|c| c.reasoning)
+            .filter(|lvl| levels.contains(lvl))
+            .or_else(|| {
+                levels
+                    .contains(&ReasoningLevel::Low)
+                    .then_some(ReasoningLevel::Low)
+            })
+            .or_else(|| levels.first().copied())
             .unwrap_or(ReasoningLevel::Low);
-        let show_agy_hint = dedicated_cfg.as_ref().is_some_and(|cfg| {
-            effective_dedicated_cu_harness(None, cfg) == Some(HarnessId::Antigravity)
-        });
+        let bg_only = settings.effective_background_only();
+        let show_cursor = settings.effective_show_cursor();
         let can_edit = !self.busy;
 
         let trigger = div()
             .id("computer-use-default-model-trigger")
             .debug_selector(|| "computer-use-default-model-trigger".into())
             .flex_none()
-            .max_w(px(260.0))
+            .max_w(px(280.0))
             .h(px(30.0))
             .px(px(10.0))
             .rounded(px(8.0))
-            .border_1()
-            .border_color(theme.border)
             .bg(if self.model_picker_open {
-                ink(0.07)
+                ink(0.09)
             } else {
-                ink(0.03)
+                ink(0.045)
             })
             .flex()
             .flex_row()
@@ -1073,7 +1177,7 @@ impl ComputerUsePage {
             .opacity(if can_edit { 1.0 } else { 0.5 })
             .when(can_edit, |el| {
                 el.cursor_pointer()
-                    .hover(|s| s.bg(ink(0.07)))
+                    .hover(|s| s.bg(ink(0.08)))
                     .on_click(cx.listener(|page, _, window, cx| {
                         page.toggle_model_picker(window, cx);
                     }))
@@ -1101,395 +1205,320 @@ impl ComputerUsePage {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(widgets::row_title(theme, "Default model"))
-                        .child(widgets::meta_line(
-                            theme,
-                            vec![
-                                div()
-                                    .child(SharedString::from(
-                                        "Follow each chat's model (direct tools) or run desktop tasks with a dedicated fast model.",
-                                    ))
-                                    .into_any_element(),
-                            ],
-                        )),
+                        .child(widgets::row_title(theme, "Model")),
                 )
                 .child(trigger),
         );
 
         if self.model_picker_open {
             let providers = self.default_model_providers();
-            let query_empty = self.model_search.read(cx).text().trim().is_empty();
+            let viewed_provider = self.viewed_provider();
+            let searching = !self.model_search.read(cx).text().trim().is_empty();
             let filtered = self.filtered_default_models(cx);
             let follow_selected = choice.is_none();
+            let scroll = self.model_scroll.clone();
 
-            let mut menu = div()
-                .id("computer-use-default-model-menu")
-                .debug_selector(|| "computer-use-default-model-menu".into())
-                .px(px(16.0))
-                .py(px(12.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .bg(ink(0.015))
+            // Left floating provider icon rail (identical to composer CU popover; hidden while searching).
+            let rail: Option<AnyElement> = (!searching && !providers.is_empty()).then(|| {
+                let mut col = div()
+                    .relative()
+                    .w(px(MODEL_RAIL_WIDTH))
+                    .flex_none()
+                    .p(px(MODEL_RAIL_PAD))
+                    .rounded(px(MODEL_RAIL_CARD_RADIUS))
+                    .bg(theme.surface_raised)
+                    .shadow_sm()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(MODEL_RAIL_GAP));
+                for (ix, (pid, title)) in providers.iter().enumerate() {
+                    let is_viewed = viewed_provider.as_deref() == Some(pid.as_str());
+                    let (icon_path, tint) = provider_brand_icon(pid);
+                    let fade: SharedString = format!("settings-cu-rail-{pid}").into();
+                    let icon_color =
+                        rail_mark_color(&fade, is_viewed, tint.unwrap_or(theme.text), theme);
+                    let mark = if icon_path == icons::GLOBAL {
+                        generic_provider_mark(icon_path, pid, is_viewed, icon_color, theme)
+                    } else {
+                        div().flex().items_center().justify_center().child(
+                            icons::icon(icon_path)
+                                .size(px(MODEL_RAIL_ICON))
+                                .text_color(icon_color),
+                        )
+                    };
+                    let selector = format!("settings-cu-provider-tab-{pid}");
+                    let pick_pid = pid.clone();
+                    col = col.child(
+                        div()
+                            .id(("settings-cu-provider-tab", ix))
+                            .debug_selector(move || selector.clone())
+                            .aria_label(title.to_string())
+                            .size(px(MODEL_RAIL_ITEM))
+                            .rounded(px(MODEL_RAIL_RADIUS))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(!is_viewed, |el| {
+                                el.on_hover(motion::hover_listener(fade.clone()))
+                            })
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.selected_provider = Some(pick_pid.clone());
+                                page.model_scroll.set_offset(gpui::Point::default());
+                                cx.notify();
+                            }))
+                            .child(mark),
+                    );
+                }
+                div()
+                    .flex_none()
+                    .p(px(MODEL_RAIL_MARGIN))
+                    .flex()
+                    .flex_col()
+                    .child(col)
+                    .into_any_element()
+            });
+
+            let search_row = div()
+                .flex_none()
+                .h(px(42.0))
+                .px(px(10.0))
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_center()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .id("computer-use-default-follow-chat")
-                        .debug_selector(|| "computer-use-default-follow-chat".into())
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(8.0))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .when(follow_selected, |el| el.bg(ink(0.07)))
-                        .when(can_edit, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(ink(0.05)))
-                                .on_click(cx.listener(|page, _, _, cx| {
-                                    page.pick_default_follow_chat(cx);
-                                }))
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text)
-                                        .child("Follow chat model"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_muted)
-                                        .child("Direct desktop_* tools using whatever model the chat runs on"),
-                                ),
-                        )
-                        .child(div().w(px(16.0)).flex_none().when(follow_selected, |el| {
-                            el.child(
-                                icons::icon(icons::CHECK)
-                                    .size(px(12.0))
-                                    .text_color(theme.text),
-                            )
-                        })),
+                    icons::icon(icons::MAGNIFER)
+                        .size(px(14.0))
+                        .flex_none()
+                        .text_color(theme.text_muted.opacity(0.7)),
                 )
                 .child(
                     div()
-                        .rounded(px(8.0))
-                        .border_1()
-                        .border_color(theme.border)
-                        .bg(ink(0.02))
-                        .px(px(10.0))
-                        .py(px(5.0))
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(13.0))
                         .child(self.model_search.clone()),
                 );
 
-            if query_empty && providers.len() > 1 {
-                let mut filter_bar = div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("computer-use-default-provider-all")
-                            .debug_selector(|| "computer-use-default-provider-all".into())
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .text_size(px(11.0))
-                            .font_weight(if self.model_provider_filter.is_none() {
-                                gpui::FontWeight::MEDIUM
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .bg(if self.model_provider_filter.is_none() {
-                                ink(0.08)
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .text_color(if self.model_provider_filter.is_none() {
-                                theme.text
-                            } else {
-                                theme.text_muted
-                            })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink(0.05)))
-                            .on_click(cx.listener(|page, _, _, cx| {
-                                page.model_provider_filter = None;
-                                cx.notify();
-                            }))
-                            .child("All"),
-                    );
-                for (ix, (pid, title)) in providers.into_iter().enumerate() {
-                    let active = self.model_provider_filter.as_deref() == Some(pid.as_str());
-                    let selector = format!("computer-use-default-provider-{pid}");
-                    let pick_pid = pid.clone();
-                    filter_bar = filter_bar.child(
-                        div()
-                            .id(("computer-use-default-provider", ix))
-                            .debug_selector(move || selector.clone())
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .text_size(px(11.0))
-                            .font_weight(if active {
-                                gpui::FontWeight::MEDIUM
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .bg(if active {
-                                ink(0.08)
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .text_color(if active { theme.text } else { theme.text_muted })
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ink(0.05)))
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.model_provider_filter = Some(pick_pid.clone());
-                                cx.notify();
-                            }))
-                            .child(title),
-                    );
-                }
-                menu = menu.child(filter_bar);
-            }
+            let heading_text: Option<SharedString> = if searching {
+                Some(SharedString::from("Search"))
+            } else {
+                viewed_provider.as_deref().map(provider_display_name)
+            };
+            let heading = heading_text.map(|name| {
+                div()
+                    .px(px(6.0))
+                    .child(popover::menu_heading(theme, &name))
+            });
 
-            let list_body: AnyElement = match &self.models {
-                Loadable::Idle | Loadable::Loading => div()
-                    .px(px(8.0))
-                    .py(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child("Loading models…")
-                    .into_any_element(),
-                Loadable::Error(err) => div()
-                    .px(px(8.0))
-                    .py(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(format!("Couldn't load models: {err}")))
-                    .into_any_element(),
-                Loadable::Ready(_) if filtered.is_empty() => div()
-                    .px(px(8.0))
-                    .py(px(12.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(if query_empty {
-                        "No models available — add a service in Settings → Providers"
-                    } else {
+            let list_children: Vec<AnyElement> = match &self.models {
+                Loadable::Idle | Loadable::Loading => {
+                    vec![empty_list_note(theme, "Loading models…")]
+                }
+                Loadable::Error(err) => {
+                    vec![empty_list_note(
+                        theme,
+                        &format!("Couldn't load models: {err}"),
+                    )]
+                }
+                Loadable::Ready(_) if filtered.is_empty() => vec![empty_list_note(
+                    theme,
+                    if searching {
                         "No models found"
-                    })
-                    .into_any_element(),
-                Loadable::Ready(_) => div()
-                    .id("computer-use-default-model-list")
-                    .max_h(px(220.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(filtered.into_iter().enumerate().map(|(ix, row)| {
+                    } else {
+                        "No models available — add a service in Settings → Providers"
+                    },
+                )],
+                Loadable::Ready(_) => filtered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, row)| {
                         let is_selected = dedicated_cfg.as_ref().is_some_and(|cfg| {
                             computer_use_model_matches(cfg, row.harness, &row.model.id)
                         });
-                        let is_fast = is_fast_computer_use_model(&row.model);
-                        let (icon_path, tint) = provider_brand_icon(&row.provider_id);
-                        let selector = format!("computer-use-default-model-row-{ix}");
+                        let selector = format!("settings-cu-model-row-{ix}");
                         let harness = row.harness;
                         let model_id = row.model.id.clone();
-                        div()
-                            .id(("computer-use-default-model-row", ix))
+                        let mut el = div()
+                            .id(("settings-cu-model-row", ix))
                             .debug_selector(move || selector.clone())
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
+                            .h(px(32.0))
+                            .px(px(8.0))
+                            .rounded(px(8.0))
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
-                            .when(is_selected, |el| el.bg(ink(0.07)))
+                            .gap(px(6.0));
+                        if is_selected {
+                            el = el
+                                .bg(crate::kit::theme::card_selected_bg())
+                                .shadow(crate::kit::theme::card_selected_shadows());
+                        }
+                        el = el
                             .when(can_edit, |el| {
-                                el.cursor_pointer().hover(|s| s.bg(ink(0.05))).on_click(
-                                    cx.listener(move |page, _, _, cx| {
+                                el.cursor_pointer()
+                                    .when(!is_selected, |el| el.hover(|s| s.bg(ink(0.05))))
+                                    .on_click(cx.listener(move |page, _, _, cx| {
                                         page.pick_default_model(harness, model_id.clone(), cx);
-                                    }),
-                                )
+                                    }))
                             })
-                            .child(
-                                icons::icon(icon_path)
-                                    .size(px(13.0))
-                                    .flex_none()
-                                    .text_color(tint.unwrap_or(theme.text_muted)),
-                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
+                                            .min_w_0()
                                             .truncate()
                                             .text_size(px(12.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text)
                                             .child(SharedString::from(row.model.label.clone())),
                                     )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child(row.provider_title.clone()),
-                                    ),
-                            )
-                            .when(is_fast, |el| {
-                                el.child(
-                                    div()
-                                        .flex_none()
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(ink(0.06))
-                                        .text_size(px(10.0))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(theme.text_muted)
-                                        .child("Fast"),
-                                )
-                            })
-                            .child(div().w(px(14.0)).flex_none().when(is_selected, |el| {
-                                el.child(
-                                    icons::icon(icons::CHECK)
-                                        .size(px(12.0))
-                                        .text_color(theme.text),
-                                )
-                            }))
-                    }))
-                    .into_any_element(),
+                                    .when(searching, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted.opacity(0.65))
+                                                .child(row.provider_title.clone()),
+                                        )
+                                    }),
+                            );
+                        el.into_any_element()
+                    })
+                    .collect(),
             };
-            menu = menu.child(list_body);
-            card = card.child(menu);
-        }
 
-        if choice.is_some() {
-            let effort_pills = [
-                (
-                    ReasoningLevel::Minimal,
-                    "computer-use-default-effort-minimal",
-                    "Minimal",
-                ),
-                (
-                    ReasoningLevel::Low,
-                    "computer-use-default-effort-low",
-                    "Low",
-                ),
-                (
-                    ReasoningLevel::Medium,
-                    "computer-use-default-effort-medium",
-                    "Medium",
-                ),
-            ];
-            let segmented = div()
-                .flex_none()
-                .p(px(2.0))
-                .rounded(px(8.0))
-                .bg(ink(0.045))
+            let list_pane = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
                 .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(2.0))
-                .children(effort_pills.into_iter().map(|(level, id, label)| {
-                    let selected = active_effort == level;
-                    div()
-                        .id(id)
-                        .debug_selector(move || id.to_owned())
-                        .h(px(24.0))
-                        .px(px(10.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.5))
-                        .font_weight(if selected {
-                            gpui::FontWeight::MEDIUM
-                        } else {
-                            gpui::FontWeight::NORMAL
-                        })
-                        .bg(if selected {
-                            ink(0.09)
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .text_color(if selected {
-                            theme.text
-                        } else {
-                            theme.text_muted
-                        })
-                        .when(can_edit, |el| {
-                            el.cursor_pointer().hover(|s| s.bg(ink(0.06))).on_click(
-                                cx.listener(move |page, _, _, cx| {
-                                    page.pick_default_reasoning(level, cx);
-                                }),
-                            )
-                        })
-                        .child(SharedString::from(label))
-                }));
-            card = card.child(
-                widgets::card_row(theme, false)
-                    .child(
+                .flex_col()
+                .child(search_row)
+                .children(heading)
+                .child(
+                    div().flex_1().min_h_0().py(px(4.0)).child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .id("settings-cu-model-scroll")
+                            .size_full()
                             .flex()
                             .flex_col()
-                            .child(widgets::row_title(theme, "Reasoning effort"))
-                            .child(widgets::meta_line(
-                                theme,
-                                vec![
-                                    div()
-                                        .child(SharedString::from(
-                                            "Effort level used by the dedicated Computer Use model.",
-                                        ))
-                                        .into_any_element(),
-                                ],
-                            )),
-                    )
-                    .child(segmented),
-            );
-        }
+                            .gap(px(2.0))
+                            .px(px(6.0))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll)
+                            .children(list_children),
+                    ),
+                );
 
-        if show_agy_hint {
+            let top_area = div()
+                .flex_none()
+                .w_full()
+                .h(px(MODEL_TOP_HEIGHT))
+                .overflow_hidden()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .when(follow_selected, |el| el.opacity(0.45))
+                .children(rail)
+                .child(list_pane);
+
+            // Soft-inset bottom tray (zero dividers, zero borders):
+            // Draggable Thinking slider + Follow chat / Background only / Cursor
+            let slider_disabled = follow_selected || !can_edit;
+            let thinking_slider = render_thinking_slider(
+                "settings-cu-thinking",
+                &levels,
+                Some(active_effort),
+                slider_disabled,
+                &self.thinking_slider,
+                theme,
+                |page| &mut page.thinking_slider,
+                ComputerUsePage::pick_default_reasoning,
+                cx,
+            );
+
+            let follow_pill = soft_option_pill(theme, follow_selected, !can_edit)
+                .id("settings-cu-opt-follow-chat")
+                .debug_selector(|| "settings-cu-opt-follow-chat".into())
+                .when(can_edit, |el| {
+                    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            cx.stop_propagation();
+                            page.pick_default_follow_chat(cx);
+                        }))
+                })
+                .child("Follow chat");
+
+            let bg_only_pill = soft_option_pill(theme, bg_only, !can_edit)
+                .id("settings-cu-opt-background-only")
+                .debug_selector(|| "settings-cu-opt-background-only".into())
+                .when(can_edit, |el| {
+                    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            cx.stop_propagation();
+                            page.toggle_default_background_only(cx);
+                        }))
+                })
+                .child("Background only");
+
+            let cursor_pill = soft_option_pill(theme, show_cursor, !can_edit)
+                .id("settings-cu-opt-cursor")
+                .debug_selector(|| "settings-cu-opt-cursor".into())
+                .when(can_edit, |el| {
+                    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|page, _, _, cx| {
+                            cx.stop_propagation();
+                            page.toggle_default_show_cursor(cx);
+                        }))
+                })
+                .child("Cursor");
+
+            let options_row = div()
+                .id("settings-cu-option-pills")
+                .debug_selector(|| "settings-cu-option-pills".into())
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .child(follow_pill)
+                .child(bg_only_pill)
+                .child(cursor_pill);
+
+            let tray = soft_inset_tray()
+                .id("settings-cu-soft-inset-tray")
+                .debug_selector(|| "settings-cu-soft-inset-tray".into())
+                .children(thinking_slider)
+                .child(options_row);
+
             card = card.child(
                 div()
-                    .id("computer-use-default-antigravity-hint")
-                    .debug_selector(|| "computer-use-default-antigravity-hint".into())
-                    .px(px(20.0))
-                    .py(px(10.0))
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_size(px(12.0))
-                    .line_height(px(17.0))
-                    .text_color(theme.text_muted)
-                    .child(CU_ANTIGRAVITY_HINT_TEXT),
+                    .id("computer-use-default-model-menu")
+                    .debug_selector(|| "computer-use-default-model-menu".into())
+                    .w_full()
+                    .px(px(4.0))
+                    .pb(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .child(top_area)
+                    .child(tray),
             );
         }
 
         div()
             .flex()
             .flex_col()
-            .child(Self::section_header(theme, "Execution model", None))
+            .child(Self::section_header(theme, "Model", None))
             .child(card)
             .into_any_element()
     }
@@ -1911,6 +1940,8 @@ mod tests {
                 reason: self.reason.clone(),
                 active_lock: self.active_lock.clone(),
                 default_model: self.settings.default_model.clone(),
+                background_only: self.settings.background_only,
+                show_cursor: self.settings.show_cursor,
             }
         }
     }
@@ -2134,9 +2165,11 @@ mod tests {
         let removed = remove_blocked_bundle_id(&settings, "com.apple.Notes");
         assert!(!has_custom_blocked_bundle_ids(&removed));
 
-        // Reset restores defaults while preserving enabled state and default_model.
+        // Reset restores defaults while preserving enabled state, default_model, and CU options.
         let mut enabled_custom = add_blocked_bundle_id(&settings, "com.example.Banking").unwrap();
         enabled_custom.enabled = true;
+        enabled_custom.background_only = Some(true);
+        enabled_custom.show_cursor = Some(false);
         enabled_custom.default_model = Some(ComputerUseModelChoice::new(
             Some(HarnessId::Pi),
             "openai-codex/gpt-6.1-terra",
@@ -2145,6 +2178,8 @@ mod tests {
         let reset = reset_blocked_bundle_ids(&enabled_custom);
         assert!(reset.enabled);
         assert_eq!(reset.default_model, enabled_custom.default_model);
+        assert_eq!(reset.background_only, Some(true));
+        assert_eq!(reset.show_cursor, Some(false));
         assert_eq!(
             reset.blocked_bundle_ids,
             default_computer_use_blocked_bundle_ids()
@@ -2462,7 +2497,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn computer_use_page_default_execution_model_picker_effort_and_antigravity_hint(
+    fn computer_use_page_unified_soft_inset_model_picker_slider_and_options(
         cx: &mut gpui::TestAppContext,
     ) {
         cx.background_executor.allow_parking();
@@ -2502,22 +2537,34 @@ mod tests {
             })
         });
 
-        // Initially Follow chat: no effort row, no Antigravity hint.
+        // Initially collapsed: single clean Model trigger, zero separate effort row or Antigravity hint.
         assert!(visual.debug_bounds("computer-use-default-model-trigger").is_some());
         assert!(visual.debug_bounds("computer-use-default-effort-low").is_none());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
 
-        // Open chooser and pick GPT-6.1 Terra (row 0).
+        // Open unified divider-free soft-inset CU picker.
         let trigger = visual
             .debug_bounds("computer-use-default-model-trigger")
             .expect("default model trigger");
         visual.simulate_click(trigger.center(), Default::default());
         wait_until(&mut visual, |v| {
-            v.debug_bounds("computer-use-default-model-row-0").is_some()
+            v.debug_bounds("settings-cu-model-row-0").is_some()
         });
+        assert!(visual.debug_bounds("settings-cu-soft-inset-tray").is_some());
+        assert!(visual.debug_bounds("settings-cu-thinking-slider").is_some());
+        assert!(visual.debug_bounds("settings-cu-opt-follow-chat").is_some());
+        assert!(visual.debug_bounds("settings-cu-opt-background-only").is_some());
+        assert!(visual.debug_bounds("settings-cu-opt-cursor").is_some());
         let row0 = visual
-            .debug_bounds("computer-use-default-model-row-0")
-            .expect("row 0");
+            .debug_bounds("settings-cu-model-row-0")
+            .expect("single-line model row 0");
+        assert!(
+            (f32::from(row0.size.height) - 32.0).abs() <= 1.0,
+            "Settings CU model rows must be single-line 32px rows, got {:?}",
+            row0.size.height
+        );
+
+        // 1. Pick GPT-6.1 Terra (row 0) -> picker stays open for live Thinking & option tweaks.
         visual.simulate_click(row0.center(), Default::default());
         wait_until(&mut visual, |v| {
             page.read_with(v, |p, _| {
@@ -2528,13 +2575,18 @@ mod tests {
                     )
             })
         });
+        assert!(visual.debug_bounds("computer-use-default-model-menu").is_some());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
 
-        // Change effort to Medium.
-        let med = visual
-            .debug_bounds("computer-use-default-effort-medium")
-            .expect("medium effort pill");
-        visual.simulate_click(med.center(), Default::default());
+        // 2. Drag Thinking slider to Medium -> persists reasoning=Medium!
+        let track = visual
+            .debug_bounds("settings-cu-thinking-track")
+            .expect("Settings Thinking slider track");
+        let left_pt = gpui::point(track.left() + px(10.0), track.center().y);
+        let right_pt = gpui::point(track.right() - px(4.0), track.center().y);
+        visual.simulate_mouse_down(left_pt, gpui::MouseButton::Left, Default::default());
+        visual.simulate_mouse_move(right_pt, Some(gpui::MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(right_pt, gpui::MouseButton::Left, Default::default());
         wait_until(&mut visual, |v| {
             page.read_with(v, |p, _| {
                 !p.busy
@@ -2545,24 +2597,44 @@ mod tests {
             })
         });
 
-        // Open chooser, filter to Antigravity, select Gemini 4 Flash -> Antigravity hint appears!
-        let trigger = visual
-            .debug_bounds("computer-use-default-model-trigger")
-            .expect("default model trigger");
-        visual.simulate_click(trigger.center(), Default::default());
+        // 3. Toggle Background only & Cursor option pills -> persist & propagate into status!
+        let bg_btn = visual
+            .debug_bounds("settings-cu-opt-background-only")
+            .expect("Background only option");
+        visual.simulate_click(bg_btn.center(), Default::default());
         wait_until(&mut visual, |v| {
-            v.debug_bounds("computer-use-default-provider-antigravity")
-                .is_some()
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded) if loaded.settings.background_only == Some(true)
+                    )
+            })
         });
-        let agy_filter = visual
-            .debug_bounds("computer-use-default-provider-antigravity")
-            .expect("antigravity provider filter");
-        visual.simulate_click(agy_filter.center(), Default::default());
+        let cursor_btn = visual
+            .debug_bounds("settings-cu-opt-cursor")
+            .expect("Cursor option");
+        visual.simulate_click(cursor_btn.center(), Default::default());
         wait_until(&mut visual, |v| {
-            v.debug_bounds("computer-use-default-model-row-0").is_some()
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded) if loaded.settings.show_cursor == Some(false)
+                    )
+            })
+        });
+
+        // 4. Switch provider via left icon rail to Antigravity, select Gemini 4 Flash -> ZERO hint!
+        let agy_tab = visual
+            .debug_bounds("settings-cu-provider-tab-antigravity")
+            .expect("antigravity rail icon");
+        visual.simulate_click(agy_tab.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("settings-cu-model-row-0").is_some()
         });
         let agy_row = visual
-            .debug_bounds("computer-use-default-model-row-0")
+            .debug_bounds("settings-cu-model-row-0")
             .expect("antigravity model row");
         visual.simulate_click(agy_row.center(), Default::default());
         wait_until(&mut visual, |v| {
@@ -2577,44 +2649,42 @@ mod tests {
         assert!(
             visual
                 .debug_bounds("computer-use-default-antigravity-hint")
-                .is_some(),
-            "selecting Antigravity default model must display the speed hint"
+                .is_none(),
+            "Antigravity hint must remain completely removed"
         );
         assert_eq!(
-            state
-                .read_with(&visual, |s, _| s
-                    .computer_use
-                    .as_ref()
-                    .and_then(|c| c.default_model.clone())),
-            Some(ComputerUseModelChoice::new(
-                Some(HarnessId::Antigravity),
-                "gemini-4-flash",
-                Some(ReasoningLevel::Medium),
-            ))
+            state.read_with(&visual, |s, _| {
+                let c = s.computer_use.as_ref().unwrap();
+                (c.default_model.clone(), c.background_only, c.show_cursor)
+            }),
+            (
+                Some(ComputerUseModelChoice::new(
+                    Some(HarnessId::Antigravity),
+                    "gemini-4-flash",
+                    Some(ReasoningLevel::Medium),
+                )),
+                Some(true),
+                Some(false),
+            )
         );
 
-        // Switch back to Follow chat model -> clears default_model and hides hint/effort.
-        let trigger = visual
-            .debug_bounds("computer-use-default-model-trigger")
-            .expect("default model trigger");
-        visual.simulate_click(trigger.center(), Default::default());
-        wait_until(&mut visual, |v| {
-            v.debug_bounds("computer-use-default-follow-chat").is_some()
-        });
+        // 5. Click Follow chat -> clears default_model while preserving background_only & show_cursor!
         let follow = visual
-            .debug_bounds("computer-use-default-follow-chat")
-            .expect("follow chat row");
+            .debug_bounds("settings-cu-opt-follow-chat")
+            .expect("Follow chat pill");
         visual.simulate_click(follow.center(), Default::default());
         wait_until(&mut visual, |v| {
             page.read_with(v, |p, _| {
                 !p.busy
                     && matches!(
                         &p.snapshot,
-                        Loadable::Ready(loaded) if loaded.settings.default_model.is_none()
+                        Loadable::Ready(loaded)
+                            if loaded.settings.default_model.is_none()
+                                && loaded.settings.background_only == Some(true)
+                                && loaded.settings.show_cursor == Some(false)
                     )
             })
         });
-        assert!(visual.debug_bounds("computer-use-default-effort-low").is_none());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
     }
 }

@@ -1,8 +1,8 @@
 //! Composer pickers: RepoPicker (recents + search +
 //! in-app folder browser + clone/create), BranchPicker (search + isolated-
-//! worktree toggle), HarnessModelPicker (provider rail + model list, Pi
-//! locked once the chat exists), TraitsPicker (reasoning ladder + advertised
-//! model options; trigger shows the non-default summary "High · 1M · Fast").
+//! worktree toggle), unified HarnessModelPicker (provider rail + single-line
+//! model list + soft-inset Thinking slider & inline model options; model chip
+//! carries the concise muted traits suffix), and standalone ComputerUsePicker.
 //!
 //! All selections accumulate into a [`DraftConfig`] the composer threads into
 //! the Run command and the `Mutate createChat` call on first send.
@@ -47,11 +47,16 @@ mod pure;
 pub use pure::*;
 mod checkout;
 mod computer_use;
-pub(crate) use computer_use::{CU_ANTIGRAVITY_HINT_TEXT, effective_dedicated_cu_harness};
 mod keyboard;
 mod loads;
 mod render;
+pub(crate) use render::{
+    MODEL_RAIL_CARD_RADIUS, MODEL_RAIL_GAP, MODEL_RAIL_ICON, MODEL_RAIL_ITEM, MODEL_RAIL_MARGIN,
+    MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, MODEL_TOP_HEIGHT, empty_list_note,
+    generic_provider_mark, rail_mark_color,
+};
 mod selections;
+pub(crate) mod slider;
 mod space;
 
 // ---------------------------------------------------------------------------
@@ -230,7 +235,6 @@ enum ModelRail {
 #[derive(Debug, Clone)]
 struct ModelRowData {
     harness: HarnessId,
-    provider_id: String,
     provider_title: SharedString,
     model: Model,
 }
@@ -243,7 +247,6 @@ pub enum PickerKind {
     /// checkout/worktree | New worktree).
     Checkout,
     HarnessModel,
-    Traits,
     /// New-session canvas only: which project the session mints into. A pick
     /// re-keys everything project-derived (refs, harness/model catalogs) via
     /// the state observer.
@@ -296,6 +299,10 @@ pub struct Pickers {
     cu_selected_provider: Option<String>,
     /// Scroll handle for the standalone Computer Use popover's model list.
     cu_model_scroll: gpui::ScrollHandle,
+    /// Drag state for the Chat Model Picker's Thinking slider.
+    model_thinking_slider: slider::ThinkingSliderState,
+    /// Drag state for the standalone Computer Use popover's Thinking slider.
+    cu_thinking_slider: slider::ThinkingSliderState,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     /// Failed catalog loads and when each may run again on its own.
@@ -494,6 +501,8 @@ impl Pickers {
             cu_model_rail: ModelRail::default(),
             cu_selected_provider: None,
             cu_model_scroll: gpui::ScrollHandle::new(),
+            model_thinking_slider: slider::ThinkingSliderState::new(),
+            cu_thinking_slider: slider::ThinkingSliderState::new(),
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             retries: loads::CatalogRetries::default(),
@@ -811,6 +820,8 @@ impl Pickers {
 
     /// Begin the exit animation (shared by every close path).
     fn animate_close(&mut self, cx: &mut Context<Self>) {
+        self.model_thinking_slider.reset();
+        self.cu_thinking_slider.reset();
         if self.open.begin_close() {
             cx.spawn(async move |view, cx| {
                 cx.background_executor()
@@ -844,11 +855,13 @@ impl Pickers {
     }
 
     fn toggle(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
-        // Temporary Side Chat: only the model/traits chips are live — its
-        // checkout and target are the parent's, fixed.
-        if self.side_chat && !matches!(kind, PickerKind::HarnessModel | PickerKind::Traits) {
+        // Temporary Side Chat: only the unified model picker (which includes
+        // Thinking + model options) is live — checkout/target stay fixed.
+        if self.side_chat && kind != PickerKind::HarnessModel {
             return;
         }
+        self.model_thinking_slider.reset();
+        self.cu_thinking_slider.reset();
         // A press that found this picker open closes it — the card's
         // `on_mouse_down_out` already began the close on that same press,
         // so by click time the popup reads as closed and a plain toggle
@@ -925,7 +938,7 @@ impl Pickers {
                 CheckoutKind::NewWorktree => 1,
             },
             PickerKind::Branch => self.selected_ref_index(cx),
-            PickerKind::HarnessModel | PickerKind::Traits => self.selected_model_index(cx),
+            PickerKind::HarnessModel => self.selected_model_index(cx),
             PickerKind::ComputerUse => self.cu_selected_model_index(cx),
             PickerKind::Space => self.selected_space_index(cx),
             PickerKind::Device => self.selected_device_index(cx),
@@ -987,7 +1000,7 @@ impl Pickers {
             // worktree+branch, terminals switch refs) — every open
             // revalidates, keeping stale rows visible until fresh ones land.
             PickerKind::Branch | PickerKind::Checkout => self.ensure_refs(true, cx),
-            PickerKind::HarnessModel | PickerKind::Traits | PickerKind::ComputerUse => {
+            PickerKind::HarnessModel | PickerKind::ComputerUse => {
                 // Force: the enabled set moves under us (Settings → Agents,
                 // possibly from another viewer) — every open revalidates,
                 // keeping current rows visible until the fresh catalog lands.

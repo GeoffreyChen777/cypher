@@ -803,17 +803,27 @@ impl DesktopController {
         self.inner.settings.load()
     }
 
-    /// Persist device-local Computer Use settings. Disabling Computer Use
-    /// immediately aborts and releases any active desktop lock.
+    /// Persist device-local Computer Use settings. Disabling Computer Use or changing
+    /// blocked apps / default execution model immediately aborts and releases any active
+    /// desktop lock. Toggling `background_only` or `show_cursor` alone takes effect on
+    /// the next desktop tool call without unnecessarily killing active runs.
     pub fn set_settings(
         &self,
         settings: &ComputerUseSettings,
     ) -> Result<ComputerUseSettings, EngineError> {
         let previous = self.inner.settings.load()?;
         let saved = self.inner.settings.save(settings)?;
-        if !saved.enabled || previous != saved {
+        let structural_change = !saved.enabled
+            || previous.enabled != saved.enabled
+            || previous.blocked_bundle_ids != saved.blocked_bundle_ids
+            || previous.default_model != saved.default_model;
+        if structural_change {
             self.inner
                 .release_lock(None, ReleaseReason::SettingsDisabled, false);
+        } else if saved.show_cursor == Some(false)
+            && let Some(active) = lock(&self.inner.lock_state).as_ref()
+        {
+            let _ = active.backend.hide_overlay();
         }
         Ok(saved)
     }
@@ -821,14 +831,23 @@ impl DesktopController {
     /// Query platform eligibility, macOS TCC permission states, and active lock holder.
     pub fn status(&self) -> ComputerUseStatus {
         let host = lock(&self.inner.host).clone();
-        let (enabled, default_model, settings_error) = match self.inner.settings.load() {
-            Ok(s) => (s.enabled, s.default_model, None),
-            Err(err) => (
-                false,
-                None,
-                Some(format!("Failed to load Computer Use settings: {err}")),
-            ),
-        };
+        let (enabled, default_model, background_only, show_cursor, settings_error) =
+            match self.inner.settings.load() {
+                Ok(s) => (
+                    s.enabled,
+                    s.default_model,
+                    s.background_only,
+                    s.show_cursor,
+                    None,
+                ),
+                Err(err) => (
+                    false,
+                    None,
+                    None,
+                    None,
+                    Some(format!("Failed to load Computer Use settings: {err}")),
+                ),
+            };
         let (platform_supported, screen_recording, accessibility, tcc_error) =
             match host.backend.tcc_status() {
                 Ok(TccStatus {
@@ -921,6 +940,8 @@ impl DesktopController {
             reason,
             active_lock,
             default_model,
+            background_only,
+            show_cursor,
         }
     }
 
@@ -1068,6 +1089,17 @@ impl DesktopController {
         self.inner
             .release_lock(Some(chat_id), reason, false)
             .is_some()
+    }
+
+    /// Hide the virtual cursor / click-ripple overlay if `chat_id` currently holds the desktop lock
+    /// (never hides the safety HUD).
+    pub fn hide_overlay_for_chat(&self, chat_id: &str) {
+        if let Some(active) = lock(&self.inner.lock_state)
+            .as_ref()
+            .filter(|a| a.chat_id == chat_id)
+        {
+            let _ = active.backend.hide_overlay();
+        }
     }
 
     /// Lazily acquire (or refresh) the single-session lock for `chat_id` and return
@@ -1430,7 +1462,13 @@ impl DesktopController {
                 .as_ref()
                 .map(|w| (w.pid, w.window_id))
         });
-        let background_only = tracker.as_ref().is_some_and(|t| lock(t).background_only);
+        let (session_background_only, session_show_cursor) =
+            self.inner.effective_session_options(chat_id);
+        let background_only =
+            session_background_only || tracker.as_ref().is_some_and(|t| lock(t).background_only);
+        if !session_show_cursor {
+            let _ = guard.backend.hide_overlay();
+        }
         let deadline = guard.call_deadline;
         let previous = self.bound(&guard);
         let mut entered = false;
@@ -3798,8 +3836,13 @@ impl DesktopController {
                     reason: "desktop control stopped".into(),
                 });
             }
+            let (_, show_cursor) = inner.effective_session_options(&chat_id);
+            if !show_cursor {
+                let _ = backend.hide_overlay();
+            }
             let mut target = DesktopTarget::from_window(&win, focus_mode);
             target.ax_identity = ax_identity;
+            target.show_overlay = show_cursor;
             input_attempted.store(true, std::sync::atomic::Ordering::Release);
             let mut out = match backend.perform_action_targeted(
                 &action,
@@ -4520,7 +4563,7 @@ impl DesktopInner {
         win: &WindowInfo,
         backend: &dyn DesktopBackend,
     ) -> Option<u64> {
-        if self.is_read_only_session(chat_id) {
+        if self.is_read_only_session(chat_id) || self.effective_session_options(chat_id).0 {
             return None;
         }
         let key = ApprovalKey::window(win);
@@ -4553,6 +4596,29 @@ impl DesktopInner {
         lock(&self.runtime)
             .as_ref()
             .map(|r| (r.sessions.clone(), r.workspace.clone()))
+    }
+
+    pub(super) fn effective_session_options(&self, chat_id: &str) -> (bool, bool) {
+        let settings = self.settings.load().ok();
+        let chat_cu = self
+            .runtime_links()
+            .and_then(|(_, workspace)| {
+                workspace
+                    .launch_config(chat_id)
+                    .or_else(|| workspace.chat(chat_id).ok().flatten().and_then(|c| c.config))
+            })
+            .and_then(|c| c.computer_use);
+        let background_only = chat_cu
+            .as_ref()
+            .and_then(|c| c.background_only)
+            .or_else(|| settings.as_ref().and_then(|s| s.background_only))
+            .unwrap_or(false);
+        let show_cursor = chat_cu
+            .as_ref()
+            .and_then(|c| c.show_cursor)
+            .or_else(|| settings.as_ref().and_then(|s| s.show_cursor))
+            .unwrap_or(true);
+        (background_only, show_cursor)
     }
 
     pub(super) fn ensure_session_computer_use_enabled(

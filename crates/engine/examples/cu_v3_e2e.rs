@@ -1352,6 +1352,7 @@ mod runner {
             bundle_id: Some("ai.mvp-lab.cypher".into()),
             app_name: Some("Cypher".into()),
             focus_mode: FocusMode::Background,
+            show_overlay: true,
         };
         assert_eq!(
             backend.perform_action_targeted(

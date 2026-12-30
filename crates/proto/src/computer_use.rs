@@ -155,6 +155,14 @@ pub struct ComputerUseSettings {
     /// Optional host-local default dedicated execution model (`None` = Follow chat model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ComputerUseModelChoice>,
+    /// Device-local default for background-only desktop control (`None` / `Some(false)` = allow
+    /// automatic guarded foreground fallback; `Some(true)` = strictly background-only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_only: Option<bool>,
+    /// Device-local default for virtual cursor & click-ripple overlay (`None` / `Some(true)` = show
+    /// overlay; `Some(false)` = hide overlay while always keeping safety HUD active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cursor: Option<bool>,
 }
 
 impl Default for ComputerUseSettings {
@@ -163,6 +171,8 @@ impl Default for ComputerUseSettings {
             enabled: false,
             blocked_bundle_ids: default_computer_use_blocked_bundle_ids(),
             default_model: None,
+            background_only: None,
+            show_cursor: None,
         }
     }
 }
@@ -229,7 +239,19 @@ impl ComputerUseSettings {
                 .default_model
                 .as_ref()
                 .and_then(ComputerUseModelChoice::normalized),
+            background_only: self.background_only,
+            show_cursor: self.show_cursor,
         }
+    }
+
+    /// Effective background-only default (`false` when unset).
+    pub fn effective_background_only(&self) -> bool {
+        self.background_only.unwrap_or(false)
+    }
+
+    /// Effective virtual cursor overlay default (`true` when unset).
+    pub fn effective_show_cursor(&self) -> bool {
+        self.show_cursor.unwrap_or(true)
     }
 }
 
@@ -281,6 +303,24 @@ pub struct ComputerUseStatus {
     /// Current persisted host-local default dedicated execution model (`None` = Follow chat model).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<ComputerUseModelChoice>,
+    /// Current persisted host-local background-only default (`None` / `Some(false)` = off).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_only: Option<bool>,
+    /// Current persisted host-local virtual cursor overlay default (`None` / `Some(true)` = on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cursor: Option<bool>,
+}
+
+impl ComputerUseStatus {
+    /// Effective host-local background-only default (`false` when unset).
+    pub fn effective_background_only(&self) -> bool {
+        self.background_only.unwrap_or(false)
+    }
+
+    /// Effective host-local virtual cursor overlay default (`true` when unset).
+    pub fn effective_show_cursor(&self) -> bool {
+        self.show_cursor.unwrap_or(true)
+    }
 }
 
 /// macOS System Settings privacy pane targeted by `OpenComputerUseSystemSettings`.
@@ -392,10 +432,14 @@ mod tests {
                 "  openai-codex/gpt-6.1-terra  ",
                 Some(crate::ReasoningLevel::Low),
             )),
+            background_only: Some(true),
+            show_cursor: Some(false),
         };
         assert!(raw.validate().is_ok());
         let normalized = raw.normalized();
         assert!(normalized.enabled);
+        assert_eq!(normalized.background_only, Some(true));
+        assert_eq!(normalized.show_cursor, Some(false));
         assert_eq!(
             normalized.default_model,
             Some(ComputerUseModelChoice::new(
@@ -487,12 +531,20 @@ mod tests {
         let base = ComputerUseSettings::default();
         let raw = serde_json::to_string(&base).unwrap();
         assert!(!raw.contains("defaultModel"), "expected omission: {raw}");
+        assert!(!raw.contains("backgroundOnly"), "expected omission: {raw}");
+        assert!(!raw.contains("showCursor"), "expected omission: {raw}");
+        assert!(!base.effective_background_only());
+        assert!(base.effective_show_cursor());
 
         let legacy: ComputerUseSettings =
             serde_json::from_str(r#"{"enabled":true,"blockedBundleIds":["com.example.App"]}"#)
                 .unwrap();
         assert!(legacy.enabled);
         assert_eq!(legacy.default_model, None);
+        assert_eq!(legacy.background_only, None);
+        assert_eq!(legacy.show_cursor, None);
+        assert!(!legacy.effective_background_only());
+        assert!(legacy.effective_show_cursor());
 
         let configured = ComputerUseSettings {
             enabled: true,
@@ -502,6 +554,8 @@ mod tests {
                 "gemini-4-flash",
                 Some(crate::ReasoningLevel::Minimal),
             )),
+            background_only: Some(true),
+            show_cursor: Some(false),
         };
         let json = serde_json::to_value(&configured).unwrap();
         assert_eq!(
@@ -512,8 +566,12 @@ mod tests {
                 "reasoning": "minimal"
             })
         );
+        assert_eq!(json["backgroundOnly"], serde_json::json!(true));
+        assert_eq!(json["showCursor"], serde_json::json!(false));
         let parsed: ComputerUseSettings = serde_json::from_value(json).unwrap();
         assert_eq!(parsed, configured);
+        assert!(parsed.effective_background_only());
+        assert!(!parsed.effective_show_cursor());
     }
 
     #[test]

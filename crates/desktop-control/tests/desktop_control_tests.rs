@@ -2210,6 +2210,7 @@ fn chromium_family_classification_and_background_target_routing_contract() {
         bundle_id: Some("ai.mvp-lab.cypher".into()),
         app_name: Some("Cypher".into()),
         focus_mode: FocusMode::Background,
+        show_overlay: true,
     };
     assert_eq!(
         backend.perform_action_targeted(
@@ -2236,6 +2237,7 @@ fn chromium_family_classification_and_background_target_routing_contract() {
         bundle_id: Some("com.1password.1password".into()),
         app_name: Some("1Password".into()),
         focus_mode: FocusMode::Background,
+        show_overlay: true,
     };
     assert_eq!(
         backend.perform_action_targeted(

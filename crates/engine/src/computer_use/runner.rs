@@ -679,11 +679,14 @@ impl DesktopController {
     pub(super) async fn run_delegated(
         &self,
         parent_chat_id: &str,
-        parsed: DesktopRunArgs,
+        mut parsed: DesktopRunArgs,
         tool_call_id: Option<String>,
         grant: Option<&str>,
     ) -> Result<DesktopToolReply, DesktopToolError> {
         let call_start = Instant::now();
+        if self.inner.effective_session_options(parent_chat_id).0 {
+            parsed.background_only = true;
+        }
         let (sessions, workspace) = self.inner.runtime_links().ok_or_else(|| {
             DesktopToolError::ToolFailed(
                 "desktop_run is unavailable: engine sessions runtime is not attached.".into(),

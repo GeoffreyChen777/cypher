@@ -1719,6 +1719,8 @@ mod tests {
                             reason: None,
                             active_lock: None,
                             default_model: None,
+                            background_only: None,
+                            show_cursor: None,
                         })
                     }
                     methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS => {

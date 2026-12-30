@@ -210,6 +210,7 @@ pub fn reasoning_label(level: ReasoningLevel) -> &'static str {
 /// Fast", Cursor's "Agent · Balance"). Defaults are spelled out rather than
 /// hidden so the run's configuration reads without opening the popover; `None`
 /// only when the model has nothing to describe (no ladder, no options).
+#[cfg(test)]
 pub fn traits_summary(
     model: Option<&Model>,
     reasoning: Option<ReasoningLevel>,
@@ -238,9 +239,97 @@ pub fn traits_summary(
     }
 }
 
+/// Identify a binary toggle-style `ModelOption` (2 choices where one is a
+/// baseline/off value like `Normal`, `Standard`, `Off`, `Disabled`, `None`,
+/// `False`, or `200K`) and return `(off_choice, on_choice)`.
+///
+/// Peer binary options (such as `Agent` / `Plan`) and multi-choice options
+/// return `None` so callers render each choice as its own compact pill.
+pub(crate) fn binary_toggle_option(
+    option: &cypher_proto::ModelOption,
+) -> Option<(
+    &cypher_proto::ModelOptionChoice,
+    &cypher_proto::ModelOptionChoice,
+)> {
+    if option.choices.len() != 2 {
+        return None;
+    }
+    let is_baseline = |c: &cypher_proto::ModelOptionChoice| {
+        let id = c.id.trim().to_ascii_lowercase();
+        let label = c.label.trim().to_ascii_lowercase();
+        matches!(
+            id.as_str(),
+            "normal" | "standard" | "off" | "none" | "disabled" | "default" | "false" | "200k"
+        ) || matches!(
+            label.as_str(),
+            "normal" | "standard" | "off" | "none" | "disabled" | "default" | "false" | "200k"
+        )
+    };
+    let a = &option.choices[0];
+    let b = &option.choices[1];
+    match (is_baseline(a), is_baseline(b)) {
+        (true, false) => Some((a, b)),
+        (false, true) => Some((b, a)),
+        _ => None,
+    }
+}
+
+/// Concise label shown on a binary toggle pill (`Fast`, `1M`, or the option's
+/// own label when the `on` choice is a generic `"On"` / `"Enabled"`).
+pub(crate) fn binary_toggle_pill_label<'a>(
+    option: &'a cypher_proto::ModelOption,
+    on_choice: &'a cypher_proto::ModelOptionChoice,
+) -> &'a str {
+    let lower = on_choice.label.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "on" | "enabled" | "true" | "yes") {
+        option.label.as_str()
+    } else {
+        on_choice.label.as_str()
+    }
+}
+
+/// Concise muted suffix rendered inside the unified composer model chip
+/// (e.g., `"High"` or `"High · Fast"` or `"High · 1M · Fast"`): shows the
+/// effective reasoning level plus any active non-baseline option picks without
+/// cluttering the chip with inactive default labels like `"Normal"` / `"Standard"`.
+pub fn model_chip_traits_suffix(
+    model: Option<&Model>,
+    reasoning: Option<ReasoningLevel>,
+    selections: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(level) = reasoning {
+        parts.push(reasoning_label(level).to_string());
+    }
+    if let Some(model) = model {
+        for option in &model.options {
+            let choice_id = selections
+                .get(&option.id)
+                .and_then(|v| v.as_str())
+                .filter(|id| option.choices.iter().any(|c| c.id == *id))
+                .unwrap_or(&option.default_choice);
+            if let Some((_off, on)) = binary_toggle_option(option) {
+                if choice_id == on.id {
+                    parts.push(binary_toggle_pill_label(option, on).to_string());
+                }
+            } else if choice_id != option.default_choice
+                && let Some(choice) = option.choices.iter().find(|c| c.id == choice_id)
+            {
+                parts.push(choice.label.clone());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 /// Whether any trait departs from its default — the trigger brightens only
 /// then, so a customized run still stands out now that the summary always
 /// names the effective choices.
+#[cfg(test)]
 pub fn traits_customized(
     model: Option<&Model>,
     reasoning: Option<ReasoningLevel>,
@@ -615,7 +704,7 @@ pub const COMPUTER_USE_REASONING_LEVELS: [ReasoningLevel; 3] = [
 /// Canonicalize a `ChatComputerUseConfig` before persisting: trims a dedicated
 /// model id and strips `harness`/`reasoning` whenever disabled or following
 /// the chat model. Preserves explicit Follow chat (`enabled: true, model: None`)
-/// so it remains distinct from `None` ("Use host default from Settings").
+/// and per-session `background_only` / `show_cursor` overrides while enabled.
 pub fn normalize_computer_use_config(cfg: ChatComputerUseConfig) -> ChatComputerUseConfig {
     let model = if cfg.enabled {
         cfg.dedicated_model().map(str::to_owned)
@@ -627,6 +716,8 @@ pub fn normalize_computer_use_config(cfg: ChatComputerUseConfig) -> ChatComputer
         harness: model.as_ref().and(cfg.harness),
         reasoning: model.as_ref().and(cfg.reasoning),
         model,
+        background_only: cfg.enabled.then_some(cfg.background_only).flatten(),
+        show_cursor: cfg.enabled.then_some(cfg.show_cursor).flatten(),
     }
 }
 

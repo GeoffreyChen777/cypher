@@ -280,6 +280,19 @@ fn traits_summary_formats_non_defaults() {
         traits_summary(Some(&model), Some(ReasoningLevel::High), &selections),
         Some("High · 1M · Fast".to_string())
     );
+    assert_eq!(
+        model_chip_traits_suffix(Some(&model), Some(ReasoningLevel::High), &selections),
+        Some("High · 1M · Fast".to_string())
+    );
+    // All defaults: model chip suffix stays concise (reasoning only, no "Standard · Normal" noise).
+    assert_eq!(
+        model_chip_traits_suffix(Some(&model), Some(ReasoningLevel::High), &serde_json::Map::new()),
+        Some("High".to_string())
+    );
+    assert_eq!(
+        model_chip_traits_suffix(Some(&model), None, &serde_json::Map::new()),
+        None
+    );
     // All defaults: the effective choices still read on the trigger.
     assert_eq!(
         traits_summary(Some(&model), None, &serde_json::Map::new()),
@@ -1390,6 +1403,8 @@ fn eligible_computer_use_status(
         reason: None,
         active_lock: None,
         default_model: None,
+        background_only: None,
+        show_cursor: None,
     }
 }
 
@@ -1598,15 +1613,217 @@ fn computer_use_pure_helpers_summary_tooltip_fast_and_matching() {
         "   ",
         Some(ReasoningLevel::Medium),
     );
-    assert_eq!(
-        normalize_computer_use_config(dirty.clone()),
-        ChatComputerUseConfig::follow_chat()
-    );
+    dirty.background_only = Some(true);
+    dirty.show_cursor = Some(false);
+    let mut expected_follow = ChatComputerUseConfig::follow_chat();
+    expected_follow.background_only = Some(true);
+    expected_follow.show_cursor = Some(false);
+    assert_eq!(normalize_computer_use_config(dirty.clone()), expected_follow);
     dirty.enabled = false;
     assert_eq!(
         normalize_computer_use_config(dirty),
         ChatComputerUseConfig::disabled()
     );
+}
+
+#[gpui::test]
+fn chat_model_picker_has_slider_inline_options_merged_chip_suffix_and_no_cu_chrome(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            p.catalog_owner = Some("local-mac".into());
+            p.harnesses = Loadable::Ready(vec![HarnessDescriptor {
+                id: HarnessId::Pi,
+                name: "Pi".into(),
+                supports_steering: true,
+                steering_mode: cypher_proto::SteeringMode::StepBoundary,
+                reasoning_levels: Vec::new(),
+                installed: true,
+                enabled: Some(true),
+            }]);
+            let mut neon = bare_model("openai-codex/gemini-4-neon", "Gemini 4 Neon");
+            neon.description = Some("Verbose description that must never create a second row line".into());
+            neon.reasoning_levels = vec![
+                ReasoningLevel::Minimal,
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::Max,
+            ];
+            neon.options = vec![
+                ModelOption {
+                    id: "speed".into(),
+                    label: "Speed".into(),
+                    choices: vec![
+                        ModelOptionChoice {
+                            id: "normal".into(),
+                            label: "Normal".into(),
+                        },
+                        ModelOptionChoice {
+                            id: "fast".into(),
+                            label: "Fast".into(),
+                        },
+                    ],
+                    default_choice: "normal".into(),
+                },
+                ModelOption {
+                    id: "contextWindow".into(),
+                    label: "Context Window".into(),
+                    choices: vec![
+                        ModelOptionChoice {
+                            id: "200k".into(),
+                            label: "200K".into(),
+                        },
+                        ModelOptionChoice {
+                            id: "1m".into(),
+                            label: "1M".into(),
+                        },
+                    ],
+                    default_choice: "200k".into(),
+                },
+                ModelOption {
+                    id: "mode".into(),
+                    label: "Mode".into(),
+                    choices: vec![
+                        ModelOptionChoice {
+                            id: "agent".into(),
+                            label: "Agent".into(),
+                        },
+                        ModelOptionChoice {
+                            id: "plan".into(),
+                            label: "Plan".into(),
+                        },
+                    ],
+                    default_choice: "agent".into(),
+                },
+            ];
+            let flash = bare_model("openai-codex/gemini-4-flash", "Gemini 4 Flash");
+            p.store_models(HarnessId::Pi, Loadable::Ready(vec![neon, flash]));
+            p
+        });
+        (state, pickers)
+    });
+
+    let window = cx.open_window(gpui::size(px(800.0), px(720.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 560.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // Standalone Traits chip is gone; model chip carries the concise suffix.
+    assert!(visual.debug_bounds("picker-traits").is_none());
+    assert!(visual.debug_bounds("picker-model").is_some());
+    assert!(visual.debug_bounds("picker-model-suffix").is_some());
+
+    // Open Chat Model Picker.
+    let model_btn = visual.debug_bounds("picker-model").expect("model chip");
+    visual.simulate_click(model_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+
+    assert!(visual.debug_bounds("model-picker-popover").is_some());
+    let row0 = visual.debug_bounds("model-row-0").expect("single-line row 0");
+    assert!(
+        (f32::from(row0.size.height) - 32.0).abs() <= 1.0,
+        "model rows must be crisp single-line 32px rows, got {:?}",
+        row0.size.height
+    );
+    assert!(visual.debug_bounds("model-soft-inset-tray").is_some());
+    assert!(visual.debug_bounds("model-thinking-slider").is_some());
+    assert!(visual.debug_bounds("model-option-speed").is_some());
+    assert!(visual.debug_bounds("model-option-contextWindow").is_some());
+    assert!(visual.debug_bounds("model-option-mode-agent").is_some());
+    assert!(visual.debug_bounds("model-option-mode-plan").is_some());
+
+    // ZERO CU switch or CU controls inside Chat Model Picker!
+    assert!(visual.debug_bounds("cu-popover-session-toggle").is_none());
+    assert!(visual.debug_bounds("cu-popover-footer-toggle").is_none());
+    assert!(visual.debug_bounds("cu-opt-background-only").is_none());
+    assert!(visual.debug_bounds("cu-opt-cursor").is_none());
+    assert!(visual.debug_bounds("model-cu-footer").is_none());
+
+    // 1. Click a tick label on the Thinking slider -> updates reasoning, keeps popover open!
+    let low_tick = visual
+        .debug_bounds("model-thinking-low")
+        .expect("Low tick on Thinking slider");
+    visual.simulate_click(low_tick.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("model-picker-popover").is_some(),
+        "adjusting Thinking must keep Chat Model Picker open"
+    );
+    pickers.read_with(&visual, |p, cx| {
+        assert_eq!(p.resolved(cx).reasoning, Some(ReasoningLevel::Low));
+    });
+
+    // 2. Drag along the Thinking slider track to the right edge -> snaps to Max!
+    let track = visual
+        .debug_bounds("model-thinking-track")
+        .expect("Thinking slider track");
+    let left_pt = gpui::point(track.left() + px(10.0), track.center().y);
+    let right_pt = gpui::point(track.right() - px(4.0), track.center().y);
+    visual.simulate_mouse_down(left_pt, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(right_pt, Some(gpui::MouseButton::Left), Default::default());
+    visual.simulate_mouse_up(right_pt, gpui::MouseButton::Left, Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("model-picker-popover").is_some());
+    pickers.read_with(&visual, |p, cx| {
+        assert_eq!(p.resolved(cx).reasoning, Some(ReasoningLevel::Max));
+    });
+
+    // 3. Toggle binary options (Fast, 1M) and peer option (Plan) in one click -> keeps popover open!
+    let fast_pill = visual.debug_bounds("model-option-speed").expect("Fast pill");
+    visual.simulate_click(fast_pill.center(), Default::default());
+    redraw_visual(&mut visual);
+    let ctx_pill = visual
+        .debug_bounds("model-option-contextWindow")
+        .expect("1M pill");
+    visual.simulate_click(ctx_pill.center(), Default::default());
+    redraw_visual(&mut visual);
+    let plan_pill = visual
+        .debug_bounds("model-option-mode-plan")
+        .expect("Plan pill");
+    visual.simulate_click(plan_pill.center(), Default::default());
+    redraw_visual(&mut visual);
+
+    assert!(visual.debug_bounds("model-picker-popover").is_some());
+    pickers.read_with(&visual, |p, cx| {
+        let resolved = p.resolved(cx);
+        assert_eq!(
+            resolved.model_options.get("speed").and_then(|v| v.as_str()),
+            Some("fast")
+        );
+        assert_eq!(
+            resolved
+                .model_options
+                .get("contextWindow")
+                .and_then(|v| v.as_str()),
+            Some("1m")
+        );
+        assert_eq!(
+            resolved.model_options.get("mode").and_then(|v| v.as_str()),
+            Some("plan")
+        );
+    });
+
+    // 4. Narrow mode hides the model chip suffix without breaking the trigger.
+    pickers.update(&mut visual, |p, cx| p.set_narrow(true, cx));
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("picker-model-suffix").is_none());
+    let _ = state;
 }
 
 #[gpui::test]
@@ -1773,7 +1990,7 @@ fn model_picker_is_pure_and_cu_pill_only_appears_for_cu_active_or_used_sessions(
 }
 
 #[gpui::test]
-fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_link(
+fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_toggle(
     cx: &mut gpui::TestAppContext,
 ) {
     use gpui::AppContext;
@@ -1823,7 +2040,7 @@ fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_lin
         (state, pickers)
     });
 
-    let window = cx.open_window(gpui::size(px(800.0), px(640.0)), |_, _| PickerHarnessView {
+    let window = cx.open_window(gpui::size(px(800.0), px(720.0)), |_, _| PickerHarnessView {
         pickers: pickers.clone(),
         width: 560.0,
     });
@@ -1838,33 +2055,88 @@ fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_lin
         );
     });
 
-    // Click standalone CU monitor pill -> opens dedicated `cu-session-popover`.
+    // Click standalone CU monitor pill -> opens unified divider-free soft-inset popover.
     let cu_btn = visual
         .debug_bounds("picker-computer-use")
         .expect("standalone CU pill");
     visual.simulate_click(cu_btn.center(), Default::default());
     redraw_visual(&mut visual);
     assert!(visual.debug_bounds("cu-session-popover").is_some());
-    assert!(visual.debug_bounds("cu-mode-default").is_some());
-    assert!(visual.debug_bounds("cu-mode-follow-chat").is_some());
-    assert!(visual.debug_bounds("cu-popover-open-settings").is_some());
-    assert!(visual.debug_bounds("cu-popover-antigravity-hint").is_none());
+    let body_bounds = visual.debug_bounds("cu-popover-body").expect("top body");
+    let tray_bounds = visual
+        .debug_bounds("cu-soft-inset-tray")
+        .expect("soft inset tray");
+    let footer_bounds = visual
+        .debug_bounds("cu-popover-footer-toggle")
+        .expect("last-row CU toggle");
+    assert!(
+        tray_bounds.top() >= body_bounds.bottom()
+            && footer_bounds.top() >= tray_bounds.bottom(),
+        "layout order must be top model area -> soft inset tray -> last-row CU switch"
+    );
+    let cu_row0 = visual
+        .debug_bounds("cu-model-row-0")
+        .expect("single-line CU model row");
+    assert!(
+        (f32::from(cu_row0.size.height) - 32.0).abs() <= 1.0,
+        "CU model rows must be single-line 32px rows, got {:?}",
+        cu_row0.size.height
+    );
+    assert!(visual.debug_bounds("cu-opt-default").is_some());
+    assert!(visual.debug_bounds("cu-opt-follow-chat").is_some());
+    assert!(visual.debug_bounds("cu-opt-background-only").is_some());
+    assert!(visual.debug_bounds("cu-opt-cursor").is_some());
+    assert!(visual.debug_bounds("cu-opt-settings").is_some());
+    assert!(
+        visual.debug_bounds("cu-opt-stop").is_none(),
+        "Stop pill must stay hidden when this chat does not hold the active lock"
+    );
+    assert!(
+        visual.debug_bounds("cu-popover-antigravity-hint").is_none(),
+        "Antigravity hint must be completely removed"
+    );
 
-    // 1. Click `Follow chat` -> persists explicit Some(follow_chat()), distinct from None!
+    // 1. Toggle `Background only` and `Cursor` while inheriting host default -> materializes
+    //    effective dedicated model + stores real per-session options!
+    let bg_btn = visual
+        .debug_bounds("cu-opt-background-only")
+        .expect("Background only pill");
+    visual.simulate_click(bg_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    let cursor_btn = visual.debug_bounds("cu-opt-cursor").expect("Cursor pill");
+    visual.simulate_click(cursor_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    state.read_with(&visual, |s, _| {
+        let cu = s
+            .selected_chat_row()
+            .and_then(|c| c.config.as_ref())
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("session override");
+        assert_eq!(cu.model.as_deref(), Some("openai-codex/gpt-6.1-terra"));
+        assert_eq!(cu.background_only, Some(true));
+        assert_eq!(cu.show_cursor, Some(false));
+    });
+
+    // 2. Click `Follow chat` -> switches to Follow chat while preserving background_only & show_cursor!
     let follow = visual
-        .debug_bounds("cu-mode-follow-chat")
-        .expect("follow chat mode row");
+        .debug_bounds("cu-opt-follow-chat")
+        .expect("Follow chat pill");
     visual.simulate_click(follow.center(), Default::default());
     redraw_visual(&mut visual);
     state.read_with(&visual, |s, _| {
         let cu = s
             .selected_chat_row()
             .and_then(|c| c.config.as_ref())
-            .and_then(|c| c.computer_use.as_ref());
-        assert_eq!(cu, Some(&ChatComputerUseConfig::follow_chat()));
+            .and_then(|c| c.computer_use.as_ref())
+            .expect("follow chat config");
+        assert!(cu.enabled);
+        assert_eq!(cu.model, None);
+        assert_eq!(cu.background_only, Some(true));
+        assert_eq!(cu.show_cursor, Some(false));
     });
 
-    // 2. Pick cross-harness Antigravity session override -> shows hint + enables effort pills!
+    // 3. Pick cross-harness Antigravity model -> exits Follow chat, NO Antigravity hint,
+    //    and draggable Thinking slider commits Medium!
     let agy_tab = visual
         .debug_bounds("cu-provider-tab-antigravity")
         .expect("antigravity tab");
@@ -1874,15 +2146,17 @@ fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_lin
     visual.simulate_click(flash_row.center(), Default::default());
     redraw_visual(&mut visual);
     assert!(
-        visual
-            .debug_bounds("cu-popover-antigravity-hint")
-            .is_some(),
-        "dedicated Antigravity session override must show speed hint"
+        visual.debug_bounds("cu-popover-antigravity-hint").is_none(),
+        "Antigravity hint must never appear"
     );
-    let med = visual
-        .debug_bounds("cu-popover-effort-medium")
-        .expect("medium effort pill");
-    visual.simulate_click(med.center(), Default::default());
+    let track = visual
+        .debug_bounds("cu-thinking-track")
+        .expect("CU Thinking slider track");
+    let left_pt = gpui::point(track.left() + px(10.0), track.center().y);
+    let right_pt = gpui::point(track.right() - px(4.0), track.center().y);
+    visual.simulate_mouse_down(left_pt, gpui::MouseButton::Left, Default::default());
+    visual.simulate_mouse_move(right_pt, Some(gpui::MouseButton::Left), Default::default());
+    visual.simulate_mouse_up(right_pt, gpui::MouseButton::Left, Default::default());
     redraw_visual(&mut visual);
     state.read_with(&visual, |s, _| {
         let cu = s
@@ -1893,15 +2167,34 @@ fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_lin
         assert_eq!(cu.harness, Some(HarnessId::Antigravity));
         assert_eq!(cu.model.as_deref(), Some("gemini-4-flash"));
         assert_eq!(cu.reasoning, Some(ReasoningLevel::Medium));
+        assert_eq!(cu.background_only, Some(true));
+        assert_eq!(cu.show_cursor, Some(false));
     });
 
-    // 3. Toggle session CU OFF -> writes disabled(), hides hint.
+    // 4. Active lock on this chat surfaces the subtle red `Stop` pill inside the tray.
+    state.update(&mut visual, |s, cx| {
+        let mut status = s.computer_use.clone().unwrap();
+        status.active_lock = Some(cypher_proto::ComputerUseLockHolder {
+            chat_id: "chat-cu-used".into(),
+            session_label: Some("Maps".into()),
+            acquired_at_ms: 1,
+            last_activity_at_ms: 2,
+        });
+        s.apply_computer_use(status);
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("cu-opt-stop").is_some(),
+        "Stop pill must appear while this session holds the active desktop lock"
+    );
+
+    // 5. Toggle bottom-row CU switch OFF -> writes disabled().
     let toggle = visual
         .debug_bounds("cu-popover-session-toggle")
-        .expect("session toggle");
+        .expect("bottom-row session toggle");
     visual.simulate_click(toggle.center(), Default::default());
     redraw_visual(&mut visual);
-    assert!(visual.debug_bounds("cu-popover-antigravity-hint").is_none());
     state.read_with(&visual, |s, _| {
         let cu = s
             .selected_chat_row()
@@ -1910,10 +2203,8 @@ fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_lin
         assert_eq!(cu, Some(&ChatComputerUseConfig::disabled()));
     });
 
-    // 4. Click `Use default` -> clears override back to `None` (inherits host default).
-    let use_default = visual
-        .debug_bounds("cu-mode-default")
-        .expect("use default row");
+    // 6. Click `Default` -> clears override back to `None` (inherits host default).
+    let use_default = visual.debug_bounds("cu-opt-default").expect("Default pill");
     visual.simulate_click(use_default.center(), Default::default());
     redraw_visual(&mut visual);
     state.read_with(&visual, |s, _| {
@@ -1924,15 +2215,15 @@ fn standalone_cu_popover_modes_override_effort_antigravity_hint_and_settings_lin
         assert_eq!(cu, None);
     });
 
-    // 5. Click `Settings → Computer Use` link -> emits PickerEvent::OpenComputerUseSettings!
+    // 7. Click `⚙` icon button -> closes popover and emits PickerEvent::OpenComputerUseSettings!
     let open_settings = visual
-        .debug_bounds("cu-popover-open-settings")
-        .expect("open settings link");
+        .debug_bounds("cu-opt-settings")
+        .expect("gear settings button");
     visual.simulate_click(open_settings.center(), Default::default());
     redraw_visual(&mut visual);
     assert!(
         opened_settings.get(),
-        "clicking Settings → Computer Use must emit PickerEvent::OpenComputerUseSettings"
+        "clicking ⚙ must emit PickerEvent::OpenComputerUseSettings"
     );
 }
 

@@ -1,33 +1,29 @@
-//! Standalone per-session Computer Use pill & popover (Model Plan A):
-//! - Default execution model lives in `Settings → Computer Use` (`ComputerUseSettings::default_model`);
+//! Standalone per-session Computer Use pill & unified divider-free soft-inset
+//! popover:
+//! - Default execution model & options live in `Settings → Computer Use`
+//!   (`ComputerUseSettings`);
 //! - Normal `HarnessModelPicker` stays pure with zero Computer Use chrome;
-//! - A compact neutral standalone monitor pill (`PickerKind::ComputerUse`) appears
-//!   beside the model chip ONLY once a session has invoked a Computer Use tool,
-//!   currently holds the active desktop lock, or has an explicit per-session override.
+//! - A compact neutral standalone monitor pill (`PickerKind::ComputerUse`)
+//!   appears beside the model chip ONLY once a session has invoked a Computer
+//!   Use tool, currently holds the active desktop lock, or has an explicit
+//!   per-session override.
 
 use cypher_proto::ComputerUseModelChoice;
 
 use super::render::{
     MODEL_RAIL_CARD_RADIUS, MODEL_RAIL_GAP, MODEL_RAIL_ICON, MODEL_RAIL_ITEM, MODEL_RAIL_MARGIN,
-    MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, empty_list_note, generic_provider_mark,
-    rail_mark_color,
+    MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, MODEL_TOP_HEIGHT, empty_list_note,
+    generic_provider_mark, rail_mark_color,
+};
+use super::slider::{
+    cu_reasoning_levels_for_model, render_thinking_slider, soft_danger_pill, soft_icon_pill,
+    soft_inset_tray, soft_option_pill,
 };
 use super::*;
 
-/// Fixed height of the compact effort bar inside the Computer Use popover.
-const CU_EFFORT_BAR_HEIGHT: f32 = 40.0;
-
-/// Bounded height of the scrollable cross-harness model picker body inside the
-/// standalone Computer Use session popover.
-const CU_BODY_HEIGHT: f32 = 204.0;
-
-/// Neutral muted helper line shown when a dedicated Computer Use model's
-/// effective harness is `HarnessId::Antigravity`.
-pub(crate) const CU_ANTIGRAVITY_HINT_TEXT: &str =
-    "Antigravity reads screenshots via a second step; Pi or Claude models run faster inline.";
-
 /// Resolve the effective sub-runner [`HarnessId`] for an enabled dedicated
 /// Computer Use configuration, mirroring `cypher_engine::computer_use::runner`.
+#[allow(dead_code)]
 pub(crate) fn effective_dedicated_cu_harness(
     parent_harness: Option<HarnessId>,
     cu: &ChatComputerUseConfig,
@@ -178,9 +174,7 @@ impl Pickers {
     }
 
     /// Raw persisted per-session `ChatComputerUseConfig` override (`None` = inherit
-    /// host default from `Settings → Computer Use`). New sessions always default
-    /// to `None` so they inherit the host default rather than copying a sticky
-    /// per-session override.
+    /// host default from `Settings → Computer Use`).
     pub fn effective_computer_use_raw(&self, cx: &App) -> Option<ChatComputerUseConfig> {
         let state = self.state.read(cx);
         let chat = state.selected_chat_row()?;
@@ -198,6 +192,36 @@ impl Pickers {
             return host_default.to_chat_config();
         }
         ChatComputerUseConfig::follow_chat()
+    }
+
+    /// Effective background-only flag for the current session (per-session
+    /// override falling back to host Settings, then `false`).
+    pub fn effective_computer_use_background_only(&self, cx: &App) -> bool {
+        self.effective_computer_use_raw(cx)
+            .and_then(|c| c.background_only)
+            .or_else(|| {
+                self.state
+                    .read(cx)
+                    .computer_use
+                    .as_ref()
+                    .and_then(|s| s.background_only)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Effective virtual cursor overlay flag for the current session
+    /// (per-session override falling back to host Settings, then `true`).
+    pub fn effective_computer_use_show_cursor(&self, cx: &App) -> bool {
+        self.effective_computer_use_raw(cx)
+            .and_then(|c| c.show_cursor)
+            .or_else(|| {
+                self.state
+                    .read(cx)
+                    .computer_use
+                    .as_ref()
+                    .and_then(|s| s.show_cursor)
+            })
+            .unwrap_or(true)
     }
 
     /// Resolve a display label for a dedicated Computer Use model id across
@@ -218,7 +242,6 @@ impl Pickers {
                 {
                     return Some(model.label.as_str());
                 }
-                // Match bare Claude id against Pi's `claude-bridge/<id>` row.
                 if let Some(model) = models
                     .iter()
                     .find(|m| cypher_proto::claude_subscription_model(&m.id) == Some(id))
@@ -228,12 +251,6 @@ impl Pickers {
             }
         }
         self.defaults.label_for(id)
-    }
-
-    /// Concise summary of the host default configured in `Settings → Computer Use`.
-    pub fn host_default_computer_use_summary(&self, cx: &App) -> String {
-        let host = self.host_default_computer_use(cx);
-        computer_use_default_summary(host.as_ref(), |id| self.lookup_cu_model_label(id))
     }
 
     /// Tooltip text for the standalone Computer Use monitor pill (`None` when hidden).
@@ -246,17 +263,6 @@ impl Pickers {
         Some(computer_use_pill_tooltip(raw.as_ref(), host.as_ref(), |id| {
             self.lookup_cu_model_label(id)
         }))
-    }
-
-    /// Whether the Computer Use popover should display the neutral Antigravity
-    /// speed note (when an enabled per-session dedicated override resolves to
-    /// `HarnessId::Antigravity`).
-    pub(super) fn computer_use_antigravity_hint_visible(&self, cx: &App) -> bool {
-        let Some(raw) = self.effective_computer_use_raw(cx) else {
-            return false;
-        };
-        effective_dedicated_cu_harness(self.effective_harness(cx), &raw)
-            == Some(HarnessId::Antigravity)
     }
 
     /// Every harness configured on this local host that can back a dedicated
@@ -314,8 +320,25 @@ impl Pickers {
         tabs
     }
 
-    /// Provider id corresponding to the currently selected dedicated session
-    /// override model (falling back to host default), if any.
+    /// Resolve the catalog `Model` entry matching the effective dedicated CU model.
+    fn cu_selected_model<'a>(&'a self, cx: &'a App) -> Option<&'a Model> {
+        let cu = self.effective_computer_use(cx);
+        if !cu.is_dedicated_model() {
+            return None;
+        }
+        for descriptor in &self.cu_listed_descriptors(cx) {
+            if let Some(models) = self.models.get(&descriptor.id).and_then(|l| l.ready())
+                && let Some(found) = models
+                    .iter()
+                    .find(|m| computer_use_model_matches(&cu, descriptor.id, &m.id))
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Provider id corresponding to the currently effective dedicated CU model.
     pub(super) fn cu_dedicated_provider(&self, cx: &App) -> Option<String> {
         let cu = self.effective_computer_use(cx);
         let model_id = cu.dedicated_model()?;
@@ -370,7 +393,6 @@ impl Pickers {
             ModelRowData {
                 harness: descriptor.id,
                 provider_title: provider_display_name(&provider_id),
-                provider_id,
                 model: model.clone(),
             }
         };
@@ -446,15 +468,13 @@ impl Pickers {
     }
 
     pub(super) fn cu_selected_model_index(&self, cx: &App) -> usize {
-        let Some(raw) = self.effective_computer_use_raw(cx) else {
-            return NO_ACTIVE_ROW;
-        };
-        if !raw.is_dedicated_model() {
+        let effective = self.effective_computer_use(cx);
+        if !effective.is_dedicated_model() {
             return NO_ACTIVE_ROW;
         }
         self.cu_visible_model_rows(cx)
             .iter()
-            .position(|row| computer_use_model_matches(&raw, row.harness, &row.model.id))
+            .position(|row| computer_use_model_matches(&effective, row.harness, &row.model.id))
             .unwrap_or(NO_ACTIVE_ROW)
     }
 
@@ -470,8 +490,8 @@ impl Pickers {
     // -----------------------------------------------------------------------
 
     /// Persist a per-session Computer Use selection change on the selected chat:
-    /// optimistic row stamp + `Mutate setChatConfig` (which retires any parked
-    /// runtime) without altering the chat's harness/model/reasoning/sandbox.
+    /// optimistic row stamp + `Mutate setChatConfig` without altering the chat's
+    /// main harness/model/reasoning/sandbox.
     fn write_computer_use(&mut self, next: Option<ChatComputerUseConfig>, cx: &mut Context<Self>) {
         let Some(chat_id) = self.state.read(cx).selected_chat.clone() else {
             return;
@@ -523,16 +543,74 @@ impl Pickers {
         if !self.computer_use_eligible(cx) {
             return;
         }
-        self.active = NO_ACTIVE_ROW;
+        self.cu_thinking_slider.reset();
         self.write_computer_use(None, cx);
+        self.active = self.cu_selected_model_index(cx);
     }
 
-    pub(super) fn pick_computer_use_follow_chat(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_computer_use_follow_chat(&mut self, cx: &mut Context<Self>) {
         if !self.computer_use_eligible(cx) {
             return;
         }
-        self.active = NO_ACTIVE_ROW;
-        self.write_computer_use(Some(ChatComputerUseConfig::follow_chat()), cx);
+        let raw = self.effective_computer_use_raw(cx);
+        let effective = self.effective_computer_use(cx);
+        if !effective.enabled {
+            return;
+        }
+        let preserved_bg = raw.as_ref().and_then(|c| c.background_only);
+        let preserved_cursor = raw.as_ref().and_then(|c| c.show_cursor);
+        if effective.is_dedicated_model() {
+            let mut next = ChatComputerUseConfig::follow_chat();
+            next.background_only = preserved_bg;
+            next.show_cursor = preserved_cursor;
+            self.active = NO_ACTIVE_ROW;
+            self.cu_thinking_slider.reset();
+            self.write_computer_use(Some(next), cx);
+        } else if let Some(host_default) = self.host_default_computer_use(cx) {
+            // Exit Follow chat back to the host's dedicated model while keeping
+            // any per-session Background only / Cursor overrides intact.
+            if preserved_bg.is_none() && preserved_cursor.is_none() {
+                self.write_computer_use(None, cx);
+            } else {
+                let mut next = host_default.to_chat_config();
+                next.background_only = preserved_bg;
+                next.show_cursor = preserved_cursor;
+                self.write_computer_use(Some(next), cx);
+            }
+            self.active = self.cu_selected_model_index(cx);
+        }
+    }
+
+    pub(super) fn toggle_computer_use_background_only(&mut self, cx: &mut Context<Self>) {
+        if !self.computer_use_eligible(cx) {
+            return;
+        }
+        let effective = self.effective_computer_use(cx);
+        if !effective.enabled {
+            return;
+        }
+        let next_bg = !self.effective_computer_use_background_only(cx);
+        let mut cfg = self
+            .effective_computer_use_raw(cx)
+            .unwrap_or(effective);
+        cfg.background_only = Some(next_bg);
+        self.write_computer_use(Some(cfg), cx);
+    }
+
+    pub(super) fn toggle_computer_use_show_cursor(&mut self, cx: &mut Context<Self>) {
+        if !self.computer_use_eligible(cx) {
+            return;
+        }
+        let effective = self.effective_computer_use(cx);
+        if !effective.enabled {
+            return;
+        }
+        let next_cursor = !self.effective_computer_use_show_cursor(cx);
+        let mut cfg = self
+            .effective_computer_use_raw(cx)
+            .unwrap_or(effective);
+        cfg.show_cursor = Some(next_cursor);
+        self.write_computer_use(Some(cfg), cx);
     }
 
     pub(super) fn pick_computer_use_model(
@@ -544,17 +622,25 @@ impl Pickers {
         if !self.computer_use_eligible(cx) {
             return;
         }
+        let raw = self.effective_computer_use_raw(cx);
         let current = self.effective_computer_use(cx);
-        let reasoning = current
-            .reasoning
-            .filter(|level| COMPUTER_USE_REASONING_LEVELS.contains(level))
-            .unwrap_or(ReasoningLevel::Low);
-        if let Some(label) = self
+        let picked_model = self
             .models
             .get(&harness)
             .and_then(|slot| slot.ready())
-            .and_then(|models| models.iter().find(|m| m.id == model_id))
-            .map(|m| m.label.clone())
+            .and_then(|models| models.iter().find(|m| m.id == model_id));
+        let supported = cu_reasoning_levels_for_model(picked_model);
+        let reasoning = current
+            .reasoning
+            .filter(|level| supported.contains(level))
+            .or_else(|| {
+                supported
+                    .contains(&ReasoningLevel::Low)
+                    .then_some(ReasoningLevel::Low)
+            })
+            .or_else(|| supported.first().copied())
+            .unwrap_or(ReasoningLevel::Low);
+        if let Some(label) = picked_model.map(|m| m.label.clone())
             && self.defaults.label_for(&model_id) != Some(label.as_str())
         {
             self.update_defaults(|defaults| {
@@ -562,7 +648,10 @@ impl Pickers {
             });
         }
         self.cu_selected_provider = Some(model_provider_id(harness, &model_id));
-        let next = ChatComputerUseConfig::dedicated(Some(harness), model_id, Some(reasoning));
+        self.cu_thinking_slider.reset();
+        let mut next = ChatComputerUseConfig::dedicated(Some(harness), model_id, Some(reasoning));
+        next.background_only = raw.as_ref().and_then(|c| c.background_only);
+        next.show_cursor = raw.as_ref().and_then(|c| c.show_cursor);
         self.write_computer_use(Some(next), cx);
     }
 
@@ -574,14 +663,16 @@ impl Pickers {
         if !self.computer_use_eligible(cx) {
             return;
         }
-        let Some(mut raw) = self.effective_computer_use_raw(cx) else {
-            return;
-        };
-        if !raw.is_dedicated_model() {
+        let effective = self.effective_computer_use(cx);
+        if !effective.is_dedicated_model() {
             return;
         }
-        raw.reasoning = Some(level);
-        self.write_computer_use(Some(raw), cx);
+        let mut next = self.effective_computer_use_raw(cx).unwrap_or(effective);
+        if !next.is_dedicated_model() {
+            return;
+        }
+        next.reasoning = Some(level);
+        self.write_computer_use(Some(next), cx);
     }
 
     fn stop_computer_use_lock(&mut self, cx: &mut Context<Self>) {
@@ -618,7 +709,7 @@ impl Pickers {
     }
 
     // -----------------------------------------------------------------------
-    // Rendering: standalone per-session Computer Use popover
+    // Rendering: unified divider-free "soft inset" CU session popover (360px)
     // -----------------------------------------------------------------------
 
     pub(super) fn render_computer_use_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -629,16 +720,22 @@ impl Pickers {
         let holds_lock = self.computer_use_holds_active_lock(cx);
 
         let using_default = enabled && raw.is_none();
-        let explicit_follow = enabled
-            && raw
-                .as_ref()
-                .is_some_and(|c| c.enabled && c.dedicated_model().is_none());
-        let dedicated_override = raw.as_ref().filter(|c| c.is_dedicated_model());
-        let dedicated_active = dedicated_override.is_some();
-        let active_effort = dedicated_override
-            .and_then(|c| c.reasoning)
+        let is_follow_chat = enabled && effective.dedicated_model().is_none();
+        let dedicated_active = effective.is_dedicated_model();
+        let bg_only = self.effective_computer_use_background_only(cx);
+        let show_cursor = self.effective_computer_use_show_cursor(cx);
+
+        let levels = cu_reasoning_levels_for_model(self.cu_selected_model(cx));
+        let active_effort = effective
+            .reasoning
+            .filter(|lvl| levels.contains(lvl))
+            .or_else(|| {
+                levels
+                    .contains(&ReasoningLevel::Low)
+                    .then_some(ReasoningLevel::Low)
+            })
+            .or_else(|| levels.first().copied())
             .unwrap_or(ReasoningLevel::Low);
-        let default_summary: SharedString = self.host_default_computer_use_summary(cx).into();
 
         let query = self.search.read(cx).text().trim().to_string();
         let searching = !query.is_empty();
@@ -649,218 +746,24 @@ impl Pickers {
         let active = self.active;
         let cu_scroll = self.cu_model_scroll.clone();
 
-        // ── 1. Header: Monitor icon + "Computer Use" + session enable toggle
-        let header = div()
-            .flex_none()
-            .w_full()
-            .h(px(40.0))
-            .px(px(10.0))
-            .border_b_1()
-            .border_color(crate::kit::theme::hairline(0.08))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        crate::kit::icons::icon(crate::kit::icons::MONITOR)
-                            .size(px(14.0))
-                            .flex_none()
-                            .text_color(if enabled {
-                                theme.text_muted
-                            } else {
-                                theme.text_faint
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text)
-                            .child("Computer Use"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted.opacity(0.75))
-                            .child("This session"),
-                    ),
-            )
-            .child(
-                crate::settings::widgets::toggle_switch(&theme, enabled)
-                    .id("cu-popover-session-toggle")
-                    .debug_selector(|| "cu-popover-session-toggle".into())
-                    .cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_computer_use_enabled(cx);
-                    })),
-            );
-
-        // ── 2. Live active lock banner with Stop button (only when this chat holds the lock)
-        let lock_banner = holds_lock.then(|| {
-            div()
-                .id("cu-popover-active-lock")
-                .debug_selector(|| "cu-popover-active-lock".into())
-                .flex_none()
-                .w_full()
-                .px(px(10.0))
-                .py(px(7.0))
-                .border_b_1()
-                .border_color(crate::kit::theme::hairline(0.08))
-                .bg(crate::kit::theme::ink(0.03))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex_none()
-                                .size(px(6.0))
-                                .rounded_full()
-                                .bg(theme.text_muted),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.5))
-                                .text_color(theme.text)
-                                .child("Desktop control active · Esc to stop"),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("cu-popover-stop-lock")
-                        .debug_selector(|| "cu-popover-stop-lock".into())
-                        .flex_none()
-                        .px(px(9.0))
-                        .py(px(3.0))
-                        .rounded(px(6.0))
-                        .bg(theme.solid)
-                        .text_color(theme.on_solid)
-                        .text_size(px(11.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.88))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.stop_computer_use_lock(cx);
-                        }))
-                        .child("Stop"),
-                )
-        });
-
-        // ── 3. Mode rows: Use default (Settings) & Follow chat (explicit Direct)
-        let mode_row = |id: &'static str,
-                        title: &'static str,
-                        subtitle: SharedString,
-                        selected: bool,
-                        on_pick: fn(&mut Pickers, &mut Context<Pickers>),
-                        cx: &mut Context<Self>| {
-            let mut row = div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .w_full()
-                .h(px(30.0))
-                .px(px(8.0))
-                .rounded(px(7.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    on_pick(this, cx);
-                }));
-            if selected {
-                row = row
-                    .bg(crate::kit::theme::card_selected_bg())
-                    .shadow(crate::kit::theme::card_selected_shadows());
-            } else {
-                row = row.hover(|s| s.bg(crate::kit::theme::ink(0.05)));
-            }
-            row.when(!enabled, |el| el.opacity(0.55))
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(12.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_right()
-                        .text_size(px(11.0))
-                        .text_color(theme.text_muted)
-                        .child(subtitle),
-                )
-                .child(div().w(px(14.0)).flex_none().when(selected, |el| {
-                    el.child(
-                        crate::kit::icons::icon(crate::kit::icons::CHECK)
-                            .size(px(12.0))
-                            .text_color(theme.text),
-                    )
-                }))
-        };
-
-        let modes_section = div()
-            .flex_none()
-            .w_full()
-            .px(px(8.0))
-            .py(px(6.0))
-            .border_b_1()
-            .border_color(crate::kit::theme::hairline(0.08))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(mode_row(
-                "cu-mode-default",
-                "Use default",
-                default_summary,
-                using_default,
-                Pickers::pick_computer_use_default,
-                cx,
-            ))
-            .child(mode_row(
-                "cu-mode-follow-chat",
-                "Follow chat",
-                SharedString::from("Direct desktop tools"),
-                explicit_follow,
-                Pickers::pick_computer_use_follow_chat,
-                cx,
-            ));
-
-        // ── 4. Session override: cross-harness provider rail + search + model list
+        // ── 1. Top area (Model selection — 248px, zero dividers)
         let detail = group_detail(rows.iter().map(|row| &row.model)).map(str::to_owned);
-        let heading = model_list_heading(
+        let heading_text = model_list_heading(
             searching,
             favorites_view,
             viewed_provider.as_deref(),
             detail.as_deref(),
         )
-        .map(|name| {
+        .or_else(|| {
+            if favorites_view {
+                Some(SharedString::from("Favorites"))
+            } else if searching {
+                Some(SharedString::from("Search"))
+            } else {
+                None
+            }
+        });
+        let heading = heading_text.map(|name| {
             div()
                 .px(px(6.0))
                 .child(popover::menu_heading(&theme, &name))
@@ -883,12 +786,13 @@ impl Pickers {
         });
         let search_row = self.model_search_row(&theme);
 
+        let effective_dedicated = dedicated_active.then_some(&effective);
         let list_children: Vec<AnyElement> = if !rows.is_empty() {
             rows.iter()
                 .enumerate()
                 .map(|(ix, row)| {
                     self.cu_model_row(
-                        dedicated_override,
+                        effective_dedicated,
                         ix,
                         active,
                         searching,
@@ -904,7 +808,7 @@ impl Pickers {
         } else if favorites_view {
             vec![empty_list_note(
                 &theme,
-                "No starred models yet — star models in the main picker",
+                "No starred models yet — hit a row's star",
             )]
         } else {
             vec![empty_list_note(
@@ -936,83 +840,184 @@ impl Pickers {
                 ),
             );
 
-        let body = div()
+        let dim_model_list = !enabled || is_follow_chat;
+        let top_area = div()
             .id("cu-popover-body")
             .debug_selector(|| "cu-popover-body".into())
             .flex_none()
             .w_full()
-            .h(px(CU_BODY_HEIGHT))
+            .h(px(MODEL_TOP_HEIGHT))
             .overflow_hidden()
             .flex()
             .flex_row()
             .items_stretch()
-            .when(!enabled, |el| el.opacity(0.55))
+            .when(dim_model_list, |el| el.opacity(0.45))
             .children(rail)
             .child(list_pane);
 
-        // ── 5. Optional neutral helper note for dedicated Antigravity session override
-        let agy_hint = self.computer_use_antigravity_hint_visible(cx).then(|| {
-            div()
-                .id("cu-popover-antigravity-hint")
-                .debug_selector(|| "cu-popover-antigravity-hint".into())
-                .flex_none()
-                .w_full()
-                .px(px(12.0))
-                .py(px(6.0))
-                .border_t_1()
-                .border_color(crate::kit::theme::hairline(0.08))
-                .child(
-                    div()
-                        .w_full()
-                        .text_size(px(11.0))
-                        .line_height(px(14.5))
-                        .text_color(theme.text_muted)
-                        .child(CU_ANTIGRAVITY_HINT_TEXT),
-                )
+        // ── 2. Bottom Soft Inset Tray (NO border, NO divider):
+        //       Draggable Thinking slider + CU option pills + Stop + ⚙
+        let slider_disabled = !enabled || is_follow_chat;
+        let thinking_slider = render_thinking_slider(
+            "cu-thinking",
+            &levels,
+            Some(active_effort),
+            slider_disabled,
+            &self.cu_thinking_slider,
+            &theme,
+            |this| &mut this.cu_thinking_slider,
+            Pickers::pick_computer_use_reasoning,
+            cx,
+        );
+
+        let default_pill = soft_option_pill(&theme, using_default, false)
+            .id("cu-opt-default")
+            .debug_selector(|| "cu-opt-default".into())
+            .when(!enabled, |el| el.opacity(0.55))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.pick_computer_use_default(cx);
+            }))
+            .child("Default");
+
+        let follow_pill = soft_option_pill(&theme, is_follow_chat, !enabled)
+            .id("cu-opt-follow-chat")
+            .debug_selector(|| "cu-opt-follow-chat".into())
+            .when(enabled, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_computer_use_follow_chat(cx);
+                    }))
+            })
+            .child("Follow chat");
+
+        let bg_only_pill = soft_option_pill(&theme, enabled && bg_only, !enabled)
+            .id("cu-opt-background-only")
+            .debug_selector(|| "cu-opt-background-only".into())
+            .when(enabled, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_computer_use_background_only(cx);
+                    }))
+            })
+            .child("Background only");
+
+        let cursor_pill = soft_option_pill(&theme, enabled && show_cursor, !enabled)
+            .id("cu-opt-cursor")
+            .debug_selector(|| "cu-opt-cursor".into())
+            .when(enabled, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_computer_use_show_cursor(cx);
+                    }))
+            })
+            .child("Cursor");
+
+        let stop_pill = holds_lock.then(|| {
+            soft_danger_pill(&theme)
+                .id("cu-opt-stop")
+                .debug_selector(|| "cu-opt-stop".into())
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.stop_computer_use_lock(cx);
+                }))
+                .child("Stop")
         });
 
-        // ── 6. Bottom compact reasoning effort pills: Minimal / Low / Medium
-        let effort_bar = self.cu_effort_bar(dedicated_active, active_effort, &theme, cx);
+        let settings_btn = soft_icon_pill(&theme)
+            .id("cu-opt-settings")
+            .debug_selector(|| "cu-opt-settings".into())
+            .aria_label("Computer Use settings")
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.close(cx);
+                cx.emit(PickerEvent::OpenComputerUseSettings);
+            }))
+            .child(
+                crate::kit::icons::icon(crate::kit::icons::SETTINGS_MINIMALISTIC)
+                    .size(px(13.0)),
+            );
 
-        // ── 7. Footer quick link to Settings → Computer Use
-        let settings_footer = div()
-            .flex_none()
+        let options_row = div()
+            .id("cu-option-pills")
+            .debug_selector(|| "cu-option-pills".into())
             .w_full()
-            .px(px(8.0))
-            .py(px(5.0))
-            .border_t_1()
-            .border_color(crate::kit::theme::hairline(0.08))
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .child(default_pill)
+            .child(follow_pill)
+            .child(bg_only_pill)
+            .child(cursor_pill)
+            .children(stop_pill)
+            .child(settings_btn);
+
+        let tray = soft_inset_tray()
+            .id("cu-soft-inset-tray")
+            .debug_selector(|| "cu-soft-inset-tray".into())
+            .children(thinking_slider)
+            .child(options_row);
+
+        // ── 3. Last Row — Computer Use Toggle Switch (ONLY in CU picker, NO divider)
+        let toggle_row = div()
+            .id("cu-popover-footer-toggle")
+            .debug_selector(|| "cu-popover-footer-toggle".into())
+            .flex_none()
+            .mx(px(8.0))
+            .mt(px(6.0))
+            .mb(px(8.0))
+            .px(px(11.0))
+            .pt(px(4.0))
+            .pb(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
             .child(
                 div()
-                    .id("cu-popover-open-settings")
-                    .debug_selector(|| "cu-popover-open-settings".into())
-                    .w_full()
-                    .h(px(28.0))
-                    .px(px(8.0))
-                    .rounded(px(7.0))
                     .flex()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(crate::kit::theme::ink(0.05)))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.close(cx);
-                        cx.emit(PickerEvent::OpenComputerUseSettings);
-                    }))
+                    .gap(px(7.0))
                     .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(theme.text_muted)
-                            .child("Settings → Computer Use"),
+                        crate::kit::icons::icon(crate::kit::icons::MONITOR)
+                            .size(px(14.0))
+                            .flex_none()
+                            .text_color(if enabled {
+                                theme.text_muted
+                            } else {
+                                theme.text_faint
+                            }),
                     )
                     .child(
-                        crate::kit::icons::icon(crate::kit::icons::ALT_ARROW_RIGHT)
-                            .size(px(11.0))
-                            .flex_none()
-                            .text_color(theme.text_muted.opacity(0.6)),
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(theme.text)
+                            .child("Computer Use"),
                     ),
+            )
+            .child(
+                crate::settings::widgets::toggle_switch(&theme, enabled)
+                    .id("cu-popover-session-toggle")
+                    .debug_selector(|| "cu-popover-session-toggle".into())
+                    .cursor_pointer()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_computer_use_enabled(cx);
+                    })),
             );
 
         div()
@@ -1021,13 +1026,9 @@ impl Pickers {
             .w_full()
             .flex()
             .flex_col()
-            .child(header)
-            .children(lock_banner)
-            .child(modes_section)
-            .child(body)
-            .children(agy_hint)
-            .child(effort_bar)
-            .child(settings_footer)
+            .child(top_area)
+            .child(tray)
+            .child(toggle_row)
             .into_any_element()
     }
 
@@ -1123,10 +1124,13 @@ impl Pickers {
         column.into_any_element()
     }
 
+    /// Crisp single-line CU model row (`32px` height): model label on left
+    /// (with subtle inline provider name ONLY during search or Favorites view)
+    /// and favorite star on right. No 2-line descriptions or `"Fast"` badges.
     #[allow(clippy::too_many_arguments)]
     fn cu_model_row(
         &self,
-        dedicated_override: Option<&ChatComputerUseConfig>,
+        effective_dedicated: Option<&ChatComputerUseConfig>,
         ix: usize,
         active: usize,
         searching: bool,
@@ -1135,31 +1139,27 @@ impl Pickers {
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let is_selected = dedicated_override
+        let is_selected = effective_dedicated
             .is_some_and(|cu| computer_use_model_matches(cu, row.harness, &row.model.id));
         let is_active = ix == active;
-        let is_fast = is_fast_computer_use_model(&row.model);
-        let (icon_path, tint) = provider_brand_icon(&row.provider_id);
+        let is_fav = self.defaults.is_favorite(row.harness, &row.model.id);
         let label: SharedString = row.model.label.clone().into();
-        let subline: SharedString = match &row.model.description {
-            Some(description) if !favorites_view && !searching => description.clone().into(),
-            Some(description) => format!("{} · {description}", row.provider_title).into(),
-            None => row.provider_title.clone(),
-        };
+        let show_inline_provider = searching || favorites_view;
         let harness = row.harness;
         let model_id = row.model.id.clone();
+        let star_model = row.model.id.clone();
         let selector = format!("cu-model-row-{ix}");
 
         let mut el = div()
             .id(("cu-model-row", ix))
             .debug_selector(move || selector.clone())
+            .h(px(32.0))
             .px(px(8.0))
-            .py(px(6.0))
             .rounded(px(8.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .cursor_pointer();
         if is_selected {
             el = el
@@ -1183,144 +1183,58 @@ impl Pickers {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .w_full()
+                            .min_w_0()
                             .truncate()
                             .text_size(px(12.5))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(label),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                crate::kit::icons::icon(icon_path)
-                                    .size(px(11.0))
-                                    .flex_none()
-                                    .text_color(tint.unwrap_or(theme.text_muted.opacity(0.7))),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted.opacity(0.7))
-                                    .child(subline),
-                            ),
-                    ),
+                    .when(show_inline_provider, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted.opacity(0.65))
+                                .child(row.provider_title.clone()),
+                        )
+                    }),
             )
-            .when(is_fast, |el| {
-                el.child(
-                    div()
-                        .flex_none()
-                        .px(px(6.0))
-                        .py(px(1.5))
-                        .rounded_full()
-                        .bg(crate::kit::theme::ink(0.06))
-                        .text_size(px(10.0))
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(theme.text_muted)
-                        .child("Fast"),
-                )
-            });
-        el.into_any_element()
-    }
-
-    fn cu_effort_bar(
-        &self,
-        dedicated_active: bool,
-        active_effort: ReasoningLevel,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let pills = [
-            (
-                ReasoningLevel::Minimal,
-                "cu-popover-effort-minimal",
-                "Minimal",
-            ),
-            (ReasoningLevel::Low, "cu-popover-effort-low", "Low"),
-            (ReasoningLevel::Medium, "cu-popover-effort-medium", "Medium"),
-        ];
-
-        div()
-            .id("cu-popover-effort-bar")
-            .debug_selector(|| "cu-popover-effort-bar".into())
-            .flex_none()
-            .w_full()
-            .h(px(CU_EFFORT_BAR_HEIGHT))
-            .px(px(12.0))
-            .border_t_1()
-            .border_color(crate::kit::theme::hairline(0.08))
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
             .child(
                 div()
+                    .id(("cu-model-star", ix))
                     .flex_none()
-                    .text_size(px(11.5))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(if dedicated_active {
-                        theme.text_muted
-                    } else {
-                        theme.text_faint
-                    })
-                    .child("Effort"),
-            )
-            .child(
-                div()
-                    .p(px(2.0))
-                    .rounded(px(8.0))
-                    .bg(crate::kit::theme::ink(0.045))
-                    .when(!dedicated_active, |el| el.opacity(0.5))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(6.0))
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .gap(px(2.0))
-                    .children(pills.into_iter().map(|(level, id, label)| {
-                        let is_selected = dedicated_active && active_effort == level;
-                        let mut pill = div()
-                            .id(id)
-                            .debug_selector(move || id.to_owned())
-                            .h(px(22.0))
-                            .px(px(9.0))
-                            .rounded(px(6.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5));
-                        if is_selected {
-                            pill = pill
-                                .bg(crate::kit::theme::card_selected_bg())
-                                .shadow(crate::kit::theme::card_selected_shadows())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.text)
-                                .cursor_pointer();
-                        } else if dedicated_active {
-                            let hover_text = theme.text;
-                            pill = pill.text_color(theme.text_muted).cursor_pointer().hover(
-                                move |s| s.bg(crate::kit::theme::ink(0.05)).text_color(hover_text),
-                            );
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(crate::kit::theme::ink(0.08)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_model_favorite(harness, &star_model, cx);
+                    }))
+                    .child(
+                        crate::kit::icons::icon(if is_fav {
+                            crate::kit::icons::STAR_BOLD
                         } else {
-                            pill = pill.text_color(theme.text_faint).cursor_default();
-                        }
-                        if dedicated_active {
-                            pill = pill.on_click(cx.listener(move |this, _, _, cx| {
-                                this.pick_computer_use_reasoning(level, cx);
-                            }));
-                        }
-                        pill.child(SharedString::from(label))
-                    })),
-            )
-            .into_any_element()
+                            crate::kit::icons::STAR
+                        })
+                        .size(px(13.0))
+                        .text_color(if is_fav {
+                            theme.warning
+                        } else {
+                            theme.text_muted.opacity(0.45)
+                        }),
+                    ),
+            );
+        el.into_any_element()
     }
 }

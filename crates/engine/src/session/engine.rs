@@ -180,6 +180,8 @@ fn resolve_chat_desktop_config(
                     harness: cfg.harness,
                     model,
                     reasoning: cfg.reasoning,
+                    background_only: None,
+                    show_cursor: None,
                 }),
             }
         }

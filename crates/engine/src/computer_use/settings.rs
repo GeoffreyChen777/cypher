@@ -97,6 +97,8 @@ mod tests {
                     "openai-codex/gpt-6.1-terra",
                     Some(cypher_proto::ReasoningLevel::Low),
                 )),
+                background_only: Some(true),
+                show_cursor: Some(false),
             })
             .unwrap();
         assert!(saved.enabled);

@@ -938,7 +938,8 @@ impl DesktopBackend for NativeDesktopBackend {
                     ref_id: ref_id.clone(),
                     detail: "AX ref has no native element handle".to_string(),
                 })?;
-                if frontmost == Some(entry.pid)
+                if t.show_overlay
+                    && frontmost == Some(entry.pid)
                     && let Some(bounds) = entry.bounds
                     && bounds.is_valid()
                 {
@@ -981,7 +982,8 @@ impl DesktopBackend for NativeDesktopBackend {
                     CString::new(value.as_str()).map_err(|_| DesktopError::InvalidArgument {
                         detail: "AX value must not contain NUL bytes".to_string(),
                     })?;
-                if frontmost == Some(entry.pid)
+                if t.show_overlay
+                    && frontmost == Some(entry.pid)
                     && let Some(bounds) = entry.bounds
                     && bounds.is_valid()
                 {
@@ -1059,7 +1061,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     )
                 };
                 map_status(status, err_ptr, None)?;
-                if frontmost == Some(t.pid) {
+                if t.show_overlay && frontmost == Some(t.pid) {
                     unsafe { cypher_dc_overlay_click_ripple(*x, *y, *clicks) };
                 }
                 delivery_route = Some(map_route(route_c));
@@ -1083,7 +1085,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     )
                 };
                 map_status(status, err_ptr, None)?;
-                if frontmost == Some(t.pid) {
+                if t.show_overlay && frontmost == Some(t.pid) {
                     unsafe {
                         let _ = cypher_dc_overlay_move(*x, *y, 100);
                     }
@@ -1148,7 +1150,7 @@ impl DesktopBackend for NativeDesktopBackend {
                     )
                 };
                 map_status(status, err_ptr, None)?;
-                if frontmost == Some(t.pid) {
+                if t.show_overlay && frontmost == Some(t.pid) {
                     unsafe { cypher_dc_overlay_scroll_pulse(*x, *y, *delta_x, *delta_y) };
                 }
                 delivery_route = Some(DeliveryRoute::BackgroundPid);
@@ -2228,6 +2230,7 @@ mod tests {
             bundle_id: Some("com.1password.1password".into()),
             app_name: Some("1Password".into()),
             focus_mode: FocusMode::Background,
+            show_overlay: true,
         };
         let err = backend
             .perform_action_targeted(

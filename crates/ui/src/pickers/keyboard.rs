@@ -112,7 +112,6 @@ impl Pickers {
             ModelRowData {
                 harness,
                 provider_title: provider_display_name(&provider_id),
-                provider_id,
                 model,
             }
         };

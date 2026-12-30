@@ -1129,9 +1129,10 @@ impl DesktopBackend for MockDesktopBackend {
             }
         }
 
+        let allow_overlay = target.is_none_or(|t| t.show_overlay);
         if !cancel.deliver(|| {
             let mut guard = self.lock();
-            if let Some(effect) = overlay_effect {
+            if allow_overlay && let Some(effect) = overlay_effect {
                 guard.overlay_visible = true;
                 guard.overlay_history.push(Some(effect));
             }

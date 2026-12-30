@@ -639,6 +639,10 @@ impl FocusMode {
     }
 }
 
+const fn default_show_overlay() -> bool {
+    true
+}
+
 /// Explicit target window context for PID-targeted background input delivery.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -660,6 +664,10 @@ pub struct DesktopTarget {
     pub app_name: Option<String>,
     #[serde(default)]
     pub focus_mode: FocusMode,
+    /// Whether virtual cursor / click-ripple / highlight overlays should be shown
+    /// during this action (defaults to `true`; safety HUD is always active).
+    #[serde(default = "default_show_overlay")]
+    pub show_overlay: bool,
 }
 
 impl DesktopTarget {
@@ -676,6 +684,7 @@ impl DesktopTarget {
             bundle_id: win.bundle_id.clone(),
             app_name: Some(win.app_name.clone()),
             focus_mode,
+            show_overlay: true,
         }
     }
 
