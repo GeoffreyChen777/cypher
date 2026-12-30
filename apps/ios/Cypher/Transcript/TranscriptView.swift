@@ -179,6 +179,7 @@ struct TranscriptView: View {
                                     refreshBottomIndicators()
                                     queuePinCorrection(scrollProxy: scrollProxy)
                                 }
+                                .id(row.id)
                             }
                         }
                         .id(row.id)
@@ -188,6 +189,7 @@ struct TranscriptView: View {
                             refreshBottomIndicators()
                             queuePinCorrection(scrollProxy: scrollProxy)
                         }
+                        .id(Self.emptyPadRowId)
                     }
                 }
                 .scrollTargetLayout()
@@ -309,6 +311,9 @@ struct TranscriptView: View {
                     rowCount: landedRows.count)
                 {
                     settled = false
+                    // Clear stale empty-probe height so `settleToBottom` does not
+                    // treat a multi-row cold snapshot as fitting in the viewport.
+                    scroll.contentHeight = 0
                     hydrationTask?.cancel()
                     hydrationTask = Task {
                         await settleToBottom(scrollProxy: scrollProxy)
@@ -319,7 +324,7 @@ struct TranscriptView: View {
                     showSkeleton = false
                     store.hasRevealed = true
                     if scroll.pinned, !scroll.userScrolling, isRightPanelInteractive {
-                        followTail(rows: landedRows, scrollProxy: scrollProxy, animated: false)
+                        queueFollowTail(animated: false, forceLand: true, scrollProxy: scrollProxy)
                     }
                     queuePinCorrection(force: true, scrollProxy: scrollProxy)
                 }
@@ -335,11 +340,15 @@ struct TranscriptView: View {
             .onScrollGeometryChange(for: TranscriptLayoutGeometry.self) { geo in
                 TranscriptLayoutGeometry(
                     contentHeight: geo.contentSize.height,
+                    containerHeight: geo.containerSize.height,
                     readingWidth: Self.quantizedReadingWidth(geo.containerSize.width),
                     firstRowId: rows.first?.id,
                     shownRowCount: rows.count)
             } action: { [scroll] old, new in
                 scroll.contentHeight = new.contentHeight
+                if new.containerHeight > 0 {
+                    scroll.containerHeight = new.containerHeight
+                }
                 if handleReadingWidthIfChanged(new.readingWidth, scrollProxy: scrollProxy) {
                     return
                 }
@@ -375,13 +384,17 @@ struct TranscriptView: View {
                 // Estimated row heights keep resolving after the settle, and a
                 // SHRINK leaves the held offset past the content — a black
                 // viewport until the user's scroll clamps it (t3 re-pins on
-                // itemLayout for exactly this). Keep a pinned feed glued through
-                // reflows; never touch a user's in-flight drag or fight an
-                // active width-reflow stabilization task (which calls
-                // `correctPin()` once it finishes).
+                // itemLayout for exactly this). Likewise, when a short transcript
+                // grows past `containerHeight` into overflow, re-pin immediately
+                // even if a huge new message pushed the tail pad below the viewport.
+                let crossedIntoOverflow =
+                    TranscriptScrollViewport.contentFitsInViewport(
+                        contentHeight: old.contentHeight, containerHeight: old.containerHeight)
+                    && !TranscriptScrollViewport.contentFitsInViewport(
+                        contentHeight: new.contentHeight, containerHeight: new.containerHeight)
                 if scroll.pinned, !scroll.userScrolling,
                     Date().timeIntervalSinceReferenceDate >= scroll.widthReflowUntil,
-                    new.contentHeight < old.contentHeight - 1
+                    new.contentHeight < old.contentHeight - 1 || crossedIntoOverflow
                 {
                     queuePinCorrection(scrollProxy: scrollProxy)
                 }
@@ -403,12 +416,17 @@ struct TranscriptView: View {
                 }
                 scroll.motion.geometryChanged(now: Date().timeIntervalSinceReferenceDate)
                 if scroll.revealAnchorId != nil { queueRevealSettle() }
-                if new < scroll.viewportHeight * Self.earlierPrefetchViewports { pageEarlier() }
+                if new < scroll.viewportHeight * Self.earlierPrefetchViewports { queuePageEarlier() }
             }
-            .onScrollGeometryChange(for: CGFloat.self) {
-                $0.containerSize.height + $0.contentInsets.bottom
+            .onScrollGeometryChange(for: TranscriptViewportGeometry.self) { geo in
+                TranscriptViewportGeometry(
+                    containerHeight: geo.containerSize.height,
+                    viewportHeight: geo.containerSize.height + geo.contentInsets.bottom)
             } action: { [scroll] _, new in
-                scroll.viewportHeight = new
+                if new.containerHeight > 0 {
+                    scroll.containerHeight = new.containerHeight
+                }
+                scroll.viewportHeight = new.viewportHeight
                 // The viewport resized under the content — keyboard up/down, the
                 // composer's capsule↔card morph, the question-panel swap. t3's
                 // rule for exactly this ("keyboardLiftBehavior=whenAtEnd" +
@@ -432,6 +450,9 @@ struct TranscriptView: View {
                 scroll.correctionScheduled = false
                 scroll.pinCorrectionQueued = false
                 scroll.pinCorrectionForce = false
+                scroll.followTailQueued = false
+                scroll.followTailAnimated = false
+                scroll.followTailForceLand = false
                 if newPhase == .tracking || newPhase == .interacting {
                     // Explicit user touch owns the scroll; drop any deferred forced lift.
                     scroll.pendingForceCorrection = false
@@ -495,7 +516,7 @@ struct TranscriptView: View {
                     queuePinCorrection(scrollProxy: scrollProxy)
                     return
                 }
-                followTail(rows: rows, scrollProxy: scrollProxy, animated: !reduceMotion)
+                queueFollowTail(animated: !reduceMotion, scrollProxy: scrollProxy)
             }
             .onChange(of: isRightPanelInteractive) { _, interactive in
                 if interactive {
@@ -507,6 +528,10 @@ struct TranscriptView: View {
                     scroll.correctionScheduled = false
                     scroll.pinCorrectionQueued = false
                     scroll.pinCorrectionForce = false
+                    scroll.followTailQueued = false
+                    scroll.followTailAnimated = false
+                    scroll.followTailForceLand = false
+                    scroll.pageEarlierQueued = false
                 }
             }
             .overlay(alignment: .top) {
@@ -586,6 +611,10 @@ struct TranscriptView: View {
                 scroll.correctionScheduled = false
                 scroll.pinCorrectionQueued = false
                 scroll.pinCorrectionForce = false
+                scroll.followTailQueued = false
+                scroll.followTailAnimated = false
+                scroll.followTailForceLand = false
+                scroll.pageEarlierQueued = false
                 scroll.pendingForceCorrection = false
                 scroll.clearPendingPageReveal()
                 scroll.pinGuard.reset()
@@ -634,9 +663,48 @@ struct TranscriptView: View {
         scroll.pinGuard.reset()
         scroll.pendingForceCorrection = true
         guard settled else { return }
-        let rows = transcriptRows()
-        if !rows.isEmpty {
-            followTail(rows: rows, scrollProxy: scrollProxy, animated: !reduceMotion, forceLand: true)
+        queueFollowTail(animated: !reduceMotion, forceLand: true, scrollProxy: scrollProxy)
+    }
+
+    /// Coalesces synchronous `.onChange` tail-follow triggers (`localSendSequence`,
+    /// `allRows.isEmpty`, and `contentSignature`) into at most one next-turn
+    /// `followTail()` pass after SwiftUI commits newly inserted `ForEach` rows.
+    private func queueFollowTail(animated: Bool, forceLand: Bool = false, scrollProxy: ScrollViewProxy) {
+        guard isRightPanelInteractive else {
+            if forceLand { scroll.pendingForceCorrection = true }
+            return
+        }
+        if animated { scroll.followTailAnimated = true }
+        if forceLand {
+            scroll.followTailForceLand = true
+            scroll.pendingForceCorrection = true
+        }
+        guard !scroll.followTailQueued else { return }
+        scroll.followTailQueued = true
+        let generation = scroll.correctionGeneration
+        Task { @MainActor in
+            guard !Task.isCancelled, generation == scroll.correctionGeneration else { return }
+            let runAnimated = scroll.followTailAnimated
+            let runForceLand = scroll.followTailForceLand
+            scroll.followTailQueued = false
+            scroll.followTailAnimated = false
+            scroll.followTailForceLand = false
+            guard settled, hydrated, scroll.pinned, !scroll.userScrolling, isRightPanelInteractive else { return }
+            let rows = transcriptRows()
+            guard !rows.isEmpty else { return }
+            followTail(rows: rows, scrollProxy: scrollProxy, animated: runAnimated, forceLand: runForceLand)
+        }
+    }
+
+    /// Defers near-top scroll-geometry `pageEarlier()` checks off the active
+    /// `onScrollGeometryChange` pass so `@State shownFrom` never mutates inside
+    /// a geometry callback.
+    private func queuePageEarlier() {
+        guard !scroll.pageEarlierQueued else { return }
+        scroll.pageEarlierQueued = true
+        Task { @MainActor in
+            scroll.pageEarlierQueued = false
+            pageEarlier()
         }
     }
 
@@ -801,6 +869,9 @@ struct TranscriptView: View {
                 }
             }
         case .scrollImmediate(let targetY):
+            if scroll.scrollY < -1 {
+                scrollPosition = ScrollPosition(idType: String.self)
+            }
             scrollPosition.scrollTo(y: targetY)
         }
     }
@@ -876,15 +947,7 @@ struct TranscriptView: View {
 
         if wasPinned {
             if let lastId = shown.last?.id {
-                // Release any prior concrete `y` or stale id in `scrollPosition`,
-                // then target the last ForEach row directly. Because the 44pt
-                // bottom pad lives inside `lastId`, `scrollProxy.scrollTo` always
-                // resolves even when narrowing pushes the tail below LazyVStack's
-                // realization window and lands flush on `insetTopGlobalY` (`err == 0`)
-                // on frame 0 without overshooting like `edge: .bottom`.
-                scrollPosition = ScrollPosition(idType: String.self)
-                scrollPosition.scrollTo(id: lastId, anchor: .bottom)
-                scrollProxy.scrollTo(lastId, anchor: .bottom)
+                jumpToBottomRow(id: lastId, scrollProxy: scrollProxy)
             }
             widthReflowTask = Task { @MainActor in
                 // Check after 1 display frame (16ms) so late row-height changes
@@ -1295,11 +1358,25 @@ struct TranscriptView: View {
     /// `ScrollPosition` (reset to `idType: String.self`) and `ScrollViewProxy`,
     /// avoiding `scrollTo(edge: .bottom)`'s keyboard overcount and estimated-
     /// height blank overshoot.
+    ///
+    /// When measured content already fits inside the scroll container
+    /// (`contentFitsInViewport`), `.defaultScrollAnchor(.bottom, for: .alignment)`
+    /// aligns the stack at `scrollY == 0` via top `contentInset`. Calling
+    /// `scrollTo(id:anchor:.bottom)` in that regime can double-apply the top
+    /// alignment inset (`contentOffset.y = -2 * topInset`) and throw the row
+    /// below the viewport, so short transcripts stay at `y == 0` instead.
     private func jumpToBottomRow(id rowId: String? = nil, scrollProxy: ScrollViewProxy) {
         let targetId = rowId ?? transcriptRows().last?.id
         guard let targetId else {
             scrollPosition = ScrollPosition(idType: String.self)
             scrollPosition.scrollTo(y: 0)
+            return
+        }
+        if scroll.contentFitsInViewport {
+            if abs(scroll.scrollY) > 0.5 {
+                scrollPosition = ScrollPosition(idType: String.self)
+                scrollPosition.scrollTo(y: 0)
+            }
             return
         }
         scrollPosition = ScrollPosition(idType: String.self)
@@ -1589,26 +1666,42 @@ struct TranscriptView: View {
     }
 }
 
-/// Combined `contentSize.height`, quantized reading width, and the shown page's
-/// leading row metadata so width-reflow stabilization and earlier-page reveal
-/// matching run atomically against the exact layout pass that produced them.
+/// Combined `contentSize.height`, `containerSize.height`, quantized reading
+/// width, and the shown page's leading row metadata so width-reflow
+/// stabilization, short→overflow detection, and earlier-page reveal matching
+/// run atomically against the exact layout pass that produced them.
 private struct TranscriptLayoutGeometry: Equatable {
     let contentHeight: CGFloat
+    let containerHeight: CGFloat
     let readingWidth: CGFloat
     let firstRowId: String?
     let shownRowCount: Int
 }
 
+/// Combined visible container height and total viewport height (container plus
+/// bottom inset) so viewport resizes keep `contentFitsInViewport` accurate.
+private struct TranscriptViewportGeometry: Equatable {
+    let containerHeight: CGFloat
+    let viewportHeight: CGFloat
+}
+
 /// Bottom 44pt geometry probe attached to the tail row (or directly when empty)
 /// with a per-instance token so a retiring tail row's late `onDisappear` can
-/// never clear the new tail row's freshly reported coordinate, and valid `<= 0`
-/// coordinates remain intact for negative-error pullback.
+/// never clear the new tail row's freshly reported coordinate, valid `<= 0`
+/// coordinates remain intact for negative-error pullback, and re-appearing at
+/// an unchanged `maxY` still restores `ScrollState.padGlobalMaxY`.
 private struct BottomPadProbe: View {
     let scroll: ScrollState
     let owner: UUID
     let rowId: String
     let onReport: @MainActor () -> Void
-    @State private var token = UUID()
+    @State private var box = ProbeBox()
+
+    @MainActor
+    private final class ProbeBox {
+        let token = UUID()
+        var lastMaxY: CGFloat?
+    }
 
     var body: some View {
         Color.clear
@@ -1616,15 +1709,27 @@ private struct BottomPadProbe: View {
             .allowsHitTesting(false)
             .onGeometryChange(for: CGFloat.self) {
                 $0.frame(in: .global).maxY
-            } action: { [scroll, owner, rowId, token] new in
-                guard scroll.recordPadFrame(new, owner: owner, rowId: rowId, token: token) else { return }
+            } action: { [scroll, owner, rowId, box] new in
+                guard new.isFinite else { return }
+                box.lastMaxY = new
+                guard scroll.recordPadFrame(new, owner: owner, rowId: rowId, token: box.token) else { return }
                 if scroll.pinBoundaryGlobalY > 0 {
                     scroll.padSignal.notify()
                 }
                 onReport()
             }
-            .onDisappear { [scroll, owner, rowId, token] in
-                scroll.clearPadFrame(owner: owner, rowId: rowId, token: token)
+            .onAppear { [scroll, owner, rowId, box] in
+                guard scroll.padRowId != rowId || scroll.padGlobalMaxY == nil,
+                    let lastMaxY = box.lastMaxY, lastMaxY.isFinite
+                else { return }
+                guard scroll.recordPadFrame(lastMaxY, owner: owner, rowId: rowId, token: box.token) else { return }
+                if scroll.pinBoundaryGlobalY > 0 {
+                    scroll.padSignal.notify()
+                }
+                onReport()
+            }
+            .onDisappear { [scroll, owner, rowId, box] in
+                scroll.clearPadFrame(owner: owner, rowId: rowId, token: box.token)
             }
     }
 }

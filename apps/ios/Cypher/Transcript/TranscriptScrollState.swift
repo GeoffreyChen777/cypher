@@ -63,6 +63,11 @@ final class ScrollState {
     /// Scroll position in `ScrollPosition.scrollTo(y:)` coordinates (the
     /// content offset plus the top inset). Measured nudges add to this.
     @ObservationIgnored var scrollY: CGFloat = 0
+    /// Visible scroll container height (`geo.containerSize.height`), excluding
+    /// safe-area/composer insets (and NOT subtracting `.defaultScrollAnchor`
+    /// alignment insets). Used to detect short transcripts where content fits
+    /// inside the viewport without overflowing.
+    @ObservationIgnored var containerHeight: CGFloat = 0
     /// Container plus bottom inset: the longest correction still glided.
     @ObservationIgnored var viewportHeight: CGFloat = 0
     @ObservationIgnored var pinned = true
@@ -131,6 +136,14 @@ final class ScrollState {
     /// `correctPin()` pass per main-actor turn.
     @ObservationIgnored var pinCorrectionQueued = false
     @ObservationIgnored var pinCorrectionForce = false
+    /// Coalesces synchronous `.onChange` tail-follow triggers (local send,
+    /// empty→non-empty hydration, contentSignature) into at most one next-turn
+    /// `followTail()` pass after SwiftUI commits the new row.
+    @ObservationIgnored var followTailQueued = false
+    @ObservationIgnored var followTailAnimated = false
+    @ObservationIgnored var followTailForceLand = false
+    /// Coalesces near-top scroll-geometry paging checks off the geometry pass.
+    @ObservationIgnored var pageEarlierQueued = false
     /// Preserves `force: true` across deferred corrections (while `isMoving`,
     /// `blocksPositioning`, or `animatingUntil` delays `correctPin(force: true)`).
     @ObservationIgnored var pendingForceCorrection = false
@@ -167,6 +180,15 @@ final class ScrollState {
     var pinBoundaryGlobalY: CGFloat {
         if insetTopGlobalY > 0 { return insetTopGlobalY }
         return viewportBottomGlobalY > 0 ? viewportBottomGlobalY : 0
+    }
+
+    /// True when measured scroll content fits inside the visible scroll
+    /// container, so `.defaultScrollAnchor(.bottom, for: .alignment)` aligns
+    /// the stack at `scrollY == 0` via top content inset.
+    var contentFitsInViewport: Bool {
+        TranscriptScrollViewport.contentFitsInViewport(
+            contentHeight: contentHeight,
+            containerHeight: containerHeight)
     }
 
     /// Records the host's bottom inset global minY and resets `pinGuard` when

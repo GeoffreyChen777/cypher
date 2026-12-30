@@ -811,6 +811,27 @@ final class TranscriptScrollMotionTests: XCTestCase {
         XCTAssertEqual(scroll.pinGuard.trippedCount, 0)
     }
 
+    func testShortTranscriptViewportFitAndImmediateNegativeScrollYRecovery() {
+        XCTAssertFalse(TranscriptScrollViewport.contentFitsInViewport(contentHeight: 0, containerHeight: 742))
+        XCTAssertFalse(TranscriptScrollViewport.contentFitsInViewport(contentHeight: 136, containerHeight: 0))
+        XCTAssertFalse(TranscriptScrollViewport.contentFitsInViewport(contentHeight: .nan, containerHeight: 742))
+        XCTAssertTrue(TranscriptScrollViewport.contentFitsInViewport(contentHeight: 44, containerHeight: 742))
+        XCTAssertTrue(TranscriptScrollViewport.contentFitsInViewport(contentHeight: 136, containerHeight: 742))
+        XCTAssertTrue(TranscriptScrollViewport.contentFitsInViewport(contentHeight: 742, containerHeight: 742))
+        XCTAssertFalse(TranscriptScrollViewport.contentFitsInViewport(contentHeight: 760, containerHeight: 742))
+
+        // Illegal negative scrollY (`contentOffset.y < -adjustedContentInset.top`) snaps
+        // immediately back to `y == 0` rather than spring-animating over 300ms.
+        var guardState = TranscriptPinGuard()
+        let overshotTop = TranscriptPinSnapshot(
+            pinned: true, settled: true, padGlobalMaxY: 1_348, boundaryGlobalY: 742,
+            scrollY: -606, viewportHeight: 852, lastRowId: "first-user-msg")
+        XCTAssertEqual(
+            guardState.evaluate(overshotTop, now: 1.0),
+            .scrollImmediate(targetY: 0),
+            "Negative scrollY must snap immediately rather than spring-animating")
+    }
+
     @MainActor
     func testHostedEmptySessionFirstSendRevealsWithoutBlankingOrPinGuardTrips() async throws {
         let model = AppModel()
@@ -820,11 +841,13 @@ final class TranscriptScrollMotionTests: XCTestCase {
             userId: "test", orgId: "test", deviceId: "ios-test", deviceName: "Phone")
         let chatId = "hosted-empty-first-send-\(UUID().uuidString.lowercased())"
         let store = SessionStore(chatId: chatId, config: config, offline: true)
-        store.setEntries([])
+        var entries: [MessageEntry] = []
+        store.setEntries(entries)
         store.demoResponder = { prompt, _, _ in
-            store.setEntries([
-                .fixture("first-user-msg", role: .user, parts: [.text(id: "t0", text: prompt)], createdAt: nowMs())
-            ])
+            let id = entries.isEmpty ? "first-user-msg" : "sent-user-\(entries.count)"
+            entries.append(
+                .fixture(id, role: .user, parts: [.text(id: "t0", text: prompt)], createdAt: nowMs()))
+            store.setEntries(entries)
         }
         let chat = Chat(
             id: chatId, deviceId: "dev-mac", title: "Empty session",
@@ -845,17 +868,46 @@ final class TranscriptScrollMotionTests: XCTestCase {
         }
         await nextFrames(4)
 
+        // 1. First message into an empty short transcript must never double-apply the top
+        //    alignment inset (`contentOffset.y = -2 * topInset`) or blank the screen.
         XCTAssertTrue(store.sendRun(prompt: "Hello brand new chat!", chat: chat))
         try await waitUntil(
-            "first sent message renders cleanly with its pad probe (hasRevealed=\(store.hasRevealed), entries=\(store.entries.count), padRowId=\(scroll.padRowId ?? "nil"), padMaxY=\(String(describing: scroll.padGlobalMaxY)), boundary=\(scroll.pinBoundaryGlobalY), scrollY=\(scroll.scrollY), pinned=\(scroll.pinned), trips=\(scroll.pinGuard.trippedCount))"
+            "first sent message renders cleanly with its pad probe (hasRevealed=\(store.hasRevealed), entries=\(store.entries.count), padRowId=\(scroll.padRowId ?? "nil"), padMaxY=\(String(describing: scroll.padGlobalMaxY)), boundary=\(scroll.pinBoundaryGlobalY), scrollY=\(scroll.scrollY), contentH=\(scroll.contentHeight), containerH=\(scroll.containerHeight), pinned=\(scroll.pinned), trips=\(scroll.pinGuard.trippedCount))"
         ) {
             store.hasRevealed && scroll.padRowId == "first-user-msg" && scroll.padGlobalMaxY != nil
         }
         await nextFrames(6)
 
-        let pad = try XCTUnwrap(scroll.padGlobalMaxY)
-        XCTAssertGreaterThan(pad, 0, "First sent message must stay visible onscreen, not pushed above viewport")
-        XCTAssertLessThanOrEqual(pad, scroll.pinBoundaryGlobalY + 12)
+        let firstPad = try XCTUnwrap(scroll.padGlobalMaxY)
+        XCTAssertGreaterThan(firstPad, 0, "First sent message must stay visible onscreen, not pushed above viewport")
+        XCTAssertLessThanOrEqual(
+            firstPad, scroll.pinBoundaryGlobalY + 12,
+            "First sent message must not be pushed below viewport "
+                + "(scrollY=\(scroll.scrollY), contentH=\(scroll.contentHeight), containerH=\(scroll.containerHeight))"
+        )
+        XCTAssertGreaterThanOrEqual(scroll.scrollY, -2, "Short transcript must not overscroll above top origin")
+        XCTAssertEqual(scroll.pinGuard.trippedCount, 0)
+
+        // 2. Second short message keeps the tail flush at the bottom boundary.
+        XCTAssertTrue(store.sendRun(prompt: "Second short follow-up", chat: chat))
+        try await waitUntil("second short message stays flush at bottom") {
+            scroll.padRowId == "sent-user-1"
+                && scroll.padGlobalMaxY.map { abs($0 - scroll.pinBoundaryGlobalY) <= 12 } == true
+        }
+        await nextFrames(4)
+        XCTAssertGreaterThanOrEqual(scroll.scrollY, -2)
+        XCTAssertEqual(scroll.pinGuard.trippedCount, 0)
+
+        // 3. Tall message crossing from short transcript into overflow must follow cleanly to bottom.
+        let longPrompt = Array(repeating: "Line of text overflowing the short viewport cleanly.", count: 35)
+            .joined(separator: "\n")
+        XCTAssertTrue(store.sendRun(prompt: longPrompt, chat: chat))
+        try await waitUntil("short-to-overflow transition lands flush at bottom") {
+            scroll.padRowId == "sent-user-2"
+                && scroll.padGlobalMaxY.map { abs($0 - scroll.pinBoundaryGlobalY) <= 12 } == true
+        }
+        await nextFrames(6)
+        XCTAssertGreaterThan(scroll.contentHeight, scroll.containerHeight)
         XCTAssertEqual(scroll.pinGuard.trippedCount, 0)
     }
 

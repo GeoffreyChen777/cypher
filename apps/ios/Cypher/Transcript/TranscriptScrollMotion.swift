@@ -96,6 +96,22 @@ enum TranscriptPageRevealOutcome: Equatable {
     case shiftOffset(targetY: CGFloat)
 }
 
+/// Pure viewport-fit predicate for short transcripts anchored to the bottom
+/// via `.defaultScrollAnchor(.bottom, for: .alignment)`.
+enum TranscriptScrollViewport {
+    /// Returns `true` when measured content fits inside the visible scroll
+    /// container (`contentHeight <= containerHeight + 1`). While true, SwiftUI
+    /// aligns content to the bottom with a positive `contentInset.top` and
+    /// resting `scrollY == 0`; issuing `scrollTo(id:anchor:.bottom)` in this
+    /// regime can double-apply the top alignment inset (`contentOffset.y = -2 * topInset`)
+    /// and throw rows below the viewport.
+    static func contentFitsInViewport(contentHeight: CGFloat, containerHeight: CGFloat) -> Bool {
+        guard contentHeight.isFinite, containerHeight.isFinite else { return false }
+        guard contentHeight > 0, containerHeight > 0 else { return false }
+        return contentHeight <= containerHeight + 1
+    }
+}
+
 /// Pure resolver for earlier-page reveal compensation.
 enum TranscriptPageReveal {
     static func resolve(
@@ -365,7 +381,7 @@ struct TranscriptPinGuard {
             targetY: targetY,
             boundary: snapshot.boundaryGlobalY,
             at: now)
-        if snapshot.settled, abs(error) > Self.animatedErrorThreshold {
+        if snapshot.settled, snapshot.scrollY >= -1, abs(error) > Self.animatedErrorThreshold {
             return .scrollAnimated(targetY: targetY)
         }
         return .scrollImmediate(targetY: targetY)
