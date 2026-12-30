@@ -2889,3 +2889,213 @@ fn open_app_multi_window_metadata_bg_click_focus_and_present_window_for_user() {
     );
     assert_eq!(backend.frontmost_pid().unwrap(), Some(notes2.pid));
 }
+
+#[test]
+fn ax_format_compact_for_model_emits_image_coords_and_enforces_byte_budget() {
+    use cypher_desktop_control::{
+        INSPECT_UI_OUTLINE_MAX_BYTES, MAX_OUTLINE_NODE_TEXT_CHARS, POST_ACTION_OUTLINE_MAX_BYTES,
+        ScreenshotCoordinateSpace, UiTreeSnapshot,
+    };
+
+    // Retina 2x window (1000x800 logical at origin (100, 50)) -> downscaled to 1280x1024 image.
+    let win_bounds = Rect::new(100.0, 50.0, 1000.0, 800.0);
+    let space = ScreenshotCoordinateSpace::compute(win_bounds, 2.0, 1280).unwrap();
+    assert_eq!(space.image_width, 1280);
+    assert_eq!(space.image_height, 1024);
+
+    // Build a realistic tree containing:
+    // - enabled button, disabled interactive text field (Catalyst/SwiftUI style),
+    //   secure password field (must NEVER expose coords or value),
+    //   off-screen button (outside image bounds -> no coords),
+    //   long multiline static text (>120 chars), and an AXRow with bounds.
+    let mut disabled_from = UiNode::new("AXTextField")
+        .with_title("From")
+        .with_bounds(Rect::new(200.0, 150.0, 200.0, 40.0)); // center (300, 170) -> img (256, 154)
+    disabled_from.enabled = false;
+
+    let secure_pw = UiNode::new("AXSecureTextField")
+        .with_title("Password")
+        .with_value("top-secret-password")
+        .with_bounds(Rect::new(200.0, 220.0, 200.0, 30.0));
+
+    let submit_btn = UiNode::new("AXButton")
+        .with_title("Go")
+        .with_actions(["AXPress"])
+        .with_bounds(Rect::new(500.0, 400.0, 100.0, 50.0)); // center (550, 425) -> img (576, 480)
+
+    let offscreen_btn = UiNode::new("AXButton")
+        .with_title("Offscreen")
+        .with_bounds(Rect::new(1500.0, 900.0, 80.0, 30.0)); // outside window
+
+    let row = UiNode::new("AXRow")
+        .with_label("Northern Line · 30 min")
+        .with_bounds(Rect::new(150.0, 500.0, 300.0, 60.0)); // center (300, 530) -> img (256, 614)
+
+    let long_static = UiNode::new("AXStaticText")
+        .with_value(format!("Line1\nLine2\r\n{}", "A".repeat(200)));
+
+    let root = UiNode::new("AXWindow")
+        .with_title("Maps")
+        .with_bounds(win_bounds)
+        .with_children(vec![
+            disabled_from,
+            secure_pw,
+            submit_btn,
+            offscreen_btn,
+            row,
+            long_static,
+        ]);
+
+    let pruned = prune_and_cap_tree(
+        root,
+        1,
+        900,
+        Some(42),
+        Some("com.apple.Maps"),
+        &AxInspectOptions::default(),
+    );
+    let snap = UiTreeSnapshot {
+        generation: 1,
+        pid: 900,
+        window_id: Some(42),
+        bundle_id: Some("com.apple.Maps".into()),
+        app_name: "Maps".into(),
+        root: pruned.root,
+        node_count: pruned.node_count,
+        ref_count: pruned.ref_count,
+        truncated: pruned.truncated,
+    };
+
+    // Without coordinate space: NO @(x,y) emitted.
+    let (no_space_outline, no_space_trunc) =
+        snap.format_compact_for_model(None, POST_ACTION_OUTLINE_MAX_BYTES);
+    assert!(!no_space_trunc);
+    assert!(!no_space_outline.contains("@("));
+    assert!(!no_space_outline.contains("top-secret-password"));
+
+    // With matching coordinate space: exact integer image pixels @(x,y) emitted for interactive,
+    // disabled-interactive, and row nodes, NEVER for AXSecureTextField or off-screen nodes.
+    let (outline, truncated) =
+        snap.format_compact_for_model(Some(&space), POST_ACTION_OUTLINE_MAX_BYTES);
+    assert!(!truncated);
+    assert!(
+        outline.contains("[e1] AXTextField \"From\" [disabled] @(256,154)"),
+        "disabled AXTextField must emit exact image-pixel center:\n{outline}"
+    );
+    assert!(
+        outline.contains("[e3] AXButton \"Go\" @(576,480)"),
+        "enabled AXButton must emit exact image-pixel center:\n{outline}"
+    );
+    assert!(
+        outline.contains("AXRow (Northern Line · 30 min) @(256,614)"),
+        "AXRow must emit exact image-pixel center:\n{outline}"
+    );
+    let pw_line = outline
+        .lines()
+        .find(|l| l.contains("AXSecureTextField"))
+        .expect("AXSecureTextField line present");
+    assert!(!pw_line.contains("@("), "secure field must never emit @(x,y): {pw_line}");
+    assert!(!pw_line.contains("top-secret-password"));
+    let offscreen_line = outline
+        .lines()
+        .find(|l| l.contains("Offscreen"))
+        .expect("Offscreen button line present");
+    assert!(
+        !offscreen_line.contains("@("),
+        "out-of-image bounds must not emit @(x,y): {offscreen_line}"
+    );
+    let static_line = outline
+        .lines()
+        .find(|l| l.contains("AXStaticText"))
+        .expect("AXStaticText line present");
+    assert!(
+        static_line.contains("Line1 Line2 ") && static_line.contains('…'),
+        "long multiline text should normalize newlines and truncate cleanly: {static_line}"
+    );
+    // Value inside val="..." must be capped to MAX_OUTLINE_NODE_TEXT_CHARS chars.
+    let val_start = static_line.find("val=\"").unwrap() + 5;
+    let val_end = static_line[val_start..].find('"').unwrap() + val_start;
+    assert!(
+        static_line[val_start..val_end].chars().count() <= MAX_OUTLINE_NODE_TEXT_CHARS,
+        "single-node value exceeded MAX_OUTLINE_NODE_TEXT_CHARS"
+    );
+
+    // Byte budget priority test: 150 huge static text items followed by a crucial bottom button.
+    let mut big_children: Vec<UiNode> = (0..150)
+        .map(|i| {
+            UiNode::new("AXStaticText").with_value(format!(
+                "Route step {i}: {}",
+                "detailed transit instruction ".repeat(6)
+            ))
+        })
+        .collect();
+    big_children.push(
+        UiNode::new("AXButton")
+            .with_title("Start Navigation")
+            .with_actions(["AXPress"])
+            .with_bounds(Rect::new(500.0, 700.0, 140.0, 40.0)),
+    );
+    let big_pruned = prune_and_cap_tree(
+        UiNode::new("AXWindow")
+            .with_title("Big List")
+            .with_children(big_children),
+        2,
+        900,
+        Some(42),
+        Some("com.apple.Maps"),
+        &AxInspectOptions::default(),
+    );
+    let big_snap = UiTreeSnapshot {
+        generation: 2,
+        pid: 900,
+        window_id: Some(42),
+        bundle_id: Some("com.apple.Maps".into()),
+        app_name: "Maps".into(),
+        root: big_pruned.root,
+        node_count: big_pruned.node_count,
+        ref_count: big_pruned.ref_count,
+        truncated: big_pruned.truncated,
+    };
+    let (capped_post, post_trunc) =
+        big_snap.format_compact_for_model(Some(&space), POST_ACTION_OUTLINE_MAX_BYTES);
+    assert!(post_trunc, "large tree must trigger budget truncation");
+    assert!(
+        capped_post.len() <= POST_ACTION_OUTLINE_MAX_BYTES,
+        "post-action outline must stay <= {} bytes, got {}",
+        POST_ACTION_OUTLINE_MAX_BYTES,
+        capped_post.len()
+    );
+    assert!(
+        capped_post.contains("Start Navigation") && capped_post.contains("@("),
+        "interactive button at the end of a huge static list must be prioritized and kept:\n{capped_post}"
+    );
+    assert!(
+        capped_post.contains("... (omitted ") && capped_post.contains("desktop_inspect_ui"),
+        "truncated outline must include omission footer:\n{capped_post}"
+    );
+
+    let (capped_inspect, inspect_trunc) =
+        big_snap.format_compact_for_model(Some(&space), INSPECT_UI_OUTLINE_MAX_BYTES);
+    assert!(inspect_trunc);
+    assert!(capped_inspect.len() <= INSPECT_UI_OUTLINE_MAX_BYTES);
+}
+
+#[test]
+fn cancellation_token_child_tracks_parent_without_cancelling_parent() {
+    let parent = CancellationToken::new();
+    let child1 = parent.child();
+    let child2 = parent.child();
+    assert!(!parent.is_cancelled());
+    assert!(!child1.is_cancelled());
+
+    child1.cancel("soft timeout");
+    assert!(child1.is_cancelled());
+    assert_eq!(child1.reason().as_deref(), Some("soft timeout"));
+    assert!(!parent.is_cancelled(), "cancelling child must never cancel parent");
+    assert!(!child2.is_cancelled(), "cancelling sibling must not cancel sibling");
+
+    parent.cancel("physical Esc");
+    assert!(parent.is_cancelled());
+    assert!(child2.is_cancelled(), "cancelling parent must immediately cancel child");
+    assert_eq!(child2.reason().as_deref(), Some("physical Esc"));
+}

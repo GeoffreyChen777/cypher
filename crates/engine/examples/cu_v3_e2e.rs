@@ -2109,7 +2109,207 @@ mod runner {
             "PASS [Scenario 13]: Parallel post-action AX refresh succeeded (act1: captureMs={cap1_ms}ms postAxMs={post_ax1_ms}ms totalMs={tot1_ms}ms; act2: captureMs={cap2_ms}ms postAxMs={post_ax2_ms}ms totalMs={tot2_ms}ms; chained ax_press without desktop_inspect_ui)"
         );
 
-        // Final clipboard invariance check across ALL 13 scenarios!
+        // =====================================================================
+        // Scenario 14: Overhaul Verification — @(x,y) Direct Coordinate Hit,
+        //              Outline Byte Cap, Fast Tier 3 Batch, Bounded FallbackSleep,
+        //              and 3s-Gap Session SCWindow Cache
+        // =====================================================================
+        let ov_chat = "cu-v3-overhaul-s14";
+        let parse_at_xy = |line: &str| -> Option<(f64, f64)> {
+            let start = line.rfind("@(")? + 2;
+            let end = line[start..].find(')')? + start;
+            let (xs, ys) = line[start..end].split_once(',')?;
+            Some((xs.trim().parse().ok()?, ys.trim().parse().ok()?))
+        };
+
+        // 14a. Secondary window observe emits exact @(x,y) on BOTH disabled field and Secondary Confirm button,
+        //      and clicking Secondary Confirm using ONLY its @(x,y) image coordinates succeeds on first click!
+        let ov_sec = ctrl
+            .execute_tool(
+                ov_chat,
+                "desktop_windows",
+                json!({ "action": "focus", "windowId": init.secondary_window_id, "observe": true }),
+                None,
+            )
+            .await
+            .expect("Scenario 14 focus secondary window");
+        let ov_sec_json: Value = serde_json::from_str(&ov_sec.text).unwrap();
+        let ov_sec_outline = ov_sec_json["outline"].as_str().unwrap_or("");
+        let disabled_line = ov_sec_outline
+            .lines()
+            .find(|l| l.contains("Disabled Route Field") && l.contains("[disabled]"))
+            .unwrap_or_else(|| panic!("expected Disabled Route Field in outline:\n{ov_sec_outline}"));
+        let (dis_x, dis_y) = parse_at_xy(disabled_line)
+            .unwrap_or_else(|| panic!("expected @(x,y) on disabled field line: {disabled_line}"));
+        // Click disabled field via its @(x,y) image coordinates cleanly (default coordinateSpace="image").
+        let dis_click = ctrl
+            .execute_tool(
+                ov_chat,
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "screenshotAfter": false,
+                    "inspectAfter": false,
+                    "action": { "type": "click", "x": dis_x, "y": dis_y }
+                }),
+                None,
+            )
+            .await
+            .expect("Scenario 14 click disabled field via @(x,y)");
+        assert!(!dis_click.is_error, "{dis_click:?}");
+
+        let confirm_line = ov_sec_outline
+            .lines()
+            .find(|l| l.contains("Secondary Confirm"))
+            .unwrap_or_else(|| panic!("expected Secondary Confirm in outline:\n{ov_sec_outline}"));
+        let (btn_x, btn_y) = parse_at_xy(confirm_line)
+            .unwrap_or_else(|| panic!("expected @(x,y) on Secondary Confirm line: {confirm_line}"));
+        let sec_clicks_before_14 = fixture.read_state().unwrap().secondary_clicks;
+        let btn_click = ctrl
+            .execute_tool(
+                ov_chat,
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "screenshotAfter": false,
+                    "inspectAfter": false,
+                    "action": { "type": "click", "x": btn_x, "y": btn_y }
+                }),
+                None,
+            )
+            .await
+            .expect("Scenario 14 click Secondary Confirm via @(x,y)");
+        assert!(!btn_click.is_error, "{btn_click:?}");
+        let st_14_btn = fixture
+            .wait_until("Scenario 14 @(x,y) first-click hit Secondary Confirm", |s| {
+                s.secondary_clicks > sec_clicks_before_14
+            })
+            .await;
+        assert_eq!(st_14_btn.secondary_clicks, sec_clicks_before_14 + 1);
+
+        // 14b. Main window (>1000 AX nodes): outline byte budget prevents >10KB truncation!
+        let ov_main = ctrl
+            .execute_tool(
+                ov_chat,
+                "desktop_windows",
+                json!({ "action": "focus", "windowId": init.window_id, "observe": true }),
+                None,
+            )
+            .await
+            .expect("Scenario 14 focus main window");
+        let ov_main_json: Value = serde_json::from_str(&ov_main.text).unwrap();
+        let ov_main_outline = ov_main_json["outline"].as_str().unwrap_or("");
+        assert!(
+            ov_main_outline.len() <= cypher_desktop_control::POST_ACTION_OUTLINE_MAX_BYTES,
+            "open/focus observe outline must stay <= 4000 bytes, got {}",
+            ov_main_outline.len()
+        );
+        assert!(
+            ov_main.text.len() < 9_500,
+            "total tool JSON must stay well under 10KB truncation limit, got {}",
+            ov_main.text.len()
+        );
+        assert!(ov_main_outline.contains("@("), "main outline must include @(x,y) coordinates");
+
+        // 14c. 3-action Tier 3 batch [click, cmd+a, type_text("NW9 4GB")] finishes fast (< 800ms)
+        //      and FallbackSleep with maxSettleMs: 2000 finishes within bounded cap (<= 450ms)!
+        let (ta_x14, ta_y14) = center_of(init.web_textarea_bounds.expect("web textarea bounds"));
+        let batch_14 = ctrl
+            .execute_tool(
+                ov_chat,
+                "desktop_act",
+                json!({
+                    "coordinateSpace": "screen",
+                    "settleMs": 0,
+                    "screenshotAfter": false,
+                    "inspectAfter": false,
+                    "actions": [
+                        { "type": "click", "x": ta_x14, "y": ta_y14 },
+                        { "type": "hotkey", "spec": "cmd+a" },
+                        { "type": "type_text", "text": "NW9 4GB" }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect("Scenario 14 3-action Tier 3 batch");
+        assert!(!batch_14.is_error, "{batch_14:?}");
+        let batch_14_json: Value = serde_json::from_str(&batch_14.text).unwrap();
+        let batch_14_act_ms = batch_14_json["timing"]["actMs"].as_u64().unwrap();
+        let st_14_ta = fixture
+            .wait_until("Scenario 14 textarea equals NW9 4GB", |s| {
+                s.dom.textarea_value == "NW9 4GB"
+            })
+            .await;
+        assert_eq!(st_14_ta.dom.textarea_value, "NW9 4GB");
+        assert!(
+            batch_14_act_ms < 800,
+            "Scenario 14 3-action Tier 3 batch must complete < 800ms, got {batch_14_act_ms}ms"
+        );
+
+        let fb_14 = ctrl
+            .execute_tool(
+                ov_chat,
+                "desktop_act",
+                json!({
+                    "coordinateSpace": "screen",
+                    "maxSettleMs": 2000,
+                    "actions": [
+                        { "type": "click", "x": ta_x14, "y": ta_y14 },
+                        { "type": "hotkey", "spec": "cmd+a" },
+                        { "type": "type_text", "text": "NW9 4GB" }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect("Scenario 14 FallbackSleep cap check");
+        assert!(!fb_14.is_error, "{fb_14:?}");
+        let fb_14_json: Value = serde_json::from_str(&fb_14.text).unwrap();
+        assert_eq!(fb_14_json["timing"]["settleMode"], "fallback_sleep");
+        let fb_14_settle_ms = fb_14_json["timing"]["settleMs"].as_u64().unwrap();
+        assert!(
+            fb_14_settle_ms <= 450,
+            "Scenario 14 FallbackSleep with maxSettleMs=2000 must stay <= 450ms, got {fb_14_settle_ms}ms"
+        );
+        let fb_14_outline = fb_14_json["outline"].as_str().unwrap_or("");
+        assert!(fb_14_outline.len() <= cypher_desktop_control::POST_ACTION_OUTLINE_MAX_BYTES);
+
+        // 14d. Single-window SCWindow cache survives a 3.0s simulated LLM turn pause!
+        let _ = backend.stop_capture_stream();
+        let req_14 = ScreenshotRequest {
+            target: ScreenshotTarget::Window {
+                window_id: init.window_id,
+            },
+            region: None,
+            max_dimension: 1280,
+            format: ImageFormat::Jpeg { quality: 0.75 },
+            include_cursor: false,
+            include_child_windows: true,
+        };
+        let mut main_win_14 = backend.resolve_window(init.window_id, &policy).unwrap();
+        main_win_14.surface = backend.resolve_surface(&main_win_14, &policy, &cancel).unwrap();
+        let t_cold = Instant::now();
+        let _ = approved_operation(&cancel, Some(&main_win_14), None, || {
+            backend.capture_screenshot(&req_14, &policy)
+        })
+        .expect("Scenario 14 cold capture");
+        let cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let t_warm = Instant::now();
+        let _ = approved_operation(&cancel, Some(&main_win_14), None, || {
+            backend.capture_screenshot(&req_14, &policy)
+        })
+        .expect("Scenario 14 warm capture after 3s gap");
+        let warm_3s_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        ctrl.stop_desktop_control(Some(ov_chat));
+        println!(
+            "PASS [Scenario 14]: @(x,y) hit disabled field ({dis_x:.0},{dis_y:.0}) & Secondary Confirm ({btn_x:.0},{btn_y:.0}) on 1st click, outline capped ({}B / json {}B), 3-action Tier 3 batch={batch_14_act_ms}ms, FallbackSleep(max=2000)={fb_14_settle_ms}ms, 3s-gap SCWindow cold={cold_ms:.1}ms -> warm={warm_3s_ms:.1}ms",
+            ov_main_outline.len(),
+            ov_main.text.len()
+        );
+
+        // Final clipboard invariance check across ALL 14 scenarios!
         let final_st = fixture.read_state().unwrap();
         assert_eq!(
             final_st.pasteboard_change_count, clipboard_start,
@@ -2132,7 +2332,7 @@ mod runner {
         let f_pid = fixture.pid;
         drop(fixture);
         wait_pid_dead(f_pid, "CuV3Fixture").await;
-        println!("=== PILLAR 2 ALL 13 SCENARIOS PASSED ===");
+        println!("=== PILLAR 2 ALL 14 SCENARIOS PASSED ===");
     }
 
     // =========================================================================
@@ -2800,6 +3000,239 @@ mod runner {
         println!("=== CAPTURE BENCHMARK COMPLETE ===");
     }
 
+    async fn run_bench_overhaul(bundles: &Bundles) {
+        println!("\n============================================================");
+        println!("BENCHMARK: CU v3 Overhaul Metrics (Outline / Tier 3 Batch / 3s Cache / FallbackSleep)");
+        println!("============================================================");
+        let backend = Arc::new(NativeDesktopBackend::new());
+        let tcc = backend.tcc_status().expect("query TCC");
+        assert!(tcc.all_granted(), "TCC grants required");
+
+        let fixture = FixtureGuard::spawn(bundles, false, true, None);
+        let init = fixture
+            .wait_until("CuV3Fixture ready for overhaul bench", |st| {
+                st.window_id != 0
+                    && st.web_submit_bounds.is_some()
+                    && st.web_textarea_bounds.is_some()
+            })
+            .await;
+        let clipboard_before = init.pasteboard_change_count;
+
+        let dir = TempDir::new().unwrap();
+        let ctrl = DesktopController::new(
+            dir.path(),
+            DesktopHostConfig::local_desktop().with_backend(backend.clone()),
+        );
+        ctrl.set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let approval_count = Arc::new(AtomicUsize::new(0));
+        ctrl.set_approval_bridge(Some(make_session_approver(
+            fixture.pid,
+            CU_ALLOW_SESSION_ACK,
+            Arc::clone(&approval_count),
+        )));
+
+        let chat = "cu-v3-bench-overhaul";
+        // 1. Open app + observe (measures initial outline size & coordinates)
+        let open_res = ctrl
+            .execute_tool(
+                chat,
+                "desktop_windows",
+                json!({ "action": "open_app", "bundleId": FIXTURE_BUNDLE, "observe": true }),
+                None,
+            )
+            .await
+            .expect("open_app observe");
+        let open_json: Value = serde_json::from_str(&open_res.text).unwrap();
+        let open_outline = open_json["outline"].as_str().unwrap_or("");
+        let open_has_coords = open_outline.contains("@(");
+        println!(
+            "[1. Outline] open_app: bytes={} total_json_bytes={} truncated={:?} outlineTruncated={:?} has_coords={}",
+            open_outline.len(),
+            open_res.text.len(),
+            open_json.get("truncated"),
+            open_json.get("outlineTruncated"),
+            open_has_coords
+        );
+
+        let inspect_res = ctrl
+            .execute_tool(
+                chat,
+                "desktop_inspect_ui",
+                json!({ "windowId": init.window_id }),
+                None,
+            )
+            .await
+            .expect("desktop_inspect_ui");
+        let inspect_json: Value = serde_json::from_str(&inspect_res.text).unwrap();
+        let inspect_outline = inspect_json["outline"].as_str().unwrap_or("");
+        println!(
+            "[1. Outline] inspect_ui: bytes={} total_json_bytes={} truncated={:?} outlineTruncated={:?} has_coords={}",
+            inspect_outline.len(),
+            inspect_res.text.len(),
+            inspect_json.get("truncated"),
+            inspect_json.get("outlineTruncated"),
+            inspect_outline.contains("@(")
+        );
+
+        // 2. 3-action Tier 3 batch: [click(WebKit textarea), cmd+a, type_text("NW9 4GB")]
+        let (ta_x, ta_y) = center_of(init.web_textarea_bounds.expect("web textarea bounds"));
+        // Warm up Tier 3 once so the window is already frontmost (mirrors real subsequent batch).
+        let _ = ctrl
+            .execute_tool(
+                chat,
+                "desktop_act",
+                json!({
+                    "coordinateSpace": "screen",
+                    "settleMs": 0,
+                    "screenshotAfter": false,
+                    "inspectAfter": false,
+                    "actions": [
+                        { "type": "click", "x": ta_x, "y": ta_y },
+                        { "type": "type_text", "text": "initial seed" }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect("warm tier3 click+type");
+        let mut batch_act_ms = Vec::new();
+        let mut batch_total_ms = Vec::new();
+        for trial in 1..=3 {
+            let target_text = if trial % 2 == 1 { "NW9 4GB" } else { "N1C 4AG" };
+            let t0 = Instant::now();
+            let res = ctrl
+                .execute_tool(
+                    chat,
+                    "desktop_act",
+                    json!({
+                        "coordinateSpace": "screen",
+                        "settleMs": 0,
+                        "screenshotAfter": false,
+                        "inspectAfter": false,
+                        "actions": [
+                            { "type": "click", "x": ta_x, "y": ta_y },
+                            { "type": "hotkey", "spec": "cmd+a" },
+                            { "type": "type_text", "text": target_text }
+                        ]
+                    }),
+                    None,
+                )
+                .await
+                .expect("3-action Tier 3 batch");
+            let wall = t0.elapsed().as_millis() as u64;
+            let body: Value = serde_json::from_str(&res.text).unwrap();
+            let act_ms = body["timing"]["actMs"].as_u64().unwrap_or(wall);
+            let tot_ms = body["timing"]["totalMs"].as_u64().unwrap_or(wall);
+            let st = fixture
+                .wait_until("textarea matches batch text", |s| {
+                    s.dom.textarea_value == target_text
+                })
+                .await;
+            assert_eq!(st.dom.textarea_value, target_text);
+            println!(
+                "[2. Tier3 3-action batch #{trial}] text={target_text:?} actMs={act_ms}ms totalMs={tot_ms}ms wall={wall}ms route={:?}",
+                body["deliveryRoute"]
+            );
+            batch_act_ms.push(act_ms);
+            batch_total_ms.push(tot_ms);
+        }
+        let avg_act = batch_act_ms.iter().sum::<u64>() as f64 / batch_act_ms.len() as f64;
+        let avg_tot = batch_total_ms.iter().sum::<u64>() as f64 / batch_total_ms.len() as f64;
+        println!(
+            "[2. Tier3 3-action batch summary] actMs={batch_act_ms:?} avg_act={avg_act:.1}ms avg_total={avg_tot:.1}ms"
+        );
+
+        // 3. FallbackSleep with maxSettleMs: 2000 (on foreground Tier 3 window, no SCStream)
+        let settle_res = ctrl
+            .execute_tool(
+                chat,
+                "desktop_act",
+                json!({
+                    "coordinateSpace": "screen",
+                    "maxSettleMs": 2000,
+                    "actions": [
+                        { "type": "click", "x": ta_x, "y": ta_y },
+                        { "type": "hotkey", "spec": "cmd+a" },
+                        { "type": "type_text", "text": "NW9 4GB" }
+                    ]
+                }),
+                None,
+            )
+            .await
+            .expect("Tier 3 batch with maxSettleMs=2000");
+        let settle_body: Value = serde_json::from_str(&settle_res.text).unwrap();
+        let settle_outline = settle_body["outline"].as_str().unwrap_or("");
+        println!(
+            "[3. FallbackSleep + PostAx] maxSettleMs=2000 -> actMs={:?} settleMs={:?} settleMode={:?} captureMs={:?} postAxMs={:?} totalMs={:?} outlineBytes={}",
+            settle_body["timing"]["actMs"],
+            settle_body["timing"]["settleMs"],
+            settle_body["timing"]["settleMode"],
+            settle_body["timing"]["captureMs"],
+            settle_body["timing"]["postAxMs"],
+            settle_body["timing"]["totalMs"],
+            settle_outline.len()
+        );
+        ctrl.stop_desktop_control(Some(chat));
+
+        // 4. Single-window SCWindow capture across 3.0s simulated LLM turn gaps
+        let policy = AccessPolicy::default();
+        let cancel = CancellationToken::new();
+        let mut win = backend
+            .resolve_window(init.window_id, &policy)
+            .expect("resolve fixture window");
+        win.surface = backend
+            .resolve_surface(&win, &policy, &cancel)
+            .expect("resolve fixture surface");
+        let _ = backend.stop_capture_stream(); // ensure cold start
+        let mut gap_samples = Vec::new();
+        for i in 0..4 {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            let req = ScreenshotRequest {
+                target: ScreenshotTarget::Window {
+                    window_id: win.window_id,
+                },
+                region: None,
+                max_dimension: 1280,
+                format: ImageFormat::Jpeg { quality: 0.75 },
+                include_cursor: false,
+                include_child_windows: true,
+            };
+            let t0 = Instant::now();
+            let out = approved_operation(&cancel, Some(&win), None, || {
+                backend.capture_screenshot(&req, &policy)
+            })
+            .expect("capture with 3s gap");
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            gap_samples.push(ms);
+            println!(
+                "[4. SCWindow 3s-gap capture #{i}] {:.1}ms ({} bytes)",
+                ms,
+                out.bytes.len()
+            );
+        }
+        let warm_avg = gap_samples[1..].iter().sum::<f64>() / (gap_samples.len() - 1) as f64;
+        println!(
+            "[4. SCWindow 3s-gap summary] cold={:.1}ms post_3s_samples={:?} post_3s_avg={:.1}ms",
+            gap_samples[0],
+            &gap_samples[1..],
+            warm_avg
+        );
+
+        let final_st = fixture.read_state().expect("read final overhaul bench state");
+        assert_eq!(final_st.pasteboard_change_count, clipboard_before);
+        ctrl.shutdown();
+        let f_pid = fixture.pid;
+        drop(fixture);
+        wait_pid_dead(f_pid, "OverhaulBench CuV3Fixture").await;
+        println!("=== OVERHAUL BENCHMARK COMPLETE ===");
+    }
+
     pub fn main() {
         assert_eq!(
             std::env::var("CYPHER_CU_ISOLATED_DESKTOP").as_deref(),
@@ -2810,6 +3243,7 @@ mod runner {
         let mut do_p2 = false;
         let mut do_p3 = false;
         let mut do_bench = false;
+        let mut do_overhaul_bench = false;
         let mut harness = "agy".to_string();
         let mut i = 1;
         while i < args.len() {
@@ -2817,6 +3251,7 @@ mod runner {
                 "--pillar2" => do_p2 = true,
                 "--pillar3" => do_p3 = true,
                 "--bench-capture" => do_bench = true,
+                "--bench-overhaul" => do_overhaul_bench = true,
                 "--all" => {
                     do_p2 = true;
                     do_p3 = true;
@@ -2829,7 +3264,10 @@ mod runner {
             }
             i += 1;
         }
-        assert!(do_p2 || do_p3 || do_bench, "Pass --pillar2, --pillar3, --bench-capture, or --all");
+        assert!(
+            do_p2 || do_p3 || do_bench || do_overhaul_bench,
+            "Pass --pillar2, --pillar3, --bench-capture, --bench-overhaul, or --all"
+        );
 
         assert!(unsafe { NSApplicationLoad() }, "NSApplicationLoad failed");
         let worker = std::thread::spawn(move || {
@@ -2842,6 +3280,9 @@ mod runner {
                     let bundles = Bundles::build();
                     if do_bench {
                         run_bench_capture(&bundles).await;
+                    }
+                    if do_overhaul_bench {
+                        run_bench_overhaul(&bundles).await;
                     }
                     if do_p2 {
                         run_pillar2(&bundles).await;

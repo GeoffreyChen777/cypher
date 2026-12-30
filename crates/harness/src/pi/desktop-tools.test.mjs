@@ -129,6 +129,8 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   assert.match(DESKTOP_CONTROL_PROMPT, /read_file/);
   assert.match(DESKTOP_CONTROL_PROMPT, /pixels/);
   assert.match(DESKTOP_CONTROL_PROMPT, /-250/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /@\(x,y\)/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /\[disabled\]/);
   assert.match(DESKTOP_CONTROL_PROMPT, /maxSettleMs/);
   assert.match(DESKTOP_CONTROL_PROMPT, /expectedGeneration.*NOT needed for coordinate/);
   assert.match(DESKTOP_CONTROL_PROMPT, /coordinateSpace.*"image"/);

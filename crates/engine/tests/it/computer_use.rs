@@ -10574,3 +10574,398 @@ async fn desktop_act_post_action_ax_graceful_fallback_and_identity_policy_reject
 
     desktop.shutdown();
 }
+
+#[tokio::test]
+async fn fallback_sleep_is_capped_when_max_settle_ms_is_large_and_subtracts_trailing_wait() {
+    let mock = build_mock_backend();
+    // Ensure SCStream is unavailable so foreground actions take SettleMode::FallbackSleep.
+    mock.set_stream_start_error(Some(DesktopError::Unsupported {
+        reason: "no display stream".into(),
+    }));
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = DesktopController::new(
+        dir.path(),
+        DesktopHostConfig::local_desktop()
+            .with_backend(mock.clone())
+            .with_host_pid(HOST_PID),
+    );
+    desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(
+            qs.into_iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id,
+                    labels: vec![COMPUTER_USE_APPROVE_OPTION.into()],
+                })
+                .collect(),
+        )
+        .unwrap();
+        Ok(rx)
+    })));
+
+    // Bind Safari window (which is focused in build_mock_backend -> foreground path, not background_delay).
+    let open = desktop
+        .execute_tool(
+            "chat-fb-cap",
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": WIN_SAFARI, "observe": true }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!open.is_error, "{open:?}");
+
+    // 1. maxSettleMs: 2000 without stream must cap FallbackSleep near 350ms (NEVER 2000ms!).
+    let t0 = std::time::Instant::now();
+    let capped = desktop
+        .execute_tool(
+            "chat-fb-cap",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "maxSettleMs": 2000,
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    assert!(!capped.is_error, "{capped:?}");
+    let capped_body: Value = serde_json::from_str(&capped.text).unwrap();
+    assert_eq!(capped_body["timing"]["settleMode"], "fallback_sleep");
+    let settle_ms = capped_body["timing"]["settleMs"].as_u64().unwrap();
+    assert!(
+        (280..900).contains(&settle_ms) && elapsed_ms < 1200,
+        "FallbackSleep with maxSettleMs=2000 must cap at ~350ms (not 2000ms); settleMs={settle_ms}ms wall={elapsed_ms}ms"
+    );
+
+    // 2. Trailing wait(250) subtracts cleanly from the 350ms cap (~100ms remaining).
+    let subtracted = desktop
+        .execute_tool(
+            "chat-fb-cap",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "maxSettleMs": 2000,
+                "actions": [
+                    { "type": "click", "x": 200.0, "y": 500.0 },
+                    { "type": "wait", "durationMs": 250 }
+                ]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!subtracted.is_error, "{subtracted:?}");
+    let sub_body: Value = serde_json::from_str(&subtracted.text).unwrap();
+    assert_eq!(sub_body["timing"]["settleMode"], "fallback_sleep");
+    let sub_settle_ms = sub_body["timing"]["settleMs"].as_u64().unwrap();
+    assert!(
+        sub_settle_ms <= 260,
+        "trailing wait(250) should subtract from 350ms cap to ~100ms, got {sub_settle_ms}ms"
+    );
+
+    // 3. Explicit settleMs: 0 still returns Skipped (0ms).
+    let skipped = desktop
+        .execute_tool(
+            "chat-fb-cap",
+            "desktop_act",
+            json!({
+                "coordinateSpace": "screen",
+                "settleMs": 0,
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!skipped.is_error, "{skipped:?}");
+    let skip_body: Value = serde_json::from_str(&skipped.text).unwrap();
+    assert_eq!(skip_body["timing"]["settleMode"], "skipped");
+    assert_eq!(skip_body["timing"]["settleMs"], 0);
+
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_corrupting_refs() {
+    struct SlowAxBackend {
+        inner: Arc<MockDesktopBackend>,
+        delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl DesktopBackend for SlowAxBackend {
+        fn tcc_status(&self) -> DesktopResult<TccStatus> {
+            self.inner.tcc_status()
+        }
+        fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+            self.inner.open_system_settings(pane)
+        }
+        fn list_windows(&self, policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>> {
+            self.inner.list_windows(policy)
+        }
+        fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+            self.inner.focus_window(window_id, policy)
+        }
+        fn inspect_ui(
+            &self,
+            window_id: u32,
+            options: &AxInspectOptions,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<(UiTreeSnapshot, UiRefTable)> {
+            let ms = self.delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            self.inner.inspect_ui(window_id, options, policy)
+        }
+        fn capture_screenshot(
+            &self,
+            request: &ScreenshotRequest,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<ScreenshotOutput> {
+            self.inner.capture_screenshot(request, policy)
+        }
+        fn hit_test(&self, x: f64, y: f64, policy: &AccessPolicy) -> DesktopResult<HitTestResult> {
+            self.inner.hit_test(x, y, policy)
+        }
+        fn perform_action(
+            &self,
+            action: &DesktopAction,
+            policy: &AccessPolicy,
+            cancel: &CancellationToken,
+        ) -> DesktopResult<ActionOutcome> {
+            self.inner.perform_action(action, policy, cancel)
+        }
+        fn perform_action_targeted(
+            &self,
+            action: &DesktopAction,
+            target: Option<&cypher_desktop_control::DesktopTarget>,
+            policy: &AccessPolicy,
+            cancel: &CancellationToken,
+        ) -> DesktopResult<ActionOutcome> {
+            self.inner
+                .perform_action_targeted(action, target, policy, cancel)
+        }
+        fn invalidate_refs(&self) {
+            self.inner.invalidate_refs();
+        }
+        fn start_esc_monitor(
+            &self,
+            cancel: CancellationToken,
+            on_escape: Arc<dyn Fn() + Send + Sync>,
+        ) -> DesktopResult<EscMonitorGuard> {
+            self.inner.start_esc_monitor(cancel, on_escape)
+        }
+        fn show_hud(&self, state: &HudState) -> DesktopResult<()> {
+            self.inner.show_hud(state)
+        }
+        fn hide_hud(&self) -> DesktopResult<()> {
+            self.inner.hide_hud()
+        }
+        fn show_overlay_effect(&self, effect: &OverlayEffect) -> DesktopResult<()> {
+            self.inner.show_overlay_effect(effect)
+        }
+        fn hide_overlay(&self) -> DesktopResult<()> {
+            self.inner.hide_overlay()
+        }
+        fn start_capture_stream(&self, policy: &AccessPolicy) -> DesktopResult<()> {
+            self.inner.start_capture_stream(policy)
+        }
+        fn stop_capture_stream(&self) -> DesktopResult<()> {
+            self.inner.stop_capture_stream()
+        }
+        fn latest_frame_signature(
+            &self,
+        ) -> DesktopResult<Option<cypher_desktop_control::FrameSignature>> {
+            self.inner.latest_frame_signature()
+        }
+        fn app_identity_for_pid(
+            &self,
+            pid: u32,
+        ) -> DesktopResult<Option<cypher_desktop_control::ResolvedAppInfo>> {
+            self.inner.app_identity_for_pid(pid)
+        }
+        fn resolve_app(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+        ) -> DesktopResult<cypher_desktop_control::ResolvedAppInfo> {
+            self.inner.resolve_app(query)
+        }
+        fn open_app(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+            self.inner.open_app(query, policy)
+        }
+        fn open_app_with_options(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+            activate: bool,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+            self.inner.open_app_with_options(query, activate, policy)
+        }
+    }
+
+    let inner = build_mock_backend();
+    // Seed a large AX tree with bounds so we also verify @(x,y) and outlineTruncated on inspect_ui!
+    let mut big_children: Vec<UiNode> = (0..180)
+        .map(|i| {
+            UiNode::new("AXStaticText").with_value(format!(
+                "Long itinerary entry {i}: {}",
+                "Northern Line southbound via Camden Town ".repeat(4)
+            ))
+        })
+        .collect();
+    big_children.push(
+        UiNode::new("AXButton")
+            .with_title("Final Confirm")
+            .with_actions(["AXPress"])
+            .with_bounds(Rect::new(200.0, 480.0, 120.0, 36.0)),
+    );
+    inner.set_ui_tree(
+        WIN_SAFARI,
+        UiNode::new("AXWindow")
+            .with_title("Safari")
+            .with_bounds(Rect::new(100.0, 400.0, 600.0, 400.0))
+            .with_children(big_children),
+    );
+
+    let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let backend = Arc::new(SlowAxBackend {
+        inner: inner.clone(),
+        delay_ms: Arc::clone(&delay_ms),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = DesktopController::new(
+        dir.path(),
+        DesktopHostConfig::local_desktop()
+            .with_backend(backend)
+            .with_host_pid(HOST_PID),
+    );
+    desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(
+            qs.into_iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id,
+                    labels: vec![COMPUTER_USE_APPROVE_OPTION.into()],
+                })
+                .collect(),
+        )
+        .unwrap();
+        Ok(rx)
+    })));
+
+    // 1. open_app(observe: true) emits @(x,y) coordinates and caps outline to <= 4000 bytes.
+    let obs = desktop
+        .execute_tool(
+            "chat-soft-ax",
+            "desktop_windows",
+            json!({ "action": "focus", "windowId": WIN_SAFARI, "observe": true }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!obs.is_error, "{obs:?}");
+    let obs_body: Value = serde_json::from_str(&obs.text).unwrap();
+    let obs_outline = obs_body["outline"].as_str().unwrap();
+    assert!(
+        obs_outline.len() <= cypher_desktop_control::POST_ACTION_OUTLINE_MAX_BYTES,
+        "observe outline must stay <= 4000 bytes, got {}",
+        obs_outline.len()
+    );
+    assert_eq!(obs_body["outlineTruncated"], true);
+    assert!(
+        obs_outline.contains("Final Confirm") && obs_outline.contains("@("),
+        "prioritized button must retain @(x,y) in budgeted outline:\n{obs_outline}"
+    );
+
+    // 2. Slow post-action AX (1500ms) hits 800ms soft timeout without stalling desktop_act
+    //    and leaves active.ui_refs cleanly cleared (never corrupted when slow task wakes up!).
+    delay_ms.store(1_500, std::sync::atomic::Ordering::SeqCst);
+    let t0 = std::time::Instant::now();
+    let act = desktop
+        .execute_tool(
+            "chat-soft-ax",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "coordinateSpace": "screen",
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let act_wall = t0.elapsed();
+    assert!(!act.is_error, "{act:?}");
+    assert_eq!(act.images.len(), 1, "screenshot must still be returned");
+    assert!(
+        act_wall < Duration::from_millis(1_300),
+        "post-action AX soft timeout must stop waiting around 800ms instead of 1500ms; took {act_wall:?}"
+    );
+    let act_body: Value = serde_json::from_str(&act.text).unwrap();
+    assert!(act_body.get("outline").is_none(), "timed-out AX outline must be omitted");
+    assert!(act_body.get("generation").is_none(), "timed-out AX generation must be omitted");
+    assert!(act_body["timing"].get("postAxMs").is_none());
+
+    // Wait past when the detached slow inspect_ui completes, then verify active.ui_refs was NOT corrupted!
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let gen_after_slow = desktop.active_ref_generation("chat-soft-ax").unwrap();
+    assert!(
+        desktop
+            .execute_tool(
+                "chat-soft-ax",
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "expectedGeneration": gen_after_slow,
+                    "actions": [{ "type": "ax_press", "refId": "e1" }]
+                }),
+                None,
+            )
+            .await
+            .is_err(),
+        "timed-out post-action AX task must never silently repopulate active.ui_refs"
+    );
+
+    // 3. Explicit desktop_inspect_ui is NOT cut off by the 800ms post-action soft timeout!
+    delay_ms.store(950, std::sync::atomic::Ordering::SeqCst);
+    let explicit = desktop
+        .execute_tool(
+            "chat-soft-ax",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!explicit.is_error, "{explicit:?}");
+    let exp_body: Value = serde_json::from_str(&explicit.text).unwrap();
+    let exp_outline = exp_body["outline"].as_str().unwrap();
+    assert!(
+        exp_outline.len() <= cypher_desktop_control::INSPECT_UI_OUTLINE_MAX_BYTES,
+        "inspect_ui outline must stay <= 6000 bytes, got {}",
+        exp_outline.len()
+    );
+    assert_eq!(exp_body["outlineTruncated"], true);
+    assert!(exp_outline.contains("Final Confirm") && exp_outline.contains("@("));
+
+    desktop.shutdown();
+}

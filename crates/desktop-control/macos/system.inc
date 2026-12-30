@@ -173,42 +173,14 @@ static CGWindowID live_key(pid_t pid) {
     return focused_window_id_for_pid(pid);
 }
 
-// Retain at most one AX handle for equality, not title/value/keystrokes.
-static os_unfair_lock receiver_lock = OS_UNFAIR_LOCK_INIT;
-static id receiver_handle;
-static uint64_t receiver_serial;
+// Timestamp (CLOCK_UPTIME_RAW ns) of our most recent tagged synthetic CGEvent post.
+// Used with the active listen-only event tap (`g_esc_monitors >= 1` + `g_input_time`)
+// so consecutive actions in a Tier 3 batch do not stall for 300ms waiting on their own
+// tagged HID event to age out of kCGEventSourceStateHIDSystemState, while ANY real
+// physical user input still interrupts immediately via `g_input_time` / `g_input_activity`.
+static _Atomic uint64_t g_last_synthetic_hid_time = 0;
 
-static uint64_t receiver_identity(id receiver) {
-    os_unfair_lock_lock(&receiver_lock);
-    if (!receiver || ![receiver_handle isEqual:receiver]) {
-        receiver_handle = receiver;
-        ++receiver_serial;
-    }
-    uint64_t result = receiver ? receiver_serial : 0;
-    os_unfair_lock_unlock(&receiver_lock);
-    return result;
-}
-
-void cypher_dc_clear_receiver(void) {
-    receiver_identity(nil);
-}
-
-// O(1) focused element lookup for environment tracking; returns nil if secure.
-static id focused_non_secure_element(pid_t pid) {
-    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return nil;
-    AXUIElementRef app = AXUIElementCreateApplication(pid);
-    if (!app) return nil;
-    AXUIElementSetMessagingTimeout(app, 0.08f);
-    CFTypeRef value = NULL;
-    AXError err = AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute, &value);
-    CFRelease(app);
-    id reported = CFBridgingRelease(value);
-    if (err != kAXErrorSuccess || !reported || CFGetTypeID((__bridge CFTypeRef)reported) != AXUIElementGetTypeID()) {
-        return nil;
-    }
-    AXUIElementRef ax = (__bridge AXUIElementRef)reported;
-    return ax_element_is_secure(ax) ? nil : reported;
-}
+void cypher_dc_clear_receiver(void) {}
 
 bool cypher_dc_system_environment(SystemEnvironment *out) {
     @autoreleasepool {
@@ -218,13 +190,11 @@ bool cypher_dc_system_environment(SystemEnvironment *out) {
         NSRunningApplication *app = live_frontmost_application();
         pid_t front = app ? app.processIdentifier : 0;
         CGWindowID key = (front > 0) ? live_key(front) : 0;
-        uint64_t receiver = (front == pid && key == op.target.window_id)
-            ? receiver_identity(focused_non_secure_element(pid)) : 0;
         *out = (SystemEnvironment){
             cypher_dc_process_epoch(pid),
             screen_layout(),
             activity,
-            receiver,
+            0,
             (uint32_t)(front > 0 ? front : 0),
             key
         };
@@ -235,20 +205,19 @@ bool cypher_dc_system_environment(SystemEnvironment *out) {
 // cypher_dc_system_plan is defined in bridge.m so strictly read-only probes
 // compiled with -DCYPHER_DC_NO_SYSTEM_INPUT can still exercise the real planner.
 
-static NSString *const system_notice = @"System mouse & keyboard · May interrupt";
 static BOOL notice_visible(void) {
-    return bounded_main_hit(^BOOL{
-        return g_hud_panel != nil && g_hud_panel.visible &&
-            [g_hud_label.stringValue hasPrefix:system_notice];
-    });
+    return atomic_load(&g_system_notice_visible);
 }
 
 bool cypher_dc_system_warn(void) {
     @autoreleasepool {
+        if (atomic_load(&g_system_notice_visible)) {
+            return true;
+        }
         if (!bounded_main_hit(^BOOL{
             if (!NSApp) return NO;
-            hud_show_on_main(@"", system_notice, nil);
-            return g_hud_panel.visible;
+            hud_show_on_main(@"", kSystemNoticePrefix, nil);
+            return g_hud_panel.visible && [g_hud_label.stringValue hasPrefix:kSystemNoticePrefix];
         })) return false;
         return notice_visible();
     }
@@ -258,6 +227,30 @@ static BOOL physical_modifiers(void) {
     return (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) &
         (kCGEventFlagMaskShift | kCGEventFlagMaskControl | kCGEventFlagMaskCommand |
          kCGEventFlagMaskAlternate | kCGEventFlagMaskSecondaryFn)) != 0;
+}
+
+static const uint64_t kSystemUserIdleNs = 300000000ULL;
+static const uint64_t kSystemOwnSyntheticHidWindowNs = 400000000ULL;
+
+static BOOL cypher_dc_system_idle_with_clock(
+    uint64_t now,
+    uint64_t lastInput,
+    uint64_t lastSyntheticHid,
+    unsigned escMonitors,
+    double hidIdleSeconds
+) {
+    if (lastInput > 0 && now >= lastInput && (now - lastInput) < kSystemUserIdleNs) {
+        return NO;
+    }
+    BOOL recentOwnSyntheticHid =
+        escMonitors >= 1 &&
+        lastSyntheticHid > 0 &&
+        now >= lastSyntheticHid &&
+        (now - lastSyntheticHid) < kSystemOwnSyntheticHidWindowNs;
+    if (!recentOwnSyntheticHid && hidIdleSeconds < 0.3) {
+        return NO;
+    }
+    return YES;
 }
 
 bool cypher_dc_system_idle(void) {
@@ -274,16 +267,46 @@ bool cypher_dc_system_idle(void) {
             return false;
         }
     }
-    if (lastInput > 0 && now >= lastInput && (now - lastInput) < 300000000ULL) {
-        return false;
-    }
     for (int button = 0; button < 5; ++button) {
         if (CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, (CGMouseButton)button)) {
             return false;
         }
     }
-    return CGEventSourceSecondsSinceLastEventType(
-        kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) >= 0.3;
+    uint64_t lastSyntheticHid = atomic_load(&g_last_synthetic_hid_time);
+    unsigned escMonitors = atomic_load(&g_esc_monitors);
+    double hidIdleSeconds = CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateHIDSystemState, kCGAnyInputEventType);
+    return cypher_dc_system_idle_with_clock(
+        now, lastInput, lastSyntheticHid, escMonitors, hidIdleSeconds);
+}
+
+bool cypher_dc_test_system_idle_contracts(void) {
+    uint64_t now = 10000000000ULL;
+    // 1. Recent own synthetic HID (< 400ms) with active tap & no physical user input -> idle (no self-cooldown).
+    if (!cypher_dc_system_idle_with_clock(now, now - 500000000ULL, now - 50000000ULL, 1, 0.05)) {
+        return false;
+    }
+    // 2. Real physical user input (< 300ms) ALWAYS blocks even if our own synthetic HID was also recent.
+    if (cypher_dc_system_idle_with_clock(now, now - 50000000ULL, now - 20000000ULL, 1, 0.05)) {
+        return false;
+    }
+    // 3. Without an active listen-only event tap (escMonitors == 0), never bypass HIDSystemState fallback.
+    if (cypher_dc_system_idle_with_clock(now, 0, now - 50000000ULL, 0, 0.05)) {
+        return false;
+    }
+    // 4. Stale own synthetic HID (>= 400ms) requires HIDSystemState >= 0.3s.
+    if (cypher_dc_system_idle_with_clock(now, 0, now - 450000000ULL, 1, 0.05)) {
+        return false;
+    }
+    // 5. Normal idle with no recent synthetic HID succeeds when HIDSystemState >= 0.3s.
+    if (!cypher_dc_system_idle_with_clock(now, now - 500000000ULL, 0, 1, 0.45)) {
+        return false;
+    }
+    // 6. Non-monotonic synthetic timestamp does not bypass HIDSystemState fallback.
+    if (cypher_dc_system_idle_with_clock(now, 0, now + 1000ULL, 1, 0.05)) {
+        return false;
+    }
+    return true;
 }
 
 static BOOL same_dispatch_environment(SystemEnvironment env) {
@@ -291,6 +314,18 @@ static BOOL same_dispatch_environment(SystemEnvironment env) {
         env.process && env.process == cypher_dc_process_epoch(op.target.pid) &&
         env.layout && env.layout == screen_layout() && notice_visible() &&
         env.activity == atomic_load(&g_input_activity);
+}
+
+bool cypher_dc_system_dispatch_ok(SystemEnvironment env) {
+    @autoreleasepool {
+        pid_t pid = op.target.pid;
+        CGWindowID wid = op.target.window_id;
+        if (!same_dispatch_environment(env) || !window_matches(pid, wid, YES)) {
+            return false;
+        }
+        NSRunningApplication *app = live_frontmost_application();
+        return app && app.processIdentifier == pid;
+    }
 }
 
 typedef bool (*SystemCheck)(const void *context);
@@ -396,14 +431,13 @@ bool cypher_dc_system_check_point(double x, double y, uint32_t display, double s
     }
 }
 
-// O(1) keyboard target safety check: verifies self-PID, blocked apps, frontmost
-// bound window, shallow surface (no pending decision sheet), and NOT AXSecureTextField.
+// O(1) keyboard target safety check: caller already verified target policy and shallow
+// surface; verifies frontmost bound window and NOT AXSecureTextField / foreign blocked PID.
 // Does NOT require an AXTextField to be focused (supports hotkeys and Canvas/WKWebView/MapKit/Electron).
 static BOOL safe_system_keyboard(NSSet *blocked, uint32_t exclude) {
     pid_t pid = op.target.pid;
     CGWindowID wid = op.target.window_id;
-    if (validate_bg_target_policy(pid, exclude, blocked, NULL) != CYPHER_DC_OK) return NO;
-    if (!verified_front(pid, wid) || !verified_input_window()) return NO;
+    if (!verified_front(pid, wid)) return NO;
 
     AXUIElementRef app = AXUIElementCreateApplication(pid);
     if (app) {
@@ -461,9 +495,12 @@ static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env,
             CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, cgBtn) ||
             CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, cgBtn);
         if (buttonHeld && cypher_dc_current_cursor_position(&x, &y)) {
+            uint64_t postTs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             CGEventSetLocation(ev, CGPointMake(x, y));
-            CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+            CGEventSetTimestamp(ev, postTs);
+            atomic_store(&g_last_synthetic_hid_time, postTs);
             CGEventPost(kCGHIDEventTap, ev);
+            atomic_store(&g_last_synthetic_hid_time, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
             return YES;
         }
         if (cypher_dc_process_epoch(pid) != env.process || !approved_bundle(bundle_id_for_pid(pid)))
@@ -475,9 +512,12 @@ static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env,
             safe_point(CGPointMake(e.x, e.y), display, scale, exclude, blocked) &&
             cypher_dc_current_cursor_position(&x, &y) && fabs(e.x - x) < 1.0 && fabs(e.y - y) < 1.0 &&
             !physical_modifiers() && env.activity == atomic_load(&g_input_activity)) {
+            uint64_t postTs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             CGEventSetLocation(ev, CGPointMake(x, y));
-            CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+            CGEventSetTimestamp(ev, postTs);
+            atomic_store(&g_last_synthetic_hid_time, postTs);
             CGEventPost(kCGHIDEventTap, ev);
+            atomic_store(&g_last_synthetic_hid_time, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
             return YES;
         }
         if (!cypher_spi()->CGEventSetWindowLocation) return NO;
@@ -504,22 +544,27 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
             if (cleanup) return release_only(ev, e, env, display, scale, exclude, blocked);
             pid_t pid = op.target.pid;
             CGWindowID wid = op.target.window_id;
+            BOOL isReleaseEvent = (e.kind == SysUp || e.kind == SysKeyUp);
             if (!op.foreground || env.front != (uint32_t)pid || env.focused_window != wid ||
                 !same_dispatch_environment(env) || validate_bg_target_policy(pid, exclude, blocked, NULL) ||
-                !window_matches(pid, wid, YES) || !verified_input_window()) {
+                !window_matches(pid, wid, YES)) {
                 return false;
             }
-            if (e.kind >= SysKeyDown) {
-                if (e.kind == SysKeyDown && e.code != 0 &&
-                    CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, e.code)) {
+            if (!isReleaseEvent) {
+                if (!verified_input_window()) {
                     return false;
                 }
-                if (!safe_system_keyboard(blocked, exclude)) return false;
-            } else {
-                if (!safe_point(CGPointMake(e.x, e.y), display, scale, exclude, blocked)) return false;
+                if (e.kind >= SysKeyDown) {
+                    if (e.kind == SysKeyDown && e.code != 0 &&
+                        CGEventSourceKeyState(kCGEventSourceStateHIDSystemState, e.code)) {
+                        return false;
+                    }
+                    if (!safe_system_keyboard(blocked, exclude)) return false;
+                } else {
+                    if (!safe_point(CGPointMake(e.x, e.y), display, scale, exclude, blocked)) return false;
+                }
             }
-            if (!check || !check(context) || !same_dispatch_environment(env) ||
-                !window_matches(pid, wid, YES)) {
+            if (!check || !check(context)) {
                 return false;
             }
             CGMouseButton cgBtn = cg_mouse_button_for(e.button);
@@ -531,7 +576,8 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
                 CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, cgBtn)) {
                 return false;
             }
-            if (e.kind < SysKeyDown && (!op.hit || !op.policy || !op.hit(op.policy, e.x, e.y, pid, wid))) {
+            if (!isReleaseEvent && e.kind < SysKeyDown &&
+                (!op.hit || !op.policy || !op.hit(op.policy, e.x, e.y, pid, wid))) {
                 return false;
             }
             __block BOOL posted = NO;
@@ -539,11 +585,14 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
                 // Last non-blocking fence inside the cancellation gate.
                 if (atomic_load(&g_input_activity) == env.activity && !physical_modifiers() &&
                     !atomic_load(&g_keys_held) && atomic_load(&g_esc_monitors) >= 1) {
-                    CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+                    uint64_t postTs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                    CGEventSetTimestamp(ev, postTs);
+                    atomic_store(&g_last_synthetic_hid_time, postTs);
                     // Post keyboard events to kCGSessionEventTap (with a Private source)
                     // so synthetic modifier flags (e.g. Cmd+F) never mutate HIDSystemState
                     // or leave Cmd/Shift/Option stuck in the user's login session.
                     CGEventPost(e.kind >= SysKeyDown ? kCGSessionEventTap : kCGHIDEventTap, ev);
+                    atomic_store(&g_last_synthetic_hid_time, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
                     posted = YES;
                 }
             }) && posted;

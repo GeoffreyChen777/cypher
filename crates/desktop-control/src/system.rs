@@ -151,6 +151,15 @@ pub(crate) trait Driver: DesktopBackend {
     fn quiet(&self) -> bool;
     fn activate(&self, input: &SystemInput<'_>, env: Environment) -> ActivateOutcome;
     fn check_point(&self, input: &SystemInput<'_>, point: Point) -> bool;
+    fn dispatch_env_matches(&self, window: &WindowInfo, expected: Environment) -> bool {
+        self.system_environment(window).is_some_and(|now| {
+            now.process == expected.process
+                && now.layout == expected.layout
+                && now.activity == expected.activity
+                && now.front == window.pid
+                && now.focused_window == window.window_id
+        })
+    }
     fn submit(
         &self,
         input: &SystemInput<'_>,
@@ -220,16 +229,7 @@ impl<D: Driver> Sequence<'_, D> {
             && self.started.elapsed() < Duration::from_secs(10)
             && r.frame.observed.elapsed() < Duration::from_secs(60)
             && (r.authorized)()
-            && self
-                .driver
-                .system_environment(r.window)
-                .is_some_and(|now| {
-                    now.process == expected.process
-                        && now.layout == expected.layout
-                        && now.activity == expected.activity
-                        && now.front == r.window.pid
-                        && now.focused_window == r.window.window_id
-                })
+            && self.driver.dispatch_env_matches(r.window, expected)
     }
 
     fn send(&mut self, event: Event<'_>) -> DesktopResult<()> {

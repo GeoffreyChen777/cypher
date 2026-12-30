@@ -1152,6 +1152,8 @@ fn desktop_control_prompt_in_rust_matches_typescript_verbatim() {
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("read_file"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("pixels"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("-250"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("@(x,y)"));
+    assert!(crate::DESKTOP_CONTROL_PROMPT.contains("[disabled]"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("ax_menu"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("Do NOT append long `wait`"));
     assert!(crate::DESKTOP_CONTROL_PROMPT.contains("not_sent_reobserve"));

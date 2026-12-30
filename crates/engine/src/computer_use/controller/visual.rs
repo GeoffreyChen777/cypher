@@ -231,7 +231,21 @@ impl DesktopController {
             let _worker = worker;
             let inner = &controller.inner;
             let started = std::time::Instant::now();
-            let authorized = || {
+            // Full TCC / context / live-window / epoch check: runs once at action entry
+            // and re-validates periodically (every 250ms) during long actions (e.g. drags),
+            // avoiding redundant per-CGEvent TCC/window IPC churn while keeping fast atomic
+            // & lock checks on every single posted event.
+            let full_authorized = || {
+                inner.resolve_system_epoch(&chat, &expected, backend.as_ref()) == Some(epoch)
+                    && inner
+                        .resolve_eligible_context()
+                        .is_ok_and(|(b, p, _)| Arc::ptr_eq(&b, &backend) && p == policy)
+                    && backend
+                        .tcc_status()
+                        .is_ok_and(|t| t.accessibility && t.screen_recording)
+                    && verify_window(backend.as_ref(), &policy, &expected).is_ok()
+            };
+            let fast_authorized = || {
                 if started.elapsed() >= Duration::from_secs(8)
                     || frame.observed.elapsed() >= Duration::from_secs(55)
                 {
@@ -245,17 +259,8 @@ impl DesktopController {
                 };
                 principal
                     && !cancel.is_cancelled()
-                    && inner.resolve_system_epoch(&chat, &expected, backend.as_ref()) == Some(epoch)
-                    && backend.process_epoch(expected.pid) == Some(epoch)
                     && !inner.is_read_only_session(&chat)
                     && inner.ensure_session_computer_use_enabled(&chat).is_ok()
-                    && inner
-                        .resolve_eligible_context()
-                        .is_ok_and(|(b, p, _)| Arc::ptr_eq(&b, &backend) && p == policy)
-                    && backend
-                        .tcc_status()
-                        .is_ok_and(|t| t.accessibility && t.screen_recording)
-                    && verify_window(backend.as_ref(), &policy, &expected).is_ok()
                     && lock(&inner.lock_state).as_ref().is_some_and(|s| {
                         s.lock_id == lock_id
                             && s.run == run
@@ -264,9 +269,24 @@ impl DesktopController {
                             && s.bound.as_ref().is_some_and(|w| same_window(w, &expected))
                     })
             };
-            if !authorized() {
+            if !fast_authorized() || !full_authorized() {
                 return Err(stale_window());
             }
+            let last_full_check = std::cell::Cell::new(std::time::Instant::now());
+            let authorized = || {
+                if !fast_authorized() {
+                    return false;
+                }
+                let now = std::time::Instant::now();
+                if now.saturating_duration_since(last_full_check.get()) >= Duration::from_millis(250)
+                {
+                    if !full_authorized() {
+                        return false;
+                    }
+                    last_full_check.set(now);
+                }
+                true
+            };
             input_attempted.store(true, std::sync::atomic::Ordering::Release);
             let result = backend.perform_system_input(&SystemInput {
                 window: &expected,
@@ -282,8 +302,7 @@ impl DesktopController {
             ) {
                 input_attempted.store(false, std::sync::atomic::Ordering::Release);
             }
-            let live_activity = backend.system_environment(&expected).map(|e| e.activity);
-            result.map(|outcome| (outcome, live_activity))
+            result.map(|outcome| (outcome, Some(frame.environment.activity)))
         })
         .await;
 

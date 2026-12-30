@@ -26,6 +26,14 @@ pub const COMPUTER_USE_DENY_OPTION: &str = cypher_proto::CU_DENY_OPTION;
 pub(crate) const DEFAULT_SMART_SETTLE_MAX_MS: u64 = 1_200;
 /// Default fallback settle sleep (ms) when `SCStream` frame signatures are unavailable.
 pub(crate) const DEFAULT_FALLBACK_SETTLE_MS: u64 = 200;
+/// Cap (ms) on unconditional fallback settle sleep when `SCStream` frame signatures are
+/// unavailable, so passing a larger `maxSettleMs` (intended as an adaptive upper bound)
+/// never degrades into a multi-second blind sleep.
+pub(crate) const DEFAULT_FALLBACK_SETTLE_CAP_MS: u64 = 350;
+/// Soft timeout (ms) on `desktop_act`'s parallel post-action AX refresh (measured from after
+/// settle). If the screenshot finishes and post-action AX exceeds this budget, the AX fields
+/// are gracefully omitted for that step instead of stalling `desktop_act`.
+pub(crate) const POST_ACTION_AX_SOFT_TIMEOUT_MS: u64 = 800;
 /// Default bounded settle sleep (ms) for occluded/background windows where full-display
 /// `SCStream` sees the user's foreground window rather than pixel changes inside the background app.
 pub(crate) const DEFAULT_BACKGROUND_SETTLE_MS: u64 = 180;

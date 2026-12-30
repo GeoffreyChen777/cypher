@@ -1730,6 +1730,7 @@ impl From<Event<'_>> for RawSystemEvent {
 
 unsafe extern "C" {
     fn cypher_dc_system_environment(env: *mut Environment) -> bool;
+    fn cypher_dc_system_dispatch_ok(env: Environment) -> bool;
     fn cypher_dc_system_plan(x: f64, y: f64, deny: *const *const c_char, count: usize) -> i32;
     fn cypher_dc_system_warn() -> bool;
     fn cypher_dc_system_idle() -> bool;
@@ -1809,6 +1810,15 @@ impl Driver for NativeDesktopBackend {
 
     fn quiet(&self) -> bool {
         unsafe { cypher_dc_system_idle() }
+    }
+
+    fn dispatch_env_matches(&self, window: &WindowInfo, expected: Environment) -> bool {
+        let token = CancellationToken::new();
+        let target = DesktopTarget::from_window(window, FocusMode::Foreground);
+        let Ok(_scope) = OperationScope::enter(&token, Some(&target), None) else {
+            return false;
+        };
+        unsafe { cypher_dc_system_dispatch_ok(expected) }
     }
 
     fn activate(&self, input: &SystemInput<'_>, env: Environment) -> ActivateOutcome {
@@ -2297,6 +2307,14 @@ mod tests {
             fn cypher_dc_test_sc_window_cache_contracts() -> bool;
         }
         assert!(unsafe { cypher_dc_test_sc_window_cache_contracts() });
+    }
+
+    #[test]
+    fn native_system_idle_self_cooldown_and_physical_user_contracts() {
+        unsafe extern "C" {
+            fn cypher_dc_test_system_idle_contracts() -> bool;
+        }
+        assert!(unsafe { cypher_dc_test_system_idle_contracts() });
     }
 
     #[test]

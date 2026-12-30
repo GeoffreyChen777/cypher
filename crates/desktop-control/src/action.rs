@@ -608,13 +608,42 @@ pub struct CancellationToken {
 #[derive(Debug, Default)]
 struct CancelInner {
     cancelled: AtomicBool,
+    parent: Option<Arc<CancelInner>>,
     mu: Mutex<Option<String>>,
     cv: Condvar,
+}
+
+impl CancelInner {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+            || self.parent.as_ref().is_some_and(|p| p.is_cancelled())
+    }
+
+    fn reason(&self) -> Option<String> {
+        self.mu
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| self.parent.as_ref().and_then(|p| p.reason()))
+    }
 }
 
 impl CancellationToken {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Create a scoped child token that observes cancellation of `self`, while
+    /// cancelling the child never cancels `self`.
+    pub fn child(&self) -> Self {
+        Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                parent: Some(Arc::clone(&self.inner)),
+                mu: Mutex::new(None),
+                cv: Condvar::new(),
+            }),
+        }
     }
 
     /// Trip cancellation and wake every thread blocked in [`Self::wait_timeout`].
@@ -640,18 +669,14 @@ impl CancellationToken {
         true
     }
 
-    /// True once [`Self::cancel`] has been called.
+    /// True once [`Self::cancel`] (or any ancestor's `cancel`) has been called.
     pub fn is_cancelled(&self) -> bool {
-        self.inner.cancelled.load(Ordering::Acquire)
+        self.inner.is_cancelled()
     }
 
     /// Reason recorded when cancelled, if any.
     pub fn reason(&self) -> Option<String> {
-        self.inner
-            .mu
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.inner.reason()
     }
 
     /// Block for at most `duration`, waking immediately if cancelled.

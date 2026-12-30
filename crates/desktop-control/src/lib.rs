@@ -33,8 +33,9 @@ pub use action::{
     execute_action_batch_with_wait, split_text_for_cgevent, validate_action, validate_batch,
 };
 pub use ax::{
-    AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, MAX_AX_DEPTH, MAX_AX_NODES,
-    MAX_AX_REFS, MAX_AX_TEXT_CHARS, PrunedUiTree, UiNode, UiRefEntry, UiRefTable, UiTreeSnapshot,
+    AxInspectOptions, DEFAULT_AX_MAX_DEPTH, DEFAULT_AX_MAX_NODES, INSPECT_UI_OUTLINE_MAX_BYTES,
+    MAX_AX_DEPTH, MAX_AX_NODES, MAX_AX_REFS, MAX_AX_TEXT_CHARS, MAX_OUTLINE_NODE_TEXT_CHARS,
+    POST_ACTION_OUTLINE_MAX_BYTES, PrunedUiTree, UiNode, UiRefEntry, UiRefTable, UiTreeSnapshot,
     prune_and_cap_tree,
 };
 pub use backend::DesktopBackend;

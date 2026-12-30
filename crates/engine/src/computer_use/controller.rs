@@ -11,11 +11,12 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, CancellationToken,
     DeliveryRoute, DesktopAction, DesktopBackend, DesktopError, DesktopTarget, EscMonitorGuard,
-    FocusMode, FrameSignature, HitTestResult, HudState, ImageFormat, MAX_SCREENSHOT_DIMENSION,
-    OpenAppOutcome, Point, ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker,
-    ScreenshotOutput, ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission,
-    TccStatus, UiRefTable, WindowInfo, approved_operation, normalize_app_name,
-    system::is_eligible_system_action, validate_batch,
+    FocusMode, FrameSignature, HitTestResult, HudState, INSPECT_UI_OUTLINE_MAX_BYTES, ImageFormat,
+    MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, POST_ACTION_OUTLINE_MAX_BYTES, Point,
+    ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput,
+    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
+    WindowInfo, approved_operation, normalize_app_name, system::is_eligible_system_action,
+    validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
@@ -38,13 +39,13 @@ use super::runner::{
 use super::settings::ComputerUseSettingsStore;
 use super::tools::{
     COMPUTER_USE_APPROVE_ALL_APPS_OPTION, COMPUTER_USE_APPROVE_OPTION, CoordinateSpaceMode,
-    DEFAULT_BACKGROUND_SETTLE_CAP_MS, DEFAULT_BACKGROUND_SETTLE_MS, DEFAULT_FALLBACK_SETTLE_MS,
-    DEFAULT_SMART_SETTLE_MAX_MS, LEGACY_APPROVE_ALL_APPS_OPTION, MAX_POST_ACTION_SETTLE_MS,
-    OPEN_APP_POLL_INTERVAL_MS, POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS,
-    SMART_SETTLE_POLL_INTERVAL_MS, SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction,
-    app_approval_question, batch_has_mutating_action, display_capture_approval_question,
-    parse_act_args, parse_inspect_ui_args, parse_run_args, parse_screenshot_args,
-    parse_windows_args,
+    DEFAULT_BACKGROUND_SETTLE_CAP_MS, DEFAULT_BACKGROUND_SETTLE_MS, DEFAULT_FALLBACK_SETTLE_CAP_MS,
+    DEFAULT_FALLBACK_SETTLE_MS, DEFAULT_SMART_SETTLE_MAX_MS, LEGACY_APPROVE_ALL_APPS_OPTION,
+    MAX_POST_ACTION_SETTLE_MS, OPEN_APP_POLL_INTERVAL_MS, POST_ACTION_AX_SOFT_TIMEOUT_MS,
+    POST_ACTION_JPEG_QUALITY, SMART_SETTLE_INITIAL_WAIT_MS, SMART_SETTLE_POLL_INTERVAL_MS,
+    SMART_SETTLE_STABLE_WINDOW_MS, SettleMode, WindowsAction, app_approval_question,
+    batch_has_mutating_action, display_capture_approval_question, parse_act_args,
+    parse_inspect_ui_args, parse_run_args, parse_screenshot_args, parse_windows_args,
 };
 
 #[cfg(target_os = "macos")]
@@ -262,6 +263,7 @@ struct WindowObservation {
     node_count: Option<usize>,
     ref_count: Option<usize>,
     truncated: Option<bool>,
+    outline_truncated: bool,
     ax_ms: Option<u64>,
     screenshot: Option<Value>,
     image: Option<DesktopToolImage>,
@@ -2302,6 +2304,33 @@ impl DesktopController {
                 .await
                 .is_ok_and(|w| same_window(win, &w))
         {
+            let mut cap_space: Option<ScreenshotCoordinateSpace> = None;
+            match cap_res {
+                Ok(Ok((output, frame))) => {
+                    let space = output.coordinate_space;
+                    match self.persist_screenshot_output(guard, &output, Some(win), frame) {
+                        Ok((shot_meta, encoded, mime_type)) => {
+                            cap_space = Some(space);
+                            obs.screenshot = Some(shot_meta);
+                            obs.image = Some(DesktopToolImage {
+                                data: encoded,
+                                mime_type,
+                            });
+                            obs.capture_ms = Some(capture_ms);
+                        }
+                        Err(_) => {
+                            tracing::debug!(window_id, "observe_window screenshot persist skipped");
+                        }
+                    }
+                }
+                Ok(Err(_)) => {
+                    tracing::debug!(window_id, "observe_window screenshot capture skipped");
+                }
+                Err(_) => {
+                    tracing::debug!(window_id, "observe_window screenshot task failed");
+                }
+            }
+
             match ax_res {
                 Ok(Ok((snapshot, ref_table)))
                     if snapshot.window_id == Some(win.window_id)
@@ -2327,11 +2356,14 @@ impl DesktopController {
                             );
                         }
                     }
+                    let (outline, outline_truncated) = snapshot
+                        .format_compact_for_model(cap_space.as_ref(), POST_ACTION_OUTLINE_MAX_BYTES);
                     obs.generation = Some(snapshot.generation);
-                    obs.outline = Some(snapshot.format_compact());
+                    obs.outline = Some(outline);
                     obs.node_count = Some(snapshot.node_count);
                     obs.ref_count = Some(snapshot.ref_count);
-                    obs.truncated = Some(snapshot.truncated);
+                    obs.truncated = Some(snapshot.truncated || outline_truncated);
+                    obs.outline_truncated = outline_truncated;
                     obs.ax_ms = Some(ax_ms);
                 }
                 Ok(Ok(_)) => {
@@ -2348,33 +2380,25 @@ impl DesktopController {
                     tracing::debug!(window_id, "observe_window AX task failed");
                 }
             }
-
-            match cap_res {
-                Ok(Ok((output, frame))) => {
-                    match self.persist_screenshot_output(guard, &output, Some(win), frame) {
-                        Ok((shot_meta, encoded, mime_type)) => {
-                            obs.screenshot = Some(shot_meta);
-                            obs.image = Some(DesktopToolImage {
-                                data: encoded,
-                                mime_type,
-                            });
-                            obs.capture_ms = Some(capture_ms);
-                        }
-                        Err(_) => {
-                            tracing::debug!(window_id, "observe_window screenshot persist skipped");
-                        }
-                    }
-                }
-                Ok(Err(_)) => {
-                    tracing::debug!(window_id, "observe_window screenshot capture skipped");
-                }
-                Err(_) => {
-                    tracing::debug!(window_id, "observe_window screenshot task failed");
-                }
-            }
         }
 
         obs
+    }
+
+    fn matching_screenshot_space_for_window(
+        &self,
+        chat_id: &str,
+        win: &WindowInfo,
+    ) -> Option<ScreenshotCoordinateSpace> {
+        let active = self.active_coordinate_space(chat_id)?;
+        let matches_target = active.window_id == Some(win.window_id)
+            || (active.window_id.is_none() && active.display_id == win.display_id);
+        if matches_target && active.coordinate_space.logical_bounds().intersect(win.bounds).is_some()
+        {
+            Some(active.coordinate_space)
+        } else {
+            None
+        }
     }
 
     async fn run_inspect_ui(
@@ -2504,6 +2528,10 @@ impl DesktopController {
             total_ms,
             "desktop_inspect_ui completed"
         );
+        let space = self.matching_screenshot_space_for_window(guard.chat_id(), &listed_win);
+        let (outline, outline_truncated) =
+            snapshot.format_compact_for_model(space.as_ref(), INSPECT_UI_OUTLINE_MAX_BYTES);
+        let effective_truncated = snapshot.truncated || outline_truncated;
         let timing = serde_json::json!({
             "axMs": ax_ms,
             "totalMs": total_ms,
@@ -2517,8 +2545,8 @@ impl DesktopController {
                 "appName": snapshot.app_name,
                 "nodeCount": snapshot.node_count,
                 "refCount": snapshot.ref_count,
-                "truncated": snapshot.truncated,
-                "outline": snapshot.format_compact(),
+                "truncated": effective_truncated,
+                "outline": outline,
                 "tree": snapshot.root,
                 "timing": timing,
             })
@@ -2530,11 +2558,14 @@ impl DesktopController {
                 "appName": snapshot.app_name,
                 "nodeCount": snapshot.node_count,
                 "refCount": snapshot.ref_count,
-                "truncated": snapshot.truncated,
-                "outline": snapshot.format_compact(),
+                "truncated": effective_truncated,
+                "outline": outline,
                 "timing": timing,
             })
         };
+        if outline_truncated {
+            payload["outlineTruncated"] = serde_json::json!(true);
+        }
         if let Some(surface) = listed_win.surface {
             payload["surface"] = serde_json::json!(surface);
         }
@@ -3024,7 +3055,21 @@ impl DesktopController {
                 .ok_or_else(|| failed(stale_window()))?;
 
             // Mid-batch surface & permission-prompt boundary check.
-            if index > 0 && win.surface.is_some() {
+            // Skip redundant full `select_surface` AX walks between adjacent pure keyboard
+            // steps inside an active Tier 3 batch (native `cypher_dc_system_submit` still
+            // runs `verified_input_window` + `window_matches` + `safe_system_keyboard` on
+            // every keyDown), while always re-checking after pointer clicks or AX actions.
+            let adjacent_tier3_keyboard = in_tier3
+                && index > 0
+                && matches!(
+                    actions[index - 1],
+                    DesktopAction::Hotkey { .. } | DesktopAction::TypeText { .. }
+                )
+                && matches!(
+                    action,
+                    DesktopAction::Hotkey { .. } | DesktopAction::TypeText { .. }
+                );
+            if index > 0 && win.surface.is_some() && !adjacent_tier3_keyboard {
                 let probed = self.select_surface(guard, win).await?;
                 if !surface::same_surface(win, &probed) {
                     // Stop the batch before dispatching dependent input to a changed surface;
@@ -3316,6 +3361,7 @@ impl DesktopController {
             node_count: usize,
             ref_count: usize,
             truncated: bool,
+            outline_truncated: bool,
         }
 
         let mut attempted: Option<(u64, SettleMode, Option<u64>, Option<u64>)> = None;
@@ -3343,10 +3389,41 @@ impl DesktopController {
             guard.ensure_not_cancelled()?;
 
             let window_id = win.window_id;
-            let cap_fut = async {
-                if !should_screenshot_after {
-                    return None;
-                }
+            let post_observe_start = std::time::Instant::now();
+            let ax_soft_timeout = Duration::from_millis(POST_ACTION_AX_SOFT_TIMEOUT_MS);
+
+            // Launch post-action AX refresh on the blocking pool immediately in parallel
+            // with the screenshot, guarded by a child cancellation token so a slow app
+            // main thread exceeding `POST_ACTION_AX_SOFT_TIMEOUT_MS` never stalls the
+            // step or mutates `active.ui_refs` / native ref store after timing out.
+            let ax_soft_cancel = guard.cancel.child();
+            let ax_task = if should_inspect_after
+                && !guard.is_cancelled()
+                && guard.policy().check_window(win).is_ok()
+            {
+                let ax_backend = Arc::clone(guard.backend());
+                let ax_policy = guard.policy().clone();
+                let ax_target = win.clone();
+                let ax_cancel_worker = ax_soft_cancel.clone();
+                let options = AxInspectOptions::default().clamped();
+                Some(tokio::task::spawn_blocking(move || {
+                    verify_window(ax_backend.as_ref(), &ax_policy, &ax_target)?;
+                    let res = approved_operation(&ax_cancel_worker, Some(&ax_target), None, || {
+                        ax_backend.inspect_ui(window_id, &options, &ax_policy)
+                    })?;
+                    if ax_cancel_worker.is_cancelled() {
+                        return Err(DesktopError::Aborted {
+                            completed_actions: 0,
+                            reason: "post-action AX soft timeout".into(),
+                        });
+                    }
+                    Ok(res)
+                }))
+            } else {
+                None
+            };
+
+            let cap_out = if should_screenshot_after {
                 let req = ScreenshotRequest {
                     target: ScreenshotTarget::Window { window_id },
                     region: None,
@@ -3382,40 +3459,53 @@ impl DesktopController {
                 })
                 .await;
                 Some((res, elapsed_ms(capture_start)))
+            } else {
+                None
             };
 
-            let ax_fut = async {
-                if !should_inspect_after
-                    || guard.is_cancelled()
-                    || guard.policy().check_window(win).is_err()
-                {
-                    return None;
+            let ax_out = if let Some(handle) = ax_task {
+                if handle.is_finished() {
+                    Some((handle.await, elapsed_ms(post_observe_start)))
+                } else {
+                    let remaining = ax_soft_timeout.saturating_sub(post_observe_start.elapsed());
+                    if remaining.is_zero() {
+                        ax_soft_cancel.cancel("post-action AX soft timeout");
+                        tracing::debug!(
+                            chat = %guard.chat_id(),
+                            window_id,
+                            timeout_ms = POST_ACTION_AX_SOFT_TIMEOUT_MS,
+                            "post-action AX exceeded soft timeout; omitting AX fields for this step"
+                        );
+                        None
+                    } else {
+                        match tokio::time::timeout(remaining, handle).await {
+                            Ok(join_res) => Some((join_res, elapsed_ms(post_observe_start))),
+                            Err(_) => {
+                                ax_soft_cancel.cancel("post-action AX soft timeout");
+                                tracing::debug!(
+                                    chat = %guard.chat_id(),
+                                    window_id,
+                                    timeout_ms = POST_ACTION_AX_SOFT_TIMEOUT_MS,
+                                    "post-action AX exceeded soft timeout; omitting AX fields for this step"
+                                );
+                                None
+                            }
+                        }
+                    }
                 }
-                let ax_start = std::time::Instant::now();
-                let ax_backend = Arc::clone(guard.backend());
-                let ax_policy = guard.policy().clone();
-                let ax_target = win.clone();
-                let ax_cancel = guard.cancel.clone();
-                let options = AxInspectOptions::default().clamped();
-                let res = tokio::task::spawn_blocking(move || {
-                    verify_window(ax_backend.as_ref(), &ax_policy, &ax_target)?;
-                    approved_operation(&ax_cancel, Some(&ax_target), None, || {
-                        ax_backend.inspect_ui(window_id, &options, &ax_policy)
-                    })
-                })
-                .await;
-                Some((res, elapsed_ms(ax_start)))
+            } else {
+                None
             };
-
-            let (cap_out, ax_out) = tokio::join!(cap_fut, ax_fut);
             guard.ensure_not_cancelled()?;
 
             let mut capture_ms_opt = None;
+            let mut post_shot_space: Option<ScreenshotCoordinateSpace> = None;
             if let Some((cap_join, capture_ms)) = cap_out {
                 capture_ms_opt = Some(capture_ms);
                 let capture_res = cap_join.map_err(|_| failed(stale_window()))?;
                 match capture_res {
                     Ok((mut output, frame)) => {
+                        let space = output.coordinate_space;
                         let mut marker_applied = false;
                         if let Some(marker) = last_marker {
                             match output.apply_marker(marker) {
@@ -3431,6 +3521,7 @@ impl DesktopController {
                         }
                         let (mut shot_meta, encoded, mime_type) =
                             self.persist_screenshot_output(guard, &output, Some(win), frame)?;
+                        post_shot_space = Some(space);
                         if marker_applied && let Some(obj) = shot_meta.as_object_mut() {
                             obj.insert("clickMarker".into(), serde_json::json!(true));
                         }
@@ -3453,6 +3544,7 @@ impl DesktopController {
             let mut post_ax_ms_opt = None;
             if let Some((ax_res, post_ax_ms)) = ax_out {
                 let live_matches = !guard.is_cancelled()
+                    && !ax_soft_cancel.is_cancelled()
                     && self
                         .require_window(guard, window_id)
                         .await
@@ -3483,12 +3575,20 @@ impl DesktopController {
                                     );
                                 }
                             }
+                            let outline_space = post_shot_space.or_else(|| {
+                                self.matching_screenshot_space_for_window(guard.chat_id(), win)
+                            });
+                            let (outline, outline_truncated) = snapshot.format_compact_for_model(
+                                outline_space.as_ref(),
+                                POST_ACTION_OUTLINE_MAX_BYTES,
+                            );
                             post_ax = Some(PostActionAx {
                                 generation: snapshot.generation,
-                                outline: snapshot.format_compact(),
+                                outline,
                                 node_count: snapshot.node_count,
                                 ref_count: snapshot.ref_count,
-                                truncated: snapshot.truncated,
+                                truncated: snapshot.truncated || outline_truncated,
+                                outline_truncated,
                             });
                             post_ax_ms_opt = Some(post_ax_ms);
                         }
@@ -3557,6 +3657,9 @@ impl DesktopController {
                 obj.insert("nodeCount".into(), serde_json::json!(ax.node_count));
                 obj.insert("refCount".into(), serde_json::json!(ax.ref_count));
                 obj.insert("truncated".into(), serde_json::json!(ax.truncated));
+                if ax.outline_truncated {
+                    obj.insert("outlineTruncated".into(), serde_json::json!(true));
+                }
             }
         }
         attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
@@ -3749,8 +3852,18 @@ impl DesktopController {
             target_display_id.is_none_or(|tid| base.display_id.is_none_or(|bid| bid == tid))
         });
 
+        let fallback_sleep_ms = || match requested_settle_ms {
+            Some(ms) => ms
+                .min(DEFAULT_FALLBACK_SETTLE_CAP_MS)
+                .saturating_sub(trailing_wait_ms),
+            None => DEFAULT_FALLBACK_SETTLE_MS.saturating_sub(trailing_wait_ms),
+        };
+
+        // Keeping SCStream off by default avoids persistent full-display Screen Recording
+        // overhead and indicator churn. Without a live frame-diff stream, cap unconditional
+        // fallback sleep tightly so passing a larger adaptive `maxSettleMs` never stalls.
         let Some(base) = baseline.filter(|_| baseline_usable) else {
-            let sleep_ms = budget(DEFAULT_FALLBACK_SETTLE_MS);
+            let sleep_ms = fallback_sleep_ms();
             if sleep_ms > 0 {
                 cancellable_sleep(guard, Duration::from_millis(sleep_ms)).await?;
             }
@@ -3818,7 +3931,7 @@ impl DesktopController {
                 None => {
                     // Persistent stream became unavailable mid-settle: finish a bounded fallback.
                     let target_fallback =
-                        Duration::from_millis(budget(DEFAULT_FALLBACK_SETTLE_MS)).min(max_wait);
+                        Duration::from_millis(fallback_sleep_ms()).min(max_wait);
                     let remaining = target_fallback.saturating_sub(start.elapsed());
                     if !remaining.is_zero() {
                         cancellable_sleep(guard, remaining).await?;
@@ -5384,6 +5497,9 @@ fn attach_window_observation(
     }
     if let Some(truncated) = obs.truncated {
         payload.insert("truncated".into(), serde_json::json!(truncated));
+    }
+    if obs.outline_truncated {
+        payload.insert("outlineTruncated".into(), serde_json::json!(true));
     }
     if let Some(screenshot) = obs.screenshot {
         payload.insert("screenshot".into(), screenshot);

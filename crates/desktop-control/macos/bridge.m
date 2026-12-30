@@ -361,15 +361,21 @@ static NSDictionary *window_dict_from_cg_info(NSDictionary *info) {
 
 static _Atomic uint32_t g_hud_window_number = 0;
 static _Atomic uint32_t g_overlay_window_number = 0;
+static _Atomic bool g_system_notice_visible = false;
+static NSString *const kSystemNoticePrefix = @"System mouse & keyboard · May interrupt";
 
 static os_unfair_lock g_ax_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_ax_generation = 0;
+static uint64_t g_ax_high_water = 0;
 static NSMutableDictionary<NSNumber *, id> *g_ax_elements = nil;
 
 static void ax_store_reset(uint64_t generation, NSMutableDictionary<NSNumber *, id> *elements) {
     os_unfair_lock_lock(&g_ax_lock);
-    g_ax_generation = generation;
-    g_ax_elements = elements;
+    if (generation > g_ax_high_water) {
+        g_ax_high_water = generation;
+        g_ax_generation = generation;
+        g_ax_elements = elements;
+    }
     os_unfair_lock_unlock(&g_ax_lock);
 }
 
@@ -381,10 +387,12 @@ void cypher_dc_ax_clear_refs(void) {
     os_unfair_lock_unlock(&g_ax_lock);
 }
 
-// Short-TTL (2.5s) single-window SCWindow cache so consecutive single-window
-// captures skip full-system SCShareableContent enumeration. Never used for
-// full-display captures.
-static const uint64_t kScWindowCacheTtlNs = 2500000000ULL;
+// Session-scoped single-window SCWindow cache (60s safety backstop TTL, live-validated on
+// every capture against windowID/pid/bundleId/bounds/isOnScreen/policy/blocklist, cleared on
+// stream stop / bg focus release / HUD hide, and refreshed once automatically on capture error)
+// so consecutive single-window captures across multi-second LLM turns skip full-system
+// SCShareableContent enumeration. Never used for full-display captures.
+static const uint64_t kScWindowCacheTtlNs = 60000000000ULL;
 
 typedef struct {
     uint32_t window_id;
@@ -2705,6 +2713,9 @@ void cypher_dc_await_window_content(uint64_t budget_ms, const char *const *deny,
 
 static NSDictionary *walk_ax_element(AXUIElementRef elem, AXUIElementRef parent,
                                      pid_t parentHost, uint32_t depth, AxWalkCtx *ctx) {
+    if (cancelled()) {
+        return nil;
+    }
     pid_t host = element_host(ctx->scope,elem,parent,parentHost);
     if (!host || ctx->visited >= ctx->max_nodes) {
         return nil;
@@ -2840,7 +2851,7 @@ static NSDictionary *walk_bulk_ax_hierarchy(
     CFMutableSetRef seenElements,
     const CypherSpiTable *spi
 ) {
-    if (!hierarchy || ctx->visited >= ctx->max_nodes) {
+    if (!hierarchy || cancelled() || ctx->visited >= ctx->max_nodes) {
         return nil;
     }
     // Bulk snapshots aren't a proof of embedding. Re-read across the boundary.
@@ -3143,7 +3154,7 @@ CypherDcStatus cypher_dc_inspect_ui(
             return CYPHER_DC_ERR_SYSTEM;
         }
 
-        if (!window_matches(pid, window_id, NO) ||
+        if (cancelled() || !window_matches(pid, window_id, NO) ||
             (op.target.surface && !live_input_surface())) return CYPHER_DC_ERR_ABORTED;
         ax_store_reset(generation, elements);
 
@@ -4511,8 +4522,9 @@ bool cypher_dc_test_offline_contracts(void) {
     }
 }
 
-// Offline unit-test hook to verify SCWindow short-TTL cache contracts
-// (bounds/TTL/pid/bundle/onScreen invalidation, session clear, and single retry on capture error).
+// Offline unit-test hook to verify session-scoped SCWindow cache contracts
+// (hit across >2.5s LLM gaps up to 60s, bounds/TTL/pid/bundle/onScreen invalidation,
+// session cleanup hooks, and single retry on capture error).
 bool cypher_dc_test_sc_window_cache_contracts(void) {
     @autoreleasepool {
         sc_window_cache_clear();
@@ -4522,10 +4534,17 @@ bool cypher_dc_test_sc_window_cache_contracts(void) {
 
         sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
 
-        // 1. Exact hit within TTL (case-insensitive bundle, sub-pixel frame jitter < 1.0).
-        id hit = sc_window_cache_lookup(
-            42, 777, @"COM.APPLE.SAFARI", CGRectMake(100.4, 199.6, 800.2, 599.7), YES, t0 + 2400000000ULL);
-        if (hit != dummy) {
+        // 1. Exact hit across >2.5s LLM turn gap (3.5s and 59.0s) with case-insensitive bundle
+        //    and sub-pixel frame jitter < 1.0pt.
+        id hitAfter3500ms = sc_window_cache_lookup(
+            42, 777, @"COM.APPLE.SAFARI", CGRectMake(100.4, 199.6, 800.2, 599.7), YES, t0 + 3500000000ULL);
+        if (hitAfter3500ms != dummy) {
+            sc_window_cache_clear();
+            return false;
+        }
+        id hitAfter59s = sc_window_cache_lookup(
+            42, 777, @"com.apple.Safari", frame, YES, t0 + 59000000000ULL);
+        if (hitAfter59s != dummy) {
             sc_window_cache_clear();
             return false;
         }
@@ -4542,7 +4561,7 @@ bool cypher_dc_test_sc_window_cache_contracts(void) {
             return false;
         }
 
-        // 3. TTL expiry (> 2.5s) invalidates and evicts.
+        // 3. Backstop TTL expiry (> 60s) invalidates and evicts.
         sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
         if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + kScWindowCacheTtlNs + 1ULL) != nil) {
             sc_window_cache_clear();
@@ -4585,9 +4604,21 @@ bool cypher_dc_test_sc_window_cache_contracts(void) {
             return false;
         }
 
-        // 7. Stream stop / session cleanup clears cached SCWindow reference.
+        // 7. Stream stop, HUD hide, and bg focus release clear cached SCWindow reference.
         sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
         cypher_dc_stream_stop();
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        cypher_dc_release_bg_focus();
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        cypher_dc_hud_hide();
         if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
             sc_window_cache_clear();
             return false;
@@ -6907,6 +6938,9 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
     [g_hud_panel setIgnoresMouseEvents:YES];
     hud_start_dot_pulse();
     [g_hud_panel orderFrontRegardless];
+    atomic_store(&g_system_notice_visible,
+        g_hud_panel != nil && g_hud_panel.visible &&
+        [g_hud_label.stringValue hasPrefix:kSystemNoticePrefix]);
 
     NSInteger winNum = [g_hud_panel windowNumber];
     if (winNum > 0) {
@@ -6920,6 +6954,9 @@ void cypher_dc_hud_show(const char *session_label, const char *status, const cha
         NSString *nsStatus = status ? [NSString stringWithUTF8String:status] : @"";
         NSString *nsDetail = detail ? [NSString stringWithUTF8String:detail] : nil;
 
+        if (![nsStatus hasPrefix:kSystemNoticePrefix]) {
+            atomic_store(&g_system_notice_visible, false);
+        }
         if ([NSThread isMainThread]) {
             hud_show_on_main(nsSession, nsStatus, nsDetail);
         } else {
@@ -6934,7 +6971,9 @@ void cypher_dc_hud_hide(void) {
     @autoreleasepool {
         sc_window_cache_clear();
         atomic_store(&g_hud_window_number, 0);
+        atomic_store(&g_system_notice_visible, false);
         void (^hideBlock)(void) = ^{
+            atomic_store(&g_system_notice_visible, false);
             [g_hud_dot_layer removeAllAnimations];
             [g_hud_panel orderOut:nil];
         };

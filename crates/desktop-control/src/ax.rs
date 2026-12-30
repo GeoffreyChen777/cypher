@@ -1,10 +1,12 @@
 //! Bounded Accessibility (`AXUIElement`) tree model, pruning/capping, and ephemeral ref table.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DesktopError, DesktopResult};
+use crate::screenshot::ScreenshotCoordinateSpace;
 use crate::types::Rect;
 
 /// Hard upper bound on ephemeral AX refs (`e1..e150`) issued per snapshot.
@@ -19,6 +21,12 @@ pub const DEFAULT_AX_MAX_NODES: usize = 400;
 pub const MAX_AX_NODES: usize = 1_000;
 /// Maximum Unicode scalar values kept for any single title/label/value string.
 pub const MAX_AX_TEXT_CHARS: usize = 256;
+/// Maximum Unicode scalar values rendered per title/label/value in budgeted model outlines.
+pub const MAX_OUTLINE_NODE_TEXT_CHARS: usize = 120;
+/// Byte budget for automatic post-action / `open_app` compact AX outlines.
+pub const POST_ACTION_OUTLINE_MAX_BYTES: usize = 4_000;
+/// Byte budget for explicit `desktop_inspect_ui` compact AX outlines.
+pub const INSPECT_UI_OUTLINE_MAX_BYTES: usize = 6_000;
 
 const STALE_REF_HISTORY_CAP: usize = 1_024;
 
@@ -192,6 +200,290 @@ impl UiTreeSnapshot {
         write_node_outline(&self.root, 0, &mut out);
         out
     }
+
+    /// Render a coordinate-aware, byte-budgeted compact indented outline for model consumption.
+    ///
+    /// When `space` is provided, interactive / ref-bearing / disabled-interactive / cell / row
+    /// nodes with valid bounds whose center projects cleanly inside `0..image_width` x
+    /// `0..image_height` receive an exact image-pixel center suffix ` @(x,y)` matching
+    /// `desktop_act`'s default `coordinateSpace: "image"`.
+    ///
+    /// Returns `(outline, outline_truncated)`. When the formatted tree exceeds `max_bytes`,
+    /// single-node text is capped to [`MAX_OUTLINE_NODE_TEXT_CHARS`], interactive/focused/ref-bearing
+    /// nodes and their structural ancestors are prioritized first, followed by shallow structural
+    /// labels/rows, and a short omission footer is appended while staying within `max_bytes`.
+    pub fn format_compact_for_model(
+        &self,
+        space: Option<&ScreenshotCoordinateSpace>,
+        max_bytes: usize,
+    ) -> (String, bool) {
+        let mut entries = Vec::new();
+        flatten_outline_entries(&self.root, None, 0, space, &mut entries);
+        if entries.is_empty() {
+            return (String::new(), false);
+        }
+
+        let total_bytes: usize = entries.iter().map(|e| e.line.len() + 1).sum();
+        if total_bytes <= max_bytes {
+            let mut out = String::with_capacity(total_bytes);
+            for entry in &entries {
+                out.push_str(&entry.line);
+                out.push('\n');
+            }
+            return (out, false);
+        }
+
+        let max_footer_bytes = format!(
+            "... (omitted {} nodes; use desktop_inspect_ui to inspect deeper)\n",
+            entries.len()
+        )
+        .len();
+        if max_bytes <= max_footer_bytes {
+            let footer = format!(
+                "... (omitted {} nodes; use desktop_inspect_ui to inspect deeper)\n",
+                entries.len()
+            );
+            return (truncate_utf8_bytes(&footer, max_bytes), true);
+        }
+
+        let body_budget = max_bytes - max_footer_bytes;
+        let mut included = vec![false; entries.len()];
+        let mut used_bytes = 0usize;
+        let mut included_count = 0usize;
+
+        for tier in 0u8..=2u8 {
+            for idx in 0..entries.len() {
+                if included[idx] || entries[idx].priority != tier {
+                    continue;
+                }
+                try_include_with_ancestors(
+                    idx,
+                    &entries,
+                    &mut included,
+                    &mut used_bytes,
+                    &mut included_count,
+                    body_budget,
+                );
+            }
+        }
+
+        let mut out = String::with_capacity(max_bytes);
+        for (idx, entry) in entries.iter().enumerate() {
+            if included[idx] {
+                out.push_str(&entry.line);
+                out.push('\n');
+            }
+        }
+        let omitted = entries.len().saturating_sub(included_count);
+        if omitted > 0 {
+            out.push_str(&format!(
+                "... (omitted {omitted} nodes; use desktop_inspect_ui to inspect deeper)\n"
+            ));
+        }
+        (out, omitted > 0)
+    }
+}
+
+struct OutlineEntry {
+    parent: Option<usize>,
+    line: String,
+    priority: u8,
+}
+
+fn try_include_with_ancestors(
+    idx: usize,
+    entries: &[OutlineEntry],
+    included: &mut [bool],
+    used_bytes: &mut usize,
+    included_count: &mut usize,
+    budget: usize,
+) {
+    let mut chain = Vec::new();
+    let mut cursor = Some(idx);
+    let mut added = 0usize;
+    while let Some(cur) = cursor {
+        if included[cur] {
+            break;
+        }
+        added += entries[cur].line.len() + 1;
+        chain.push(cur);
+        cursor = entries[cur].parent;
+    }
+    if *used_bytes + added <= budget {
+        for node_idx in chain {
+            included[node_idx] = true;
+            *included_count += 1;
+        }
+        *used_bytes += added;
+    }
+}
+
+fn flatten_outline_entries(
+    node: &UiNode,
+    parent: Option<usize>,
+    depth: usize,
+    space: Option<&ScreenshotCoordinateSpace>,
+    out: &mut Vec<OutlineEntry>,
+) {
+    let idx = out.len();
+    let line = format_node_line_for_model(node, depth, space);
+    let priority = if idx == 0 || node.focused || node.ref_id.is_some() || node.is_interactive() {
+        0
+    } else if matches!(node.role.as_str(), "AXCell" | "AXRow")
+        || (depth <= 3 && node.has_meaningful_text())
+    {
+        1
+    } else {
+        2
+    };
+    out.push(OutlineEntry {
+        parent,
+        line,
+        priority,
+    });
+    for child in &node.children {
+        flatten_outline_entries(child, Some(idx), depth + 1, space, out);
+    }
+}
+
+fn format_node_line_for_model(
+    node: &UiNode,
+    indent: usize,
+    space: Option<&ScreenshotCoordinateSpace>,
+) -> String {
+    let mut out = String::new();
+    for _ in 0..indent {
+        out.push_str("  ");
+    }
+    if let Some(ref_id) = &node.ref_id {
+        out.push('[');
+        out.push_str(ref_id);
+        out.push_str("] ");
+    }
+    out.push_str(&node.role);
+    if let Some(title) = &node.title {
+        out.push_str(" \"");
+        out.push_str(&truncate_outline_text(title, MAX_OUTLINE_NODE_TEXT_CHARS));
+        out.push('"');
+    } else if let Some(label) = &node.label {
+        out.push_str(" (");
+        out.push_str(&truncate_outline_text(label, MAX_OUTLINE_NODE_TEXT_CHARS));
+        out.push(')');
+    }
+    if let Some(value) = &node.value {
+        out.push_str(" val=\"");
+        out.push_str(&truncate_outline_text(value, MAX_OUTLINE_NODE_TEXT_CHARS));
+        out.push('"');
+    }
+    if node.focused {
+        out.push_str(" *focused*");
+    }
+    if !node.enabled {
+        out.push_str(" [disabled]");
+    }
+    if node.press_only && node.ref_id.is_some() {
+        out.push_str(" [ax_press only]");
+    }
+    if let Some((ix, iy)) = project_node_image_coords(node, space) {
+        out.push_str(&format!(" @({ix},{iy})"));
+    }
+    out
+}
+
+fn project_node_image_coords(
+    node: &UiNode,
+    space: Option<&ScreenshotCoordinateSpace>,
+) -> Option<(u32, u32)> {
+    let space = space?;
+    if node.is_secure_field() {
+        return None;
+    }
+    let eligible = node.ref_id.is_some()
+        || node.is_interactive()
+        || is_coordinate_target_role(&node.role);
+    if !eligible {
+        return None;
+    }
+    let bounds = node.bounds?;
+    if !bounds.is_valid()
+        || !space.logical_width.is_finite()
+        || !space.logical_height.is_finite()
+        || space.logical_width <= 0.0
+        || space.logical_height <= 0.0
+        || space.image_width == 0
+        || space.image_height == 0
+    {
+        return None;
+    }
+    let center = bounds.center();
+    if !center.is_finite() {
+        return None;
+    }
+    let img = space.screen_to_image(center.x, center.y);
+    if !img.is_finite()
+        || img.x < 0.0
+        || img.x >= f64::from(space.image_width)
+        || img.y < 0.0
+        || img.y >= f64::from(space.image_height)
+    {
+        return None;
+    }
+    let ix = (img.x.round() as i64).clamp(0, i64::from(space.image_width - 1)) as u32;
+    let iy = (img.y.round() as i64).clamp(0, i64::from(space.image_height - 1)) as u32;
+    Some((ix, iy))
+}
+
+fn truncate_outline_text(raw: &str, max_chars: usize) -> Cow<'_, str> {
+    let needs_normalize = raw.contains('\n') || raw.contains('\r');
+    let char_count = raw.chars().count();
+    if !needs_normalize && char_count <= max_chars {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len().min(max_chars * 4));
+    let mut count = 0usize;
+    let mut last_space = false;
+    let mut truncated = false;
+    for ch in raw.chars() {
+        let mapped = if ch == '\n' || ch == '\r' { ' ' } else { ch };
+        if mapped == ' ' && needs_normalize {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if count >= max_chars {
+            truncated = true;
+            break;
+        }
+        out.push(mapped);
+        count += 1;
+    }
+    if truncated && max_chars > 1 {
+        let mut prefix: String = out.chars().take(max_chars - 1).collect();
+        let trimmed_len = prefix.trim_end().len();
+        prefix.truncate(trimmed_len);
+        prefix.push('…');
+        Cow::Owned(prefix)
+    } else {
+        Cow::Owned(out)
+    }
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn is_coordinate_target_role(role: &str) -> bool {
+    is_interactive_role(role) || matches!(role, "AXCell" | "AXRow")
 }
 
 fn write_node_outline(node: &UiNode, indent: usize, out: &mut String) {
