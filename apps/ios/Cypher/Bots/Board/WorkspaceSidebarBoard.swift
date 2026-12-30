@@ -838,15 +838,13 @@ struct WorkspaceSidebarBoard: View {
             Image(systemName: "questionmark.circle")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.warning)
-        case .completed:
-            Image(systemName: "checkmark")
-                .font(.system(size: 10.5, weight: .bold))
-                .foregroundStyle(Theme.success)
         case .errored:
             Image(systemName: "xmark.circle")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.danger)
-        case .idle:
+        // Defense-in-depth: workspace sessions settle to .idle in
+        // `chatIndicator`, and never paint a green check on Projects card rows.
+        case .completed, .idle:
             Color.clear.frame(width: 1, height: 1)
         }
     }

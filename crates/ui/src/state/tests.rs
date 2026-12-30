@@ -1088,6 +1088,117 @@ fn display_status_derivation() {
 }
 
 #[test]
+fn workspace_sessions_settle_to_idle_while_user_and_owner_topic_chats_keep_completed() {
+    use cypher_proto::{BotChat, BotOrigin, BotThread, ChatStartedBy, SessionAsk};
+
+    let now = Utc::now();
+    let mut s = AppState::new();
+    s.apply_spaces(vec![cypher_proto::Space {
+        id: "sp".into(),
+        ..crate::test_fixtures::space()
+    }]);
+
+    let user = Chat {
+        space_id: Some("sp".into()),
+        ..chat("user", 0, Some(10))
+    };
+    let owner_topic = Chat {
+        bot: Some(BotChat::owner("alpha")),
+        ..chat("topic", 0, Some(11))
+    };
+    let mut worker = Chat {
+        space_id: Some("sp".into()),
+        started_by: Some(ChatStartedBy {
+            bot_id: "alpha".into(),
+            work_id: Some("w1".into()),
+        }),
+        ..chat("worker", 0, Some(12))
+    };
+    let mut routine_session = Chat {
+        space_id: Some("sp".into()),
+        bot: Some(BotChat::thread(
+            "alpha",
+            BotOrigin::Routine,
+            BotThread::RoutineSession {
+                routine_id: "r1".into(),
+            },
+        )),
+        ..chat("routine-session", 0, Some(13))
+    };
+    s.apply_chats(vec![
+        user.clone(),
+        owner_topic.clone(),
+        worker.clone(),
+        routine_session.clone(),
+    ]);
+
+    // Unseen settled user session and owner topic chat still report Completed.
+    assert_eq!(s.display_status_for(&user, now), ChatIndicator::Completed);
+    assert_eq!(
+        s.display_status_for(&owner_topic, now),
+        ChatIndicator::Completed
+    );
+
+    // Unseen settled workspace sessions report Idle (no green completion check).
+    assert_eq!(s.display_status_for(&worker, now), ChatIndicator::Idle);
+    assert_eq!(
+        s.display_status_for(&routine_session, now),
+        ChatIndicator::Idle
+    );
+
+    // Live Working, AwaitingInput (including open `asking`), and unseen Errored remain intact.
+    s.apply_sessions(vec![
+        session("worker", SessionStatus::Working, 5, now),
+        session("routine-session", SessionStatus::AwaitingInput, 5, now),
+    ]);
+    assert_eq!(s.display_status_for(&worker, now), ChatIndicator::Working);
+    assert_eq!(
+        s.display_status_for(&routine_session, now),
+        ChatIndicator::AwaitingInput
+    );
+
+    let mut asking_idle = session("worker", SessionStatus::Idle, 5, now);
+    asking_idle.asking = Some(SessionAsk {
+        request_id: "req-1".into(),
+        asked_at: now.timestamp_millis(),
+        permission: None,
+        tone: None,
+        asked_by: None,
+        from_chat_id: None,
+        goal: None,
+    });
+    s.apply_sessions(vec![
+        asking_idle,
+        session("routine-session", SessionStatus::Errored, 5, now),
+    ]);
+    assert_eq!(
+        s.display_status_for(&worker, now),
+        ChatIndicator::AwaitingInput
+    );
+    assert_eq!(
+        s.display_status_for(&routine_session, now),
+        ChatIndicator::Errored
+    );
+
+    // Stale Working and seen Errored settle to Idle.
+    s.apply_sessions(vec![
+        session("worker", SessionStatus::Working, 300, now),
+        session("routine-session", SessionStatus::Errored, 5, now),
+    ]);
+    assert_eq!(s.display_status_for(&worker, now), ChatIndicator::Idle);
+    routine_session.last_seen_at = routine_session.last_message_at;
+    assert_eq!(
+        s.display_status_for(&routine_session, now),
+        ChatIndicator::Idle
+    );
+
+    // Pending send still overlays Working on a workspace session while in flight.
+    worker.last_seen_at = None;
+    s.begin_pending_send("worker", "m1", now);
+    assert_eq!(s.display_status_for(&worker, now), ChatIndicator::Working);
+}
+
+#[test]
 fn attention_count_tracks_the_sidebar_corners() {
     let now = Utc::now();
     let mut s = AppState::new();

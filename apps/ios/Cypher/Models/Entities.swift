@@ -430,14 +430,19 @@ func sessionRunLive(_ row: SessionRow?, now: Int64) -> Bool {
     return now - row.updatedAt <= sessionStaleMs
 }
 
-/// entities.rs:147 — live Working/AwaitingInput win; Errored only if unseen;
-/// else unseen ⇒ Completed; else Idle.
+/// entities.rs `chat_indicator` — live Working/AwaitingInput win; Errored only
+/// if unseen; else unseen ⇒ Completed for user-facing chats. Workspace-managed
+/// project sessions (`workspaceSessionOf != nil`: `startedBy` plan/delegate
+/// workers and `BotThread.routineSession` runs) settle straight to Idle instead
+/// of Completed because their outcomes are reported by the workspace to Topics,
+/// Work, and Routines (matching `Chat::is_user_facing()` and
+/// `AppState::attention_count()`).
 func chatIndicator(chat: Chat, live: SessionStatus?) -> ChatIndicator {
     switch live {
     case .working: return .working
     case .awaitingInput: return .awaitingInput
     case .errored: return chat.unseen ? .errored : .idle
-    default: return chat.unseen ? .completed : .idle
+    default: return (chat.unseen && chat.workspaceSessionOf == nil) ? .completed : .idle
     }
 }
 
