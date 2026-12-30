@@ -121,7 +121,7 @@ pub struct DesktopHostConfig {
     pub host_pid: u32,
     /// Idle lock expiry duration (default 60 seconds).
     pub idle_timeout: Duration,
-    /// Idle TTL for a parked warm `desktop_run` sub-runner process (default 60 seconds).
+    /// Idle TTL for a parked warm `desktop_run` sub-runner process (default 300 seconds).
     pub warm_subrun_idle_timeout: Duration,
 }
 
@@ -2775,9 +2775,12 @@ impl DesktopController {
 
         // Validate the entire batch upfront before running any action.
         validate_batch(&actions).map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-        let should_screenshot_after = parsed
-            .screenshot_after
-            .unwrap_or_else(|| batch_has_mutating_action(&actions));
+        let mutating = batch_has_mutating_action(&actions);
+        let should_screenshot_after = parsed.screenshot_after.unwrap_or(mutating);
+        let should_inspect_after = parsed
+            .inspect_after
+            .unwrap_or(mutating && should_screenshot_after);
+        let should_observe_after = should_screenshot_after || should_inspect_after;
         let requested_settle_ms = parsed.settle_ms;
 
         let focus_mode = parsed.focus_mode;
@@ -2785,7 +2788,6 @@ impl DesktopController {
             .as_ref()
             .filter(|a| a.lock_id == guard.lock_id)
             .and_then(|a| a.bound.clone());
-        let mutating = batch_has_mutating_action(&actions);
         if mutating && let Some(pending) = guard.awaiting_observation() {
             return Err(DesktopToolError::ToolFailed(format!(
                 "[effect.unobserved] No new input sent. Inspect windowId {} for the previous result and focused field. Never repeat uncertain input.",
@@ -2908,7 +2910,7 @@ impl DesktopController {
         guard.ensure_not_cancelled()?;
         let expected_window = bound_window.clone();
         let expected_window_id = expected_window.as_ref().map(|w| w.window_id);
-        let baseline_frame = if should_screenshot_after
+        let baseline_frame = if should_observe_after
             && requested_settle_ms != Some(0)
             && lock(&self.inner.lock_state)
                 .as_ref()
@@ -3308,11 +3310,19 @@ impl DesktopController {
             expected_window.as_ref(),
         );
 
-        let mut attempted = None;
-        if should_screenshot_after && let Some(win) = expected_window.as_ref() {
-            let target = ScreenshotTarget::Window {
-                window_id: win.window_id,
-            };
+        struct PostActionAx {
+            generation: u64,
+            outline: String,
+            node_count: usize,
+            ref_count: usize,
+            truncated: bool,
+        }
+
+        let mut attempted: Option<(u64, SettleMode, Option<u64>, Option<u64>)> = None;
+        let mut post_ax: Option<PostActionAx> = None;
+        let mut post_shot: Option<(Value, String, String, bool)> = None;
+
+        if should_observe_after && let Some(win) = expected_window.as_ref() {
             let target_display_id = Some(win.display_id);
             let is_background_window = !in_tier3
                 && !self
@@ -3332,134 +3342,203 @@ impl DesktopController {
                 .await?;
             guard.ensure_not_cancelled()?;
 
-            let req = ScreenshotRequest {
-                target,
-                region: None,
-                max_dimension: MAX_SCREENSHOT_DIMENSION,
-                format: ImageFormat::Jpeg {
-                    quality: POST_ACTION_JPEG_QUALITY,
-                },
-                include_cursor: false,
-                include_child_windows: true,
+            let window_id = win.window_id;
+            let cap_fut = async {
+                if !should_screenshot_after {
+                    return None;
+                }
+                let req = ScreenshotRequest {
+                    target: ScreenshotTarget::Window { window_id },
+                    region: None,
+                    max_dimension: MAX_SCREENSHOT_DIMENSION,
+                    format: ImageFormat::Jpeg {
+                        quality: POST_ACTION_JPEG_QUALITY,
+                    },
+                    include_cursor: false,
+                    include_child_windows: true,
+                };
+                let capture_start = std::time::Instant::now();
+                let backend = Arc::clone(guard.backend());
+                let policy = guard.policy().clone();
+                let expected = win.clone();
+                let cancel = guard.cancel.clone();
+                let epoch = self.inner.resolve_system_epoch(
+                    guard.chat_id(),
+                    win,
+                    guard.backend().as_ref(),
+                );
+                let res = tokio::task::spawn_blocking(move || {
+                    verify_window(backend.as_ref(), &policy, &expected)?;
+                    let result = visual::capture(
+                        backend.as_ref(),
+                        &policy,
+                        &cancel,
+                        Some(&expected),
+                        req,
+                        epoch,
+                    )?;
+                    verify_window(backend.as_ref(), &policy, &expected)?;
+                    Ok(result)
+                })
+                .await;
+                Some((res, elapsed_ms(capture_start)))
             };
-            let capture_start = std::time::Instant::now();
-            let backend = Arc::clone(guard.backend());
-            let policy = guard.policy().clone();
-            let expected = win.clone();
-            let cancel = guard.cancel.clone();
-            let epoch =
-                self.inner
-                    .resolve_system_epoch(guard.chat_id(), win, guard.backend().as_ref());
-            let capture_res = tokio::task::spawn_blocking(move || {
-                verify_window(backend.as_ref(), &policy, &expected)?;
-                let result = visual::capture(
-                    backend.as_ref(),
-                    &policy,
-                    &cancel,
-                    Some(&expected),
-                    req,
-                    epoch,
-                )?;
-                verify_window(backend.as_ref(), &policy, &expected)?;
-                Ok(result)
-            })
-            .await
-            .map_err(|_| failed(stale_window()))?;
-            let capture_ms = elapsed_ms(capture_start);
-            attempted = Some((settle_ms, settle_mode, Some(capture_ms)));
 
+            let ax_fut = async {
+                if !should_inspect_after
+                    || guard.is_cancelled()
+                    || guard.policy().check_window(win).is_err()
+                {
+                    return None;
+                }
+                let ax_start = std::time::Instant::now();
+                let ax_backend = Arc::clone(guard.backend());
+                let ax_policy = guard.policy().clone();
+                let ax_target = win.clone();
+                let ax_cancel = guard.cancel.clone();
+                let options = AxInspectOptions::default().clamped();
+                let res = tokio::task::spawn_blocking(move || {
+                    verify_window(ax_backend.as_ref(), &ax_policy, &ax_target)?;
+                    approved_operation(&ax_cancel, Some(&ax_target), None, || {
+                        ax_backend.inspect_ui(window_id, &options, &ax_policy)
+                    })
+                })
+                .await;
+                Some((res, elapsed_ms(ax_start)))
+            };
+
+            let (cap_out, ax_out) = tokio::join!(cap_fut, ax_fut);
             guard.ensure_not_cancelled()?;
-            match capture_res {
-                Ok((mut output, frame)) => {
-                    let mut marker_applied = false;
-                    if let Some(marker) = last_marker {
-                        match output.apply_marker(marker) {
-                            Ok(applied) => marker_applied = applied,
-                            Err(err) => {
-                                tracing::debug!(
-                                    chat = %guard.chat_id(),
-                                    error = %err,
-                                    "post-action click marker skipped"
-                                );
+
+            let mut capture_ms_opt = None;
+            if let Some((cap_join, capture_ms)) = cap_out {
+                capture_ms_opt = Some(capture_ms);
+                let capture_res = cap_join.map_err(|_| failed(stale_window()))?;
+                match capture_res {
+                    Ok((mut output, frame)) => {
+                        let mut marker_applied = false;
+                        if let Some(marker) = last_marker {
+                            match output.apply_marker(marker) {
+                                Ok(applied) => marker_applied = applied,
+                                Err(err) => {
+                                    tracing::debug!(
+                                        chat = %guard.chat_id(),
+                                        error = %err,
+                                        "post-action click marker skipped"
+                                    );
+                                }
                             }
                         }
+                        let (mut shot_meta, encoded, mime_type) =
+                            self.persist_screenshot_output(guard, &output, Some(win), frame)?;
+                        if marker_applied && let Some(obj) = shot_meta.as_object_mut() {
+                            obj.insert("clickMarker".into(), serde_json::json!(true));
+                        }
+                        post_shot = Some((shot_meta, encoded, mime_type, marker_applied));
                     }
-                    let (mut shot_meta, encoded, mime_type) =
-                        self.persist_screenshot_output(guard, &output, Some(win), frame)?;
-                    if marker_applied && let Some(obj) = shot_meta.as_object_mut() {
-                        obj.insert("clickMarker".into(), serde_json::json!(true));
+                    Err(DesktopError::Aborted { reason, .. }) => {
+                        return Err(DesktopToolError::ToolFailed(format!(
+                            "Desktop control aborted: {reason}"
+                        )));
                     }
-                    let total_ms = elapsed_ms(call_start);
-                    let timing = build_act_timing(
-                        act_ms,
-                        ax_ms_opt,
-                        settle_ms,
-                        settle_mode,
-                        Some(capture_ms),
-                        total_ms,
-                    );
+                    Err(_) => {
+                        tracing::debug!(
+                            chat = %guard.chat_id(),
+                            "post-action screenshot skipped"
+                        );
+                    }
+                }
+            }
+
+            let mut post_ax_ms_opt = None;
+            if let Some((ax_res, post_ax_ms)) = ax_out {
+                let live_matches = !guard.is_cancelled()
+                    && self
+                        .require_window(guard, window_id)
+                        .await
+                        .is_ok_and(|live| same_window(win, &live));
+                if live_matches {
+                    match ax_res {
+                        Ok(Ok((snapshot, ref_table)))
+                            if snapshot.window_id == Some(win.window_id)
+                                && snapshot.pid == win.pid
+                                && snapshot.bundle_id == win.bundle_id
+                                && guard
+                                    .policy()
+                                    .check_target(snapshot.pid, snapshot.bundle_id.as_deref())
+                                    .is_ok() =>
+                        {
+                            {
+                                let mut slot = lock(&self.inner.lock_state);
+                                if let Some(active) = slot.as_mut()
+                                    && active.lock_id == guard.lock_id()
+                                {
+                                    let entries: Vec<_> = ref_table.entries().cloned().collect();
+                                    active.observed(win);
+                                    active.ui_refs.replace(
+                                        snapshot.generation,
+                                        snapshot.pid,
+                                        snapshot.window_id,
+                                        entries,
+                                    );
+                                }
+                            }
+                            post_ax = Some(PostActionAx {
+                                generation: snapshot.generation,
+                                outline: snapshot.format_compact(),
+                                node_count: snapshot.node_count,
+                                ref_count: snapshot.ref_count,
+                                truncated: snapshot.truncated,
+                            });
+                            post_ax_ms_opt = Some(post_ax_ms);
+                        }
+                        Ok(Ok(_)) => {
+                            self.inner.clear_refs(guard);
+                            tracing::debug!(
+                                chat = %guard.chat_id(),
+                                window_id,
+                                "post-action AX snapshot rejected by identity/policy; omitting"
+                            );
+                        }
+                        Ok(Err(_)) => {
+                            tracing::debug!(
+                                chat = %guard.chat_id(),
+                                window_id,
+                                "post-action AX inspect skipped"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::debug!(
+                                chat = %guard.chat_id(),
+                                window_id,
+                                "post-action AX task failed"
+                            );
+                        }
+                    }
+                } else {
+                    self.inner.clear_refs(guard);
                     tracing::debug!(
                         chat = %guard.chat_id(),
-                        tool = "desktop_act",
-                        completed = completed.len(),
-                        act_ms,
-                        ax_ms = ?ax_ms_opt,
-                        settle_ms,
-                        settle_mode = settle_mode.as_str(),
-                        capture_ms,
-                        total_ms,
-                        marker_applied,
-                        has_warning = hit_mismatch.is_some(),
-                        "desktop_act completed"
-                    );
-                    let mut payload = serde_json::json!({
-                        "completed": completed_json,
-                        "status": if mutating { "dispatched_unverified" } else { "waited" },
-                        "guidance": DISPATCH_GUIDANCE,
-                        "effectVerified": false,
-                        "screenshot": shot_meta,
-                        "timing": timing,
-                    });
-                    if let Some(route) = delivery_route
-                        && let Some(obj) = payload.as_object_mut()
-                    {
-                        obj.insert("deliveryRoute".into(), serde_json::json!(route));
-                    }
-                    attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
-                    return Ok(DesktopToolReply::with_image(
-                        payload.to_string(),
-                        encoded,
-                        mime_type,
-                    ));
-                }
-                Err(DesktopError::Aborted { reason, .. }) => {
-                    return Err(DesktopToolError::ToolFailed(format!(
-                        "Desktop control aborted: {reason}"
-                    )));
-                }
-                Err(_) => {
-                    tracing::debug!(
-                        chat = %guard.chat_id(),
-                        "post-action screenshot skipped"
+                        window_id,
+                        "post-action AX snapshot discarded after window change or cancellation"
                     );
                 }
             }
+
+            attempted = Some((settle_ms, settle_mode, capture_ms_opt, post_ax_ms_opt));
         }
 
         let total_ms = elapsed_ms(call_start);
-        let (settle, mode, capture) = attempted.unwrap_or((0, SettleMode::Skipped, None));
-        let timing = build_act_timing(act_ms, ax_ms_opt, settle, mode, capture, total_ms);
-        tracing::debug!(
-            chat = %guard.chat_id(),
-            tool = "desktop_act",
-            completed = completed.len(),
+        let (settle, mode, capture, post_ax_ms) =
+            attempted.unwrap_or((0, SettleMode::Skipped, None, None));
+        let timing = build_act_timing(
             act_ms,
-            ax_ms = ?ax_ms_opt,
-            settle_ms = settle,
-            settle_mode = mode.as_str(),
+            ax_ms_opt,
+            post_ax_ms,
+            settle,
+            mode,
+            capture,
             total_ms,
-            has_warning = hit_mismatch.is_some(),
-            "desktop_act completed"
         );
         let mut payload = serde_json::json!({
             "completed": completed_json,
@@ -3468,12 +3547,57 @@ impl DesktopController {
             "effectVerified": false,
             "timing": timing,
         });
-        if let Some(route) = delivery_route
-            && let Some(obj) = payload.as_object_mut()
-        {
-            obj.insert("deliveryRoute".into(), serde_json::json!(route));
+        if let Some(obj) = payload.as_object_mut() {
+            if let Some(route) = delivery_route {
+                obj.insert("deliveryRoute".into(), serde_json::json!(route));
+            }
+            if let Some(ax) = post_ax {
+                obj.insert("generation".into(), serde_json::json!(ax.generation));
+                obj.insert("outline".into(), Value::String(ax.outline));
+                obj.insert("nodeCount".into(), serde_json::json!(ax.node_count));
+                obj.insert("refCount".into(), serde_json::json!(ax.ref_count));
+                obj.insert("truncated".into(), serde_json::json!(ax.truncated));
+            }
         }
         attach_hit_mismatch(&mut payload, hit_mismatch.as_ref());
+        if let Some((shot_meta, encoded, mime_type, marker_applied)) = post_shot {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("screenshot".into(), shot_meta);
+            }
+            tracing::debug!(
+                chat = %guard.chat_id(),
+                tool = "desktop_act",
+                completed = completed.len(),
+                act_ms,
+                ax_ms = ?ax_ms_opt,
+                post_ax_ms = ?post_ax_ms,
+                settle_ms = settle,
+                settle_mode = mode.as_str(),
+                capture_ms = ?capture,
+                total_ms,
+                marker_applied,
+                has_warning = hit_mismatch.is_some(),
+                "desktop_act completed"
+            );
+            return Ok(DesktopToolReply::with_image(
+                payload.to_string(),
+                encoded,
+                mime_type,
+            ));
+        }
+        tracing::debug!(
+            chat = %guard.chat_id(),
+            tool = "desktop_act",
+            completed = completed.len(),
+            act_ms,
+            ax_ms = ?ax_ms_opt,
+            post_ax_ms = ?post_ax_ms,
+            settle_ms = settle,
+            settle_mode = mode.as_str(),
+            total_ms,
+            has_warning = hit_mismatch.is_some(),
+            "desktop_act completed"
+        );
         Ok(DesktopToolReply::ok(payload.to_string()))
     }
 
@@ -4929,6 +5053,7 @@ async fn cancellable_sleep(
 fn build_act_timing(
     act_ms: u64,
     ax_ms: Option<u64>,
+    post_ax_ms: Option<u64>,
     settle_ms: u64,
     settle_mode: SettleMode,
     capture_ms: Option<u64>,
@@ -4938,6 +5063,9 @@ fn build_act_timing(
     map.insert("actMs".into(), serde_json::json!(act_ms));
     if let Some(ax) = ax_ms {
         map.insert("axMs".into(), serde_json::json!(ax));
+    }
+    if let Some(post_ax) = post_ax_ms {
+        map.insert("postAxMs".into(), serde_json::json!(post_ax));
     }
     map.insert("settleMs".into(), serde_json::json!(settle_ms));
     map.insert("settleMode".into(), serde_json::json!(settle_mode.as_str()));

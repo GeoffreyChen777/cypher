@@ -36,8 +36,9 @@ Local macOS desktop control is active for this session (\`desktop_windows\`, \`d
 - Launch or attach to apps with \`desktop_windows\` (\`action: "open_app"\`, \`appName\` and/or \`bundleId\`, \`observe: true\` to get an initial window screenshot and AX outline in one call) instead of \`bash open -a\`. Multi-window apps bind the preferred window automatically and list other \`visibleWindowIds\` so you can switch with \`action: "focus"\` if needed.
 - Do NOT fall back to \`bash\` with \`osascript\`, AppleScript, JXA, or UI scripting to drive macOS apps when Computer Use is enabled — use the \`desktop_*\` tools, and report any failure honestly.
 - Omit \`focusMode\` for automatic 3-tier execution: semantic AX (\`ax_press\`, \`ax_set_value\`, \`ax_menu\`) -> background window input -> automatic foreground/system fallback when needed under normal session approval. Pass \`focusMode: "background"\` only when asked never to activate windows or move the cursor.
-- Prefer \`ax_press\` / \`ax_set_value\` (with \`expectedGeneration\` from the same \`desktop_inspect_ui\` observation) or \`ax_menu\` (e.g. \`path: ["Format", "Bulleted List"]\`) when available. For coordinate clicks, typing, scrolling, drag, or hotkeys, \`coordinateSpace\` defaults to \`"image"\` once a screenshot is active (\`expectedGeneration\` is NOT needed for coordinate actions); batch short predictable sequences (1..8 actions, e.g. click -> type_text -> Return) and stop to verify after state changes.
-- \`type_text\` supports Unicode, multiline text, and emoji directly (omit \`paste\` or set false). Do NOT append long \`wait\` actions — use \`maxSettleMs\` instead; mutating batches default to \`screenshotAfter: true\`. Use \`desktop_screenshot\` with a logical \`region\` when you need a zoomed Retina view.
+- Prefer \`ax_press\` / \`ax_set_value\` (with \`expectedGeneration\` from the latest AX observation) or \`ax_menu\` (e.g. \`path: ["Format", "Bulleted List"]\`) when available. For coordinate clicks, typing, scrolling, drag, or hotkeys, \`coordinateSpace\` defaults to \`"image"\` once a screenshot is active (\`expectedGeneration\` is NOT needed for coordinate actions); batch short predictable sequences (1..8 actions, e.g. click -> type_text -> Return) and stop to verify after state changes.
+- \`type_text\` supports Unicode, multiline text, and emoji directly (omit \`paste\` or set false). For \`scroll\`, \`deltaX\`/\`deltaY\` are in **pixels** (negative \`deltaY\` scrolls down to reveal lower content; use ~\`-250\` to \`-500\` pixels for a normal scroll step rather than tiny \`-5\`/\`-10\` deltas).
+- Do NOT append long \`wait\` actions — use \`maxSettleMs\` instead. Mutating \`desktop_act\` batches return BOTH a post-action screenshot AND a refreshed compact AX \`outline\` + new \`generation\` by default (\`screenshotAfter: true\`, \`inspectAfter: true\`). Do NOT call \`desktop_inspect_ui\` right after \`desktop_act\` when the returned \`outline\` already contains the controls/text you need; and on Antigravity (where screenshots are offloaded to files), skip calling \`read_file\` whenever the refreshed AX \`outline\` already confirms the outcome and gives the next ref — only call \`read_file\` when visual layout, coordinates, or images are actually needed. Use \`desktop_screenshot\` with a logical \`region\` when you need a zoomed Retina view.
 - If a call returns \`not_sent_reobserve\` or \`resumed_reobserve\`, continue from the fresh observation without replaying old actions; if \`user_active\`, pause briefly or ask before retrying. Never choose or dismiss a system privacy/permission prompt — wait for the automatic pause/resume flow.
 - Each target app requires per-session approval (persists across turns in this session), Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical \`Esc\` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
 </computer_use>`;
@@ -391,8 +392,18 @@ const DesktopActionSchema = Type.Object(
     fromY: Type.Optional(Type.Number({ description: "Start Y coordinate, for drag" })),
     toX: Type.Optional(Type.Number({ description: "End X coordinate, for drag" })),
     toY: Type.Optional(Type.Number({ description: "End Y coordinate, for drag" })),
-    deltaX: Type.Optional(Type.Integer({ description: "Horizontal scroll delta (default 0), for scroll" })),
-    deltaY: Type.Optional(Type.Integer({ description: "Vertical scroll delta (default 0), for scroll" })),
+    deltaX: Type.Optional(
+      Type.Integer({
+        description:
+          "Horizontal scroll delta in pixels (default 0; negative scrolls right, positive scrolls left; use ~250..500 px for a normal step), for scroll",
+      }),
+    ),
+    deltaY: Type.Optional(
+      Type.Integer({
+        description:
+          "Vertical scroll delta in pixels (default 0; negative scrolls down to reveal lower content, positive scrolls up; use ~-250 to -500 px for a normal scroll step rather than tiny -5/-10 deltas), for scroll",
+      }),
+    ),
     text: Type.Optional(Type.String({ description: "Unicode text to type into the focused app, for type_text" })),
     paste: Type.Optional(
       Type.Boolean({
@@ -491,7 +502,7 @@ const TOOLS = [
       "Read the verified interactive surface of a window (binding, focused or sole visible window; otherwise specify windowId). A blocking sheet/dialog can replace the requested windowId. Returns a compact AX outline, ephemeral refs (e1..e150) and generation for semantic desktop_act actions. Pass verbose=true only for the full structured tree. Secure password fields are redacted. Requires app approval.",
     promptSnippet: "Inspect a window's compact Accessibility outline and obtain ephemeral AX refs (e1..e150)",
     promptGuidelines: [
-      "Prefer desktop_inspect_ui when you need semantic AX refs (e1..e150); default output is already compact.",
+      "Prefer desktop_inspect_ui when you need a deeper/custom AX tree or after switching windows; mutating desktop_act already returns a refreshed compact AX outline and generation by default, so skip calling desktop_inspect_ui immediately after desktop_act when that outline already has what you need.",
       "Use returned e1..e150 refs with ax_press / ax_set_value; re-inspect if a ref goes stale after UI changes, focus switches, or Esc abort.",
     ],
     parameters: Type.Object({
@@ -577,13 +588,14 @@ const TOOLS = [
     label: "Desktop action",
     exposure: "model-only" as const,
     description:
-      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`, `ax_menu`), pointer actions (`click`, `move_mouse`, `drag`, `scroll`), keyboard input (`type_text`, `hotkey`), and rare mid-batch cancellable `wait` (<= 5000ms). Omit `focusMode` for automatic 3-tier execution (semantic AX -> background window events -> automatic foreground/system fallback when needed under normal session approval). Explicit `focusMode: "background"` strictly forbids window activation and cursor movement. A mutating batch defaults to `screenshotAfter: true`. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
+      'Execute one desktop action (`action`) or an ordered batch of 1..8 actions (`actions`): semantic AX actions (`ax_press`, `ax_set_value`, `ax_menu`), pointer actions (`click`, `move_mouse`, `drag`, `scroll` in pixels), keyboard input (`type_text`, `hotkey`), and rare mid-batch cancellable `wait` (<= 5000ms). Omit `focusMode` for automatic 3-tier execution (semantic AX -> background window events -> automatic foreground/system fallback when needed under normal session approval). Explicit `focusMode: "background"` strictly forbids window activation and cursor movement. A mutating batch defaults to BOTH `screenshotAfter: true` AND `inspectAfter: true`, returning a post-action JPEG screenshot plus a refreshed compact AX `outline` and new `generation` in parallel — skip calling `desktop_inspect_ui` (and skip `read_file` on offloaded screenshots) when the returned `outline` already confirms the result and provides the next ref. When `coordinateSpace` is omitted, pointer coordinates default to `"image"` (pixels in the latest screenshot) if a screenshot is active, falling back to `"screen"` before any capture. Blocked in read-only mode; requires per-session app approval.',
     promptSnippet:
-      "Dispatch 1..8 desktop actions with automatic AX -> background -> system fallback. AX refs require expectedGeneration.",
+      "Dispatch 1..8 desktop actions with automatic AX -> background -> system fallback and parallel post-action screenshot + AX outline refresh. AX refs require expectedGeneration.",
     promptGuidelines: [
       "Omit focusMode for automatic 3-tier routing inside the approved scope; pass focusMode='background' only when asked never to activate windows or move the cursor.",
-      "Prefer ax_press / ax_set_value (with expectedGeneration from the same desktop_inspect_ui call) or ax_menu for native macOS menu bar commands when available.",
-      "Coordinate actions (click, drag, scroll, type_text, hotkey) do NOT need expectedGeneration; batch short predictable sequences (e.g. click -> type_text -> Return, up to 8 actions) and verify the resulting screenshot.",
+      "Prefer ax_press / ax_set_value (with expectedGeneration from the latest AX observation, including the previous desktop_act outline) or ax_menu for native macOS menu bar commands when available.",
+      "Coordinate actions (click, drag, scroll, type_text, hotkey) do NOT need expectedGeneration; scroll deltaX/deltaY are in pixels (negative deltaY scrolls down; use ~-250 to -500 px for a normal step). Batch short predictable sequences (e.g. click -> type_text -> Return, up to 8 actions) and verify from the returned outline/screenshot.",
+      "Mutating desktop_act returns BOTH a post-action screenshot and a refreshed AX outline + generation by default (inspectAfter=true). Do NOT call desktop_inspect_ui right after desktop_act when the outline already has the controls/text you need, and skip read_file on offloaded screenshots unless visual layout/coordinates/images are needed.",
       'When coordinateSpace is omitted, pointer coordinates default to "image" whenever a screenshot is active in the session (or pass "screen" explicitly for global logical points).',
       "If a call returns not_sent_reobserve or resumed_reobserve, re-localize from the fresh observation without replaying old actions; if user_active, pause briefly before retrying.",
       "Respect physical Esc aborts: if a call returns an Esc/abort error, stop immediately and check with the user before taking further desktop actions.",
@@ -622,6 +634,12 @@ const TOOLS = [
         Type.Boolean({
           description:
             "Capture and return a compact post-action JPEG screenshot after the batch succeeds (default true for mutating batches; set false to skip)",
+        }),
+      ),
+      inspectAfter: Type.Optional(
+        Type.Boolean({
+          description:
+            "Refresh and return a compact post-action AX outline and new generation in parallel with the screenshot after the batch succeeds (defaults to true for mutating batches when screenshotAfter is true, false for pure wait batches or when screenshotAfter is false; set true with screenshotAfter=false for AX-only refresh, or false to skip)",
         }),
       ),
       settleMs: Type.Optional(

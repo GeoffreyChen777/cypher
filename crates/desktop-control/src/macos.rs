@@ -2292,6 +2292,14 @@ mod tests {
     }
 
     #[test]
+    fn native_sc_window_cache_invalidation_and_retry_contracts() {
+        unsafe extern "C" {
+            fn cypher_dc_test_sc_window_cache_contracts() -> bool;
+        }
+        assert!(unsafe { cypher_dc_test_sc_window_cache_contracts() });
+    }
+
+    #[test]
     fn native_self_pid_window_restore_guards_bypass_self_ax_off_main_thread() {
         unsafe extern "C" {
             fn cypher_dc_test_self_pid_off_main_guards() -> bool;

@@ -1566,6 +1566,16 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
         ) -> DesktopResult<ActionOutcome> {
             self.inner.perform_action(action, policy, cancel)
         }
+        fn perform_action_targeted(
+            &self,
+            action: &DesktopAction,
+            target: Option<&cypher_desktop_control::DesktopTarget>,
+            policy: &AccessPolicy,
+            cancel: &CancellationToken,
+        ) -> DesktopResult<ActionOutcome> {
+            self.inner
+                .perform_action_targeted(action, target, policy, cancel)
+        }
         fn invalidate_refs(&self) {
             self.inner.invalidate_refs();
         }
@@ -1625,16 +1635,6 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
             policy: &AccessPolicy,
         ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
             self.inner.open_app_with_options(query, activate, policy)
-        }
-        fn perform_action_targeted(
-            &self,
-            action: &cypher_desktop_control::DesktopAction,
-            target: Option<&cypher_desktop_control::DesktopTarget>,
-            policy: &AccessPolicy,
-            cancel: &cypher_desktop_control::CancellationToken,
-        ) -> DesktopResult<cypher_desktop_control::ActionOutcome> {
-            self.inner
-                .perform_action_targeted(action, target, policy, cancel)
         }
         fn release_background_focus(&self) -> DesktopResult<()> {
             self.inner.release_background_focus()
@@ -9962,4 +9962,615 @@ async fn v3_runner_goal_verified_and_transient_recovery_preserves_final_summary(
 
     let _ = parent_tx.send(done_with(DoneStatus::Completed, None));
     core.shutdown().await;
+}
+
+#[tokio::test]
+async fn desktop_act_parallel_post_action_ax_refresh_and_opt_out() {
+    let mock = build_mock_backend();
+    let (_dir, desktop) = isolated_controller(mock.clone());
+
+    // 1. Initial inspect binds Safari and returns gen1.
+    let inspect = desktop
+        .execute_tool(
+            "safe",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!inspect.is_error, "{inspect:?}");
+    let inspect_json: Value = serde_json::from_str(&inspect.text).unwrap();
+    let gen1 = inspect_json["generation"].as_u64().unwrap();
+
+    // 2. Default desktop_act (mutating) runs post-action screenshot + parallel AX refresh,
+    //    returning BOTH screenshot AND refreshed generation/outline + preserving action axMs alongside postAxMs.
+    let act1 = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "expectedGeneration": gen1,
+                "actions": [{ "type": "ax_press", "refId": "e1" }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!act1.is_error, "{act1:?}");
+    assert_eq!(act1.images.len(), 1, "expected post-action screenshot");
+    let body1: Value = serde_json::from_str(&act1.text).unwrap();
+    let gen2 = body1["generation"].as_u64().expect("refreshed generation");
+    assert!(gen2 > gen1, "post-action AX generation must advance");
+    assert!(
+        body1["outline"]
+            .as_str()
+            .is_some_and(|o| o.contains("[e1] AXButton")),
+        "expected refreshed compact AX outline, got {body1}"
+    );
+    assert!(body1["nodeCount"].as_u64().is_some_and(|n| n > 0));
+    assert!(body1["refCount"].as_u64().is_some_and(|n| n > 0));
+    assert_eq!(body1["truncated"], false);
+    assert!(body1["timing"]["axMs"].is_u64(), "action axMs preserved");
+    assert!(
+        body1["timing"]["postAxMs"].is_u64(),
+        "postAxMs recorded separately"
+    );
+    assert!(body1["timing"]["captureMs"].is_u64());
+    assert_eq!(desktop.active_ref_generation("safe"), Some(gen2));
+
+    // Old gen1 must STILL be rejected as stale.
+    let stale = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "expectedGeneration": gen1,
+                "actions": [{ "type": "ax_press", "refId": "e1" }]
+            }),
+            None,
+        )
+        .await
+        .expect_err("stale gen1 must fail");
+    assert!(stale.to_string().contains("stale"), "{stale}");
+
+    // Follow-up ax_press using gen2 directly succeeds WITHOUT calling desktop_inspect_ui!
+    let act2 = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "expectedGeneration": gen2,
+                "actions": [{ "type": "ax_press", "refId": "e1" }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!act2.is_error, "{act2:?}");
+    let body2: Value = serde_json::from_str(&act2.text).unwrap();
+    let gen3 = body2["generation"].as_u64().expect("second refreshed gen");
+    assert!(gen3 > gen2);
+
+    // 3. Explicit inspectAfter=false omits AX fields while keeping screenshot and clearing refs.
+    let act_no_ax = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "inspectAfter": false,
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }],
+                "coordinateSpace": "screen"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!act_no_ax.is_error, "{act_no_ax:?}");
+    assert_eq!(act_no_ax.images.len(), 1);
+    let body_no_ax: Value = serde_json::from_str(&act_no_ax.text).unwrap();
+    assert!(body_no_ax.get("generation").is_none());
+    assert!(body_no_ax.get("outline").is_none());
+    assert!(body_no_ax["timing"].get("postAxMs").is_none());
+    assert_ne!(desktop.active_ref_generation("safe"), Some(gen3));
+    let no_ax_stale = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "expectedGeneration": gen3,
+                "actions": [{ "type": "ax_press", "refId": "e1" }]
+            }),
+            None,
+        )
+        .await
+        .expect_err("refs must stay invalidated after inspectAfter=false");
+    assert!(no_ax_stale.to_string().contains("stale"), "{no_ax_stale}");
+
+    // 4. screenshotAfter=false with omitted inspectAfter skips BOTH screenshot and AX.
+    let act_neither = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "screenshotAfter": false,
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }],
+                "coordinateSpace": "screen"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!act_neither.is_error, "{act_neither:?}");
+    assert!(act_neither.images.is_empty());
+    let body_neither: Value = serde_json::from_str(&act_neither.text).unwrap();
+    assert!(body_neither.get("screenshot").is_none());
+    assert!(body_neither.get("generation").is_none());
+    assert!(body_neither.get("outline").is_none());
+    assert!(body_neither["timing"].get("postAxMs").is_none());
+    let neither_stale = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "expectedGeneration": desktop.active_ref_generation("safe").unwrap(),
+                "actions": [{ "type": "ax_press", "refId": "e1" }]
+            }),
+            None,
+        )
+        .await
+        .expect_err("refs must stay empty after screenshotAfter=false");
+    assert!(
+        neither_stale.to_string().contains("stale") || neither_stale.to_string().contains("unknown"),
+        "{neither_stale}"
+    );
+
+    // 5. screenshotAfter=false with explicit inspectAfter=true refreshes AX without capturing a screenshot.
+    let act_ax_only = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "screenshotAfter": false,
+                "inspectAfter": true,
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }],
+                "coordinateSpace": "screen"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!act_ax_only.is_error, "{act_ax_only:?}");
+    assert!(act_ax_only.images.is_empty());
+    let body_ax_only: Value = serde_json::from_str(&act_ax_only.text).unwrap();
+    assert!(body_ax_only.get("screenshot").is_none());
+    let gen4 = body_ax_only["generation"].as_u64().expect("ax-only gen");
+    assert!(body_ax_only["outline"].as_str().is_some());
+    assert!(body_ax_only["timing"]["postAxMs"].is_u64());
+    assert!(body_ax_only["timing"].get("captureMs").is_none());
+    assert_eq!(desktop.active_ref_generation("safe"), Some(gen4));
+
+    // Follow-up ax_press using gen4 from AX-only refresh succeeds.
+    let after_ax_only = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "expectedGeneration": gen4,
+                "screenshotAfter": false,
+                "actions": [{ "type": "ax_press", "refId": "e1" }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!after_ax_only.is_error, "{after_ax_only:?}");
+
+    // 6. Pure `wait` batch omits AX by default (even if screenshotAfter=true), but runs AX when inspectAfter=true.
+    let wait_shot = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "screenshotAfter": true,
+                "actions": [{ "type": "wait", "ms": 0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!wait_shot.is_error, "{wait_shot:?}");
+    assert_eq!(wait_shot.images.len(), 1);
+    let wait_shot_body: Value = serde_json::from_str(&wait_shot.text).unwrap();
+    assert!(wait_shot_body.get("generation").is_none());
+    assert!(wait_shot_body.get("outline").is_none());
+
+    let wait_ax = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "inspectAfter": true,
+                "actions": [{ "type": "wait", "ms": 0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!wait_ax.is_error, "{wait_ax:?}");
+    assert!(wait_ax.images.is_empty());
+    let wait_ax_body: Value = serde_json::from_str(&wait_ax.text).unwrap();
+    assert!(wait_ax_body["generation"].is_u64());
+    assert!(wait_ax_body["outline"].is_string());
+
+    desktop.shutdown();
+}
+
+#[tokio::test]
+async fn desktop_act_post_action_ax_graceful_fallback_and_identity_policy_rejection() {
+    #[derive(Clone, Copy)]
+    enum InspectMode {
+        Normal,
+        FailError,
+        MismatchedIdentity,
+        BlockedBundle,
+        MutateWindowBounds,
+    }
+
+    struct PostAxTestBackend {
+        inner: Arc<MockDesktopBackend>,
+        mode: Arc<Mutex<InspectMode>>,
+    }
+
+    impl DesktopBackend for PostAxTestBackend {
+        fn tcc_status(&self) -> DesktopResult<TccStatus> {
+            self.inner.tcc_status()
+        }
+        fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+            self.inner.open_system_settings(pane)
+        }
+        fn list_windows(&self, policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>> {
+            self.inner.list_windows(policy)
+        }
+        fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+            self.inner.focus_window(window_id, policy)
+        }
+        fn inspect_ui(
+            &self,
+            window_id: u32,
+            options: &AxInspectOptions,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<(UiTreeSnapshot, UiRefTable)> {
+            let mode = *self.mode.lock().unwrap();
+            match mode {
+                InspectMode::Normal => self.inner.inspect_ui(window_id, options, policy),
+                InspectMode::FailError => Err(DesktopError::Platform {
+                    detail: "simulated AX failure".into(),
+                }),
+                InspectMode::MismatchedIdentity => {
+                    let (mut snap, refs) = self.inner.inspect_ui(window_id, options, policy)?;
+                    snap.window_id = Some(WIN_NOTES);
+                    snap.pid = 7002;
+                    snap.bundle_id = Some("com.apple.Notes".into());
+                    Ok((snap, refs))
+                }
+                InspectMode::BlockedBundle => {
+                    let (mut snap, refs) = self.inner.inspect_ui(window_id, options, policy)?;
+                    snap.bundle_id = Some("com.1password.1password".into());
+                    Ok((snap, refs))
+                }
+                InspectMode::MutateWindowBounds => {
+                    let res = self.inner.inspect_ui(window_id, options, policy)?;
+                    let mut wins = self.inner.list_windows(&AccessPolicy::default())?;
+                    for w in &mut wins {
+                        if w.window_id == window_id {
+                            w.bounds.x += 50.0;
+                        }
+                    }
+                    self.inner.set_windows(wins);
+                    Ok(res)
+                }
+            }
+        }
+        fn capture_screenshot(
+            &self,
+            request: &ScreenshotRequest,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<ScreenshotOutput> {
+            self.inner.capture_screenshot(request, policy)
+        }
+        fn hit_test(&self, x: f64, y: f64, policy: &AccessPolicy) -> DesktopResult<HitTestResult> {
+            self.inner.hit_test(x, y, policy)
+        }
+        fn perform_action(
+            &self,
+            action: &DesktopAction,
+            policy: &AccessPolicy,
+            cancel: &CancellationToken,
+        ) -> DesktopResult<ActionOutcome> {
+            self.inner.perform_action(action, policy, cancel)
+        }
+        fn perform_action_targeted(
+            &self,
+            action: &DesktopAction,
+            target: Option<&cypher_desktop_control::DesktopTarget>,
+            policy: &AccessPolicy,
+            cancel: &CancellationToken,
+        ) -> DesktopResult<ActionOutcome> {
+            self.inner
+                .perform_action_targeted(action, target, policy, cancel)
+        }
+        fn invalidate_refs(&self) {
+            self.inner.invalidate_refs();
+        }
+        fn start_esc_monitor(
+            &self,
+            cancel: CancellationToken,
+            on_escape: Arc<dyn Fn() + Send + Sync>,
+        ) -> DesktopResult<EscMonitorGuard> {
+            self.inner.start_esc_monitor(cancel, on_escape)
+        }
+        fn show_hud(&self, state: &HudState) -> DesktopResult<()> {
+            self.inner.show_hud(state)
+        }
+        fn hide_hud(&self) -> DesktopResult<()> {
+            self.inner.hide_hud()
+        }
+        fn show_overlay_effect(&self, effect: &OverlayEffect) -> DesktopResult<()> {
+            self.inner.show_overlay_effect(effect)
+        }
+        fn hide_overlay(&self) -> DesktopResult<()> {
+            self.inner.hide_overlay()
+        }
+        fn start_capture_stream(&self, policy: &AccessPolicy) -> DesktopResult<()> {
+            self.inner.start_capture_stream(policy)
+        }
+        fn stop_capture_stream(&self) -> DesktopResult<()> {
+            self.inner.stop_capture_stream()
+        }
+        fn latest_frame_signature(
+            &self,
+        ) -> DesktopResult<Option<cypher_desktop_control::FrameSignature>> {
+            self.inner.latest_frame_signature()
+        }
+        fn app_identity_for_pid(
+            &self,
+            pid: u32,
+        ) -> DesktopResult<Option<cypher_desktop_control::ResolvedAppInfo>> {
+            self.inner.app_identity_for_pid(pid)
+        }
+        fn resolve_app(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+        ) -> DesktopResult<cypher_desktop_control::ResolvedAppInfo> {
+            self.inner.resolve_app(query)
+        }
+        fn open_app(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+            self.inner.open_app(query, policy)
+        }
+        fn open_app_with_options(
+            &self,
+            query: &cypher_desktop_control::AppTargetQuery,
+            activate: bool,
+            policy: &AccessPolicy,
+        ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+            self.inner.open_app_with_options(query, activate, policy)
+        }
+    }
+
+    let inner = build_mock_backend();
+    let mode = Arc::new(Mutex::new(InspectMode::Normal));
+    let backend = Arc::new(PostAxTestBackend {
+        inner: inner.clone(),
+        mode: Arc::clone(&mode),
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let desktop = DesktopController::new(
+        dir.path(),
+        DesktopHostConfig::local_desktop()
+            .with_backend(backend)
+            .with_host_pid(HOST_PID),
+    );
+    desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    desktop.set_approval_bridge(Some(Arc::new(|_, qs| {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tx.send(
+            qs.into_iter()
+                .map(|q| UserInputAnswer {
+                    question_id: q.id,
+                    labels: vec![COMPUTER_USE_APPROVE_OPTION.into()],
+                })
+                .collect(),
+        )
+        .unwrap();
+        Ok(rx)
+    })));
+
+    // Initial inspect binds Safari and populates refs (gen1).
+    let init = desktop
+        .execute_tool(
+            "safe",
+            "desktop_inspect_ui",
+            json!({ "windowId": WIN_SAFARI }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!init.is_error);
+    let gen1 = serde_json::from_str::<Value>(&init.text).unwrap()["generation"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(desktop.active_ref_generation("safe"), Some(gen1));
+
+    // 1. inspect_ui error degrades gracefully: screenshot still returned, AX omitted, stale refs cleared.
+    *mode.lock().unwrap() = InspectMode::FailError;
+    let err_fallback = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "coordinateSpace": "screen",
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!err_fallback.is_error, "{err_fallback:?}");
+    assert_eq!(err_fallback.images.len(), 1);
+    let err_body: Value = serde_json::from_str(&err_fallback.text).unwrap();
+    assert!(err_body.get("generation").is_none());
+    assert!(err_body.get("outline").is_none());
+    assert!(err_body["timing"].get("postAxMs").is_none());
+    assert_ne!(desktop.active_ref_generation("safe"), Some(gen1));
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "expectedGeneration": desktop.active_ref_generation("safe").unwrap(),
+                    "actions": [{ "type": "ax_press", "refId": "e1" }]
+                }),
+                None,
+            )
+            .await
+            .is_err(),
+        "stale/empty refs must not resolve after failed post-action AX"
+    );
+
+    // 2. Snapshot identity mismatch (different window/PID/bundle) is rejected; no foreign/stale refs installed.
+    *mode.lock().unwrap() = InspectMode::MismatchedIdentity;
+    let mismatch = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "coordinateSpace": "screen",
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!mismatch.is_error, "{mismatch:?}");
+    assert_eq!(mismatch.images.len(), 1);
+    let mismatch_body: Value = serde_json::from_str(&mismatch.text).unwrap();
+    assert!(mismatch_body.get("generation").is_none());
+    assert!(mismatch_body.get("outline").is_none());
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "expectedGeneration": desktop.active_ref_generation("safe").unwrap(),
+                    "actions": [{ "type": "ax_press", "refId": "e1" }]
+                }),
+                None,
+            )
+            .await
+            .is_err(),
+        "mismatched-identity refs must not be installed"
+    );
+
+    // 3. Snapshot with blocked sensitive bundle is rejected by policy; never attached or installed.
+    *mode.lock().unwrap() = InspectMode::BlockedBundle;
+    let blocked = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "coordinateSpace": "screen",
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!blocked.is_error, "{blocked:?}");
+    assert_eq!(blocked.images.len(), 1);
+    let blocked_body: Value = serde_json::from_str(&blocked.text).unwrap();
+    assert!(blocked_body.get("generation").is_none());
+    assert!(blocked_body.get("outline").is_none());
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "expectedGeneration": desktop.active_ref_generation("safe").unwrap(),
+                    "actions": [{ "type": "ax_press", "refId": "e1" }]
+                }),
+                None,
+            )
+            .await
+            .is_err(),
+        "blocked-bundle refs must not be installed"
+    );
+
+    // 4. Live window bounds changing during post-action inspect discards AX snapshot and leaves refs cleared.
+    *mode.lock().unwrap() = InspectMode::MutateWindowBounds;
+    let moved = desktop
+        .execute_tool(
+            "safe",
+            "desktop_act",
+            json!({
+                "settleMs": 0,
+                "screenshotAfter": false,
+                "inspectAfter": true,
+                "coordinateSpace": "screen",
+                "actions": [{ "type": "click", "x": 200.0, "y": 500.0 }]
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!moved.is_error, "{moved:?}");
+    let moved_body: Value = serde_json::from_str(&moved.text).unwrap();
+    assert!(moved_body.get("generation").is_none());
+    assert!(moved_body.get("outline").is_none());
+    assert!(
+        desktop
+            .execute_tool(
+                "safe",
+                "desktop_act",
+                json!({
+                    "settleMs": 0,
+                    "expectedGeneration": desktop.active_ref_generation("safe").unwrap(),
+                    "actions": [{ "type": "ax_press", "refId": "e1" }]
+                }),
+                None,
+            )
+            .await
+            .is_err(),
+        "moved-window post-action AX refs must not be installed"
+    );
+
+    desktop.shutdown();
 }

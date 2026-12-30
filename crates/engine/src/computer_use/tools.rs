@@ -514,6 +514,7 @@ pub(crate) struct ActArgs {
     pub automatic: bool,
     pub expected_generation: Option<u64>,
     pub screenshot_after: Option<bool>,
+    pub inspect_after: Option<bool>,
     /// Explicit settle cap in ms (`None` = use Smart Settle 1200ms max or 200ms fallback;
     /// `Some(0)` = skip settle immediately; `Some(ms)` = bounded up to 5000ms).
     pub settle_ms: Option<u64>,
@@ -534,6 +535,8 @@ struct RawActArgs {
     expected_generation: Option<u64>,
     #[serde(default, alias = "screenshot_after")]
     screenshot_after: Option<bool>,
+    #[serde(default, alias = "inspect_after")]
+    inspect_after: Option<bool>,
     #[serde(default, alias = "settle_ms")]
     settle_ms: Option<u64>,
     #[serde(default, alias = "max_settle_ms")]
@@ -820,6 +823,7 @@ pub(crate) fn parse_act_args(args: Value) -> Result<ActArgs, DesktopError> {
         automatic: raw.focus_mode.is_none(),
         expected_generation: raw.expected_generation,
         screenshot_after: raw.screenshot_after,
+        inspect_after: raw.inspect_after,
         settle_ms,
     })
 }

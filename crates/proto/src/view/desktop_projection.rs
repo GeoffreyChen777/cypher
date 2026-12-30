@@ -48,7 +48,7 @@ pub fn desktop_safe_input(input: &Value) -> Value {
             out[key] = json!(n);
         }
     }
-    for key in ["observe", "activate", "screenshotAfter"] {
+    for key in ["observe", "activate", "screenshotAfter", "inspectAfter"] {
         if let Some(b) = input[key].as_bool() {
             out[key] = json!(b);
         }
@@ -336,11 +336,12 @@ mod tests {
     #[test]
     fn no_free_text_or_paths_survive_desktop_projection() {
         let data = json!({"goal":"secret","summary":"secret","outline":"secret","error":"secret",
-            "screenshotPath":"/secret","actions":[{"type":"ax_menu","path":["secret"]},{"type":"secret"}],
+            "screenshotPath":"/secret","inspectAfter":true,"actions":[{"type":"ax_menu","path":["secret"]},{"type":"secret"}],
             "window":{"windowId":5,"title":"secret"},"completed":[{"actionKind":"secret"}]});
         for projected in [desktop_safe_input(&data), desktop_safe_output(&data)] {
             assert!(!projected.to_string().contains("secret"));
         }
+        assert_eq!(desktop_safe_input(&data)["inspectAfter"], true);
         assert_eq!(desktop_safe_output(&data)["window"]["windowId"], 5);
         assert!(desktop_safe_progress("Step 2/10 · desktop_act(ax_menu, type_text)").is_some());
         assert!(desktop_safe_progress("Step 2/10 · desktop_act(secret)").is_none());

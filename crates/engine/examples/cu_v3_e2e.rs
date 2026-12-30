@@ -38,7 +38,8 @@ mod runner {
     use async_trait::async_trait;
     use cypher_desktop_control::{
         AccessPolicy, CancellationToken, DesktopAction, DesktopBackend, DesktopError,
-        DesktopTarget, FocusMode, MouseButton, NativeDesktopBackend, Rect, SurfaceKind,
+        DesktopTarget, FocusMode, ImageFormat, MouseButton, NativeDesktopBackend, Rect,
+        ScreenshotRequest, ScreenshotTarget, SurfaceKind, approved_operation,
     };
     use cypher_doc::SessionCommandPayload;
     use cypher_engine::{
@@ -2011,7 +2012,104 @@ mod runner {
             "PASS [Scenario 12]: Background-caller focus_window + Tier 3 system_activate/click succeeded while CuDecoyFrontApp was frontmost, cmd+d delivered, Tier 3 stickiness cleared on app switch, and [ax.disabled] returned clear errors"
         );
 
-        // Final clipboard invariance check across ALL 12 scenarios!
+        // =====================================================================
+        // Scenario 13: Parallel Post-Action AX Refresh (`inspectAfter` default)
+        // =====================================================================
+        let pax_chat = "cu-v3-post-ax";
+        let open_pax = ctrl
+            .execute_tool(
+                pax_chat,
+                "desktop_windows",
+                json!({ "action": "focus", "windowId": init.secondary_window_id, "observe": true }),
+                None,
+            )
+            .await
+            .expect("focus secondary window with observe for Scenario 13");
+        let open_pax_json: Value = serde_json::from_str(&open_pax.text).unwrap();
+        let pax_gen1 = open_pax_json["generation"].as_u64().expect("initial gen");
+        let pax_outline1 = open_pax_json["outline"].as_str().expect("initial outline");
+        let sec_btn_ref = pax_outline1
+            .lines()
+            .find(|l| l.contains("Secondary Confirm"))
+            .and_then(|l| {
+                let s = l.split('[').nth(1)?;
+                Some(s.split(']').next()?.to_string())
+            })
+            .unwrap_or_else(|| {
+                panic!("find Secondary Confirm ref in initial outline:\n{pax_outline1}")
+            });
+        let clicks_before_13 = fixture.read_state().unwrap().secondary_clicks;
+
+        // First ax_press with default inspectAfter=true returns BOTH screenshot AND refreshed outline/gen!
+        let pax_act1 = ctrl
+            .execute_tool(
+                pax_chat,
+                "desktop_act",
+                json!({
+                    "expectedGeneration": pax_gen1,
+                    "settleMs": 0,
+                    "action": { "type": "ax_press", "refId": sec_btn_ref }
+                }),
+                None,
+            )
+            .await
+            .expect("Scenario 13 first ax_press");
+        assert!(!pax_act1.is_error, "{pax_act1:?}");
+        assert_eq!(pax_act1.images.len(), 1, "post-action screenshot expected");
+        let pax_body1: Value = serde_json::from_str(&pax_act1.text).unwrap();
+        let pax_gen2 = pax_body1["generation"]
+            .as_u64()
+            .expect("Scenario 13 refreshed generation");
+        assert!(pax_gen2 > pax_gen1);
+        let pax_outline2 = pax_body1["outline"]
+            .as_str()
+            .expect("Scenario 13 refreshed outline");
+        let sec_btn_ref2 = pax_outline2
+            .lines()
+            .find(|l| l.contains("Secondary Confirm"))
+            .and_then(|l| {
+                let s = l.split('[').nth(1)?;
+                Some(s.split(']').next()?.to_string())
+            })
+            .unwrap_or_else(|| {
+                panic!("find Secondary Confirm ref in post-action outline:\n{pax_outline2}")
+            });
+        let cap1_ms = pax_body1["timing"]["captureMs"].as_u64().unwrap();
+        let post_ax1_ms = pax_body1["timing"]["postAxMs"].as_u64().unwrap();
+        let tot1_ms = pax_body1["timing"]["totalMs"].as_u64().unwrap();
+        assert!(pax_body1["timing"]["axMs"].is_u64());
+
+        // Follow-up ax_press using pax_gen2 directly succeeds WITHOUT calling desktop_inspect_ui!
+        let pax_act2 = ctrl
+            .execute_tool(
+                pax_chat,
+                "desktop_act",
+                json!({
+                    "expectedGeneration": pax_gen2,
+                    "settleMs": 0,
+                    "action": { "type": "ax_press", "refId": sec_btn_ref2 }
+                }),
+                None,
+            )
+            .await
+            .expect("Scenario 13 follow-up ax_press using post-action generation");
+        assert!(!pax_act2.is_error, "{pax_act2:?}");
+        let pax_body2: Value = serde_json::from_str(&pax_act2.text).unwrap();
+        let cap2_ms = pax_body2["timing"]["captureMs"].as_u64().unwrap();
+        let post_ax2_ms = pax_body2["timing"]["postAxMs"].as_u64().unwrap();
+        let tot2_ms = pax_body2["timing"]["totalMs"].as_u64().unwrap();
+        let st_13 = fixture
+            .wait_until("Scenario 13 two ax_press clicks", |s| {
+                s.secondary_clicks >= clicks_before_13 + 2
+            })
+            .await;
+        assert_eq!(st_13.secondary_clicks, clicks_before_13 + 2);
+        ctrl.stop_desktop_control(Some(pax_chat));
+        println!(
+            "PASS [Scenario 13]: Parallel post-action AX refresh succeeded (act1: captureMs={cap1_ms}ms postAxMs={post_ax1_ms}ms totalMs={tot1_ms}ms; act2: captureMs={cap2_ms}ms postAxMs={post_ax2_ms}ms totalMs={tot2_ms}ms; chained ax_press without desktop_inspect_ui)"
+        );
+
+        // Final clipboard invariance check across ALL 13 scenarios!
         let final_st = fixture.read_state().unwrap();
         assert_eq!(
             final_st.pasteboard_change_count, clipboard_start,
@@ -2034,7 +2132,7 @@ mod runner {
         let f_pid = fixture.pid;
         drop(fixture);
         wait_pid_dead(f_pid, "CuV3Fixture").await;
-        println!("=== PILLAR 2 ALL 12 SCENARIOS PASSED ===");
+        println!("=== PILLAR 2 ALL 13 SCENARIOS PASSED ===");
     }
 
     // =========================================================================
@@ -2410,17 +2508,49 @@ mod runner {
         let mut tool_errors = 0usize;
         let mut hook_denials = 0usize;
         let mut sub_steps = 0usize;
+        let mut sub_inspect_calls = 0usize;
+        let mut sub_act_calls = 0usize;
+        let mut sub_screenshot_calls = 0usize;
+        let mut sub_windows_calls = 0usize;
+        let mut sub_read_file_calls = 0usize;
+        let mut sub_llm_turns = 0usize;
+        let mut capture_ms_samples: Vec<u64> = Vec::new();
+        let mut post_ax_ms_samples: Vec<u64> = Vec::new();
+        let mut native_total_ms_samples: Vec<u64> = Vec::new();
         for rec in &all_events {
             match &rec.event {
+                AgentEvent::AssistantMessageCompleted { .. } if rec.is_subrunner => {
+                    sub_llm_turns += 1;
+                }
                 AgentEvent::ToolCall { id, call } => {
                     if is_bash_or_osascript(call) {
                         bash_calls += 1;
                     }
-                    if rec.is_subrunner
-                        && let Some(name) = desktop_tool_name(call)
-                    {
-                        sub_steps += 1;
-                        println!("  [sub step #{sub_steps}] id={id} tool={name} call={call:?}");
+                    if rec.is_subrunner {
+                        match call {
+                            ToolCall::ReadFile { path } => {
+                                sub_read_file_calls += 1;
+                                println!("  [sub read_file #{sub_read_file_calls}] id={id} path={path}");
+                            }
+                            ToolCall::Unknown { name, .. }
+                                if name == "read_file" || name == "view_file" =>
+                            {
+                                sub_read_file_calls += 1;
+                                println!("  [sub {name} #{sub_read_file_calls}] id={id}");
+                            }
+                            _ => {}
+                        }
+                        if let Some(name) = desktop_tool_name(call) {
+                            sub_steps += 1;
+                            match name {
+                                "desktop_inspect_ui" => sub_inspect_calls += 1,
+                                "desktop_act" => sub_act_calls += 1,
+                                "desktop_screenshot" => sub_screenshot_calls += 1,
+                                "desktop_windows" => sub_windows_calls += 1,
+                                _ => {}
+                            }
+                            println!("  [sub step #{sub_steps}] id={id} tool={name} call={call:?}");
+                        }
                     }
                 }
                 AgentEvent::ToolResult {
@@ -2441,6 +2571,40 @@ mod runner {
                         tool_errors += 1;
                         println!("  [ERROR] sub={} id={id} out={output:?}", rec.is_subrunner);
                     }
+                    if rec.is_subrunner
+                        && let Some(raw) = output.as_deref()
+                    {
+                        let timing_obj = serde_json::from_str::<Value>(raw)
+                            .ok()
+                            .and_then(|v| v.get("timing").cloned())
+                            .or_else(|| {
+                                let idx = raw.find("\"timing\":{")?;
+                                let rest = &raw[idx + "\"timing\":".len()..];
+                                let end = rest.find('}')?;
+                                serde_json::from_str::<Value>(&rest[..=end]).ok()
+                            });
+                        if let Some(t) = timing_obj {
+                            if let Some(ms) = t["captureMs"].as_u64() {
+                                capture_ms_samples.push(ms);
+                            }
+                            if let Some(ms) = t["postAxMs"].as_u64() {
+                                post_ax_ms_samples.push(ms);
+                            }
+                            if let Some(ms) = t["totalMs"].as_u64() {
+                                native_total_ms_samples.push(ms);
+                            }
+                            println!(
+                                "  [sub timing] id={id} actMs={:?} axMs={:?} postAxMs={:?} settleMs={:?} captureMs={:?} totalMs={:?} hasOutline={}",
+                                t["actMs"].as_u64(),
+                                t["axMs"].as_u64(),
+                                t["postAxMs"].as_u64(),
+                                t["settleMs"].as_u64(),
+                                t["captureMs"].as_u64(),
+                                t["totalMs"].as_u64(),
+                                raw.contains("\"outline\"")
+                            );
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -2450,8 +2614,28 @@ mod runner {
         println!("\n=== PILLAR 3 RESULTS ===");
         println!("harness={harness_id:?} model={model} wall_ms={wall_ms}ms");
         println!("done_status={done_status:?} done_error={done_error:?}");
-        println!("approval_prompts={} sub_steps={} tool_errors={} hook_denials={} bash_calls={} progress_count={}",
-            approval_prompts.load(Ordering::SeqCst), sub_steps, tool_errors, hook_denials, bash_calls, progress_updates.len());
+        println!(
+            "approval_prompts={} sub_llm_turns={} sub_steps={} (windows={} inspect={} act={} shot={}) read_file={} tool_errors={} hook_denials={} bash_calls={} progress_count={}",
+            approval_prompts.load(Ordering::SeqCst),
+            sub_llm_turns,
+            sub_steps,
+            sub_windows_calls,
+            sub_inspect_calls,
+            sub_act_calls,
+            sub_screenshot_calls,
+            sub_read_file_calls,
+            tool_errors,
+            hook_denials,
+            bash_calls,
+            progress_updates.len()
+        );
+        println!(
+            "native_timings: captureMs={:?} postAxMs={:?} totalMs={:?} sum_totalMs={}",
+            capture_ms_samples,
+            post_ax_ms_samples,
+            native_total_ms_samples,
+            native_total_ms_samples.iter().sum::<u64>()
+        );
         println!(
             "fixture_receipt: ordinarySheetOpen={} ordinarySheetApplied={} webSubmitCount={} textareaValue={:?} clipboard_before={} clipboard_after={} canvasFrames={}",
             final_st.ordinary_sheet_open,
@@ -2508,6 +2692,114 @@ mod runner {
         println!("=== PILLAR 3 PASSED ===");
     }
 
+    async fn run_bench_capture(bundles: &Bundles) {
+        println!("\n============================================================");
+        println!("BENCHMARK: 20 Consecutive Single-Window Captures + JPEG Size/Encode");
+        println!("============================================================");
+        let backend = Arc::new(NativeDesktopBackend::new());
+        let tcc = backend.tcc_status().expect("query TCC");
+        assert!(tcc.all_granted(), "TCC grants required");
+
+        let fixture = FixtureGuard::spawn(bundles, false, true, None);
+        let init = fixture
+            .wait_until("CuV3Fixture ready for capture bench", |st| {
+                st.window_id != 0
+                    && st.web_submit_bounds.is_some()
+                    && st.web_textarea_bounds.is_some()
+            })
+            .await;
+        let clipboard_before = init.pasteboard_change_count;
+        let policy = AccessPolicy::default();
+        let cancel = CancellationToken::new();
+        let mut win = backend
+            .resolve_window(init.window_id, &policy)
+            .expect("resolve fixture window");
+        win.surface = backend
+            .resolve_surface(&win, &policy, &cancel)
+            .expect("resolve fixture surface");
+
+        let summarize = |label: &str, samples: &[f64], bytes: &[usize]| {
+            let mut sorted = samples.to_vec();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let n = sorted.len();
+            let min = sorted[0];
+            let p50 = sorted[n / 2];
+            let p95 = sorted[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
+            let max = sorted[n - 1];
+            let avg = samples.iter().sum::<f64>() / n as f64;
+            let avg_kb = (bytes.iter().sum::<usize>() as f64 / n as f64) / 1024.0;
+            println!(
+                "[{label}] n={n} min={min:.1}ms p50={p50:.1}ms avg={avg:.1}ms p95={p95:.1}ms max={max:.1}ms avg_size={avg_kb:.1}KB"
+            );
+            let ms_list: Vec<String> = samples.iter().map(|v| format!("{v:.1}")).collect();
+            println!("  samples_ms=[{}]", ms_list.join(", "));
+        };
+
+        let run_series = |label: &str, max_dim: u32, quality: f32, count: usize, save_path: Option<&str>| {
+            let mut times = Vec::with_capacity(count);
+            let mut sizes = Vec::with_capacity(count);
+            let mut last_dims = (0u32, 0u32);
+            for i in 0..count {
+                let req = ScreenshotRequest {
+                    target: ScreenshotTarget::Window {
+                        window_id: win.window_id,
+                    },
+                    region: None,
+                    max_dimension: max_dim,
+                    format: ImageFormat::Jpeg { quality },
+                    include_cursor: false,
+                    include_child_windows: true,
+                };
+                let t0 = Instant::now();
+                let out = approved_operation(&cancel, Some(&win), None, || {
+                    backend.capture_screenshot(&req, &policy)
+                })
+                .expect("capture fixture window");
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                times.push(ms);
+                sizes.push(out.bytes.len());
+                last_dims = (out.coordinate_space.image_width, out.coordinate_space.image_height);
+                if i == 0
+                    && let Some(path) = save_path
+                {
+                    fs::write(path, &out.bytes).expect("write benchmark sample JPEG");
+                }
+            }
+            println!(
+                "[{label}] output_dims={}x{} saved={:?}",
+                last_dims.0, last_dims.1, save_path
+            );
+            summarize(label, &times, &sizes);
+            if times.len() > 1 {
+                summarize(&format!("{label} (warm #2..#{count})"), &times[1..], &sizes[1..]);
+            }
+        };
+
+        // 20 consecutive captures at current default: 1280px @ q=0.75
+        run_series(
+            "1280px@q=0.75",
+            1280,
+            0.75,
+            20,
+            Some("/tmp/cu-v3-bench-1280-q75.jpg"),
+        );
+        // 20 consecutive captures at candidate: 1024px @ q=0.68
+        run_series(
+            "1024px@q=0.68",
+            1024,
+            0.68,
+            20,
+            Some("/tmp/cu-v3-bench-1024-q68.jpg"),
+        );
+
+        let final_st = fixture.read_state().expect("read final bench state");
+        assert_eq!(final_st.pasteboard_change_count, clipboard_before);
+        let f_pid = fixture.pid;
+        drop(fixture);
+        wait_pid_dead(f_pid, "Bench CuV3Fixture").await;
+        println!("=== CAPTURE BENCHMARK COMPLETE ===");
+    }
+
     pub fn main() {
         assert_eq!(
             std::env::var("CYPHER_CU_ISOLATED_DESKTOP").as_deref(),
@@ -2517,12 +2809,14 @@ mod runner {
         let args: Vec<String> = std::env::args().collect();
         let mut do_p2 = false;
         let mut do_p3 = false;
+        let mut do_bench = false;
         let mut harness = "agy".to_string();
         let mut i = 1;
         while i < args.len() {
             match args[i].as_str() {
                 "--pillar2" => do_p2 = true,
                 "--pillar3" => do_p3 = true,
+                "--bench-capture" => do_bench = true,
                 "--all" => {
                     do_p2 = true;
                     do_p3 = true;
@@ -2535,7 +2829,7 @@ mod runner {
             }
             i += 1;
         }
-        assert!(do_p2 || do_p3, "Pass --pillar2, --pillar3, or --all");
+        assert!(do_p2 || do_p3 || do_bench, "Pass --pillar2, --pillar3, --bench-capture, or --all");
 
         assert!(unsafe { NSApplicationLoad() }, "NSApplicationLoad failed");
         let worker = std::thread::spawn(move || {
@@ -2546,6 +2840,9 @@ mod runner {
                 .unwrap()
                 .block_on(async {
                     let bundles = Bundles::build();
+                    if do_bench {
+                        run_bench_capture(&bundles).await;
+                    }
                     if do_p2 {
                         run_pillar2(&bundles).await;
                     }

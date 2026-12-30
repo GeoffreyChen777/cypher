@@ -125,6 +125,10 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   assert.match(DESKTOP_CONTROL_PROMPT, /observe/);
   assert.match(DESKTOP_CONTROL_PROMPT, /ax_menu/);
   assert.match(DESKTOP_CONTROL_PROMPT, /screenshotAfter/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /inspectAfter/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /read_file/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /pixels/);
+  assert.match(DESKTOP_CONTROL_PROMPT, /-250/);
   assert.match(DESKTOP_CONTROL_PROMPT, /maxSettleMs/);
   assert.match(DESKTOP_CONTROL_PROMPT, /expectedGeneration.*NOT needed for coordinate/);
   assert.match(DESKTOP_CONTROL_PROMPT, /coordinateSpace.*"image"/);
@@ -180,6 +184,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
     "coordinateSpace",
     "expectedGeneration",
     "focusMode",
+    "inspectAfter",
     "maxSettleMs",
     "screenshotAfter",
     "settleMs",
@@ -187,6 +192,7 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   ]);
   assert.equal(byName.desktop_act.properties.settleMs.maximum, 5000);
   assert.match(byName.desktop_act.properties.expectedGeneration.description, /Required ONLY for AX ref actions/);
+  assert.match(byName.desktop_act.properties.inspectAfter.description, /AX outline/);
   assert.equal(byName.desktop_act.properties.maxSettleMs.maximum, 5000);
 
   // Flat DesktopActionSchema keeps a single object schema with all 10 action types and passthrough aliases.
@@ -228,6 +234,9 @@ test("DESKTOP_TOOL_DESCRIPTORS exports all 4 model-only tools with M2a-matching 
   ]) {
     assert.ok(field in actionItem.properties, `flat DesktopActionSchema missing field ${field}`);
   }
+  assert.match(actionItem.properties.deltaX.description, /pixels/);
+  assert.match(actionItem.properties.deltaY.description, /pixels/);
+  assert.match(actionItem.properties.deltaY.description, /-250/);
 });
 
 test("forwards DesktopTool RPC and preserves BOTH text and image content blocks plus AbortSignal", async () => {

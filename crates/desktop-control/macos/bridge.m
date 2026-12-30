@@ -381,6 +381,145 @@ void cypher_dc_ax_clear_refs(void) {
     os_unfair_lock_unlock(&g_ax_lock);
 }
 
+// Short-TTL (2.5s) single-window SCWindow cache so consecutive single-window
+// captures skip full-system SCShareableContent enumeration. Never used for
+// full-display captures.
+static const uint64_t kScWindowCacheTtlNs = 2500000000ULL;
+
+typedef struct {
+    uint32_t window_id;
+    uint32_t pid;
+    CGRect frame;
+    BOOL is_on_screen;
+    uint64_t captured_at_ns;
+} CypherScWindowCacheMeta;
+
+static os_unfair_lock g_sc_win_cache_lock = OS_UNFAIR_LOCK_INIT;
+static CypherScWindowCacheMeta g_sc_win_cache_meta = {0};
+static id g_sc_win_cache_window = nil; // SCWindow * under @available(macOS 14.0, *)
+static NSString *g_sc_win_cache_bundle = nil;
+
+static void sc_window_cache_clear(void) {
+    id oldWindow = nil;
+    NSString *oldBundle = nil;
+    os_unfair_lock_lock(&g_sc_win_cache_lock);
+    oldWindow = g_sc_win_cache_window;
+    oldBundle = g_sc_win_cache_bundle;
+    g_sc_win_cache_window = nil;
+    g_sc_win_cache_bundle = nil;
+    memset(&g_sc_win_cache_meta, 0, sizeof(g_sc_win_cache_meta));
+    os_unfair_lock_unlock(&g_sc_win_cache_lock);
+    (void)oldWindow;
+    (void)oldBundle;
+}
+
+static BOOL sc_window_cache_meta_matches(
+    const CypherScWindowCacheMeta *meta,
+    NSString *cachedBundle,
+    uint32_t window_id,
+    uint32_t pid,
+    NSString *expectedBundle,
+    CGRect expectedFrame,
+    BOOL liveOnScreen,
+    uint64_t now_ns
+) {
+    if (!meta || meta->window_id == 0 || meta->window_id != window_id) {
+        return NO;
+    }
+    if (meta->pid == 0 || meta->pid != pid) {
+        return NO;
+    }
+    if (cachedBundle.length == 0 || expectedBundle.length == 0 ||
+        [cachedBundle caseInsensitiveCompare:expectedBundle] != NSOrderedSame) {
+        return NO;
+    }
+    if (!meta->is_on_screen || !liveOnScreen) {
+        return NO;
+    }
+    if (now_ns < meta->captured_at_ns || (now_ns - meta->captured_at_ns) > kScWindowCacheTtlNs) {
+        return NO;
+    }
+    if (fabs(meta->frame.origin.x - expectedFrame.origin.x) >= 1.0 ||
+        fabs(meta->frame.origin.y - expectedFrame.origin.y) >= 1.0 ||
+        fabs(meta->frame.size.width - expectedFrame.size.width) >= 1.0 ||
+        fabs(meta->frame.size.height - expectedFrame.size.height) >= 1.0) {
+        return NO;
+    }
+    return YES;
+}
+
+static void sc_window_cache_store(
+    id windowObj,
+    uint32_t window_id,
+    uint32_t pid,
+    NSString *bundleId,
+    CGRect frame,
+    BOOL isOnScreen,
+    uint64_t now_ns
+) {
+    if (!windowObj || window_id == 0 || pid == 0 || bundleId.length == 0 || !isOnScreen) {
+        sc_window_cache_clear();
+        return;
+    }
+    id oldWindow = nil;
+    NSString *oldBundle = nil;
+    NSString *bundleCopy = [bundleId copy];
+    os_unfair_lock_lock(&g_sc_win_cache_lock);
+    oldWindow = g_sc_win_cache_window;
+    oldBundle = g_sc_win_cache_bundle;
+    g_sc_win_cache_window = windowObj;
+    g_sc_win_cache_bundle = bundleCopy;
+    g_sc_win_cache_meta.window_id = window_id;
+    g_sc_win_cache_meta.pid = pid;
+    g_sc_win_cache_meta.frame = frame;
+    g_sc_win_cache_meta.is_on_screen = isOnScreen;
+    g_sc_win_cache_meta.captured_at_ns = now_ns;
+    os_unfair_lock_unlock(&g_sc_win_cache_lock);
+    (void)oldWindow;
+    (void)oldBundle;
+}
+
+static id sc_window_cache_lookup(
+    uint32_t window_id,
+    uint32_t pid,
+    NSString *expectedBundle,
+    CGRect expectedFrame,
+    BOOL liveOnScreen,
+    uint64_t now_ns
+) {
+    id hit = nil;
+    id evictedWindow = nil;
+    NSString *evictedBundle = nil;
+    os_unfair_lock_lock(&g_sc_win_cache_lock);
+    if (g_sc_win_cache_window != nil) {
+        if (sc_window_cache_meta_matches(
+                &g_sc_win_cache_meta,
+                g_sc_win_cache_bundle,
+                window_id,
+                pid,
+                expectedBundle,
+                expectedFrame,
+                liveOnScreen,
+                now_ns)) {
+            hit = g_sc_win_cache_window;
+        } else {
+            evictedWindow = g_sc_win_cache_window;
+            evictedBundle = g_sc_win_cache_bundle;
+            g_sc_win_cache_window = nil;
+            g_sc_win_cache_bundle = nil;
+            memset(&g_sc_win_cache_meta, 0, sizeof(g_sc_win_cache_meta));
+        }
+    }
+    os_unfair_lock_unlock(&g_sc_win_cache_lock);
+    (void)evictedWindow;
+    (void)evictedBundle;
+    return hit;
+}
+
+static BOOL sc_window_cache_should_retry(BOOL used_cached, int attempt, BOOL is_cancelled) {
+    return used_cached && attempt == 0 && !is_cancelled;
+}
+
 static id ax_store_lookup(uint64_t generation, uint64_t native_token, BOOL *stale_out) {
     os_unfair_lock_lock(&g_ax_lock);
     id found = nil;
@@ -3764,6 +3903,7 @@ CypherDcStatus cypher_dc_stream_start(
 
 void cypher_dc_stream_stop(void) {
     @autoreleasepool {
+        sc_window_cache_clear();
         CVPixelBufferRef previous = NULL;
         os_unfair_lock_lock(&g_stream_lock);
         g_stream_generation += 1;
@@ -4371,6 +4511,101 @@ bool cypher_dc_test_offline_contracts(void) {
     }
 }
 
+// Offline unit-test hook to verify SCWindow short-TTL cache contracts
+// (bounds/TTL/pid/bundle/onScreen invalidation, session clear, and single retry on capture error).
+bool cypher_dc_test_sc_window_cache_contracts(void) {
+    @autoreleasepool {
+        sc_window_cache_clear();
+        NSObject *dummy = [[NSObject alloc] init];
+        CGRect frame = CGRectMake(100.0, 200.0, 800.0, 600.0);
+        uint64_t t0 = 10000000000ULL;
+
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+
+        // 1. Exact hit within TTL (case-insensitive bundle, sub-pixel frame jitter < 1.0).
+        id hit = sc_window_cache_lookup(
+            42, 777, @"COM.APPLE.SAFARI", CGRectMake(100.4, 199.6, 800.2, 599.7), YES, t0 + 2400000000ULL);
+        if (hit != dummy) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 2. Bounds change >= 1.0 invalidates and evicts the cache.
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari",
+                CGRectMake(101.0, 200.0, 800.0, 600.0), YES, t0 + 100000000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+        // Evicted entry stays empty even for the original frame.
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + 100000000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 3. TTL expiry (> 2.5s) invalidates and evicts.
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + kScWindowCacheTtlNs + 1ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 4. Non-monotonic timestamp invalidates.
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 - 1ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 5. PID / bundle / windowId / off-screen mismatch invalidates.
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        if (sc_window_cache_lookup(42, 778, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Notes", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        if (sc_window_cache_lookup(43, 777, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, NO, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 6. Storing off-screen window clears cache instead of caching.
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, NO, t0);
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 7. Stream stop / session cleanup clears cached SCWindow reference.
+        sc_window_cache_store(dummy, 42, 777, @"com.apple.Safari", frame, YES, t0);
+        cypher_dc_stream_stop();
+        if (sc_window_cache_lookup(42, 777, @"com.apple.Safari", frame, YES, t0 + 1000ULL) != nil) {
+            sc_window_cache_clear();
+            return false;
+        }
+
+        // 8. Capture error retry runs ONCE on a cached SCWindow, never twice, never when cancelled or uncached.
+        if (!sc_window_cache_should_retry(YES, 0, NO) ||
+            sc_window_cache_should_retry(YES, 1, NO) ||
+            sc_window_cache_should_retry(YES, 0, YES) ||
+            sc_window_cache_should_retry(NO, 0, NO)) {
+            return false;
+        }
+
+        sc_window_cache_clear();
+        return true;
+    }
+}
+
 // Offline unit-test hook to verify Obj-C decision classification & summary extraction directly from Rust.
 CypherDcStatus cypher_dc_test_classify_decision(
     const char *const *texts,
@@ -4464,340 +4699,431 @@ CypherDcStatus cypher_dc_capture_screenshot(
                 }
             }
 
-            __block SCShareableContent *content = nil;
-            __block NSError *contentErr = nil;
-            dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
-            // For single-window captures, include off-screen / minimized windows so we can
-            // inspect `isOnScreen` and cleanly fall back to SLSHWCaptureWindowListInRect.
-            [SCShareableContent getShareableContentExcludingDesktopWindows:NO
-                                                       onScreenWindowsOnly:is_window ? NO : YES
-                                                         completionHandler:^(SCShareableContent *sc, NSError *err) {
-                content = sc;
-                contentErr = err;
-                dispatch_semaphore_signal(contentSem);
-            }];
-            BOOL contentReady = NO;
-            for (int i = 0; i < 300 && !cancelled(); ++i) {
-                if (!dispatch_semaphore_wait(contentSem,dispatch_time(DISPATCH_TIME_NOW,50 * NSEC_PER_MSEC))) {
-                    contentReady = YES;
-                    break;
-                }
-            }
-            if (cancelled()) return CYPHER_DC_ERR_ABORTED;
-            if (!contentReady) {
-                set_error(err_out, @"timed out querying ScreenCaptureKit shareable content");
-                return CYPHER_DC_ERR_SYSTEM;
-            }
-            if (!content || contentErr || cancelled()) {
-                set_error(err_out, @"failed to fetch shareable content");
-                return CYPHER_DC_ERR_SYSTEM;
-            }
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                SCContentFilter *filter = nil;
+                CGRect targetBounds = CGRectZero;
+                CGDirectDisplayID displayId = CGMainDisplayID();
+                uint32_t capturedWindowId = 0;
+                size_t excludedCount = 0;
+                BOOL useOffscreenSlsFallback = NO;
+                BOOL usedCachedWindow = NO;
 
-            NSMutableArray<SCWindow *> *excludedWindows = [NSMutableArray array];
-            for (SCWindow *win in content.windows) {
-                SCRunningApplication *owner = win.owningApplication;
-                if (!owner || !owner.bundleIdentifier.length) {
-                    [excludedWindows addObject:win];
-                    continue;
-                }
-                if ((uint32_t)owner.processID == exclude_pid ||
-                    is_bundle_blocked(owner.bundleIdentifier, blocked)) {
-                    [excludedWindows addObject:win];
-                }
-            }
-
-            SCContentFilter *filter = nil;
-            CGRect targetBounds = CGRectZero;
-            CGDirectDisplayID displayId = CGMainDisplayID();
-            uint32_t capturedWindowId = 0;
-            size_t excludedCount = 0;
-            BOOL useOffscreenSlsFallback = NO;
-
-            if (is_window) {
-                SCWindow *targetWin = nil;
-                for (SCWindow *win in content.windows) {
-                    if (win.windowID == target_id) {
-                        targetWin = win;
-                        break;
-                    }
-                }
-                if (targetWin) {
-                    SCRunningApplication *owner = targetWin.owningApplication;
-                    if (!owner || (uint32_t)owner.processID != op.target.pid ||
-                        !approved_bundle(owner.bundleIdentifier) || !window_matches(owner.processID, target_id, NO))
-                        return CYPHER_DC_ERR_NOT_FOUND;
-                    if ((uint32_t)owner.processID == exclude_pid) {
-                        set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)owner.processID]);
-                        return CYPHER_DC_ERR_SELF_BLOCKED;
-                    }
-                    if (owner && is_bundle_blocked(owner.bundleIdentifier, blocked)) {
-                        set_error(err_out, owner.bundleIdentifier ?: @"");
-                        return CYPHER_DC_ERR_APP_BLOCKED;
-                    }
-                    targetBounds = targetWin.frame;
-                    if (fabs(targetBounds.origin.x-op.target.origin_x) >= 1 ||
-                        fabs(targetBounds.origin.y-op.target.origin_y) >= 1 ||
-                        fabs(targetBounds.size.width-op.target.width) >= 1 ||
-                        fabs(targetBounds.size.height-op.target.height) >= 1)
-                        return CYPHER_DC_ERR_NOT_FOUND;
-                    displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
-                    capturedWindowId = target_id;
-                    excludedCount = 0;
-                    if (targetWin.isOnScreen) {
-                        filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
+                // Single-window short-TTL SCWindow cache (never used for full-display captures).
+                // On a cache hit, all live identity, bounds, policy, blocklist, and cancellation
+                // checks still run before capture; on capture failure we invalidate and retry ONCE.
+                if (is_window && attempt == 0) {
+                    NSDictionary *liveInfo = window_info((CGWindowID)target_id);
+                    if (liveInfo) {
+                        uint32_t livePid = (uint32_t)[liveInfo[@"pid"] unsignedIntValue];
+                        NSString *liveBundle = liveInfo[@"bundleId"];
+                        BOOL liveOnScreen = [liveInfo[@"isOnScreen"] boolValue];
+                        NSDictionary *lb = liveInfo[@"bounds"];
+                        CGRect liveFrame = CGRectMake(
+                            [lb[@"x"] doubleValue],
+                            [lb[@"y"] doubleValue],
+                            [lb[@"width"] doubleValue],
+                            [lb[@"height"] doubleValue]
+                        );
+                        if (livePid == op.target.pid && approved_bundle(liveBundle) && liveOnScreen &&
+                            fabs(liveFrame.origin.x - op.target.origin_x) < 1.0 &&
+                            fabs(liveFrame.origin.y - op.target.origin_y) < 1.0 &&
+                            fabs(liveFrame.size.width - op.target.width) < 1.0 &&
+                            fabs(liveFrame.size.height - op.target.height) < 1.0) {
+                            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                            SCWindow *cachedWin = (SCWindow *)sc_window_cache_lookup(
+                                target_id,
+                                op.target.pid,
+                                liveBundle,
+                                liveFrame,
+                                liveOnScreen,
+                                nowNs
+                            );
+                            if (cachedWin) {
+                                SCRunningApplication *owner = cachedWin.owningApplication;
+                                CGRect cachedFrame = cachedWin.frame;
+                                if (!owner) {
+                                    sc_window_cache_clear();
+                                } else if ((uint32_t)owner.processID == exclude_pid) {
+                                    sc_window_cache_clear();
+                                    set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)owner.processID]);
+                                    return CYPHER_DC_ERR_SELF_BLOCKED;
+                                } else if (is_bundle_blocked(owner.bundleIdentifier, blocked)) {
+                                    sc_window_cache_clear();
+                                    set_error(err_out, owner.bundleIdentifier ?: @"");
+                                    return CYPHER_DC_ERR_APP_BLOCKED;
+                                } else if ((uint32_t)owner.processID == op.target.pid &&
+                                           approved_bundle(owner.bundleIdentifier) &&
+                                           cachedWin.isOnScreen &&
+                                           window_matches(owner.processID, target_id, NO) &&
+                                           fabs(cachedFrame.origin.x - op.target.origin_x) < 1.0 &&
+                                           fabs(cachedFrame.origin.y - op.target.origin_y) < 1.0 &&
+                                           fabs(cachedFrame.size.width - op.target.width) < 1.0 &&
+                                           fabs(cachedFrame.size.height - op.target.height) < 1.0) {
+                                    usedCachedWindow = YES;
+                                    targetBounds = cachedFrame;
+                                    displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
+                                    capturedWindowId = target_id;
+                                    excludedCount = 0;
+                                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:cachedWin];
+                                } else {
+                                    sc_window_cache_clear();
+                                }
+                            }
+                        } else {
+                            sc_window_cache_clear();
+                        }
                     } else {
-                        useOffscreenSlsFallback = YES;
+                        sc_window_cache_clear();
                     }
-                } else {
-                    // Window not in SCShareableContent: check CGWindowListOptionAll for minimized/
-                    // off-screen windows while strictly enforcing exclude_pid and blocked_bundle_ids.
-                    CFArrayRef allList = CGWindowListCopyWindowInfo(
-                        kCGWindowListOptionIncludingWindow,
-                        (CGWindowID)target_id
-                    );
-                    NSDictionary *cgFound = nil;
-                    if (allList) {
-                        NSArray *arr = (__bridge_transfer NSArray *)allList;
-                        if (arr.count > 0 && [arr[0] isKindOfClass:[NSDictionary class]]) {
-                            cgFound = arr[0];
+                }
+
+                if (!usedCachedWindow) {
+                    __block SCShareableContent *content = nil;
+                    __block NSError *contentErr = nil;
+                    dispatch_semaphore_t contentSem = dispatch_semaphore_create(0);
+                    // For single-window captures, include off-screen / minimized windows so we can
+                    // inspect `isOnScreen` and cleanly fall back to SLSHWCaptureWindowListInRect.
+                    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                               onScreenWindowsOnly:is_window ? NO : YES
+                                                                 completionHandler:^(SCShareableContent *sc, NSError *err) {
+                        content = sc;
+                        contentErr = err;
+                        dispatch_semaphore_signal(contentSem);
+                    }];
+                    BOOL contentReady = NO;
+                    for (int i = 0; i < 300 && !cancelled(); ++i) {
+                        if (!dispatch_semaphore_wait(contentSem,dispatch_time(DISPATCH_TIME_NOW,50 * NSEC_PER_MSEC))) {
+                            contentReady = YES;
+                            break;
                         }
                     }
-                    if (!cgFound) {
-                        set_error(err_out, [NSString stringWithFormat:@"window %u not found in ScreenCaptureKit", target_id]);
-                        return CYPHER_DC_ERR_NOT_FOUND;
-                    }
-                    pid_t ownerPid = (pid_t)[cgFound[(__bridge NSString *)kCGWindowOwnerPID] intValue];
-                    if (ownerPid <= 0 || (uint32_t)ownerPid == exclude_pid) {
-                        set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)ownerPid]);
-                        return CYPHER_DC_ERR_SELF_BLOCKED;
-                    }
-                    NSString *ownerBundle = bundle_id_for_pid(ownerPid);
-                    if (is_bundle_blocked(ownerBundle, blocked)) {
-                        set_error(err_out, ownerBundle ?: @"");
-                        return CYPHER_DC_ERR_APP_BLOCKED;
-                    }
-                    NSDictionary *boundsDict = cgFound[(__bridge NSString *)kCGWindowBounds];
-                    if (boundsDict) {
-                        CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &targetBounds);
-                    }
-                    displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
-                    capturedWindowId = target_id;
-                    excludedCount = 0;
-                    useOffscreenSlsFallback = YES;
-                }
-            } else {
-                SCDisplay *targetDisplay = nil;
-                CGDirectDisplayID wanted = (target_id == 0) ? CGMainDisplayID() : (CGDirectDisplayID)target_id;
-                for (SCDisplay *disp in content.displays) {
-                    if (disp.displayID == wanted) {
-                        targetDisplay = disp;
-                        break;
-                    }
-                }
-                if (!targetDisplay) {
-                    set_error(err_out, [NSString stringWithFormat:@"display %u not found", target_id]);
-                    return CYPHER_DC_ERR_NOT_FOUND;
-                }
-                filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
-                                                 excludingWindows:excludedWindows];
-                targetBounds = targetDisplay.frame;
-                displayId = targetDisplay.displayID;
-                capturedWindowId = 0;
-                excludedCount = excludedWindows.count;
-            }
-
-            if (cancelled() || !isfinite(targetBounds.size.width) || !isfinite(targetBounds.size.height) ||
-                targetBounds.size.width < 1 || targetBounds.size.height < 1 ||
-                targetBounds.size.width > 65536 || targetBounds.size.height > 65536 ||
-                (is_window &&
-                 (fabs(targetBounds.origin.x - op.target.origin_x) >= 1.0 ||
-                  fabs(targetBounds.origin.y - op.target.origin_y) >= 1.0 ||
-                  fabs(targetBounds.size.width - op.target.width) >= 1.0 ||
-                  fabs(targetBounds.size.height - op.target.height) >= 1.0))) return CYPHER_DC_ERR_NOT_FOUND;
-            CGRect captureBounds = targetBounds;
-            if (has_region) {
-                CGRect region = CGRectMake(region_x, region_y, region_w, region_h);
-                CGRect inter = CGRectIntersection(targetBounds, region);
-                if (CGRectIsNull(inter) || CGRectIsEmpty(inter) || inter.size.width <= 0.0 || inter.size.height <= 0.0) {
-                    set_error(err_out, @"screenshot zoom region does not intersect target bounds");
-                    return CYPHER_DC_ERR_INVALID_ARGUMENT;
-                }
-                captureBounds = inter;
-            }
-
-            double backingScale = (filter && filter.pointPixelScale > 0.0f)
-                ? (double)filter.pointPixelScale
-                : display_backing_scale(displayId);
-            if (!isfinite(backingScale) || backingScale <= 0.0) {
-                backingScale = 1.0;
-            }
-
-            uint32_t cap = (max_dimension == 0 || max_dimension > 1280) ? 1280 : max_dimension;
-            uint32_t nativeW = (uint32_t)fmax(1.0, round(captureBounds.size.width * backingScale));
-            uint32_t nativeH = (uint32_t)fmax(1.0, round(captureBounds.size.height * backingScale));
-            uint32_t longest = nativeW > nativeH ? nativeW : nativeH;
-            double downscale = 1.0;
-            uint32_t outW = nativeW;
-            uint32_t outH = nativeH;
-            if (longest > cap) {
-                downscale = (double)cap / (double)longest;
-                outW = (uint32_t)fmax(1.0, round((double)nativeW * downscale));
-                outH = (uint32_t)fmax(1.0, round((double)nativeH * downscale));
-                if (outW > cap) outW = cap;
-                if (outH > cap) outH = cap;
-            }
-
-            CGImageRef capturedImage = NULL;
-            if (useOffscreenSlsFallback) {
-                const CypherSpiTable *spi = cypher_spi();
-                if (!spi->SLSHWCaptureWindowListInRect || !spi->CGSMainConnectionID) {
-                    set_error(err_out, [NSString stringWithFormat:
-                        @"window %u is off-screen or minimized and SkyLight off-screen capture SPI is unavailable; restore the window and retry",
-                        target_id]);
-                    return CYPHER_DC_ERR_NOT_FOUND;
-                }
-                CypherCGSConnectionID cid = spi->CGSMainConnectionID();
-                CGWindowID wid = (CGWindowID)target_id;
-                // kCGSWindowCaptureIgnoreGlobalClipShape (1<<11) | BestResolution (1<<8) | FullSize (1<<19)
-                uint32_t slsOpts = (1u << 11) | (1u << 8) | (1u << 19);
-                if (!cid || !window_matches(op.target.pid, wid, NO)) return CYPHER_DC_ERR_NOT_FOUND;
-                CFArrayRef images = spi->SLSHWCaptureWindowListInRect(cid, &wid, 1, CGRectNull, slsOpts);
-                if (images && CFGetTypeID(images) == CFArrayGetTypeID() && CFArrayGetCount(images) == 1) {
-                    CFTypeRef first = CFArrayGetValueAtIndex(images, 0);
-                    if (first && CFGetTypeID(first) == CGImageGetTypeID()) {
-                        capturedImage = CGImageRetain((CGImageRef)first);
-                    }
-                }
-                if (images) {
-                    CFRelease(images);
-                }
-                if (!capturedImage) {
-                    set_error(err_out, [NSString stringWithFormat:
-                        @"window %u is off-screen or minimized and its backing store could not be captured; unminimize or restore the window and retry",
-                        target_id]);
-                    return CYPHER_DC_ERR_NOT_FOUND;
-                }
-                double sx = CGImageGetWidth(capturedImage) / targetBounds.size.width;
-                double sy = CGImageGetHeight(capturedImage) / targetBounds.size.height;
-                if (!isfinite(sx) || !isfinite(sy) || sx < 1 || sx > 4 || fabs(sx - sy) > 0.001) {
-                    CGImageRelease(capturedImage);
-                    return CYPHER_DC_ERR_SYSTEM;
-                }
-                if (has_region) {
-                    CGImageRef cropped = copy_region(capturedImage, targetBounds, &captureBounds, sx, sy);
-                    CGImageRelease(capturedImage);
-                    if (!cropped) {
-                        set_error(err_out, @"Cannot safely crop offscreen region");
+                    if (cancelled()) return CYPHER_DC_ERR_ABORTED;
+                    if (!contentReady) {
+                        set_error(err_out, @"timed out querying ScreenCaptureKit shareable content");
                         return CYPHER_DC_ERR_SYSTEM;
                     }
-                    capturedImage = cropped;
-                }
-                backingScale = sx;
-                nativeW = (uint32_t)CGImageGetWidth(capturedImage);
-                nativeH = (uint32_t)CGImageGetHeight(capturedImage);
-                downscale = fmin(1.0, (double)cap / fmax(nativeW, nativeH));
-                outW = (uint32_t)fmax(1.0, round(nativeW * downscale));
-                outH = (uint32_t)fmax(1.0, round(nativeH * downscale));
-            } else {
-                SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
-                config.width = outW;
-                config.height = outH;
-                config.showsCursor = include_cursor ? YES : NO;
-                config.scalesToFit = YES;
-                config.pixelFormat = (OSType)0x42475241; // 'BGRA'
-                config.captureResolution = SCCaptureResolutionBest;
-                if (is_window) {
-                    // Image zero must be the bound frame origin, not the
-                    // WindowServer shadow or a screen-clipped margin.
-                    config.ignoreShadowsSingleWindow = YES;
-                    config.ignoreGlobalClipSingleWindow = YES;
-                    if (@available(macOS 14.2, *)) {
-                        // Include same-process non-sensitive child windows/sheets/popovers
-                        // when requested and no foreign system security broker is active.
-                        BOOL safeChildren = include_child_windows && !system_decision_active();
-                        config.includeChildWindows = safeChildren ? YES : NO;
+                    if (!content || contentErr || cancelled()) {
+                        set_error(err_out, @"failed to fetch shareable content");
+                        return CYPHER_DC_ERR_SYSTEM;
                     }
-                    if (!has_region) {
-                        config.sourceRect = CGRectMake(
-                            0.0, 0.0, targetBounds.size.width, targetBounds.size.height);
+
+                    NSMutableArray<SCWindow *> *excludedWindows = [NSMutableArray array];
+                    for (SCWindow *win in content.windows) {
+                        SCRunningApplication *owner = win.owningApplication;
+                        if (!owner || !owner.bundleIdentifier.length) {
+                            [excludedWindows addObject:win];
+                            continue;
+                        }
+                        if ((uint32_t)owner.processID == exclude_pid ||
+                            is_bundle_blocked(owner.bundleIdentifier, blocked)) {
+                            [excludedWindows addObject:win];
+                        }
                     }
-                }
-                if (has_region) {
-                    config.sourceRect = CGRectMake(
-                        captureBounds.origin.x - targetBounds.origin.x,
-                        captureBounds.origin.y - targetBounds.origin.y,
-                        captureBounds.size.width,
-                        captureBounds.size.height
-                    );
+
+                    if (is_window) {
+                        SCWindow *targetWin = nil;
+                        for (SCWindow *win in content.windows) {
+                            if (win.windowID == target_id) {
+                                targetWin = win;
+                                break;
+                            }
+                        }
+                        if (targetWin) {
+                            SCRunningApplication *owner = targetWin.owningApplication;
+                            if (!owner || (uint32_t)owner.processID != op.target.pid ||
+                                !approved_bundle(owner.bundleIdentifier) || !window_matches(owner.processID, target_id, NO))
+                                return CYPHER_DC_ERR_NOT_FOUND;
+                            if ((uint32_t)owner.processID == exclude_pid) {
+                                set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)owner.processID]);
+                                return CYPHER_DC_ERR_SELF_BLOCKED;
+                            }
+                            if (owner && is_bundle_blocked(owner.bundleIdentifier, blocked)) {
+                                set_error(err_out, owner.bundleIdentifier ?: @"");
+                                return CYPHER_DC_ERR_APP_BLOCKED;
+                            }
+                            targetBounds = targetWin.frame;
+                            if (fabs(targetBounds.origin.x-op.target.origin_x) >= 1 ||
+                                fabs(targetBounds.origin.y-op.target.origin_y) >= 1 ||
+                                fabs(targetBounds.size.width-op.target.width) >= 1 ||
+                                fabs(targetBounds.size.height-op.target.height) >= 1)
+                                return CYPHER_DC_ERR_NOT_FOUND;
+                            displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
+                            capturedWindowId = target_id;
+                            excludedCount = 0;
+                            if (targetWin.isOnScreen) {
+                                sc_window_cache_store(
+                                    targetWin,
+                                    target_id,
+                                    (uint32_t)owner.processID,
+                                    owner.bundleIdentifier,
+                                    targetBounds,
+                                    YES,
+                                    clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                                );
+                                filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:targetWin];
+                            } else {
+                                sc_window_cache_clear();
+                                useOffscreenSlsFallback = YES;
+                            }
+                        } else {
+                            sc_window_cache_clear();
+                            // Window not in SCShareableContent: check CGWindowListOptionAll for minimized/
+                            // off-screen windows while strictly enforcing exclude_pid and blocked_bundle_ids.
+                            CFArrayRef allList = CGWindowListCopyWindowInfo(
+                                kCGWindowListOptionIncludingWindow,
+                                (CGWindowID)target_id
+                            );
+                            NSDictionary *cgFound = nil;
+                            if (allList) {
+                                NSArray *arr = (__bridge_transfer NSArray *)allList;
+                                if (arr.count > 0 && [arr[0] isKindOfClass:[NSDictionary class]]) {
+                                    cgFound = arr[0];
+                                }
+                            }
+                            if (!cgFound) {
+                                set_error(err_out, [NSString stringWithFormat:@"window %u not found in ScreenCaptureKit", target_id]);
+                                return CYPHER_DC_ERR_NOT_FOUND;
+                            }
+                            pid_t ownerPid = (pid_t)[cgFound[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+                            if (ownerPid <= 0 || (uint32_t)ownerPid == exclude_pid) {
+                                set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)ownerPid]);
+                                return CYPHER_DC_ERR_SELF_BLOCKED;
+                            }
+                            NSString *ownerBundle = bundle_id_for_pid(ownerPid);
+                            if (is_bundle_blocked(ownerBundle, blocked)) {
+                                set_error(err_out, ownerBundle ?: @"");
+                                return CYPHER_DC_ERR_APP_BLOCKED;
+                            }
+                            NSDictionary *boundsDict = cgFound[(__bridge NSString *)kCGWindowBounds];
+                            if (boundsDict) {
+                                CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &targetBounds);
+                            }
+                            displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
+                            capturedWindowId = target_id;
+                            excludedCount = 0;
+                            useOffscreenSlsFallback = YES;
+                        }
+                    } else {
+                        SCDisplay *targetDisplay = nil;
+                        CGDirectDisplayID wanted = (target_id == 0) ? CGMainDisplayID() : (CGDirectDisplayID)target_id;
+                        for (SCDisplay *disp in content.displays) {
+                            if (disp.displayID == wanted) {
+                                targetDisplay = disp;
+                                break;
+                            }
+                        }
+                        if (!targetDisplay) {
+                            set_error(err_out, [NSString stringWithFormat:@"display %u not found", target_id]);
+                            return CYPHER_DC_ERR_NOT_FOUND;
+                        }
+                        filter = [[SCContentFilter alloc] initWithDisplay:targetDisplay
+                                                         excludingWindows:excludedWindows];
+                        targetBounds = targetDisplay.frame;
+                        displayId = targetDisplay.displayID;
+                        capturedWindowId = 0;
+                        excludedCount = excludedWindows.count;
+                    }
                 }
 
-                // ARC owns even a late callback's image. The waiter never touches the
-                // result after timeout; a single synchronized handoff wins.
-                NSMutableDictionary *box = [NSMutableDictionary dictionary];
-                dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
-                if (cancelled() || (is_window && !window_matches(op.target.pid, target_id, NO)))
-                    return CYPHER_DC_ERR_ABORTED;
-                [SCScreenshotManager captureImageWithFilter:filter configuration:config
-                    completionHandler:^(CGImageRef image, NSError *err) {
-                        if (complete_capture(box, err ? NULL : image)) dispatch_semaphore_signal(capSem);
-                    }];
-                BOOL ready = NO;
-                for (int i = 0; i < 300 && !cancelled(); ++i) {
-                    if (!dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC))) {
-                        ready = YES; break;
+                if (cancelled() || !isfinite(targetBounds.size.width) || !isfinite(targetBounds.size.height) ||
+                    targetBounds.size.width < 1 || targetBounds.size.height < 1 ||
+                    targetBounds.size.width > 65536 || targetBounds.size.height > 65536 ||
+                    (is_window &&
+                     (fabs(targetBounds.origin.x - op.target.origin_x) >= 1.0 ||
+                      fabs(targetBounds.origin.y - op.target.origin_y) >= 1.0 ||
+                      fabs(targetBounds.size.width - op.target.width) >= 1.0 ||
+                      fabs(targetBounds.size.height - op.target.height) >= 1.0))) return CYPHER_DC_ERR_NOT_FOUND;
+                CGRect captureBounds = targetBounds;
+                if (has_region) {
+                    CGRect region = CGRectMake(region_x, region_y, region_w, region_h);
+                    CGRect inter = CGRectIntersection(targetBounds, region);
+                    if (CGRectIsNull(inter) || CGRectIsEmpty(inter) || inter.size.width <= 0.0 || inter.size.height <= 0.0) {
+                        set_error(err_out, @"screenshot zoom region does not intersect target bounds");
+                        return CYPHER_DC_ERR_INVALID_ARGUMENT;
+                    }
+                    captureBounds = inter;
+                }
+
+                double backingScale = (filter && filter.pointPixelScale > 0.0f)
+                    ? (double)filter.pointPixelScale
+                    : display_backing_scale(displayId);
+                if (!isfinite(backingScale) || backingScale <= 0.0) {
+                    backingScale = 1.0;
+                }
+
+                uint32_t cap = (max_dimension == 0 || max_dimension > 1280) ? 1280 : max_dimension;
+                uint32_t nativeW = (uint32_t)fmax(1.0, round(captureBounds.size.width * backingScale));
+                uint32_t nativeH = (uint32_t)fmax(1.0, round(captureBounds.size.height * backingScale));
+                uint32_t longest = nativeW > nativeH ? nativeW : nativeH;
+                double downscale = 1.0;
+                uint32_t outW = nativeW;
+                uint32_t outH = nativeH;
+                if (longest > cap) {
+                    downscale = (double)cap / (double)longest;
+                    outW = (uint32_t)fmax(1.0, round((double)nativeW * downscale));
+                    outH = (uint32_t)fmax(1.0, round((double)nativeH * downscale));
+                    if (outW > cap) outW = cap;
+                    if (outH > cap) outH = cap;
+                }
+
+                CGImageRef capturedImage = NULL;
+                if (useOffscreenSlsFallback) {
+                    const CypherSpiTable *spi = cypher_spi();
+                    if (!spi->SLSHWCaptureWindowListInRect || !spi->CGSMainConnectionID) {
+                        set_error(err_out, [NSString stringWithFormat:
+                            @"window %u is off-screen or minimized and SkyLight off-screen capture SPI is unavailable; restore the window and retry",
+                            target_id]);
+                        return CYPHER_DC_ERR_NOT_FOUND;
+                    }
+                    CypherCGSConnectionID cid = spi->CGSMainConnectionID();
+                    CGWindowID wid = (CGWindowID)target_id;
+                    // kCGSWindowCaptureIgnoreGlobalClipShape (1<<11) | BestResolution (1<<8) | FullSize (1<<19)
+                    uint32_t slsOpts = (1u << 11) | (1u << 8) | (1u << 19);
+                    if (!cid || !window_matches(op.target.pid, wid, NO)) return CYPHER_DC_ERR_NOT_FOUND;
+                    CFArrayRef images = spi->SLSHWCaptureWindowListInRect(cid, &wid, 1, CGRectNull, slsOpts);
+                    if (images && CFGetTypeID(images) == CFArrayGetTypeID() && CFArrayGetCount(images) == 1) {
+                        CFTypeRef first = CFArrayGetValueAtIndex(images, 0);
+                        if (first && CFGetTypeID(first) == CGImageGetTypeID()) {
+                            capturedImage = CGImageRetain((CGImageRef)first);
+                        }
+                    }
+                    if (images) {
+                        CFRelease(images);
+                    }
+                    if (!capturedImage) {
+                        set_error(err_out, [NSString stringWithFormat:
+                            @"window %u is off-screen or minimized and its backing store could not be captured; unminimize or restore the window and retry",
+                            target_id]);
+                        return CYPHER_DC_ERR_NOT_FOUND;
+                    }
+                    double sx = CGImageGetWidth(capturedImage) / targetBounds.size.width;
+                    double sy = CGImageGetHeight(capturedImage) / targetBounds.size.height;
+                    if (!isfinite(sx) || !isfinite(sy) || sx < 1 || sx > 4 || fabs(sx - sy) > 0.001) {
+                        CGImageRelease(capturedImage);
+                        return CYPHER_DC_ERR_SYSTEM;
+                    }
+                    if (has_region) {
+                        CGImageRef cropped = copy_region(capturedImage, targetBounds, &captureBounds, sx, sy);
+                        CGImageRelease(capturedImage);
+                        if (!cropped) {
+                            set_error(err_out, @"Cannot safely crop offscreen region");
+                            return CYPHER_DC_ERR_SYSTEM;
+                        }
+                        capturedImage = cropped;
+                    }
+                    backingScale = sx;
+                    nativeW = (uint32_t)CGImageGetWidth(capturedImage);
+                    nativeH = (uint32_t)CGImageGetHeight(capturedImage);
+                    downscale = fmin(1.0, (double)cap / fmax(nativeW, nativeH));
+                    outW = (uint32_t)fmax(1.0, round(nativeW * downscale));
+                    outH = (uint32_t)fmax(1.0, round(nativeH * downscale));
+                } else {
+                    SCStreamConfiguration *config = [[SCStreamConfiguration alloc] init];
+                    config.width = outW;
+                    config.height = outH;
+                    config.showsCursor = include_cursor ? YES : NO;
+                    config.scalesToFit = YES;
+                    config.pixelFormat = (OSType)0x42475241; // 'BGRA'
+                    config.captureResolution = SCCaptureResolutionBest;
+                    if (is_window) {
+                        // Image zero must be the bound frame origin, not the
+                        // WindowServer shadow or a screen-clipped margin.
+                        config.ignoreShadowsSingleWindow = YES;
+                        config.ignoreGlobalClipSingleWindow = YES;
+                        if (@available(macOS 14.2, *)) {
+                            // Include same-process non-sensitive child windows/sheets/popovers
+                            // when requested and no foreign system security broker is active.
+                            BOOL safeChildren = include_child_windows && !system_decision_active();
+                            config.includeChildWindows = safeChildren ? YES : NO;
+                        }
+                        if (!has_region) {
+                            config.sourceRect = CGRectMake(
+                                0.0, 0.0, targetBounds.size.width, targetBounds.size.height);
+                        }
+                    }
+                    if (has_region) {
+                        config.sourceRect = CGRectMake(
+                            captureBounds.origin.x - targetBounds.origin.x,
+                            captureBounds.origin.y - targetBounds.origin.y,
+                            captureBounds.size.width,
+                            captureBounds.size.height
+                        );
+                    }
+
+                    // ARC owns even a late callback's image. The waiter never touches the
+                    // result after timeout; a single synchronized handoff wins.
+                    NSMutableDictionary *box = [NSMutableDictionary dictionary];
+                    dispatch_semaphore_t capSem = dispatch_semaphore_create(0);
+                    if (cancelled() || (is_window && !window_matches(op.target.pid, target_id, NO)))
+                        return CYPHER_DC_ERR_ABORTED;
+                    [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                        completionHandler:^(CGImageRef image, NSError *err) {
+                            if (complete_capture(box, err ? NULL : image)) dispatch_semaphore_signal(capSem);
+                        }];
+                    BOOL ready = NO;
+                    for (int i = 0; i < 300 && !cancelled(); ++i) {
+                        if (!dispatch_semaphore_wait(capSem, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC))) {
+                            ready = YES; break;
+                        }
+                    }
+                    capturedImage = take_capture(box, ready);
+                    if (!capturedImage) {
+                        if (sc_window_cache_should_retry(usedCachedWindow, attempt, cancelled())) {
+                            sc_window_cache_clear();
+                            continue;
+                        }
+                        set_error(err_out, @"ScreenCaptureKit capture failed or timed out");
+                        return CYPHER_DC_ERR_SYSTEM;
                     }
                 }
-                capturedImage = take_capture(box, ready);
-                if (!capturedImage) {
-                    set_error(err_out, @"ScreenCaptureKit capture failed or timed out");
+
+                if (cancelled() || (is_window && (!window_matches(op.target.pid, target_id, NO) ||
+                    (op.target.surface && !live_input_surface())))) {
+                    CGImageRelease(capturedImage);
+                    return CYPHER_DC_ERR_ABORTED;
+                }
+                CGImageRef finalImage = resize_cgimage_if_needed(capturedImage, outW, outH);
+                CGImageRelease(capturedImage);
+                if (!finalImage) {
+                    set_error(err_out, @"failed to finalize captured CGImage");
                     return CYPHER_DC_ERR_SYSTEM;
                 }
-            }
 
-            if (cancelled() || (is_window && (!window_matches(op.target.pid, target_id, NO) ||
-                (op.target.surface && !live_input_surface())))) {
-                CGImageRelease(capturedImage);
-                return CYPHER_DC_ERR_ABORTED;
-            }
-            CGImageRef finalImage = resize_cgimage_if_needed(capturedImage, outW, outH);
-            CGImageRelease(capturedImage);
-            if (!finalImage) {
-                set_error(err_out, @"failed to finalize captured CGImage");
-                return CYPHER_DC_ERR_SYSTEM;
-            }
+                uint32_t actualW = (uint32_t)CGImageGetWidth(finalImage);
+                uint32_t actualH = (uint32_t)CGImageGetHeight(finalImage);
+                NSData *encoded = encode_cgimage(finalImage, is_jpeg, jpeg_quality);
+                CGImageRelease(finalImage);
+                if (!encoded || encoded.length == 0) {
+                    set_error(err_out, @"ImageIO failed to encode screenshot");
+                    return CYPHER_DC_ERR_SYSTEM;
+                }
 
-            uint32_t actualW = (uint32_t)CGImageGetWidth(finalImage);
-            uint32_t actualH = (uint32_t)CGImageGetHeight(finalImage);
-            NSData *encoded = encode_cgimage(finalImage, is_jpeg, jpeg_quality);
-            CGImageRelease(finalImage);
-            if (!encoded || encoded.length == 0) {
-                set_error(err_out, @"ImageIO failed to encode screenshot");
-                return CYPHER_DC_ERR_SYSTEM;
-            }
+                uint8_t *buf = (uint8_t *)malloc(encoded.length);
+                if (!buf) {
+                    set_error(err_out, @"failed to allocate screenshot output buffer");
+                    return CYPHER_DC_ERR_SYSTEM;
+                }
+                memcpy(buf, encoded.bytes, encoded.length);
 
-            uint8_t *buf = (uint8_t *)malloc(encoded.length);
-            if (!buf) {
-                set_error(err_out, @"failed to allocate screenshot output buffer");
-                return CYPHER_DC_ERR_SYSTEM;
+                result_out->bytes = buf;
+                result_out->len = encoded.length;
+                result_out->origin_x = captureBounds.origin.x;
+                result_out->origin_y = captureBounds.origin.y;
+                result_out->logical_width = captureBounds.size.width;
+                result_out->logical_height = captureBounds.size.height;
+                result_out->backing_scale = backingScale;
+                result_out->native_pixel_width = nativeW;
+                result_out->native_pixel_height = nativeH;
+                result_out->image_width = actualW;
+                result_out->image_height = actualH;
+                result_out->downscale_factor = downscale;
+                result_out->display_id = (uint32_t)displayId;
+                result_out->window_id = capturedWindowId;
+                result_out->excluded_window_count = excludedCount;
+                return CYPHER_DC_OK;
             }
-            memcpy(buf, encoded.bytes, encoded.length);
-
-            result_out->bytes = buf;
-            result_out->len = encoded.length;
-            result_out->origin_x = captureBounds.origin.x;
-            result_out->origin_y = captureBounds.origin.y;
-            result_out->logical_width = captureBounds.size.width;
-            result_out->logical_height = captureBounds.size.height;
-            result_out->backing_scale = backingScale;
-            result_out->native_pixel_width = nativeW;
-            result_out->native_pixel_height = nativeH;
-            result_out->image_width = actualW;
-            result_out->image_height = actualH;
-            result_out->downscale_factor = downscale;
-            result_out->display_id = (uint32_t)displayId;
-            result_out->window_id = capturedWindowId;
-            result_out->excluded_window_count = excludedCount;
-            return CYPHER_DC_OK;
+            set_error(err_out, @"ScreenCaptureKit capture failed or timed out");
+            return CYPHER_DC_ERR_SYSTEM;
         } else {
             set_error(err_out, @"Computer Use screenshots require macOS 14.0 or later");
             return CYPHER_DC_ERR_UNSUPPORTED;
@@ -5409,6 +5735,7 @@ CypherDcStatus cypher_dc_enforce_bg_focus(
 
 void cypher_dc_release_bg_focus(void) {
     @autoreleasepool {
+        sc_window_cache_clear();
         atomic_store(&g_bg_enforcing_focus, false);
 
         NSSet<NSNumber *> *pidsToDeactivate = nil;
@@ -6605,6 +6932,7 @@ void cypher_dc_hud_show(const char *session_label, const char *status, const cha
 
 void cypher_dc_hud_hide(void) {
     @autoreleasepool {
+        sc_window_cache_clear();
         atomic_store(&g_hud_window_number, 0);
         void (^hideBlock)(void) = ^{
             [g_hud_dot_layer removeAllAnimations];
