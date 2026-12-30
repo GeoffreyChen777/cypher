@@ -11,7 +11,8 @@ use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
 use crate::types::{
     AppTargetQuery, DesktopTarget, FrameSignature, HitTestResult, HudState, OpenAppOutcome,
-    OverlayEffect, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
+    OverlayEffect, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane,
+    TccPermissionRequestOutcome, TccStatus, WindowInfo,
 };
 
 /// Zero-dependency stub backend returning [`DesktopError::Unsupported`] for all operations.
@@ -38,7 +39,10 @@ impl DesktopBackend for UnsupportedDesktopBackend {
         Err(unsupported())
     }
 
-    fn request_tcc_permission(&self, _pane: SystemSettingsPane) -> DesktopResult<()> {
+    fn request_tcc_permission(
+        &self,
+        _pane: SystemSettingsPane,
+    ) -> DesktopResult<TccPermissionRequestOutcome> {
         Err(unsupported())
     }
 

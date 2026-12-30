@@ -100,21 +100,25 @@ pub(super) fn get_computer_use_status(rpc: &EngineRpc) -> Result<RpcReply, RpcEr
     RpcReply::value(&status)
 }
 
-pub(super) fn open_computer_use_system_settings(
+pub(super) async fn open_computer_use_system_settings(
     rpc: &EngineRpc,
     params: Value,
 ) -> Result<RpcReply, RpcError> {
     let body = strip_target(params);
     let p: OpenSystemSettingsParams = parse_params(body)?;
+    let desktop = rpc.desktop()?.clone();
     if p.prompt_only {
-        rpc.desktop()?
-            .request_tcc_permission(p.pane)
+        let pane = p.pane;
+        let outcome = tokio::task::spawn_blocking(move || desktop.request_tcc_permission(pane))
+            .await
+            .map_err(|err| RpcError::Failed(format!("permission prompt task failed: {err}")))?
             .map_err(failed)?;
-    } else {
-        rpc.desktop()?
-            .open_system_settings(p.pane)
-            .map_err(failed)?;
+        return RpcReply::value(&serde_json::json!({
+            "ok": true,
+            "outcome": outcome,
+        }));
     }
+    desktop.open_system_settings(p.pane).map_err(failed)?;
     RpcReply::ok()
 }
 

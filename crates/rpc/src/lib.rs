@@ -24,7 +24,7 @@ pub mod device_room;
 mod local;
 mod server;
 
-pub use client::{Redial, RpcClient};
+pub use client::{ComputerUsePermissionPromptOutcome, Redial, RpcClient};
 pub use device_room::{
     DeviceFrameHeader, DeviceLink, HostRelay, HostRelayConfig, JoinHandler, LinkCache,
     LinkCacheConfig, NoTrust, NudgeHandler, PeerTrust, PresenceCheck, StaticToken, TokenSource,
@@ -1733,7 +1733,22 @@ mod tests {
                             .get("promptOnly")
                             .map(|v| v.as_bool().expect("promptOnly must be boolean"));
                         self.open_calls.lock().unwrap().push((pane, prompt_only));
-                        RpcReply::ok()
+                        if prompt_only == Some(true) {
+                            match pane {
+                                cypher_proto::ComputerUseSystemSettingsPane::ScreenRecording => {
+                                    RpcReply::value(&serde_json::json!({
+                                        "ok": true,
+                                        "outcome": "needs_system_settings",
+                                    }))
+                                }
+                                cypher_proto::ComputerUseSystemSettingsPane::Accessibility => {
+                                    // Simulate an older engine omitting `outcome` -> safe fallback.
+                                    RpcReply::ok()
+                                }
+                            }
+                        } else {
+                            RpcReply::ok()
+                        }
                     }
                     methods::STOP_DESKTOP_CONTROL => {
                         RpcReply::value(&cypher_proto::StopDesktopControlReply {
@@ -1780,12 +1795,26 @@ mod tests {
         );
         let status = client.get_computer_use_status().await.unwrap();
         assert!(status.ready);
-        client
+        let sr_outcome = client
             .request_computer_use_permission(
                 cypher_proto::ComputerUseSystemSettingsPane::ScreenRecording,
             )
             .await
             .unwrap();
+        assert_eq!(
+            sr_outcome,
+            ComputerUsePermissionPromptOutcome::NeedsSystemSettings
+        );
+        let legacy_outcome = client
+            .request_computer_use_permission(
+                cypher_proto::ComputerUseSystemSettingsPane::Accessibility,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            legacy_outcome,
+            ComputerUsePermissionPromptOutcome::NeedsSystemSettings
+        );
         client
             .open_computer_use_system_settings(
                 cypher_proto::ComputerUseSystemSettingsPane::Accessibility,
@@ -1797,6 +1826,10 @@ mod tests {
             vec![
                 (
                     cypher_proto::ComputerUseSystemSettingsPane::ScreenRecording,
+                    Some(true),
+                ),
+                (
+                    cypher_proto::ComputerUseSystemSettingsPane::Accessibility,
                     Some(true),
                 ),
                 (

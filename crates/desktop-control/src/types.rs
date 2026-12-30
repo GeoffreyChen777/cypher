@@ -105,6 +105,21 @@ impl TccStatus {
     }
 }
 
+/// Result of triggering a native macOS TCC permission request without directly
+/// opening System Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TccPermissionRequestOutcome {
+    /// The permission is already granted (or became granted immediately).
+    Granted,
+    /// macOS presented a native authorization prompt to the user.
+    PromptShown,
+    /// macOS did not show a native prompt (for example, Screen Recording after
+    /// prior denial or binary re-signing); the UI should ask the user to confirm
+    /// before opening System Settings.
+    NeedsSystemSettings,
+}
+
 /// macOS System Settings privacy panes relevant to Computer Use v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

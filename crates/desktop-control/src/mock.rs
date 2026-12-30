@@ -22,7 +22,7 @@ use crate::system::{
 use crate::types::{
     AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FocusMode, FrameSignature,
     HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, Rect, ResolvedAppInfo,
-    SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
+    SpiCapabilities, SystemSettingsPane, TccPermissionRequestOutcome, TccStatus, WindowInfo,
 };
 
 /// Minimal valid 1x1 PNG bytes used as default mock screenshot payload.
@@ -135,6 +135,8 @@ struct MockState {
     next_generation: u64,
     screenshot_bytes: Option<Vec<u8>>,
     requested_permissions: Vec<SystemSettingsPane>,
+    permission_request_outcomes: HashMap<SystemSettingsPane, TccPermissionRequestOutcome>,
+    default_permission_request_outcome: TccPermissionRequestOutcome,
     opened_settings: Vec<SystemSettingsPane>,
     recorded_actions: Vec<DesktopAction>,
     recorded_screenshots: Vec<ScreenshotRequest>,
@@ -183,6 +185,8 @@ impl Default for MockState {
             next_generation: 1,
             screenshot_bytes: None,
             requested_permissions: Vec::new(),
+            permission_request_outcomes: HashMap::new(),
+            default_permission_request_outcome: TccPermissionRequestOutcome::PromptShown,
             opened_settings: Vec::new(),
             recorded_actions: Vec::new(),
             recorded_screenshots: Vec::new(),
@@ -502,6 +506,21 @@ impl MockDesktopBackend {
         self.lock().requested_permissions.clone()
     }
 
+    /// Configure the outcome returned by `request_tcc_permission` for a specific pane.
+    pub fn set_permission_request_outcome(
+        &self,
+        pane: SystemSettingsPane,
+        outcome: TccPermissionRequestOutcome,
+    ) {
+        self.lock().permission_request_outcomes.insert(pane, outcome);
+    }
+
+    /// Configure the default outcome returned by `request_tcc_permission` when no
+    /// per-pane override is set.
+    pub fn set_default_permission_request_outcome(&self, outcome: TccPermissionRequestOutcome) {
+        self.lock().default_permission_request_outcome = outcome;
+    }
+
     pub fn opened_settings_panes(&self) -> Vec<SystemSettingsPane> {
         self.lock().opened_settings.clone()
     }
@@ -669,9 +688,17 @@ impl DesktopBackend for MockDesktopBackend {
         Ok(self.lock().tcc_status)
     }
 
-    fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
-        self.lock().requested_permissions.push(pane);
-        Ok(())
+    fn request_tcc_permission(
+        &self,
+        pane: SystemSettingsPane,
+    ) -> DesktopResult<TccPermissionRequestOutcome> {
+        let mut guard = self.lock();
+        guard.requested_permissions.push(pane);
+        Ok(guard
+            .permission_request_outcomes
+            .get(&pane)
+            .copied()
+            .unwrap_or(guard.default_permission_request_outcome))
     }
 
     fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {

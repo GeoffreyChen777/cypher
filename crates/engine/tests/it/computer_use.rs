@@ -13,7 +13,7 @@ use cypher_desktop_control::{
     DesktopBackend, DesktopError, DesktopResult, EscMonitorGuard, FrameSignature, HitTestResult,
     HotkeySpec, HudState, ImageFormat, MockDesktopBackend, MockDisplay, MockInstalledApp,
     OverlayEffect, Rect, ResolvedAppInfo, ScreenshotOutput, ScreenshotRequest, SystemSettingsPane,
-    TccStatus, UiNode, UiRefTable, UiTreeSnapshot, WindowInfo,
+    TccPermissionRequestOutcome, TccStatus, UiNode, UiRefTable, UiTreeSnapshot, WindowInfo,
 };
 use cypher_engine::{
     DesktopController, DesktopHostConfig, EngineCore, HarnessRegistry, JournaledEvent,
@@ -27,7 +27,9 @@ use cypher_proto::{
     PermissionPromptKind, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
     StopDesktopControlReply, UserInputAnswer,
 };
-use cypher_rpc::{RpcClient, RpcError, memory_client, methods};
+use cypher_rpc::{
+    ComputerUsePermissionPromptOutcome, RpcClient, RpcError, memory_client, methods,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
@@ -1230,14 +1232,27 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
 
     // OpenComputerUseSystemSettings (both promptOnly: true and explicit System Settings)
     // works on local macOS 14+ host even while disabled so user can pre-grant TCC.
-    client
+    mock.set_permission_request_outcome(
+        SystemSettingsPane::ScreenRecording,
+        TccPermissionRequestOutcome::NeedsSystemSettings,
+    );
+    mock.set_permission_request_outcome(
+        SystemSettingsPane::Accessibility,
+        TccPermissionRequestOutcome::PromptShown,
+    );
+    let sr_outcome = client
         .request_computer_use_permission(ComputerUseSystemSettingsPane::ScreenRecording)
         .await
         .unwrap();
-    client
+    assert_eq!(
+        sr_outcome,
+        ComputerUsePermissionPromptOutcome::NeedsSystemSettings
+    );
+    let ax_outcome = client
         .request_computer_use_permission(ComputerUseSystemSettingsPane::Accessibility)
         .await
         .unwrap();
+    assert_eq!(ax_outcome, ComputerUsePermissionPromptOutcome::PromptShown);
     assert_eq!(
         mock.requested_permissions(),
         vec![
@@ -1580,7 +1595,10 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
         fn tcc_status(&self) -> DesktopResult<TccStatus> {
             self.inner.tcc_status()
         }
-        fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+        fn request_tcc_permission(
+            &self,
+            pane: SystemSettingsPane,
+        ) -> DesktopResult<TccPermissionRequestOutcome> {
             self.inner.request_tcc_permission(pane)
         }
         fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
@@ -10294,7 +10312,10 @@ async fn desktop_act_post_action_ax_graceful_fallback_and_identity_policy_reject
         fn tcc_status(&self) -> DesktopResult<TccStatus> {
             self.inner.tcc_status()
         }
-        fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+        fn request_tcc_permission(
+            &self,
+            pane: SystemSettingsPane,
+        ) -> DesktopResult<TccPermissionRequestOutcome> {
             self.inner.request_tcc_permission(pane)
         }
         fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
@@ -10766,7 +10787,10 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
         fn tcc_status(&self) -> DesktopResult<TccStatus> {
             self.inner.tcc_status()
         }
-        fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+        fn request_tcc_permission(
+            &self,
+            pane: SystemSettingsPane,
+        ) -> DesktopResult<TccPermissionRequestOutcome> {
             self.inner.request_tcc_permission(pane)
         }
         fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {

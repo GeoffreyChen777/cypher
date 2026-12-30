@@ -15,10 +15,10 @@ use cypher_proto::{
     ComputerUseSystemSettingsPane, DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS, HarnessId, Model,
     ReasoningLevel, default_computer_use_blocked_bundle_ids,
 };
-use cypher_rpc::methods;
+use cypher_rpc::{ComputerUsePermissionPromptOutcome, methods};
 use gpui::{
-    AnyElement, App, Context, Entity, Focusable as _, Render, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable as _, KeyDownEvent, Render,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 
 use super::device_target::DeviceTarget;
@@ -32,9 +32,9 @@ use crate::{
         MODEL_RAIL_CARD_RADIUS, MODEL_RAIL_GAP, MODEL_RAIL_ICON, MODEL_RAIL_ITEM,
         MODEL_RAIL_MARGIN, MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, MODEL_TOP_HEIGHT,
         computer_use_default_summary, computer_use_model_matches, default_reasoning,
-        empty_list_note, generic_provider_mark, is_fast_computer_use_model, model_provider_id,
-        normalize_model_rows, offered_harnesses, provider_brand_icon, provider_display_name,
-        rail_mark_color,
+        empty_list_note, generic_provider_mark, group_detail, is_fast_computer_use_model,
+        model_list_heading, model_provider_id, normalize_model_rows, offered_harnesses,
+        provider_brand_icon, provider_display_name, rail_mark_color,
         slider::{
             CU_TOOLTIP_BACKGROUND_ONLY, CU_TOOLTIP_CURSOR, CU_TOOLTIP_FOLLOW_CHAT_SETTINGS,
             ThinkingSliderState, cu_icon_tile, cu_option_tooltip, cu_reasoning_levels_for_model,
@@ -198,7 +198,12 @@ pub struct ComputerUsePage {
     generation: u64,
     snapshot: Loadable<LoadedSnapshot>,
     models: Loadable<Vec<DefaultModelOption>>,
-    model_picker_open: bool,
+    model_picker: popover::Popup<()>,
+    model_picker_focus: FocusHandle,
+    page_focus: FocusHandle,
+    permission_confirm: Option<ComputerUseSystemSettingsPane>,
+    permission_confirm_focus: FocusHandle,
+    focus_permission_confirm: bool,
     selected_provider: Option<String>,
     model_scroll: gpui::ScrollHandle,
     thinking_slider: ThinkingSliderState,
@@ -228,7 +233,7 @@ impl ComputerUsePage {
     ) -> Self {
         let add_input = cx
             .new(|cx| TextInput::settings_field("Add bundle ID (e.g. com.apple.Notes)", false, cx));
-        let model_search = cx.new(|cx| TextInput::settings_field("Search models…", false, cx));
+        let model_search = cx.new(|cx| TextInput::new("Search models…", cx));
         let model_search_observer =
             cx.subscribe(&model_search, |_: &mut Self, _, event, cx| {
                 if matches!(event, TextInputEvent::Edited) {
@@ -256,7 +261,9 @@ impl ComputerUsePage {
                 page.busy = false;
                 page.stopping = false;
                 page.refreshing = false;
-                page.model_picker_open = false;
+                page.model_picker = popover::Popup::default();
+                page.permission_confirm = None;
+                page.focus_permission_confirm = false;
                 page.selected_provider = None;
                 page.thinking_slider.reset();
                 page.error = None;
@@ -299,7 +306,12 @@ impl ComputerUsePage {
             generation,
             snapshot: Loadable::Idle,
             models: Loadable::Idle,
-            model_picker_open: false,
+            model_picker: popover::Popup::default(),
+            model_picker_focus: cx.focus_handle(),
+            page_focus: cx.focus_handle(),
+            permission_confirm: None,
+            permission_confirm_focus: cx.focus_handle(),
+            focus_permission_confirm: false,
             selected_provider: None,
             model_scroll: gpui::ScrollHandle::new(),
             thinking_slider: ThinkingSliderState::new(),
@@ -459,6 +471,20 @@ impl ComputerUsePage {
                             }
                         });
                         page.error = None;
+                        if let Some(pane) = page.permission_confirm {
+                            let granted = match pane {
+                                ComputerUseSystemSettingsPane::ScreenRecording => {
+                                    status.screen_recording == ComputerUsePermissionState::Granted
+                                }
+                                ComputerUseSystemSettingsPane::Accessibility => {
+                                    status.accessibility == ComputerUsePermissionState::Granted
+                                }
+                            };
+                            if granted {
+                                page.permission_confirm = None;
+                                page.focus_permission_confirm = false;
+                            }
+                        }
                         page.snapshot = Loadable::Ready(LoadedSnapshot { settings, status });
                         if host_supported {
                             page.load_models(cx);
@@ -648,27 +674,46 @@ impl ComputerUsePage {
         self.save_settings(next, false, cx);
     }
 
-    fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.model_picker_open = !self.model_picker_open;
-        self.thinking_slider.reset();
-        if self.model_picker_open {
-            self.model_search.update(cx, |input, cx| {
-                if !input.text().is_empty() {
-                    input.set_text("", cx);
-                }
-            });
-            self.selected_provider = self.dedicated_default_provider().or_else(|| {
-                self.default_model_providers()
-                    .into_iter()
-                    .next()
-                    .map(|(pid, _)| pid)
-            });
-            self.model_scroll.set_offset(gpui::Point::default());
-            let handle = self.model_search.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
-            if matches!(self.models, Loadable::Idle | Loadable::Error(_)) {
-                self.load_models(cx);
+    fn close_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_picker.begin_close() {
+            self.thinking_slider.reset();
+            if self.model_picker_focus.is_focused(window)
+                || self
+                    .model_search
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+            {
+                self.page_focus.focus(window, cx);
             }
+            popover::reap_popup(cx, |page: &mut Self| &mut page.model_picker);
+            cx.notify();
+        }
+    }
+
+    fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.model_picker.take_press_was_open() || self.model_picker.is_open() {
+            self.close_model_picker(window, cx);
+            return;
+        }
+        self.thinking_slider.reset();
+        self.model_search.update(cx, |input, cx| {
+            if !input.text().is_empty() {
+                input.set_text("", cx);
+            }
+        });
+        self.selected_provider = self.dedicated_default_provider().or_else(|| {
+            self.default_model_providers()
+                .into_iter()
+                .next()
+                .map(|(pid, _)| pid)
+        });
+        self.model_scroll.set_offset(gpui::Point::default());
+        self.model_picker.open(());
+        let handle = self.model_search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        if matches!(self.models, Loadable::Idle | Loadable::Error(_)) {
+            self.load_models(cx);
         }
         cx.notify();
     }
@@ -802,6 +847,16 @@ impl ComputerUsePage {
         self.save_settings(next, false, cx);
     }
 
+    fn close_permission_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.permission_confirm.take().is_some() {
+            self.focus_permission_confirm = false;
+            if self.permission_confirm_focus.is_focused(window) {
+                self.page_focus.focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
     fn request_tcc_permission(
         &mut self,
         pane: ComputerUseSystemSettingsPane,
@@ -825,7 +880,18 @@ impl ComputerUsePage {
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(outcome) => {
+                        match outcome {
+                            ComputerUsePermissionPromptOutcome::Granted
+                            | ComputerUsePermissionPromptOutcome::PromptShown => {
+                                page.permission_confirm = None;
+                                page.focus_permission_confirm = false;
+                            }
+                            ComputerUsePermissionPromptOutcome::NeedsSystemSettings => {
+                                page.permission_confirm = Some(pane);
+                                page.focus_permission_confirm = true;
+                            }
+                        }
                         page.load(cx);
                     }
                     Err(err) => {
@@ -1197,6 +1263,9 @@ impl ComputerUsePage {
         let bg_only = settings.effective_background_only();
         let show_cursor = settings.effective_show_cursor();
         let can_edit = !self.busy;
+        let picker_open = self.model_picker.is_open();
+        let picker_mounted = self.model_picker.get().is_some();
+        let closing = self.model_picker.closing_since();
 
         let trigger = div()
             .id("computer-use-default-model-trigger")
@@ -1206,11 +1275,7 @@ impl ComputerUsePage {
             .h(px(30.0))
             .px(px(10.0))
             .rounded(px(8.0))
-            .bg(if self.model_picker_open {
-                ink(0.09)
-            } else {
-                ink(0.045)
-            })
+            .bg(if picker_open { ink(0.09) } else { ink(0.045) })
             .flex()
             .flex_row()
             .items_center()
@@ -1219,6 +1284,10 @@ impl ComputerUsePage {
             .when(can_edit, |el| {
                 el.cursor_pointer()
                     .hover(|s| s.bg(ink(0.08)))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|page, _, _, _| page.model_picker.note_trigger_press()),
+                    )
                     .on_click(cx.listener(|page, _, window, cx| {
                         page.toggle_model_picker(window, cx);
                     }))
@@ -1239,19 +1308,7 @@ impl ComputerUsePage {
                     .text_color(theme.text_muted),
             );
 
-        let mut card = widgets::section_card(theme).mt(px(10.0)).child(
-            widgets::card_row(theme, true)
-                .child(widgets::row_tile(theme, icons::MONITOR))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(widgets::row_title(theme, "Model")),
-                )
-                .child(trigger),
-        );
-
-        if self.model_picker_open {
+        let menu_overlay: Option<AnyElement> = picker_mounted.then(|| {
             let providers = self.default_model_providers();
             let viewed_provider = self.viewed_provider();
             let searching = !self.model_search.read(cx).text().trim().is_empty();
@@ -1323,7 +1380,7 @@ impl ComputerUsePage {
 
             let search_row = div()
                 .flex_none()
-                .h(px(42.0))
+                .h(px(46.0))
                 .px(px(10.0))
                 .flex()
                 .flex_row()
@@ -1343,11 +1400,14 @@ impl ComputerUsePage {
                         .child(self.model_search.clone()),
                 );
 
-            let heading_text: Option<SharedString> = if searching {
-                Some(SharedString::from("Search"))
-            } else {
-                viewed_provider.as_deref().map(provider_display_name)
-            };
+            let detail = group_detail(filtered.iter().map(|row| &row.model)).map(str::to_owned);
+            let heading_text = model_list_heading(
+                searching,
+                false,
+                viewed_provider.as_deref(),
+                detail.as_deref(),
+            )
+            .or_else(|| searching.then(|| SharedString::from("Search")));
             let heading = heading_text.map(|name| {
                 div()
                     .px(px(6.0))
@@ -1385,6 +1445,7 @@ impl ComputerUsePage {
                         let mut el = div()
                             .id(("settings-cu-model-row", ix))
                             .debug_selector(move || selector.clone())
+                            .flex_none()
                             .h(px(40.0))
                             .px(px(11.0))
                             .rounded(px(9.0))
@@ -1570,20 +1631,58 @@ impl ComputerUsePage {
                 .child(bg_only_tile)
                 .child(cursor_tile);
 
-            card = card.child(
-                div()
-                    .id("computer-use-default-model-menu")
-                    .debug_selector(|| "computer-use-default-model-menu".into())
-                    .w_full()
-                    .px(px(4.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .child(top_area)
-                    .children(thinking_block)
-                    .child(options_block),
-            );
-        }
+            let menu_body = div()
+                .id("computer-use-default-model-menu")
+                .debug_selector(|| "computer-use-default-model-menu".into())
+                .w_full()
+                .pb(px(8.0))
+                .flex()
+                .flex_col()
+                .child(top_area)
+                .children(thinking_block)
+                .child(options_block);
+
+            let floating_card = popover::popover_card_flush(theme)
+                .w(px(360.0))
+                .track_focus(&self.model_picker_focus)
+                .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        page.close_model_picker(window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_mouse_down_out(cx.listener(|page, _, window, cx| {
+                    page.close_model_picker(window, cx);
+                }))
+                .flex()
+                .flex_col()
+                .child(menu_body)
+                .into_any_element();
+
+            popover::anchored_menu_below_end(
+                "settings-cu-model-menu-layer",
+                floating_card,
+                closing,
+            )
+        });
+
+        let trigger_wrap = div()
+            .relative()
+            .flex_none()
+            .child(trigger)
+            .when_some(menu_overlay, |el, overlay| el.child(overlay));
+
+        let card = widgets::section_card(theme).mt(px(10.0)).child(
+            widgets::card_row(theme, true)
+                .child(widgets::row_tile(theme, icons::MONITOR))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(widgets::row_title(theme, "Model")),
+                )
+                .child(trigger_wrap),
+        );
 
         div()
             .flex()
@@ -1625,10 +1724,8 @@ impl ComputerUsePage {
                               state: ComputerUsePermissionState,
                               status_id: &'static str,
                               request_button_id: &'static str,
-                              open_button_id: &'static str,
                               pane: ComputerUseSystemSettingsPane,
                               cx: &mut Context<Self>| {
-            let can_open = state != ComputerUsePermissionState::Unsupported;
             let needs_request = state == ComputerUsePermissionState::Denied;
             widgets::card_row(theme, first)
                 .child(widgets::row_tile(theme, icon_path))
@@ -1650,34 +1747,16 @@ impl ComputerUsePage {
                     permission_state_label(state),
                     state == ComputerUsePermissionState::Granted,
                 ))
-                .when(can_open, |row| {
+                .when(needs_request, |row| {
                     row.child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(4.0))
-                            .when(needs_request, |actions| {
-                                actions.child(
-                                    Self::ghost_button(theme, request_button_id, "Request", true)
-                                        .debug_selector(move || request_button_id.to_owned())
-                                        .text_color(theme.text)
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .bg(ink(0.05))
-                                        .on_click(cx.listener(move |page, _, _, cx| {
-                                            page.request_tcc_permission(pane, cx);
-                                        })),
-                                )
-                            })
-                            .child(
-                                Self::ghost_button(theme, open_button_id, "Open Settings", true)
-                                    .debug_selector(move || open_button_id.to_owned())
-                                    .text_color(theme.text_muted)
-                                    .on_click(cx.listener(move |page, _, _, cx| {
-                                        page.open_system_settings(pane, cx);
-                                    })),
-                            ),
+                        Self::ghost_button(theme, request_button_id, "Request", true)
+                            .debug_selector(move || request_button_id.to_owned())
+                            .text_color(theme.text)
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .bg(ink(0.05))
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.request_tcc_permission(pane, cx);
+                            })),
                     )
                 })
         };
@@ -1697,7 +1776,6 @@ impl ComputerUsePage {
                         status.screen_recording,
                         "computer-use-tcc-screen-recording",
                         "computer-use-request-screen-recording",
-                        "computer-use-open-screen-recording",
                         ComputerUseSystemSettingsPane::ScreenRecording,
                         cx,
                     ))
@@ -1709,12 +1787,82 @@ impl ComputerUsePage {
                         status.accessibility,
                         "computer-use-tcc-accessibility",
                         "computer-use-request-accessibility",
-                        "computer-use-open-accessibility",
                         ComputerUseSystemSettingsPane::Accessibility,
                         cx,
                     )),
             )
             .into_any_element()
+    }
+
+    fn render_permission_confirm_dialog(
+        &self,
+        viewport: gpui::Size<gpui::Pixels>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pane = self.permission_confirm?;
+        let (title, body) = match pane {
+            ComputerUseSystemSettingsPane::ScreenRecording => (
+                "Allow Screen Recording?",
+                "macOS won't prompt again automatically for Screen Recording. Open System Settings → Privacy & Security → Screen & System Audio Recording to allow Cypher (if it's already listed from an earlier build, toggle it off and on).",
+            ),
+            ComputerUseSystemSettingsPane::Accessibility => (
+                "Allow Accessibility?",
+                "macOS didn't show a system prompt for Accessibility. Open System Settings → Privacy & Security → Accessibility to allow Cypher (if it's already listed from an earlier build, toggle it off and on).",
+            ),
+        };
+        let card = popover::dialog_card(theme)
+            .id("computer-use-permission-confirm-dialog")
+            .debug_selector(|| "computer-use-permission-confirm-dialog".into())
+            .role(gpui::Role::Dialog)
+            .aria_label(title)
+            .track_focus(&self.permission_confirm_focus)
+            .on_mouse_down_out(cx.listener(|page, _, window, cx| {
+                page.close_permission_confirm(window, cx);
+            }))
+            .on_key_down(cx.listener(|page, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    page.close_permission_confirm(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(popover::dialog_title(theme, title))
+            .child(div().mt(px(6.0)).child(popover::dialog_body(theme, body)))
+            .child(
+                div()
+                    .mt(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        popover::btn_ghost(
+                            theme,
+                            "Cancel",
+                            "computer-use-permission-confirm-cancel",
+                        )
+                        .id("computer-use-permission-confirm-cancel")
+                        .debug_selector(|| "computer-use-permission-confirm-cancel".into())
+                        .on_click(cx.listener(|page, _, window, cx| {
+                            page.close_permission_confirm(window, cx);
+                        })),
+                    )
+                    .child(
+                        popover::btn_primary(theme, "Open System Settings")
+                            .id("computer-use-permission-confirm-open")
+                            .debug_selector(|| "computer-use-permission-confirm-open".into())
+                            .on_click(cx.listener(move |page, _, window, cx| {
+                                page.close_permission_confirm(window, cx);
+                                page.open_system_settings(pane, cx);
+                            })),
+                    ),
+            )
+            .into_any_element();
+        Some(popover::modal(
+            "computer-use-permission-confirm-modal",
+            viewport,
+            card,
+        ))
     }
 
     fn render_blocklist_section(
@@ -1868,7 +2016,17 @@ impl Render for ComputerUsePage {
         }
         self.was_window_active = Some(active);
 
+        if self.focus_permission_confirm {
+            self.focus_permission_confirm = false;
+            if self.permission_confirm.is_some() {
+                self.permission_confirm_focus.focus(window, cx);
+            }
+        }
+
         let theme = Theme::of(cx).clone();
+        let viewport = window.viewport_size();
+        let permission_confirm_dialog =
+            self.render_permission_confirm_dialog(viewport, &theme, cx);
         let is_local = self.target.read(cx).is_local();
         let target_label = self.target.read(cx).label(cx);
 
@@ -1942,6 +2100,7 @@ impl Render for ComputerUsePage {
 
         div()
             .id("computer-use-page")
+            .track_focus(&self.page_focus)
             .size_full()
             .overflow_y_scroll()
             .child(
@@ -1974,6 +2133,7 @@ impl Render for ComputerUsePage {
                     })
                     .child(body),
             )
+            .when_some(permission_confirm_dialog, |el, dialog| el.child(dialog))
     }
 }
 
@@ -2000,6 +2160,11 @@ mod tests {
         reason: Option<String>,
         requested_panes: Vec<ComputerUseSystemSettingsPane>,
         opened_panes: Vec<ComputerUseSystemSettingsPane>,
+        prompt_outcomes: std::collections::HashMap<
+            ComputerUseSystemSettingsPane,
+            ComputerUsePermissionPromptOutcome,
+        >,
+        extra_codex_models: usize,
         stop_calls: usize,
         rpc_calls: Vec<String>,
     }
@@ -2016,6 +2181,8 @@ mod tests {
                 reason: None,
                 requested_panes: Vec::new(),
                 opened_panes: Vec::new(),
+                prompt_outcomes: std::collections::HashMap::new(),
+                extra_codex_models: 0,
                 stop_calls: 0,
                 rpc_calls: Vec::new(),
             }
@@ -2093,10 +2260,19 @@ mod tests {
                         .unwrap_or(false);
                     if prompt_only {
                         inner.requested_panes.push(pane);
+                        let outcome = inner
+                            .prompt_outcomes
+                            .get(&pane)
+                            .copied()
+                            .unwrap_or(ComputerUsePermissionPromptOutcome::PromptShown);
+                        RpcReply::value(&serde_json::json!({
+                            "ok": true,
+                            "outcome": outcome,
+                        }))
                     } else {
                         inner.opened_panes.push(pane);
+                        RpcReply::value(&serde_json::json!({ "ok": true }))
                     }
-                    RpcReply::value(&serde_json::json!({ "ok": true }))
                 }
                 methods::STOP_DESKTOP_CONTROL => {
                     inner.stop_calls += 1;
@@ -2121,35 +2297,51 @@ mod tests {
                         .and_then(serde_json::Value::as_str)
                         .unwrap_or("");
                     let models = match harness {
-                        "pi" => vec![
-                            Model {
-                                id: "openai-codex/gpt-6.1-terra".into(),
-                                label: "GPT-6.1 Terra".into(),
-                                description: None,
-                                group_detail: None,
-                                reasoning_levels: vec![
-                                    ReasoningLevel::Minimal,
-                                    ReasoningLevel::Low,
-                                    ReasoningLevel::Medium,
-                                    ReasoningLevel::High,
-                                    ReasoningLevel::XHigh,
-                                ],
-                                options: Vec::new(),
-                            },
-                            Model {
-                                id: "claude-bridge/claude-haiku-5-5".into(),
-                                label: "Claude Haiku 5.5".into(),
-                                description: None,
-                                group_detail: None,
-                                reasoning_levels: Vec::new(),
-                                options: Vec::new(),
-                            },
-                        ],
+                        "pi" => {
+                            let mut list = vec![
+                                Model {
+                                    id: "openai-codex/gpt-6.1-terra".into(),
+                                    label: "GPT-6.1 Terra".into(),
+                                    description: None,
+                                    group_detail: None,
+                                    reasoning_levels: vec![
+                                        ReasoningLevel::Minimal,
+                                        ReasoningLevel::Low,
+                                        ReasoningLevel::Medium,
+                                        ReasoningLevel::High,
+                                        ReasoningLevel::XHigh,
+                                    ],
+                                    options: Vec::new(),
+                                },
+                                Model {
+                                    id: "claude-bridge/claude-haiku-5-5".into(),
+                                    label: "Claude Haiku 5.5".into(),
+                                    description: None,
+                                    group_detail: None,
+                                    reasoning_levels: Vec::new(),
+                                    options: Vec::new(),
+                                },
+                            ];
+                            for i in 0..inner.extra_codex_models {
+                                list.push(Model {
+                                    id: format!("openai-codex/gpt-6.1-extra-{i:02}"),
+                                    label: format!("GPT-6.1 Extra {i:02}"),
+                                    description: None,
+                                    group_detail: None,
+                                    reasoning_levels: vec![
+                                        ReasoningLevel::Low,
+                                        ReasoningLevel::High,
+                                    ],
+                                    options: Vec::new(),
+                                });
+                            }
+                            list
+                        }
                         "antigravity" => vec![Model {
                             id: "gemini-4-flash".into(),
                             label: "Gemini 4 Flash".into(),
                             description: None,
-                            group_detail: None,
+                            group_detail: Some("Google AI Ultra".into()),
                             reasoning_levels: vec![
                                 ReasoningLevel::Low,
                                 ReasoningLevel::Medium,
@@ -2374,55 +2566,114 @@ mod tests {
         });
         assert!(stub.inner.lock().unwrap().settings.enabled);
 
-        // 2a. When Not granted, both primary Request (promptOnly: true) and
-        // subtle Open Settings (promptOnly: false) are shown. Clicking Request
-        // triggers prompt-only authorization without launching System Settings.
-        let req_sr = visual
-            .debug_bounds("computer-use-request-screen-recording")
-            .expect("Screen Recording Request button");
-        visual.simulate_click(req_sr.center(), Default::default());
+        // 2a. Single-button permissions UI: Denied rows show ONLY Request (no
+        //     separate Open Settings button).
+        assert!(
+            visual
+                .debug_bounds("computer-use-open-screen-recording")
+                .is_none(),
+            "separate Open Settings button must be removed"
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-open-accessibility")
+                .is_none(),
+            "separate Open Settings button must be removed"
+        );
+        {
+            let mut inner = stub.inner.lock().unwrap();
+            inner.prompt_outcomes.insert(
+                ComputerUseSystemSettingsPane::Accessibility,
+                ComputerUsePermissionPromptOutcome::PromptShown,
+            );
+            inner.prompt_outcomes.insert(
+                ComputerUseSystemSettingsPane::ScreenRecording,
+                ComputerUsePermissionPromptOutcome::NeedsSystemSettings,
+            );
+        }
+
+        // Accessibility returns `prompt_shown` -> no confirmation dialog and no openSystemSettings(false).
         let req_ax = visual
             .debug_bounds("computer-use-request-accessibility")
             .expect("Accessibility Request button");
         visual.simulate_click(req_ax.center(), Default::default());
-        wait_until(&mut visual, |_| {
-            stub.inner.lock().unwrap().requested_panes.len() == 2
+        wait_until(&mut visual, |v| {
+            stub.inner.lock().unwrap().requested_panes.len() == 1
+                && page.read_with(v, |p, _| !p.refreshing)
         });
-        assert_eq!(
-            stub.inner.lock().unwrap().requested_panes,
-            vec![
-                ComputerUseSystemSettingsPane::ScreenRecording,
-                ComputerUseSystemSettingsPane::Accessibility,
-            ]
+        assert!(
+            visual
+                .debug_bounds("computer-use-permission-confirm-dialog")
+                .is_none(),
+            "prompt_shown must not open a redundant confirmation dialog"
         );
         assert!(
             stub.inner.lock().unwrap().opened_panes.is_empty(),
-            "Request buttons must not launch System Settings directly"
+            "prompt_shown must not launch System Settings"
         );
 
-        // 2b. Clicking the subtle Open Settings fallback sends promptOnly: false.
-        let open_sr = visual
-            .debug_bounds("computer-use-open-screen-recording")
-            .expect("Screen Recording Open Settings button");
-        visual.simulate_click(open_sr.center(), Default::default());
-        let open_ax = visual
-            .debug_bounds("computer-use-open-accessibility")
-            .expect("Accessibility Open Settings button");
-        visual.simulate_click(open_ax.center(), Default::default());
-        wait_until(&mut visual, |_| {
-            stub.inner.lock().unwrap().opened_panes.len() == 2
+        // 2b. Screen Recording returns `needs_system_settings` -> opens Cypher
+        //     confirmation dialog without immediately launching System Settings.
+        let req_sr = visual
+            .debug_bounds("computer-use-request-screen-recording")
+            .expect("Screen Recording Request button");
+        visual.simulate_click(req_sr.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-permission-confirm-dialog")
+                .is_some()
+        });
+        assert!(
+            stub.inner.lock().unwrap().opened_panes.is_empty(),
+            "needs_system_settings must wait for user confirmation before opening System Settings"
+        );
+
+        // Clicking Cancel closes the dialog without opening System Settings.
+        let cancel_btn = visual
+            .debug_bounds("computer-use-permission-confirm-cancel")
+            .expect("Cancel button on confirmation dialog");
+        visual.simulate_click(cancel_btn.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-permission-confirm-dialog")
+                .is_none()
+        });
+        assert!(
+            stub.inner.lock().unwrap().opened_panes.is_empty(),
+            "Cancel must not open System Settings"
+        );
+
+        // Clicking Request again -> confirming Open System Settings dispatches promptOnly: false.
+        let req_sr_again = visual
+            .debug_bounds("computer-use-request-screen-recording")
+            .expect("Screen Recording Request button");
+        visual.simulate_click(req_sr_again.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-permission-confirm-open")
+                .is_some()
+        });
+        let open_confirm_btn = visual
+            .debug_bounds("computer-use-permission-confirm-open")
+            .expect("Open System Settings button on confirmation dialog");
+        visual.simulate_click(open_confirm_btn.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            stub.inner.lock().unwrap().opened_panes.len() == 1
+                && v.debug_bounds("computer-use-permission-confirm-dialog")
+                    .is_none()
         });
         assert_eq!(
             stub.inner.lock().unwrap().opened_panes,
+            vec![ComputerUseSystemSettingsPane::ScreenRecording]
+        );
+        assert_eq!(
+            stub.inner.lock().unwrap().requested_panes,
             vec![
-                ComputerUseSystemSettingsPane::ScreenRecording,
                 ComputerUseSystemSettingsPane::Accessibility,
+                ComputerUseSystemSettingsPane::ScreenRecording,
+                ComputerUseSystemSettingsPane::ScreenRecording,
             ]
         );
-        assert_eq!(stub.inner.lock().unwrap().requested_panes.len(), 2);
 
         // 3. Grant TCC permissions externally and click Refresh:
-        // Granted rows hide Request and keep only the subtle Open Settings button.
+        //    Granted rows show status pill only — ZERO buttons!
         {
             let mut inner = stub.inner.lock().unwrap();
             inner.screen_recording = ComputerUsePermissionState::Granted;
@@ -2456,24 +2707,18 @@ mod tests {
                 .is_none(),
             "Granted Accessibility row must not show Request"
         );
-        let open_sr_granted = visual
-            .debug_bounds("computer-use-open-screen-recording")
-            .expect("Granted Screen Recording keeps Open Settings");
+        assert!(
+            visual
+                .debug_bounds("computer-use-open-screen-recording")
+                .is_none(),
+            "Granted Screen Recording row must have zero buttons"
+        );
         assert!(
             visual
                 .debug_bounds("computer-use-open-accessibility")
-                .is_some(),
-            "Granted Accessibility keeps Open Settings"
+                .is_none(),
+            "Granted Accessibility row must have zero buttons"
         );
-        visual.simulate_click(open_sr_granted.center(), Default::default());
-        wait_until(&mut visual, |_| {
-            stub.inner.lock().unwrap().opened_panes.len() == 3
-        });
-        assert_eq!(
-            stub.inner.lock().unwrap().opened_panes[2],
-            ComputerUseSystemSettingsPane::ScreenRecording
-        );
-        assert_eq!(stub.inner.lock().unwrap().requested_panes.len(), 2);
 
         // 4. Invalid bundle ID shows inline error without hitting RPC.
         page.update(&mut visual, |p, cx| {
@@ -2733,7 +2978,11 @@ mod tests {
         assert!(visual.debug_bounds("computer-use-default-effort-low").is_none());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
 
-        // Open unified divider-free soft-inset CU picker.
+        // Open unified 360px floating frosted CU popover.
+        let permissions_top_before = visual
+            .debug_bounds("computer-use-tcc-screen-recording")
+            .expect("permissions row before open")
+            .top();
         let trigger = visual
             .debug_bounds("computer-use-default-model-trigger")
             .expect("default model trigger");
@@ -2741,6 +2990,22 @@ mod tests {
         wait_until(&mut visual, |v| {
             v.debug_bounds("settings-cu-model-row-0").is_some()
         });
+        let menu_bounds = visual
+            .debug_bounds("computer-use-default-model-menu")
+            .expect("floating 360px default model popover");
+        let menu_width = f32::from(menu_bounds.size.width);
+        assert!(
+            (354.0..=362.0).contains(&menu_width),
+            "Settings CU model popover must match 360px floating width (never stretched to 720px), got {menu_width}"
+        );
+        let permissions_top_after = visual
+            .debug_bounds("computer-use-tcc-screen-recording")
+            .expect("permissions row after open")
+            .top();
+        assert!(
+            (f32::from(permissions_top_after) - f32::from(permissions_top_before)).abs() <= 0.5,
+            "opening floating CU popover must not push down Settings cards below"
+        );
         // Follow chat (`default_model: None`) must NOT render an empty Thinking tray.
         assert!(
             visual.debug_bounds("settings-cu-thinking-block").is_none(),
@@ -2757,6 +3022,11 @@ mod tests {
             .debug_bounds("settings-cu-opt-cursor")
             .expect("Settings Cursor tile");
         for tile in [tile_follow, tile_bg, tile_cursor] {
+            let tile_w = f32::from(tile.size.width);
+            assert!(
+                (106.0..=114.0).contains(&tile_w),
+                "Settings CU icon tile width inside 360px popover must be ~110px, got {tile_w}"
+            );
             assert!(
                 (f32::from(tile.size.height) - 56.0).abs() <= 1.0,
                 "Settings CU icon tile height must be ~56px, got {:?}",
@@ -2976,5 +3246,138 @@ mod tests {
         });
         assert!(visual.debug_bounds("settings-cu-thinking-block").is_none());
         assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+
+        // 6. Clicking outside closes the floating popover cleanly (`on_mouse_down_out`).
+        visual.simulate_click(gpui::point(px(12.0), px(12.0)), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| !p.model_picker.is_open())
+        });
+    }
+
+    #[gpui::test]
+    fn computer_use_page_popover_keeps_40px_rows_with_many_models_and_closes_on_remote_switch(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut initial = ComputerUseStubState::local_ready_but_off();
+        initial.settings.enabled = true;
+        // 1 base openai-codex model + 12 extra = 13 models (> 276px viewport).
+        initial.extra_codex_models = 12;
+        let stub = ComputerUseStub::new(initial);
+        let engine = {
+            let _guard = rt.enter();
+            crate::state::EngineHandle::for_service(stub.clone())
+        };
+
+        let (state, target) = cx.update(|cx| {
+            gpui_tokio::init(cx);
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            let state = cx.new(|_| {
+                let mut s = AppState::new();
+                s.set_engine_for_test(engine);
+                s.devices.push(cypher_proto::Device {
+                    id: "remote-linux".into(),
+                    name: "Linux Server".into(),
+                    platform: "linux".into(),
+                    last_seen_at: Some(chrono::Utc::now()),
+                    created_at: None,
+                    version: Some("0.4.21".into()),
+                });
+                s
+            });
+            let target = cx.new(|cx| DeviceTarget::new(state.clone(), cx));
+            (state, target)
+        });
+        let window = cx.open_window(gpui::size(px(960.0), px(1200.0)), |_, cx| {
+            ComputerUsePage::new(state.clone(), target.clone(), cx)
+        });
+        let page = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                matches!(p.snapshot, Loadable::Ready(_)) && matches!(p.models, Loadable::Ready(_))
+            })
+        });
+
+        let trigger = visual
+            .debug_bounds("computer-use-default-model-trigger")
+            .expect("default model trigger");
+        visual.simulate_click(trigger.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("settings-cu-model-row-0").is_some()
+        });
+
+        let menu = visual
+            .debug_bounds("computer-use-default-model-menu")
+            .expect("360px popover");
+        let width = f32::from(menu.size.width);
+        assert!(
+            (354.0..=362.0).contains(&width),
+            "popover width must stay ~360px, got {width}"
+        );
+
+        const SETTINGS_CU_ROW_SELECTORS: [&str; 13] = [
+            "settings-cu-model-row-0",
+            "settings-cu-model-row-1",
+            "settings-cu-model-row-2",
+            "settings-cu-model-row-3",
+            "settings-cu-model-row-4",
+            "settings-cu-model-row-5",
+            "settings-cu-model-row-6",
+            "settings-cu-model-row-7",
+            "settings-cu-model-row-8",
+            "settings-cu-model-row-9",
+            "settings-cu-model-row-10",
+            "settings-cu-model-row-11",
+            "settings-cu-model-row-12",
+        ];
+        let mut checked_rows = 0usize;
+        for sel in SETTINGS_CU_ROW_SELECTORS {
+            if let Some(bounds) = visual.debug_bounds(sel) {
+                let h = f32::from(bounds.size.height);
+                assert!(
+                    (39.0..=41.0).contains(&h),
+                    "Settings {sel} must stay 40px tall (flex_none) with 13 models, got {h}"
+                );
+                checked_rows += 1;
+            }
+        }
+        assert!(
+            checked_rows >= 10,
+            "expected >= 10 laid-out Settings CU model rows, checked {checked_rows}"
+        );
+
+        // Switching to a remote device closes the popover and clears any modal with ZERO RPCs.
+        let calls_before = stub.inner.lock().unwrap().rpc_calls.len();
+        target.update(&mut visual, |t, cx| {
+            t.select(Some("remote-linux".into()), cx).unwrap();
+        });
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-switch-local").is_some()
+        });
+        assert!(
+            page.read_with(&visual, |p, _| !p.model_picker.is_open()
+                && p.model_picker.get().is_none()
+                && p.permission_confirm.is_none()),
+            "switching to remote device must close model popover and clear permission modal"
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-model-menu")
+                .is_none(),
+            "model popover must unmount when switching to remote device"
+        );
+        assert_eq!(
+            stub.inner.lock().unwrap().rpc_calls.len(),
+            calls_before,
+            "switching to remote device must issue zero extra RPCs"
+        );
     }
 }

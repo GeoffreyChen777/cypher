@@ -1305,6 +1305,7 @@ impl Pickers {
         let mut el = div()
             .id(("model-row", ix))
             .debug_selector(move || selector.clone())
+            .flex_none()
             .h(px(40.0))
             .px(px(11.0))
             .rounded(px(9.0))

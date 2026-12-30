@@ -2461,3 +2461,146 @@ fn computer_use_effective_dedicated_harness_resolves_antigravity_pi_claude_and_f
         Some(HarnessId::ClaudeCode)
     );
 }
+
+#[gpui::test]
+fn model_and_cu_pickers_keep_40px_row_height_without_flex_shrink_with_many_models(
+    cx: &mut gpui::TestAppContext,
+) {
+    use gpui::AppContext;
+
+    const MODEL_COUNT: usize = 14;
+    let (state, pickers) = cx.update(|cx| {
+        cx.set_reduce_motion(true);
+        cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        crate::widgets::text_input::init(cx);
+        let state = cx.new(|_| {
+            let mut s = AppState::new();
+            s.local_device_id = Some("local-mac".into());
+            s.computer_use = Some(eligible_computer_use_status(true, true, true));
+            s.chats.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": "chat-many-models", "deviceId": "local-mac", "archived": false,
+                    "createdAt": chrono::Utc::now(),
+                    "config": {
+                        "harness": "pi", "model": "openai-codex/gpt-6-model-00",
+                        "reasoning": "high", "sandbox": "workspace-write",
+                    },
+                }))
+                .unwrap(),
+            );
+            s.selected_chat = Some("chat-many-models".into());
+            s.set_transcript(vec![cu_tool_transcript_entry("desktop_windows")]);
+            s
+        });
+        let pickers = cx.new(|cx| {
+            let mut p = Pickers::new(state.clone(), cx);
+            p.catalog_owner = Some("local-mac".into());
+            p.harnesses = Loadable::Ready(vec![HarnessDescriptor {
+                id: HarnessId::Pi,
+                name: "Pi".into(),
+                supports_steering: true,
+                steering_mode: cypher_proto::SteeringMode::StepBoundary,
+                reasoning_levels: Vec::new(),
+                installed: true,
+                enabled: Some(true),
+            }]);
+            let many_models: Vec<Model> = (0..MODEL_COUNT)
+                .map(|i| {
+                    bare_model(
+                        &format!("openai-codex/gpt-6-model-{i:02}"),
+                        &format!("GPT-6 Model {i:02}"),
+                    )
+                })
+                .collect();
+            p.store_models(HarnessId::Pi, Loadable::Ready(many_models));
+            p
+        });
+        (state, pickers)
+    });
+    let _ = &state;
+
+    let window = cx.open_window(gpui::size(px(800.0), px(720.0)), |_, _| PickerHarnessView {
+        pickers: pickers.clone(),
+        width: 560.0,
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    redraw_visual(&mut visual);
+
+    // 1. Open Chat Model Picker with 14 models (> 276px viewport) -> every row must stay 40px tall.
+    const CHAT_SELECTORS: [&str; MODEL_COUNT] = [
+        "model-row-0",
+        "model-row-1",
+        "model-row-2",
+        "model-row-3",
+        "model-row-4",
+        "model-row-5",
+        "model-row-6",
+        "model-row-7",
+        "model-row-8",
+        "model-row-9",
+        "model-row-10",
+        "model-row-11",
+        "model-row-12",
+        "model-row-13",
+    ];
+    let model_btn = visual.debug_bounds("picker-model").expect("model chip");
+    visual.simulate_click(model_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("model-picker-popover").is_some());
+    let mut checked_chat_rows = 0usize;
+    for sel in CHAT_SELECTORS {
+        if let Some(bounds) = visual.debug_bounds(sel) {
+            let h = f32::from(bounds.size.height);
+            assert!(
+                (39.0..=41.0).contains(&h),
+                "chat {sel} must stay 40px tall (flex_none) even with {MODEL_COUNT} models, got {h}"
+            );
+            checked_chat_rows += 1;
+        }
+    }
+    assert!(
+        checked_chat_rows >= 10,
+        "expected >= 10 laid-out chat model rows, checked {checked_chat_rows}"
+    );
+    pickers.update(&mut visual, |p, cx| p.close(cx));
+    redraw_visual(&mut visual);
+
+    // 2. Open standalone CU session popover with 14 models -> every row must stay 40px tall.
+    const CU_SELECTORS: [&str; MODEL_COUNT] = [
+        "cu-model-row-0",
+        "cu-model-row-1",
+        "cu-model-row-2",
+        "cu-model-row-3",
+        "cu-model-row-4",
+        "cu-model-row-5",
+        "cu-model-row-6",
+        "cu-model-row-7",
+        "cu-model-row-8",
+        "cu-model-row-9",
+        "cu-model-row-10",
+        "cu-model-row-11",
+        "cu-model-row-12",
+        "cu-model-row-13",
+    ];
+    let cu_btn = visual
+        .debug_bounds("picker-computer-use")
+        .expect("CU chip");
+    visual.simulate_click(cu_btn.center(), Default::default());
+    redraw_visual(&mut visual);
+    assert!(visual.debug_bounds("cu-session-popover").is_some());
+    let mut checked_cu_rows = 0usize;
+    for sel in CU_SELECTORS {
+        if let Some(bounds) = visual.debug_bounds(sel) {
+            let h = f32::from(bounds.size.height);
+            assert!(
+                (39.0..=41.0).contains(&h),
+                "CU {sel} must stay 40px tall (flex_none) even with {MODEL_COUNT} models, got {h}"
+            );
+            checked_cu_rows += 1;
+        }
+    }
+    assert!(
+        checked_cu_rows >= 10,
+        "expected >= 10 laid-out CU model rows, checked {checked_cu_rows}"
+    );
+}

@@ -10,8 +10,8 @@ use crate::policy::AccessPolicy;
 use crate::screenshot::{ScreenshotOutput, ScreenshotRequest};
 use crate::types::{
     AppTargetQuery, DesktopTarget, FrameSignature, HitTestResult, HudState, OpenAppOutcome,
-    OverlayEffect, Point, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane, TccStatus,
-    WindowInfo,
+    OverlayEffect, Point, ResolvedAppInfo, SpiCapabilities, SystemSettingsPane,
+    TccPermissionRequestOutcome, TccStatus, WindowInfo,
 };
 
 /// Platform backend implementing macOS Computer Use primitives (or a mock / stub).
@@ -64,8 +64,12 @@ pub trait DesktopBackend: Send + Sync {
     fn tcc_status(&self) -> DesktopResult<TccStatus>;
 
     /// Trigger the native macOS TCC authorization prompt for `pane` without directly
-    /// launching System Settings.
-    fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()>;
+    /// launching System Settings, reporting whether a native dialog appeared or if
+    /// System Settings confirmation is required.
+    fn request_tcc_permission(
+        &self,
+        pane: SystemSettingsPane,
+    ) -> DesktopResult<TccPermissionRequestOutcome>;
 
     /// Open a macOS System Settings privacy pane.
     fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()>;

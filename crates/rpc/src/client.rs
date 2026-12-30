@@ -6,10 +6,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::{ClientFrame, RpcError, ServerFrame};
+
+/// Result of a prompt-only macOS Computer Use TCC permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUsePermissionPromptOutcome {
+    /// The permission is already granted (or became granted immediately).
+    Granted,
+    /// macOS presented a native authorization prompt.
+    PromptShown,
+    /// macOS suppressed prompting; caller should confirm with the user before opening System Settings.
+    NeedsSystemSettings,
+}
 
 /// Per-stream queue depth. Bounded: route_frame awaits a full queue, pausing
 /// the connection reader — transport backpressure instead of unbounded growth
@@ -409,18 +422,24 @@ impl RpcClient {
     }
 
     /// Trigger the native macOS TCC permission prompt for Computer Use without
-    /// directly launching System Settings.
+    /// directly launching System Settings, returning whether a native prompt appeared
+    /// or System Settings confirmation is required.
     pub async fn request_computer_use_permission(
         &self,
         pane: cypher_proto::ComputerUseSystemSettingsPane,
-    ) -> Result<(), RpcError> {
-        let _ = self
+    ) -> Result<ComputerUsePermissionPromptOutcome, RpcError> {
+        let value = self
             .call(
                 crate::methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
                 serde_json::json!({ "pane": pane, "promptOnly": true }),
             )
             .await?;
-        Ok(())
+        let outcome = value
+            .get("outcome")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ComputerUsePermissionPromptOutcome>(v).ok())
+            .unwrap_or(ComputerUsePermissionPromptOutcome::NeedsSystemSettings);
+        Ok(outcome)
     }
 
     /// Open a macOS System Settings privacy pane for Computer Use permissions.

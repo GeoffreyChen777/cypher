@@ -60,7 +60,7 @@ pub use types::{
     DesktopTarget, FRAME_SIGNATURE_GRID_H, FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FocusMode,
     FrameDiffMetrics, FrameSignature, HitTestResult, HudMode, HudState, OpenAppOutcome,
     OverlayEffect, Point, Rect, ResolvedAppInfo, SpiCapabilities, SurfaceKind, SystemSettingsPane,
-    TccStatus, UserDecision, WindowInfo, WindowSurface,
+    TccPermissionRequestOutcome, TccStatus, UserDecision, WindowInfo, WindowSurface,
 };
 
 /// Construct the platform-native [`DesktopBackend`] (macOS Obj-C ARC bridge on macOS,

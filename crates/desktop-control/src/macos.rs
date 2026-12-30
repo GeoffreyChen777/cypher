@@ -23,7 +23,7 @@ use crate::system::{self, ActivateOutcome, Driver, Environment, Event, SystemInp
 use crate::types::{
     AppTargetQuery, BlockedReason, DeliveryRoute, DesktopTarget, FRAME_SIGNATURE_LEN, FocusMode,
     FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect, Point, ResolvedAppInfo,
-    SpiCapabilities, SystemSettingsPane, TccStatus, WindowInfo,
+    SpiCapabilities, SystemSettingsPane, TccPermissionRequestOutcome, TccStatus, WindowInfo,
 };
 
 const CYPHER_DC_OK: i32 = 0;
@@ -39,6 +39,10 @@ const CYPHER_DC_ERR_ABORTED: i32 = 9;
 
 const CYPHER_DC_ROUTE_BACKGROUND_AX: i32 = 0;
 const CYPHER_DC_ROUTE_BACKGROUND_PID: i32 = 1;
+
+const CYPHER_DC_TCC_ALREADY_GRANTED: i32 = 1;
+const CYPHER_DC_TCC_PROMPT_SHOWN: i32 = 2;
+const CYPHER_DC_TCC_NEEDS_SETTINGS: i32 = 3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -213,7 +217,11 @@ unsafe extern "C" {
         count_out: *mut u32,
         err_out: *mut *mut c_char,
     ) -> i32;
-    fn cypher_dc_request_tcc_permission(pane: i32, err_out: *mut *mut c_char) -> i32;
+    fn cypher_dc_request_tcc_permission(
+        pane: i32,
+        outcome_out: *mut i32,
+        err_out: *mut *mut c_char,
+    ) -> i32;
     fn cypher_dc_open_system_settings(pane: i32, err_out: *mut *mut c_char) -> i32;
 
     fn cypher_dc_list_windows(
@@ -585,14 +593,27 @@ impl DesktopBackend for NativeDesktopBackend {
         })
     }
 
-    fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+    fn request_tcc_permission(
+        &self,
+        pane: SystemSettingsPane,
+    ) -> DesktopResult<TccPermissionRequestOutcome> {
         let pane_id = match pane {
             SystemSettingsPane::Accessibility => 0,
             SystemSettingsPane::ScreenRecording => 1,
         };
+        let mut outcome_code: i32 = 0;
         let mut err_ptr: *mut c_char = ptr::null_mut();
-        let status = unsafe { cypher_dc_request_tcc_permission(pane_id, &mut err_ptr) };
-        map_status(status, err_ptr, None)
+        let status =
+            unsafe { cypher_dc_request_tcc_permission(pane_id, &mut outcome_code, &mut err_ptr) };
+        map_status(status, err_ptr, None)?;
+        match outcome_code {
+            CYPHER_DC_TCC_ALREADY_GRANTED => Ok(TccPermissionRequestOutcome::Granted),
+            CYPHER_DC_TCC_PROMPT_SHOWN => Ok(TccPermissionRequestOutcome::PromptShown),
+            CYPHER_DC_TCC_NEEDS_SETTINGS => Ok(TccPermissionRequestOutcome::NeedsSystemSettings),
+            other => Err(DesktopError::Platform {
+                detail: format!("unexpected TCC permission request outcome code: {other}"),
+            }),
+        }
     }
 
     fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {

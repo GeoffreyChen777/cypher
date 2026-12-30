@@ -10,7 +10,8 @@ use cypher_desktop_control::{
     MAX_BATCH_ACTIONS, MAX_SCREENSHOT_DIMENSION, MAX_WAIT_MS, MockDesktopBackend, MockDisplay,
     MockInstalledApp, MouseButton, OverlayEffect, Point, Rect, ResolvedAppInfo,
     ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotRequest, SystemSettingsPane,
-    TccPermission, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode, UiRefEntry, UiRefTable,
+    TccPermission, TccPermissionRequestOutcome, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode,
+    UiRefEntry, UiRefTable,
     UnsupportedDesktopBackend, WindowInfo, annotate_screenshot_marker, chunk_utf16_for_cgevent,
     execute_action_batch, execute_action_batch_with_wait, is_default_blocked_app_name,
     is_default_blocked_bundle_id, normalize_app_name, prune_and_cap_tree, validate_action,
@@ -1022,18 +1023,43 @@ fn mock_end_to_end_flow_tcc_hud_settings_screenshot_ax_and_input() {
         .with_windows(vec![safari])
         .with_ui_tree(42, tree);
 
-    // TCC check + prompt-only request vs System Settings deep links.
+    // TCC check + prompt-only request outcomes vs System Settings deep links.
     assert!(backend.tcc_status().unwrap().all_granted());
-    backend
-        .request_tcc_permission(SystemSettingsPane::ScreenRecording)
-        .unwrap();
-    backend
-        .request_tcc_permission(SystemSettingsPane::Accessibility)
-        .unwrap();
+    backend.set_permission_request_outcome(
+        SystemSettingsPane::ScreenRecording,
+        TccPermissionRequestOutcome::NeedsSystemSettings,
+    );
+    backend.set_permission_request_outcome(
+        SystemSettingsPane::Accessibility,
+        TccPermissionRequestOutcome::PromptShown,
+    );
+    assert_eq!(
+        backend
+            .request_tcc_permission(SystemSettingsPane::ScreenRecording)
+            .unwrap(),
+        TccPermissionRequestOutcome::NeedsSystemSettings
+    );
+    assert_eq!(
+        backend
+            .request_tcc_permission(SystemSettingsPane::Accessibility)
+            .unwrap(),
+        TccPermissionRequestOutcome::PromptShown
+    );
+    backend.set_permission_request_outcome(
+        SystemSettingsPane::Accessibility,
+        TccPermissionRequestOutcome::Granted,
+    );
+    assert_eq!(
+        backend
+            .request_tcc_permission(SystemSettingsPane::Accessibility)
+            .unwrap(),
+        TccPermissionRequestOutcome::Granted
+    );
     assert_eq!(
         backend.requested_permissions(),
         vec![
             SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
             SystemSettingsPane::Accessibility,
         ]
     );
@@ -1058,6 +1084,7 @@ fn mock_end_to_end_flow_tcc_hud_settings_screenshot_ax_and_input() {
         backend.requested_permissions(),
         vec![
             SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
             SystemSettingsPane::Accessibility,
         ]
     );

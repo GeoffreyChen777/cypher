@@ -750,23 +750,171 @@ CypherDcStatus cypher_dc_count_modifying_keyboard_taps(uint32_t *count_out, char
     return CYPHER_DC_OK;
 }
 
-CypherDcStatus cypher_dc_request_tcc_permission(int32_t pane, char **err_out) {
+static NSRunningApplication *live_frontmost_application(void);
+
+static BOOL is_tcc_granted_for_pane(int32_t pane) {
+    if (pane == CYPHER_DC_PANE_ACCESSIBILITY) {
+        return AXIsProcessTrusted() ? YES : NO;
+    }
+    if (pane == CYPHER_DC_PANE_SCREEN_RECORDING) {
+        return CGPreflightScreenCaptureAccess() ? YES : NO;
+    }
+    return NO;
+}
+
+static BOOL is_tcc_prompt_owner_name(NSString *name) {
+    if (!name || name.length == 0) {
+        return NO;
+    }
+    static NSArray<NSString *> *kPromptOwners = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        kPromptOwners = @[
+            @"UniversalAccessAuthWarn",
+            @"CoreServicesUIAgent",
+            @"UserNotificationCenter",
+            @"SecurityAgent",
+            @"ScreenCaptureUI",
+            @"screencaptureui",
+        ];
+    });
+    for (NSString *candidate in kPromptOwners) {
+        if ([name caseInsensitiveCompare:candidate] == NSOrderedSame) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static NSSet<NSNumber *> *snapshot_tcc_prompt_window_ids(void) {
+    NSMutableSet<NSNumber *> *ids = [NSMutableSet set];
+    CFArrayRef rawList = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly,
+        kCGNullWindowID
+    );
+    if (!rawList) {
+        return ids;
+    }
+    NSArray *windows = (__bridge_transfer NSArray *)rawList;
+    for (NSDictionary *info in windows) {
+        NSString *owner = info[(__bridge NSString *)kCGWindowOwnerName];
+        if (![owner isKindOfClass:[NSString class]] || !is_tcc_prompt_owner_name(owner)) {
+            continue;
+        }
+        NSNumber *layerNum = info[(__bridge NSString *)kCGWindowLayer];
+        int layer = layerNum ? [layerNum intValue] : 0;
+        if (layer < 3) {
+            continue;
+        }
+        NSNumber *alphaNum = info[(__bridge NSString *)kCGWindowAlpha];
+        if (alphaNum && [alphaNum doubleValue] <= 0.001) {
+            continue;
+        }
+        NSDictionary *boundsDict = info[(__bridge NSString *)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (!boundsDict ||
+            !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) {
+            continue;
+        }
+        if (bounds.size.width < 120.0 || bounds.size.height < 80.0) {
+            continue;
+        }
+        NSNumber *widNum = info[(__bridge NSString *)kCGWindowNumber];
+        if (widNum && [widNum unsignedIntValue] != 0) {
+            [ids addObject:widNum];
+        }
+    }
+    return ids;
+}
+
+static BOOL frontmost_is_tcc_prompt_agent(void) {
+    NSRunningApplication *front = live_frontmost_application();
+    if (!front) {
+        return NO;
+    }
+    if (is_tcc_prompt_owner_name(front.localizedName)) {
+        return YES;
+    }
+    NSString *execName = front.executableURL.lastPathComponent;
+    if (is_tcc_prompt_owner_name(execName)) {
+        return YES;
+    }
+    return NO;
+}
+
+CypherDcStatus cypher_dc_request_tcc_permission(
+    int32_t pane,
+    int32_t *outcome_out,
+    char **err_out
+) {
     @autoreleasepool {
-        if (pane == CYPHER_DC_PANE_ACCESSIBILITY) {
-            if (!AXIsProcessTrusted()) {
-                NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
-                (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-            }
-            return CYPHER_DC_OK;
-        } else if (pane == CYPHER_DC_PANE_SCREEN_RECORDING) {
-            if (!CGPreflightScreenCaptureAccess()) {
-                (void)CGRequestScreenCaptureAccess();
-            }
-            return CYPHER_DC_OK;
-        } else {
+        if (!outcome_out) {
+            set_error(err_out, @"outcome_out must not be NULL");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        if (pane != CYPHER_DC_PANE_ACCESSIBILITY &&
+            pane != CYPHER_DC_PANE_SCREEN_RECORDING) {
             set_error(err_out, @"unknown TCC permission pane");
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
+        if (is_tcc_granted_for_pane(pane)) {
+            *outcome_out = CYPHER_DC_TCC_ALREADY_GRANTED;
+            return CYPHER_DC_OK;
+        }
+
+        NSSet<NSNumber *> *beforeWindowIds = snapshot_tcc_prompt_window_ids();
+        BOOL frontWasTccAgent = frontmost_is_tcc_prompt_agent();
+
+        void (^triggerPrompt)(void) = ^{
+            @autoreleasepool {
+                if (pane == CYPHER_DC_PANE_ACCESSIBILITY) {
+                    NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
+                    (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+                } else {
+                    (void)CGRequestScreenCaptureAccess();
+                }
+            }
+        };
+
+        if (NSThread.isMainThread) {
+            triggerPrompt();
+        } else {
+            const int64_t budget = 500 * NSEC_PER_MSEC;
+            dispatch_semaphore_t done = dispatch_semaphore_create(0);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                triggerPrompt();
+                dispatch_semaphore_signal(done);
+            });
+            (void)dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, budget));
+        }
+
+        // Poll briefly on the calling non-main thread (up to 300ms: 6 x 50ms) to distinguish
+        // a newly presented macOS authorization dialog from silent TCC prompt suppression
+        // (e.g., macOS 26 Screen Recording). Never open System Settings directly here.
+        const int kPolls = NSThread.isMainThread ? 1 : 6;
+        for (int i = 0; i < kPolls; i++) {
+            if (!NSThread.isMainThread) {
+                usleep(50 * 1000);
+            }
+            if (is_tcc_granted_for_pane(pane)) {
+                *outcome_out = CYPHER_DC_TCC_ALREADY_GRANTED;
+                return CYPHER_DC_OK;
+            }
+            NSSet<NSNumber *> *nowWindowIds = snapshot_tcc_prompt_window_ids();
+            for (NSNumber *wid in nowWindowIds) {
+                if (![beforeWindowIds containsObject:wid]) {
+                    *outcome_out = CYPHER_DC_TCC_PROMPT_SHOWN;
+                    return CYPHER_DC_OK;
+                }
+            }
+            if (!frontWasTccAgent && frontmost_is_tcc_prompt_agent()) {
+                *outcome_out = CYPHER_DC_TCC_PROMPT_SHOWN;
+                return CYPHER_DC_OK;
+            }
+        }
+
+        *outcome_out = CYPHER_DC_TCC_NEEDS_SETTINGS;
+        return CYPHER_DC_OK;
     }
 }
 

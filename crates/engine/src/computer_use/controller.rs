@@ -15,9 +15,9 @@ use cypher_desktop_control::{
     ImageFormat,
     MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, POST_ACTION_OUTLINE_MAX_BYTES, Point,
     ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput,
-    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
-    WindowInfo, approved_operation, normalize_app_name, system::is_eligible_system_action,
-    validate_batch,
+    ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission,
+    TccPermissionRequestOutcome, TccStatus, UiRefTable, WindowInfo, approved_operation,
+    normalize_app_name, system::is_eligible_system_action, validate_batch,
 };
 use cypher_proto::{
     ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
@@ -991,11 +991,12 @@ impl DesktopController {
     }
 
     /// Trigger the native macOS TCC authorization prompt for `pane` on the local desktop host
-    /// without directly launching System Settings.
+    /// without directly launching System Settings, reporting whether a native prompt appeared
+    /// or System Settings confirmation is needed.
     pub fn request_tcc_permission(
         &self,
         pane: ComputerUseSystemSettingsPane,
-    ) -> Result<(), EngineError> {
+    ) -> Result<TccPermissionRequestOutcome, EngineError> {
         let host = lock(&self.inner.host).clone();
         if !host.local_desktop_mode {
             return Err(EngineError::Other(
