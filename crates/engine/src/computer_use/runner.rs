@@ -266,6 +266,8 @@ pub(super) fn refusal_code(error: &str) -> &'static str {
         "decision.cancelled",
         "decision.session-changed",
         "decision.unavailable",
+        "ax.disabled",
+        "ax.protected",
         "ax.generation-required",
         "ax.press-only",
         "ax.press-unconfirmed",
@@ -662,6 +664,9 @@ impl Drop for SubRunCleanupGuard {
         {
             active.remove(&self.chat_id);
         }
+        drop(active);
+        // Never leak Tier 3 keyboard stickiness across separate desktop_run calls.
+        self.inner.clear_system_target_for_chat(&self.chat_id);
     }
 }
 

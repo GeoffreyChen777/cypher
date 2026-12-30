@@ -731,17 +731,17 @@ async fn denied_chords_or_mid_text_input_cannot_spill_into_a_second_field() {
         );
         assert!(m.sink.lock().unwrap().events.is_empty());
     }
-    // Non-destructive editing/navigation chords (cmd+a, cmd+c, cmd+v, escape) are allowed in v3.
+    // Non-destructive editing/navigation chords (cmd+d, cmd+c, cmd+v, escape) are allowed in v3.
     {
         let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
         let _g = shot(&d).await;
-        for spec in ["cmd+c", "cmd+v", "escape"] {
+        for spec in ["cmd+d", "cmd+c", "cmd+v", "escape"] {
             let res = act(&d, json!({"action":{"type":"hotkey","spec":spec}}))
                 .await
                 .unwrap();
             assert_eq!(res["deliveryRoute"], "system_input", "{spec}");
         }
-        assert!(m.sink.lock().unwrap().events.len() >= 6);
+        assert!(m.sink.lock().unwrap().events.len() >= 8);
     }
     let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
     let g = shot(&d).await;
@@ -756,4 +756,338 @@ async fn denied_chords_or_mid_text_input_cannot_spill_into_a_second_field() {
     assert_eq!(s.events[1].kind, "keyUp");
     assert!(s.events[1].cleanup);
     assert_eq!(s.events[1].flags, 0);
+}
+
+#[tokio::test]
+async fn system_target_does_not_force_tier3_when_user_switches_away_or_rebinds() {
+    let (_dir, d, m, _) = rig(CU_SYSTEM_ACK);
+    // Simulate real macOS where TypeText/Hotkey return needs_system_input=false unless
+    // forced by continuing_system_target.
+    m.sink.lock().unwrap().visual = false;
+
+    let mut windows = sample_windows();
+    for w in &mut windows {
+        w.is_focused = w.window_id == WIN_SAFARI;
+    }
+    m.set_windows(windows.clone());
+
+    // Step 1: Drag forces Tier 3 (`system_input`) and sets `system_target` on the lock.
+    let g = shot(&d).await;
+    let drag_res = act(&d, drag(g, 80)).await.unwrap();
+    assert_eq!(drag_res["deliveryRoute"], "system_input");
+    let sys_events_after_drag = m.sink.lock().unwrap().events.len();
+    assert!(sys_events_after_drag >= 3);
+
+    // Step 2: While WIN_SAFARI is STILL the live frontmost focused window, keyboard actions
+    // continue seamlessly in Tier 3 (`continuing_system_target == true`), including `cmd+d`.
+    let hk_live = act(&d, json!({"action":{"type":"hotkey","spec":"cmd+d"}}))
+        .await
+        .unwrap();
+    assert_eq!(hk_live["deliveryRoute"], "system_input");
+    let sys_events_after_live_hk = m.sink.lock().unwrap().events.len();
+    assert!(sys_events_after_live_hk > sys_events_after_drag);
+
+    // Step 3: User switches away to another app (WIN_NOTES becomes frontmost).
+    // Subsequent Hotkey and TypeText targeting WIN_SAFARI MUST NOT force Tier 3 or steal focus;
+    // they fall through to Tier 2 background delivery (`background_pid`) first.
+    let mut switched = windows.clone();
+    for w in &mut switched {
+        w.is_focused = w.window_id == WIN_NOTES;
+    }
+    m.set_windows(switched);
+    let activations_before = m.sink.lock().unwrap().activations;
+
+    let hk_bg = act(&d, json!({"action":{"type":"hotkey","spec":"cmd+d"}}))
+        .await
+        .unwrap();
+    assert_eq!(hk_bg["deliveryRoute"], "background_pid");
+    let type_bg = act(&d, json!({"action":{"type":"type_text","text":"hello"}}))
+        .await
+        .unwrap();
+    assert_eq!(type_bg["deliveryRoute"], "background_pid");
+    assert_eq!(m.sink.lock().unwrap().activations, activations_before);
+    assert_eq!(m.sink.lock().unwrap().events.len(), sys_events_after_live_hk);
+    assert_eq!(m.frontmost_pid().unwrap(), Some(NOTES_PID));
+
+    // Step 4: Re-arm system_target with a Tier 3 drag while WIN_SAFARI is focused, then call
+    // `desktop_windows(focus)` -> must clear `system_target` so the next TypeText uses Tier 2.
+    m.set_windows(windows.clone());
+    let g2 = shot(&d).await;
+    let drag2 = act(&d, drag(g2, 80)).await.unwrap();
+    assert_eq!(drag2["deliveryRoute"], "system_input");
+    d.execute_tool(
+        "visual",
+        "desktop_windows",
+        json!({"action":"focus","windowId":WIN_SAFARI,"observe":false}),
+        None,
+    )
+    .await
+    .unwrap();
+    let after_focus = act(
+        &d,
+        json!({"action":{"type":"type_text","text":"after-focus"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_focus["deliveryRoute"], "background_pid");
+
+    // Step 5: Re-arm system_target with a Tier 3 drag, then call `desktop_windows(open_app)`
+    // -> must also clear `system_target` so the next Hotkey uses Tier 2.
+    let g3 = shot(&d).await;
+    let drag3 = act(&d, drag(g3, 80)).await.unwrap();
+    assert_eq!(drag3["deliveryRoute"], "system_input");
+    d.execute_tool(
+        "visual",
+        "desktop_windows",
+        json!({"action":"open_app","appName":"Safari","activate":true,"observe":false}),
+        None,
+    )
+    .await
+    .unwrap();
+    let after_open = act(&d, json!({"action":{"type":"hotkey","spec":"cmd+d"}}))
+        .await
+        .unwrap();
+    assert_eq!(after_open["deliveryRoute"], "background_pid");
+}
+
+#[tokio::test]
+async fn system_target_clears_between_desktop_run_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    // Simulate real macOS where TypeText/Hotkey only use Tier 3 if sticky `system_target` forces it.
+    mock.sink.lock().unwrap().visual = false;
+    let mut windows = sample_windows();
+    for w in &mut windows {
+        w.is_focused = w.window_id == WIN_SAFARI;
+    }
+    mock.set_windows(windows);
+
+    let desktop_slot: Arc<Mutex<Option<Arc<RpcClient>>>> = Arc::new(Mutex::new(None));
+    let sub_run_counter = Arc::new(AtomicUsize::new(0));
+    let run2_routes = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let (parent_tx, parent_rx) = mpsc::unbounded_channel();
+    let parent_rx_slot = Arc::new(Mutex::new(Some(parent_rx)));
+    let parent_harness = TestHarness::new(HarnessId::Antigravity, "FakeAgy", move |_req, _ctrl| {
+        let rx = parent_rx_slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("parent stream once");
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let sub_desktop = Arc::clone(&desktop_slot);
+    let sub_counter = Arc::clone(&sub_run_counter);
+    let sub_run2_routes = Arc::clone(&run2_routes);
+    let sub_harness = TestHarness::new(HarnessId::Pi, "FakeFastPi", move |req, controls| {
+        let run_idx = sub_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let desktop = sub_desktop.lock().unwrap().clone().expect("desktop ready");
+        let grant = controls
+            .host
+            .desktop_grant
+            .as_ref()
+            .unwrap()
+            .expose_to_driver()
+            .to_owned();
+        let parent_chat = controls.host.chat_id.clone().expect("parent chat_id");
+        let routes_out = Arc::clone(&sub_run2_routes);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                req.model.as_deref().unwrap_or("fast"),
+                &req.cwd,
+                &format!("sub-sess-{run_idx}"),
+                &format!("sub-msg-{run_idx}"),
+            ));
+            let call = |tool: &str, args: Value| {
+                desktop.call_as::<DesktopToolReply>(
+                    methods::DESKTOP_TOOL,
+                    json!({
+                        "chatId": parent_chat,
+                        "tool": tool,
+                        "args": args,
+                        "desktopGrant": grant,
+                        "toolCallId": format!("sub-{run_idx}-{tool}")
+                    }),
+                )
+            };
+            if run_idx == 1 {
+                let shot_reply = call("desktop_screenshot", json!({"windowId": WIN_SAFARI}))
+                    .await
+                    .expect("run1 shot");
+                assert!(!shot_reply.is_error, "{shot_reply:?}");
+                let g = serde_json::from_str::<Value>(&shot_reply.text).unwrap()
+                    ["visualGeneration"]
+                    .as_u64()
+                    .unwrap();
+                // Drag uses Tier 3 (`system_input`) and sets `system_target` on the shared lock.
+                let drag_reply = call("desktop_act", drag(g, 80)).await.expect("run1 drag");
+                assert!(!drag_reply.is_error, "{drag_reply:?}");
+                let body: Value = serde_json::from_str(&drag_reply.text).unwrap();
+                assert_eq!(body["deliveryRoute"], "system_input");
+            } else {
+                // Run 2 starts while the SAME lock & bound window are still active and focused.
+                // `system_target` MUST have been cleared when Run 1 finished, so Hotkey & TypeText
+                // use Tier 2 (`background_pid`) instead of forcing Tier 3.
+                for action in [
+                    json!({"type":"hotkey","spec":"cmd+d"}),
+                    json!({"type":"type_text","text":"fresh-run"}),
+                ] {
+                    let act_reply = call(
+                        "desktop_act",
+                        json!({"settleMs": 0, "action": action}),
+                    )
+                    .await
+                    .expect("run2 act");
+                    assert!(!act_reply.is_error, "{act_reply:?}");
+                    let body: Value = serde_json::from_str(&act_reply.text).unwrap();
+                    routes_out
+                        .lock()
+                        .unwrap()
+                        .push(body["deliveryRoute"].as_str().unwrap().to_string());
+                }
+            }
+            let _ = tx.send(done_with(
+                DoneStatus::Completed,
+                Some("Run completed cleanly."),
+            ));
+        });
+        Ok(support::channel_stream(rx))
+    });
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent_harness));
+    registry.register(Arc::new(sub_harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock.clone())
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    *desktop_slot.lock().unwrap() = Some(Arc::new(memory_client(core.agent_rpc_service())));
+
+    let client = memory_client(core.rpc_service());
+    let agent = memory_client(core.agent_rpc_service());
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let parent_chat_id = "chat-sticky-system-target";
+    core.workspace
+        .create_chat(
+            parent_chat_id,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Antigravity,
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some(ReasoningLevel::High),
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::Pi),
+                    "openai-codex/gpt-6.1-terra",
+                    None,
+                )),
+            }),
+            Some("/tmp/cu-sticky".into()),
+        )
+        .unwrap();
+    core.workspace
+        .rename_chat(parent_chat_id, "Sticky System Target")
+        .unwrap();
+
+    core.sessions
+        .dispatch(
+            parent_chat_id,
+            HarnessId::Antigravity,
+            RunRequest {
+                prompt: "Two desktop_run calls".into(),
+                cwd: "/tmp/cu-sticky".into(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                model: Some("gemini-4-neon".into()),
+                reasoning: Some(ReasoningLevel::High),
+                model_options: Default::default(),
+                harness: Some(HarnessId::Antigravity),
+                resume: None,
+                auto_approve: false,
+                attachments: vec![],
+                pending_attachments: vec![],
+                worktree: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    parent_tx
+        .send(session_started(
+            HarnessId::Antigravity,
+            "gemini-4-neon",
+            "/tmp/cu-sticky",
+            "agy-sess-sticky",
+            "agy-msg-sticky",
+        ))
+        .unwrap();
+    wait_for(
+        || support::desktop_grant(parent_chat_id).is_some(),
+        "parent harness started",
+    )
+    .await;
+
+    let (_replay, mut parent_events) = core.sessions.subscribe(parent_chat_id, 0).unwrap();
+    let core_for_approver = Arc::clone(&core);
+    let approver = tokio::spawn(async move {
+        answer_next_approval(
+            &core_for_approver,
+            parent_chat_id,
+            &mut parent_events,
+            cypher_proto::CU_ALLOW_SESSION_ACK,
+        )
+        .await;
+    });
+
+    // Run 1: triggers Tier 3 drag and sets system_target on the shared lock.
+    let run1 = call_desktop_tool(
+        &agent,
+        parent_chat_id,
+        "desktop_run",
+        json!({"goal": "Drag in Safari", "app": "Safari"}),
+    )
+    .await
+    .unwrap();
+    assert!(!run1.is_error, "run1 failed: {}", run1.text);
+    approver.await.unwrap();
+
+    // Run 2 (same parent turn, same lock): keyboard actions must use Tier 2 (`background_pid`).
+    let run2 = call_desktop_tool(
+        &agent,
+        parent_chat_id,
+        "desktop_run",
+        json!({"goal": "Press cmd+d and type in Safari", "app": "Safari"}),
+    )
+    .await
+    .unwrap();
+    assert!(!run2.is_error, "run2 failed: {}", run2.text);
+    assert_eq!(sub_run_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *run2_routes.lock().unwrap(),
+        vec!["background_pid".to_string(), "background_pid".to_string()],
+        "Run 2 keyboard actions must not inherit sticky Tier 3 system_target from Run 1"
+    );
+
+    let _ = parent_tx.send(done_with(DoneStatus::Completed, Some("Done")));
+    core.desktop.stop_desktop_control(Some(parent_chat_id));
 }

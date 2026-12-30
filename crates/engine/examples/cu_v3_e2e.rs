@@ -879,7 +879,7 @@ mod runner {
         fixture.send_cmd("blur_focus").await;
         fixture.send_cmd("clear_hotkeys").await;
         let expected_hotkeys = [
-            "cmd+f", "cmd+l", "cmd+a", "return", "escape", "left", "right", "up", "down",
+            "cmd+d", "cmd+f", "cmd+l", "cmd+a", "return", "escape", "left", "right", "up", "down",
         ];
         for spec in expected_hotkeys {
             let hk_reply = ctrl
@@ -918,7 +918,8 @@ mod runner {
             "Tier 3 hotkeys MUST NOT leave modifier flags stuck in HIDSystemState! flags=0x{hid_flags_after:x}"
         );
         println!(
-            "PASS [Scenario 6]: All 9 hotkeys delivered with NO AXTextField focused: {:?}",
+            "PASS [Scenario 6]: All {} hotkeys delivered with NO AXTextField focused: {:?}",
+            expected_hotkeys.len(),
             st_hk.app_hotkeys_received
         );
 
@@ -1812,7 +1813,205 @@ mod runner {
         approver_task.abort();
         core.shutdown().await;
 
-        // Final clipboard invariance check across ALL 11 scenarios!
+        // ---------------------------------------------------------------------
+        // Scenario 12: Background-caller activation (macOS 14+ cooperative activation
+        //              regression), `cmd+d` Tier 3 hotkey, `[ax.disabled]` non-empty
+        //              AX error, and non-sticky Tier 3 after user switches to decoy.
+        // ---------------------------------------------------------------------
+        let bg_act_chat = "p2-bg-caller-activation";
+        let bg_act_approvals = Arc::new(AtomicUsize::new(0));
+        ctrl.set_approval_bridge(Some(make_session_approver(
+            fixture.pid,
+            CU_ALLOW_SESSION_ACK,
+            Arc::clone(&bg_act_approvals),
+        )));
+
+        // 12a. Put CuDecoyFrontApp genuinely frontmost so our test binary is NOT frontmost.
+        backend
+            .present_window_for_user(decoy.pid, None, &policy)
+            .expect("bring decoy frontmost before focus_window test");
+        decoy.wait_frontmost(&backend).await;
+        let front_before_focus = backend.frontmost_pid().unwrap();
+        assert_eq!(front_before_focus, Some(decoy.pid));
+        assert_ne!(
+            front_before_focus,
+            Some(std::process::id()),
+            "test caller MUST be in the background (not frontmost)"
+        );
+
+        // `desktop_windows(focus)` from background caller must reliably activate CuV3Fixture!
+        let focus_from_bg = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_windows",
+                json!({
+                    "action": "focus",
+                    "windowId": init.window_id,
+                    "observe": false
+                }),
+                None,
+            )
+            .await
+            .expect("focus_window from background caller must succeed on macOS 14+");
+        assert!(!focus_from_bg.is_error, "{}", focus_from_bg.text);
+        let focus_json: Value = serde_json::from_str(&focus_from_bg.text).unwrap();
+        assert_eq!(focus_json["focused"]["isFocused"], true);
+        assert_eq!(backend.frontmost_pid().unwrap(), Some(fixture.pid));
+        fixture
+            .wait_until("fixture active & main window key after bg focus_window", |s| {
+                s.is_active && s.main_window_is_key
+            })
+            .await;
+
+        // 12b. Put CuDecoyFrontApp genuinely frontmost AGAIN so our test binary is in the
+        //      background, then prove Tier 3 `system_activate` + `click` activates CuV3Fixture
+        //      and lands the click on the WebView Submit button!
+        backend
+            .present_window_for_user(decoy.pid, None, &policy)
+            .expect("bring decoy frontmost before Tier 3 system_activate test");
+        decoy.wait_frontmost(&backend).await;
+        assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
+        assert_ne!(backend.frontmost_pid().unwrap(), Some(std::process::id()));
+
+        let submits_before_bg_t3 = fixture.read_state().unwrap().dom.web_submit_count;
+        let bg_t3_click = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_act",
+                json!({
+                    "coordinateSpace": "screen",
+                    "action": { "type": "click", "x": ws_x, "y": ws_y }
+                }),
+                None,
+            )
+            .await
+            .expect("Tier 3 system_activate + click from background caller must succeed");
+        assert!(!bg_t3_click.is_error, "{}", bg_t3_click.text);
+        let bg_t3_json: Value = serde_json::from_str(&bg_t3_click.text).unwrap();
+        assert_eq!(bg_t3_json["deliveryRoute"], "system_input");
+        assert_eq!(backend.frontmost_pid().unwrap(), Some(fixture.pid));
+        fixture
+            .wait_until("webSubmitCount incremented from background-caller Tier 3 click", |s| {
+                s.dom.web_submit_count == submits_before_bg_t3 + 1
+            })
+            .await;
+
+        // 12c. `cmd+d` permitted in Tier 3 while fixture is frontmost!
+        fixture.send_cmd("clear_hotkeys").await;
+        let cmd_d_reply = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_act",
+                json!({ "action": { "type": "hotkey", "spec": "cmd+d" } }),
+                None,
+            )
+            .await
+            .expect("cmd+d must be permitted in Tier 3 system keyboard delivery");
+        assert!(!cmd_d_reply.is_error, "{}", cmd_d_reply.text);
+        let cmd_d_json: Value = serde_json::from_str(&cmd_d_reply.text).unwrap();
+        assert_eq!(cmd_d_json["deliveryRoute"], "system_input");
+        fixture
+            .wait_until("cmd+d received by fixture", |s| {
+                s.app_hotkeys_received.iter().any(|k| k == "cmd+d")
+            })
+            .await;
+
+        // 12d. After user switches back to CuDecoyFrontApp, Tier 3 stickiness MUST drop so
+        //      subsequent `cmd+d` uses Tier 2 (`background_pid`) and does NOT steal focus!
+        backend
+            .present_window_for_user(decoy.pid, None, &policy)
+            .expect("switch focus back to decoy to simulate user switching to Terminal");
+        let decoy_before_bg_hk = decoy.wait_frontmost(&backend).await;
+        fixture.send_cmd("clear_hotkeys").await;
+        let bg_hk_reply = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_act",
+                json!({ "action": { "type": "hotkey", "spec": "cmd+d" } }),
+                None,
+            )
+            .await
+            .expect("cmd+d after user switched away must fall back to Tier 2 cleanly");
+        assert!(!bg_hk_reply.is_error, "{}", bg_hk_reply.text);
+        let bg_hk_json: Value = serde_json::from_str(&bg_hk_reply.text).unwrap();
+        assert_eq!(
+            bg_hk_json["deliveryRoute"], "background_pid",
+            "expected Tier 2 background delivery when user switched away, got {}",
+            bg_hk_reply.text
+        );
+        assert_eq!(backend.frontmost_pid().unwrap(), Some(decoy.pid));
+        assert_eq!(
+            decoy.read_state().unwrap().resignations,
+            decoy_before_bg_hk.resignations,
+            "Tier 2 hotkey after switching away must not steal focus from decoy"
+        );
+
+        // 12e. Inspect Secondary Window & verify `ax_press` and `ax_set_value` on `[disabled]`
+        //      AXTextField return a clear, non-empty `[ax.disabled]` error (never `invalid argument: `).
+        let sec_inspect = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_inspect_ui",
+                json!({ "windowId": init.secondary_window_id }),
+                None,
+            )
+            .await
+            .expect("inspect secondary window for disabled field");
+        assert!(!sec_inspect.is_error, "{}", sec_inspect.text);
+        let sec_ins_json: Value = serde_json::from_str(&sec_inspect.text).unwrap();
+        let sec_gen = sec_ins_json["generation"].as_u64().unwrap();
+        let sec_outline = sec_ins_json["outline"].as_str().unwrap_or("");
+        let disabled_ref = sec_outline
+            .lines()
+            .find(|l| l.contains("Disabled Route Field") && l.contains("[disabled]"))
+            .and_then(|l| {
+                let start = l.find("[e")? + 1;
+                let end = l[start..].find(']')? + start;
+                Some(l[start..end].to_string())
+            })
+            .unwrap_or_else(|| {
+                panic!("expected '[disabled]' Disabled Route Field in outline:\n{sec_outline}")
+            });
+        let press_disabled_err = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_act",
+                json!({
+                    "expectedGeneration": sec_gen,
+                    "action": { "type": "ax_press", "refId": disabled_ref }
+                }),
+                None,
+            )
+            .await
+            .expect_err("ax_press on disabled field must fail")
+            .to_string();
+        assert!(
+            press_disabled_err.contains("[ax.disabled]"),
+            "ax_press on disabled field must return [ax.disabled], got: {press_disabled_err:?}"
+        );
+        let set_disabled_err = ctrl
+            .execute_tool(
+                bg_act_chat,
+                "desktop_act",
+                json!({
+                    "expectedGeneration": sec_gen,
+                    "action": { "type": "ax_set_value", "refId": disabled_ref, "value": "Kings Cross" }
+                }),
+                None,
+            )
+            .await
+            .expect_err("ax_set_value on disabled field must fail")
+            .to_string();
+        assert!(
+            set_disabled_err.contains("[ax.disabled]"),
+            "ax_set_value on disabled field must return [ax.disabled], got: {set_disabled_err:?}"
+        );
+        ctrl.stop_desktop_control(Some(bg_act_chat));
+        println!(
+            "PASS [Scenario 12]: Background-caller focus_window + Tier 3 system_activate/click succeeded while CuDecoyFrontApp was frontmost, cmd+d delivered, Tier 3 stickiness cleared on app switch, and [ax.disabled] returned clear errors"
+        );
+
+        // Final clipboard invariance check across ALL 12 scenarios!
         let final_st = fixture.read_state().unwrap();
         assert_eq!(
             final_st.pasteboard_change_count, clipboard_start,
@@ -1835,7 +2034,7 @@ mod runner {
         let f_pid = fixture.pid;
         drop(fixture);
         wait_pid_dead(f_pid, "CuV3Fixture").await;
-        println!("=== PILLAR 2 ALL 11 SCENARIOS PASSED ===");
+        println!("=== PILLAR 2 ALL 12 SCENARIOS PASSED ===");
     }
 
     // =========================================================================

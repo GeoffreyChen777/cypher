@@ -591,11 +591,13 @@ impl<D: Driver> Sequence<'_, D> {
 
 /// Returns `true` if `spec` is an allowed non-destructive hotkey for system keyboard delivery.
 ///
-/// Explicitly permits navigation, editing, and standard app shortcuts (`Cmd+L/F/T/N/W/A/C/V/Z`,
-/// `Return`, `Tab`, `Space`, `Backspace`, `ForwardDelete`, `Escape`, arrows, `Home`/`End`/
-/// `PageUp`/`PageDown`, plus safe `Shift`/`Option`/`Control` combinations) while strictly
-/// excluding destructive or OS-hijacking chords (`Cmd+Q`, `Cmd+Tab`, `Cmd+Space`, `Cmd+H`,
-/// `Cmd+M`, `Cmd+Backspace`, `Cmd+Opt+Esc`, `Ctrl+Cmd+Q`, `Ctrl+arrows`, `Fn+*`).
+/// Permits standard navigation, editing, and non-destructive app shortcuts (including `Cmd+D`,
+/// `Cmd+B/E/I/J/O/U/Y`, `Cmd+L/F/T/N/W/A/C/V/Z`, digits, punctuation, `Return`, `Tab`, `Space`,
+/// `Backspace`, `ForwardDelete`, `Escape`, arrows, `Home`/`End`/`PageUp`/`PageDown`, and safe
+/// `Shift`/`Option`/`Control` combinations) while strictly blocking dangerous or OS-level chords
+/// (`Cmd+Q`, `Cmd+Shift+Q`, `Cmd+Opt+Esc`, `Ctrl+Cmd+Q`, `Cmd+H`, `Cmd+Opt+H`, `Cmd+M`,
+/// `Cmd+Opt+M`, `Cmd+Tab`, `Cmd+Shift+Tab`, `Cmd+Space`, `Cmd+Opt+Space`, `Cmd+Backspace`,
+/// `Cmd+ForwardDelete`, `Cmd+Esc`, `Opt+Esc`, `Cmd+Shift+3/4/5/6`, `Ctrl+Arrows`, `Fn+*`).
 pub fn is_eligible_system_hotkey(spec: &HotkeySpec) -> bool {
     if spec.validate().is_err() {
         return false;
@@ -617,11 +619,23 @@ pub fn is_eligible_system_hotkey(spec: &HotkeySpec) -> bool {
         0x24 | 0x30 | 0x31 | 0x33 | 0x35 | 0x73..=0x75 | 0x77 | 0x79 | 0x7B..=0x7E
     );
     let is_arrows_or_bounds = matches!(code, 0x73 | 0x74 | 0x77 | 0x79 | 0x7B..=0x7E);
+    // Standard letters (a-z), digits (0-9), and punctuation (excludes F-keys, Tab, Space, Backspace, ForwardDelete, Esc).
+    let is_ascii_letter = matches!(
+        code,
+        0x00..=0x09 | 0x0B..=0x11 | 0x1F | 0x20 | 0x22 | 0x23 | 0x25 | 0x26 | 0x28 | 0x2D | 0x2E
+    );
+    let is_digit = matches!(code, 0x12..=0x17 | 0x19 | 0x1A | 0x1C | 0x1D);
+    let is_punct = matches!(
+        code,
+        0x18 | 0x1B | 0x1E | 0x21 | 0x27 | 0x29..=0x2C | 0x2F | 0x32
+    );
+    let is_cmd_safe_base =
+        is_ascii_letter || is_digit || is_punct || code == 0x24 || is_arrows_or_bounds;
 
     match mods.as_slice() {
         // Unmodified navigation / editing / Esc / Space / Return / Tab / Backspace / Delete
         [] => is_nav_or_edit,
-        // Shift + navigation / editing
+        // Shift + navigation / editing (never Shift+Esc)
         [KeyModifier::Shift] => is_nav_or_edit && code != 0x35,
         // Option (or Option+Shift) + word/line navigation & word deletion (never Option+Esc)
         [KeyModifier::Option] | [KeyModifier::Option, KeyModifier::Shift] => {
@@ -646,54 +660,49 @@ pub fn is_eligible_system_hotkey(spec: &HotkeySpec) -> bool {
                 | 0x79 /* pagedown */
         ),
         [KeyModifier::Control, KeyModifier::Shift] => code == 0x30, // Ctrl+Shift+Tab
-        // Command + common non-destructive app shortcuts
-        // Explicitly EXCLUDES: Q(0x0C), H(0x04), M(0x2E), Tab(0x30), Space(0x31), Backspace(0x33), ForwardDelete(0x75)
-        [KeyModifier::Command] => matches!(
-            code,
-            0x00 /* a */
-                | 0x08 /* c */
-                | 0x03 /* f */
-                | 0x05 /* g */
-                | 0x28 /* k */
-                | 0x25 /* l */
-                | 0x2D /* n */
-                | 0x23 /* p */
-                | 0x0F /* r */
-                | 0x01 /* s */
-                | 0x11 /* t */
-                | 0x09 /* v */
-                | 0x0D /* w */
-                | 0x07 /* x */
-                | 0x06 /* z */
-                | 0x1D /* 0 */
-                | 0x12..=0x17 /* 1..6 */
-                | 0x19..=0x1C /* 9, 7, minus, 8 */
-                | 0x18 /* equal/plus */
-                | 0x1E /* ] */
-                | 0x21 /* [ */
-                | 0x24 /* return */
-                | 0x7B..=0x7E /* arrows */
-        ),
-        // Command+Shift + non-destructive companions (Redo, Find Prev, Reopen Tab, Paste plain, selection)
-        [KeyModifier::Command, KeyModifier::Shift] => matches!(
-            code,
-            0x06 /* z */
-                | 0x05 /* g */
-                | 0x11 /* t */
-                | 0x2D /* n */
-                | 0x03 /* f */
-                | 0x25 /* l */
-                | 0x28 /* k */
-                | 0x23 /* p */
-                | 0x09 /* v */
-                | 0x1E /* ] */
-                | 0x21 /* [ */
-                | 0x7B..=0x7E /* arrows */
-        ),
-        // Command+Option + safe search/navigation (explicitly excludes Cmd+Opt+Esc, Cmd+Opt+H)
+        // Command + non-destructive app shortcuts (denylist over standard letters/digits/punct/nav/arrows).
+        // Strictly blocks: Cmd+Q (Quit), Cmd+H (Hide), Cmd+M (Minimize), plus Tab/Space/Backspace/ForwardDelete/Esc
+        // (excluded by `is_cmd_safe_base`).
+        [KeyModifier::Command] => {
+            is_cmd_safe_base
+                && !matches!(
+                    code,
+                    0x0C /* q */
+                        | 0x04 /* h */
+                        | 0x2E /* m */
+                        | 0x30 /* tab */
+                        | 0x31 /* space */
+                        | 0x33 /* backspace */
+                        | 0x35 /* escape */
+                        | 0x75 /* forwarddelete */
+                )
+        }
+        // Command+Shift + non-destructive app shortcuts.
+        // Strictly blocks: Cmd+Shift+Q (Log out), Cmd+Shift+3/4/5/6 (macOS Screenshot/Recording),
+        // plus Tab/Space/Backspace/ForwardDelete/Esc (App switcher / Spotlight / Empty Trash).
+        [KeyModifier::Command, KeyModifier::Shift] => {
+            is_cmd_safe_base
+                && !matches!(
+                    code,
+                    0x0C /* q */
+                        | 0x14 /* 3 */
+                        | 0x15 /* 4 */
+                        | 0x16 /* 6 */
+                        | 0x17 /* 5 */
+                        | 0x30 /* tab */
+                        | 0x31 /* space */
+                        | 0x33 /* backspace */
+                        | 0x35 /* escape */
+                        | 0x75 /* forwarddelete */
+                )
+        }
+        // Command+Option + safe search/navigation
+        // Strictly excludes Cmd+Opt+Esc (Force Quit), Cmd+Opt+H (Hide others), Cmd+Opt+M (Minimize all),
+        // Cmd+Opt+Space (Spotlight).
         [KeyModifier::Command, KeyModifier::Option] => {
             matches!(code, 0x03 /* f */ | 0x25 /* l */ | 0x7B /* left */ | 0x7C /* right */)
         }
+        // All other combinations (including Ctrl+Cmd+Q Lock Screen and Fn+*) remain strictly blocked.
         _ => false,
     }
 }

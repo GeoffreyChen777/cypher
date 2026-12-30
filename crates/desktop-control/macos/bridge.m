@@ -868,19 +868,105 @@ static NSRunningApplication *live_frontmost_application(void) {
     return [[NSWorkspace sharedWorkspace] frontmostApplication];
 }
 
-static BOOL activate_running_app_compat(NSRunningApplication *app) {
-    if (!app || app.processIdentifier == getpid() || cancelled()) return NO;
-    if (verified_front(app.processIdentifier, 0)) return YES;
-    if (!deliver(^{ [app activateWithOptions:0]; })) return NO;
-    // LaunchServices may switch processes before AX reports the new focus.
-    // Verify the actual result, not a cached isActive or the request's return value.
-    CFTimeInterval deadline = CACurrentMediaTime() + 0.4;
+static void raise_ax_window_front(AXUIElementRef axWin) {
+    if (!axWin || !AXIsProcessTrusted()) return;
+    AXUIElementSetMessagingTimeout(axWin, 0.25f);
+    if (copy_ax_bool_attr(axWin, kAXMinimizedAttribute, NO)) {
+        (void)AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanFalse);
+    }
+    (void)AXUIElementSetAttributeValue(axWin, kAXMainAttribute, kCFBooleanTrue);
+    (void)AXUIElementPerformAction(axWin, kAXRaiseAction);
+}
+
+// Brings a policy-checked, non-self target app (and optional AX window) forward even
+// when Cypher is NOT frontmost. On macOS 14+, cooperative activation via
+// -[NSRunningApplication activateWithOptions:0] is silently ignored from a background
+// caller. Setting kAXFrontmostAttribute via Accessibility (which Cypher holds TCC for),
+// raising the exact target window, and calling NSApplicationActivateIgnoringOtherApps
+// reliably switches focus to the approved target.
+static BOOL request_app_and_window_frontmost(NSRunningApplication *app, AXUIElementRef axWin) {
+    if (!app || app.terminated) return NO;
+    pid_t pid = app.processIdentifier;
+    if (pid <= 0 || pid == getpid()) return NO;
+
+    if (app.hidden) {
+        [app unhide];
+    }
+
+    if (axWin && AXIsProcessTrusted()) {
+        AXUIElementSetMessagingTimeout(axWin, 0.25f);
+        if (copy_ax_bool_attr(axWin, kAXMinimizedAttribute, NO)) {
+            (void)AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanFalse);
+        }
+    }
+
+    BOOL axFrontRequested = NO;
+    if (AXIsProcessTrusted()) {
+        AXUIElementRef appAx = AXUIElementCreateApplication(pid);
+        if (appAx) {
+            AXUIElementSetMessagingTimeout(appAx, 0.25f);
+            if (AXUIElementSetAttributeValue(appAx, kAXFrontmostAttribute, kCFBooleanTrue) ==
+                kAXErrorSuccess) {
+                axFrontRequested = YES;
+            }
+            CFRelease(appAx);
+        }
+    }
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    BOOL appKitRequested = [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+
+    if (axWin) {
+        raise_ax_window_front(axWin);
+    }
+
+    return axFrontRequested || appKitRequested || verified_front(pid, 0);
+}
+
+static BOOL activate_app_window_deliver(
+    NSRunningApplication *app,
+    CGWindowID wid,
+    AXUIElementRef axWin
+) {
+    if (!app || app.terminated || app.processIdentifier <= 0 ||
+        app.processIdentifier == getpid() || cancelled()) {
+        return NO;
+    }
+    pid_t pid = app.processIdentifier;
+    if (verified_front(pid, wid)) return YES;
+
+    cypher_dc_release_bg_focus();
+
+    __block BOOL accepted = NO;
+    if (!deliver(^{
+        accepted = request_app_and_window_frontmost(app, axWin);
+    }) || !accepted) {
+        return NO;
+    }
+
+    // LaunchServices / WindowServer may switch processes asynchronously before AX
+    // reports the new focus. Poll up to 600ms verifying actual focus, and re-issue
+    // kAXMainAttribute/kAXRaiseAction once after the app becomes frontmost if a
+    // sibling window initially held key focus.
+    CFTimeInterval deadline = CACurrentMediaTime() + 0.6;
+    BOOL raisedOnce = NO;
     do {
         if (cancelled() || app.terminated) return NO;
-        if (verified_front(app.processIdentifier, 0)) return YES;
+        if (wid != 0 && !window_matches(pid, wid, YES)) return NO;
+        if (verified_front(pid, wid)) return YES;
+        if (!raisedOnce && axWin && verified_front(pid, 0)) {
+            raisedOnce = YES;
+            if (!deliver(^{ raise_ax_window_front(axWin); })) return NO;
+        }
         usleep(10000);
     } while (CACurrentMediaTime() < deadline);
-    return NO;
+    return verified_front(pid, wid);
+}
+
+static BOOL activate_running_app_compat(NSRunningApplication *app) {
+    return activate_app_window_deliver(app, 0, NULL);
 }
 
 CypherDcStatus cypher_dc_focus_window(
@@ -938,14 +1024,10 @@ CypherDcStatus cypher_dc_focus_window(
         cypher_dc_release_bg_focus();
         AXUIElementRef axWin = copy_ax_window_for_cg_window(pid, window_id, CGRectZero, nil);
         if (!axWin) return CYPHER_DC_ERR_NOT_FOUND;
-        BOOL activated = window_matches(pid, window_id, YES) && activate_running_app_compat(app);
-        if (activated && window_matches(pid, window_id, YES) &&
-            verified_front(pid,0) && !cancelled()) {
-            AXUIElementSetMessagingTimeout(axWin, 0.3f);
-            deliver(^{ AXUIElementPerformAction(axWin, kAXRaiseAction); });
-        }
+        BOOL activated = window_matches(pid, window_id, YES) &&
+            activate_app_window_deliver(app, window_id, axWin);
         CFRelease(axWin);
-        if (!activated || !verified_front(pid,window_id) || !window_matches(pid, window_id, YES)) {
+        if (!activated || !verified_front(pid, window_id) || !window_matches(pid, window_id, YES)) {
             set_error(err_out, @"Could not confirm focused window");
             return CYPHER_DC_ERR_SYSTEM;
         }
@@ -1612,10 +1694,9 @@ CypherDcStatus cypher_dc_present_window_for_user(
         if (app.isHidden) {
             [app unhide];
         }
-        [app activateWithOptions:0];
 
+        AXUIElementRef targetWin = NULL;
         if (AXIsProcessTrusted()) {
-            AXUIElementRef targetWin = NULL;
             if (window_id != 0) {
                 targetWin = copy_ax_window_for_cg_window_unscoped(targetPid, (CGWindowID)window_id);
                 if (!targetWin) {
@@ -1657,14 +1738,20 @@ CypherDcStatus cypher_dc_present_window_for_user(
                     CFRelease(appElem);
                 }
             }
+        }
 
-            if (targetWin) {
-                AXUIElementSetMessagingTimeout(targetWin, 0.3f);
-                if (copy_ax_bool_attr(targetWin, kAXMinimizedAttribute, NO)) {
-                    (void)AXUIElementSetAttributeValue(targetWin, kAXMinimizedAttribute, kCFBooleanFalse);
-                }
-                (void)AXUIElementSetAttributeValue(targetWin, kAXMainAttribute, kCFBooleanTrue);
-                (void)AXUIElementPerformAction(targetWin, kAXRaiseAction);
+        (void)request_app_and_window_frontmost(app, targetWin);
+
+        if (targetWin) {
+            // Brief best-effort poll so if another sibling window took focus on
+            // activation, we re-raise targetWin and its attached sheets once frontmost.
+            CFTimeInterval deadline = CACurrentMediaTime() + 0.3;
+            while (!app.isTerminated && !verified_front(targetPid, 0) &&
+                   CACurrentMediaTime() < deadline) {
+                usleep(10000);
+            }
+            if (!app.isTerminated) {
+                raise_ax_window_front(targetWin);
 
                 // Also raise any attached sheet/dialog so permission prompts sit on top.
                 id sheetsObj = surface_attr(targetWin, CFSTR("AXSheets"));
@@ -1691,8 +1778,8 @@ CypherDcStatus cypher_dc_present_window_for_user(
                         }
                     }
                 }
-                CFRelease(targetWin);
             }
+            CFRelease(targetWin);
         }
         return CYPHER_DC_OK;
     }
@@ -2968,8 +3055,14 @@ static CypherDcStatus press_embedded_button(NSDictionary *ref, uint64_t generati
         if (current) [g_ax_elements removeObjectForKey:@(token)];
         os_unfair_lock_unlock(&g_ax_lock);
         if (current) err = AXUIElementPerformAction(elem,kAXPressAction);
-    })) return CYPHER_DC_ERR_ABORTED;
-    if (!current) return CYPHER_DC_ERR_STALE_REF;
+    })) {
+        set_error(err_out, @"AXPress aborted");
+        return CYPHER_DC_ERR_ABORTED;
+    }
+    if (!current) {
+        set_error(err_out, @"AX embedded button handle was already consumed or invalidated; inspect again.");
+        return CYPHER_DC_ERR_STALE_REF;
+    }
     if (err) {
         set_error(err_out,@"[ax.press-unconfirmed] AXPress attempted; outcome unknown. "
             "Do not repeat or switch routes. Inspect the result or stop.");
@@ -2999,22 +3092,47 @@ CypherDcStatus cypher_dc_ax_press(uint64_t generation, uint64_t native_token, ui
         AXUIElementRef elem = (__bridge AXUIElementRef)obj;
         // Prefer AXPick when advertised (common for tabs, pickers, sidebar rows),
         // transparently falling back to kAXPressAction.
-        if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-        if (!unprotected_control(elem,copy_ax_string_attr(elem,kAXRoleAttribute)) ||
-            !copy_ax_bool_attr(elem,kAXEnabledAttribute,NO))
+        if (!valid_ax_action(elem)) {
+            set_error(err_out, @"AX element is no longer valid or its target window changed; inspect again.");
+            return CYPHER_DC_ERR_STALE_REF;
+        }
+        NSString *role = copy_ax_string_attr(elem, kAXRoleAttribute);
+        if (!unprotected_control(elem, role)) {
+            set_error(
+                err_out,
+                @"[ax.protected] AX element is a secure, unknown, or unreadable control and cannot be pressed via AX."
+            );
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        if (!copy_ax_bool_attr(elem, kAXEnabledAttribute, NO)) {
+            set_error(
+                err_out,
+                @"[ax.disabled] AX element is marked disabled (AXEnabled=false) and cannot be pressed via AX; click its visible coordinates instead if it is an interactive field/button."
+            );
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
         NSArray<NSString *> *actions = copy_ax_actions(elem);
         AXUIElementSetMessagingTimeout(elem, 0.5f);
         __block AXError err = kAXErrorActionUnsupported;
         if ([actions containsObject:@"AXPick"]) {
-            if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-            if (!deliver(^{ err = AXUIElementPerformAction(elem, CFSTR("AXPick")); }))
+            if (!valid_ax_action(elem)) {
+                set_error(err_out, @"AX element is no longer valid or its target window changed; inspect again.");
+                return CYPHER_DC_ERR_STALE_REF;
+            }
+            if (!deliver(^{ err = AXUIElementPerformAction(elem, CFSTR("AXPick")); })) {
+                set_error(err_out, @"AXPick aborted");
                 return CYPHER_DC_ERR_ABORTED;
+            }
         }
         if (err == kAXErrorActionUnsupported) {
-            if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-            if (!deliver(^{ err = AXUIElementPerformAction(elem, kAXPressAction); }))
+            if (!valid_ax_action(elem)) {
+                set_error(err_out, @"AX element is no longer valid or its target window changed; inspect again.");
+                return CYPHER_DC_ERR_STALE_REF;
+            }
+            if (!deliver(^{ err = AXUIElementPerformAction(elem, kAXPressAction); })) {
+                set_error(err_out, @"AXPress aborted");
                 return CYPHER_DC_ERR_ABORTED;
+            }
         }
         if (err == kAXErrorInvalidUIElement) {
             set_error(err_out, @"AXUIElement is no longer valid in target application");
@@ -3045,23 +3163,45 @@ CypherDcStatus cypher_dc_ax_set_value(
             set_error(err_out, @"AX element handle was invalidated");
             return CYPHER_DC_ERR_STALE_REF;
         }
-        if ([obj isKindOfClass:NSDictionary.class]) return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        if ([obj isKindOfClass:NSDictionary.class]) {
+            set_error(err_out, @"[ax.press-only] Embedded AX button supports ax_press only, not ax_set_value.");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
         NSString *valStr = value_utf8 ? [NSString stringWithUTF8String:value_utf8] : @"";
         if (!valStr) {
             set_error(err_out, @"value is not valid UTF-8");
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
         AXUIElementRef elem = (__bridge AXUIElementRef)obj;
-        if (!valid_ax_action(elem)) return CYPHER_DC_ERR_STALE_REF;
-        if (!unprotected_control(elem,copy_ax_string_attr(elem,kAXRoleAttribute)))
+        if (!valid_ax_action(elem)) {
+            set_error(err_out, @"AX element is no longer valid or its target window changed; inspect again.");
+            return CYPHER_DC_ERR_STALE_REF;
+        }
+        NSString *role = copy_ax_string_attr(elem, kAXRoleAttribute);
+        if (!unprotected_control(elem, role)) {
+            set_error(
+                err_out,
+                @"[ax.protected] AX element is a secure, unknown, or unreadable control and cannot be modified via AX."
+            );
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+        if (!copy_ax_bool_attr(elem, kAXEnabledAttribute, YES)) {
+            set_error(
+                err_out,
+                @"[ax.disabled] AX element is marked disabled (AXEnabled=false) and cannot be modified via AX; click its visible coordinates instead if it is an interactive field."
+            );
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
         AXUIElementSetMessagingTimeout(elem, 0.5f);
         __block AXError err;
         if (!deliver(^{ err = AXUIElementSetAttributeValue(
             elem,
             kAXValueAttribute,
             (__bridge CFStringRef)valStr
-        ); })) return CYPHER_DC_ERR_ABORTED;
+        ); })) {
+            set_error(err_out, @"AXSetAttributeValue(AXValue) aborted");
+            return CYPHER_DC_ERR_ABORTED;
+        }
         if (err == kAXErrorInvalidUIElement) {
             set_error(err_out, @"AXUIElement is no longer valid in target application");
             return CYPHER_DC_ERR_STALE_REF;

@@ -1755,6 +1755,7 @@ impl DesktopController {
                 }
                 focused.is_focused = true;
                 self.inner.bind(guard, Some(&focused), true)?;
+                self.inner.clear_system_target(guard);
                 guard.update_hud("Focused window", Some(focused.app_name.clone()));
 
                 let should_observe = observe.unwrap_or_else(|| {
@@ -2103,7 +2104,10 @@ impl DesktopController {
                 .check_window(win)
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
             self.inner.bind(guard, Some(win), true)?;
+            self.inner.clear_system_target(guard);
             guard.update_hud("Opened application", Some(win.app_name.clone()));
+        } else {
+            self.inner.clear_system_target(guard);
         }
 
         let should_observe = observe.unwrap_or_else(|| {
@@ -2933,13 +2937,38 @@ impl DesktopController {
             .as_ref()
             .filter(|a| a.lock_id == guard.lock_id)
             .and_then(|a| a.visual.as_ref().map(visual::clone_visual_frame));
-        let continuing_system_target = expected_window.as_ref().is_some_and(|win| {
+        let has_matching_system_target = expected_window.as_ref().is_some_and(|win| {
             lock(&self.inner.lock_state)
                 .as_ref()
                 .filter(|a| a.lock_id == guard.lock_id)
                 .and_then(|a| a.system_target.as_ref())
                 .is_some_and(|(w, _)| same_window(w, win))
         });
+        let continuing_system_target = if has_matching_system_target
+            && let Some(win) = expected_window.as_ref()
+        {
+            let backend = Arc::clone(guard.backend());
+            let win_clone = win.clone();
+            let is_live_focused = tokio::task::spawn_blocking(move || {
+                if backend.frontmost_pid().ok().flatten() != Some(win_clone.pid) {
+                    return false;
+                }
+                backend.system_environment(&win_clone).is_some_and(|env| {
+                    env.front == win_clone.pid && env.focused_window == win_clone.window_id
+                })
+            })
+            .await
+            .unwrap_or(false);
+            if !is_live_focused {
+                // Target window is no longer the live frontmost focused window (e.g. user
+                // switched to Terminal); drop stale Tier 3 stickiness so TypeText/Hotkey
+                // tries Tier 2 background delivery first without stealing focus.
+                self.inner.clear_system_target(guard);
+            }
+            is_live_focused
+        } else {
+            false
+        };
 
         let act_start = std::time::Instant::now();
         let mut completed: Vec<ActionOutcome> = Vec::with_capacity(actions.len());
@@ -4583,6 +4612,24 @@ impl DesktopInner {
         }
     }
 
+    pub(super) fn clear_system_target(&self, guard: &DesktopGuard) {
+        if let Some(active) = lock(&self.lock_state)
+            .as_mut()
+            .filter(|a| a.lock_id == guard.lock_id)
+        {
+            active.system_target = None;
+        }
+    }
+
+    pub(super) fn clear_system_target_for_chat(&self, chat_id: &str) {
+        if let Some(active) = lock(&self.lock_state)
+            .as_mut()
+            .filter(|a| a.chat_id == chat_id)
+        {
+            active.system_target = None;
+        }
+    }
+
     fn bind(
         &self,
         guard: &DesktopGuard,
@@ -4606,6 +4653,14 @@ impl DesktopInner {
             active.last_screenshot = None;
             active.image_generation = None;
             active.visual = None;
+            if let Some(next_win) = win
+                && active
+                    .system_target
+                    .as_ref()
+                    .is_some_and(|(prev, _)| !same_window(prev, next_win))
+            {
+                active.system_target = None;
+            }
             active.backend.invalidate_refs();
             if active.bound.is_some() {
                 let _ = active.backend.release_background_focus();

@@ -489,9 +489,9 @@ final class CuV3Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NST
                 self.appHotkeysReceived.append(formatted)
                 self.writeTelemetry()
             }
-            // Intercept Cmd+F / Cmd+L when not in WKWebView so AppKit never beeps.
+            // Intercept Cmd+D / Cmd+F / Cmd+L when not in WKWebView so AppKit never beeps.
             let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if mods == [.command] && (event.keyCode == 3 || event.keyCode == 37) {
+            if mods == [.command] && (event.keyCode == 2 || event.keyCode == 3 || event.keyCode == 37) {
                 if self.mainWindow.firstResponder !== self.webView {
                     return nil
                 }
@@ -538,6 +538,7 @@ final class CuV3Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NST
         let keyName: String
         switch event.keyCode {
         case 0: keyName = "a"
+        case 2: keyName = "d"
         case 3: keyName = "f"
         case 36: keyName = "return"
         case 37: keyName = "l"
@@ -768,6 +769,16 @@ final class CuV3Delegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NST
         btn.setAccessibilityLabel("Secondary Confirm")
         content.addSubview(btn)
         self.secondaryButton = btn
+
+        // Disabled AXTextField (isomorphic to Maps Directions unopened From/To fields)
+        // for verifying non-empty `[ax.disabled]` errors on ax_press / ax_set_value.
+        let disabledField = NSTextField(frame: NSRect(x: 24, y: 42, width: 372, height: 28))
+        disabledField.placeholderString = "Disabled Route Field"
+        disabledField.isEnabled = false
+        disabledField.isEditable = true
+        disabledField.setAccessibilityTitle("Disabled Route Field")
+        disabledField.setAccessibilityLabel("Disabled Route Field")
+        content.addSubview(disabledField)
 
         self.secondaryWindow = win
     }

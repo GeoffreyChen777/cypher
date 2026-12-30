@@ -320,23 +320,10 @@ int32_t cypher_dc_system_activate(SystemEnvironment env, SystemCheck check, cons
             axWin = copy_ax_window_for_cg_window_unscoped(pid, wid);
         }
 
-        __block BOOL accepted = YES;
+        __block BOOL accepted = NO;
         if (!admit_verified(^{
             if (env.activity == atomic_load(&g_input_activity) && !app.terminated) {
-                if (app.hidden) {
-                    [app unhide];
-                }
-                if (!verified_front(pid, 0)) {
-                    accepted = [app activateWithOptions:0];
-                }
-                if (axWin) {
-                    AXUIElementSetMessagingTimeout(axWin, 0.25f);
-                    if (copy_ax_bool_attr(axWin, kAXMinimizedAttribute, NO)) {
-                        (void)AXUIElementSetAttributeValue(axWin, kAXMinimizedAttribute, kCFBooleanFalse);
-                    }
-                    (void)AXUIElementSetAttributeValue(axWin, kAXMainAttribute, kCFBooleanTrue);
-                    (void)AXUIElementPerformAction(axWin, kAXRaiseAction);
-                }
+                accepted = request_app_and_window_frontmost(app, axWin);
             } else {
                 accepted = NO;
             }
@@ -367,8 +354,16 @@ int32_t cypher_dc_system_activate(SystemEnvironment env, SystemCheck check, cons
             // sibling window initially took key focus.
             if (!raisedOnce && axWin && verified_front(pid, 0)) {
                 raisedOnce = YES;
-                (void)AXUIElementSetAttributeValue(axWin, kAXMainAttribute, kCFBooleanTrue);
-                (void)AXUIElementPerformAction(axWin, kAXRaiseAction);
+                __block BOOL reRaised = NO;
+                if (!admit_verified(^{
+                    if (env.activity == atomic_load(&g_input_activity) && !app.terminated) {
+                        raise_ax_window_front(axWin);
+                        reRaised = YES;
+                    }
+                }) || !reRaised) {
+                    result = SysActivateFailed;
+                    break;
+                }
             }
             usleep(10000);
         } while (CACurrentMediaTime() < end);
