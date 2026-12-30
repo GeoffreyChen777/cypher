@@ -282,6 +282,16 @@ pub(crate) struct CuOptionTooltip {
     pub(crate) detail: SharedString,
 }
 
+/// Fixed card width for [`CuOptionTooltip`].
+///
+/// GPUI lays out `.tooltip(...)` views with `AvailableSpace::min_size()`
+/// (`MinContent`), where GPUI's `TextElement` leaves `wrap_width = None` unless
+/// an ancestor establishes a definite width. Setting an explicit `.w(...)`
+/// (with `.max_w(...)` and `.overflow_hidden()` as a safety net) ensures Taffy
+/// propagates a definite `214px` content width (`236 - 2*10 padding - 2*1 border`)
+/// to both text blocks so multi-line descriptions always wrap cleanly.
+const CU_TOOLTIP_WIDTH_PX: f32 = 236.0;
+
 impl gpui::Render for CuOptionTooltip {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
@@ -289,7 +299,9 @@ impl gpui::Render for CuOptionTooltip {
             "cu-option-tooltip",
             div()
                 .debug_selector(|| "cu-option-tooltip".into())
-                .max_w(px(232.0))
+                .w(px(CU_TOOLTIP_WIDTH_PX))
+                .max_w(px(CU_TOOLTIP_WIDTH_PX))
+                .overflow_hidden()
                 .px(px(10.0))
                 .py(px(7.0))
                 .rounded(px(8.0))
@@ -302,6 +314,10 @@ impl gpui::Render for CuOptionTooltip {
                 .gap(px(2.0))
                 .child(
                     div()
+                        .debug_selector(|| "cu-option-tooltip-title".into())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_size(px(12.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(theme.text)
@@ -309,6 +325,10 @@ impl gpui::Render for CuOptionTooltip {
                 )
                 .child(
                     div()
+                        .debug_selector(|| "cu-option-tooltip-detail".into())
+                        .w_full()
+                        .min_w_0()
+                        .whitespace_normal()
                         .text_size(px(11.0))
                         .line_height(px(15.0))
                         .text_color(theme.text_muted)
@@ -1333,13 +1353,29 @@ mod tests {
             )
         );
 
-        struct TooltipPreview {
+        struct MinSizeTooltipHost {
             tooltip: AnyView,
+            measured_root: Rc<Cell<Option<gpui::Size<Pixels>>>>,
         }
 
-        impl gpui::Render for TooltipPreview {
+        impl gpui::Render for MinSizeTooltipHost {
             fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-                div().w(px(360.0)).p(px(16.0)).child(self.tooltip.clone())
+                let tooltip = self.tooltip.clone();
+                let measured_root = self.measured_root.clone();
+                gpui::canvas(
+                    move |_bounds, window, cx| {
+                        let mut element = tooltip.clone().into_any_element();
+                        let size =
+                            element.layout_as_root(gpui::AvailableSpace::min_size(), window, cx);
+                        measured_root.set(Some(size));
+                        element.prepaint_at(gpui::Point::default(), window, cx);
+                        element
+                    },
+                    |_bounds, mut element, window, cx| {
+                        element.paint(window, cx);
+                    },
+                )
+                .size_full()
             }
         }
 
@@ -1354,7 +1390,9 @@ mod tests {
 
             for (name, title, detail) in entries {
                 let factory = cu_option_tooltip(title, detail);
-                let window = cx.open_window(gpui::size(px(400.0), px(200.0)), |window, cx| {
+                let measured_root = Rc::new(Cell::new(None));
+                let measured_for_view = measured_root.clone();
+                let window = cx.open_window(gpui::size(px(640.0), px(240.0)), |window, cx| {
                     let tooltip = factory(window, cx);
                     let entity = tooltip
                         .clone()
@@ -1362,24 +1400,140 @@ mod tests {
                         .expect("factory must produce CuOptionTooltip view");
                     assert_eq!(entity.read(cx).title.as_ref(), title, "{name} title");
                     assert_eq!(entity.read(cx).detail.as_ref(), detail, "{name} detail");
-                    TooltipPreview { tooltip }
+                    MinSizeTooltipHost {
+                        tooltip,
+                        measured_root: measured_for_view,
+                    }
                 });
                 let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
                 redraw_slider(&mut visual);
-                let bounds = visual
+                let root_size = measured_root
+                    .get()
+                    .unwrap_or_else(|| panic!("{name} root must be measured in {appearance:?}"));
+                let card = visual
                     .debug_bounds("cu-option-tooltip")
                     .unwrap_or_else(|| panic!("{name} tooltip must render in {appearance:?}"));
+                let title_bounds = visual
+                    .debug_bounds("cu-option-tooltip-title")
+                    .unwrap_or_else(|| panic!("{name} title must render in {appearance:?}"));
+                let detail_bounds = visual
+                    .debug_bounds("cu-option-tooltip-detail")
+                    .unwrap_or_else(|| panic!("{name} detail must render in {appearance:?}"));
+                let root_w = f32::from(root_size.width);
+                let root_h = f32::from(root_size.height);
+                let card_w = f32::from(card.size.width);
+                let card_h = f32::from(card.size.height);
+                let title_w = f32::from(title_bounds.size.width);
+                let title_h = f32::from(title_bounds.size.height);
+                let detail_w = f32::from(detail_bounds.size.width);
+                let detail_h = f32::from(detail_bounds.size.height);
                 assert!(
-                    f32::from(bounds.size.width) > 40.0 && f32::from(bounds.size.width) <= 232.5,
-                    "{name} tooltip width must respect max_w(232px), got {:?}",
-                    bounds.size.width
+                    (235.0..=236.5).contains(&root_w) && (235.0..=236.5).contains(&card_w),
+                    "{name} tooltip width under AvailableSpace::min_size() must be ~236px, got root={root_w} card={card_w}"
                 );
                 assert!(
-                    f32::from(bounds.size.height) >= 28.0,
-                    "{name} two-line tooltip height must be >= 28px, got {:?}",
-                    bounds.size.height
+                    title_w <= card_w - 20.0 && detail_w <= card_w - 20.0,
+                    "{name} text boxes must not overflow card horizontally: title_w={title_w} detail_w={detail_w} card_w={card_w}"
+                );
+                assert!(
+                    title_h >= 12.0
+                        && detail_bounds.right() <= card.right() - px(10.0)
+                        && detail_bounds.bottom() <= card.bottom() - px(7.0),
+                    "{name} detail bounds {detail_bounds:?} must stay inside card padding box {card:?}"
+                );
+                assert!(
+                    detail_h >= 28.0,
+                    "{name} detail text must wrap to >= 2 lines (>= 28px), got detail_h={detail_h}"
+                );
+                assert!(
+                    card_h >= 52.0 && root_h >= 52.0 && (card_h - root_h).abs() <= 0.5,
+                    "{name} tooltip card height must fit title + wrapped detail without clipping (>= 52px), got root_h={root_h} card_h={card_h}"
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn cu_option_tooltip_hover_popup_wraps_under_real_gpui_tooltip_path(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        struct HoverTarget {
+            title: &'static str,
+            detail: &'static str,
+        }
+
+        impl gpui::Render for HoverTarget {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .p(px(24.0))
+                    .child(
+                        div()
+                            .id("cu-tooltip-hover-target")
+                            .debug_selector(|| "cu-tooltip-hover-target".into())
+                            .size(px(80.0))
+                            .tooltip(cu_option_tooltip(self.title, self.detail)),
+                    )
+            }
+        }
+
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        });
+
+        let cases = [
+            ("background-only", CU_TOOLTIP_BACKGROUND_ONLY),
+            ("cursor", CU_TOOLTIP_CURSOR),
+            ("follow-session", CU_TOOLTIP_FOLLOW_CHAT_SESSION),
+        ];
+
+        for (name, (title, detail)) in cases {
+            let window = cx.open_window(gpui::size(px(640.0), px(320.0)), |_, _| HoverTarget {
+                title,
+                detail,
+            });
+            let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+            redraw_slider(&mut visual);
+
+            let target = visual
+                .debug_bounds("cu-tooltip-hover-target")
+                .expect("hover target bounds");
+            visual.simulate_mouse_move(target.center(), None, Default::default());
+            visual.executor().advance_clock(Duration::from_millis(600));
+            redraw_slider(&mut visual);
+
+            let card = visual
+                .debug_bounds("cu-option-tooltip")
+                .unwrap_or_else(|| panic!("{name} real hover tooltip must appear"));
+            let detail_bounds = visual
+                .debug_bounds("cu-option-tooltip-detail")
+                .unwrap_or_else(|| panic!("{name} real hover tooltip detail must appear"));
+            let card_w = f32::from(card.size.width);
+            let card_h = f32::from(card.size.height);
+            let detail_w = f32::from(detail_bounds.size.width);
+            let detail_h = f32::from(detail_bounds.size.height);
+            assert!(
+                (235.0..=236.5).contains(&card_w),
+                "{name} real hover tooltip width must be ~236px, got {card_w}"
+            );
+            assert!(
+                detail_w <= card_w - 20.0,
+                "{name} real hover detail width must not overflow card: detail_w={detail_w} card_w={card_w}"
+            );
+            assert!(
+                detail_bounds.right() <= card.right() - px(10.0)
+                    && detail_bounds.bottom() <= card.bottom() - px(7.0),
+                "{name} real hover detail {detail_bounds:?} must stay within card padding box {card:?}"
+            );
+            assert!(
+                detail_h >= 28.0,
+                "{name} real hover detail must wrap to >= 2 lines (>= 28px), got {detail_h}"
+            );
+            assert!(
+                card_h >= 52.0,
+                "{name} real hover card height must fit wrapped detail (>= 52px), got {card_h}"
+            );
         }
     }
 }
