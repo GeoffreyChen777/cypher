@@ -129,6 +129,7 @@ struct SideChatSheet: View {
             let chat = store.chat
             TranscriptView(store: store.session, chatId: chat.id, scroll: scroll)
                 .id(chat.id)
+                .transcriptKeyboardTracking(scroll: scroll)
                 .overlay {
                     if store.session.entries.isEmpty, store.session.pendingSends.isEmpty {
                         Text("Ask anything about the selection. The agent sees it and the recent conversation.")
@@ -173,7 +174,8 @@ struct SideChatSheet: View {
                         } else {
                             ComposerView(
                                 store: store.session, chat: chat, runLive: store.status == .working,
-                                catalog: catalog, sideChat: true)
+                                catalog: catalog, sideChat: true,
+                                onSent: { scroll.scrollToBottomAfterSend() })
                         }
                     }
                     .padding(.bottom, 8)

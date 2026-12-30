@@ -58,6 +58,11 @@ final class SessionStore {
     private(set) var connected = false
     /// Client-minted ids of sends the host hasn't materialized yet.
     private(set) var pendingSends: [PendingSend] = []
+    /// Monotonic counter incremented whenever a local send (run, steer, or
+    /// direct side-chat prompt) is successfully queued, so any mounted
+    /// `TranscriptView` knows to re-pin and scroll to the new message even if
+    /// triggered outside `ComposerView` (e.g. tablet sidebar shortcuts).
+    private(set) var localSendSequence: UInt64 = 0
     /// Messages precede the loaded window: the transcript can page back.
     private(set) var hasEarlier = false
     /// The rounds above the loaded window, for the turn scrubber: it reaches
@@ -1519,6 +1524,7 @@ final class SessionStore {
         if let directTransport { return sendDirect(prompt, isSteer: false, via: directTransport) }
         if offline {
             demoResponder?(prompt, false, MessageComment.fromAgentPrompt(agentPrompt ?? ""))
+            localSendSequence &+= 1
             return true
         }
         let messageId = UUID().uuidString.lowercased()
@@ -1544,6 +1550,7 @@ final class SessionStore {
                 messageId: messageId, text: prompt, at: nowMs(),
                 comments: MessageComment.fromAgentPrompt(agentPrompt ?? "")))
         revision &+= 1
+        localSendSequence &+= 1
         return true
     }
 
@@ -1554,6 +1561,7 @@ final class SessionStore {
         if let directTransport { return sendDirect(prompt, isSteer: true, via: directTransport) }
         if offline {
             demoResponder?(prompt, true, MessageComment.fromAgentPrompt(agentPrompt ?? ""))
+            localSendSequence &+= 1
             return true
         }
         let messageId = UUID().uuidString.lowercased()
@@ -1570,6 +1578,7 @@ final class SessionStore {
                 messageId: messageId, text: prompt, at: nowMs(), isSteer: true,
                 comments: MessageComment.fromAgentPrompt(agentPrompt ?? "")))
         revision &+= 1
+        localSendSequence &+= 1
         return true
     }
 
@@ -1613,6 +1622,7 @@ final class SessionStore {
         guard transport.send(prompt, messageId) else { return false }
         pendingSends.append(PendingSend(messageId: messageId, text: prompt, at: nowMs(), isSteer: isSteer))
         revision &+= 1
+        localSendSequence &+= 1
         return true
     }
 

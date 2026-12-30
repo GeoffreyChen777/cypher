@@ -34,11 +34,14 @@ final class SessionScrollCoordinator {
     private var retired: [String: ScrollState] = [:]
     private var insetTopGlobalY: CGFloat = 0
     private var keyboardTransitioning = false
+    private var keyboardTransitionDeadline: TimeInterval = 0
+    private var keyboardTransitionGeneration: UInt64 = 0
+    private var keyboardTransitionTimeoutTask: Task<Void, Never>?
     private var statusRowTrailing = false
 
     var active: ScrollState { current }
 
-    func state(for chatId: String) -> ScrollState {
+    func state(for chatId: String, now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> ScrollState {
         if currentChatId == chatId { return current }
         if let previousId = currentChatId {
             retired[previousId] = current
@@ -47,15 +50,32 @@ final class SessionScrollCoordinator {
         let next = ScrollState()
         next.insetTopGlobalY = insetTopGlobalY
         next.insetTopChangedAt = 0
-        next.keyboardTransitioning = keyboardTransitioning
+        if keyboardTransitioning, keyboardTransitionDeadline > 0, now >= keyboardTransitionDeadline {
+            keyboardTransitioning = false
+            keyboardTransitionDeadline = 0
+            keyboardTransitionTimeoutTask?.cancel()
+            keyboardTransitionTimeoutTask = nil
+        }
+        if keyboardTransitioning {
+            let remaining =
+                keyboardTransitionDeadline > 0
+                ? max(0.05, keyboardTransitionDeadline - now)
+                : ScrollState.keyboardTransitionTimeout
+            next.setKeyboardTransitioning(true, timeout: remaining, now: now, triggerCorrectionOnTimeout: false)
+        } else {
+            next.setKeyboardTransitioning(false, now: now, triggerCorrectionOnTimeout: false)
+        }
         next.statusRowTrailing = statusRowTrailing
         currentChatId = chatId
         current = next
         return next
     }
 
-    func activeTranscript(for chatId: String) -> (scroll: ScrollState, mountId: MountID) {
-        let scroll = state(for: chatId)
+    func activeTranscript(
+        for chatId: String,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> (scroll: ScrollState, mountId: MountID) {
+        let scroll = state(for: chatId, now: now)
         return (scroll, MountID(chatId: chatId, generation: currentGeneration))
     }
 
@@ -81,9 +101,58 @@ final class SessionScrollCoordinator {
         }
     }
 
-    func setKeyboardTransitioning(_ transitioning: Bool) {
+    func setKeyboardTransitioning(
+        _ transitioning: Bool,
+        timeout: TimeInterval = ScrollState.keyboardTransitionTimeout,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) {
+        keyboardTransitionGeneration &+= 1
+        let generation = keyboardTransitionGeneration
+        keyboardTransitionTimeoutTask?.cancel()
+        keyboardTransitionTimeoutTask = nil
         keyboardTransitioning = transitioning
-        current.keyboardTransitioning = transitioning
+        current.setKeyboardTransitioning(transitioning, timeout: timeout, now: now, triggerCorrectionOnTimeout: false)
+        guard transitioning else {
+            keyboardTransitionDeadline = 0
+            return
+        }
+        let clampedTimeout = max(0.05, timeout)
+        keyboardTransitionDeadline = now + clampedTimeout
+        keyboardTransitionTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(clampedTimeout))
+            guard let self, !Task.isCancelled, self.keyboardTransitionGeneration == generation else { return }
+            self.keyboardTransitionTimeoutTask = nil
+            guard self.keyboardTransitioning else { return }
+            self.keyboardTransitioning = false
+            self.keyboardTransitionDeadline = 0
+            self.current.setKeyboardTransitioning(false)
+            self.current.requestCorrection()
+        }
+    }
+
+    func scrollToBottomAfterSend() {
+        current.scrollToBottomAfterSend()
+    }
+
+    /// Resolves the topmost visible entry id from `visibleRowIds` in document
+    /// order. User bubble rows use `entry.id`; assistant and system rows use
+    /// `"\(entry.id)#..."` (see `TranscriptRowBuilder`).
+    nonisolated static func scrollAnchorEntryId(
+        entries: [MessageEntry],
+        visibleRowIds: [String]
+    ) -> String? {
+        guard !entries.isEmpty, !visibleRowIds.isEmpty else { return nil }
+        let visibleSet = Set(visibleRowIds)
+        let visiblePrefixes = Set(
+            visibleRowIds.compactMap { rowId -> String? in
+                guard let hash = rowId.firstIndex(of: "#") else { return nil }
+                return String(rowId[..<hash])
+            })
+        return entries.first(where: { entry in
+            visibleSet.contains(entry.id)
+                || visiblePrefixes.contains(entry.id)
+                || visibleRowIds.contains(where: { $0.hasPrefix("\(entry.id)#") })
+        })?.id
     }
 }
 
@@ -338,14 +407,9 @@ struct SessionView: View {
             return
         }
         let entries = (model.demo?.sessionStore(for: targetId) ?? model.sessionStores[targetId])?.entries ?? []
-        guard !entries.isEmpty, !savedScroll.visibleRowIds.isEmpty else { return }
-        let visibleSet = Set(savedScroll.visibleRowIds)
-        if let entryId = entries.first(where: { entry in
-            visibleSet.contains(entry.id)
-                || savedScroll.visibleRowIds.contains(where: {
-                    $0.hasPrefix("\(entry.id)/") || $0.hasPrefix("\(entry.id)-") || $0.hasPrefix("\(entry.id):")
-                })
-        })?.id {
+        if let entryId = SessionScrollCoordinator.scrollAnchorEntryId(
+            entries: entries, visibleRowIds: savedScroll.visibleRowIds)
+        {
             model.topicScrollAnchors[targetId] = entryId
         }
     }
@@ -1218,7 +1282,11 @@ struct SessionView: View {
     /// question); the composer's draft stays. A live run takes it as a
     /// steer, as the composer would.
     private func sendRequest(_ text: String, chat: Chat, store: SessionStore) -> Bool {
-        model.sendChatRequest(text, chat: chat, store: store)
+        let queued = model.sendChatRequest(text, chat: chat, store: store)
+        if queued {
+            scrollCoordinator.scrollToBottomAfterSend()
+        }
+        return queued
     }
 
     /// What `openRequestedBoard` waits on: a request, this workspace and
@@ -1824,33 +1892,12 @@ struct SessionView: View {
             .motionAnimation(Motion.fadeQuick, value: store.entries.isEmpty)
         }
         // The keyboard's own transition bounds the transcript's no-correct
-        // window; didShow/didHide land the single measured glide.
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-            // Re-arm the pin while the numbers are still honest (the
-            // keyboard inset hasn't applied yet): a few points of
-            // scroll-up breaks the pin though the feed still reads as
-            // at-bottom, and the didShow correction only lifts a PINNED
-            // feed — that near-bottom feed was left parked behind the
-            // keyboard. Same 70pt band as the re-engage rule.
-            let active = scrollCoordinator.active
-            if !active.userScrolling,
-                active.distanceFromBottom <= TranscriptView.stickThreshold
-            {
-                active.pinned = true
-            }
-            scrollCoordinator.setKeyboardTransitioning(true)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-            scrollCoordinator.setKeyboardTransitioning(false)
-            scrollCoordinator.active.requestCorrection()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-            scrollCoordinator.setKeyboardTransitioning(true)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-            scrollCoordinator.setKeyboardTransitioning(false)
-            scrollCoordinator.active.requestCorrection()
-        }
+        // window; didShow/didHide land the single measured glide (with timeout
+        // fallback if a transition is cancelled or interrupted).
+        .transcriptKeyboardTracking(
+            activeScroll: { scrollCoordinator.active },
+            setTransitioning: { scrollCoordinator.setKeyboardTransitioning($0) }
+        )
         .safeAreaBar(edge: .top, spacing: 0) {
             if chat.isHiddenFromSessions, let data = model.data, let origin = ThreadOrigin.of(chat, in: data) {
                 ThreadBanner(origin: origin, open: originAction(origin))
@@ -1962,7 +2009,8 @@ struct SessionView: View {
                             catalog: catalog, connectionRetry: connectionRetry,
                             slashMenuMaxHeight: min(
                                 SlashMenuView.defaultMaxHeight,
-                                max(160, layoutMetrics.height - 175)))
+                                max(160, layoutMetrics.height - 175)),
+                            onSent: { scrollCoordinator.scrollToBottomAfterSend() })
                     }
                 }
                 .padding(.bottom, 8)

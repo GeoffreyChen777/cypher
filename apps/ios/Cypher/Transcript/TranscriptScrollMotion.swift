@@ -73,6 +73,129 @@ struct TranscriptPinSnapshot: Equatable {
     let scrollY: CGFloat
     let viewportHeight: CGFloat
     let lastRowId: String?
+    /// True when raw scroll geometry reports the viewport stranded past the
+    /// content end (`distanceFromBottom < -1`) even if the bottom pad row was
+    /// pushed off-screen and unrealized (`padGlobalMaxY == nil`).
+    var strandedPastBottom: Bool = false
+}
+
+/// Snapshot of an in-flight earlier-page reveal (`pageEarlier()`).
+struct PendingPageReveal: Equatable {
+    let generation: UInt64
+    let pinnedToBottom: Bool
+    let baseScrollY: CGFloat
+    var baseContentHeight: CGFloat
+    let expectedFirstRowId: String
+    let addedRowCount: Int
+}
+
+/// Result of matching a layout geometry update against `PendingPageReveal`.
+enum TranscriptPageRevealOutcome: Equatable {
+    case pending
+    case pinToBottom
+    case shiftOffset(targetY: CGFloat)
+}
+
+/// Pure resolver for earlier-page reveal compensation.
+enum TranscriptPageReveal {
+    static func resolve(
+        pending: inout PendingPageReveal?,
+        pinned: Bool,
+        firstRowId: String?,
+        contentHeight: CGFloat
+    ) -> TranscriptPageRevealOutcome {
+        guard var current = pending else { return .pending }
+        // Only consume the reveal once the layout pass containing the newly
+        // prepended page's first row lands; earlier streaming growth at the
+        // tail updates the baseline height without prematurely consuming it.
+        guard firstRowId == current.expectedFirstRowId else {
+            current.baseContentHeight = contentHeight
+            pending = current
+            return .pending
+        }
+        guard abs(contentHeight - current.baseContentHeight) > 0.5 else {
+            return .pending
+        }
+        pending = nil
+        if pinned || current.pinnedToBottom {
+            return .pinToBottom
+        }
+        let delta = contentHeight - current.baseContentHeight
+        return .shiftOffset(targetY: max(0, current.baseScrollY + delta))
+    }
+}
+
+/// Result of evaluating bottom-distance scroll geometry with keyboard-inset
+/// immunity (`pad - boundary` preferred over raw `distanceFromBottom`).
+struct TranscriptBottomDistanceUpdate: Equatable {
+    var effectiveDistance: CGFloat
+    var pinned: Bool
+    var showJump: Bool
+    var atBottom: Bool
+    var shouldQueueCorrection: Bool
+}
+
+enum TranscriptBottomDistance {
+    /// Returns measured `pad - boundary` when both are valid (immune to UIKit /
+    /// SwiftUI `nativeInsetOvercount` while the keyboard is up), otherwise falls
+    /// back to raw scroll-view `distanceFromBottom`.
+    static func effective(
+        rawDistance: CGFloat,
+        padGlobalMaxY: CGFloat?,
+        boundaryGlobalY: CGFloat
+    ) -> CGFloat {
+        if boundaryGlobalY > 0, let pad = padGlobalMaxY, pad.isFinite {
+            return pad - boundaryGlobalY
+        }
+        return rawDistance
+    }
+
+    static func evaluate(
+        previousRawDistance: CGFloat,
+        rawDistance: CGFloat,
+        padGlobalMaxY: CGFloat?,
+        boundaryGlobalY: CGFloat,
+        scrollY: CGFloat,
+        pinned: Bool,
+        userScrolling: Bool,
+        allowsPinReengagement: Bool,
+        stickThreshold: CGFloat = TranscriptView.stickThreshold,
+        jumpThreshold: CGFloat = TranscriptView.jumpThreshold
+    ) -> TranscriptBottomDistanceUpdate {
+        let effective = Self.effective(
+            rawDistance: rawDistance,
+            padGlobalMaxY: padGlobalMaxY,
+            boundaryGlobalY: boundaryGlobalY)
+        let rawDelta = rawDistance - previousRawDistance
+        var nextPinned = pinned
+        var shouldQueueCorrection = false
+
+        if userScrolling, rawDelta > 1, effective > 2 {
+            // Break pin only on genuine upward scroll above the bottom edge,
+            // never on rubber-band rebound (`effective <= 2`) or keyboard inset overcount.
+            nextPinned = false
+        } else if allowsPinReengagement, !nextPinned, effective <= stickThreshold, rawDelta < 0 {
+            // Re-stick only on user scroll toward the bottom inside the band,
+            // using measured distance so re-sticking works with the keyboard up.
+            nextPinned = true
+        } else if !userScrolling {
+            let stranded = rawDistance < -1 || (effective < -1 && scrollY > 0.5)
+            if stranded {
+                shouldQueueCorrection = true
+            } else if nextPinned, rawDelta > 1, effective > stickThreshold {
+                shouldQueueCorrection = true
+            }
+        }
+
+        let showJump = !nextPinned && effective > jumpThreshold
+        let atBottom = nextPinned || effective <= stickThreshold
+        return TranscriptBottomDistanceUpdate(
+            effectiveDistance: effective,
+            pinned: nextPinned,
+            showJump: showJump,
+            atBottom: atBottom,
+            shouldQueueCorrection: shouldQueueCorrection)
+    }
 }
 
 /// Scroll action emitted by `TranscriptPinGuard.evaluate`.
@@ -142,7 +265,7 @@ struct TranscriptPinGuard {
         // Missing boundary: allow at most one unbounded jump per tail row until
         // a real boundary reports, the tail row changes, or state resets.
         guard snapshot.boundaryGlobalY > 0 else {
-            guard snapshot.pinned else { return .none }
+            guard snapshot.pinned || snapshot.strandedPastBottom else { return .none }
             if unboundedJumpRowId != snapshot.lastRowId {
                 unboundedJumpRowId = snapshot.lastRowId
                 unboundedJumpCount = 0
@@ -157,14 +280,18 @@ struct TranscriptPinGuard {
 
         // Missing bottom pad frame: bound repeated jumps for the same row and
         // boundary inside `noProgressWindow` so unrealized rows cannot spin.
+        // When an unpinned reader is stranded in blank space past content end
+        // (`strandedPastBottom`), allow one bounded clamp jump without altering
+        // `pinned`.
         guard let pad = snapshot.padGlobalMaxY else {
-            guard snapshot.pinned else { return .none }
+            guard snapshot.pinned || snapshot.strandedPastBottom else { return .none }
+            let maxJumps = snapshot.pinned ? Self.maxMissingPadJumps : 1
             let sameTarget =
                 missingPadRowId == snapshot.lastRowId
                 && abs(missingPadBoundary - snapshot.boundaryGlobalY) < 0.5
                 && now - missingPadAt < Self.noProgressWindow
             if sameTarget {
-                if missingPadCount >= Self.maxMissingPadJumps {
+                if missingPadCount >= maxJumps {
                     tripCooldown(now: now)
                     return .none
                 }
@@ -194,10 +321,11 @@ struct TranscriptPinGuard {
             return .none
         }
 
-        // Large correction (> 1 viewport): jump by row id so LazyVStack does not
-        // realize every row in between. Require a measured `viewportHeight > 0`
-        // so an unmeasured viewport never traps small nudges in repeated jumps.
-        if snapshot.viewportHeight > 0, abs(error) > snapshot.viewportHeight {
+        // Large positive correction (> 1 viewport below the boundary): jump by
+        // row id so LazyVStack does not realize every row in between. Negative
+        // overshoots (`error < 0`, including `pad <= 0`) always pull directly
+        // back across empty overscroll space via measured `scrollY + error`.
+        if snapshot.viewportHeight > 0, error > snapshot.viewportHeight {
             if case .jump(let prevRowId, let prevPad, let prevBoundary, let prevAt) = lastAttempt,
                 now - prevAt < Self.noProgressWindow,
                 prevRowId == snapshot.lastRowId,
