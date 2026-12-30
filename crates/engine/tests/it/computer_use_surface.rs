@@ -1077,3 +1077,729 @@ async fn dismissing_ordinary_sheet_clears_awaiting_observation_for_host_window()
         "acting on another window after standalone window closed and windows were listed must succeed: {notes_act:?}"
     );
 }
+
+type SurfaceHook = Arc<
+    dyn Fn(&WindowInfo, &AccessPolicy, &CancellationToken) -> DesktopResult<Option<WindowSurface>>
+        + Send
+        + Sync,
+>;
+
+struct SurfaceHookBackend {
+    inner: Arc<MockDesktopBackend>,
+    resolve_surface_hook: Mutex<Option<SurfaceHook>>,
+    resolve_window_failures: Mutex<std::collections::VecDeque<DesktopError>>,
+}
+
+impl SurfaceHookBackend {
+    fn new(inner: Arc<MockDesktopBackend>) -> Self {
+        Self {
+            inner,
+            resolve_surface_hook: Mutex::new(None),
+            resolve_window_failures: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
+
+    fn set_resolve_surface_hook(&self, hook: Option<SurfaceHook>) {
+        *self.resolve_surface_hook.lock().unwrap() = hook;
+    }
+
+    fn push_resolve_window_error(&self, err: DesktopError) {
+        self.resolve_window_failures.lock().unwrap().push_back(err);
+    }
+}
+
+impl cypher_desktop_control::DesktopBackend for SurfaceHookBackend {
+    fn process_epoch(&self, pid: u32) -> Option<u64> {
+        self.inner.process_epoch(pid)
+    }
+    fn resolve_surface(
+        &self,
+        window: &WindowInfo,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<Option<WindowSurface>> {
+        let hook = self.resolve_surface_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(window, policy, cancel)
+        } else {
+            self.inner.resolve_surface(window, policy, cancel)
+        }
+    }
+    fn system_environment(
+        &self,
+        window: &WindowInfo,
+    ) -> Option<cypher_desktop_control::system::Environment> {
+        self.inner.system_environment(window)
+    }
+    fn needs_system_input(
+        &self,
+        window: &WindowInfo,
+        action: &cypher_desktop_control::DesktopAction,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<bool> {
+        self.inner.needs_system_input(window, action, policy, cancel)
+    }
+    fn perform_system_input(
+        &self,
+        input: &cypher_desktop_control::system::SystemInput<'_>,
+    ) -> DesktopResult<cypher_desktop_control::system::SystemResult> {
+        self.inner.perform_system_input(input)
+    }
+    fn tcc_status(&self) -> DesktopResult<cypher_desktop_control::TccStatus> {
+        self.inner.tcc_status()
+    }
+    fn request_tcc_permission(
+        &self,
+        pane: cypher_desktop_control::SystemSettingsPane,
+    ) -> DesktopResult<cypher_desktop_control::TccPermissionRequestOutcome> {
+        self.inner.request_tcc_permission(pane)
+    }
+    fn open_system_settings(
+        &self,
+        pane: cypher_desktop_control::SystemSettingsPane,
+    ) -> DesktopResult<()> {
+        self.inner.open_system_settings(pane)
+    }
+    fn list_windows(&self, policy: &AccessPolicy) -> DesktopResult<Vec<WindowInfo>> {
+        self.inner.list_windows(policy)
+    }
+    fn resolve_window(&self, id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+        if let Some(err) = self.resolve_window_failures.lock().unwrap().pop_front() {
+            return Err(err);
+        }
+        self.inner.resolve_window(id, policy)
+    }
+    fn focus_window(&self, window_id: u32, policy: &AccessPolicy) -> DesktopResult<WindowInfo> {
+        self.inner.focus_window(window_id, policy)
+    }
+    fn frontmost_pid(&self) -> DesktopResult<Option<u32>> {
+        self.inner.frontmost_pid()
+    }
+    fn inspect_ui(
+        &self,
+        window_id: u32,
+        options: &cypher_desktop_control::AxInspectOptions,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<(
+        cypher_desktop_control::UiTreeSnapshot,
+        cypher_desktop_control::UiRefTable,
+    )> {
+        self.inner.inspect_ui(window_id, options, policy)
+    }
+    fn capture_screenshot(
+        &self,
+        request: &cypher_desktop_control::ScreenshotRequest,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<cypher_desktop_control::ScreenshotOutput> {
+        self.inner.capture_screenshot(request, policy)
+    }
+    fn hit_test(
+        &self,
+        x: f64,
+        y: f64,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<cypher_desktop_control::HitTestResult> {
+        self.inner.hit_test(x, y, policy)
+    }
+    fn perform_action(
+        &self,
+        action: &cypher_desktop_control::DesktopAction,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<cypher_desktop_control::ActionOutcome> {
+        self.inner.perform_action(action, policy, cancel)
+    }
+    fn perform_action_targeted(
+        &self,
+        action: &cypher_desktop_control::DesktopAction,
+        target: Option<&cypher_desktop_control::DesktopTarget>,
+        policy: &AccessPolicy,
+        cancel: &CancellationToken,
+    ) -> DesktopResult<cypher_desktop_control::ActionOutcome> {
+        self.inner
+            .perform_action_targeted(action, target, policy, cancel)
+    }
+    fn invalidate_refs(&self) {
+        self.inner.invalidate_refs()
+    }
+    fn start_esc_monitor(
+        &self,
+        cancel: CancellationToken,
+        on_escape: Arc<dyn Fn() + Send + Sync>,
+    ) -> DesktopResult<cypher_desktop_control::EscMonitorGuard> {
+        self.inner.start_esc_monitor(cancel, on_escape)
+    }
+    fn show_hud(&self, state: &cypher_desktop_control::HudState) -> DesktopResult<()> {
+        self.inner.show_hud(state)
+    }
+    fn hide_hud(&self) -> DesktopResult<()> {
+        self.inner.hide_hud()
+    }
+    fn show_overlay_effect(
+        &self,
+        effect: &cypher_desktop_control::OverlayEffect,
+    ) -> DesktopResult<()> {
+        self.inner.show_overlay_effect(effect)
+    }
+    fn hide_overlay(&self) -> DesktopResult<()> {
+        self.inner.hide_overlay()
+    }
+    fn start_capture_stream(&self, policy: &AccessPolicy) -> DesktopResult<()> {
+        self.inner.start_capture_stream(policy)
+    }
+    fn stop_capture_stream(&self) -> DesktopResult<()> {
+        self.inner.stop_capture_stream()
+    }
+    fn latest_frame_signature(
+        &self,
+    ) -> DesktopResult<Option<cypher_desktop_control::FrameSignature>> {
+        self.inner.latest_frame_signature()
+    }
+    fn app_identity_for_pid(
+        &self,
+        pid: u32,
+    ) -> DesktopResult<Option<cypher_desktop_control::ResolvedAppInfo>> {
+        self.inner.app_identity_for_pid(pid)
+    }
+    fn resolve_app(
+        &self,
+        query: &cypher_desktop_control::AppTargetQuery,
+    ) -> DesktopResult<cypher_desktop_control::ResolvedAppInfo> {
+        self.inner.resolve_app(query)
+    }
+    fn open_app(
+        &self,
+        query: &cypher_desktop_control::AppTargetQuery,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+        self.inner.open_app(query, policy)
+    }
+    fn open_app_with_options(
+        &self,
+        query: &cypher_desktop_control::AppTargetQuery,
+        activate: bool,
+        policy: &AccessPolicy,
+    ) -> DesktopResult<cypher_desktop_control::OpenAppOutcome> {
+        self.inner.open_app_with_options(query, activate, policy)
+    }
+}
+
+fn rig_with_backend(
+    backend: Arc<dyn cypher_desktop_control::DesktopBackend>,
+) -> (
+    tempfile::TempDir,
+    DesktopController,
+    mpsc::UnboundedReceiver<Answer>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let d = DesktopController::new(
+        dir.path(),
+        DesktopHostConfig::local_desktop()
+            .with_backend(backend)
+            .with_host_pid(HOST_PID),
+    );
+    d.set_settings(&ComputerUseSettings {
+        enabled: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    d.set_approval_bridge(Some(Arc::new(move |_, qs| {
+        assert_eq!(qs.len(), 1);
+        let q = &qs[0];
+        let (sender, receiver) = oneshot::channel();
+        if q.id.starts_with(CU_RESUME_PREFIX) {
+            tx.send((q.id.clone(), sender)).unwrap();
+        } else {
+            assert!(q.id.starts_with("computer-use-app-"));
+            sender
+                .send(vec![UserInputAnswer {
+                    question_id: q.id.clone(),
+                    labels: vec![CU_SYSTEM_ACK.into()],
+                }])
+                .unwrap();
+        }
+        Ok(receiver)
+    })));
+    (dir, d, rx)
+}
+
+#[tokio::test]
+async fn fresh_observation_retries_sheet_animation_settle_binds_and_invalidates_old_refs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock = build_mock_backend();
+    mock.set_windows(windows(false, None));
+    mock.set_ui_tree(
+        CHILD,
+        UiNode::new("AXSheet")
+            .with_title("Thursday Forecast")
+            .with_bounds(Rect::new(200.0, 520.0, 240.0, 150.0))
+            .with_children(vec![
+                UiNode::new("AXStaticText")
+                    .with_title("Drizzle, High 7, Low 4")
+                    .with_bounds(Rect::new(220.0, 540.0, 200.0, 24.0)),
+                UiNode::new("AXButton")
+                    .with_title("Done")
+                    .with_actions(["AXPress"])
+                    .with_bounds(Rect::new(340.0, 620.0, 80.0, 30.0)),
+            ]),
+    );
+    let wrapper = Arc::new(SurfaceHookBackend::new(mock.clone()));
+    let (_dir, d, _rx) = rig_with_backend(wrapper.clone());
+
+    let host_obs = inspect(&d).await;
+    let old_gen = host_obs["generation"].as_u64().unwrap();
+
+    // Clicking host opens an animating sheet: first probe sees stamp=12 at y=500,
+    // second probe (post-observe_window inside fresh_observation) simulates mid-animation
+    // shift to stamp=13 at y=520, and subsequent probes stabilize at stamp=13, y=520.
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let hook_mock = mock.clone();
+    let hook_wrapper = wrapper.clone();
+    let hook_calls = probe_calls.clone();
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        hook_mock.set_windows(windows(true, None));
+        let mock_for_probe = hook_mock.clone();
+        let calls = hook_calls.clone();
+        hook_wrapper.set_resolve_surface_hook(Some(Arc::new(move |win, policy, cancel| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                // Sheet moved mid-animation during fresh_observation's first verification!
+                let mut settled = windows(true, None);
+                for w in &mut settled {
+                    if let Some(s) = w.surface.as_mut() {
+                        s.stamp = 13;
+                    }
+                    if w.window_id == CHILD {
+                        w.bounds = Rect::new(200.0, 520.0, 240.0, 150.0);
+                    }
+                }
+                mock_for_probe.set_windows(settled);
+            }
+            mock_for_probe.resolve_surface(win, policy, cancel)
+        })));
+    })));
+
+    let reply = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "action": { "type": "click", "x": 250, "y": 550 },
+                "screenshotAfter": false
+            }),
+            None,
+        )
+        .await
+        .expect("sheet animation settle retry must recover instead of throwing surface.unverified");
+    assert!(!reply.is_error, "{}", reply.text);
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["status"], "surface_changed");
+    assert_eq!(body["dispatch"], "dispatched_unverified");
+    assert_eq!(body["window"]["windowId"], CHILD);
+    assert_eq!(body["window"]["bounds"]["y"], 520.0);
+    assert!(
+        probe_calls.load(Ordering::SeqCst) >= 3,
+        "expected settle retry probes after mid-animation shift, got {}",
+        probe_calls.load(Ordering::SeqCst)
+    );
+    assert!(
+        body["outline"]
+            .as_str()
+            .is_some_and(|o| o.contains("Drizzle, High 7, Low 4")),
+        "settled sheet outline expected: {body}"
+    );
+    let new_gen = body["generation"].as_u64().unwrap();
+    assert_ne!(new_gen, old_gen);
+
+    // Clear hooks and verify:
+    // 1) Old host ui_refs are strictly invalidated;
+    // 2) Settled sheet is ALREADY bound so acting with new_gen succeeds without window.unbound!
+    mock.set_action_hook(None);
+    wrapper.set_resolve_surface_hook(None);
+    assert!(
+        d.execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "expectedGeneration": old_gen,
+                "action": { "type": "ax_press", "refId": "e1" }
+            }),
+            None,
+        )
+        .await
+        .is_err(),
+        "stale refs from host surface must remain invalidated"
+    );
+    let follow_up = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "expectedGeneration": new_gen,
+                "action": { "type": "ax_press", "refId": "e1" },
+                "screenshotAfter": false
+            }),
+            None,
+        )
+        .await
+        .expect("auto-bound settled sheet must accept follow-up action without window.unbound");
+    assert!(!follow_up.is_error, "{}", follow_up.text);
+}
+
+#[tokio::test]
+async fn fresh_observation_hands_off_when_permission_decision_appears_mid_reobserve() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock = build_mock_backend();
+    mock.set_windows(windows(false, None));
+    let wrapper = Arc::new(SurfaceHookBackend::new(mock.clone()));
+    let (_dir, d, mut rx) = rig_with_backend(wrapper.clone());
+
+    let _ = inspect(&d).await;
+
+    // Clicking host triggers a sheet; on the second resolve_surface call (inside fresh_observation),
+    // the sheet flips to a permission decision prompt. It must enter pause/handoff rather than
+    // throwing [surface.unverified].
+    let probe_calls = Arc::new(AtomicUsize::new(0));
+    let hook_mock = mock.clone();
+    let hook_wrapper = wrapper.clone();
+    let hook_calls = probe_calls.clone();
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        hook_mock.set_windows(windows(true, None));
+        let mock_for_probe = hook_mock.clone();
+        let calls = hook_calls.clone();
+        hook_wrapper.set_resolve_surface_hook(Some(Arc::new(move |win, policy, cancel| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                let with_prompt = windows(true, Some(UserDecision::Location));
+                mock_for_probe.set_windows(with_prompt);
+                let updated = mock_for_probe.resolve_window(win.window_id, policy)?;
+                return mock_for_probe.resolve_surface(&updated, policy, cancel);
+            }
+            mock_for_probe.resolve_surface(win, policy, cancel)
+        })));
+    })));
+
+    let (reply, ()) = tokio::join!(
+        d.execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "action": { "type": "click", "x": 250, "y": 550 },
+                "screenshotAfter": false
+            }),
+            None,
+        ),
+        async {
+            let q = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("permission pause card must appear")
+                .unwrap();
+            wrapper.set_resolve_surface_hook(None);
+            mock.set_windows(windows(false, None));
+            answer(q, &[CU_CONTINUE_ACK]);
+        }
+    );
+    let reply = reply.expect("permission decision mid-fresh_observation must pause and resume");
+    assert!(!reply.is_error, "{}", reply.text);
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["status"], "resumed_reobserve");
+    assert_eq!(body["window"]["windowId"], WIN_SAFARI);
+}
+
+#[tokio::test]
+async fn reconcile_retries_transient_surface_unverified_and_preserves_binding() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mock = build_mock_backend();
+    mock.set_windows(windows(false, None));
+    let wrapper = Arc::new(SurfaceHookBackend::new(mock.clone()));
+    let (_dir, d, _rx) = rig_with_backend(wrapper.clone());
+
+    let host_obs = inspect(&d).await;
+    let host_gen = host_obs["generation"].as_u64().unwrap();
+
+    // Inject ONE transient [surface.unverified] error on the very next resolve_surface call
+    // (during pre-act reconcile); reconcile must wait 150ms, retry once, succeed, and keep
+    // the host window and ui_refs intact so the ax_press completes cleanly!
+    let failed_once = Arc::new(AtomicUsize::new(0));
+    let hook_mock = mock.clone();
+    let flag = failed_once.clone();
+    wrapper.set_resolve_surface_hook(Some(Arc::new(move |win, policy, cancel| {
+        if flag.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(DesktopError::InvalidArgument {
+                detail: "[surface.unverified] Transient AX busy during sheet transition.".into(),
+            });
+        }
+        hook_mock.resolve_surface(win, policy, cancel)
+    })));
+
+    let res = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "expectedGeneration": host_gen,
+                "action": { "type": "ax_press", "refId": "e1" },
+                "screenshotAfter": false
+            }),
+            None,
+        )
+        .await
+        .expect("reconcile transient retry must recover and preserve binding");
+    assert!(!res.is_error, "{}", res.text);
+    assert!(failed_once.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn open_app_cold_start_retries_transient_not_found_and_surface_unverified_within_wait_ms() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const WEATHER_PID: u32 = 8801;
+    const WEATHER_WIN: u32 = 9378;
+
+    let mock = build_mock_backend();
+    let weather_window = WindowInfo {
+        surface: Some(WindowSurface {
+            root_id: WEATHER_WIN,
+            window_id: WEATHER_WIN,
+            focused_id: WEATHER_WIN,
+            blocking: false,
+            kind: SurfaceKind::Window,
+            epoch: WEATHER_PID.into(),
+            stamp: 101,
+            root_stamp: 100,
+            decision: None,
+            decision_prompt: None,
+        }),
+        window_id: WEATHER_WIN,
+        pid: WEATHER_PID,
+        app_name: "Weather".into(),
+        bundle_id: Some("com.apple.weather".into()),
+        title: "London".into(),
+        bounds: Rect::new(100.0, 100.0, 800.0, 600.0),
+        display_id: 1,
+        backing_scale: 2.0,
+        is_on_screen: true,
+        is_focused: true,
+        layer: 0,
+    };
+    mock.set_app_identity_for_pid(
+        WEATHER_PID,
+        cypher_desktop_control::ResolvedAppInfo {
+            app_name: "Weather".into(),
+            bundle_id: Some("com.apple.weather".into()),
+            bundle_path: Some("/Applications/Weather.app".into()),
+            pid: Some(WEATHER_PID),
+            is_running: true,
+        },
+    );
+    mock.register_installed_app(
+        cypher_desktop_control::MockInstalledApp::new(
+            "Weather",
+            Some("com.apple.weather".into()),
+            WEATHER_PID,
+        )
+        .with_launch_window(weather_window, 0),
+    );
+
+    let wrapper = Arc::new(SurfaceHookBackend::new(mock.clone()));
+    // First probe fails with NotFound (window half-created during cold start);
+    // second probe fails with transient [surface.unverified]; third probe succeeds!
+    wrapper.push_resolve_window_error(DesktopError::NotFound {
+        detail: "window 9378 not visible or changed before surface resolution".into(),
+    });
+    let surface_attempts = Arc::new(AtomicUsize::new(0));
+    let hook_mock = mock.clone();
+    let attempts = surface_attempts.clone();
+    wrapper.set_resolve_surface_hook(Some(Arc::new(move |win, policy, cancel| {
+        if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(DesktopError::InvalidArgument {
+                detail: "[surface.unverified] Cold-start AX tree initializing.".into(),
+            });
+        }
+        hook_mock.resolve_surface(win, policy, cancel)
+    })));
+
+    let (_dir, d, _rx) = rig_with_backend(wrapper.clone());
+    let reply = d
+        .execute_tool(
+            CHAT,
+            "desktop_windows",
+            json!({
+                "action": "open_app",
+                "appName": "Weather",
+                "bundleId": "com.apple.weather",
+                "waitMs": 2000,
+                "observe": false
+            }),
+            None,
+        )
+        .await
+        .expect("cold-start open_app must retry transient NotFound/surface.unverified within waitMs");
+    assert!(!reply.is_error, "{}", reply.text);
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["launched"], true);
+    assert_eq!(body["windowStatus"], "bound");
+    assert_eq!(body["window"]["windowId"], WEATHER_WIN);
+    assert!(
+        surface_attempts.load(Ordering::SeqCst) >= 2,
+        "expected retry after transient cold-start surface error"
+    );
+}
+
+#[tokio::test]
+async fn desktop_run_completes_read_goal_after_dispatched_surface_changed_sheet_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    mock.set_windows(windows(false, None));
+    mock.set_ui_tree(
+        CHILD,
+        UiNode::new("AXSheet")
+            .with_title("Thursday")
+            .with_bounds(Rect::new(200.0, 500.0, 240.0, 150.0))
+            .with_children(vec![
+                UiNode::new("AXStaticText")
+                    .with_title("Drizzle, 60% rain, High 7, Low 4")
+                    .with_bounds(Rect::new(210.0, 520.0, 200.0, 30.0)),
+            ]),
+    );
+    let hook_mock = mock.clone();
+    mock.set_action_hook(Some(Arc::new(move |_| {
+        hook_mock.set_windows(windows(true, None));
+    })));
+
+    let chat = "chat-surface-changed-read";
+    let (parent, senders) = multi_chat_feed_harness(&[chat]);
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(parent));
+    let clients: Arc<Mutex<Option<Arc<RpcClient>>>> = Arc::new(Mutex::new(None));
+    let slot = clients.clone();
+    registry.register(Arc::new(
+        TestHarness::new(HarnessId::Pi, "WeatherReadActor", move |req, ctrl| {
+            let agent = slot.lock().unwrap().clone().unwrap();
+            let token = ctrl
+                .host
+                .desktop_grant
+                .as_ref()
+                .unwrap()
+                .expose_to_driver()
+                .to_owned();
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(async move {
+                let _ = tx.send(session_started(
+                    HarnessId::Pi,
+                    "actor",
+                    &req.cwd,
+                    "weather-read",
+                    "step",
+                ));
+                let call = |tool: &str, args: Value| {
+                    agent.call_as::<DesktopToolReply>(
+                        methods::DESKTOP_TOOL,
+                        json!({
+                            "chatId": chat,
+                            "tool": tool,
+                            "args": args,
+                            "desktopGrant": token,
+                            "toolCallId": "read-step"
+                        }),
+                    )
+                };
+                let _ = call("desktop_inspect_ui", json!({ "windowId": WIN_SAFARI }))
+                    .await
+                    .unwrap();
+                let clicked = call(
+                    "desktop_act",
+                    json!({
+                        "action": { "type": "click", "x": 250, "y": 550 },
+                        "screenshotAfter": false
+                    }),
+                )
+                .await
+                .unwrap();
+                let v: Value = serde_json::from_str(&clicked.text).unwrap();
+                assert_eq!(v["status"], "surface_changed");
+                assert_eq!(v["dispatch"], "dispatched_unverified");
+                let _ = tx.send(AgentEvent::TextDelta {
+                    text: "Thursday: Drizzle, 60% rain, High 7, Low 4.".into(),
+                });
+                let _ = tx.send(done_with(DoneStatus::Completed, None));
+            });
+            Ok(support::channel_stream(rx))
+        })
+        .steering(),
+    ));
+
+    let core = EngineCore::assemble_with_desktop(
+        dir.path(),
+        registry,
+        HarnessId::Mock,
+        None,
+        DesktopHostConfig::local_desktop()
+            .with_backend(mock.clone())
+            .with_host_pid(HOST_PID),
+    )
+    .unwrap();
+    let agent = Arc::new(memory_client(core.agent_rpc_service()));
+    *clients.lock().unwrap() = Some(agent.clone());
+    core.desktop
+        .set_settings(&ComputerUseSettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    core.workspace
+        .create_chat(
+            chat,
+            None,
+            Some(&core.device_id),
+            Some(ChatConfig {
+                harness: HarnessId::Mock,
+                model: Some("mock-1".into()),
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: Some(ChatComputerUseConfig::dedicated(
+                    Some(HarnessId::Pi),
+                    "weather-read",
+                    None,
+                )),
+            }),
+            Some(dir.path().display().to_string()),
+        )
+        .unwrap();
+    start_live_turn(&core, chat, SandboxLevel::WorkspaceWrite, &senders[chat]).await;
+    let mut sub = core.sessions.subscribe(chat, 0).unwrap().1;
+    let (reply, ()) = tokio::join!(
+        call_desktop_tool(
+            &agent,
+            chat,
+            "desktop_run",
+            json!({ "goal": "Open Thursday details and read the forecast", "app": "Safari" }),
+        ),
+        async {
+            answer_next_approval(&core, chat, &mut sub, cypher_proto::CU_ALLOW_SESSION_OPTION)
+                .await;
+        }
+    );
+    let reply = reply.unwrap();
+    assert!(!reply.is_error, "read-only goal after opening detail sheet must succeed: {reply:?}");
+    let body: Value = serde_json::from_str(&reply.text).unwrap();
+    assert_eq!(body["completed"], true, "{body}");
+    assert_eq!(body["goalVerified"], true, "{body}");
+    assert_eq!(body["aborted"], false, "{body}");
+    assert!(
+        body["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Drizzle")),
+        "{body}"
+    );
+    senders[chat]
+        .send(done_with(DoneStatus::Completed, None))
+        .unwrap();
+    core.shutdown().await;
+}

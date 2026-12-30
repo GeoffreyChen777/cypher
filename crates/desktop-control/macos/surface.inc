@@ -711,7 +711,7 @@ static void register_attached_layer(
 ) {
     AXUIElementRef ax = as_ax(layerElem);
     if (!ax || !direct_ax_owner(ax, pid)) return;
-    AXUIElementSetMessagingTimeout(ax, 0.08f);
+    AXUIElementSetMessagingTimeout(ax, 0.12f);
     NSString *role = copy_ax_string_attr(ax, kAXRoleAttribute);
     NSString *kind = surface_kind(ax, role);
     if (!kind || [kind isEqual:@"window"]) return;
@@ -769,7 +769,7 @@ static void probe_window_attached_layers(
 ) {
     AXUIElementRef hostAx = as_ax(hostNode[@"element"]);
     if (!hostAx) return;
-    AXUIElementSetMessagingTimeout(hostAx, 0.1f);
+    AXUIElementSetMessagingTimeout(hostAx, 0.15f);
 
     // 1. AppKit explicit AXSheets attribute on AXWindow (fast path for sheets).
     id sheetsObj = surface_attr(hostAx, CFSTR("AXSheets"));
@@ -860,7 +860,7 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         if (!direct_ax_owner(ax, pid)) continue;
         CGWindowID wid = surface_id(window, pid);
         if (!wid || nodes[@(wid)]) continue;
-        AXUIElementSetMessagingTimeout(ax, 0.08f);
+        AXUIElementSetMessagingTimeout(ax, 0.20f);
         NSString *role = copy_ax_string_attr(ax, kAXRoleAttribute);
         NSString *kind = surface_kind(ax, role);
         if (!kind) continue;
@@ -968,49 +968,120 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
     }
 
     // If kAXWindowsAttribute transiently omitted `requested` (e.g. during a sibling window's
-    // sheet presentation or busy AppKit layout), recover the exact owning AXWindow in O(1)
-    // via app-scoped AXUIElementCopyElementAtPosition at the verified CGWindow center.
+    // sheet presentation or busy AppKit/SwiftUI layout), recover the exact owning AXWindow in O(1)
+    // via app-scoped AXUIElementCopyElementAtPosition at both the verified CGWindow center and
+    // a titlebar safe point (so a newly sliding Sheet/Popover covering the center cannot hide
+    // the host). When a hit lands on a same-PID attached layer, climb kAXWindowAttribute /
+    // kAXParentAttribute up to 8 hops to recover both the host AXWindow and the attached layer.
     if (!nodes[@(requested)]) {
         CGRect reqRect = ax_rect(requestedFrame);
         if (!CGRectIsEmpty(reqRect)) {
-            AXUIElementRef hitElem = NULL;
-            if (AXUIElementCopyElementAtPosition(
-                    as_ax(app),
-                    (float)CGRectGetMidX(reqRect),
-                    (float)CGRectGetMidY(reqRect),
-                    &hitElem) == kAXErrorSuccess && hitElem) {
-                id hitObj = CFBridgingRelease(hitElem);
-                id hitWin = surface_attr(as_ax(hitObj), kAXWindowAttribute) ?: hitObj;
-                AXUIElementRef winAx = as_ax(hitWin);
-                if (direct_ax_owner(winAx, pid) && surface_id(hitWin, pid) == requested) {
-                    NSString *role = copy_ax_string_attr(winAx, kAXRoleAttribute);
-                    NSString *kind = surface_kind(winAx, role);
-                    NSDictionary *frame = nil;
-                    BOOL isAttachedKind = kind && ![kind isEqual:@"window"];
-                    if (kind && surface_window_bounds(requested, pid, isAttachedKind, &frame)) {
-                        BOOL blocks = copy_ax_bool_attr(winAx, kAXModalAttribute, NO) ||
-                                      [copy_ax_string_attr(winAx, kAXSubroleAttribute) isEqual:@"AXSystemDialog"] ||
-                                      [role isEqual:@"AXAlert"];
-                        NSMutableDictionary *node = [@{
-                            @"element": hitWin,
-                            @"root": hitWin,
-                            @"rootId": @(requested),
-                            @"windowId": @(requested),
-                            @"kind": kind,
-                            @"frame": frame,
-                            @"blocking": @(blocks),
-                        } mutableCopy];
-                        if (isAttachedKind) {
-                            evaluate_attached_node(node, pid);
+            CGPoint probePoints[2] = {
+                CGPointMake(CGRectGetMidX(reqRect), CGRectGetMidY(reqRect)),
+                CGPointMake(
+                    CGRectGetMinX(reqRect) + fmin(24.0, fmax(1.0, reqRect.size.width * 0.25)),
+                    CGRectGetMinY(reqRect) + fmin(14.0, fmax(1.0, reqRect.size.height * 0.25))
+                ),
+            };
+            for (size_t p = 0; p < 2 && !nodes[@(requested)] && !cancelled(); p++) {
+                AXUIElementRef hitElem = NULL;
+                if (AXUIElementCopyElementAtPosition(
+                        as_ax(app),
+                        (float)probePoints[p].x,
+                        (float)probePoints[p].y,
+                        &hitElem) == kAXErrorSuccess && hitElem) {
+                    id hitObj = CFBridgingRelease(hitElem);
+                    id attachedCandidate = nil;
+                    id hostCandidate = nil;
+                    id cursor = hitObj;
+                    for (unsigned hop = 0; hop < 8 && cursor && !cancelled(); hop++) {
+                        AXUIElementRef cax = as_ax(cursor);
+                        if (!cax || !direct_ax_owner(cax, pid)) break;
+                        AXUIElementSetMessagingTimeout(cax, 0.15f);
+                        NSString *cRole = copy_ax_string_attr(cax, kAXRoleAttribute);
+                        NSString *cKind = surface_kind(cax, cRole);
+                        CGWindowID cWid = surface_id(cursor, pid);
+                        if (cKind && cWid == requested) {
+                            hostCandidate = cursor;
+                            break;
                         }
-                        nodes[@(requested)] = node;
-                        if ([kind isEqual:@"window"]) {
-                            probe_window_attached_layers(node, pid, focused, nodes, inlineAttached);
+                        if (is_attached_layer_role(cRole) && !attachedCandidate) {
+                            attachedCandidate = cursor;
+                        }
+                        id winRef = surface_attr(cax, kAXWindowAttribute);
+                        AXUIElementRef wax = as_ax(winRef);
+                        BOOL jumpedToWindow = NO;
+                        if (wax && ![winRef isEqual:cursor] && direct_ax_owner(wax, pid)) {
+                            AXUIElementSetMessagingTimeout(wax, 0.15f);
+                            NSString *wRole = copy_ax_string_attr(wax, kAXRoleAttribute);
+                            NSString *wKind = surface_kind(wax, wRole);
+                            CGWindowID wWid = surface_id(winRef, pid);
+                            if (wKind && wWid == requested) {
+                                hostCandidate = winRef;
+                                break;
+                            }
+                            if (is_attached_layer_role(wRole) && !attachedCandidate) {
+                                attachedCandidate = winRef;
+                            }
+                            if (!cKind && wKind) {
+                                cursor = winRef;
+                                jumpedToWindow = YES;
+                            }
+                        }
+                        if (jumpedToWindow) {
+                            continue;
+                        }
+                        id parent = surface_attr(cax, kAXParentAttribute);
+                        if (!parent || [parent isEqual:cursor]) break;
+                        cursor = parent;
+                    }
+                    AXUIElementRef winAx = as_ax(hostCandidate);
+                    if (winAx && direct_ax_owner(winAx, pid) && surface_id(hostCandidate, pid) == requested) {
+                        AXUIElementSetMessagingTimeout(winAx, 0.20f);
+                        NSString *role = copy_ax_string_attr(winAx, kAXRoleAttribute);
+                        NSString *kind = surface_kind(winAx, role);
+                        NSDictionary *frame = nil;
+                        BOOL isAttachedKind = kind && ![kind isEqual:@"window"];
+                        if (kind && surface_window_bounds(requested, pid, isAttachedKind, &frame)) {
+                            BOOL blocks = copy_ax_bool_attr(winAx, kAXModalAttribute, NO) ||
+                                          [copy_ax_string_attr(winAx, kAXSubroleAttribute) isEqual:@"AXSystemDialog"] ||
+                                          [role isEqual:@"AXAlert"];
+                            NSMutableDictionary *node = [@{
+                                @"element": hostCandidate,
+                                @"root": hostCandidate,
+                                @"rootId": @(requested),
+                                @"windowId": @(requested),
+                                @"kind": kind,
+                                @"frame": frame,
+                                @"blocking": @(blocks),
+                            } mutableCopy];
+                            if (isAttachedKind) {
+                                evaluate_attached_node(node, pid);
+                            }
+                            nodes[@(requested)] = node;
+                            if ([kind isEqual:@"window"]) {
+                                probe_window_attached_layers(node, pid, focused, nodes, inlineAttached);
+                                if (attachedCandidate && ![attachedCandidate isEqual:hostCandidate]) {
+                                    CGWindowID attWid = surface_id(attachedCandidate, pid);
+                                    BOOL alreadyInline = NO;
+                                    if (attWid == 0 || attWid == requested) {
+                                        for (NSDictionary *existing in inlineAttached) {
+                                            if ([existing[@"element"] isEqual:attachedCandidate]) {
+                                                alreadyInline = YES;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!alreadyInline) {
+                                        register_attached_layer(attachedCandidate, node, pid, focused, nodes, inlineAttached);
+                                    }
+                                }
+                            }
                         }
                     }
+                } else if (hitElem) {
+                    CFRelease(hitElem);
                 }
-            } else if (hitElem) {
-                CFRelease(hitElem);
             }
         }
     }
@@ -1143,10 +1214,35 @@ static BOOL live_surface_point(CGPoint point) {
 
 CypherDcStatus cypher_dc_resolve_surface(char **json_out, char **err_out) {
     @autoreleasepool {
-        if (!window_matches(op.target.pid, op.target.window_id, YES)) return CYPHER_DC_ERR_NOT_FOUND;
+        if (!window_matches(op.target.pid, op.target.window_id, YES)) {
+            set_error(err_out, [NSString stringWithFormat:@"window %u not visible or changed before surface resolution", op.target.window_id]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
         NSDictionary *surface = resolve_surface(op.target.pid, op.target.window_id);
+        if (!surface) {
+            static const useconds_t retryDelaysUs[2] = { 100000, 200000 };
+            for (size_t attempt = 0; attempt < 2 && !surface; attempt++) {
+                if (cancelled() || !window_matches(op.target.pid, op.target.window_id, YES)) {
+                    break;
+                }
+                useconds_t remaining = retryDelaysUs[attempt];
+                while (remaining > 0 && !cancelled()) {
+                    useconds_t step = remaining > 20000 ? 20000 : remaining;
+                    usleep(step);
+                    remaining -= step;
+                }
+                if (cancelled() || !window_matches(op.target.pid, op.target.window_id, YES)) {
+                    break;
+                }
+                surface = resolve_surface(op.target.pid, op.target.window_id);
+            }
+        }
+        if (cancelled()) {
+            set_error(err_out, @"desktop control cancelled during surface resolution");
+            return CYPHER_DC_ERR_ABORTED;
+        }
         if (!surface || !window_matches(op.target.pid, op.target.window_id, YES)) {
-            set_error(err_out, @"[surface.unverified] Unverified or ambiguous window relationship. No input authorized.");
+            set_error(err_out, @"[surface.unverified] Unverified or ambiguous window relationship. No input authorized. Call desktop_windows(action=\"open_app\") or desktop_inspect_ui to re-bind the stabilized window.");
             return CYPHER_DC_ERR_INVALID_ARGUMENT;
         }
         NSMutableDictionary *out = [NSMutableDictionary dictionaryWithDictionary:@{

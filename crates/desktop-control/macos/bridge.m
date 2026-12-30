@@ -1061,7 +1061,8 @@ static NSDictionary *window_info(CGWindowID wid) {
 CypherDcStatus cypher_dc_resolve_window(uint32_t wid, char **json_out, char **err_out) {
     @autoreleasepool {
         NSDictionary *win = window_info(wid);
-        if (![win[@"bundleId"] length] || [win[@"pid"] intValue] <= 0 || [win[@"layer"] intValue] != 0) {
+        int layer = [win[@"layer"] intValue];
+        if (!win || ![win[@"bundleId"] length] || [win[@"pid"] intValue] <= 0 || layer < 0 || layer > 10) {
             set_error(err_out, @"Window not found or unverifiable owner");
             return CYPHER_DC_ERR_NOT_FOUND;
         }
@@ -1404,12 +1405,18 @@ CypherDcStatus cypher_dc_focus_window(
             return CYPHER_DC_ERR_NOT_FOUND;
         }
 
-        if (!window_matches(pid, window_id, YES)) return CYPHER_DC_ERR_NOT_FOUND;
+        if (!window_matches(pid, window_id, YES)) {
+            set_error(err_out, [NSString stringWithFormat:@"window %u changed or is no longer visible", window_id]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
         // Release any Sky-style background WindowOrderingObserver before bringing
         // the target window to the foreground so it does not push the window back.
         cypher_dc_release_bg_focus();
         AXUIElementRef axWin = copy_ax_window_for_cg_window(pid, window_id, CGRectZero, nil);
-        if (!axWin) return CYPHER_DC_ERR_NOT_FOUND;
+        if (!axWin) {
+            set_error(err_out, [NSString stringWithFormat:@"could not resolve AXUIElement for window %u", window_id]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
         BOOL activated = window_matches(pid, window_id, YES) &&
             activate_app_window_deliver(app, window_id, axWin);
         CFRelease(axWin);
@@ -2351,7 +2358,10 @@ CypherDcStatus cypher_dc_open_app(
         if (cancelled()) return CYPHER_DC_ERR_ABORTED;
         if (!finalApp || finalApp.terminated || finalApp.processIdentifier <= 0 ||
             finalApp.processIdentifier == getpid() || (uint32_t)finalApp.processIdentifier == exclude_pid ||
-            !approved_bundle(finalApp.bundleIdentifier)) return CYPHER_DC_ERR_NOT_FOUND;
+            !approved_bundle(finalApp.bundleIdentifier)) {
+            set_error(err_out, @"launched application did not produce a verifiable running process");
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
         // Report actual activation honestly: cold-launching or reopening an app on macOS
         // often brings it forward naturally; never treat that as an error or refuse to bind.
         BOOL actual = verified_front(finalApp.processIdentifier, 0);
@@ -3350,7 +3360,10 @@ CypherDcStatus cypher_dc_inspect_ui(
             return CYPHER_DC_ERR_APP_BLOCKED;
         }
 
-        if (!window_matches(pid, window_id, NO)) return CYPHER_DC_ERR_NOT_FOUND;
+        if (!window_matches(pid, window_id, NO)) {
+            set_error(err_out, [NSString stringWithFormat:@"window %u changed or no longer matches approved target", window_id]);
+            return CYPHER_DC_ERR_NOT_FOUND;
+        }
 
         CGRect bounds = CGRectZero;
         NSDictionary *boundsDict = found[(__bridge NSString *)kCGWindowBounds];
@@ -3725,8 +3738,10 @@ CypherDcStatus cypher_dc_ax_menu(
 
         // A menu is app-wide, not a way to operate a sheet or dialog.
         if (![resolve_surface(pid,op.target.window_id)[@"kind"] isEqual:@"window"] ||
-            !cypher_spi()->AXUIElementGetActualPid || !window_matches(pid, op.target.window_id, YES))
+            !cypher_spi()->AXUIElementGetActualPid || !window_matches(pid, op.target.window_id, YES)) {
+            set_error(err_out, @"menu bar action requires an active top-level window without a blocking sheet or dialog");
             return CYPHER_DC_ERR_NOT_FOUND;
+        }
         AXUIElementRef appElem = AXUIElementCreateApplication(pid);
         if (!appElem) {
             set_error(err_out, @"failed to create AXUIElement for target application");
@@ -5101,8 +5116,10 @@ CypherDcStatus cypher_dc_capture_screenshot(
                         if (targetWin) {
                             SCRunningApplication *owner = targetWin.owningApplication;
                             if (!owner || (uint32_t)owner.processID != op.target.pid ||
-                                !approved_bundle(owner.bundleIdentifier) || !window_matches(owner.processID, target_id, NO))
+                                !approved_bundle(owner.bundleIdentifier) || !window_matches(owner.processID, target_id, NO)) {
+                                set_error(err_out, [NSString stringWithFormat:@"window %u owner or visibility changed before capture", target_id]);
                                 return CYPHER_DC_ERR_NOT_FOUND;
+                            }
                             if ((uint32_t)owner.processID == exclude_pid) {
                                 set_error(err_out, [NSString stringWithFormat:@"%u", (uint32_t)owner.processID]);
                                 return CYPHER_DC_ERR_SELF_BLOCKED;
@@ -5115,8 +5132,10 @@ CypherDcStatus cypher_dc_capture_screenshot(
                             if (fabs(targetBounds.origin.x-op.target.origin_x) >= 1 ||
                                 fabs(targetBounds.origin.y-op.target.origin_y) >= 1 ||
                                 fabs(targetBounds.size.width-op.target.width) >= 1 ||
-                                fabs(targetBounds.size.height-op.target.height) >= 1)
+                                fabs(targetBounds.size.height-op.target.height) >= 1) {
+                                set_error(err_out, [NSString stringWithFormat:@"window %u geometry changed before capture", target_id]);
                                 return CYPHER_DC_ERR_NOT_FOUND;
+                            }
                             displayId = display_for_point(CGPointMake(CGRectGetMidX(targetBounds), CGRectGetMidY(targetBounds)));
                             capturedWindowId = target_id;
                             excludedCount = 0;
@@ -5202,7 +5221,10 @@ CypherDcStatus cypher_dc_capture_screenshot(
                      (fabs(targetBounds.origin.x - op.target.origin_x) >= 1.0 ||
                       fabs(targetBounds.origin.y - op.target.origin_y) >= 1.0 ||
                       fabs(targetBounds.size.width - op.target.width) >= 1.0 ||
-                      fabs(targetBounds.size.height - op.target.height) >= 1.0))) return CYPHER_DC_ERR_NOT_FOUND;
+                      fabs(targetBounds.size.height - op.target.height) >= 1.0))) {
+                    set_error(err_out, [NSString stringWithFormat:@"target %u geometry invalid or changed before capture", target_id]);
+                    return CYPHER_DC_ERR_NOT_FOUND;
+                }
                 CGRect captureBounds = targetBounds;
                 if (has_region) {
                     CGRect region = CGRectMake(region_x, region_y, region_w, region_h);
@@ -5249,7 +5271,10 @@ CypherDcStatus cypher_dc_capture_screenshot(
                     CGWindowID wid = (CGWindowID)target_id;
                     // kCGSWindowCaptureIgnoreGlobalClipShape (1<<11) | BestResolution (1<<8) | FullSize (1<<19)
                     uint32_t slsOpts = (1u << 11) | (1u << 8) | (1u << 19);
-                    if (!cid || !window_matches(op.target.pid, wid, NO)) return CYPHER_DC_ERR_NOT_FOUND;
+                    if (!cid || !window_matches(op.target.pid, wid, NO)) {
+                        set_error(err_out, [NSString stringWithFormat:@"window %u changed before offscreen capture", target_id]);
+                        return CYPHER_DC_ERR_NOT_FOUND;
+                    }
                     CFArrayRef images = spi->SLSHWCaptureWindowListInRect(cid, &wid, 1, CGRectNull, slsOpts);
                     if (images && CFGetTypeID(images) == CFArrayGetTypeID() && CFArrayGetCount(images) == 1) {
                         CFTypeRef first = CFArrayGetValueAtIndex(images, 0);

@@ -460,8 +460,22 @@ impl Drop for PendingCall<'_> {
 
 fn stale_window() -> DesktopError {
     DesktopError::InvalidArgument {
-        detail: "No verified window binding, or target changed. Open, inspect or screenshot the specific window again.".into(),
+        detail: "No verified window binding, or target changed. Call desktop_windows(action=\"open_app\") or desktop_inspect_ui to re-bind and observe the stabilized window, or switch interaction path (ax_press / hotkey).".into(),
     }
+}
+
+/// Poll interval (ms) when retrying transient surface readiness errors during cold-start `open_app`.
+const OPEN_APP_SURFACE_RETRY_INTERVAL_MS: u64 = 150;
+
+fn is_transient_open_app_surface_error(err: &DesktopToolError) -> bool {
+    let msg = err.to_string();
+    let code = super::runner::refusal_code(&msg);
+    if code.starts_with("decision.") || code == "access.denied" {
+        return false;
+    }
+    code == "surface.unverified"
+        || code == "window.unbound"
+        || msg.to_ascii_lowercase().contains("not found")
 }
 
 fn unauthorized() -> DesktopToolError {
@@ -2128,8 +2142,21 @@ impl DesktopController {
                 // Resolve surfaces in Z-order; collapse verified same-root sheets/dialogs
                 // and skip non-blocking popovers attached to a listed root window.
                 let mut surfaces: Vec<WindowInfo> = Vec::new();
+                let mut transient_surface_err = false;
                 for candidate in &candidates {
-                    let win = self.select_surface(guard, candidate).await?;
+                    let win = match self.select_surface(guard, candidate).await {
+                        Ok(win) => win,
+                        Err(err) => {
+                            if outcome.launched
+                                && std::time::Instant::now() < deadline
+                                && is_transient_open_app_surface_error(&err)
+                            {
+                                transient_surface_err = true;
+                                break;
+                            }
+                            return Err(err);
+                        }
+                    };
                     if win.surface.as_ref().is_some_and(|s| {
                         s.kind == cypher_desktop_control::SurfaceKind::Popover
                             && !s.blocking
@@ -2140,6 +2167,23 @@ impl DesktopController {
                     if !surfaces.iter().any(|existing| existing.window_id == win.window_id) {
                         surfaces.push(win);
                     }
+                }
+                if transient_surface_err {
+                    let now = std::time::Instant::now();
+                    let sleep_dur = Duration::from_millis(OPEN_APP_SURFACE_RETRY_INTERVAL_MS)
+                        .min(deadline.saturating_duration_since(now));
+                    if !sleep_dur.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = guard.async_cancel_token().cancelled() => {
+                                return Err(DesktopToolError::ToolFailed(
+                                    "Desktop control aborted while waiting for application window.".into(),
+                                ));
+                            }
+                            _ = tokio::time::sleep(sleep_dur) => {}
+                        }
+                    }
+                    continue;
                 }
                 if surfaces.is_empty() {
                     break (None, candidates, "no_visible_window", activated_now);

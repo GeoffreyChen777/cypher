@@ -15,6 +15,16 @@ const MAX_HANDOFF: Duration = Duration::from_secs(75);
 /// Read-only background poll cadence while paused waiting for the user to
 /// handle a macOS permission/privacy prompt in the target app.
 pub(in crate::computer_use) const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Delay before retrying a transient `[surface.unverified]` probe in `reconcile()`.
+const RECONCILE_TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(150);
+/// Delay between animation-settle retries in `fresh_observation()`.
+const OBSERVE_SETTLE_RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Maximum animation-settle retries in `fresh_observation()` after the initial pass.
+const MAX_OBSERVE_SETTLE_RETRIES: usize = 2;
+
+fn is_surface_unverified_error(err: &DesktopToolError) -> bool {
+    super::super::runner::refusal_code(&err.to_string()) == "surface.unverified"
+}
 
 pub(super) fn same_surface(a: &WindowInfo, b: &WindowInfo) -> bool {
     same_window(a, b)
@@ -314,6 +324,24 @@ impl DesktopController {
         Ok(selected)
     }
 
+    fn record_decision_surface(
+        &self,
+        guard: &DesktopGuard,
+        win: WindowInfo,
+    ) -> Result<DesktopToolError, DesktopToolError> {
+        self.inner.bind(guard, None, true)?;
+        let mut slot = lock(&self.inner.lock_state);
+        let s = slot
+            .as_mut()
+            .filter(|s| s.lock_id == guard.lock_id)
+            .ok_or_else(unauthorized)?;
+        s.decision = Some(win);
+        Ok(handoff_error(
+            "decision.required",
+            "Target application displayed a permission or privacy prompt.",
+        ))
+    }
+
     pub(super) async fn select_surface(
         &self,
         guard: &DesktopGuard,
@@ -329,17 +357,7 @@ impl DesktopController {
             lock(tracker).note_target(&win);
         }
         if win.surface.as_ref().is_some_and(|s| s.decision.is_some()) {
-            self.inner.bind(guard, None, true)?;
-            let mut slot = lock(&self.inner.lock_state);
-            let s = slot
-                .as_mut()
-                .filter(|s| s.lock_id == guard.lock_id)
-                .ok_or_else(unauthorized)?;
-            s.decision = Some(win);
-            return Err(handoff_error(
-                "decision.required",
-                "Target application displayed a permission or privacy prompt.",
-            ));
+            return Err(self.record_decision_surface(guard, win)?);
         }
         Ok(win)
     }
@@ -373,7 +391,70 @@ impl DesktopController {
             self.inner.bind(guard, None, true)?;
             return Err(failed(stale_window()));
         }
-        let selected = self.select_surface(guard, &root).await?;
+        let selected = match self.probe_surface(guard, &root).await {
+            Ok(win) => win,
+            Err(first_err)
+                if is_surface_unverified_error(&first_err) && !guard.is_cancelled() =>
+            {
+                tokio::select! {
+                    biased;
+                    _ = guard.async_cancel_token().cancelled() => {
+                        let _ = self.inner.bind(guard, None, true);
+                        return Err(handoff_error(
+                            "system.interrupted",
+                            "Desktop control was cancelled while verifying window surface.",
+                        ));
+                    }
+                    _ = tokio::time::sleep(RECONCILE_TRANSIENT_RETRY_DELAY) => {}
+                }
+                guard.ensure_not_cancelled()?;
+                let retry_root = match self.require_window(guard, root.window_id).await {
+                    Ok(live_root)
+                        if live_root.is_on_screen
+                            && ApprovalKey::window(&live_root) == ApprovalKey::window(previous)
+                            && guard.backend.process_epoch(live_root.pid) == Some(old.epoch) =>
+                    {
+                        live_root
+                    }
+                    _ => {
+                        if let Some(tracker) = lock(&self.inner.active_subruns).get(guard.chat_id())
+                        {
+                            lock(tracker).note_target(&root);
+                        }
+                        let _ = self.inner.bind(guard, None, true);
+                        return Err(first_err);
+                    }
+                };
+                match self.probe_surface(guard, &retry_root).await {
+                    Ok(win) => win,
+                    Err(retry_err) => {
+                        if let Some(tracker) = lock(&self.inner.active_subruns).get(guard.chat_id())
+                        {
+                            lock(tracker).note_target(&retry_root);
+                        }
+                        let _ = self.inner.bind(guard, None, true);
+                        return Err(retry_err);
+                    }
+                }
+            }
+            Err(err) => {
+                if let Some(tracker) = lock(&self.inner.active_subruns).get(guard.chat_id()) {
+                    lock(tracker).note_target(&root);
+                }
+                let _ = self.inner.bind(guard, None, true);
+                return Err(err);
+            }
+        };
+        if let Some(tracker) = lock(&self.inner.active_subruns).get(guard.chat_id()) {
+            lock(tracker).note_target(&selected);
+        }
+        if selected
+            .surface
+            .as_ref()
+            .is_some_and(|s| s.decision.is_some())
+        {
+            return Err(self.record_decision_surface(guard, selected)?);
+        }
         if same_surface(previous, &selected) {
             return Ok(None);
         }
@@ -402,48 +483,199 @@ impl DesktopController {
         status: &str,
         dispatch: &str,
     ) -> Result<DesktopToolReply, DesktopToolError> {
-        self.inner.bind(guard, None, true)?;
-        let obs = self.observe_window(guard, win).await;
-        guard.ensure_not_cancelled()?;
-        let fresh = self.probe_surface(guard, win).await.inspect_err(|_| {
-            let _ = self.inner.bind(guard, None, true);
-        })?;
-        if !same_surface(win, &fresh)
-            || (obs.generation.is_none() && obs.image.is_none())
-            || (status == "resumed_reobserve"
-                && fresh
+        let orig_approval = ApprovalKey::window(win);
+        let orig_surface = win.surface.clone();
+        let orig_root_id = orig_surface.as_ref().map_or(win.window_id, |s| s.root_id);
+        let orig_epoch = orig_surface.as_ref().map(|s| s.epoch);
+        let orig_root_stamp = orig_surface.as_ref().map(|s| s.root_stamp);
+
+        let is_same_authorized_root = |candidate: &WindowInfo| -> bool {
+            if ApprovalKey::window(candidate) != orig_approval {
+                return false;
+            }
+            match (orig_surface.as_ref(), candidate.surface.as_ref()) {
+                (Some(_), Some(cand)) => {
+                    cand.decision.is_none()
+                        && cand.root_id == orig_root_id
+                        && orig_epoch.is_none_or(|e| cand.epoch == e)
+                        && orig_root_stamp.is_none_or(|rs| cand.root_stamp == rs)
+                }
+                (None, None) => candidate.window_id == orig_root_id,
+                _ => false,
+            }
+        };
+
+        let mut current = win.clone();
+
+        for attempt in 0..=MAX_OBSERVE_SETTLE_RETRIES {
+            guard.ensure_not_cancelled()?;
+            self.inner.bind(guard, None, true)?;
+            let obs = self.observe_window(guard, &current).await;
+            guard.ensure_not_cancelled()?;
+
+            let probed = match self.probe_surface(guard, &current).await {
+                Ok(fresh) => Ok(fresh),
+                Err(err) => {
+                    // During a sheet/popover animation, `current`'s bounds may have moved
+                    // between `observe_window` and `probe_surface`. Re-probe via the verified
+                    // root window to pick up the updated live surface cleanly.
+                    match self.require_window(guard, orig_root_id).await {
+                        Ok(live_root)
+                            if ApprovalKey::window(&live_root) == orig_approval
+                                && orig_epoch.is_none_or(|e| {
+                                    guard.backend.process_epoch(live_root.pid) == Some(e)
+                                }) =>
+                        {
+                            self.probe_surface(guard, &live_root).await
+                        }
+                        _ => Err(err),
+                    }
+                }
+            };
+
+            let fresh = match probed {
+                Ok(fresh) => fresh,
+                Err(err) => {
+                    if attempt < MAX_OBSERVE_SETTLE_RETRIES
+                        && !guard.is_cancelled()
+                        && self
+                            .require_window(guard, orig_root_id)
+                            .await
+                            .is_ok_and(|live_root| {
+                                live_root.is_on_screen
+                                    && ApprovalKey::window(&live_root) == orig_approval
+                                    && orig_epoch.is_none_or(|e| {
+                                        guard.backend.process_epoch(live_root.pid) == Some(e)
+                                    })
+                            })
+                    {
+                        tokio::select! {
+                            biased;
+                            _ = guard.async_cancel_token().cancelled() => {
+                                let _ = self.inner.bind(guard, None, true);
+                                return Err(handoff_error(
+                                    "system.interrupted",
+                                    "Desktop control was cancelled while waiting for window surface to settle.",
+                                ));
+                            }
+                            _ = tokio::time::sleep(OBSERVE_SETTLE_RETRY_DELAY) => {}
+                        }
+                        guard.ensure_not_cancelled()?;
+                        if let Ok(live_root) = self.require_window(guard, orig_root_id).await
+                            && ApprovalKey::window(&live_root) == orig_approval
+                            && orig_epoch.is_none_or(|e| {
+                                guard.backend.process_epoch(live_root.pid) == Some(e)
+                            })
+                            && let Ok(settled) = self.probe_surface(guard, &live_root).await
+                        {
+                            if settled.surface.as_ref().is_some_and(|s| s.decision.is_some()) {
+                                return Err(self.record_decision_surface(guard, settled)?);
+                            }
+                            if is_same_authorized_root(&settled) {
+                                current = settled;
+                                continue;
+                            }
+                        }
+                    }
+                    self.inner.bind(guard, None, true)?;
+                    return Err(err);
+                }
+            };
+
+            // A permission or authentication prompt appeared during re-observation:
+            // immediately hand off to the pause flow rather than throwing surface.unverified.
+            if fresh.surface.as_ref().is_some_and(|s| s.decision.is_some()) {
+                return Err(self.record_decision_surface(guard, fresh)?);
+            }
+
+            let has_obs = obs.generation.is_some() || obs.image.is_some();
+            let resumed_focus_ok = status != "resumed_reobserve"
+                || fresh
                     .surface
                     .as_ref()
-                    .is_none_or(|s| s.focused_id != 0 && s.focused_id != win.window_id))
-        {
-            self.inner.bind(guard, None, true)?;
-            return Err(handoff_error(
-                "surface.unverified",
-                "Window surface changed while re-observing. Inspect the window before taking further action.",
-            ));
-        }
-        let mut payload = serde_json::Map::new();
-        payload.insert("window".into(), serde_json::json!(win));
-        payload.insert("status".into(), status.into());
-        payload.insert("dispatch".into(), dispatch.into());
-        payload.insert("completed".into(), false.into());
-        payload.insert("goalVerified".into(), false.into());
-        payload.insert("effectVerified".into(), false.into());
-        payload.insert(
-            "guidance".into(),
-            if status == "resumed_reobserve" {
-                "Permission prompt handled. Check this fresh observation and continue the original goal without replaying old clicks."
-            } else {
-                "Window surface changed. Check this fresh observation and continue the original goal using current coordinates or fresh AX refs."
+                    .is_some_and(|s| s.focused_id == 0 || s.focused_id == current.window_id);
+
+            if same_surface(&current, &fresh) && has_obs && resumed_focus_ok {
+                // Keep the verified settled surface bound (with reset=false so the freshly
+                // captured AX generation/ui_refs and screenshot from observe_window stay valid).
+                self.inner.bind(guard, Some(&fresh), false)?;
+                if let Some(tracker) = lock(&self.inner.active_subruns).get(guard.chat_id()) {
+                    lock(tracker).note_target(&fresh);
+                }
+                let mut payload = serde_json::Map::new();
+                payload.insert("window".into(), serde_json::json!(&fresh));
+                payload.insert("status".into(), status.into());
+                payload.insert("dispatch".into(), dispatch.into());
+                payload.insert("completed".into(), false.into());
+                payload.insert("goalVerified".into(), false.into());
+                payload.insert("effectVerified".into(), false.into());
+                payload.insert(
+                    "guidance".into(),
+                    if status == "resumed_reobserve" {
+                        "Permission prompt handled. Check this fresh observation and continue the original goal without replaying old clicks."
+                    } else {
+                        "Window surface changed. Check this fresh observation and continue the original goal using current coordinates or fresh AX refs."
+                    }
+                    .into(),
+                );
+                let image = attach_window_observation(&mut payload, obs);
+                return Ok(DesktopToolReply {
+                    text: Value::Object(payload).to_string(),
+                    images: image.into_iter().collect(),
+                    is_error: false,
+                });
             }
-            .into(),
-        );
-        let image = attach_window_observation(&mut payload, obs);
-        Ok(DesktopToolReply {
-            text: Value::Object(payload).to_string(),
-            images: image.into_iter().collect(),
-            is_error: false,
-        })
+
+            // Still animating within the same verified root/epoch: wait for the transition to
+            // settle, refresh the target surface, and retry observation (bounded).
+            if attempt < MAX_OBSERVE_SETTLE_RETRIES && is_same_authorized_root(&fresh) {
+                tokio::select! {
+                    biased;
+                    _ = guard.async_cancel_token().cancelled() => {
+                        let _ = self.inner.bind(guard, None, true);
+                        return Err(handoff_error(
+                            "system.interrupted",
+                            "Desktop control was cancelled while waiting for window animation to settle.",
+                        ));
+                    }
+                    _ = tokio::time::sleep(OBSERVE_SETTLE_RETRY_DELAY) => {}
+                }
+                guard.ensure_not_cancelled()?;
+                let next_target = match self.require_window(guard, orig_root_id).await {
+                    Ok(live_root)
+                        if ApprovalKey::window(&live_root) == orig_approval
+                            && orig_epoch.is_none_or(|e| {
+                                guard.backend.process_epoch(live_root.pid) == Some(e)
+                            }) =>
+                    {
+                        match self.probe_surface(guard, &live_root).await {
+                            Ok(settled) => settled,
+                            Err(_) => fresh,
+                        }
+                    }
+                    _ => fresh,
+                };
+                if next_target
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| s.decision.is_some())
+                {
+                    return Err(self.record_decision_surface(guard, next_target)?);
+                }
+                if is_same_authorized_root(&next_target) {
+                    current = next_target;
+                    continue;
+                }
+            }
+
+            break;
+        }
+
+        self.inner.bind(guard, None, true)?;
+        Err(handoff_error(
+            "surface.unverified",
+            "Window surface kept changing while re-observing. Call desktop_windows(action=\"open_app\") or desktop_inspect_ui to re-bind once the animation settles, or try an alternate control (ax_press / hotkey).",
+        ))
     }
 
     fn validate_checkpoint(
@@ -556,7 +788,7 @@ impl DesktopController {
                 .insert(guard.chat_id.clone(), (active_run.clone(), code));
         };
 
-        loop {
+        'handoff: loop {
             if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
                 let code = super::super::runner::refusal_code(&err.to_string());
                 record_stop_code(code);
@@ -708,14 +940,30 @@ impl DesktopController {
                         // `InputResolved` and dismisses the pause card cleanly in the UI.
                         drop(rx);
                         drop(pause_guard);
-                        let reply = self
+                        let reply = match self
                             .fresh_observation(guard, &selected, "resumed_reobserve", dispatch)
                             .await
-                            .inspect_err(|err| {
+                        {
+                            Ok(reply) => reply,
+                            Err(err) => {
+                                if let Some(next_blocked) = lock(&self.inner.lock_state)
+                                    .as_mut()
+                                    .filter(|s| s.lock_id == guard.lock_id)
+                                    .and_then(|s| s.decision.take())
+                                    && let Some(next_decision) =
+                                        next_blocked.surface.as_ref().and_then(|s| s.decision)
+                                {
+                                    current_decision = next_decision;
+                                    current_blocked = next_blocked;
+                                    still_open = true;
+                                    continue 'handoff;
+                                }
                                 record_stop_code(super::super::runner::refusal_code(
                                     &err.to_string(),
                                 ));
-                            })?;
+                                return Err(err);
+                            }
+                        };
                         if let Err(err) =
                             self.validate_checkpoint(guard, tool, grant, &current_blocked)
                         {
@@ -805,12 +1053,28 @@ impl DesktopController {
                     "A different window took focus while paused on the permission prompt.",
                 ));
             }
-            let reply = self
+            let reply = match self
                 .fresh_observation(guard, &selected, "resumed_reobserve", dispatch)
                 .await
-                .inspect_err(|err| {
+            {
+                Ok(reply) => reply,
+                Err(err) => {
+                    if let Some(next_blocked) = lock(&self.inner.lock_state)
+                        .as_mut()
+                        .filter(|s| s.lock_id == guard.lock_id)
+                        .and_then(|s| s.decision.take())
+                        && let Some(next_decision) =
+                            next_blocked.surface.as_ref().and_then(|s| s.decision)
+                    {
+                        current_decision = next_decision;
+                        current_blocked = next_blocked;
+                        still_open = true;
+                        continue;
+                    }
                     record_stop_code(super::super::runner::refusal_code(&err.to_string()));
-                })?;
+                    return Err(err);
+                }
+            };
             if let Err(err) = self.validate_checkpoint(guard, tool, grant, &current_blocked) {
                 record_stop_code(super::super::runner::refusal_code(&err.to_string()));
                 return Err(err);
