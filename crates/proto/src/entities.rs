@@ -459,12 +459,24 @@ pub enum ChatIndicator {
     AwaitingInput,
     Errored,
     /// Finished running (or errored out) but not seen yet on any device.
+    /// Applies to user-facing sessions and workspace owner Topic chats;
+    /// workspace-managed project sessions (`Chat::workspace_session_of().is_some()`,
+    /// i.e. `started_by` workers and `BotThread::RoutineSession` runs) settle
+    /// straight to [`Self::Idle`] because the workspace reports their outcomes
+    /// to Topics / Work / Routines.
     Completed,
     Idle,
 }
 
 /// Derive the display status. `live` must already be staleness-gated by the
 /// caller (the UI's 45s window) — pass `None` for a stale/absent session row.
+///
+/// Workspace-managed project sessions (`started_by` plan/delegate workers and
+/// `BotThread::RoutineSession` runs — [`Chat::workspace_session_of`]) settle
+/// straight to [`ChatIndicator::Idle`] instead of [`ChatIndicator::Completed`]:
+/// their outcomes are reported by the workspace to Topics / Work / Routines,
+/// matching [`Chat::is_user_facing`] and `AppState::attention_count`. Live
+/// `Working`, `AwaitingInput`, and unseen `Errored` states are preserved.
 pub(crate) fn chat_indicator(chat: &Chat, live: Option<&Session>) -> ChatIndicator {
     // An open question wins over the row's status: a run that died under
     // it leaves the row Idle while the question stays answerable.
@@ -478,7 +490,7 @@ pub(crate) fn chat_indicator(chat: &Chat, live: Option<&Session>) -> ChatIndicat
         Some(SessionStatus::Working) => ChatIndicator::Working,
         Some(SessionStatus::AwaitingInput) => ChatIndicator::AwaitingInput,
         Some(SessionStatus::Errored) if chat.unseen() => ChatIndicator::Errored,
-        _ if chat.unseen() => ChatIndicator::Completed,
+        _ if chat.unseen() && chat.workspace_session_of().is_none() => ChatIndicator::Completed,
         _ => ChatIndicator::Idle,
     }
 }
@@ -1323,5 +1335,185 @@ mod tests {
         assert_eq!(antigravity_model("openai-codex/gpt-6.3-astra"), None);
         assert_eq!(antigravity_model("claude-bridge/claude-opus-5-5"), None);
         assert_eq!(antigravity_model(""), None);
+    }
+
+    #[test]
+    fn chat_indicator_settles_workspace_sessions_to_idle_and_keeps_user_and_topic_completed() {
+        let now = Utc::now();
+        let make_chat = |id: &str| Chat {
+            id: id.into(),
+            device_id: "mac".into(),
+            title: Some(id.into()),
+            archived: false,
+            pinned: false,
+            cwd: None,
+            branch: None,
+            checkout_id: None,
+            config: None,
+            last_message_preview: None,
+            last_message_at: Some(now),
+            created_at: now - chrono::TimeDelta::minutes(5),
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: Some("sp".into()),
+            last_seen_at: None,
+            room_gen: None,
+            child: None,
+            bot: None,
+            memory: None,
+            started_by: None,
+            runtime: None,
+            encryption: None,
+        };
+        let make_session = |chat_id: &str,
+                            status: SessionStatus,
+                            updated_at: DateTime<Utc>,
+                            asking: Option<SessionAsk>| Session {
+            chat_id: chat_id.into(),
+            device_id: "mac".into(),
+            status,
+            started_at: Some(updated_at),
+            updated_at,
+            subagents: Vec::new(),
+            context_usage: None,
+            throughput: None,
+            recovery: None,
+            progress: None,
+            notice: None,
+            asking,
+        };
+        let ask = || {
+            Some(SessionAsk {
+                request_id: "req-1".into(),
+                asked_at: now.timestamp_millis(),
+                permission: None,
+                tone: None,
+                asked_by: None,
+                from_chat_id: None,
+                goal: None,
+            })
+        };
+
+        // Ordinary unseen user session still reports Completed.
+        let mut user = make_chat("user");
+        assert_eq!(user.workspace_session_of(), None);
+        assert_eq!(chat_indicator(&user, None), ChatIndicator::Completed);
+        assert_eq!(
+            crate::view::display_status(
+                &user,
+                Some(&make_session(
+                    "user",
+                    SessionStatus::Working,
+                    now - chrono::TimeDelta::seconds(300),
+                    None
+                )),
+                now,
+            ),
+            ChatIndicator::Completed
+        );
+        user.last_seen_at = user.last_message_at;
+        assert_eq!(chat_indicator(&user, None), ChatIndicator::Idle);
+
+        // Workspace owner Topic chat (BotOrigin::Owner, BotThread::Main) stays Completed when unseen.
+        let mut topic = make_chat("topic");
+        topic.space_id = None;
+        topic.bot = Some(crate::BotChat::owner("alpha"));
+        assert_eq!(topic.workspace_session_of(), None);
+        assert_eq!(chat_indicator(&topic, None), ChatIndicator::Completed);
+        assert_eq!(
+            chat_indicator(
+                &topic,
+                Some(&make_session("topic", SessionStatus::Idle, now, None))
+            ),
+            ChatIndicator::Completed
+        );
+        topic.last_seen_at = topic.last_message_at;
+        assert_eq!(chat_indicator(&topic, None), ChatIndicator::Idle);
+
+        // Workspace-managed project sessions (started_by worker + BotThread::RoutineSession)
+        // settle straight to Idle while preserving Working, AwaitingInput, and unseen Errored.
+        let mut worker = make_chat("worker");
+        worker.started_by = Some(ChatStartedBy {
+            bot_id: "alpha".into(),
+            work_id: Some("w1".into()),
+        });
+        let mut routine_session = make_chat("routine-session");
+        routine_session.bot = Some(crate::BotChat::thread(
+            "alpha",
+            crate::BotOrigin::Routine,
+            crate::BotThread::RoutineSession {
+                routine_id: "r1".into(),
+            },
+        ));
+
+        for mut ws_chat in [worker, routine_session] {
+            let id = ws_chat.id.clone();
+            assert_eq!(ws_chat.workspace_session_of(), Some("alpha"), "{id}");
+            assert!(ws_chat.unseen(), "{id}");
+            assert_eq!(chat_indicator(&ws_chat, None), ChatIndicator::Idle, "{id}");
+            assert_eq!(
+                chat_indicator(
+                    &ws_chat,
+                    Some(&make_session(&id, SessionStatus::Idle, now, None))
+                ),
+                ChatIndicator::Idle,
+                "{id}: idle session settles to Idle"
+            );
+            assert_eq!(
+                crate::view::display_status(
+                    &ws_chat,
+                    Some(&make_session(
+                        &id,
+                        SessionStatus::Working,
+                        now - chrono::TimeDelta::seconds(300),
+                        None,
+                    )),
+                    now,
+                ),
+                ChatIndicator::Idle,
+                "{id}: stale working settles to Idle"
+            );
+            assert_eq!(
+                chat_indicator(
+                    &ws_chat,
+                    Some(&make_session(&id, SessionStatus::Working, now, None))
+                ),
+                ChatIndicator::Working,
+                "{id}: working preserved"
+            );
+            assert_eq!(
+                chat_indicator(
+                    &ws_chat,
+                    Some(&make_session(&id, SessionStatus::AwaitingInput, now, None))
+                ),
+                ChatIndicator::AwaitingInput,
+                "{id}: awaiting input preserved"
+            );
+            assert_eq!(
+                chat_indicator(
+                    &ws_chat,
+                    Some(&make_session(&id, SessionStatus::Idle, now, ask()))
+                ),
+                ChatIndicator::AwaitingInput,
+                "{id}: open asking wins over idle"
+            );
+            assert_eq!(
+                chat_indicator(
+                    &ws_chat,
+                    Some(&make_session(&id, SessionStatus::Errored, now, None))
+                ),
+                ChatIndicator::Errored,
+                "{id}: unseen errored preserved"
+            );
+            ws_chat.last_seen_at = ws_chat.last_message_at;
+            assert_eq!(
+                chat_indicator(
+                    &ws_chat,
+                    Some(&make_session(&id, SessionStatus::Errored, now, None))
+                ),
+                ChatIndicator::Idle,
+                "{id}: seen errored clears to Idle"
+            );
+        }
     }
 }

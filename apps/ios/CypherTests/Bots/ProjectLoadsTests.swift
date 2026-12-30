@@ -114,4 +114,131 @@ final class ProjectLoadsTests: XCTestCase {
         let sessions = ProjectLoads.sessions(atlas.scope, chats: demo.chats, spaceId: "space-cypher")
         XCTAssertFalse(sessions.contains { $0.id == "chat-atlas-routine-tests" }, "a routine's session is hidden")
     }
+
+    func testChatIndicatorSettlesWorkspaceSessionsToIdleAndPreservesUserAndTopicChats() {
+        let now: Int64 = 1_000_000
+        func unseenChat(_ id: String, space: String? = "a") -> Chat {
+            Chat(
+                id: id, deviceId: "mac", title: id, archived: false, cwd: nil, branch: nil, checkoutId: nil,
+                config: nil, lastMessagePreview: nil, lastMessageAt: now, createdAt: now - 10_000, spaceId: space,
+                lastSeenAt: nil)
+        }
+        func liveRow(_ id: String, status: SessionStatus, updatedAt: Int64 = now, asking: SessionAsk? = nil)
+            -> SessionRow
+        {
+            SessionRow(chatId: id, deviceId: "mac", status: status, updatedAt: updatedAt, asking: asking)
+        }
+
+        // Ordinary unseen user session still reports .completed until seen.
+        var user = unseenChat("user")
+        XCTAssertNil(user.workspaceSessionOf)
+        XCTAssertEqual(chatIndicator(chat: user, live: nil), .completed)
+        XCTAssertEqual(
+            chatIndicator(
+                chat: user,
+                live: effectiveStatus(liveRow("user", status: .working, updatedAt: now - sessionStaleMs - 1), now: now)),
+            .completed)
+        user.lastSeenAt = user.lastMessageAt
+        XCTAssertEqual(chatIndicator(chat: user, live: nil), .idle)
+
+        // Workspace owner Topic chat (BotOrigin.owner, BotThread.main) keeps .completed when unseen.
+        var topic = unseenChat("topic", space: nil)
+        topic.bot = BotChatMarker(botId: "b", origin: .owner, thread: .main)
+        XCTAssertNil(topic.workspaceSessionOf)
+        XCTAssertEqual(chatIndicator(chat: topic, live: nil), .completed)
+        XCTAssertEqual(chatIndicator(chat: topic, live: .idle), .completed)
+        topic.lastSeenAt = topic.lastMessageAt
+        XCTAssertEqual(chatIndicator(chat: topic, live: nil), .idle)
+
+        // Workspace-managed project sessions (`startedBy` worker + `BotThread.routineSession`)
+        // settle straight to .idle while preserving .working, .awaitingInput, and unseen .errored.
+        var worker = unseenChat("worker")
+        worker.startedBy = ChatStartedBy(botId: "b", workId: "w1")
+        var routineSession = unseenChat("routine-session")
+        routineSession.bot = BotChatMarker(botId: "b", origin: .routine, thread: .routineSession(routineId: "r1"))
+
+        for var wsChat in [worker, routineSession] {
+            XCTAssertEqual(wsChat.workspaceSessionOf, "b", wsChat.id)
+            XCTAssertTrue(wsChat.unseen, wsChat.id)
+            XCTAssertEqual(chatIndicator(chat: wsChat, live: nil), .idle, wsChat.id)
+            XCTAssertEqual(chatIndicator(chat: wsChat, live: .idle), .idle, wsChat.id)
+            let staleWorking = liveRow(wsChat.id, status: .working, updatedAt: now - sessionStaleMs - 1)
+            XCTAssertEqual(
+                chatIndicator(chat: wsChat, live: effectiveStatus(staleWorking, now: now)), .idle,
+                "\(wsChat.id): stale working settles to idle")
+            XCTAssertEqual(chatIndicator(chat: wsChat, live: .working), .working, wsChat.id)
+            XCTAssertEqual(chatIndicator(chat: wsChat, live: .awaitingInput), .awaitingInput, wsChat.id)
+            let askingOnIdle = liveRow(
+                wsChat.id, status: .idle, asking: SessionAsk(requestId: "req-1", askedAt: now))
+            XCTAssertEqual(
+                chatIndicator(chat: wsChat, live: effectiveStatus(askingOnIdle, now: now)), .awaitingInput,
+                "\(wsChat.id): open asking wins over idle")
+            XCTAssertEqual(chatIndicator(chat: wsChat, live: .errored), .errored, wsChat.id)
+            wsChat.lastSeenAt = wsChat.lastMessageAt
+            XCTAssertEqual(
+                chatIndicator(chat: wsChat, live: .errored), .idle, "\(wsChat.id): seen errored clears to idle")
+        }
+    }
+
+    @MainActor
+    func testProjectPageStatusSlotDropsForSettledWorkspaceSessionsAndKeepsUserSessions() {
+        let model = AppModel()
+        let demo = DemoDataset.standard()
+        model.demo = demo
+        let now = nowMs()
+
+        func unseen(_ id: String, at: Int64) -> Chat {
+            Chat(
+                id: id, deviceId: "dev-mac", title: id, archived: false, cwd: nil, branch: nil, checkoutId: nil,
+                config: nil, lastMessagePreview: nil, lastMessageAt: at, createdAt: at - 1_000, spaceId: "space-test",
+                lastSeenAt: nil)
+        }
+
+        var worker = unseen("ws-worker", at: now - 3_000)
+        worker.startedBy = ChatStartedBy(botId: "b", workId: "w1")
+        var routine = unseen("ws-routine", at: now - 2_000)
+        routine.bot = BotChatMarker(botId: "b", origin: .routine, thread: .routineSession(routineId: "r1"))
+        let user = unseen("user-done", at: now - 1_000)
+
+        demo.chats = [worker, routine, user]
+        demo.sessions = [:]
+
+        let wsSessions = ProjectLoads.workspaceSessions(botId: "b", chats: demo.chats, spaceId: "space-test")
+        XCTAssertEqual(wsSessions.map(\.id), ["ws-routine", "ws-worker"])
+        XCTAssertEqual(wsSessions.map { model.indicator(for: $0) }, [.idle, .idle])
+        XCTAssertFalse(
+            ChatRow.needsStatusSlot(wsSessions, in: model),
+            "all settled workspace sessions drop the empty status gutter")
+
+        let scope = BotScope(projects: .selected(["space-test"]))
+        let readSessions = ProjectLoads.sessions(scope, chats: demo.chats, spaceId: "space-test")
+        XCTAssertEqual(readSessions.map(\.id), ["user-done"])
+        XCTAssertEqual(readSessions.map { model.indicator(for: $0) }, [.completed])
+        XCTAssertTrue(
+            ChatRow.needsStatusSlot(readSessions, in: model),
+            "Your sessions it reads still shows completed checkmarks")
+
+        // When a workspace session is actively working, asking, or unseen errored, the slot returns.
+        demo.sessions["ws-worker"] = SessionRow(
+            chatId: "ws-worker", deviceId: "dev-mac", status: .working, updatedAt: now)
+        XCTAssertTrue(ChatRow.needsStatusSlot(wsSessions, in: model))
+
+        demo.sessions["ws-worker"] = SessionRow(
+            chatId: "ws-worker", deviceId: "dev-mac", status: .awaitingInput, updatedAt: now)
+        XCTAssertTrue(ChatRow.needsStatusSlot(wsSessions, in: model))
+
+        demo.sessions["ws-worker"] = SessionRow(
+            chatId: "ws-worker", deviceId: "dev-mac", status: .errored, updatedAt: now)
+        XCTAssertTrue(ChatRow.needsStatusSlot(wsSessions, in: model))
+    }
+
+    func testRoutinePageSessionMarkTreatsCompletedAndIdleAsSettled() {
+        XCTAssertFalse(RoutinePage.showsLiveSessionMark(.idle))
+        XCTAssertFalse(
+            RoutinePage.showsLiveSessionMark(.completed),
+            "hidden workspace routine threads settle to the quiet chat glyph instead of a checkmark or dot")
+        XCTAssertTrue(RoutinePage.showsLiveSessionMark(.working))
+        XCTAssertTrue(RoutinePage.showsLiveSessionMark(.awaitingInput))
+        XCTAssertTrue(RoutinePage.showsLiveSessionMark(.errored))
+    }
 }
