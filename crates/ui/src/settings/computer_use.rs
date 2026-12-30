@@ -268,7 +268,13 @@ impl ComputerUsePage {
         });
         let catalog_observer =
             cx.observe_global::<crate::pickers::HarnessCatalogChanged>(|page: &mut Self, cx| {
-                if page.target.read(cx).is_local() {
+                if page.target.read(cx).is_local()
+                    && matches!(
+                        &page.snapshot,
+                        Loadable::Ready(loaded)
+                            if loaded.status.platform_supported && loaded.status.desktop_host_active
+                    )
+                {
                     page.load_models(cx);
                 }
             });
@@ -394,7 +400,6 @@ impl ComputerUsePage {
             cx.notify();
             return;
         }
-        self.load_models(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.snapshot = Loadable::Error(
                 "Engine not connected. Waiting for local device information.".into(),
@@ -421,6 +426,8 @@ impl ComputerUsePage {
                 }
                 match (settings_res, status_res) {
                     (Ok(settings), Ok(status)) => {
+                        let host_supported =
+                            status.platform_supported && status.desktop_host_active;
                         state.update(cx, |s, cx| {
                             if s.apply_computer_use(status.clone()) {
                                 cx.notify();
@@ -428,6 +435,12 @@ impl ComputerUsePage {
                         });
                         page.error = None;
                         page.snapshot = Loadable::Ready(LoadedSnapshot { settings, status });
+                        if host_supported {
+                            page.load_models(cx);
+                        } else {
+                            page.models_task = None;
+                            page.models = Loadable::Idle;
+                        }
                     }
                     (Err(err), _) | (_, Err(err)) => {
                         let message = format!("Couldn't load Computer Use status: {err}");

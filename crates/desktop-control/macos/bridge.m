@@ -800,23 +800,7 @@ CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
 
 static NSRunningApplication *live_frontmost_application(void);
 static CGWindowID focused_window_id_for_pid(pid_t pid);
-
-// Unlike the descriptive list_windows fallback, authorization may not rely on
-// NSWorkspace's cached frontmost app, or infer key focus from window ordering.
-static BOOL verified_front(pid_t pid, CGWindowID wid) {
-    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return NO;
-    AXUIElementRef system = AXUIElementCreateSystemWide();
-    if (!system) return NO;
-    AXUIElementSetMessagingTimeout(system, 0.2f);
-    CFTypeRef app = NULL;
-    pid_t actual = 0;
-    BOOL matches = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &app) == kAXErrorSuccess &&
-        app && CFGetTypeID(app) == AXUIElementGetTypeID() &&
-        AXUIElementGetPid((AXUIElementRef)app, &actual) == kAXErrorSuccess && actual == pid;
-    if (app) CFRelease(app);
-    CFRelease(system);
-    return matches && (!wid || focused_window_id_for_pid(pid) == wid);
-}
+static BOOL verified_front(pid_t pid, CGWindowID wid);
 
 typedef struct {
     CypherDcTargetWindow target;
@@ -850,6 +834,56 @@ void cypher_dc_set_hit_check(CypherDcHitCheck check, const void *policy) {
 }
 
 static BOOL cancelled(void) { return !op.check || op.check(op.ctx); }
+
+// Unlike the descriptive list_windows fallback, authorization may not rely on
+// NSWorkspace's cached frontmost app, or infer key focus from window ordering.
+// Heavy apps (e.g. WKWebView or >1000 AX nodes) can briefly return a transient
+// AX IPC failure (kAXErrorCannotComplete / focusedWid==0) immediately after
+// mouseDown while handling focus transition; retry once only on a transient AX
+// IPC miss, never on a confirmed different frontmost PID or focused window.
+static BOOL verified_front(pid_t pid, CGWindowID wid) {
+    if (pid <= 0 || pid == getpid() || !AXIsProcessTrusted()) return NO;
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return NO;
+    AXUIElementSetMessagingTimeout(system, 0.2f);
+    BOOL ok = NO;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        if (attempt > 0) {
+            if (op.check != NULL && op.check(op.ctx)) break;
+            usleep(10000);
+            if (op.check != NULL && op.check(op.ctx)) break;
+        }
+        CFTypeRef app = NULL;
+        pid_t actual = 0;
+        AXError appErr = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &app);
+        if (appErr == kAXErrorSuccess && app && CFGetTypeID(app) == AXUIElementGetTypeID() &&
+            AXUIElementGetPid((AXUIElementRef)app, &actual) == kAXErrorSuccess) {
+            CFRelease(app);
+            if (actual != pid) {
+                break;
+            }
+            if (!wid) {
+                ok = YES;
+                break;
+            }
+            CGWindowID focusedWid = focused_window_id_for_pid(pid);
+            if (focusedWid == wid) {
+                ok = YES;
+                break;
+            }
+            if (focusedWid != 0) {
+                break;
+            }
+        } else {
+            if (app) CFRelease(app);
+            if (appErr != kAXErrorCannotComplete && appErr != kAXErrorFailure) {
+                break;
+            }
+        }
+    }
+    CFRelease(system);
+    return ok;
+}
 
 static void invoke_post(void *block) {
     ((__bridge dispatch_block_t)block)();
