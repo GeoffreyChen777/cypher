@@ -58,9 +58,9 @@ pub use types::{
     AppTargetQuery, BlockedReason, DEFAULT_FRAME_CHANGE_BLOCK_DIFF, DEFAULT_FRAME_CHANGE_MEAN_DIFF,
     DEFAULT_FRAME_STABLE_BLOCK_DIFF, DEFAULT_FRAME_STABLE_MEAN_DIFF, DecisionPrompt, DeliveryRoute,
     DesktopTarget, FRAME_SIGNATURE_GRID_H, FRAME_SIGNATURE_GRID_W, FRAME_SIGNATURE_LEN, FocusMode,
-    FrameDiffMetrics, FrameSignature, HitTestResult, HudState, OpenAppOutcome, OverlayEffect,
-    Point, Rect, ResolvedAppInfo, SpiCapabilities, SurfaceKind, SystemSettingsPane, TccStatus,
-    UserDecision, WindowInfo, WindowSurface,
+    FrameDiffMetrics, FrameSignature, HitTestResult, HudMode, HudState, OpenAppOutcome,
+    OverlayEffect, Point, Rect, ResolvedAppInfo, SpiCapabilities, SurfaceKind, SystemSettingsPane,
+    TccStatus, UserDecision, WindowInfo, WindowSurface,
 };
 
 /// Construct the platform-native [`DesktopBackend`] (macOS Obj-C ARC bridge on macOS,

@@ -206,18 +206,29 @@ bool cypher_dc_system_environment(SystemEnvironment *out) {
 // compiled with -DCYPHER_DC_NO_SYSTEM_INPUT can still exercise the real planner.
 
 static BOOL notice_visible(void) {
-    return atomic_load(&g_system_notice_visible);
+    return atomic_load(&g_system_notice_visible) &&
+        atomic_load(&g_hud_current_mode) == CYPHER_DC_HUD_MODE_SYSTEM_INPUT;
 }
 
 bool cypher_dc_system_warn(void) {
     @autoreleasepool {
-        if (atomic_load(&g_system_notice_visible)) {
+        NSString *appName = hud_current_target_app();
+        if (appName.length == 0 && op.target.pid > 0) {
+            NSRunningApplication *app =
+                [NSRunningApplication runningApplicationWithProcessIdentifier:op.target.pid];
+            if (app.localizedName.length > 0) {
+                appName = app.localizedName;
+            }
+        }
+        if (notice_visible() && hud_system_app_matches(appName)) {
             return true;
         }
+        NSString *actionText = hud_format_system_input_action(appName);
         if (!bounded_main_hit(^BOOL{
             if (!NSApp) return NO;
-            hud_show_on_main(@"", kSystemNoticePrefix, nil);
-            return g_hud_panel.visible && [g_hud_label.stringValue hasPrefix:kSystemNoticePrefix];
+            hud_show_on_main(CYPHER_DC_HUD_MODE_SYSTEM_INPUT, actionText, appName);
+            return g_hud_panel.visible &&
+                atomic_load(&g_hud_current_mode) == CYPHER_DC_HUD_MODE_SYSTEM_INPUT;
         })) return false;
         return notice_visible();
     }

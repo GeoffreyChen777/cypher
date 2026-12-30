@@ -310,6 +310,20 @@ pub struct HitTestResult {
     pub blocked_reason: Option<BlockedReason>,
 }
 
+/// Semantic mode of the click-through desktop control HUD pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u32)]
+pub enum HudMode {
+    /// Operating in the background without taking over the user's cursor/keyboard.
+    #[default]
+    Background = 0,
+    /// Actively taking over system mouse & keyboard input.
+    SystemInput = 1,
+    /// Paused or waiting for user approval or action in the target app.
+    Waiting = 2,
+}
+
 /// Content displayed in the click-through floating HUD (visible over Screen Sharing,
 /// excluded from Cypher's own screenshots via `SCContentFilter` PID filtering).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +332,10 @@ pub struct HudState {
     pub session_label: String,
     pub status: String,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub mode: HudMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
 }
 
 impl HudState {
@@ -326,11 +344,41 @@ impl HudState {
             session_label: session_label.into(),
             status: status.into(),
             detail: None,
+            mode: HudMode::Background,
+            target_app: None,
+        }
+    }
+
+    pub fn action(
+        session_label: impl Into<String>,
+        mode: HudMode,
+        status: impl Into<String>,
+        target_app: Option<String>,
+    ) -> Self {
+        Self {
+            session_label: session_label.into(),
+            status: status.into(),
+            detail: None,
+            mode,
+            target_app: target_app
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
         }
     }
 
     pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn with_mode(mut self, mode: HudMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_target_app(mut self, app: impl Into<String>) -> Self {
+        let trimmed = app.into().trim().to_owned();
+        self.target_app = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 }

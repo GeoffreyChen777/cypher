@@ -252,7 +252,10 @@ impl DesktopController {
         let request = Request::parse(tool, args)?;
         self.check_browser(guard, tool, grant)?;
         self.inner.ensure_esc_monitor_for_accessibility(guard)?;
-        guard.update_hud("Isolated Chrome · no existing login", None);
+        guard.update_hud(
+            "Using Isolated Chrome (background)",
+            Some("Isolated Chrome".into()),
+        );
         let cancel = guard.cancel.clone();
         let job = match request {
             Request::Open(url) => {

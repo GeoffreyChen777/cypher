@@ -399,12 +399,10 @@ unsafe extern "C" {
 
     fn cypher_dc_esc_monitor_stop(handle: *mut c_void);
 
-    fn cypher_dc_hud_show(
-        session_label: *const c_char,
-        status: *const c_char,
-        detail: *const c_char,
-    );
+    fn cypher_dc_hud_show(mode: u32, action_text: *const c_char, target_app: *const c_char);
     fn cypher_dc_hud_hide();
+    #[cfg(test)]
+    fn cypher_dc_test_hud_contracts() -> bool;
 
     fn cypher_dc_stream_start(
         exclude_pid: u32,
@@ -1336,28 +1334,25 @@ impl DesktopBackend for NativeDesktopBackend {
     }
 
     fn show_hud(&self, state: &HudState) -> DesktopResult<()> {
-        let c_session = CString::new(state.session_label.as_str()).map_err(|_| {
-            DesktopError::InvalidArgument {
-                detail: "HUD session_label must not contain NUL bytes".to_string(),
-            }
-        })?;
-        let c_status =
-            CString::new(state.status.as_str()).map_err(|_| DesktopError::InvalidArgument {
-                detail: "HUD status must not contain NUL bytes".to_string(),
+        let action_text = match (&state.detail, &state.target_app) {
+            (Some(d), None) if !d.trim().is_empty() => format!("{} · {}", state.status, d.trim()),
+            _ => state.status.clone(),
+        };
+        let c_action =
+            CString::new(action_text.as_str()).map_err(|_| DesktopError::InvalidArgument {
+                detail: "HUD action text must not contain NUL bytes".to_string(),
             })?;
-        let c_detail = match &state.detail {
-            Some(d) => {
-                Some(
-                    CString::new(d.as_str()).map_err(|_| DesktopError::InvalidArgument {
-                        detail: "HUD detail must not contain NUL bytes".to_string(),
-                    })?,
-                )
-            }
+        let c_target_app = match &state.target_app {
+            Some(app) => Some(CString::new(app.as_str()).map_err(|_| {
+                DesktopError::InvalidArgument {
+                    detail: "HUD target_app must not contain NUL bytes".to_string(),
+                }
+            })?),
             None => None,
         };
-        let detail_ptr = c_detail.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        let app_ptr = c_target_app.as_ref().map_or(ptr::null(), |s| s.as_ptr());
         unsafe {
-            cypher_dc_hud_show(c_session.as_ptr(), c_status.as_ptr(), detail_ptr);
+            cypher_dc_hud_show(state.mode as u32, c_action.as_ptr(), app_ptr);
         }
         Ok(())
     }
@@ -2501,5 +2496,13 @@ mod tests {
             backend.present_window_for_user(0, None, &policy),
             Err(DesktopError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn native_hud_layout_formatting_and_system_notice_gate_contracts() {
+        assert!(
+            unsafe { cypher_dc_test_hud_contracts() },
+            "Obj-C HUD Plan 1 centering, width clamping, target app formatting, and system notice gate contracts must pass"
+        );
     }
 }

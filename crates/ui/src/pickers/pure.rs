@@ -612,20 +612,22 @@ pub const COMPUTER_USE_REASONING_LEVELS: [ReasoningLevel; 3] = [
     ReasoningLevel::Medium,
 ];
 
-/// Canonicalize a `ChatComputerUseConfig` before persisting: enabled Follow chat
-/// (`enabled: true, model: None`) normalizes to `None` (default), while
-/// disabled or dedicated-model selections stay `Some(...)`.
-pub fn normalize_computer_use_config(cfg: ChatComputerUseConfig) -> Option<ChatComputerUseConfig> {
-    let model = cfg.dedicated_model().map(str::to_owned);
-    if cfg.enabled && model.is_none() {
-        return None;
-    }
-    Some(ChatComputerUseConfig {
+/// Canonicalize a `ChatComputerUseConfig` before persisting: trims a dedicated
+/// model id and strips `harness`/`reasoning` whenever disabled or following
+/// the chat model. Preserves explicit Follow chat (`enabled: true, model: None`)
+/// so it remains distinct from `None` ("Use host default from Settings").
+pub fn normalize_computer_use_config(cfg: ChatComputerUseConfig) -> ChatComputerUseConfig {
+    let model = if cfg.enabled {
+        cfg.dedicated_model().map(str::to_owned)
+    } else {
+        None
+    };
+    ChatComputerUseConfig {
         enabled: cfg.enabled,
         harness: model.as_ref().and(cfg.harness),
         reasoning: model.as_ref().and(cfg.reasoning),
         model,
-    })
+    }
 }
 
 /// Whether `model` is a fast/low-latency model highlighted with a subtle
@@ -706,8 +708,22 @@ pub fn computer_use_short_model_label<'a>(
         .to_owned()
 }
 
-/// Concise summary of a session's Computer Use state for the picker footer and
-/// outer trigger tooltip (`Off`, `Follow chat`, or `<ShortModel> · <Effort>`).
+/// Concise summary of a host-default [`cypher_proto::ComputerUseModelChoice`]
+/// (`Follow chat` or `<ShortModel> · <Effort>`).
+pub fn computer_use_default_summary<'a>(
+    choice: Option<&cypher_proto::ComputerUseModelChoice>,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let Some(choice) = choice.and_then(|c| c.trimmed_model().map(|m| (c, m))) else {
+        return "Follow chat".to_owned();
+    };
+    let label = computer_use_short_model_label(choice.1, lookup_label);
+    let effort = reasoning_label(choice.0.reasoning.unwrap_or(ReasoningLevel::Low));
+    format!("{label} · {effort}")
+}
+
+/// Concise summary of a session's Computer Use state
+/// (`Off`, `Follow chat`, or `<ShortModel> · <Effort>`).
 pub fn computer_use_summary<'a>(
     cu: Option<&ChatComputerUseConfig>,
     lookup_label: impl Fn(&str) -> Option<&'a str>,
@@ -726,10 +742,22 @@ pub fn computer_use_summary<'a>(
     format!("{label} · {effort}")
 }
 
-/// Outer model chip tooltip summarizing the session's Computer Use state.
-pub fn computer_use_tooltip<'a>(
-    cu: Option<&ChatComputerUseConfig>,
+/// Standalone Computer Use monitor pill tooltip summarizing whether the session
+/// inherits the host default (`Settings → Computer Use`) or uses a per-session
+/// override (`Off`, `Follow chat`, or `<Model> · <Effort>`).
+pub fn computer_use_pill_tooltip<'a>(
+    session_override: Option<&ChatComputerUseConfig>,
+    host_default: Option<&cypher_proto::ComputerUseModelChoice>,
     lookup_label: impl Fn(&str) -> Option<&'a str>,
 ) -> String {
-    format!("Computer Use: {}", computer_use_summary(cu, lookup_label))
+    match session_override {
+        None => format!(
+            "Computer Use · Default ({})",
+            computer_use_default_summary(host_default, lookup_label)
+        ),
+        Some(cu) => format!(
+            "Computer Use · {}",
+            computer_use_summary(Some(cu), lookup_label)
+        ),
+    }
 }

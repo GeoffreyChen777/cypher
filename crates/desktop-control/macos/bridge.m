@@ -362,7 +362,63 @@ static NSDictionary *window_dict_from_cg_info(NSDictionary *info) {
 static _Atomic uint32_t g_hud_window_number = 0;
 static _Atomic uint32_t g_overlay_window_number = 0;
 static _Atomic bool g_system_notice_visible = false;
-static NSString *const kSystemNoticePrefix = @"System mouse & keyboard · May interrupt";
+static _Atomic uint32_t g_hud_current_mode = CYPHER_DC_HUD_MODE_BACKGROUND;
+
+static os_unfair_lock g_hud_target_lock = OS_UNFAIR_LOCK_INIT;
+static NSString *g_hud_last_target_app = nil;
+static NSString *g_hud_last_system_app = nil;
+
+static void hud_remember_target_app(NSString *targetApp) {
+    NSString *trimmed = [targetApp stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        return;
+    }
+    os_unfair_lock_lock(&g_hud_target_lock);
+    g_hud_last_target_app = [trimmed copy];
+    os_unfair_lock_unlock(&g_hud_target_lock);
+}
+
+static NSString *hud_current_target_app(void) {
+    os_unfair_lock_lock(&g_hud_target_lock);
+    NSString *copy = [g_hud_last_target_app copy];
+    os_unfair_lock_unlock(&g_hud_target_lock);
+    return copy;
+}
+
+static void hud_clear_target_app(void) {
+    os_unfair_lock_lock(&g_hud_target_lock);
+    g_hud_last_target_app = nil;
+    g_hud_last_system_app = nil;
+    os_unfair_lock_unlock(&g_hud_target_lock);
+}
+
+static BOOL hud_system_app_matches(NSString *appName) {
+    NSString *trimmed = [appName stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    os_unfair_lock_lock(&g_hud_target_lock);
+    BOOL same = (trimmed.length == 0 && g_hud_last_system_app.length == 0) ||
+                (trimmed.length > 0 && [g_hud_last_system_app isEqualToString:trimmed]);
+    os_unfair_lock_unlock(&g_hud_target_lock);
+    return same;
+}
+
+static void hud_record_system_app(NSString *appName) {
+    NSString *trimmed = [appName stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    os_unfair_lock_lock(&g_hud_target_lock);
+    g_hud_last_system_app = (trimmed.length > 0) ? [trimmed copy] : nil;
+    os_unfair_lock_unlock(&g_hud_target_lock);
+}
+
+static NSString *hud_format_system_input_action(NSString *targetApp) {
+    NSString *trimmed = [targetApp stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length > 0) {
+        return [NSString stringWithFormat:@"Using mouse & keyboard in %@", trimmed];
+    }
+    return @"Using mouse & keyboard";
+}
 
 static os_unfair_lock g_ax_lock = OS_UNFAIR_LOCK_INIT;
 static uint64_t g_ax_generation = 0;
@@ -6818,37 +6874,171 @@ void cypher_dc_esc_monitor_stop(void *handle) {
 }
 
 // ============================================================================
-// Main-Queue-Safe Click-Through HUD NSPanel (Visible Over Screen Sharing)
+// Main-Queue-Safe Click-Through HUD NSPanel (Top-Center Capsule, Plan 1)
 // ============================================================================
 
-static NSPanel *g_hud_panel = nil;
-static NSTextField *g_hud_label = nil;
-static CALayer *g_hud_dot_layer = nil;
+static const CGFloat kHudPillHeight = 34.0;
+static const CGFloat kHudPillMinWidth = 240.0;
+static const CGFloat kHudPillMaxWidth = 560.0;
+static const CGFloat kHudTopMargin = 10.0;
+static const CGFloat kHudLeftPad = 14.0;
+static const CGFloat kHudRightPad = 12.0;
+static const CGFloat kHudDotSize = 8.0;
+static const CGFloat kHudSepWidth = 1.0;
+static const CGFloat kHudSepHeight = 12.0;
+static const CGFloat kHudEscCapHeight = 20.0;
 
-static void hud_start_dot_pulse(void) {
+static NSPanel *g_hud_panel = nil;
+static NSView *g_hud_content_view = nil;
+static CALayer *g_hud_dot_layer = nil;
+static NSTextField *g_hud_brand_label = nil;
+static CALayer *g_hud_sep_layer = nil;
+static NSTextField *g_hud_action_label = nil;
+static NSView *g_hud_esc_cap = nil;
+static NSTextField *g_hud_esc_label = nil;
+static NSTextField *g_hud_stop_label = nil;
+static uint32_t g_hud_rendered_dot_mode = UINT32_MAX;
+
+typedef struct {
+    NSRect panel_frame;
+    CGFloat middle_width;
+} HudLayoutMetrics;
+
+static HudLayoutMetrics hud_compute_layout(
+    NSRect visible,
+    CGFloat leftFixedW,
+    CGFloat middleTextW,
+    CGFloat rightFixedW
+) {
+    CGFloat screenCap = visible.size.width > 48.0 ? (visible.size.width - 48.0) : kHudPillMaxWidth;
+    CGFloat maxW = fmax(kHudPillMinWidth, fmin(kHudPillMaxWidth, screenCap));
+    CGFloat desiredW = leftFixedW + ceil(middleTextW) + rightFixedW;
+    CGFloat pillW = fmin(fmax(desiredW, kHudPillMinWidth), maxW);
+    CGFloat middleW = fmax(40.0, pillW - leftFixedW - rightFixedW);
+    CGFloat x = visible.origin.x + floor((visible.size.width - pillW) / 2.0);
+    CGFloat y = NSMaxY(visible) - kHudPillHeight - kHudTopMargin;
+    HudLayoutMetrics out;
+    out.panel_frame = NSMakeRect(x, y, pillW, kHudPillHeight);
+    out.middle_width = middleW;
+    return out;
+}
+
+static uint32_t hud_normalize_mode(uint32_t mode) {
+    if (mode == CYPHER_DC_HUD_MODE_SYSTEM_INPUT || mode == CYPHER_DC_HUD_MODE_WAITING) {
+        return mode;
+    }
+    return CYPHER_DC_HUD_MODE_BACKGROUND;
+}
+
+static void hud_apply_dot_style(uint32_t mode) {
     if (!g_hud_dot_layer) {
         return;
     }
-    if ([g_hud_dot_layer animationForKey:@"cypherPulse"] != nil) {
+    NSColor *dotColor = nil;
+    CFTimeInterval pulseDuration = 0.0;
+    double pulseMinOpacity = 1.0;
+    switch (mode) {
+        case CYPHER_DC_HUD_MODE_SYSTEM_INPUT:
+            // Amber (#f59e0b), quicker pulse.
+            dotColor = [NSColor colorWithCalibratedRed:0.961 green:0.620 blue:0.043 alpha:1.0];
+            pulseDuration = 1.1;
+            pulseMinOpacity = 0.35;
+            break;
+        case CYPHER_DC_HUD_MODE_WAITING:
+            // Muted neutral gray (#a1a1aa), steady.
+            dotColor = [NSColor colorWithCalibratedRed:0.631 green:0.631 blue:0.667 alpha:1.0];
+            pulseDuration = 0.0;
+            break;
+        default:
+            // Calm sky-blue (#38bdf8), gentle pulse.
+            dotColor = [NSColor colorWithCalibratedRed:0.220 green:0.741 blue:0.973 alpha:1.0];
+            pulseDuration = 1.6;
+            pulseMinOpacity = 0.42;
+            break;
+    }
+    g_hud_dot_layer.backgroundColor = [dotColor CGColor];
+
+    BOOL needsAnimUpdate = (g_hud_rendered_dot_mode != mode) ||
+        (pulseDuration > 0.0 && [g_hud_dot_layer animationForKey:@"cypherPulse"] == nil);
+    if (!needsAnimUpdate) {
         return;
     }
-    CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
-    pulse.fromValue = @(1.0);
-    pulse.toValue = @(0.38);
-    pulse.duration = 1.1;
-    pulse.autoreverses = YES;
-    pulse.repeatCount = HUGE_VALF;
-    pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-    [g_hud_dot_layer addAnimation:pulse forKey:@"cypherPulse"];
+    g_hud_rendered_dot_mode = mode;
+    [g_hud_dot_layer removeAnimationForKey:@"cypherPulse"];
+    g_hud_dot_layer.opacity = 1.0f;
+    if (pulseDuration > 0.0) {
+        CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        pulse.fromValue = @(1.0);
+        pulse.toValue = @(pulseMinOpacity);
+        pulse.duration = pulseDuration;
+        pulse.autoreverses = YES;
+        pulse.repeatCount = HUGE_VALF;
+        pulse.timingFunction =
+            [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [g_hud_dot_layer addAnimation:pulse forKey:@"cypherPulse"];
+    }
 }
 
-static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString *detail) {
+static NSAttributedString *hud_build_action_attributed_string(
+    uint32_t mode,
+    NSString *actionText,
+    NSString *targetApp
+) {
+    NSString *cleanText = [actionText stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (cleanText.length == 0) {
+        if (mode == CYPHER_DC_HUD_MODE_SYSTEM_INPUT) {
+            cleanText = hud_format_system_input_action(targetApp);
+        } else if (mode == CYPHER_DC_HUD_MODE_WAITING) {
+            cleanText = @"Waiting for you";
+        } else {
+            cleanText = @"Controlling desktop (background)";
+        }
+    }
+    NSColor *baseColor = (mode == CYPHER_DC_HUD_MODE_SYSTEM_INPUT)
+        ? [NSColor colorWithCalibratedRed:0.99 green:0.93 blue:0.82 alpha:0.95]
+        : [NSColor colorWithCalibratedWhite:0.86 alpha:1.0];
+    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
+        initWithString:cleanText
+            attributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightRegular],
+                NSForegroundColorAttributeName: baseColor,
+            }];
+
+    NSString *cleanApp = [targetApp stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (cleanApp.length > 0) {
+        NSRange appRange = [cleanText rangeOfString:cleanApp options:NSCaseInsensitiveSearch];
+        if (appRange.location != NSNotFound) {
+            [attr addAttributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium],
+                NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.99 alpha:1.0],
+            } range:appRange];
+        }
+    }
+
+    NSRange bgRange = [cleanText rangeOfString:@" (background)" options:NSBackwardsSearch];
+    if (bgRange.location != NSNotFound && NSMaxRange(bgRange) == cleanText.length) {
+        [attr addAttributes:@{
+            NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightRegular],
+            NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.58 alpha:1.0],
+        } range:bgRange];
+    }
+    return attr;
+}
+
+static void hud_show_on_main(uint32_t rawMode, NSString *actionText, NSString *targetApp) {
     if (NSApp == nil) {
         return;
     }
 
+    uint32_t mode = hud_normalize_mode(rawMode);
+    if (targetApp.length > 0) {
+        hud_remember_target_app(targetApp);
+    }
+
     if (!g_hud_panel) {
-        NSRect initialRect = NSMakeRect(0, 0, 320, 32);
+        NSRect initialRect = NSMakeRect(0, 0, 320.0, kHudPillHeight);
         NSPanel *panel = [[NSPanel alloc]
             initWithContentRect:initialRect
                       styleMask:(NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel)
@@ -6872,75 +7062,176 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
 
         NSView *content = [[NSView alloc] initWithFrame:initialRect];
         [content setWantsLayer:YES];
-        content.layer.cornerRadius = 16.0;
-        content.layer.backgroundColor = [[NSColor colorWithCalibratedRed:0.08 green:0.09 blue:0.11 alpha:0.90] CGColor];
+        content.layer.cornerRadius = kHudPillHeight / 2.0;
+        content.layer.backgroundColor =
+            [[NSColor colorWithCalibratedRed:0.071 green:0.075 blue:0.094 alpha:0.92] CGColor];
         content.layer.borderWidth = 1.0;
-        content.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.16] CGColor];
+        content.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.15] CGColor];
 
         CALayer *dot = [CALayer layer];
-        dot.frame = CGRectMake(12.0, 12.0, 8.0, 8.0);
-        dot.cornerRadius = 4.0;
-        dot.backgroundColor = [[NSColor colorWithCalibratedRed:0.20 green:0.83 blue:0.60 alpha:1.0] CGColor];
+        dot.frame = CGRectMake(
+            kHudLeftPad,
+            floor((kHudPillHeight - kHudDotSize) / 2.0),
+            kHudDotSize,
+            kHudDotSize
+        );
+        dot.cornerRadius = kHudDotSize / 2.0;
         [content.layer addSublayer:dot];
 
-        NSTextField *label = [NSTextField labelWithString:@""];
-        [label setLineBreakMode:NSLineBreakByTruncatingTail];
-        [label setFrame:NSMakeRect(28.0, 7.0, 278.0, 18.0)];
-        [label setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
-        [content addSubview:label];
+        NSTextField *brand = [NSTextField labelWithString:@"Cypher"];
+        [brand setFont:[NSFont systemFontOfSize:12.5 weight:NSFontWeightSemibold]];
+        [brand setTextColor:[NSColor colorWithCalibratedWhite:0.98 alpha:1.0]];
+        [brand setUsesSingleLineMode:YES];
+        [brand setMaximumNumberOfLines:1];
+        [brand sizeToFit];
+        [content addSubview:brand];
+
+        CALayer *sep = [CALayer layer];
+        sep.backgroundColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.14] CGColor];
+        [content.layer addSublayer:sep];
+
+        NSTextField *action = [NSTextField labelWithString:@""];
+        [action setLineBreakMode:NSLineBreakByTruncatingTail];
+        [action setUsesSingleLineMode:YES];
+        [action setMaximumNumberOfLines:1];
+        [content addSubview:action];
+
+        NSView *escCap = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 30.0, kHudEscCapHeight)];
+        [escCap setWantsLayer:YES];
+        escCap.layer.cornerRadius = 5.0;
+        escCap.layer.backgroundColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.10] CGColor];
+        escCap.layer.borderWidth = 1.0;
+        escCap.layer.borderColor = [[NSColor colorWithCalibratedWhite:1.0 alpha:0.18] CGColor];
+
+        NSTextField *escLabel = [NSTextField labelWithString:@"Esc"];
+        [escLabel setFont:[NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium]];
+        [escLabel setTextColor:[NSColor colorWithCalibratedWhite:0.90 alpha:1.0]];
+        [escLabel setUsesSingleLineMode:YES];
+        [escLabel setMaximumNumberOfLines:1];
+        [escLabel sizeToFit];
+        [escCap addSubview:escLabel];
+        [content addSubview:escCap];
+
+        NSTextField *stopLabel = [NSTextField labelWithString:@"Stop"];
+        [stopLabel setFont:[NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular]];
+        [stopLabel setTextColor:[NSColor colorWithCalibratedWhite:0.64 alpha:1.0]];
+        [stopLabel setUsesSingleLineMode:YES];
+        [stopLabel setMaximumNumberOfLines:1];
+        [stopLabel sizeToFit];
+        [content addSubview:stopLabel];
 
         [panel setContentView:content];
         g_hud_panel = panel;
-        g_hud_label = label;
+        g_hud_content_view = content;
         g_hud_dot_layer = dot;
+        g_hud_brand_label = brand;
+        g_hud_sep_layer = sep;
+        g_hud_action_label = action;
+        g_hud_esc_cap = escCap;
+        g_hud_esc_label = escLabel;
+        g_hud_stop_label = stopLabel;
     }
 
-    NSMutableString *primary = [NSMutableString string];
-    if (sessionLabel.length > 0) {
-        [primary appendString:sessionLabel];
-        [primary appendString:@" · "];
+    // Update border tint & dot semantic style.
+    if (mode == CYPHER_DC_HUD_MODE_SYSTEM_INPUT) {
+        g_hud_content_view.layer.borderColor =
+            [[NSColor colorWithCalibratedRed:0.961 green:0.620 blue:0.043 alpha:0.45] CGColor];
+    } else {
+        g_hud_content_view.layer.borderColor =
+            [[NSColor colorWithCalibratedWhite:1.0 alpha:0.15] CGColor];
     }
-    [primary appendString:(status.length > 0 ? status : @"Desktop control active")];
-    if (detail.length > 0) {
-        [primary appendString:@" — "];
-        [primary appendString:detail];
-    }
+    hud_apply_dot_style(mode);
 
-    NSMutableAttributedString *attr = [[NSMutableAttributedString alloc]
-        initWithString:primary
-            attributes:@{
-                NSFontAttributeName: [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
-                NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.96 alpha:1.0],
-            }];
-    NSAttributedString *hint = [[NSAttributedString alloc]
-        initWithString:@"  ·  Esc to stop"
-            attributes:@{
-                NSFontAttributeName: [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
-                NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.66 alpha:1.0],
-            }];
-    [attr appendAttributedString:hint];
+    NSAttributedString *actionAttr =
+        hud_build_action_attributed_string(mode, actionText, targetApp);
+    [g_hud_action_label setAttributedStringValue:actionAttr];
 
-    [g_hud_label setAttributedStringValue:attr];
-    [g_hud_label sizeToFit];
+    CGFloat brandW = ceil(g_hud_brand_label.frame.size.width);
+    CGFloat brandH = ceil(g_hud_brand_label.frame.size.height);
+    CGFloat escTextW = ceil(g_hud_esc_label.frame.size.width);
+    CGFloat escTextH = ceil(g_hud_esc_label.frame.size.height);
+    CGFloat escCapW = escTextW + 10.0;
+    CGFloat stopW = ceil(g_hud_stop_label.frame.size.width);
+    CGFloat stopH = ceil(g_hud_stop_label.frame.size.height);
 
-    CGFloat textW = g_hud_label.frame.size.width;
-    CGFloat pillW = fmin(fmax(textW + 42.0, 200.0), 560.0);
-    CGFloat pillH = 32.0;
+    // Fixed horizontal geometry: [14][dot 8][8][Cypher][10][sep 1][10][middle][12][Esc cap][5][Stop][12]
+    CGFloat brandX = kHudLeftPad + kHudDotSize + 8.0;
+    CGFloat sepX = brandX + brandW + 10.0;
+    CGFloat middleX = sepX + kHudSepWidth + 10.0;
+    CGFloat leftFixedW = middleX;
+    CGFloat rightGroupW = escCapW + 5.0 + stopW;
+    CGFloat rightFixedW = 12.0 + rightGroupW + kHudRightPad;
+
+    CGFloat actionTextW = ceil(actionAttr.size.width) + 2.0;
+    CGFloat actionH = fmax(17.0, ceil(actionAttr.size.height));
 
     NSScreen *screen = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
     NSRect visible = screen ? screen.visibleFrame : NSMakeRect(0, 0, 1440, 900);
-    // Anchor top-left below the menu bar so centered window toolbars stay unobstructed.
-    CGFloat x = visible.origin.x + 14.0;
-    CGFloat y = NSMaxY(visible) - pillH - 12.0;
+    HudLayoutMetrics layout = hud_compute_layout(visible, leftFixedW, actionTextW, rightFixedW);
 
-    [g_hud_panel setFrame:NSMakeRect(x, y, pillW, pillH) display:YES];
-    [g_hud_label setFrame:NSMakeRect(28.0, 7.0, pillW - 42.0, 18.0)];
+    [g_hud_panel setFrame:layout.panel_frame display:YES];
+    [g_hud_content_view setFrame:NSMakeRect(0, 0, layout.panel_frame.size.width, kHudPillHeight)];
+
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    g_hud_dot_layer.frame = CGRectMake(
+        kHudLeftPad,
+        floor((kHudPillHeight - kHudDotSize) / 2.0),
+        kHudDotSize,
+        kHudDotSize
+    );
+    g_hud_sep_layer.frame = CGRectMake(
+        sepX,
+        floor((kHudPillHeight - kHudSepHeight) / 2.0),
+        kHudSepWidth,
+        kHudSepHeight
+    );
+    [CATransaction commit];
+
+    [g_hud_brand_label setFrame:NSMakeRect(
+        brandX,
+        floor((kHudPillHeight - brandH) / 2.0),
+        brandW,
+        brandH
+    )];
+    [g_hud_action_label setFrame:NSMakeRect(
+        middleX,
+        floor((kHudPillHeight - actionH) / 2.0),
+        layout.middle_width,
+        actionH
+    )];
+
+    CGFloat escCapX = layout.panel_frame.size.width - kHudRightPad - rightGroupW;
+    [g_hud_esc_cap setFrame:NSMakeRect(
+        escCapX,
+        floor((kHudPillHeight - kHudEscCapHeight) / 2.0),
+        escCapW,
+        kHudEscCapHeight
+    )];
+    [g_hud_esc_label setFrame:NSMakeRect(
+        5.0,
+        floor((kHudEscCapHeight - escTextH) / 2.0),
+        escTextW,
+        escTextH
+    )];
+    [g_hud_stop_label setFrame:NSMakeRect(
+        escCapX + escCapW + 5.0,
+        floor((kHudPillHeight - stopH) / 2.0),
+        stopW,
+        stopH
+    )];
+
     [g_hud_panel setIgnoresMouseEvents:YES];
-    hud_start_dot_pulse();
     [g_hud_panel orderFrontRegardless];
+
+    atomic_store(&g_hud_current_mode, mode);
+    if (mode == CYPHER_DC_HUD_MODE_SYSTEM_INPUT) {
+        hud_record_system_app(targetApp);
+    } else {
+        hud_record_system_app(nil);
+    }
     atomic_store(&g_system_notice_visible,
-        g_hud_panel != nil && g_hud_panel.visible &&
-        [g_hud_label.stringValue hasPrefix:kSystemNoticePrefix]);
+        g_hud_panel != nil && g_hud_panel.visible && mode == CYPHER_DC_HUD_MODE_SYSTEM_INPUT);
 
     NSInteger winNum = [g_hud_panel windowNumber];
     if (winNum > 0) {
@@ -6948,20 +7239,25 @@ static void hud_show_on_main(NSString *sessionLabel, NSString *status, NSString 
     }
 }
 
-void cypher_dc_hud_show(const char *session_label, const char *status, const char *detail) {
+void cypher_dc_hud_show(uint32_t mode, const char *action_text, const char *target_app) {
     @autoreleasepool {
-        NSString *nsSession = session_label ? [NSString stringWithUTF8String:session_label] : @"";
-        NSString *nsStatus = status ? [NSString stringWithUTF8String:status] : @"";
-        NSString *nsDetail = detail ? [NSString stringWithUTF8String:detail] : nil;
+        uint32_t normalized = hud_normalize_mode(mode);
+        NSString *nsAction = action_text ? [NSString stringWithUTF8String:action_text] : @"";
+        NSString *nsTargetApp = target_app ? [NSString stringWithUTF8String:target_app] : nil;
 
-        if (![nsStatus hasPrefix:kSystemNoticePrefix]) {
-            atomic_store(&g_system_notice_visible, false);
+        if (nsTargetApp.length > 0) {
+            hud_remember_target_app(nsTargetApp);
         }
+        if (normalized != CYPHER_DC_HUD_MODE_SYSTEM_INPUT) {
+            atomic_store(&g_system_notice_visible, false);
+            hud_record_system_app(nil);
+        }
+        atomic_store(&g_hud_current_mode, normalized);
         if ([NSThread isMainThread]) {
-            hud_show_on_main(nsSession, nsStatus, nsDetail);
+            hud_show_on_main(normalized, nsAction, nsTargetApp);
         } else {
             dispatch_async(dispatch_get_main_queue(), ^{
-                hud_show_on_main(nsSession, nsStatus, nsDetail);
+                hud_show_on_main(normalized, nsAction, nsTargetApp);
             });
         }
     }
@@ -6972,8 +7268,12 @@ void cypher_dc_hud_hide(void) {
         sc_window_cache_clear();
         atomic_store(&g_hud_window_number, 0);
         atomic_store(&g_system_notice_visible, false);
+        atomic_store(&g_hud_current_mode, CYPHER_DC_HUD_MODE_BACKGROUND);
+        hud_clear_target_app();
         void (^hideBlock)(void) = ^{
             atomic_store(&g_system_notice_visible, false);
+            atomic_store(&g_hud_current_mode, CYPHER_DC_HUD_MODE_BACKGROUND);
+            g_hud_rendered_dot_mode = UINT32_MAX;
             [g_hud_dot_layer removeAllAnimations];
             [g_hud_panel orderOut:nil];
         };
@@ -6982,6 +7282,101 @@ void cypher_dc_hud_hide(void) {
         } else {
             dispatch_async(dispatch_get_main_queue(), hideBlock);
         }
+    }
+}
+
+bool cypher_dc_test_hud_contracts(void) {
+    @autoreleasepool {
+        // 1. Top-center positioning and width clamping on a 1440x900 screen.
+        NSRect screen = NSMakeRect(0.0, 25.0, 1440.0, 850.0);
+        HudLayoutMetrics normal = hud_compute_layout(screen, 100.0, 160.0, 90.0);
+        if (fabs(normal.panel_frame.size.width - 350.0) > 0.5 ||
+            fabs(normal.panel_frame.size.height - kHudPillHeight) > 0.5 ||
+            fabs(normal.panel_frame.origin.x - 545.0) > 0.5 ||
+            fabs(normal.panel_frame.origin.y - (875.0 - kHudPillHeight - kHudTopMargin)) > 0.5 ||
+            fabs(normal.middle_width - 160.0) > 0.5) {
+            return false;
+        }
+
+        // 2. Very short text clamps to minimum 240pt and stays centered.
+        HudLayoutMetrics narrow = hud_compute_layout(screen, 90.0, 20.0, 80.0);
+        if (fabs(narrow.panel_frame.size.width - kHudPillMinWidth) > 0.5 ||
+            fabs(narrow.panel_frame.origin.x - floor((1440.0 - kHudPillMinWidth) / 2.0)) > 0.5) {
+            return false;
+        }
+
+        // 3. Very long text clamps to 560pt; ONLY middle_width shrinks while left/right stay intact.
+        HudLayoutMetrics wide = hud_compute_layout(screen, 100.0, 900.0, 90.0);
+        if (fabs(wide.panel_frame.size.width - kHudPillMaxWidth) > 0.5 ||
+            fabs(wide.middle_width - (kHudPillMaxWidth - 190.0)) > 0.5) {
+            return false;
+        }
+
+        // 4. Narrow display clamps to screen width - 48pt.
+        NSRect smallScreen = NSMakeRect(100.0, 0.0, 480.0, 600.0);
+        HudLayoutMetrics tight = hud_compute_layout(smallScreen, 100.0, 500.0, 90.0);
+        if (fabs(tight.panel_frame.size.width - 432.0) > 0.5 ||
+            fabs(tight.panel_frame.origin.x - (100.0 + 24.0)) > 0.5) {
+            return false;
+        }
+
+        // 5. Target app memory + system-input phrasing + app-change detection.
+        hud_clear_target_app();
+        if (hud_current_target_app() != nil) {
+            return false;
+        }
+        if (![hud_format_system_input_action(nil) isEqualToString:@"Using mouse & keyboard"]) {
+            return false;
+        }
+        hud_remember_target_app(@"  Maps  ");
+        if (![hud_current_target_app() isEqualToString:@"Maps"]) {
+            hud_clear_target_app();
+            return false;
+        }
+        if (![hud_format_system_input_action(hud_current_target_app())
+                isEqualToString:@"Using mouse & keyboard in Maps"]) {
+            hud_clear_target_app();
+            return false;
+        }
+        hud_record_system_app(@"Maps");
+        if (!hud_system_app_matches(@"Maps") || hud_system_app_matches(@"Safari")) {
+            hud_clear_target_app();
+            return false;
+        }
+
+        // 6. Safety gate: switching out of SystemInput or calling hud_hide immediately clears notice.
+        atomic_store(&g_hud_current_mode, CYPHER_DC_HUD_MODE_SYSTEM_INPUT);
+        atomic_store(&g_system_notice_visible, true);
+        cypher_dc_hud_show(CYPHER_DC_HUD_MODE_BACKGROUND, "Reading Maps (background)", "Maps");
+        if (atomic_load(&g_system_notice_visible) ||
+            atomic_load(&g_hud_current_mode) != CYPHER_DC_HUD_MODE_BACKGROUND) {
+            hud_clear_target_app();
+            return false;
+        }
+        atomic_store(&g_hud_current_mode, CYPHER_DC_HUD_MODE_SYSTEM_INPUT);
+        atomic_store(&g_system_notice_visible, true);
+        cypher_dc_hud_show(CYPHER_DC_HUD_MODE_WAITING, "Waiting for approval · Maps", "Maps");
+        if (atomic_load(&g_system_notice_visible) ||
+            atomic_load(&g_hud_current_mode) != CYPHER_DC_HUD_MODE_WAITING) {
+            hud_clear_target_app();
+            return false;
+        }
+        atomic_store(&g_hud_current_mode, CYPHER_DC_HUD_MODE_SYSTEM_INPUT);
+        atomic_store(&g_system_notice_visible, true);
+        cypher_dc_hud_hide();
+        if (atomic_load(&g_system_notice_visible) ||
+            atomic_load(&g_hud_current_mode) != CYPHER_DC_HUD_MODE_BACKGROUND ||
+            hud_current_target_app() != nil) {
+            return false;
+        }
+
+        // 7. Mode normalization rejects unknown mode integers safely to Background.
+        if (hud_normalize_mode(99) != CYPHER_DC_HUD_MODE_BACKGROUND ||
+            hud_normalize_mode(CYPHER_DC_HUD_MODE_SYSTEM_INPUT) != CYPHER_DC_HUD_MODE_SYSTEM_INPUT ||
+            hud_normalize_mode(CYPHER_DC_HUD_MODE_WAITING) != CYPHER_DC_HUD_MODE_WAITING) {
+            return false;
+        }
+        return true;
     }
 }
 

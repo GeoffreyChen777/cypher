@@ -47,6 +47,7 @@ mod pure;
 pub use pure::*;
 mod checkout;
 mod computer_use;
+pub(crate) use computer_use::{CU_ANTIGRAVITY_HINT_TEXT, effective_dedicated_cu_harness};
 mod keyboard;
 mod loads;
 mod render;
@@ -117,6 +118,9 @@ pub enum PickerEvent {
     ManageAntigravity {
         target_device: String,
     },
+    /// Settings → Computer Use on this local device (default execution model,
+    /// macOS permissions, and blocked apps).
+    OpenComputerUseSettings,
 }
 
 impl gpui::EventEmitter<PickerEvent> for Pickers {}
@@ -153,7 +157,7 @@ fn concrete_pi_model(id: &str) -> bool {
 /// Pi catalogs use `provider/model`. Mock has no prefix; a `claude-code`
 /// chat's bare Claude Code ids are the Claude subscription's
 /// ([`native_claude_models`]).
-fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
+pub(crate) fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
     if harness == HarnessId::Mock {
         return "mock".into();
     }
@@ -171,7 +175,7 @@ fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
         .to_string()
 }
 
-fn provider_display_name(id: &str) -> SharedString {
+pub(crate) fn provider_display_name(id: &str) -> SharedString {
     SharedString::from(match id {
         "anthropic" | "claude-code" => "Claude",
         // Told apart from an Anthropic API key's "Claude": the same models,
@@ -186,7 +190,7 @@ fn provider_display_name(id: &str) -> SharedString {
     })
 }
 
-fn provider_brand_icon(id: &str) -> (&'static str, Option<gpui::Hsla>) {
+pub(crate) fn provider_brand_icon(id: &str) -> (&'static str, Option<gpui::Hsla>) {
     match id {
         "anthropic" | "claude-code" | "claude-bridge" => (
             crate::kit::icons::CLAUDE_MARK,
@@ -221,15 +225,6 @@ enum ModelRail {
     Provider,
 }
 
-/// Which page the 360px `HarnessModel` popover is showing (Scheme A in-place
-/// drill-in between the main model list and the Computer Use picker subview).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(super) enum ModelPopoverView {
-    #[default]
-    Main,
-    ComputerUse,
-}
-
 /// One row of the model list. Search and favorites mix providers; the
 /// subline names the provider (t3code ModelListRow `showProvider`).
 #[derive(Debug, Clone)]
@@ -258,6 +253,9 @@ pub enum PickerKind {
     Device,
     /// The chat's permission level (Standard / Read only / Full access).
     Permissions,
+    /// Per-session Computer Use pill (shown only after a session has used
+    /// Computer Use, holds the active desktop lock, or has an explicit override).
+    ComputerUse,
 }
 
 pub struct Pickers {
@@ -292,14 +290,11 @@ pub struct Pickers {
     /// Provider id (`anthropic`, `openai-codex`, a custom gateway, or `mock`)
     /// shown when [`ModelRail::Provider`] is selected.
     selected_provider: Option<String>,
-    /// Active page inside the 360px `HarnessModel` popover (Main vs in-place
-    /// Computer Use subview).
-    model_view: ModelPopoverView,
-    /// Rail selection inside the Computer Use subview.
+    /// Rail selection inside the standalone Computer Use popover.
     cu_model_rail: ModelRail,
-    /// Provider tab shown inside the Computer Use subview.
+    /// Provider tab shown inside the standalone Computer Use popover.
     cu_selected_provider: Option<String>,
-    /// Scroll handle for the Computer Use subview's model list.
+    /// Scroll handle for the standalone Computer Use popover's model list.
     cu_model_scroll: gpui::ScrollHandle,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
@@ -371,14 +366,11 @@ impl Pickers {
                     }
                     if this.open_kind() == Some(PickerKind::HarnessModel) {
                         this.active = 0;
-                        match this.model_view {
-                            ModelPopoverView::Main => {
-                                this.model_scroll.set_offset(gpui::Point::default());
-                            }
-                            ModelPopoverView::ComputerUse => {
-                                this.cu_model_scroll.set_offset(gpui::Point::default());
-                            }
-                        }
+                        this.model_scroll.set_offset(gpui::Point::default());
+                    }
+                    if this.open_kind() == Some(PickerKind::ComputerUse) {
+                        this.active = 0;
+                        this.cu_model_scroll.set_offset(gpui::Point::default());
                     }
                 }
                 cx.notify();
@@ -423,8 +415,10 @@ impl Pickers {
                 this.clear_pinned_target();
             }
             this.sync_catalog_owner(cx);
-            if this.model_view == ModelPopoverView::ComputerUse && !this.computer_use_eligible(cx) {
-                this.model_view = ModelPopoverView::Main;
+            if this.open_kind() == Some(PickerKind::ComputerUse)
+                && !this.computer_use_pill_visible(cx)
+            {
+                this.animate_close(cx);
             }
             if reread {
                 this.load_agy_control(cx);
@@ -497,7 +491,6 @@ impl Pickers {
             open: popover::Popup::default(),
             model_rail: ModelRail::default(),
             selected_provider: None,
-            model_view: ModelPopoverView::default(),
             cu_model_rail: ModelRail::default(),
             cu_selected_provider: None,
             cu_model_scroll: gpui::ScrollHandle::new(),
@@ -829,9 +822,6 @@ impl Pickers {
                     .await;
                 view.update(cx, |pickers: &mut Self, cx| {
                     pickers.open.finish_close();
-                    if pickers.open.get().is_none() {
-                        pickers.model_view = ModelPopoverView::Main;
-                    }
                     cx.notify();
                 })
                 .ok();
@@ -887,16 +877,6 @@ impl Pickers {
         // t3 ModelPickerContent's initial selection — else the effective
         // harness. Locked chats stay on their own harness.
         if kind == PickerKind::HarnessModel {
-            self.model_view = ModelPopoverView::Main;
-            // Ensure local Computer Use status is populated on first open.
-            if self.state.read(cx).computer_use.is_none() {
-                let root = self
-                    .state
-                    .read(cx)
-                    .parent()
-                    .unwrap_or_else(|| self.state.clone());
-                root.update(cx, |s, cx| s.refresh_computer_use(cx));
-            }
             // A failure is not a permanent catalog: the remote device may
             // have installed its Runtime or connected a provider elsewhere.
             self.models
@@ -916,6 +896,27 @@ impl Pickers {
                 self.selected_provider = self.viewed_provider(cx);
             }
         }
+        if kind == PickerKind::ComputerUse {
+            if self.state.read(cx).computer_use.is_none() {
+                let root = self
+                    .state
+                    .read(cx)
+                    .parent()
+                    .unwrap_or_else(|| self.state.clone());
+                root.update(cx, |s, cx| s.refresh_computer_use(cx));
+            }
+            self.models
+                .retain(|_, slot| !matches!(slot, Loadable::Error(_)));
+            self.revalidate_ready_models(cx);
+            self.prefetch_models(cx);
+            self.cu_model_rail = ModelRail::Provider;
+            self.cu_selected_provider = self.cu_dedicated_provider(cx).or_else(|| {
+                let tabs = self.cu_provider_tabs(cx);
+                self.viewed_provider(cx)
+                    .filter(|p| tabs.contains(p))
+                    .or_else(|| tabs.into_iter().next())
+            });
+        }
         // The keyboard-nav highlight starts ON the selected row — row 0
         // otherwise reads as a second active row (user report).
         self.active = match kind {
@@ -925,6 +926,7 @@ impl Pickers {
             },
             PickerKind::Branch => self.selected_ref_index(cx),
             PickerKind::HarnessModel | PickerKind::Traits => self.selected_model_index(cx),
+            PickerKind::ComputerUse => self.cu_selected_model_index(cx),
             PickerKind::Space => self.selected_space_index(cx),
             PickerKind::Device => self.selected_device_index(cx),
             PickerKind::Permissions => {
@@ -938,6 +940,12 @@ impl Pickers {
         if kind == PickerKind::HarnessModel {
             self.model_scroll.set_offset(gpui::Point::default());
             self.model_scroll.scroll_to_item(self.active);
+        }
+        if kind == PickerKind::ComputerUse {
+            self.cu_model_scroll.set_offset(gpui::Point::default());
+            if self.active != NO_ACTIVE_ROW {
+                self.cu_model_scroll.scroll_to_item(self.active);
+            }
         }
         // Searchable pickers focus the filter input (it sits inside the frame,
         // so the frame's key handler still sees arrows/Enter); the rest focus
@@ -965,7 +973,7 @@ impl Pickers {
                 });
                 window.focus(&handle, cx);
             }
-            PickerKind::HarnessModel => {
+            PickerKind::HarnessModel | PickerKind::ComputerUse => {
                 let handle = self.search.read(cx).focus_handle(cx);
                 self.search.update(cx, |input, cx| {
                     input.set_placeholder("Search models…", cx);
@@ -979,7 +987,7 @@ impl Pickers {
             // worktree+branch, terminals switch refs) — every open
             // revalidates, keeping stale rows visible until fresh ones land.
             PickerKind::Branch | PickerKind::Checkout => self.ensure_refs(true, cx),
-            PickerKind::HarnessModel | PickerKind::Traits => {
+            PickerKind::HarnessModel | PickerKind::Traits | PickerKind::ComputerUse => {
                 // Force: the enabled set moves under us (Settings → Agents,
                 // possibly from another viewer) — every open revalidates,
                 // keeping current rows visible until the fresh catalog lands.

@@ -28,6 +28,7 @@ impl Pickers {
             PickerKind::Space => "picker-space",
             PickerKind::Device => "picker-device",
             PickerKind::Permissions => "picker-permissions",
+            PickerKind::ComputerUse => "picker-computer-use",
         };
         let open = self.open_kind() == Some(kind);
         let fade = format!("{id}-{}", cx.entity_id());
@@ -521,7 +522,7 @@ impl Pickers {
                     .hover(|s| s.bg(theme.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| match kind {
                         PickerKind::Branch | PickerKind::Checkout => this.ensure_refs(true, cx),
-                        PickerKind::HarnessModel | PickerKind::Traits => {
+                        PickerKind::HarnessModel | PickerKind::Traits | PickerKind::ComputerUse => {
                             this.harnesses = Loadable::Idle;
                             this.model_generation = this.model_generation.wrapping_add(1);
                             this.models.clear();
@@ -874,11 +875,6 @@ impl Pickers {
             Loadable::Ready(_) => {}
         }
 
-        let cu_eligible = self.computer_use_eligible(cx);
-        if cu_eligible && self.model_view == ModelPopoverView::ComputerUse {
-            return self.render_computer_use_subview(cx);
-        }
-
         let locked = self.harness_locked(cx);
         let effective = self.effective_harness(cx);
         let model_scroll = self.model_scroll.clone();
@@ -972,25 +968,14 @@ impl Pickers {
             )
             .children(agy_control);
 
-        let body = div()
+        div()
             .h(px(MODEL_POPOVER_HEIGHT))
             .flex()
             .flex_row()
             .items_stretch()
             .children(rail)
-            .child(pane);
-
-        if cu_eligible {
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(body)
-                .child(self.render_computer_use_footer(&theme, cx))
-                .into_any_element()
-        } else {
-            body.into_any_element()
-        }
+            .child(pane)
+            .into_any_element()
     }
 
     /// The provider rail: the favorites star above one icon per provider,
@@ -1780,6 +1765,13 @@ impl Render for Pickers {
                     self.popover_frame_flush(280.0, content, cx),
                 ))
             }
+            Some(PickerKind::ComputerUse) => {
+                let content = self.render_computer_use_popover(cx);
+                Some((
+                    PickerKind::ComputerUse,
+                    self.popover_frame_flush(360.0, content, cx),
+                ))
+            }
             None => None,
         };
 
@@ -1828,44 +1820,57 @@ impl Render for Pickers {
                     .into()
                 })
             });
-        let cu_icon = self.computer_use_icon_visible(cx);
-        let cu_tooltip = self
-            .computer_use_tooltip(cx)
-            .filter(|_| self.open_kind() != Some(PickerKind::HarnessModel));
-        let model_chip = self
-            .trigger_chip(
+        let cu_chip = self.computer_use_pill_visible(cx).then(|| {
+            let cu_enabled = self.effective_computer_use(cx).enabled;
+            let holds_lock = self.computer_use_holds_active_lock(cx);
+            let cu_tooltip = self
+                .computer_use_tooltip(cx)
+                .filter(|_| self.open_kind() != Some(PickerKind::ComputerUse));
+            let icon_color = if cu_enabled {
+                theme.text_muted
+            } else {
+                theme.text_faint
+            };
+            self.trigger_chip(
                 TriggerChip {
-                    kind: PickerKind::HarnessModel,
-                    label: model_label,
-                    set: true,
-                    icon: Some(harness_icon),
+                    kind: PickerKind::ComputerUse,
+                    label: SharedString::default(),
+                    set: cu_enabled,
+                    icon: Some((crate::kit::icons::MONITOR, Some(icon_color))),
                     suffix: None,
                 },
                 &theme,
                 cx,
             )
-            .when(cu_icon, |el| {
+            .px(px(8.0))
+            .when(!cu_enabled, |el| el.opacity(0.65))
+            .when(holds_lock, |el| {
                 el.child(
                     div()
-                        .id("picker-model-computer-use-icon")
-                        .debug_selector(|| "picker-model-computer-use-icon".into())
+                        .id("picker-computer-use-lock-dot")
+                        .debug_selector(|| "picker-computer-use-lock-dot".into())
                         .flex_none()
-                        .flex()
-                        .items_center()
-                        .pl(px(5.0))
-                        .border_l_1()
-                        .border_color(crate::kit::theme::hairline(0.14))
-                        .child(
-                            crate::kit::icons::icon(crate::kit::icons::MONITOR)
-                                .size(px(12.5))
-                                .text_color(theme.text_muted.opacity(0.75)),
-                        ),
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(theme.text_muted),
                 )
             })
             .when_some(cu_tooltip, |el, tip| {
                 let tip: SharedString = tip.into();
                 el.tooltip(move |_, cx| cx.new(|_| PermissionHint(tip.clone())).into())
-            });
+            })
+        });
+        let model_chip = self.trigger_chip(
+            TriggerChip {
+                kind: PickerKind::HarnessModel,
+                label: model_label,
+                set: true,
+                icon: Some(harness_icon),
+                suffix: None,
+            },
+            &theme,
+            cx,
+        );
         let has_traits = !self.narrow && !self.trait_ladder(cx).is_empty()
             || self
                 .selected_model(cx)
@@ -1899,6 +1904,15 @@ impl Render for Pickers {
                     &mut overlay,
                     PickerKind::Permissions,
                     "permissions-popover",
+                    closing,
+                )
+            }))
+            .children(cu_chip.map(|chip| {
+                attach_overlay_end(
+                    chip,
+                    &mut overlay,
+                    PickerKind::ComputerUse,
+                    "computer-use-popover",
                     closing,
                 )
             }))

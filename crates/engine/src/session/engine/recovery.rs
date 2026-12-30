@@ -221,6 +221,29 @@ impl SessionsEngine {
         }
         Ok(())
     }
+
+    /// Retire every parked run whose resolved Computer Use desktop config
+    /// changed (e.g. after `SetComputerUseSettings` toggles global Computer Use
+    /// or changes the host-default execution model).
+    pub(crate) async fn retire_all_stale_desktop_runs(&self) {
+        let parked: Vec<(String, bool)> = {
+            let runs = lock(&self.inner.runs);
+            runs.iter()
+                .filter(|(_, h)| h.parked_since.is_some() && !h.evicting)
+                .map(|(chat_id, h)| (chat_id.clone(), h.remote_origin))
+                .collect()
+        };
+        for (chat_id, remote_origin) in parked {
+            let want = self.desktop_run_config(&chat_id, remote_origin);
+            if let Err(err) = self.retire_stale_desktop_run(&chat_id, &want).await {
+                tracing::debug!(
+                    chat = %chat_id,
+                    error = %err,
+                    "retiring parked run after SetComputerUseSettings failed"
+                );
+            }
+        }
+    }
 }
 
 impl SessionsEngine {

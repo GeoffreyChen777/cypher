@@ -167,6 +167,7 @@ impl DesktopRunConfig {
 
 fn resolve_chat_desktop_config(
     computer_use: Option<cypher_proto::ChatComputerUseConfig>,
+    host_default_model: Option<cypher_proto::ComputerUseModelChoice>,
 ) -> DesktopRunConfig {
     match computer_use {
         Some(cfg) if !cfg.enabled => DesktopRunConfig::off(),
@@ -182,9 +183,22 @@ fn resolve_chat_desktop_config(
                 }),
             }
         }
-        None | Some(_) => DesktopRunConfig {
+        // Explicit per-session "Follow chat" (`enabled: true, model: None`) overrides
+        // any host-default dedicated model.
+        Some(_) => DesktopRunConfig {
             mode: cypher_harness::DesktopControlMode::Direct,
             dedicated: None,
+        },
+        // Absent (`None`): inherit the host-local default from Settings → Computer Use.
+        None => match host_default_model.and_then(|m| m.normalized()) {
+            Some(choice) => DesktopRunConfig {
+                mode: cypher_harness::DesktopControlMode::DelegatedRun,
+                dedicated: Some(choice.to_chat_config()),
+            },
+            None => DesktopRunConfig {
+                mode: cypher_harness::DesktopControlMode::Direct,
+                dedicated: None,
+            },
         },
     }
 }
@@ -222,6 +236,9 @@ struct RunHandle {
     /// launched with this harness process. A parked process must not serve a
     /// turn whose desktop eligibility, mode, or dedicated model changed.
     desktop_config: DesktopRunConfig,
+    /// Whether this run was launched by a remote-origin command (remote turns
+    /// never carry local Computer Use authority).
+    remote_origin: bool,
     desktop_grant: Option<cypher_harness::DesktopGrant>,
     /// When this run entered `park()` cleanly; `None` while working or
     /// tearing down. Synchronized under [`Inner::runs`].
@@ -337,6 +354,9 @@ struct Inner {
     /// Report whether local Computer Use desktop control is active on this host
     /// (`DesktopController::is_active()`; wired by `DesktopController::attach_runtime`).
     desktop_active: Mutex<Option<DesktopActiveHook>>,
+    /// Report the host-local default dedicated Computer Use execution model from
+    /// `Settings → Computer Use` (`None` = Follow chat model).
+    desktop_default_model: Mutex<Option<DesktopDefaultModelHook>>,
     /// Notify [`crate::DesktopController`] when a chat's Computer Use configuration
     /// changes so any parked warm `desktop_run` sub-runner is evicted immediately.
     desktop_config_changed: Mutex<Option<DesktopConfigChangedHook>>,
@@ -597,6 +617,10 @@ pub(crate) type DesktopReleaseHook =
 /// Computer Use active-eligibility hook queried when building `RunHostContext`.
 pub(crate) type DesktopActiveHook = Arc<dyn Fn() -> bool + Send + Sync>;
 
+/// Computer Use host-default execution model hook queried when resolving per-chat desktop config.
+pub(crate) type DesktopDefaultModelHook =
+    Arc<dyn Fn() -> Option<cypher_proto::ComputerUseModelChoice> + Send + Sync>;
+
 /// Computer Use config-change hook fired when a chat's desktop config changes.
 pub(crate) type DesktopConfigChangedHook = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -688,6 +712,7 @@ impl SessionsEngine {
             unattended_listeners: Mutex::new(Vec::new()),
             desktop_release: Mutex::new(None),
             desktop_active: Mutex::new(None),
+            desktop_default_model: Mutex::new(None),
             desktop_config_changed: Mutex::new(None),
             last_desktop_mode: Mutex::new(HashMap::new()),
             ephemeral: Mutex::new(HashSet::new()),
@@ -1022,6 +1047,16 @@ impl SessionsEngine {
     /// Clear the Computer Use active-eligibility hook on shutdown.
     pub(crate) fn clear_desktop_active_hook(&self) {
         *lock(&self.inner.desktop_active) = None;
+    }
+
+    /// Wire the Computer Use host-default model hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_default_model_hook(&self, hook: DesktopDefaultModelHook) {
+        *lock(&self.inner.desktop_default_model) = Some(hook);
+    }
+
+    /// Clear the Computer Use host-default model hook on shutdown.
+    pub(crate) fn clear_desktop_default_model_hook(&self) {
+        *lock(&self.inner.desktop_default_model) = None;
     }
 
     /// Wire the Computer Use config-change hook (called by `DesktopController::attach_runtime`).
@@ -2001,6 +2036,7 @@ impl SessionsEngine {
                 routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 launch: LaunchConfig::of_request(harness_id, &request),
                 desktop_config,
+                remote_origin,
                 desktop_grant,
                 parked_since: None,
                 parked_seq: 0,
@@ -2378,6 +2414,13 @@ impl Inner {
     fn is_desktop_active(&self) -> bool {
         let hook = lock(&self.desktop_active).clone();
         hook.is_some_and(|check| check())
+    }
+
+    /// Host-local default dedicated execution model configured in `Settings → Computer Use`
+    /// (`None` = Follow chat model).
+    fn desktop_default_model(&self) -> Option<cypher_proto::ComputerUseModelChoice> {
+        let hook = lock(&self.desktop_default_model).clone()?;
+        hook()
     }
 
     /// Notify [`crate::DesktopController`] that `chat_id`'s desktop configuration changed
@@ -3503,7 +3546,10 @@ impl Inner {
             return DesktopRunConfig::off();
         }
         let effective_config = ws.launch_config(chat_id).or(chat.config);
-        resolve_chat_desktop_config(effective_config.and_then(|c| c.computer_use))
+        resolve_chat_desktop_config(
+            effective_config.and_then(|c| c.computer_use),
+            self.desktop_default_model(),
+        )
     }
 
     /// Host-side run context for one chat together with its resolved Computer Use
@@ -3570,7 +3616,7 @@ impl Inner {
             && !self.is_unattended(chat_id)
             && matches!(profile, RunProfile::Root);
         let desktop_config = if allow_desktop {
-            resolve_chat_desktop_config(chat_computer_use)
+            resolve_chat_desktop_config(chat_computer_use, self.desktop_default_model())
         } else {
             DesktopRunConfig::off()
         };

@@ -71,6 +71,75 @@ pub fn default_computer_use_blocked_bundle_ids() -> Vec<String> {
         .collect()
 }
 
+/// Device-local default dedicated execution model for Computer Use
+/// (`Settings → Computer Use`). Absent (`None`) on [`ComputerUseSettings`]
+/// means "Follow chat model" (direct `desktop_*` tools).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerUseModelChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<crate::HarnessId>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<crate::ReasoningLevel>,
+}
+
+impl ComputerUseModelChoice {
+    /// Maximum character length of a default model ID.
+    pub const MAX_MODEL_ID_CHARS: usize = 256;
+
+    pub fn new(
+        harness: Option<crate::HarnessId>,
+        model: impl Into<String>,
+        reasoning: Option<crate::ReasoningLevel>,
+    ) -> Self {
+        Self {
+            harness,
+            model: model.into(),
+            reasoning,
+        }
+    }
+
+    /// Trimmed non-empty model id, if any.
+    pub fn trimmed_model(&self) -> Option<&str> {
+        let trimmed = self.model.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    }
+
+    /// Validate a host-default Computer Use model selection before persisting.
+    pub fn validate(&self) -> Result<(), String> {
+        let trimmed = self.model.trim();
+        if trimmed.is_empty() {
+            return Err("defaultModel.model must not be blank".into());
+        }
+        if trimmed.chars().count() > Self::MAX_MODEL_ID_CHARS {
+            return Err(format!(
+                "defaultModel.model exceeds {} characters",
+                Self::MAX_MODEL_ID_CHARS
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("defaultModel.model contains invalid control characters".into());
+        }
+        Ok(())
+    }
+
+    /// Return a normalized copy with trimmed model id, or `None` if blank.
+    pub fn normalized(&self) -> Option<Self> {
+        let trimmed = self.trimmed_model()?;
+        Some(Self {
+            harness: self.harness,
+            model: trimmed.to_string(),
+            reasoning: self.reasoning,
+        })
+    }
+
+    /// Convert to an enabled dedicated [`crate::ChatComputerUseConfig`].
+    pub fn to_chat_config(&self) -> crate::ChatComputerUseConfig {
+        crate::ChatComputerUseConfig::dedicated(self.harness, self.model.clone(), self.reasoning)
+    }
+}
+
 /// Device-local Computer Use v1 settings (`computer-use-settings.json`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -83,6 +152,9 @@ pub struct ComputerUseSettings {
     /// cannot be removed via [`Self::normalized`].
     #[serde(default = "default_computer_use_blocked_bundle_ids")]
     pub blocked_bundle_ids: Vec<String>,
+    /// Optional host-local default dedicated execution model (`None` = Follow chat model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ComputerUseModelChoice>,
 }
 
 impl Default for ComputerUseSettings {
@@ -90,6 +162,7 @@ impl Default for ComputerUseSettings {
         Self {
             enabled: false,
             blocked_bundle_ids: default_computer_use_blocked_bundle_ids(),
+            default_model: None,
         }
     }
 }
@@ -126,12 +199,15 @@ impl ComputerUseSettings {
                 return Err(format!("invalid bundle ID '{trimmed}'"));
             }
         }
+        if let Some(default_model) = self.default_model.as_ref() {
+            default_model.validate()?;
+        }
         Ok(())
     }
 
     /// Return a normalized copy with trimmed, case-insensitively deduplicated
-    /// entries and all [`DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS`] guaranteed
-    /// present in canonical order.
+    /// entries, all [`DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS`] guaranteed
+    /// present in canonical order, and a normalized `default_model`.
     pub fn normalized(&self) -> Self {
         let mut out = default_computer_use_blocked_bundle_ids();
         for raw in &self.blocked_bundle_ids {
@@ -149,6 +225,10 @@ impl ComputerUseSettings {
         Self {
             enabled: self.enabled,
             blocked_bundle_ids: out,
+            default_model: self
+                .default_model
+                .as_ref()
+                .and_then(ComputerUseModelChoice::normalized),
         }
     }
 }
@@ -198,6 +278,9 @@ pub struct ComputerUseStatus {
     /// Active desktop control lock holder summary, if a session currently holds the lock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_lock: Option<ComputerUseLockHolder>,
+    /// Current persisted host-local default dedicated execution model (`None` = Follow chat model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<ComputerUseModelChoice>,
 }
 
 /// macOS System Settings privacy pane targeted by `OpenComputerUseSystemSettings`.
@@ -304,10 +387,23 @@ mod tests {
                 "".into(),
                 "COM.EXAMPLE.SECRETAPP".into(),
             ],
+            default_model: Some(ComputerUseModelChoice::new(
+                Some(crate::HarnessId::Pi),
+                "  openai-codex/gpt-6.1-terra  ",
+                Some(crate::ReasoningLevel::Low),
+            )),
         };
         assert!(raw.validate().is_ok());
         let normalized = raw.normalized();
         assert!(normalized.enabled);
+        assert_eq!(
+            normalized.default_model,
+            Some(ComputerUseModelChoice::new(
+                Some(crate::HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                Some(crate::ReasoningLevel::Low),
+            ))
+        );
         assert_eq!(
             normalized.blocked_bundle_ids.len(),
             DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS.len() + 1
@@ -332,18 +428,21 @@ mod tests {
         let with_space = ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["com.bad id".into()],
+            ..Default::default()
         };
         assert!(with_space.validate().is_err());
 
         let with_slash = ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["com.bad/id".into()],
+            ..Default::default()
         };
         assert!(with_slash.validate().is_err());
 
         let too_long = ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["a".repeat(ComputerUseSettings::MAX_BUNDLE_ID_CHARS + 1)],
+            ..Default::default()
         };
         assert!(too_long.validate().is_err());
 
@@ -352,8 +451,69 @@ mod tests {
             blocked_bundle_ids: (0..=ComputerUseSettings::MAX_BLOCKED_BUNDLE_IDS)
                 .map(|i| format!("com.example.app{i}"))
                 .collect(),
+            ..Default::default()
         };
         assert!(too_many.validate().is_err());
+
+        let blank_model = ComputerUseSettings {
+            enabled: true,
+            default_model: Some(ComputerUseModelChoice::new(None, "   ", None)),
+            ..Default::default()
+        };
+        assert!(blank_model.validate().is_err());
+        assert_eq!(blank_model.normalized().default_model, None);
+
+        let control_char_model = ComputerUseSettings {
+            enabled: true,
+            default_model: Some(ComputerUseModelChoice::new(None, "bad\nmodel", None)),
+            ..Default::default()
+        };
+        assert!(control_char_model.validate().is_err());
+
+        let oversized_model = ComputerUseSettings {
+            enabled: true,
+            default_model: Some(ComputerUseModelChoice::new(
+                None,
+                "m".repeat(ComputerUseModelChoice::MAX_MODEL_ID_CHARS + 1),
+                None,
+            )),
+            ..Default::default()
+        };
+        assert!(oversized_model.validate().is_err());
+    }
+
+    #[test]
+    fn settings_default_model_round_trip_and_legacy_fallback() {
+        let base = ComputerUseSettings::default();
+        let raw = serde_json::to_string(&base).unwrap();
+        assert!(!raw.contains("defaultModel"), "expected omission: {raw}");
+
+        let legacy: ComputerUseSettings =
+            serde_json::from_str(r#"{"enabled":true,"blockedBundleIds":["com.example.App"]}"#)
+                .unwrap();
+        assert!(legacy.enabled);
+        assert_eq!(legacy.default_model, None);
+
+        let configured = ComputerUseSettings {
+            enabled: true,
+            blocked_bundle_ids: default_computer_use_blocked_bundle_ids(),
+            default_model: Some(ComputerUseModelChoice::new(
+                Some(crate::HarnessId::Antigravity),
+                "gemini-4-flash",
+                Some(crate::ReasoningLevel::Minimal),
+            )),
+        };
+        let json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            json["defaultModel"],
+            serde_json::json!({
+                "harness": "antigravity",
+                "model": "gemini-4-flash",
+                "reasoning": "minimal"
+            })
+        );
+        let parsed: ComputerUseSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed, configured);
     }
 
     #[test]

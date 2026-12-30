@@ -690,6 +690,18 @@ impl Shell {
                     }
                 }
             }
+            ComposerEvent::OpenComputerUseSettings => {
+                let result = self
+                    .pages
+                    .target
+                    .update(cx, |target, cx| target.select(None, cx));
+                match result {
+                    Ok(()) => self.open_settings(SettingsSection::ComputerUse, cx),
+                    Err(error) => {
+                        composer.update(cx, |composer, cx| composer.report_error(error, cx))
+                    }
+                }
+            }
             ComposerEvent::OpenGithubSettings { target_device } => {
                 let result = self.pages.target.update(cx, |target, cx| {
                     target.select(Some(target_device.clone()), cx)

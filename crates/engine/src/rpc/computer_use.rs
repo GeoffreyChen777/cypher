@@ -81,7 +81,7 @@ pub(super) fn get_computer_use_settings(rpc: &EngineRpc) -> Result<RpcReply, Rpc
     RpcReply::value(&settings)
 }
 
-pub(super) fn set_computer_use_settings(
+pub(super) async fn set_computer_use_settings(
     rpc: &EngineRpc,
     params: Value,
 ) -> Result<RpcReply, RpcError> {
@@ -89,6 +89,7 @@ pub(super) fn set_computer_use_settings(
     let settings: ComputerUseSettings = parse_params(body)?;
     settings.validate().map_err(RpcError::BadParams)?;
     let saved = rpc.desktop()?.set_settings(&settings).map_err(failed)?;
+    rpc.sessions.retire_all_stale_desktop_runs().await;
     RpcReply::value(&saved)
 }
 

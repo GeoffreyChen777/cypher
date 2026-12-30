@@ -570,13 +570,10 @@ impl DesktopController {
                 ));
             }
             let app_display = app_display_name(&current_blocked);
-            guard.update_hud(
-                if still_open {
-                    format!("Still waiting · prompt open in {app_display}")
-                } else {
-                    format!("Paused · handle prompt in {app_display}")
-                },
-                current_blocked.bundle_id.clone(),
+            guard.update_hud_mode(
+                cypher_desktop_control::HudMode::Waiting,
+                format!("Waiting for you in {app_display}"),
+                Some(app_display.clone()),
             );
             let q = decision_card(&current_blocked, current_decision, still_open);
             let id = q.id.clone();
@@ -726,7 +723,10 @@ impl DesktopController {
                             return Err(err);
                         }
                         lock(&self.inner.turn_stops).remove(guard.chat_id());
-                        guard.update_hud("Resumed · continuing task", None);
+                        guard.update_hud(
+                            format!("Controlling {app_display} (background)"),
+                            Some(app_display.clone()),
+                        );
                         return Ok(reply);
                     }
                 }
@@ -816,7 +816,10 @@ impl DesktopController {
                 return Err(err);
             }
             lock(&self.inner.turn_stops).remove(guard.chat_id());
-            guard.update_hud("Rechecked · ready for a new action", None);
+            guard.update_hud(
+                format!("Controlling {app_display} (background)"),
+                Some(app_display.clone()),
+            );
             return Ok(reply);
         }
     }

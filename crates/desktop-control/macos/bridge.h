@@ -280,8 +280,15 @@ CypherDcStatus cypher_dc_esc_monitor_start(
 
 void cypher_dc_esc_monitor_stop(void *handle);
 
-void cypher_dc_hud_show(const char *session_label, const char *status, const char *detail);
+typedef enum {
+    CYPHER_DC_HUD_MODE_BACKGROUND = 0,
+    CYPHER_DC_HUD_MODE_SYSTEM_INPUT = 1,
+    CYPHER_DC_HUD_MODE_WAITING = 2,
+} CypherDcHudMode;
+
+void cypher_dc_hud_show(uint32_t mode, const char *action_text, const char *target_app);
 void cypher_dc_hud_hide(void);
+bool cypher_dc_test_hud_contracts(void);
 
 CypherDcStatus cypher_dc_stream_start(
     uint32_t exclude_pid,

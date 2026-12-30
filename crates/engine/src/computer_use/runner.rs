@@ -694,15 +694,22 @@ impl DesktopController {
         let launch_cfg = workspace
             .launch_config(parent_chat_id)
             .or_else(|| chat.as_ref().and_then(|c| c.config.clone()));
-        let cu = launch_cfg
-            .as_ref()
-            .and_then(|c| c.computer_use.as_ref())
-            .ok_or_else(|| {
-                DesktopToolError::ToolFailed(
-                    "desktop_run requires a dedicated Computer Use model configured for this chat."
-                        .into(),
-                )
-            })?;
+        let chat_cu = launch_cfg.as_ref().and_then(|c| c.computer_use.clone());
+        let cu = match chat_cu {
+            Some(cfg) => cfg,
+            None => self
+                .settings()
+                .ok()
+                .and_then(|s| s.default_model)
+                .and_then(|m| m.normalized())
+                .map(|m| m.to_chat_config())
+                .ok_or_else(|| {
+                    DesktopToolError::ToolFailed(
+                        "desktop_run requires a dedicated Computer Use model configured in Settings → Computer Use or for this chat."
+                            .into(),
+                    )
+                })?,
+        };
         if !cu.enabled {
             return Err(DesktopToolError::ToolFailed(
                 "Computer Use is disabled for this chat.".into(),
@@ -721,7 +728,7 @@ impl DesktopController {
                 .unwrap_or(HarnessId::Pi)
         };
         let (target_harness, target_model, target_reasoning) =
-            resolve_subrunner_target(parent_harness, cu)?;
+            resolve_subrunner_target(parent_harness, &cu)?;
 
         let harness = sessions
             .harness_registry()
@@ -784,7 +791,14 @@ impl DesktopController {
                 list.retain(|s| s.task != task);
             }
         }
-        guard.update_hud("Desktop run", None);
+        if let Some(app) = parsed.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            guard.update_hud(
+                format!("Controlling {app} (background)"),
+                Some(app.to_string()),
+            );
+        } else {
+            guard.update_hud("Controlling desktop (background)", None);
+        }
         let tracker = Arc::new(Mutex::new(SubRunTracker::new(
             parsed.max_steps,
             tool_call_id.clone(),

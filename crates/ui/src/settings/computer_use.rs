@@ -6,22 +6,33 @@
 //! Selecting a remote host in the device switcher renders an explicit
 //! unavailable state without issuing remote RPCs.
 
+use std::collections::HashSet;
+
+use cypher_engine::registry::HarnessDescriptor;
 use cypher_proto::{
-    ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
-    ComputerUseSystemSettingsPane, DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS,
-    default_computer_use_blocked_bundle_ids,
+    ChatComputerUseConfig, ComputerUseLockHolder, ComputerUseModelChoice,
+    ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
+    ComputerUseSystemSettingsPane, DEFAULT_COMPUTER_USE_BLOCKED_BUNDLE_IDS, HarnessId, Model,
+    ReasoningLevel, default_computer_use_blocked_bundle_ids,
 };
+use cypher_rpc::methods;
 use gpui::{
-    AnyElement, Context, Entity, Render, SharedString, Subscription, Task, Window, div, prelude::*,
-    px,
+    AnyElement, App, Context, Entity, Focusable as _, Render, SharedString, Subscription, Task,
+    Window, div, prelude::*, px,
 };
 
 use super::device_target::DeviceTarget;
 use super::widgets;
 use crate::{
     kit::icons,
-    kit::popover::Loadable,
+    kit::popover::{self, Loadable},
     kit::theme::{MonoStyled, Theme, ink},
+    pickers::{
+        COMPUTER_USE_REASONING_LEVELS, CU_ANTIGRAVITY_HINT_TEXT, computer_use_default_summary,
+        computer_use_model_matches, effective_dedicated_cu_harness, is_fast_computer_use_model,
+        model_provider_id, normalize_model_rows, offered_harnesses, provider_brand_icon,
+        provider_display_name,
+    },
     state::AppState,
     widgets::text_input::{TextInput, TextInputEvent},
 };
@@ -146,12 +157,21 @@ pub(crate) fn remove_blocked_bundle_id(
 }
 
 /// Reset the blocklist back to the built-in protected defaults while preserving
-/// the master enable state.
+/// the master enable state and configured default execution model.
 pub(crate) fn reset_blocked_bundle_ids(current: &ComputerUseSettings) -> ComputerUseSettings {
     ComputerUseSettings {
         enabled: current.enabled,
         blocked_bundle_ids: default_computer_use_blocked_bundle_ids(),
+        default_model: current.default_model.clone(),
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct DefaultModelOption {
+    harness: HarnessId,
+    provider_id: String,
+    provider_title: SharedString,
+    model: Model,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +185,10 @@ pub struct ComputerUsePage {
     target: Entity<DeviceTarget>,
     generation: u64,
     snapshot: Loadable<LoadedSnapshot>,
+    models: Loadable<Vec<DefaultModelOption>>,
+    model_picker_open: bool,
+    model_provider_filter: Option<String>,
+    model_search: Entity<TextInput>,
     add_input: Entity<TextInput>,
     busy: bool,
     stopping: bool,
@@ -173,10 +197,13 @@ pub struct ComputerUsePage {
     input_error: Option<String>,
     was_window_active: Option<bool>,
     load_task: Option<Task<()>>,
+    models_task: Option<Task<()>>,
     mutate_task: Option<Task<()>>,
     _target_observer: Subscription,
     _state_observer: Subscription,
+    _catalog_observer: Subscription,
     _input_observer: Subscription,
+    _model_search_observer: Subscription,
 }
 
 impl ComputerUsePage {
@@ -187,6 +214,13 @@ impl ComputerUsePage {
     ) -> Self {
         let add_input = cx
             .new(|cx| TextInput::settings_field("Add bundle ID (e.g. com.apple.Notes)", false, cx));
+        let model_search = cx.new(|cx| TextInput::settings_field("Search models…", false, cx));
+        let model_search_observer =
+            cx.subscribe(&model_search, |_: &mut Self, _, event, cx| {
+                if matches!(event, TextInputEvent::Edited) {
+                    cx.notify();
+                }
+            });
         let input_observer =
             cx.subscribe(&add_input, |page: &mut Self, _, event, cx| match event {
                 TextInputEvent::Edited => {
@@ -208,6 +242,8 @@ impl ComputerUsePage {
                 page.busy = false;
                 page.stopping = false;
                 page.refreshing = false;
+                page.model_picker_open = false;
+                page.model_provider_filter = None;
                 page.error = None;
                 page.input_error = None;
                 page.load(cx);
@@ -230,11 +266,21 @@ impl ComputerUsePage {
                 cx.notify();
             }
         });
+        let catalog_observer =
+            cx.observe_global::<crate::pickers::HarnessCatalogChanged>(|page: &mut Self, cx| {
+                if page.target.read(cx).is_local() {
+                    page.load_models(cx);
+                }
+            });
         let mut page = Self {
             state,
             target,
             generation,
             snapshot: Loadable::Idle,
+            models: Loadable::Idle,
+            model_picker_open: false,
+            model_provider_filter: None,
+            model_search,
             add_input,
             busy: false,
             stopping: false,
@@ -243,23 +289,112 @@ impl ComputerUsePage {
             input_error: None,
             was_window_active: None,
             load_task: None,
+            models_task: None,
             mutate_task: None,
             _target_observer: target_observer,
             _state_observer: state_observer,
+            _catalog_observer: catalog_observer,
             _input_observer: input_observer,
+            _model_search_observer: model_search_observer,
         };
         page.load(cx);
         page
     }
 
+    fn load_models(&mut self, cx: &mut Context<Self>) {
+        if !self.target.read(cx).is_local() {
+            self.models_task = None;
+            self.models = Loadable::Idle;
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        if !matches!(self.models, Loadable::Ready(_)) {
+            self.models = Loadable::Loading;
+        }
+        let expected_gen = self.generation;
+        self.models_task = Some(cx.spawn(async move |this, cx| {
+            let client = engine.client();
+            let harnesses: Vec<HarnessId> = match client
+                .call(methods::LIST_HARNESSES, serde_json::json!({}))
+                .await
+                .ok()
+                .and_then(|v| serde_json::from_value::<Vec<HarnessDescriptor>>(v).ok())
+            {
+                Some(list) => offered_harnesses(&list).into_iter().map(|d| d.id).collect(),
+                None => vec![HarnessId::Pi],
+            };
+            let mut targets = harnesses;
+            if !targets.contains(&HarnessId::Antigravity) {
+                targets.push(HarnessId::Antigravity);
+            }
+
+            let mut rows = Vec::new();
+            let mut had_any_success = false;
+            let mut last_error: Option<String> = None;
+            for harness in targets {
+                match client
+                    .call(
+                        methods::LIST_MODELS,
+                        serde_json::json!({ "harness": harness }),
+                    )
+                    .await
+                {
+                    Ok(value) => match serde_json::from_value::<Vec<Model>>(value) {
+                        Ok(list) => {
+                            had_any_success = true;
+                            for model in normalize_model_rows(list) {
+                                let provider_id = model_provider_id(harness, &model.id);
+                                rows.push(DefaultModelOption {
+                                    harness,
+                                    provider_title: provider_display_name(&provider_id),
+                                    provider_id,
+                                    model,
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            if harness != HarnessId::Antigravity {
+                                last_error = Some(err.to_string());
+                            }
+                        }
+                    },
+                    Err(err) => {
+                        // Antigravity refusal when off/signed out is expected, not an error.
+                        if harness != HarnessId::Antigravity {
+                            last_error = Some(err.to_string());
+                        }
+                    }
+                }
+            }
+            let _ = this.update(cx, |page, cx| {
+                if page.generation != expected_gen || !page.target.read(cx).is_local() {
+                    return;
+                }
+                page.models = if had_any_success {
+                    Loadable::Ready(rows)
+                } else if let Some(err) = last_error {
+                    Loadable::Error(err)
+                } else {
+                    Loadable::Ready(Vec::new())
+                };
+                cx.notify();
+            });
+        }));
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         if !self.target.read(cx).is_local() {
             self.load_task = None;
+            self.models_task = None;
             self.refreshing = false;
             self.snapshot = Loadable::Idle;
+            self.models = Loadable::Idle;
             cx.notify();
             return;
         }
+        self.load_models(cx);
         let Some(engine) = self.state.read(cx).engine().cloned() else {
             self.snapshot = Loadable::Error(
                 "Engine not connected. Waiting for local device information.".into(),
@@ -384,6 +519,132 @@ impl ComputerUsePage {
         let mut next = loaded.settings.normalized();
         next.enabled = !next.enabled;
         self.save_settings(next, false, cx);
+    }
+
+    fn lookup_model_label<'a>(&'a self, id: &str) -> Option<&'a str> {
+        let rows = self.models.ready()?;
+        if let Some(row) = rows.iter().find(|r| r.model.id == id) {
+            return Some(row.model.label.as_str());
+        }
+        if let Some(bare) = cypher_proto::claude_subscription_model(id)
+            && let Some(row) = rows.iter().find(|r| r.model.id == bare)
+        {
+            return Some(row.model.label.as_str());
+        }
+        if let Some(bare) = id.strip_prefix("antigravity/")
+            && let Some(row) = rows.iter().find(|r| r.model.id == bare)
+        {
+            return Some(row.model.label.as_str());
+        }
+        rows.iter()
+            .find(|r| cypher_proto::claude_subscription_model(&r.model.id) == Some(id))
+            .map(|r| r.model.label.as_str())
+    }
+
+    fn pick_default_follow_chat(&mut self, cx: &mut Context<Self>) {
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return;
+        };
+        let mut next = loaded.settings.normalized();
+        next.default_model = None;
+        self.model_picker_open = false;
+        self.save_settings(next, false, cx);
+    }
+
+    fn pick_default_model(&mut self, harness: HarnessId, model_id: String, cx: &mut Context<Self>) {
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return;
+        };
+        let mut next = loaded.settings.normalized();
+        let effort = next
+            .default_model
+            .as_ref()
+            .and_then(|m| m.reasoning)
+            .filter(|level| COMPUTER_USE_REASONING_LEVELS.contains(level))
+            .unwrap_or(ReasoningLevel::Low);
+        next.default_model = Some(ComputerUseModelChoice::new(
+            Some(harness),
+            model_id,
+            Some(effort),
+        ));
+        self.model_picker_open = false;
+        self.save_settings(next, false, cx);
+    }
+
+    fn pick_default_reasoning(&mut self, level: ReasoningLevel, cx: &mut Context<Self>) {
+        let Loadable::Ready(loaded) = &self.snapshot else {
+            return;
+        };
+        let mut next = loaded.settings.normalized();
+        let Some(choice) = next.default_model.as_mut() else {
+            return;
+        };
+        choice.reasoning = Some(level);
+        self.save_settings(next, false, cx);
+    }
+
+    fn toggle_model_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.model_picker_open = !self.model_picker_open;
+        if self.model_picker_open {
+            self.model_search.update(cx, |input, cx| {
+                if !input.text().is_empty() {
+                    input.set_text("", cx);
+                }
+            });
+            let handle = self.model_search.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            if matches!(self.models, Loadable::Idle | Loadable::Error(_)) {
+                self.load_models(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn default_model_providers(&self) -> Vec<(String, SharedString)> {
+        let Some(rows) = self.models.ready() else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for row in rows {
+            if seen.insert(row.provider_id.clone()) {
+                out.push((row.provider_id.clone(), row.provider_title.clone()));
+            }
+        }
+        out
+    }
+
+    fn filtered_default_models(&self, cx: &App) -> Vec<DefaultModelOption> {
+        let Some(rows) = self.models.ready() else {
+            return Vec::new();
+        };
+        let query = self.model_search.read(cx).text().trim().to_string();
+        if !query.is_empty() {
+            let mut ranked: Vec<(usize, usize, usize, DefaultModelOption)> = Vec::new();
+            for (ix, row) in rows.iter().enumerate() {
+                let by_label = popover::match_rank(&query, &row.model.label);
+                let by_provider = popover::match_rank(
+                    &query,
+                    &format!("{} {}", row.provider_title, row.model.label),
+                )
+                .map(|rank| rank + 2);
+                let by_id = popover::match_rank(&query, &row.model.id).map(|rank| rank + 3);
+                if let Some(rank) = by_label.into_iter().chain(by_provider).chain(by_id).min() {
+                    let not_fast = !is_fast_computer_use_model(&row.model);
+                    ranked.push((rank, not_fast as usize, ix, row.clone()));
+                }
+            }
+            ranked.sort_by_key(|(rank, not_fast, ix, _)| (*rank, *not_fast, *ix));
+            return ranked.into_iter().map(|(_, _, _, row)| row).collect();
+        }
+        rows.iter()
+            .filter(|row| {
+                self.model_provider_filter
+                    .as_deref()
+                    .is_none_or(|p| row.provider_id == p)
+            })
+            .cloned()
+            .collect()
     }
 
     fn submit_blocked_app(&mut self, cx: &mut Context<Self>) {
@@ -754,6 +1015,472 @@ impl ComputerUsePage {
             .into_any_element()
     }
 
+    fn render_execution_model_section(
+        &self,
+        settings: &ComputerUseSettings,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choice = settings.default_model.as_ref().and_then(|c| c.normalized());
+        let dedicated_cfg: Option<ChatComputerUseConfig> =
+            choice.as_ref().map(ComputerUseModelChoice::to_chat_config);
+        let summary_text = if choice.is_some() {
+            computer_use_default_summary(choice.as_ref(), |id| self.lookup_model_label(id))
+        } else {
+            "Follow chat model".to_owned()
+        };
+        let active_effort = choice
+            .as_ref()
+            .and_then(|c| c.reasoning)
+            .unwrap_or(ReasoningLevel::Low);
+        let show_agy_hint = dedicated_cfg.as_ref().is_some_and(|cfg| {
+            effective_dedicated_cu_harness(None, cfg) == Some(HarnessId::Antigravity)
+        });
+        let can_edit = !self.busy;
+
+        let trigger = div()
+            .id("computer-use-default-model-trigger")
+            .debug_selector(|| "computer-use-default-model-trigger".into())
+            .flex_none()
+            .max_w(px(260.0))
+            .h(px(30.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(theme.border)
+            .bg(if self.model_picker_open {
+                ink(0.07)
+            } else {
+                ink(0.03)
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .opacity(if can_edit { 1.0 } else { 0.5 })
+            .when(can_edit, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(ink(0.07)))
+                    .on_click(cx.listener(|page, _, window, cx| {
+                        page.toggle_model_picker(window, cx);
+                    }))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(SharedString::from(summary_text)),
+            )
+            .child(
+                icons::icon(icons::ALT_ARROW_DOWN)
+                    .size(px(12.0))
+                    .flex_none()
+                    .text_color(theme.text_muted),
+            );
+
+        let mut card = widgets::section_card(theme).mt(px(10.0)).child(
+            widgets::card_row(theme, true)
+                .child(widgets::row_tile(theme, icons::MONITOR))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(widgets::row_title(theme, "Default model"))
+                        .child(widgets::meta_line(
+                            theme,
+                            vec![
+                                div()
+                                    .child(SharedString::from(
+                                        "Follow each chat's model (direct tools) or run desktop tasks with a dedicated fast model.",
+                                    ))
+                                    .into_any_element(),
+                            ],
+                        )),
+                )
+                .child(trigger),
+        );
+
+        if self.model_picker_open {
+            let providers = self.default_model_providers();
+            let query_empty = self.model_search.read(cx).text().trim().is_empty();
+            let filtered = self.filtered_default_models(cx);
+            let follow_selected = choice.is_none();
+
+            let mut menu = div()
+                .id("computer-use-default-model-menu")
+                .debug_selector(|| "computer-use-default-model-menu".into())
+                .px(px(16.0))
+                .py(px(12.0))
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(ink(0.015))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .id("computer-use-default-follow-chat")
+                        .debug_selector(|| "computer-use-default-follow-chat".into())
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .when(follow_selected, |el| el.bg(ink(0.07)))
+                        .when(can_edit, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(ink(0.05)))
+                                .on_click(cx.listener(|page, _, _, cx| {
+                                    page.pick_default_follow_chat(cx);
+                                }))
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text)
+                                        .child("Follow chat model"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Direct desktop_* tools using whatever model the chat runs on"),
+                                ),
+                        )
+                        .child(div().w(px(16.0)).flex_none().when(follow_selected, |el| {
+                            el.child(
+                                icons::icon(icons::CHECK)
+                                    .size(px(12.0))
+                                    .text_color(theme.text),
+                            )
+                        })),
+                )
+                .child(
+                    div()
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(ink(0.02))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .child(self.model_search.clone()),
+                );
+
+            if query_empty && providers.len() > 1 {
+                let mut filter_bar = div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("computer-use-default-provider-all")
+                            .debug_selector(|| "computer-use-default-provider-all".into())
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(if self.model_provider_filter.is_none() {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .bg(if self.model_provider_filter.is_none() {
+                                ink(0.08)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if self.model_provider_filter.is_none() {
+                                theme.text
+                            } else {
+                                theme.text_muted
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ink(0.05)))
+                            .on_click(cx.listener(|page, _, _, cx| {
+                                page.model_provider_filter = None;
+                                cx.notify();
+                            }))
+                            .child("All"),
+                    );
+                for (ix, (pid, title)) in providers.into_iter().enumerate() {
+                    let active = self.model_provider_filter.as_deref() == Some(pid.as_str());
+                    let selector = format!("computer-use-default-provider-{pid}");
+                    let pick_pid = pid.clone();
+                    filter_bar = filter_bar.child(
+                        div()
+                            .id(("computer-use-default-provider", ix))
+                            .debug_selector(move || selector.clone())
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .font_weight(if active {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .bg(if active {
+                                ink(0.08)
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .text_color(if active { theme.text } else { theme.text_muted })
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ink(0.05)))
+                            .on_click(cx.listener(move |page, _, _, cx| {
+                                page.model_provider_filter = Some(pick_pid.clone());
+                                cx.notify();
+                            }))
+                            .child(title),
+                    );
+                }
+                menu = menu.child(filter_bar);
+            }
+
+            let list_body: AnyElement = match &self.models {
+                Loadable::Idle | Loadable::Loading => div()
+                    .px(px(8.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child("Loading models…")
+                    .into_any_element(),
+                Loadable::Error(err) => div()
+                    .px(px(8.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(SharedString::from(format!("Couldn't load models: {err}")))
+                    .into_any_element(),
+                Loadable::Ready(_) if filtered.is_empty() => div()
+                    .px(px(8.0))
+                    .py(px(12.0))
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(if query_empty {
+                        "No models available — add a service in Settings → Providers"
+                    } else {
+                        "No models found"
+                    })
+                    .into_any_element(),
+                Loadable::Ready(_) => div()
+                    .id("computer-use-default-model-list")
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .children(filtered.into_iter().enumerate().map(|(ix, row)| {
+                        let is_selected = dedicated_cfg.as_ref().is_some_and(|cfg| {
+                            computer_use_model_matches(cfg, row.harness, &row.model.id)
+                        });
+                        let is_fast = is_fast_computer_use_model(&row.model);
+                        let (icon_path, tint) = provider_brand_icon(&row.provider_id);
+                        let selector = format!("computer-use-default-model-row-{ix}");
+                        let harness = row.harness;
+                        let model_id = row.model.id.clone();
+                        div()
+                            .id(("computer-use-default-model-row", ix))
+                            .debug_selector(move || selector.clone())
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .when(is_selected, |el| el.bg(ink(0.07)))
+                            .when(can_edit, |el| {
+                                el.cursor_pointer().hover(|s| s.bg(ink(0.05))).on_click(
+                                    cx.listener(move |page, _, _, cx| {
+                                        page.pick_default_model(harness, model_id.clone(), cx);
+                                    }),
+                                )
+                            })
+                            .child(
+                                icons::icon(icon_path)
+                                    .size(px(13.0))
+                                    .flex_none()
+                                    .text_color(tint.unwrap_or(theme.text_muted)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(12.5))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(theme.text)
+                                            .child(SharedString::from(row.model.label.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(row.provider_title.clone()),
+                                    ),
+                            )
+                            .when(is_fast, |el| {
+                                el.child(
+                                    div()
+                                        .flex_none()
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(ink(0.06))
+                                        .text_size(px(10.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("Fast"),
+                                )
+                            })
+                            .child(div().w(px(14.0)).flex_none().when(is_selected, |el| {
+                                el.child(
+                                    icons::icon(icons::CHECK)
+                                        .size(px(12.0))
+                                        .text_color(theme.text),
+                                )
+                            }))
+                    }))
+                    .into_any_element(),
+            };
+            menu = menu.child(list_body);
+            card = card.child(menu);
+        }
+
+        if choice.is_some() {
+            let effort_pills = [
+                (
+                    ReasoningLevel::Minimal,
+                    "computer-use-default-effort-minimal",
+                    "Minimal",
+                ),
+                (
+                    ReasoningLevel::Low,
+                    "computer-use-default-effort-low",
+                    "Low",
+                ),
+                (
+                    ReasoningLevel::Medium,
+                    "computer-use-default-effort-medium",
+                    "Medium",
+                ),
+            ];
+            let segmented = div()
+                .flex_none()
+                .p(px(2.0))
+                .rounded(px(8.0))
+                .bg(ink(0.045))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(2.0))
+                .children(effort_pills.into_iter().map(|(level, id, label)| {
+                    let selected = active_effort == level;
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.to_owned())
+                        .h(px(24.0))
+                        .px(px(10.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
+                        .font_weight(if selected {
+                            gpui::FontWeight::MEDIUM
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .bg(if selected {
+                            ink(0.09)
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_color(if selected {
+                            theme.text
+                        } else {
+                            theme.text_muted
+                        })
+                        .when(can_edit, |el| {
+                            el.cursor_pointer().hover(|s| s.bg(ink(0.06))).on_click(
+                                cx.listener(move |page, _, _, cx| {
+                                    page.pick_default_reasoning(level, cx);
+                                }),
+                            )
+                        })
+                        .child(SharedString::from(label))
+                }));
+            card = card.child(
+                widgets::card_row(theme, false)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(widgets::row_title(theme, "Reasoning effort"))
+                            .child(widgets::meta_line(
+                                theme,
+                                vec![
+                                    div()
+                                        .child(SharedString::from(
+                                            "Effort level used by the dedicated Computer Use model.",
+                                        ))
+                                        .into_any_element(),
+                                ],
+                            )),
+                    )
+                    .child(segmented),
+            );
+        }
+
+        if show_agy_hint {
+            card = card.child(
+                div()
+                    .id("computer-use-default-antigravity-hint")
+                    .debug_selector(|| "computer-use-default-antigravity-hint".into())
+                    .px(px(20.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_size(px(12.0))
+                    .line_height(px(17.0))
+                    .text_color(theme.text_muted)
+                    .child(CU_ANTIGRAVITY_HINT_TEXT),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .child(Self::section_header(theme, "Execution model", None))
+            .child(card)
+            .into_any_element()
+    }
+
     fn render_permissions_section(
         &self,
         status: &ComputerUseStatus,
@@ -1062,6 +1789,11 @@ impl Render for ComputerUsePage {
                                 &theme,
                                 cx,
                             ))
+                            .child(self.render_execution_model_section(
+                                &loaded.settings,
+                                &theme,
+                                cx,
+                            ))
                             .child(self.render_permissions_section(&loaded.status, &theme, cx))
                             .child(self.render_blocklist_section(&loaded.settings, &theme, cx))
                             .into_any_element()
@@ -1165,6 +1897,7 @@ mod tests {
                 ready,
                 reason: self.reason.clone(),
                 active_lock: self.active_lock.clone(),
+                default_model: self.settings.default_model.clone(),
             }
         }
     }
@@ -1222,6 +1955,55 @@ mod tests {
                         stopped: released.is_some(),
                         released_chat_id: released,
                     })
+                }
+                methods::LIST_HARNESSES => RpcReply::value(&vec![HarnessDescriptor {
+                    id: HarnessId::Pi,
+                    name: "Pi".into(),
+                    supports_steering: true,
+                    steering_mode: cypher_proto::SteeringMode::StepBoundary,
+                    reasoning_levels: Vec::new(),
+                    installed: true,
+                    enabled: Some(true),
+                }]),
+                methods::LIST_MODELS => {
+                    let harness = params
+                        .get("harness")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    let models = match harness {
+                        "pi" => vec![
+                            Model {
+                                id: "openai-codex/gpt-6.1-terra".into(),
+                                label: "GPT-6.1 Terra".into(),
+                                description: None,
+                                group_detail: None,
+                                reasoning_levels: vec![
+                                    ReasoningLevel::Minimal,
+                                    ReasoningLevel::Low,
+                                    ReasoningLevel::Medium,
+                                ],
+                                options: Vec::new(),
+                            },
+                            Model {
+                                id: "claude-bridge/claude-haiku-5-5".into(),
+                                label: "Claude Haiku 5.5".into(),
+                                description: None,
+                                group_detail: None,
+                                reasoning_levels: Vec::new(),
+                                options: Vec::new(),
+                            },
+                        ],
+                        "antigravity" => vec![Model {
+                            id: "gemini-4-flash".into(),
+                            label: "Gemini 4 Flash".into(),
+                            description: None,
+                            group_detail: None,
+                            reasoning_levels: Vec::new(),
+                            options: Vec::new(),
+                        }],
+                        _ => Vec::new(),
+                    };
+                    RpcReply::value(&models)
                 }
                 other => Err(RpcError::UnknownMethod(other.into())),
             }
@@ -1339,11 +2121,17 @@ mod tests {
         let removed = remove_blocked_bundle_id(&settings, "com.apple.Notes");
         assert!(!has_custom_blocked_bundle_ids(&removed));
 
-        // Reset restores defaults while preserving enabled state.
+        // Reset restores defaults while preserving enabled state and default_model.
         let mut enabled_custom = add_blocked_bundle_id(&settings, "com.example.Banking").unwrap();
         enabled_custom.enabled = true;
+        enabled_custom.default_model = Some(ComputerUseModelChoice::new(
+            Some(HarnessId::Pi),
+            "openai-codex/gpt-6.1-terra",
+            Some(ReasoningLevel::Low),
+        ));
         let reset = reset_blocked_bundle_ids(&enabled_custom);
         assert!(reset.enabled);
+        assert_eq!(reset.default_model, enabled_custom.default_model);
         assert_eq!(
             reset.blocked_bundle_ids,
             default_computer_use_blocked_bundle_ids()
@@ -1658,5 +2446,162 @@ mod tests {
             .expect("Switch to this device button");
         visual.simulate_click(switch_btn.center(), Default::default());
         wait_until(&mut visual, |v| target.read_with(v, |t, _| t.is_local()));
+    }
+
+    #[gpui::test]
+    fn computer_use_page_default_execution_model_picker_effort_and_antigravity_hint(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.background_executor.allow_parking();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut initial = ComputerUseStubState::local_ready_but_off();
+        initial.settings.enabled = true;
+        let stub = ComputerUseStub::new(initial);
+        let engine = {
+            let _guard = rt.enter();
+            crate::state::EngineHandle::for_service(stub.clone())
+        };
+
+        let (state, target) = cx.update(|cx| {
+            gpui_tokio::init(cx);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            let state = cx.new(|_| {
+                let mut s = AppState::new();
+                s.set_engine_for_test(engine);
+                s
+            });
+            let target = cx.new(|cx| DeviceTarget::new(state.clone(), cx));
+            (state, target)
+        });
+        let window = cx.open_window(gpui::size(px(960.0), px(1800.0)), |_, cx| {
+            ComputerUsePage::new(state.clone(), target.clone(), cx)
+        });
+        let page = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                matches!(p.snapshot, Loadable::Ready(_)) && matches!(p.models, Loadable::Ready(_))
+            })
+        });
+
+        // Initially Follow chat: no effort row, no Antigravity hint.
+        assert!(visual.debug_bounds("computer-use-default-model-trigger").is_some());
+        assert!(visual.debug_bounds("computer-use-default-effort-low").is_none());
+        assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+
+        // Open chooser and pick GPT-6.1 Terra (row 0).
+        let trigger = visual
+            .debug_bounds("computer-use-default-model-trigger")
+            .expect("default model trigger");
+        visual.simulate_click(trigger.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-default-model-row-0").is_some()
+        });
+        let row0 = visual
+            .debug_bounds("computer-use-default-model-row-0")
+            .expect("row 0");
+        visual.simulate_click(row0.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded) if loaded.settings.default_model.as_ref().map(|m| m.model.as_str()) == Some("openai-codex/gpt-6.1-terra")
+                    )
+            })
+        });
+        assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+
+        // Change effort to Medium.
+        let med = visual
+            .debug_bounds("computer-use-default-effort-medium")
+            .expect("medium effort pill");
+        visual.simulate_click(med.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded) if loaded.settings.default_model.as_ref().and_then(|m| m.reasoning) == Some(ReasoningLevel::Medium)
+                    )
+            })
+        });
+
+        // Open chooser, filter to Antigravity, select Gemini 4 Flash -> Antigravity hint appears!
+        let trigger = visual
+            .debug_bounds("computer-use-default-model-trigger")
+            .expect("default model trigger");
+        visual.simulate_click(trigger.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-default-provider-antigravity")
+                .is_some()
+        });
+        let agy_filter = visual
+            .debug_bounds("computer-use-default-provider-antigravity")
+            .expect("antigravity provider filter");
+        visual.simulate_click(agy_filter.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-default-model-row-0").is_some()
+        });
+        let agy_row = visual
+            .debug_bounds("computer-use-default-model-row-0")
+            .expect("antigravity model row");
+        visual.simulate_click(agy_row.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded) if loaded.settings.default_model.as_ref().map(|m| m.model.as_str()) == Some("gemini-4-flash")
+                    )
+            })
+        });
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-antigravity-hint")
+                .is_some(),
+            "selecting Antigravity default model must display the speed hint"
+        );
+        assert_eq!(
+            state
+                .read_with(&visual, |s, _| s
+                    .computer_use
+                    .as_ref()
+                    .and_then(|c| c.default_model.clone())),
+            Some(ComputerUseModelChoice::new(
+                Some(HarnessId::Antigravity),
+                "gemini-4-flash",
+                Some(ReasoningLevel::Medium),
+            ))
+        );
+
+        // Switch back to Follow chat model -> clears default_model and hides hint/effort.
+        let trigger = visual
+            .debug_bounds("computer-use-default-model-trigger")
+            .expect("default model trigger");
+        visual.simulate_click(trigger.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            v.debug_bounds("computer-use-default-follow-chat").is_some()
+        });
+        let follow = visual
+            .debug_bounds("computer-use-default-follow-chat")
+            .expect("follow chat row");
+        visual.simulate_click(follow.center(), Default::default());
+        wait_until(&mut visual, |v| {
+            page.read_with(v, |p, _| {
+                !p.busy
+                    && matches!(
+                        &p.snapshot,
+                        Loadable::Ready(loaded) if loaded.settings.default_model.is_none()
+                    )
+            })
+        });
+        assert!(visual.debug_bounds("computer-use-default-effort-low").is_none());
+        assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
     }
 }

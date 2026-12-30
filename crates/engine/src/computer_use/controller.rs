@@ -11,7 +11,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, CancellationToken,
     DeliveryRoute, DesktopAction, DesktopBackend, DesktopError, DesktopTarget, EscMonitorGuard,
-    FocusMode, FrameSignature, HitTestResult, HudState, INSPECT_UI_OUTLINE_MAX_BYTES, ImageFormat,
+    FocusMode, FrameSignature, HitTestResult, HudMode, HudState, INSPECT_UI_OUTLINE_MAX_BYTES,
+    ImageFormat,
     MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, POST_ACTION_OUTLINE_MAX_BYTES, Point,
     ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput,
     ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission, TccStatus, UiRefTable,
@@ -651,7 +652,18 @@ impl DesktopGuard {
     }
 
     /// Update the floating click-through HUD while this lock is still active.
-    pub fn update_hud(&self, status: impl Into<String>, detail: Option<String>) {
+    pub fn update_hud(&self, action: impl Into<String>, target_app: Option<String>) {
+        self.update_hud_mode(HudMode::Background, action, target_app);
+    }
+
+    /// Update the floating click-through HUD with an explicit semantic [`HudMode`]
+    /// (`Background`, `SystemInput`, or `Waiting`) and optional target app name.
+    pub fn update_hud_mode(
+        &self,
+        mode: HudMode,
+        action: impl Into<String>,
+        target_app: Option<String>,
+    ) {
         if self.is_cancelled() {
             return;
         }
@@ -661,10 +673,7 @@ impl DesktopGuard {
         if !still_owner {
             return;
         }
-        let mut hud = HudState::new(self.session_label.clone(), status);
-        if let Some(detail) = detail {
-            hud = hud.with_detail(detail);
-        }
+        let hud = HudState::action(self.session_label.clone(), mode, action, target_app);
         if let Err(err) = self.backend.show_hud(&hud) {
             tracing::debug!(error = %err, "desktop HUD update failed");
         }
@@ -764,6 +773,14 @@ impl DesktopController {
                 .upgrade()
                 .is_some_and(|inner| inner.resolve_eligible_context().is_ok())
         }));
+        let weak_default_model = Arc::downgrade(&self.inner);
+        sessions.set_desktop_default_model_hook(Arc::new(move || {
+            weak_default_model
+                .upgrade()
+                .and_then(|inner| inner.settings.load().ok())
+                .and_then(|s| s.default_model)
+                .and_then(|m| m.normalized())
+        }));
         let weak_config_changed = Arc::downgrade(&self.inner);
         sessions.set_desktop_config_changed_hook(Arc::new(move |chat_id| {
             if let Some(inner) = weak_config_changed.upgrade() {
@@ -804,10 +821,11 @@ impl DesktopController {
     /// Query platform eligibility, macOS TCC permission states, and active lock holder.
     pub fn status(&self) -> ComputerUseStatus {
         let host = lock(&self.inner.host).clone();
-        let (enabled, settings_error) = match self.inner.settings.load() {
-            Ok(s) => (s.enabled, None),
+        let (enabled, default_model, settings_error) = match self.inner.settings.load() {
+            Ok(s) => (s.enabled, s.default_model, None),
             Err(err) => (
                 false,
+                None,
                 Some(format!("Failed to load Computer Use settings: {err}")),
             ),
         };
@@ -902,6 +920,7 @@ impl DesktopController {
             ready,
             reason,
             active_lock,
+            default_model,
         }
     }
 
@@ -1164,7 +1183,12 @@ impl DesktopController {
 
         if newly_acquired {
             // Show the floating click-through HUD.
-            let hud = HudState::new(guard_label.clone(), "Desktop control active");
+            let hud = HudState::action(
+                guard_label.clone(),
+                HudMode::Background,
+                "Controlling desktop (background)",
+                None,
+            );
             if let Err(err) = backend.show_hud(&hud) {
                 tracing::debug!(chat = %chat_id, error = %err, "initial desktop HUD show failed");
             }
@@ -1413,11 +1437,9 @@ impl DesktopController {
         let mut result = async {
         // If this call originates from an active `desktop_run` sub-runner, enforce its
         // step cap (`maxSteps`) and append a privacy-safe action summary.
-        let subrun_step = if cypher_proto::COMPUTER_USE_TOOLS.contains(&tool) {
-            self.inner.begin_subrun_step(chat_id, tool, &args)?
-        } else {
-            None
-        };
+        if cypher_proto::COMPUTER_USE_TOOLS.contains(&tool) {
+            let _ = self.inner.begin_subrun_step(chat_id, tool, &args)?;
+        }
         // Check the existing document before *any* switch (including a
         // browser request). A permission prompt outranks automatic handoff
         // detection; no action from this primitive will survive the pause.
@@ -1479,17 +1501,11 @@ impl DesktopController {
                         "desktop_windows {op} is blocked in read-only mode. Switch the session permission level to Edit project (workspace-write) or Full access (danger-full-access) to interact with desktop windows."
                     )));
                 }
-                if let Some((step, max_steps)) = subrun_step {
-                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
-                }
                 self.run_windows(&guard, action, tool_call_id).await
             }
             "desktop_inspect_ui" => {
                 let parsed = parse_inspect_ui_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-                if let Some((step, max_steps)) = subrun_step {
-                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
-                }
                 self.run_inspect_ui(
                     &guard,
                     parsed.window_id,
@@ -1502,9 +1518,6 @@ impl DesktopController {
             "desktop_screenshot" => {
                 let request = parse_screenshot_args(args)
                     .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
-                if let Some((step, max_steps)) = subrun_step {
-                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
-                }
                 self.run_screenshot(&guard, request, tool_call_id).await
             }
             "desktop_act" => {
@@ -1519,9 +1532,6 @@ impl DesktopController {
                         return Err(DesktopToolError::ToolFailed("Background-only run; no input sent.".into()));
                     }
                     parsed.automatic = false;
-                }
-                if let Some((step, max_steps)) = subrun_step {
-                    guard.update_hud(format!("Desktop run (step {step}/{max_steps})"), None);
                 }
                 self.run_act(&guard, parsed, tool_call_id, grant).await
             }
@@ -1635,6 +1645,7 @@ impl DesktopController {
         if let Some(links) = lock(&self.inner.runtime).take() {
             links.sessions.clear_desktop_release_hook();
             links.sessions.clear_desktop_active_hook();
+            links.sessions.clear_desktop_default_model_hook();
             links.sessions.clear_desktop_config_changed_hook();
         }
         sweep_stale_scratch(&self.inner.scratch_root);
@@ -1650,7 +1661,7 @@ impl DesktopController {
         guard.ensure_not_cancelled()?;
         match action {
             WindowsAction::List => {
-                guard.update_hud("Listing windows", None);
+                guard.update_hud("Checking open windows", None);
                 let mut windows = self.list_windows_filtered(guard).await?;
                 if let Some(active) = lock(&self.inner.lock_state)
                     .as_mut()
@@ -1697,9 +1708,12 @@ impl DesktopController {
                 Ok(DesktopToolReply::ok(payload.to_string()))
             }
             WindowsAction::Focus { window_id, observe } => {
-                guard.update_hud("Focusing window", Some(format!("window #{window_id}")));
                 self.inner.ensure_esc_monitor_for_accessibility(guard)?;
                 let win = self.require_window(guard, window_id).await?;
+                guard.update_hud(
+                    format!("Switching to {}", win.app_name),
+                    Some(win.app_name.clone()),
+                );
                 let scope = self
                     .ensure_app_approved(
                         guard,
@@ -1758,7 +1772,10 @@ impl DesktopController {
                 focused.is_focused = true;
                 self.inner.bind(guard, Some(&focused), true)?;
                 self.inner.clear_system_target(guard);
-                guard.update_hud("Focused window", Some(focused.app_name.clone()));
+                guard.update_hud(
+                    format!("Controlling {}", focused.app_name),
+                    Some(focused.app_name.clone()),
+                );
 
                 let should_observe = observe.unwrap_or_else(|| {
                     self.inner.has_active_subrun(guard.chat_id())
@@ -1920,7 +1937,10 @@ impl DesktopController {
         }
         guard.ensure_not_cancelled()?;
 
-        guard.update_hud("Opening application", Some(resolved.app_name.clone()));
+        guard.update_hud(
+            format!("Opening {}", resolved.app_name),
+            Some(resolved.app_name.clone()),
+        );
         if activate && let Some(pid) = resolved.pid {
             for win in self
                 .list_windows_filtered(guard)
@@ -2107,7 +2127,14 @@ impl DesktopController {
                 .map_err(|err| DesktopToolError::ToolFailed(err.to_string()))?;
             self.inner.bind(guard, Some(win), true)?;
             self.inner.clear_system_target(guard);
-            guard.update_hud("Opened application", Some(win.app_name.clone()));
+            guard.update_hud(
+                if effective_activated {
+                    format!("Opened {}", win.app_name)
+                } else {
+                    format!("Controlling {} (background)", win.app_name)
+                },
+                Some(win.app_name.clone()),
+            );
         } else {
             self.inner.clear_system_target(guard);
         }
@@ -2463,7 +2490,10 @@ impl DesktopController {
         guard.ensure_not_cancelled()?;
         let listed_win = self.select_surface(guard, &listed_win).await?;
         let window_id = listed_win.window_id;
-        guard.update_hud("Inspecting UI", Some(format!("window #{window_id}")));
+        guard.update_hud(
+            format!("Reading {} (background)", listed_win.app_name),
+            Some(listed_win.app_name.clone()),
+        );
 
         let ax_start = std::time::Instant::now();
         let backend = Arc::clone(guard.backend());
@@ -2608,15 +2638,15 @@ impl DesktopController {
                     window_id: win.window_id,
                 };
                 guard.update_hud(
-                    "Capturing screenshot",
-                    Some(format!("window #{}", win.window_id)),
+                    format!("Viewing {} (background)", win.app_name),
+                    Some(win.app_name.clone()),
                 );
                 Some(win)
             }
             ScreenshotTarget::Display { display_id } => {
                 self.ensure_display_capture_approved(guard, display_id, tool_call_id)
                     .await?;
-                guard.update_hud("Capturing screenshot", Some("display".into()));
+                guard.update_hud("Viewing screen (background)", None);
                 // The persistent stream targets the main display only.
                 if display_id.is_none() {
                     self.inner.ensure_capture_stream_started(guard);
@@ -2961,11 +2991,6 @@ impl DesktopController {
             })
             .sum();
 
-        guard.update_hud(
-            "Executing desktop actions",
-            Some(format!("{} action(s)", actions.len())),
-        );
-
         let mut cached_visual_frame = lock(&self.inner.lock_state)
             .as_ref()
             .filter(|a| a.lock_id == guard.lock_id)
@@ -3002,6 +3027,16 @@ impl DesktopController {
         } else {
             false
         };
+        if !continuing_system_target {
+            if let Some(win) = expected_window.as_ref() {
+                guard.update_hud(
+                    format!("Acting in {} (background)", win.app_name),
+                    Some(win.app_name.clone()),
+                );
+            } else {
+                guard.update_hud("Controlling desktop (background)", None);
+            }
+        }
 
         let act_start = std::time::Instant::now();
         let mut completed: Vec<ActionOutcome> = Vec::with_capacity(actions.len());
@@ -4258,7 +4293,11 @@ impl DesktopController {
         let epoch = (pid != 0)
             .then(|| guard.backend.process_epoch(pid))
             .flatten();
-        guard.update_hud("Awaiting approval", Some(target_label.to_string()));
+        guard.update_hud_mode(
+            HudMode::Waiting,
+            format!("Waiting for approval · {target_label}"),
+            Some(target_label.to_string()),
+        );
 
         let rx = self
             .inner

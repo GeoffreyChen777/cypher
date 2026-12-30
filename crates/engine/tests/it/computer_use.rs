@@ -615,6 +615,7 @@ async fn dropped_call_and_revocation_cancel_worker_and_cannot_rebind_e1() {
                 .set_settings(&ComputerUseSettings {
                     enabled: true,
                     blocked_bundle_ids: vec!["com.apple.Safari".into()],
+                    ..Default::default()
                 })
                 .unwrap();
         } else {
@@ -1122,6 +1123,7 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
         .set_computer_use_settings(&ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1199,6 +1201,7 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
         .set_computer_use_settings(&ComputerUseSettings {
             enabled: false,
             blocked_bundle_ids: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -1665,6 +1668,7 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
         .set_computer_use_settings(&ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -4537,6 +4541,7 @@ async fn open_app_happy_path_already_running_aliases_and_all_safety_gates_before
         .set_computer_use_settings(&ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -7358,6 +7363,7 @@ async fn desktop_mode_switch_injects_one_shot_system_reminder_without_polluting_
         )
         .unwrap(),
     );
+    core.sessions.set_max_parked_sessions(8);
     let client = memory_client(core.rpc_service());
     client
         .set_computer_use_settings(&ComputerUseSettings {
@@ -8376,6 +8382,7 @@ async fn session_wide_allow_all_non_sensitive_apps_skips_reprompt_while_enforcin
         .set_computer_use_settings(&ComputerUseSettings {
             enabled: true,
             blocked_bundle_ids: vec!["com.example.SecretWallet".into()],
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -10968,4 +10975,251 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
     assert!(exp_outline.contains("Final Confirm") && exp_outline.contains("@("));
 
     desktop.shutdown();
+}
+
+#[tokio::test]
+async fn host_default_model_inheritance_overrides_and_parked_run_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = build_mock_backend();
+    let seen_modes: Arc<Mutex<Vec<(String, cypher_harness::DesktopControlMode)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let launch_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    let modes_h = Arc::clone(&seen_modes);
+    let launches_h = Arc::clone(&launch_count);
+    let harness = TestHarness::new(HarnessId::Pi, "HostDefaultPi", move |_req, controls| {
+        if controls.host.one_shot {
+            let (tx, rx) = mpsc::unbounded_channel();
+            let _ = tx.send(done_with(DoneStatus::Completed, None));
+            return Ok(support::channel_stream(rx));
+        }
+        let launch_ix = launches_h.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        modes_h.lock().unwrap().push((
+            controls.host.chat_id.clone().unwrap_or_default(),
+            controls.host.desktop_mode,
+        ));
+        let mut steering = controls.steering;
+        let interrupt = controls.interrupt;
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let _ = tx.send(session_started(
+                HarnessId::Pi,
+                "pi-main",
+                "/tmp/cu-host-default",
+                &format!("host-default-sess-{launch_ix}"),
+                &format!("msg-{launch_ix}-0"),
+            ));
+            let _ = tx.send(done_with(DoneStatus::Completed, Some("ok")));
+            let mut turn = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = interrupt.cancelled() => break,
+                    maybe = steering.recv() => {
+                        let Some(_) = maybe else { break; };
+                        turn += 1;
+                        let _ = tx.send(AgentEvent::Steered {
+                            assistant_message_id: Some(format!("msg-{launch_ix}-{turn}")),
+                            next_assistant_message_id: None,
+                        });
+                        let _ = tx.send(done_with(DoneStatus::Completed, Some("ok")));
+                    }
+                }
+            }
+        });
+        Ok(support::channel_stream(rx))
+    })
+    .steering();
+
+    let registry = Arc::new(HarnessRegistry::new());
+    registry.register(Arc::new(harness));
+    let core = Arc::new(
+        EngineCore::assemble_with_desktop(
+            dir.path(),
+            registry,
+            HarnessId::Pi,
+            None,
+            DesktopHostConfig::local_desktop()
+                .with_backend(mock)
+                .with_host_pid(HOST_PID),
+        )
+        .unwrap(),
+    );
+    core.sessions.set_max_parked_sessions(8);
+    let client = memory_client(core.rpc_service());
+
+    // 1. Configure host-default dedicated CU model in Settings -> Computer Use.
+    let host_choice = cypher_proto::ComputerUseModelChoice::new(
+        Some(HarnessId::Pi),
+        "openai-codex/gpt-6.1-terra",
+        Some(cypher_proto::ReasoningLevel::Low),
+    );
+    let saved = client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            default_model: Some(host_choice.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved.default_model.as_ref(), Some(&host_choice));
+    let status = client.get_computer_use_status().await.unwrap();
+    assert_eq!(status.default_model.as_ref(), Some(&host_choice));
+
+    let make_cfg = |computer_use: Option<ChatComputerUseConfig>| ChatConfig {
+        harness: HarnessId::Pi,
+        model: Some("pi-main".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use,
+    };
+
+    // Create 4 chats: inherit(None), explicit Follow chat, explicit Off, explicit Dedicated override.
+    for (id, cu) in [
+        ("chat-inherit", None),
+        ("chat-follow", Some(ChatComputerUseConfig::follow_chat())),
+        ("chat-off", Some(ChatComputerUseConfig::disabled())),
+        (
+            "chat-override",
+            Some(ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "anthropic/claude-haiku-5-5",
+                Some(cypher_proto::ReasoningLevel::Minimal),
+            )),
+        ),
+    ] {
+        core.workspace
+            .create_chat(
+                id,
+                None,
+                Some(&core.device_id),
+                Some(make_cfg(cu)),
+                Some("/tmp/cu-host-default".into()),
+            )
+            .unwrap();
+    }
+
+    let send_turn = |core: Arc<EngineCore>, cid: &'static str, prompt: &'static str| async move {
+        let (_replay, mut sub) = core.sessions.subscribe(cid, 0).unwrap();
+        core.sessions
+            .dispatch(
+                cid,
+                HarnessId::Pi,
+                RunRequest {
+                    prompt: prompt.into(),
+                    cwd: "/tmp/cu-host-default".into(),
+                    sandbox: SandboxLevel::WorkspaceWrite,
+                    model: Some("pi-main".into()),
+                    reasoning: None,
+                    model_options: Default::default(),
+                    harness: Some(HarnessId::Pi),
+                    resume: None,
+                    auto_approve: false,
+                    attachments: vec![],
+                    pending_attachments: vec![],
+                    worktree: None,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        loop {
+            let je = tokio::time::timeout(Duration::from_secs(5), sub.recv())
+                .await
+                .expect("turn event timeout")
+                .expect("channel open");
+            if matches!(je.event, AgentEvent::Done { .. }) {
+                break;
+            }
+        }
+        wait_for(
+            || {
+                core.sessions
+                    .session_status(cid)
+                    .is_some_and(|s| s.status == SessionStatus::Idle)
+            },
+            "session returns to idle/parked",
+        )
+        .await;
+    };
+
+    // Dispatch one turn per chat and verify resolved DesktopControlMode.
+    send_turn(Arc::clone(&core), "chat-inherit", "turn 1").await;
+    send_turn(Arc::clone(&core), "chat-follow", "turn 1").await;
+    send_turn(Arc::clone(&core), "chat-off", "turn 1").await;
+    send_turn(Arc::clone(&core), "chat-override", "turn 1").await;
+
+    assert_eq!(
+        *seen_modes.lock().unwrap(),
+        vec![
+            (
+                "chat-inherit".into(),
+                cypher_harness::DesktopControlMode::DelegatedRun
+            ),
+            (
+                "chat-follow".into(),
+                cypher_harness::DesktopControlMode::Direct
+            ),
+            ("chat-off".into(), cypher_harness::DesktopControlMode::Off),
+            (
+                "chat-override".into(),
+                cypher_harness::DesktopControlMode::DelegatedRun
+            ),
+        ]
+    );
+    assert_eq!(launch_count.load(std::sync::atomic::Ordering::SeqCst), 4);
+
+    // 2. Changing host default back to Follow chat (`default_model: None`) via RPC
+    //    must immediately retire the stale parked `chat-inherit` run, while keeping
+    //    `chat-follow`, `chat-off`, and `chat-override` parked!
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            default_model: None,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // `chat-inherit` must respawn in Direct mode (launch #5).
+    send_turn(Arc::clone(&core), "chat-inherit", "turn 2").await;
+    assert_eq!(launch_count.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(
+        seen_modes.lock().unwrap().last(),
+        Some(&(
+            "chat-inherit".into(),
+            cypher_harness::DesktopControlMode::Direct
+        ))
+    );
+
+    // `chat-follow` and `chat-override` were unaffected and stay parked (steered without respawn).
+    send_turn(Arc::clone(&core), "chat-follow", "turn 2").await;
+    send_turn(Arc::clone(&core), "chat-override", "turn 2").await;
+    assert_eq!(
+        launch_count.load(std::sync::atomic::Ordering::SeqCst),
+        5,
+        "explicit per-session follow/override chats must stay parked when host default changes"
+    );
+
+    // 3. Re-enable host default and confirm `chat-inherit` respawns in DelegatedRun mode.
+    client
+        .set_computer_use_settings(&ComputerUseSettings {
+            enabled: true,
+            default_model: Some(host_choice.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    send_turn(Arc::clone(&core), "chat-inherit", "turn 3").await;
+    assert_eq!(launch_count.load(std::sync::atomic::Ordering::SeqCst), 6);
+    assert_eq!(
+        seen_modes.lock().unwrap().last(),
+        Some(&(
+            "chat-inherit".into(),
+            cypher_harness::DesktopControlMode::DelegatedRun
+        ))
+    );
+
+    core.desktop.shutdown();
 }

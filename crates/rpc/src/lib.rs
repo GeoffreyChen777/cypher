@@ -1718,6 +1718,7 @@ mod tests {
                             ready: true,
                             reason: None,
                             active_lock: None,
+                            default_model: None,
                         })
                     }
                     methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS => {
@@ -1759,6 +1760,7 @@ mod tests {
             .set_computer_use_settings(&cypher_proto::ComputerUseSettings {
                 enabled: true,
                 blocked_bundle_ids: vec!["com.example.Secret".into()],
+                ..Default::default()
             })
             .await
             .unwrap();

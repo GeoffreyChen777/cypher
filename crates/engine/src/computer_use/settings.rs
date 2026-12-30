@@ -92,9 +92,18 @@ mod tests {
             .save(&ComputerUseSettings {
                 enabled: true,
                 blocked_bundle_ids: vec!["com.example.Vault".into()],
+                default_model: Some(cypher_proto::ComputerUseModelChoice::new(
+                    Some(cypher_proto::HarnessId::Pi),
+                    "openai-codex/gpt-6.1-terra",
+                    Some(cypher_proto::ReasoningLevel::Low),
+                )),
             })
             .unwrap();
         assert!(saved.enabled);
+        assert_eq!(
+            saved.default_model.as_ref().map(|m| m.model.as_str()),
+            Some("openai-codex/gpt-6.1-terra")
+        );
         assert!(
             saved
                 .blocked_bundle_ids
