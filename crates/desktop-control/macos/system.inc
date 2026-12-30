@@ -49,10 +49,18 @@ static CGEventType cg_mouse_event_type_for(uint32_t kind, uint32_t button) {
 // Separate construction from posting: the offline sink below has no post,
 // activation, cursor, screen, AX or permission calls.
 static CGEventRef new_system_event(SystemEvent e) {
-    // Unlike PostToPid, down, every drag, and up must share the login session's
-    // button table (CGEventSource.h). A private source per event would discard
-    // held state on release.
-    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    // Mouse down/drag/up must share the login session's button table
+    // (CGEventSource.h); a private source per event would discard held button
+    // state on release. Keyboard events prefer a private source so synthetic
+    // modifier flags (e.g. Cmd+F) stay isolated from HID modifier state; fall
+    // back to CombinedSessionState in headless/sandboxed test environments
+    // where WindowServer cannot allocate a private source ID.
+    CGEventSourceRef source = (e.kind >= SysKeyDown)
+        ? CGEventSourceCreate(kCGEventSourceStatePrivate)
+        : NULL;
+    if (!source) {
+        source = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    }
     if (!source) return NULL;
     CGEventSourceSetLocalEventsSuppressionInterval(source, 0);
     CGEventSourceSetLocalEventsFilterDuringSuppressionState(
@@ -224,28 +232,8 @@ bool cypher_dc_system_environment(SystemEnvironment *out) {
     }
 }
 
-// Lightweight O(1) capability probe (replaces 400-node scan_receivers).
-// Returns:  0 = background PID delivery is suitable,
-//           1 = needs foreground/system input (Chromium/Electron or embedded/WebArea),
-//          -1 = refused for a real safety violation (blocked app, self-PID, AXSecureTextField,
-//               point outside window, or active permission/auth decision surface).
-int32_t cypher_dc_system_plan(double x, double y, const char *const *deny, size_t count) {
-    @autoreleasepool {
-        pid_t pid = op.target.pid;
-        CGWindowID wid = op.target.window_id;
-        NSSet<NSString *> *blocked = build_blocked_set(deny, count);
-        BOOL isEmbedded = NO;
-        CypherDcStatus status = verify_target_point_safety(
-            pid, wid, CGPointMake(x, y), (uint32_t)getpid(), blocked, NULL, &isEmbedded, NULL);
-        if (status != CYPHER_DC_OK) {
-            return -1;
-        }
-        if (is_chromium_family_bundle(bundle_id_for_pid(pid)) || isEmbedded) {
-            return 1;
-        }
-        return 0;
-    }
-}
+// cypher_dc_system_plan is defined in bridge.m so strictly read-only probes
+// compiled with -DCYPHER_DC_NO_SYSTEM_INPUT can still exercise the real planner.
 
 static NSString *const system_notice = @"System mouse & keyboard · May interrupt";
 static BOOL notice_visible(void) {
@@ -462,22 +450,38 @@ static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env,
     pid_t pid = op.target.pid;
     CGWindowID wid = op.target.window_id;
     if ((e.kind != SysUp && e.kind != SysKeyUp) || !env.process ||
-        cypher_dc_process_epoch(pid) != env.process || !approved_bundle(bundle_id_for_pid(pid)) ||
         !AXIsProcessTrusted() || !CGPreflightPostEventAccess()) return NO;
-    NSDictionary *win = window_info(wid);
-    if ([win[@"pid"] intValue] != pid) return NO;
     CGEventSetFlags(ev, 0);
     if (e.kind == SysUp) {
         double x = 0, y = 0;
         CGMouseButton cgBtn = cg_mouse_button_for(e.button);
         CGEventSetIntegerValueField(ev, kCGMouseEventClickState, 0);
+        CGEventSetDoubleValueField(ev, kCGMouseEventPressure, 0.0);
+        // Posting SysDown to kCGHIDEventTap holds `cgBtn` in both CombinedSessionState
+        // and HIDSystemState, and physical Esc also bumps g_input_activity. Whenever our
+        // synthetic drag button is held down, post an up-only release to kCGHIDEventTap
+        // at the current cursor position (never warping) so WindowServer ends the drag
+        // grab and never leaves a mouse button stuck down in the user's session.
+        BOOL buttonHeld =
+            CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, cgBtn) ||
+            CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, cgBtn);
+        if (buttonHeld && cypher_dc_current_cursor_position(&x, &y)) {
+            CGEventSetLocation(ev, CGPointMake(x, y));
+            CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+            CGEventPost(kCGHIDEventTap, ev);
+            return YES;
+        }
+        if (cypher_dc_process_epoch(pid) != env.process || !approved_bundle(bundle_id_for_pid(pid)))
+            return NO;
+        NSDictionary *win = window_info(wid);
+        if ([win[@"pid"] intValue] != pid) return NO;
         if (env.activity == atomic_load(&g_input_activity) && env.layout == screen_layout() &&
             verified_input_window() && window_matches(pid, wid, YES) &&
             safe_point(CGPointMake(e.x, e.y), display, scale, exclude, blocked) &&
             cypher_dc_current_cursor_position(&x, &y) && fabs(e.x - x) < 1.0 && fabs(e.y - y) < 1.0 &&
-            !CGEventSourceButtonState(kCGEventSourceStateHIDSystemState, cgBtn) &&
             !physical_modifiers() && env.activity == atomic_load(&g_input_activity)) {
             CGEventSetLocation(ev, CGPointMake(x, y));
+            CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
             CGEventPost(kCGHIDEventTap, ev);
             return YES;
         }
@@ -486,7 +490,8 @@ static BOOL release_only(CGEventRef ev, SystemEvent e, SystemEnvironment env,
         CGEventSetIntegerValueField(ev, (CGEventField)92, wid);
         cypher_spi()->CGEventSetWindowLocation(ev, CGPointMake(e.x - op.target.origin_x, e.y - op.target.origin_y));
     }
-    if (cypher_dc_process_epoch(pid) != env.process || [window_info(wid)[@"pid"] intValue] != pid)
+    if (cypher_dc_process_epoch(pid) != env.process || !approved_bundle(bundle_id_for_pid(pid)) ||
+        [window_info(wid)[@"pid"] intValue] != pid)
         return NO;
     CGEventPostToPid(pid, ev);
     return YES;
@@ -540,7 +545,10 @@ bool cypher_dc_system_submit(SystemEnvironment env, SystemEvent e, uint32_t disp
                 if (atomic_load(&g_input_activity) == env.activity && !physical_modifiers() &&
                     !atomic_load(&g_keys_held) && atomic_load(&g_esc_monitors) >= 1) {
                     CGEventSetTimestamp(ev, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
-                    CGEventPost(kCGHIDEventTap, ev);
+                    // Post keyboard events to kCGSessionEventTap (with a Private source)
+                    // so synthetic modifier flags (e.g. Cmd+F) never mutate HIDSystemState
+                    // or leave Cmd/Shift/Option stuck in the user's login session.
+                    CGEventPost(e.kind >= SysKeyDown ? kCGSessionEventTap : kCGHIDEventTap, ev);
                     posted = YES;
                 }
             }) && posted;

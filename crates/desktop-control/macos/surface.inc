@@ -816,7 +816,7 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
 
     id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
     if (!app) return nil;
-    AXUIElementSetMessagingTimeout(as_ax(app), 0.2f);
+    AXUIElementSetMessagingTimeout(as_ax(app), 0.5f);
 
     id windowsObj = surface_attr(as_ax(app), kAXWindowsAttribute);
     NSArray *windows = [windowsObj isKindOfClass:NSArray.class] ? (NSArray *)windowsObj : @[];
@@ -925,9 +925,14 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         }
     }
 
-    // O(1) focused-element probe: catches focused AXSecureTextField AND deeply-anchored
-    // active popovers/sheets (e.g. anchored inside a toolbar) without walking the document!
-    BOOL focusedSecureOnRequested = NO;
+    // O(1) focused-element probe: catches deeply-anchored active popovers/sheets
+    // (e.g. anchored inside a toolbar) and focused AXSecureTextField on dialogs/sheets
+    // without walking the document. Do NOT mark a regular main AXWindow as a blocking
+    // decision prompt merely because an AXSecureTextField holds first-responder focus
+    // (AppKit auto-focuses the first text field in the key-view loop on activation);
+    // action-level guards strictly block all pointer/keyboard/AX input to secure fields.
+    BOOL focusedSecure = NO;
+    CGWindowID focusedSecureWid = 0;
     id focusedElem = surface_attr(as_ax(app), kAXFocusedUIElementAttribute);
     if (focusedElem && as_ax(focusedElem) && direct_ax_owner(as_ax(focusedElem), pid)) {
         AXUIElementRef fax = as_ax(focusedElem);
@@ -935,9 +940,9 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         NSString *fRole = copy_ax_string_attr(fax, kAXRoleAttribute);
         NSString *fSub = copy_ax_string_attr(fax, kAXSubroleAttribute);
         CGWindowID fWid = surface_id(focusedElem, pid);
-        if (([fRole isEqual:@"AXSecureTextField"] || [fSub isEqual:@"AXSecureTextField"]) &&
-            (fWid == requested || fWid == 0)) {
-            focusedSecureOnRequested = YES;
+        if ([fRole isEqual:@"AXSecureTextField"] || [fSub isEqual:@"AXSecureTextField"]) {
+            focusedSecure = YES;
+            focusedSecureWid = fWid;
         }
         // Climb up to 8 parent hops to discover an active attached popover/sheet.
         id cursor = focusedElem;
@@ -959,6 +964,54 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
             }
             if ([cRole isEqual:@"AXWindow"]) break;
             cursor = surface_attr(cax, kAXParentAttribute);
+        }
+    }
+
+    // If kAXWindowsAttribute transiently omitted `requested` (e.g. during a sibling window's
+    // sheet presentation or busy AppKit layout), recover the exact owning AXWindow in O(1)
+    // via app-scoped AXUIElementCopyElementAtPosition at the verified CGWindow center.
+    if (!nodes[@(requested)]) {
+        CGRect reqRect = ax_rect(requestedFrame);
+        if (!CGRectIsEmpty(reqRect)) {
+            AXUIElementRef hitElem = NULL;
+            if (AXUIElementCopyElementAtPosition(
+                    as_ax(app),
+                    (float)CGRectGetMidX(reqRect),
+                    (float)CGRectGetMidY(reqRect),
+                    &hitElem) == kAXErrorSuccess && hitElem) {
+                id hitObj = CFBridgingRelease(hitElem);
+                id hitWin = surface_attr(as_ax(hitObj), kAXWindowAttribute) ?: hitObj;
+                AXUIElementRef winAx = as_ax(hitWin);
+                if (direct_ax_owner(winAx, pid) && surface_id(hitWin, pid) == requested) {
+                    NSString *role = copy_ax_string_attr(winAx, kAXRoleAttribute);
+                    NSString *kind = surface_kind(winAx, role);
+                    NSDictionary *frame = nil;
+                    BOOL isAttachedKind = kind && ![kind isEqual:@"window"];
+                    if (kind && surface_window_bounds(requested, pid, isAttachedKind, &frame)) {
+                        BOOL blocks = copy_ax_bool_attr(winAx, kAXModalAttribute, NO) ||
+                                      [copy_ax_string_attr(winAx, kAXSubroleAttribute) isEqual:@"AXSystemDialog"] ||
+                                      [role isEqual:@"AXAlert"];
+                        NSMutableDictionary *node = [@{
+                            @"element": hitWin,
+                            @"root": hitWin,
+                            @"rootId": @(requested),
+                            @"windowId": @(requested),
+                            @"kind": kind,
+                            @"frame": frame,
+                            @"blocking": @(blocks),
+                        } mutableCopy];
+                        if (isAttachedKind) {
+                            evaluate_attached_node(node, pid);
+                        }
+                        nodes[@(requested)] = node;
+                        if ([kind isEqual:@"window"]) {
+                            probe_window_attached_layers(node, pid, focused, nodes, inlineAttached);
+                        }
+                    }
+                }
+            } else if (hitElem) {
+                CFRelease(hitElem);
+            }
         }
     }
 
@@ -1008,8 +1061,12 @@ static NSDictionary *resolve_surface(pid_t pid, CGWindowID requested) {
         }
     }
 
-    // Check focused AXSecureTextField on the active surface.
-    if (!choice[@"decision"] && focusedSecureOnRequested) {
+    // Check focused AXSecureTextField on a non-document surface (sheet/dialog/alert/popover).
+    // Regular main windows rely on action-level secure-field guards so unrelated controls remain usable.
+    CGWindowID choiceWid = [choice[@"windowId"] unsignedIntValue];
+    if (!choice[@"decision"] && focusedSecure &&
+        ![choice[@"kind"] isEqual:@"window"] &&
+        (focusedSecureWid == 0 || focusedSecureWid == choiceWid || focusedSecureWid == requested)) {
         choice[@"decision"] = @"sensitive";
         choice[@"decisionPrompt"] = build_decision_prompt(@"sensitive", @"Password field", @[]);
     }

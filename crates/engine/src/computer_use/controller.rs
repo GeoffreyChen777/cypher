@@ -268,6 +268,55 @@ struct WindowObservation {
     capture_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AwaitingObservation {
+    pub(super) pid: u32,
+    pub(super) window_id: u32,
+    pub(super) root_id: Option<u32>,
+}
+
+impl AwaitingObservation {
+    fn for_window(win: &WindowInfo) -> Self {
+        Self {
+            pid: win.pid,
+            window_id: win.window_id,
+            root_id: win
+                .surface
+                .as_ref()
+                .map(|s| s.root_id)
+                .filter(|&id| id != 0),
+        }
+    }
+
+    fn satisfied_by(&self, win: &WindowInfo) -> bool {
+        if win.pid != self.pid {
+            return false;
+        }
+        if win.window_id == self.window_id {
+            return true;
+        }
+        let win_root = win
+            .surface
+            .as_ref()
+            .map(|s| s.root_id)
+            .filter(|&id| id != 0);
+        // Surface transitions on the same host window (dismissing a sheet/dialog
+        // back to its root window, opening a sheet/popover from a root window, or
+        // replacing one attached sheet with another on the same host) satisfy the
+        // pending observation once the resulting surface is observed.
+        self.root_id == Some(win.window_id)
+            || win_root == Some(self.window_id)
+            || (self.root_id.is_some() && self.root_id == win_root)
+    }
+
+    fn is_still_open(&self, listed: &[WindowInfo]) -> bool {
+        listed.iter().any(|w| {
+            w.pid == self.pid
+                && (w.window_id == self.window_id || self.root_id == Some(w.window_id))
+        })
+    }
+}
+
 struct ActiveDesktopLock {
     lock_id: u64,
     run: Option<String>,
@@ -294,7 +343,7 @@ struct ActiveDesktopLock {
     browser: Option<browser::Browser>,
     // A dispatch without editor proof or a one-shot press needs a new
     // observation, not another input. Rebinding alone cannot satisfy it.
-    awaiting_observation: Option<(u32, u32)>,
+    awaiting_observation: Option<AwaitingObservation>,
     serial: Arc<tokio::sync::Mutex<()>>,
     last_screenshot: Option<SessionScreenshotSpace>,
     visual: Option<cypher_desktop_control::system::VisualFrame>,
@@ -307,7 +356,19 @@ struct ActiveDesktopLock {
 
 impl ActiveDesktopLock {
     fn observed(&mut self, win: &WindowInfo) {
-        if self.awaiting_observation == Some((win.pid, win.window_id)) {
+        if self
+            .awaiting_observation
+            .is_some_and(|pending| pending.satisfied_by(win))
+        {
+            self.awaiting_observation = None;
+        }
+    }
+
+    fn clear_awaiting_if_closed(&mut self, listed: &[WindowInfo]) {
+        if self
+            .awaiting_observation
+            .is_some_and(|pending| !pending.is_still_open(listed))
+        {
             self.awaiting_observation = None;
         }
     }
@@ -548,7 +609,7 @@ impl std::fmt::Debug for DesktopGuard {
 }
 
 impl DesktopGuard {
-    pub(super) fn awaiting_observation(&self) -> Option<(u32, u32)> {
+    pub(super) fn awaiting_observation(&self) -> Option<AwaitingObservation> {
         lock(&self.inner.lock_state)
             .as_ref()
             .filter(|a| a.lock_id == self.lock_id)
@@ -1589,6 +1650,12 @@ impl DesktopController {
             WindowsAction::List => {
                 guard.update_hud("Listing windows", None);
                 let mut windows = self.list_windows_filtered(guard).await?;
+                if let Some(active) = lock(&self.inner.lock_state)
+                    .as_mut()
+                    .filter(|a| a.lock_id == guard.lock_id())
+                {
+                    active.clear_awaiting_if_closed(&windows);
+                }
                 // Never AX-probe apps merely because they are visible.
                 for win in &mut windows {
                     if lock(&self.inner.approvals)
@@ -2327,7 +2394,15 @@ impl DesktopController {
             Some(id) => id,
             None => guard
                 .awaiting_observation()
-                .map(|(_, id)| id)
+                .and_then(|pending| {
+                    if listed.iter().any(|w| w.window_id == pending.window_id) {
+                        Some(pending.window_id)
+                    } else {
+                        pending
+                            .root_id
+                            .filter(|&root| listed.iter().any(|w| w.window_id == root))
+                    }
+                })
                 .or(bound_window_id)
                 .or_else(|| listed.iter().find(|w| w.is_focused).map(|w| w.window_id))
                 .or_else(|| (listed.len() == 1).then(|| listed[0].window_id))
@@ -2707,9 +2782,10 @@ impl DesktopController {
             .filter(|a| a.lock_id == guard.lock_id)
             .and_then(|a| a.bound.clone());
         let mutating = batch_has_mutating_action(&actions);
-        if mutating && let Some((_, wid)) = guard.awaiting_observation() {
+        if mutating && let Some(pending) = guard.awaiting_observation() {
             return Err(DesktopToolError::ToolFailed(format!(
-                "[effect.unobserved] No new input sent. Inspect windowId {wid} for the previous result and focused field. Never repeat uncertain input."
+                "[effect.unobserved] No new input sent. Inspect windowId {} for the previous result and focused field. Never repeat uncertain input.",
+                pending.window_id
             )));
         }
         let mut ax_identities = vec![None; actions.len()];
@@ -2958,7 +3034,7 @@ impl DesktopController {
                         .as_mut()
                         .filter(|a| a.lock_id == guard.lock_id)
                     {
-                        active.awaiting_observation = Some((win.pid, win.window_id));
+                        active.awaiting_observation = Some(AwaitingObservation::for_window(win));
                     }
                     if batch_has_mutating_action(&actions[index + 1..]) {
                         return Err(DesktopToolError::ToolFailed(format!(
@@ -3173,7 +3249,7 @@ impl DesktopController {
                     .as_mut()
                     .filter(|a| a.lock_id == guard.lock_id)
             {
-                active.awaiting_observation = Some((win.pid, win.window_id));
+                active.awaiting_observation = Some(AwaitingObservation::for_window(win));
             }
         }
         let act_ms = elapsed_ms(act_start);
@@ -5145,6 +5221,7 @@ fn is_tier2_fallback_eligible_error(err: &DesktopError) -> bool {
         | DesktopError::StaleRef { .. } => false,
         DesktopError::InvalidArgument { detail } => {
             if detail.contains("[keyboard.protected-receiver]")
+                || detail.contains("[pointer.protected-target]")
                 || detail.to_ascii_lowercase().contains("secure")
                 || detail.contains("Pointer outside bound window")
                 || detail.contains("paste:true")

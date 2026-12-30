@@ -955,3 +955,125 @@ async fn v3_permission_prompt_summary_show_app_polling_auto_resume_and_gentle_co
         .unwrap();
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn dismissing_ordinary_sheet_clears_awaiting_observation_for_host_window() {
+    let m = build_mock_backend();
+    m.set_windows(windows(true, None));
+    m.set_ui_tree(
+        CHILD,
+        UiNode::new("AXSheet")
+            .with_title("Find Options")
+            .with_bounds(Rect::new(200.0, 500.0, 200.0, 160.0))
+            .with_children(vec![
+                UiNode::new("AXButton")
+                    .with_title("OK")
+                    .with_actions(["AXPress"])
+                    .with_bounds(Rect::new(260.0, 610.0, 80.0, 30.0)),
+            ]),
+    );
+    let (_dir, d, _rx) = rig(&m);
+
+    // 1. Inspect the host window while an ordinary non-permission sheet (CHILD) is attached.
+    let sheet_obs = inspect(&d).await;
+    assert_eq!(sheet_obs["windowId"], CHILD);
+    assert_eq!(sheet_obs["surface"]["rootId"], WIN_SAFARI);
+
+    // 2. Pressing OK on the sheet dismisses CHILD, leaving only host WIN_SAFARI.
+    let dismiss_mock = m.clone();
+    m.set_action_hook(Some(Arc::new(move |action| {
+        if matches!(action, cypher_desktop_control::DesktopAction::AxPress { .. }) {
+            dismiss_mock.set_windows(windows(false, None));
+        }
+    })));
+    let dismissed = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "expectedGeneration": sheet_obs["generation"],
+                "action": {"type": "ax_press", "refId": "e1"}
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!dismissed.is_error, "{}", dismissed.text);
+    let body: Value = serde_json::from_str(&dismissed.text).unwrap();
+    assert_eq!(body["status"], "surface_changed");
+    assert_eq!(body["dispatch"], "dispatched_unverified");
+    assert_eq!(body["window"]["windowId"], WIN_SAFARI);
+
+    // 3. The fresh observation of host WIN_SAFARI must satisfy the pending observation barrier
+    //    set for the dismissed sheet CHILD — the very next desktop_act must NOT hit [effect.unobserved].
+    m.set_action_hook(None);
+    let next = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({"action":{"type":"click","x":120,"y":120},"screenshotAfter":false}),
+            None,
+        )
+        .await;
+    assert!(
+        next.is_ok(),
+        "acting on host window after sheet dismissal must not deadlock on [effect.unobserved]: {next:?}"
+    );
+    assert_eq!(m.recorded_actions().len(), 2);
+
+    // 4. Closing a standalone window (where window_id == root_id) and listing windows also
+    //    clears awaiting_observation once neither the window nor its root exists anymore.
+    let close_mock = m.clone();
+    m.set_action_hook(Some(Arc::new(move |action| {
+        if matches!(action, cypher_desktop_control::DesktopAction::AxPress { .. }) {
+            let remaining: Vec<_> = windows(false, None)
+                .into_iter()
+                .filter(|w| w.window_id != WIN_SAFARI)
+                .collect();
+            close_mock.set_windows(remaining);
+        }
+    })));
+    let host_obs = inspect(&d).await;
+    assert_eq!(host_obs["windowId"], WIN_SAFARI);
+    let _ = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({
+                "expectedGeneration": host_obs["generation"],
+                "action": {"type": "ax_press", "refId": "e1"},
+                "screenshotAfter": false
+            }),
+            None,
+        )
+        .await;
+    m.set_action_hook(None);
+    let list_reply = d
+        .execute_tool(CHAT, "desktop_windows", json!({"action":"list"}), None)
+        .await
+        .unwrap();
+    assert!(!list_reply.is_error, "{}", list_reply.text);
+    // Now inspect & act on surviving WIN_NOTES without deadlocking on closed WIN_SAFARI.
+    let notes_obs = d
+        .execute_tool(
+            CHAT,
+            "desktop_inspect_ui",
+            json!({"windowId": WIN_NOTES}),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!notes_obs.is_error, "{}", notes_obs.text);
+    let notes_act = d
+        .execute_tool(
+            CHAT,
+            "desktop_act",
+            json!({"action":{"type":"click","x":760,"y":460},"screenshotAfter":false}),
+            None,
+        )
+        .await;
+    assert!(
+        notes_act.is_ok(),
+        "acting on another window after standalone window closed and windows were listed must succeed: {notes_act:?}"
+    );
+}

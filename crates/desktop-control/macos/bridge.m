@@ -1432,6 +1432,70 @@ static AXUIElementRef copy_ax_window_for_cg_window_unscoped(pid_t pid, CGWindowI
     return found;
 }
 
+// If `attachedWid` belongs to an attached AXSheet/AXDialog/AXAlert that is not listed at
+// top-level kAXWindowsAttribute (e.g. Apple Maps Notifications sheet), locate and return
+// its owning host AXWindow so `present_window_for_user` raises the exact window + sheet.
+static AXUIElementRef copy_ax_host_window_for_attached_cg_window(pid_t pid, CGWindowID attachedWid) {
+    if (pid <= 0 || pid == getpid() || !attachedWid || !AXIsProcessTrusted()) {
+        return NULL;
+    }
+    const CypherSpiTable *spi = cypher_spi();
+    if (!spi->AXUIElementGetWindow) {
+        return NULL;
+    }
+    AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+    if (!appElem) {
+        return NULL;
+    }
+    AXUIElementSetMessagingTimeout(appElem, 0.25f);
+    AXUIElementRef hostFound = NULL;
+    CFTypeRef winArrayRef = NULL;
+    if (AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winArrayRef) == kAXErrorSuccess &&
+        winArrayRef && CFGetTypeID(winArrayRef) == CFArrayGetTypeID()) {
+        NSArray *wins = (__bridge_transfer NSArray *)winArrayRef;
+        for (id obj in wins) {
+            AXUIElementRef winAx = as_ax(obj);
+            if (!direct_ax_owner(winAx, pid)) continue;
+            AXUIElementSetMessagingTimeout(winAx, 0.1f);
+            // 1. Check AppKit AXSheets attribute.
+            id sheetsObj = surface_attr(winAx, CFSTR("AXSheets"));
+            if ([sheetsObj isKindOfClass:NSArray.class]) {
+                for (id sheet in (NSArray *)sheetsObj) {
+                    AXUIElementRef sax = as_ax(sheet);
+                    CGWindowID swid = 0;
+                    if (direct_ax_owner(sax, pid) &&
+                        spi->AXUIElementGetWindow(sax, &swid) == kAXErrorSuccess &&
+                        swid == attachedWid) {
+                        hostFound = (AXUIElementRef)CFRetain(winAx);
+                        break;
+                    }
+                }
+            }
+            if (hostFound) break;
+            // 2. Check direct AXChildren for attached-layer roles (AXSheet/AXDialog/AXAlert).
+            id childrenObj = surface_attr(winAx, kAXChildrenAttribute);
+            if ([childrenObj isKindOfClass:NSArray.class]) {
+                NSArray *children = (NSArray *)childrenObj;
+                NSUInteger limit = MIN(children.count, (NSUInteger)64);
+                for (NSUInteger i = 0; i < limit; i++) {
+                    AXUIElementRef cax = as_ax(children[i]);
+                    if (!direct_ax_owner(cax, pid)) continue;
+                    CGWindowID cwid = 0;
+                    if (spi->AXUIElementGetWindow(cax, &cwid) == kAXErrorSuccess && cwid == attachedWid) {
+                        hostFound = (AXUIElementRef)CFRetain(winAx);
+                        break;
+                    }
+                }
+            }
+            if (hostFound) break;
+        }
+    } else if (winArrayRef) {
+        CFRelease(winArrayRef);
+    }
+    CFRelease(appElem);
+    return hostFound;
+}
+
 static void restore_activate_app_safely(NSRunningApplication *app) {
     if (!app || app.isTerminated) {
         return;
@@ -1554,6 +1618,9 @@ CypherDcStatus cypher_dc_present_window_for_user(
             AXUIElementRef targetWin = NULL;
             if (window_id != 0) {
                 targetWin = copy_ax_window_for_cg_window_unscoped(targetPid, (CGWindowID)window_id);
+                if (!targetWin) {
+                    targetWin = copy_ax_host_window_for_attached_cg_window(targetPid, (CGWindowID)window_id);
+                }
             }
             if (!targetWin) {
                 AXUIElementRef appElem = AXUIElementCreateApplication(targetPid);
@@ -6916,6 +6983,30 @@ void cypher_dc_overlay_hide(void) {
         } else {
             dispatch_async(dispatch_get_main_queue(), hideBlock);
         }
+    }
+}
+
+// Lightweight O(1) read-only capability probe (replaces 400-node scan_receivers).
+// Kept outside CYPHER_DC_NO_SYSTEM_INPUT because it never activates apps or posts input.
+// Returns:  0 = background PID delivery is suitable,
+//           1 = needs foreground/system input (Chromium/Electron or embedded/WebArea),
+//          -1 = refused for a real safety violation (blocked app, self-PID, AXSecureTextField,
+//               point outside window, or active permission/auth decision surface).
+int32_t cypher_dc_system_plan(double x, double y, const char *const *deny, size_t count) {
+    @autoreleasepool {
+        pid_t pid = op.target.pid;
+        CGWindowID wid = op.target.window_id;
+        NSSet<NSString *> *blocked = build_blocked_set(deny, count);
+        BOOL isEmbedded = NO;
+        CypherDcStatus status = verify_target_point_safety(
+            pid, wid, CGPointMake(x, y), (uint32_t)getpid(), blocked, NULL, &isEmbedded, NULL);
+        if (status != CYPHER_DC_OK) {
+            return -1;
+        }
+        if (is_chromium_family_bundle(bundle_id_for_pid(pid)) || isEmbedded) {
+            return 1;
+        }
+        return 0;
     }
 }
 
