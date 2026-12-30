@@ -408,6 +408,21 @@ impl RpcClient {
         .await
     }
 
+    /// Trigger the native macOS TCC permission prompt for Computer Use without
+    /// directly launching System Settings.
+    pub async fn request_computer_use_permission(
+        &self,
+        pane: cypher_proto::ComputerUseSystemSettingsPane,
+    ) -> Result<(), RpcError> {
+        let _ = self
+            .call(
+                crate::methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+                serde_json::json!({ "pane": pane, "promptOnly": true }),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Open a macOS System Settings privacy pane for Computer Use permissions.
     pub async fn open_computer_use_system_settings(
         &self,

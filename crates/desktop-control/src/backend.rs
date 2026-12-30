@@ -63,6 +63,10 @@ pub trait DesktopBackend: Send + Sync {
     /// Query macOS Accessibility and Screen Recording TCC permissions without prompting.
     fn tcc_status(&self) -> DesktopResult<TccStatus>;
 
+    /// Trigger the native macOS TCC authorization prompt for `pane` without directly
+    /// launching System Settings.
+    fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()>;
+
     /// Open a macOS System Settings privacy pane.
     fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()>;
 

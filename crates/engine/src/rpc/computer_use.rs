@@ -29,6 +29,8 @@ struct DesktopToolParams {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct OpenSystemSettingsParams {
     pane: ComputerUseSystemSettingsPane,
+    #[serde(default, alias = "prompt_only")]
+    prompt_only: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -104,9 +106,15 @@ pub(super) fn open_computer_use_system_settings(
 ) -> Result<RpcReply, RpcError> {
     let body = strip_target(params);
     let p: OpenSystemSettingsParams = parse_params(body)?;
-    rpc.desktop()?
-        .open_system_settings(p.pane)
-        .map_err(failed)?;
+    if p.prompt_only {
+        rpc.desktop()?
+            .request_tcc_permission(p.pane)
+            .map_err(failed)?;
+    } else {
+        rpc.desktop()?
+            .open_system_settings(p.pane)
+            .map_err(failed)?;
+    }
     RpcReply::ok()
 }
 

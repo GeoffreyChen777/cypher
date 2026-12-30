@@ -1690,7 +1690,9 @@ mod tests {
                 && desktop_tool.chat_content
         );
 
-        struct ComputerUseStub;
+        struct ComputerUseStub {
+            open_calls: std::sync::Mutex<Vec<(cypher_proto::ComputerUseSystemSettingsPane, Option<bool>)>>,
+        }
 
         #[async_trait]
         impl RpcService for ComputerUseStub {
@@ -1727,10 +1729,10 @@ mod tests {
                         let pane: cypher_proto::ComputerUseSystemSettingsPane =
                             serde_json::from_value(params.get("pane").cloned().unwrap_or_default())
                                 .map_err(|e| RpcError::BadParams(e.to_string()))?;
-                        assert_eq!(
-                            pane,
-                            cypher_proto::ComputerUseSystemSettingsPane::Accessibility
-                        );
+                        let prompt_only = params
+                            .get("promptOnly")
+                            .map(|v| v.as_bool().expect("promptOnly must be boolean"));
+                        self.open_calls.lock().unwrap().push((pane, prompt_only));
                         RpcReply::ok()
                     }
                     methods::STOP_DESKTOP_CONTROL => {
@@ -1755,7 +1757,10 @@ mod tests {
             }
         }
 
-        let client = memory_client(Arc::new(ComputerUseStub));
+        let stub = Arc::new(ComputerUseStub {
+            open_calls: std::sync::Mutex::new(Vec::new()),
+        });
+        let client = memory_client(stub.clone());
         let settings = client.get_computer_use_settings().await.unwrap();
         assert!(!settings.enabled);
         let updated = client
@@ -1776,11 +1781,30 @@ mod tests {
         let status = client.get_computer_use_status().await.unwrap();
         assert!(status.ready);
         client
+            .request_computer_use_permission(
+                cypher_proto::ComputerUseSystemSettingsPane::ScreenRecording,
+            )
+            .await
+            .unwrap();
+        client
             .open_computer_use_system_settings(
                 cypher_proto::ComputerUseSystemSettingsPane::Accessibility,
             )
             .await
             .unwrap();
+        assert_eq!(
+            *stub.open_calls.lock().unwrap(),
+            vec![
+                (
+                    cypher_proto::ComputerUseSystemSettingsPane::ScreenRecording,
+                    Some(true),
+                ),
+                (
+                    cypher_proto::ComputerUseSystemSettingsPane::Accessibility,
+                    None,
+                ),
+            ]
+        );
         let stopped = client.stop_desktop_control(Some("chat-1")).await.unwrap();
         assert!(stopped.stopped);
         assert_eq!(stopped.released_chat_id.as_deref(), Some("chat-1"));

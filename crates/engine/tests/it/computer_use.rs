@@ -1157,6 +1157,12 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
     assert!(err.to_string().to_lowercase().contains("headless"), "{err}");
 
     let err = client
+        .request_computer_use_permission(ComputerUseSystemSettingsPane::Accessibility)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("local desktop"), "{err}");
+
+    let err = client
         .open_computer_use_system_settings(ComputerUseSystemSettingsPane::Accessibility)
         .await
         .unwrap_err();
@@ -1190,6 +1196,11 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
         .await
         .unwrap_err();
     assert!(err.to_string().contains("macOS 14"), "{err}");
+    let err = client
+        .request_computer_use_permission(ComputerUseSystemSettingsPane::ScreenRecording)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("macOS 14"), "{err}");
 
     // Enable macOS 14+ TCC, then test disabled-in-settings refusal.
     mock.set_tcc_status(TccStatus {
@@ -1217,7 +1228,28 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
         .unwrap_err();
     assert!(err.to_string().contains("disabled"), "{err}");
 
-    // OpenComputerUseSystemSettings works on local macOS 14+ host even while disabled so user can grant TCC.
+    // OpenComputerUseSystemSettings (both promptOnly: true and explicit System Settings)
+    // works on local macOS 14+ host even while disabled so user can pre-grant TCC.
+    client
+        .request_computer_use_permission(ComputerUseSystemSettingsPane::ScreenRecording)
+        .await
+        .unwrap();
+    client
+        .request_computer_use_permission(ComputerUseSystemSettingsPane::Accessibility)
+        .await
+        .unwrap();
+    assert_eq!(
+        mock.requested_permissions(),
+        vec![
+            SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
+        ]
+    );
+    assert!(
+        mock.opened_settings_panes().is_empty(),
+        "promptOnly: true must invoke request_tcc_permission without opening System Settings"
+    );
+
     client
         .open_computer_use_system_settings(ComputerUseSystemSettingsPane::ScreenRecording)
         .await
@@ -1226,8 +1258,24 @@ async fn headless_unsupported_and_disabled_refusals_plus_settings_and_status_rpc
         .open_computer_use_system_settings(ComputerUseSystemSettingsPane::Accessibility)
         .await
         .unwrap();
+    // Explicit promptOnly: false also dispatches to open_system_settings.
+    client
+        .call(
+            methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+            json!({ "pane": "accessibility", "promptOnly": false }),
+        )
+        .await
+        .unwrap();
     assert_eq!(
         mock.opened_settings_panes(),
+        vec![
+            SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
+            SystemSettingsPane::Accessibility,
+        ]
+    );
+    assert_eq!(
+        mock.requested_permissions(),
         vec![
             SystemSettingsPane::ScreenRecording,
             SystemSettingsPane::Accessibility,
@@ -1531,6 +1579,9 @@ async fn pid_self_block_and_sensitive_app_blocklist_enforced_with_defense_in_dep
     impl DesktopBackend for LeakyListBackend {
         fn tcc_status(&self) -> DesktopResult<TccStatus> {
             self.inner.tcc_status()
+        }
+        fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+            self.inner.request_tcc_permission(pane)
         }
         fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
             self.inner.open_system_settings(pane)
@@ -10243,6 +10294,9 @@ async fn desktop_act_post_action_ax_graceful_fallback_and_identity_policy_reject
         fn tcc_status(&self) -> DesktopResult<TccStatus> {
             self.inner.tcc_status()
         }
+        fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+            self.inner.request_tcc_permission(pane)
+        }
         fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
             self.inner.open_system_settings(pane)
         }
@@ -10711,6 +10765,9 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
     impl DesktopBackend for SlowAxBackend {
         fn tcc_status(&self) -> DesktopResult<TccStatus> {
             self.inner.tcc_status()
+        }
+        fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+            self.inner.request_tcc_permission(pane)
         }
         fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
             self.inner.open_system_settings(pane)

@@ -799,6 +799,42 @@ impl ComputerUsePage {
         self.save_settings(next, false, cx);
     }
 
+    fn request_tcc_permission(
+        &mut self,
+        pane: ComputerUseSystemSettingsPane,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.target.read(cx).is_local() {
+            return;
+        }
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            return;
+        };
+        self.error = None;
+        let expected_gen = self.generation;
+        cx.spawn(async move |this, cx| {
+            let result = engine
+                .client()
+                .request_computer_use_permission(pane)
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                if page.generation != expected_gen || !page.target.read(cx).is_local() {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        page.load(cx);
+                    }
+                    Err(err) => {
+                        page.error = Some(format!("Couldn't request permission: {err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     fn open_system_settings(
         &mut self,
         pane: ComputerUseSystemSettingsPane,
@@ -1554,10 +1590,12 @@ impl ComputerUsePage {
                               detail: &'static str,
                               state: ComputerUsePermissionState,
                               status_id: &'static str,
-                              button_id: &'static str,
+                              request_button_id: &'static str,
+                              open_button_id: &'static str,
                               pane: ComputerUseSystemSettingsPane,
                               cx: &mut Context<Self>| {
             let can_open = state != ComputerUsePermissionState::Unsupported;
+            let needs_request = state == ComputerUsePermissionState::Denied;
             widgets::card_row(theme, first)
                 .child(widgets::row_tile(theme, icon_path))
                 .child(
@@ -1580,12 +1618,32 @@ impl ComputerUsePage {
                 ))
                 .when(can_open, |row| {
                     row.child(
-                        Self::ghost_button(theme, button_id, "Open Settings", true)
-                            .debug_selector(move || button_id.to_owned())
-                            .text_color(theme.text)
-                            .on_click(cx.listener(move |page, _, _, cx| {
-                                page.open_system_settings(pane, cx);
-                            })),
+                        div()
+                            .flex_none()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(needs_request, |actions| {
+                                actions.child(
+                                    Self::ghost_button(theme, request_button_id, "Request", true)
+                                        .debug_selector(move || request_button_id.to_owned())
+                                        .text_color(theme.text)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .bg(ink(0.05))
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            page.request_tcc_permission(pane, cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Self::ghost_button(theme, open_button_id, "Open Settings", true)
+                                    .debug_selector(move || open_button_id.to_owned())
+                                    .text_color(theme.text_muted)
+                                    .on_click(cx.listener(move |page, _, _, cx| {
+                                        page.open_system_settings(pane, cx);
+                                    })),
+                            ),
                     )
                 })
         };
@@ -1604,6 +1662,7 @@ impl ComputerUsePage {
                         "Needed for window titles and local redacted screenshots.",
                         status.screen_recording,
                         "computer-use-tcc-screen-recording",
+                        "computer-use-request-screen-recording",
                         "computer-use-open-screen-recording",
                         ComputerUseSystemSettingsPane::ScreenRecording,
                         cx,
@@ -1615,6 +1674,7 @@ impl ComputerUsePage {
                         "Needed for UI tree inspection, input actions, and the physical Esc kill switch.",
                         status.accessibility,
                         "computer-use-tcc-accessibility",
+                        "computer-use-request-accessibility",
                         "computer-use-open-accessibility",
                         ComputerUseSystemSettingsPane::Accessibility,
                         cx,
@@ -1764,9 +1824,10 @@ impl ComputerUsePage {
 
 impl Render for ComputerUsePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Returning from macOS System Settings refreshes TCC indicators without
-        // requiring an extra click. Only fire on an inactive -> active edge so
-        // the first frame after `new()` does not duplicate the initial load.
+        // Returning from a macOS authorization prompt or System Settings
+        // refreshes TCC indicators without requiring an extra click. Only fire
+        // on an inactive -> active edge so the first frame after `new()` does
+        // not duplicate the initial load.
         let active = window.is_window_active();
         if active && self.was_window_active == Some(false) && self.target.read(cx).is_local() {
             self.load(cx);
@@ -1902,6 +1963,7 @@ mod tests {
         accessibility: ComputerUsePermissionState,
         active_lock: Option<ComputerUseLockHolder>,
         reason: Option<String>,
+        requested_panes: Vec<ComputerUseSystemSettingsPane>,
         opened_panes: Vec<ComputerUseSystemSettingsPane>,
         stop_calls: usize,
         rpc_calls: Vec<String>,
@@ -1917,6 +1979,7 @@ mod tests {
                 accessibility: ComputerUsePermissionState::Denied,
                 active_lock: None,
                 reason: None,
+                requested_panes: Vec::new(),
                 opened_panes: Vec::new(),
                 stop_calls: 0,
                 rpc_calls: Vec::new(),
@@ -1989,7 +2052,15 @@ mod tests {
                             .unwrap_or(serde_json::Value::Null),
                     )
                     .map_err(|err| RpcError::Failed(err.to_string()))?;
-                    inner.opened_panes.push(pane);
+                    let prompt_only = params
+                        .get("promptOnly")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    if prompt_only {
+                        inner.requested_panes.push(pane);
+                    } else {
+                        inner.opened_panes.push(pane);
+                    }
                     RpcReply::value(&serde_json::json!({ "ok": true }))
                 }
                 methods::STOP_DESKTOP_CONTROL => {
@@ -2261,7 +2332,33 @@ mod tests {
         });
         assert!(stub.inner.lock().unwrap().settings.enabled);
 
-        // 2. Click both one-click System Settings buttons.
+        // 2a. When Not granted, both primary Request (promptOnly: true) and
+        // subtle Open Settings (promptOnly: false) are shown. Clicking Request
+        // triggers prompt-only authorization without launching System Settings.
+        let req_sr = visual
+            .debug_bounds("computer-use-request-screen-recording")
+            .expect("Screen Recording Request button");
+        visual.simulate_click(req_sr.center(), Default::default());
+        let req_ax = visual
+            .debug_bounds("computer-use-request-accessibility")
+            .expect("Accessibility Request button");
+        visual.simulate_click(req_ax.center(), Default::default());
+        wait_until(&mut visual, |_| {
+            stub.inner.lock().unwrap().requested_panes.len() == 2
+        });
+        assert_eq!(
+            stub.inner.lock().unwrap().requested_panes,
+            vec![
+                ComputerUseSystemSettingsPane::ScreenRecording,
+                ComputerUseSystemSettingsPane::Accessibility,
+            ]
+        );
+        assert!(
+            stub.inner.lock().unwrap().opened_panes.is_empty(),
+            "Request buttons must not launch System Settings directly"
+        );
+
+        // 2b. Clicking the subtle Open Settings fallback sends promptOnly: false.
         let open_sr = visual
             .debug_bounds("computer-use-open-screen-recording")
             .expect("Screen Recording Open Settings button");
@@ -2280,8 +2377,10 @@ mod tests {
                 ComputerUseSystemSettingsPane::Accessibility,
             ]
         );
+        assert_eq!(stub.inner.lock().unwrap().requested_panes.len(), 2);
 
-        // 3. Grant TCC permissions externally and click Refresh.
+        // 3. Grant TCC permissions externally and click Refresh:
+        // Granted rows hide Request and keep only the subtle Open Settings button.
         {
             let mut inner = stub.inner.lock().unwrap();
             inner.screen_recording = ComputerUsePermissionState::Granted;
@@ -2303,6 +2402,36 @@ mod tests {
                     )
             })
         });
+        assert!(
+            visual
+                .debug_bounds("computer-use-request-screen-recording")
+                .is_none(),
+            "Granted Screen Recording row must not show Request"
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-request-accessibility")
+                .is_none(),
+            "Granted Accessibility row must not show Request"
+        );
+        let open_sr_granted = visual
+            .debug_bounds("computer-use-open-screen-recording")
+            .expect("Granted Screen Recording keeps Open Settings");
+        assert!(
+            visual
+                .debug_bounds("computer-use-open-accessibility")
+                .is_some(),
+            "Granted Accessibility keeps Open Settings"
+        );
+        visual.simulate_click(open_sr_granted.center(), Default::default());
+        wait_until(&mut visual, |_| {
+            stub.inner.lock().unwrap().opened_panes.len() == 3
+        });
+        assert_eq!(
+            stub.inner.lock().unwrap().opened_panes[2],
+            ComputerUseSystemSettingsPane::ScreenRecording
+        );
+        assert_eq!(stub.inner.lock().unwrap().requested_panes.len(), 2);
 
         // 4. Invalid bundle ID shows inline error without hitting RPC.
         page.update(&mut visual, |p, cx| {
@@ -2486,6 +2615,26 @@ mod tests {
             stub.inner.lock().unwrap().rpc_calls.len(),
             calls_before_remote,
             "Computer Use settings must never issue RPCs when a remote device is selected"
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-request-screen-recording")
+                .is_none()
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-open-screen-recording")
+                .is_none()
+        );
+        page.update(&mut visual, |p, cx| {
+            p.request_tcc_permission(ComputerUseSystemSettingsPane::ScreenRecording, cx);
+            p.open_system_settings(ComputerUseSystemSettingsPane::Accessibility, cx);
+        });
+        visual.run_until_parked();
+        assert_eq!(
+            stub.inner.lock().unwrap().rpc_calls.len(),
+            calls_before_remote,
+            "Permission actions must never issue RPCs when a remote device is selected"
         );
 
         // Clicking "Switch to this device" returns to local target.

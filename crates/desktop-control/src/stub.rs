@@ -38,6 +38,10 @@ impl DesktopBackend for UnsupportedDesktopBackend {
         Err(unsupported())
     }
 
+    fn request_tcc_permission(&self, _pane: SystemSettingsPane) -> DesktopResult<()> {
+        Err(unsupported())
+    }
+
     fn open_system_settings(&self, _pane: SystemSettingsPane) -> DesktopResult<()> {
         Err(unsupported())
     }

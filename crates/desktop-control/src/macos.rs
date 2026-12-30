@@ -213,6 +213,7 @@ unsafe extern "C" {
         count_out: *mut u32,
         err_out: *mut *mut c_char,
     ) -> i32;
+    fn cypher_dc_request_tcc_permission(pane: i32, err_out: *mut *mut c_char) -> i32;
     fn cypher_dc_open_system_settings(pane: i32, err_out: *mut *mut c_char) -> i32;
 
     fn cypher_dc_list_windows(
@@ -582,6 +583,16 @@ impl DesktopBackend for NativeDesktopBackend {
             screen_recording,
             macos_supported,
         })
+    }
+
+    fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+        let pane_id = match pane {
+            SystemSettingsPane::Accessibility => 0,
+            SystemSettingsPane::ScreenRecording => 1,
+        };
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = unsafe { cypher_dc_request_tcc_permission(pane_id, &mut err_ptr) };
+        map_status(status, err_ptr, None)
     }
 
     fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {

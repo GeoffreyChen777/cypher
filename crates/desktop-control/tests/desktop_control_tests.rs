@@ -1022,8 +1022,25 @@ fn mock_end_to_end_flow_tcc_hud_settings_screenshot_ax_and_input() {
         .with_windows(vec![safari])
         .with_ui_tree(42, tree);
 
-    // TCC check + System Settings deep links.
+    // TCC check + prompt-only request vs System Settings deep links.
     assert!(backend.tcc_status().unwrap().all_granted());
+    backend
+        .request_tcc_permission(SystemSettingsPane::ScreenRecording)
+        .unwrap();
+    backend
+        .request_tcc_permission(SystemSettingsPane::Accessibility)
+        .unwrap();
+    assert_eq!(
+        backend.requested_permissions(),
+        vec![
+            SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
+        ]
+    );
+    assert!(
+        backend.opened_settings_panes().is_empty(),
+        "request_tcc_permission must not record an opened System Settings pane"
+    );
     backend
         .open_system_settings(SystemSettingsPane::Accessibility)
         .unwrap();
@@ -1035,6 +1052,13 @@ fn mock_end_to_end_flow_tcc_hud_settings_screenshot_ax_and_input() {
         vec![
             SystemSettingsPane::Accessibility,
             SystemSettingsPane::ScreenRecording
+        ]
+    );
+    assert_eq!(
+        backend.requested_permissions(),
+        vec![
+            SystemSettingsPane::ScreenRecording,
+            SystemSettingsPane::Accessibility,
         ]
     );
     assert!(
@@ -1147,6 +1171,10 @@ fn unsupported_stub_returns_unsupported_for_all_operations() {
 
     assert!(matches!(
         stub.tcc_status(),
+        Err(DesktopError::Unsupported { .. })
+    ));
+    assert!(matches!(
+        stub.request_tcc_permission(SystemSettingsPane::Accessibility),
         Err(DesktopError::Unsupported { .. })
     ));
     assert!(matches!(

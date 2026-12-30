@@ -261,6 +261,9 @@ impl DesktopBackend for Restricted {
     ) -> DesktopResult<ActionOutcome> {
         Err(denied())
     }
+    fn request_tcc_permission(&self, _: SystemSettingsPane) -> DesktopResult<()> {
+        Err(denied())
+    }
     fn open_system_settings(&self, _: SystemSettingsPane) -> DesktopResult<()> {
         Err(denied())
     }

@@ -750,31 +750,32 @@ CypherDcStatus cypher_dc_count_modifying_keyboard_taps(uint32_t *count_out, char
     return CYPHER_DC_OK;
 }
 
-CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
+CypherDcStatus cypher_dc_request_tcc_permission(int32_t pane, char **err_out) {
     @autoreleasepool {
-        NSString *urlString = nil;
         if (pane == CYPHER_DC_PANE_ACCESSIBILITY) {
             if (!AXIsProcessTrusted()) {
                 NSDictionary *opts = @{ (__bridge id)kAXTrustedCheckOptionPrompt: @YES };
                 (void)AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
             }
-            urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+            return CYPHER_DC_OK;
         } else if (pane == CYPHER_DC_PANE_SCREEN_RECORDING) {
             if (!CGPreflightScreenCaptureAccess()) {
                 (void)CGRequestScreenCaptureAccess();
-                if (@available(macOS 14.0, *)) {
-                    if ([SCShareableContent class] != nil) {
-                        [SCShareableContent
-                            getShareableContentExcludingDesktopWindows:YES
-                                                   onScreenWindowsOnly:YES
-                                                     completionHandler:^(SCShareableContent *content,
-                                                                         NSError *error) {
-                                                         (void)content;
-                                                         (void)error;
-                                                     }];
-                    }
-                }
             }
+            return CYPHER_DC_OK;
+        } else {
+            set_error(err_out, @"unknown TCC permission pane");
+            return CYPHER_DC_ERR_INVALID_ARGUMENT;
+        }
+    }
+}
+
+CypherDcStatus cypher_dc_open_system_settings(int32_t pane, char **err_out) {
+    @autoreleasepool {
+        NSString *urlString = nil;
+        if (pane == CYPHER_DC_PANE_ACCESSIBILITY) {
+            urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        } else if (pane == CYPHER_DC_PANE_SCREEN_RECORDING) {
             urlString = @"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
         } else {
             set_error(err_out, @"unknown System Settings pane");

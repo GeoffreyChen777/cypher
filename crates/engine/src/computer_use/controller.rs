@@ -990,6 +990,36 @@ impl DesktopController {
         self.ensure_eligible().is_ok()
     }
 
+    /// Trigger the native macOS TCC authorization prompt for `pane` on the local desktop host
+    /// without directly launching System Settings.
+    pub fn request_tcc_permission(
+        &self,
+        pane: ComputerUseSystemSettingsPane,
+    ) -> Result<(), EngineError> {
+        let host = lock(&self.inner.host).clone();
+        if !host.local_desktop_mode {
+            return Err(EngineError::Other(
+                "Computer Use permissions can only be requested on a local desktop host.".into(),
+            ));
+        }
+        let tcc = host
+            .backend
+            .tcc_status()
+            .map_err(|err| EngineError::Other(err.to_string()))?;
+        if !tcc.macos_supported {
+            return Err(EngineError::Other(
+                "Computer Use requires macOS 14.0 (Sonoma) or newer.".into(),
+            ));
+        }
+        let native_pane = match pane {
+            ComputerUseSystemSettingsPane::Accessibility => SystemSettingsPane::Accessibility,
+            ComputerUseSystemSettingsPane::ScreenRecording => SystemSettingsPane::ScreenRecording,
+        };
+        host.backend
+            .request_tcc_permission(native_pane)
+            .map_err(|err| EngineError::Other(err.to_string()))
+    }
+
     /// Open a macOS System Settings privacy pane on the local desktop host.
     pub fn open_system_settings(
         &self,

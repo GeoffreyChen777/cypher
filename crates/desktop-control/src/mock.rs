@@ -134,6 +134,7 @@ struct MockState {
     ref_table: UiRefTable,
     next_generation: u64,
     screenshot_bytes: Option<Vec<u8>>,
+    requested_permissions: Vec<SystemSettingsPane>,
     opened_settings: Vec<SystemSettingsPane>,
     recorded_actions: Vec<DesktopAction>,
     recorded_screenshots: Vec<ScreenshotRequest>,
@@ -181,6 +182,7 @@ impl Default for MockState {
             ref_table: UiRefTable::new(),
             next_generation: 1,
             screenshot_bytes: None,
+            requested_permissions: Vec::new(),
             opened_settings: Vec::new(),
             recorded_actions: Vec::new(),
             recorded_screenshots: Vec::new(),
@@ -496,6 +498,10 @@ impl MockDesktopBackend {
         self.lock().recorded_screenshots.clone()
     }
 
+    pub fn requested_permissions(&self) -> Vec<SystemSettingsPane> {
+        self.lock().requested_permissions.clone()
+    }
+
     pub fn opened_settings_panes(&self) -> Vec<SystemSettingsPane> {
         self.lock().opened_settings.clone()
     }
@@ -661,6 +667,11 @@ impl DesktopBackend for MockDesktopBackend {
 
     fn tcc_status(&self) -> DesktopResult<TccStatus> {
         Ok(self.lock().tcc_status)
+    }
+
+    fn request_tcc_permission(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
+        self.lock().requested_permissions.push(pane);
+        Ok(())
     }
 
     fn open_system_settings(&self, pane: SystemSettingsPane) -> DesktopResult<()> {
