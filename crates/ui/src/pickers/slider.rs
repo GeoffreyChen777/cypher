@@ -1,26 +1,45 @@
-//! Reusable draggable stepped Thinking slider and divider-free soft-inset tray
-//! primitives shared by the Chat Model Picker, the Computer Use session
-//! popover, and `Settings → Computer Use`.
+//! Reusable macOS 26 Liquid Glass draggable stepped Thinking slider, divider-free
+//! soft-inset tray, and Control Center–style Computer Use icon tile primitives
+//! shared by the Chat Model Picker, the Computer Use session popover, and
+//! `Settings → Computer Use`.
 
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, rc::Rc, time::Instant};
 
 use cypher_proto::{Model, ReasoningLevel};
 use gpui::{
-    AnyElement, Bounds, Context, MouseButton, Pixels, SharedString, div, prelude::*, px, relative,
+    AnyElement, Bounds, Context, MouseButton, Pixels, SharedString, Window, div, prelude::*, px,
+    relative,
 };
 
 use super::pure::{COMPUTER_USE_REASONING_LEVELS, reasoning_label};
-use crate::kit::theme::{Theme, ink};
+use crate::kit::{
+    icons, motion,
+    theme::{Theme, ink},
+};
 
 type Measured = Rc<Cell<Option<Bounds<Pixels>>>>;
 
-/// Per-slider interactive drag state owned by the enclosing view (`Pickers` or
-/// `ComputerUsePage`).
+/// Drag payload tagging an active Thinking slider scrub by its `id_prefix`.
+struct ThinkingSliderDrag(&'static str);
+
+/// Zero-size drag ghost — the swollen Liquid Glass lens itself tracks the scrub.
+struct SliderDragGhost;
+
+impl gpui::Render for SliderDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// Per-slider interactive drag & Liquid Glass press-spring state owned by the
+/// enclosing view (`Pickers` or `ComputerUsePage`).
 #[derive(Clone, Default)]
 pub(crate) struct ThinkingSliderState {
     bounds: Measured,
     dragging: bool,
     drag_preview: Option<ReasoningLevel>,
+    pressed: bool,
+    press_anim: Option<(f32, Instant)>,
 }
 
 impl ThinkingSliderState {
@@ -29,12 +48,57 @@ impl ThinkingSliderState {
             bounds: Rc::new(Cell::new(None)),
             dragging: false,
             drag_preview: None,
+            pressed: false,
+            press_anim: None,
         }
     }
 
     pub(crate) fn reset(&mut self) {
         self.dragging = false;
         self.drag_preview = None;
+        self.pressed = false;
+        self.press_anim = None;
+    }
+
+    /// Evaluate the thumb's press spring (`0.0` resting capsule → `1.0` held
+    /// Liquid Glass lens, with slight overshoot) and whether it has settled.
+    pub(crate) fn press_progress(&self, reduced_motion: bool) -> (f32, bool) {
+        self.press_progress_at(Instant::now(), reduced_motion)
+    }
+
+    pub(crate) fn press_progress_at(&self, now: Instant, reduced_motion: bool) -> (f32, bool) {
+        let target = if self.pressed { 1.0 } else { 0.0 };
+        let Some((from, at)) = self.press_anim else {
+            return (target, true);
+        };
+        if reduced_motion {
+            return (target, true);
+        }
+        let elapsed = now.saturating_duration_since(at).as_secs_f32();
+        motion::spring(from, target, elapsed)
+    }
+
+    pub(crate) fn set_pressed(&mut self, pressed: bool, reduced_motion: bool) -> bool {
+        self.set_pressed_at(pressed, Instant::now(), reduced_motion)
+    }
+
+    pub(crate) fn set_pressed_at(
+        &mut self,
+        pressed: bool,
+        now: Instant,
+        reduced_motion: bool,
+    ) -> bool {
+        if self.pressed == pressed {
+            return false;
+        }
+        let (from, _) = self.press_progress_at(now, reduced_motion);
+        self.pressed = pressed;
+        self.press_anim = if reduced_motion {
+            None
+        } else {
+            Some((from, now))
+        };
+        true
     }
 
     fn level_at(&self, x: Pixels, levels: &[ReasoningLevel]) -> Option<ReasoningLevel> {
@@ -128,7 +192,7 @@ pub(crate) fn soft_inset_tray() -> gpui::Div {
     div()
         .flex_none()
         .mx(px(8.0))
-        .mt(px(4.0))
+        .mt(px(6.0))
         .px(px(11.0))
         .py(px(10.0))
         .rounded(px(10.0))
@@ -139,7 +203,8 @@ pub(crate) fn soft_inset_tray() -> gpui::Div {
 }
 
 /// Borderless soft option pill (`25px` height, `rounded(7px)`, `ink(0.045)`
-/// idle / `ink(0.13)` active) used for both Chat model options and CU options.
+/// idle / `ink(0.13)` active) used for Chat model options (`Fast` / `1M` /
+/// `Agent` / `Plan`).
 pub(crate) fn soft_option_pill(theme: &Theme, active: bool, disabled: bool) -> gpui::Div {
     let mut pill = div()
         .flex_none()
@@ -181,51 +246,99 @@ pub(crate) fn soft_option_pill(theme: &Theme, active: bool, disabled: bool) -> g
     pill
 }
 
-/// Subtle red-tinted compact `Stop` pill shown in the CU session popover only
-/// while this session currently holds the active desktop lock.
-pub(crate) fn soft_danger_pill(theme: &Theme) -> gpui::Div {
+/// macOS Control Center–style vertical icon tile (`56px` height, `rounded(10px)`,
+/// borderless neutral ink) shared by the CU session popover (4-column grid)
+/// and `Settings → Computer Use` (3-column grid).
+pub(crate) fn cu_icon_tile(
+    theme: &Theme,
+    icon_path: &'static str,
+    label: &'static str,
+    active: bool,
+    disabled: bool,
+) -> gpui::Div {
+    let text_color = if disabled {
+        theme.text_faint
+    } else if active {
+        theme.text
+    } else {
+        theme.text_muted
+    };
+    let mut tile = div()
+        .flex_1()
+        .min_w_0()
+        .h(px(56.0))
+        .rounded(px(10.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(5.0))
+        .bg(if active && !disabled {
+            ink(0.13)
+        } else {
+            ink(0.036)
+        })
+        .text_color(text_color)
+        .child(icons::icon(icon_path).size(px(16.0)).flex_none())
+        .child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(13.0))
+                .font_weight(if active && !disabled {
+                    gpui::FontWeight::MEDIUM
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .child(SharedString::from(label)),
+        );
+    if disabled {
+        tile = tile.opacity(0.45).cursor_default();
+    } else {
+        let hover_bg = if active { ink(0.16) } else { ink(0.075) };
+        let hover_text = theme.text;
+        tile = tile
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg).text_color(hover_text));
+    }
+    tile
+}
+
+/// Full-width soft red stop bar shown above the CU icon tiles ONLY while the
+/// current session holds the active desktop lock.
+pub(crate) fn cu_stop_bar(theme: &Theme) -> gpui::Div {
     let hover_bg = theme.danger.opacity(0.22);
     div()
-        .flex_none()
-        .h(px(25.0))
-        .px(px(9.0))
-        .rounded(px(7.0))
+        .w_full()
+        .h(px(34.0))
+        .rounded(px(9.0))
+        .bg(theme.danger.opacity(0.14))
+        .text_color(theme.danger)
         .flex()
         .flex_row()
         .items_center()
         .justify_center()
-        .gap(px(5.0))
-        .text_size(px(11.5))
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .bg(theme.danger.opacity(0.14))
-        .text_color(theme.danger)
+        .gap(px(6.0))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
+        .child(icons::icon(icons::CLOSE_CIRCLE).size(px(15.0)).flex_none())
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child("Stop"),
+        )
 }
 
-/// Compact `25×25` borderless icon button for the right-aligned `⚙` settings
-/// action inside the CU soft inset tray.
-pub(crate) fn soft_icon_pill(theme: &Theme) -> gpui::Div {
-    let hover_text = theme.text;
-    div()
-        .flex_none()
-        .ml_auto()
-        .size(px(25.0))
-        .rounded(px(7.0))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(ink(0.045))
-        .text_color(theme.text_muted)
-        .cursor_pointer()
-        .hover(move |s| s.bg(ink(0.085)).text_color(hover_text))
-}
-
-/// Render a draggable stepped Thinking slider inside a soft inset tray.
+/// Render a macOS 26 Liquid Glass draggable stepped Thinking slider inside a
+/// soft inset tray (1:1 visual & spring-lens parity with the Session date
+/// filter slider in `shell/sidebar.rs`).
 ///
-/// Clicking anywhere on the track, clicking any tick label below, or dragging
-/// horizontally snaps cleanly across `levels` while keeping the enclosing
-/// popover open.
+/// At rest the thumb is a crisp capsule; pressed or dragged, it springs into a
+/// frosted glass lens (`1.45×` magnification, `2.5px` backdrop blur, specular
+/// rim & top sheen) that magnifies the rail, filled segment, and discrete stop
+/// dots beneath it. Clicking anywhere on the track, clicking any tick label
+/// below, or dragging across (or past) the track ends snaps cleanly across
+/// `levels` while keeping the enclosing popover open.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_thinking_slider<V: 'static>(
     id_prefix: &'static str,
@@ -236,11 +349,23 @@ pub(crate) fn render_thinking_slider<V: 'static>(
     theme: &Theme,
     get_state: fn(&mut V) -> &mut ThinkingSliderState,
     on_commit: fn(&mut V, ReasoningLevel, &mut Context<V>),
+    window: &mut Window,
     cx: &mut Context<V>,
 ) -> Option<AnyElement> {
     if levels.is_empty() {
         return None;
     }
+
+    // Geometry constants matching `shell/sidebar.rs::render_sidebar_time_slider`.
+    const TRACK_H: f32 = 24.0;
+    const RAIL: f32 = 5.0;
+    const DOT_DROP: f32 = 8.0;
+    const DOT: f32 = 2.0;
+    const REST: (f32, f32) = (22.0, 14.0);
+    const HELD: (f32, f32) = (36.0, 24.0);
+    const ZOOM: f32 = 1.45;
+    const BLUR: f32 = 2.5;
+    let mid = TRACK_H / 2.0;
 
     let displayed = if !disabled {
         state
@@ -257,8 +382,20 @@ pub(crate) fn render_thinking_slider<V: 'static>(
         .iter()
         .position(|&lvl| lvl == displayed)
         .unwrap_or(0);
-    let fraction = slider_fraction(active_ix, levels.len());
-    let compact_ticks = levels.len() >= 5;
+    let count = levels.len();
+    let fraction = slider_fraction(active_ix, count);
+    let compact_ticks = count >= 5;
+
+    let reduced = motion::reduced_motion(cx);
+    let (press, settled) = if disabled {
+        (0.0, true)
+    } else {
+        state.press_progress(reduced)
+    };
+    if !settled {
+        window.request_animation_frame();
+    }
+    let glass = press.clamp(0.0, 1.0);
 
     let value_selector = format!("{id_prefix}-value");
     let header = div()
@@ -294,25 +431,150 @@ pub(crate) fn render_thinking_slider<V: 'static>(
         );
 
     let measure = state.bounds.clone();
-    let count = levels.len();
-    let fill_color = if disabled {
-        ink(0.18)
+    let track_w = state.bounds.get().map_or(0.0, |b| f32::from(b.size.width));
+    let rail = theme.hairline(0.10);
+    let fill = if disabled {
+        theme.text_faint.opacity(0.45)
     } else {
-        theme.text.opacity(0.68)
+        theme.text_faint
     };
-    let thumb_color = if disabled {
-        theme.text_muted.opacity(0.5)
-    } else {
-        theme.text
-    };
+    let dot = theme.hairline(0.28);
+    let stop_at = |ix: usize| slider_fraction(ix, count);
 
-    let rail = div()
-        .flex_1()
-        .h_full()
-        .mx(px(7.0))
+    let dots = (0..count).map(|ix| {
+        div()
+            .absolute()
+            .top(px(mid + DOT_DROP - DOT / 2.0))
+            .left(relative(stop_at(ix)))
+            .ml(px(-DOT / 2.0))
+            .size(px(DOT))
+            .rounded_full()
+            .bg(dot)
+    });
+
+    // Thumb: resting capsule → Liquid Glass lens on a spring. Sizes ride the
+    // spring (with overshoot); colours and lens contents blend on `glass`.
+    let w = motion::lerp(REST.0, HELD.0, press);
+    let h = motion::lerp(REST.1, HELD.1, press);
+    let dark = theme.appearance.is_dark();
+    let capsule = if dark {
+        gpui::hsla(0.0, 0.0, 0.92, 1.0)
+    } else {
+        gpui::white()
+    };
+    let veil = theme
+        .surface_overlay
+        .opacity(if dark { 0.55 } else { 0.62 });
+    let body = motion::mix(capsule, veil, glass);
+    let shadow = |alpha: f32, y: f32, blur: f32| gpui::BoxShadow {
+        color: gpui::black().opacity(alpha),
+        offset: gpui::point(px(0.0), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.0),
+        inset: false,
+    };
+    let inner = |color: gpui::Hsla, x: f32, y: f32, blur: f32| gpui::BoxShadow {
+        color,
+        offset: gpui::point(px(x), px(y)),
+        blur_radius: px(blur),
+        spread_radius: px(0.0),
+        inset: true,
+    };
+    let shadows = vec![
+        // Rest: crisp contact shadow under the capsule.
+        shadow(0.22 * (1.0 - glass), 0.5, 1.5),
+        shadow(0.10 * (1.0 - glass), 1.0, 4.0),
+        // Held: floating lens drop shadow.
+        shadow(0.16 * glass, 3.0, 10.0),
+    ];
+
+    // Inside the lens: magnify the rail, filled segment, and dots covered by
+    // the capsule silhouette about the thumb's centre.
+    let zoom = motion::lerp(1.0, ZOOM, glass);
+    let centre = fraction * track_w;
+    let to_lens = |x: f32| (x - centre) * zoom + w / 2.0;
+    let band = |from: f32, to: f32, color: gpui::Hsla| {
+        div()
+            .absolute()
+            .left(px(to_lens(from)))
+            .w(px((to - from) * zoom))
+            .top(px(h / 2.0 - RAIL * zoom / 2.0))
+            .h(px(RAIL * zoom))
+            .rounded_full()
+            .bg(color)
+    };
+    let radius = h / 2.0;
+    let dot_y = DOT_DROP * zoom;
+    let inset_at_dot = radius - (radius * radius - dot_y * dot_y).max(0.0).sqrt();
+    let lens_dots = (0..count).filter_map(|ix| {
+        let x = to_lens(stop_at(ix) * track_w);
+        let size = DOT * zoom;
+        (x - size / 2.0 >= inset_at_dot && x + size / 2.0 <= w - inset_at_dot).then(|| {
+            div()
+                .absolute()
+                .left(px(x - size / 2.0))
+                .top(px(h / 2.0 + dot_y - size / 2.0))
+                .size(px(size))
+                .rounded_full()
+                .bg(dot)
+        })
+    });
+    let lens = div()
+        .absolute()
+        .inset_0()
+        .opacity(glass)
+        .child(band(0.0, track_w, rail))
+        .child(band(0.0, centre, fill))
+        .children(lens_dots);
+
+    // Over the backdrop blur: specular rim, inner refraction shadows, and top sheen.
+    let rim = div()
+        .absolute()
+        .inset_0()
+        .rounded_full()
+        .border_1()
+        .border_color(motion::mix(
+            theme.hairline(0.12),
+            gpui::white().opacity(if dark { 0.35 } else { 0.85 }),
+            glass,
+        ))
+        .shadow(vec![
+            inner(gpui::white().opacity(0.95 * glass), 0.0, 1.0, 1.5),
+            inner(gpui::black().opacity(0.10 * glass), 0.0, -1.0, 2.0),
+            inner(gpui::white().opacity(0.55 * glass), 0.0, 0.0, 4.0),
+        ])
+        .when(glass > 0.0, |el| {
+            el.child(div().absolute().inset_0().rounded_full().opacity(glass).bg(
+                gpui::linear_gradient(
+                    180.0,
+                    gpui::linear_color_stop(gpui::white().opacity(0.35), 0.0),
+                    gpui::linear_color_stop(gpui::white().opacity(0.0), 0.55),
+                ),
+            ))
+        });
+
+    let thumb = div()
+        .absolute()
+        .top(px(mid - h / 2.0))
+        .left(relative(fraction))
+        .ml(px(-w / 2.0))
+        .w(px(w))
+        .h(px(h))
+        .rounded_full()
+        .overflow_hidden()
+        .shadow(shadows)
+        .child(div().absolute().inset_0().rounded_full().bg(body))
+        .when(glass > 0.0, |el| el.child(lens))
+        .child(crate::kit::frost::frosted_always(
+            h / 2.0,
+            BLUR * glass,
+            rim,
+        ));
+
+    let rail_box = div()
         .relative()
-        .flex()
-        .items_center()
+        .w_full()
+        .h(px(TRACK_H))
         .child(
             gpui::canvas(
                 move |bounds, _, _| measure.set(Some(bounds)),
@@ -321,59 +583,28 @@ pub(crate) fn render_thinking_slider<V: 'static>(
             .absolute()
             .inset_0(),
         )
-        // Base track
         .child(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
-                .h(px(4.0))
+                .top(px(mid - RAIL / 2.0))
+                .h(px(RAIL))
                 .rounded_full()
-                .bg(ink(0.10)),
+                .bg(rail),
         )
-        // Active filled segment
         .child(
             div()
                 .absolute()
                 .left_0()
+                .top(px(mid - RAIL / 2.0))
                 .w(relative(fraction))
-                .h(px(4.0))
+                .h(px(RAIL))
                 .rounded_full()
-                .bg(fill_color),
+                .bg(fill),
         )
-        // Step tick dots
-        .children((0..count).map(|ix| {
-            let dot_frac = slider_fraction(ix, count);
-            let filled = ix <= active_ix;
-            div()
-                .absolute()
-                .left(relative(dot_frac))
-                .ml(px(-2.0))
-                .size(px(4.0))
-                .rounded_full()
-                .bg(if filled {
-                    if disabled {
-                        ink(0.24)
-                    } else {
-                        theme.text.opacity(0.85)
-                    }
-                } else {
-                    ink(0.20)
-                })
-        }))
-        // Draggable thumb
-        .child(
-            div()
-                .absolute()
-                .left(relative(fraction))
-                .ml(px(-7.0))
-                .size(px(14.0))
-                .rounded_full()
-                .bg(thumb_color)
-                .border_1()
-                .border_color(theme.surface_overlay.opacity(0.7))
-                .shadow_sm(),
-        );
+        .children(dots)
+        .child(thumb);
 
     let track_id = SharedString::from(format!("{id_prefix}-track"));
     let track_selector = format!("{id_prefix}-track");
@@ -381,17 +612,14 @@ pub(crate) fn render_thinking_slider<V: 'static>(
         .id(track_id)
         .debug_selector(move || track_selector.clone())
         .w_full()
-        .h(px(24.0))
-        .relative()
-        .flex()
-        .flex_row()
-        .items_center()
-        .child(rail);
+        .px(px(REST.0 / 2.0))
+        .child(rail_box);
 
     if disabled {
         track = track.cursor_default();
     } else {
         let levels_down = levels.to_vec();
+        let levels_drag = levels.to_vec();
         let levels_move = levels.to_vec();
         let levels_up = levels.to_vec();
         let levels_up_out = levels.to_vec();
@@ -401,8 +629,10 @@ pub(crate) fn render_thinking_slider<V: 'static>(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
                     window.prevent_default();
+                    let reduced = motion::reduced_motion(cx);
                     let st = get_state(this);
                     st.dragging = true;
+                    st.set_pressed(true, reduced);
                     if let Some(level) = st.level_at(event.position.x, &levels_down) {
                         st.drag_preview = Some(level);
                     }
@@ -410,13 +640,64 @@ pub(crate) fn render_thinking_slider<V: 'static>(
                     cx.notify();
                 }),
             )
+            .on_drag(ThinkingSliderDrag(id_prefix), |_, _, _, cx| {
+                cx.new(|_| SliderDragGhost)
+            })
+            .on_drag_move(cx.listener(
+                move |this, event: &gpui::DragMoveEvent<ThinkingSliderDrag>, window, cx| {
+                    if event.drag(cx).0 != id_prefix {
+                        return;
+                    }
+                    let reduced = motion::reduced_motion(cx);
+                    if event.event.pressed_button != Some(MouseButton::Left) {
+                        cx.stop_active_drag(window);
+                        let st = get_state(this);
+                        if st.dragging || st.pressed {
+                            st.dragging = false;
+                            st.set_pressed(false, reduced);
+                            let pending = st.drag_preview.take();
+                            if let Some(level) = pending {
+                                on_commit(this, level, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
+                    let st = get_state(this);
+                    st.dragging = true;
+                    let pressed_changed = st.set_pressed(true, reduced);
+                    let next = st.level_at(event.event.position.x, &levels_drag);
+                    if next.is_some() && next != st.drag_preview {
+                        st.drag_preview = next;
+                        cx.notify();
+                    } else if pressed_changed {
+                        cx.notify();
+                    }
+                },
+            ))
             .on_mouse_move(
                 cx.listener(move |this, event: &gpui::MouseMoveEvent, _, cx| {
+                    let reduced = motion::reduced_motion(cx);
                     let st = get_state(this);
                     if st.dragging && event.pressed_button == Some(MouseButton::Left) {
                         let next = st.level_at(event.position.x, &levels_move);
                         if next.is_some() && next != st.drag_preview {
                             st.drag_preview = next;
+                            cx.notify();
+                        }
+                    } else if (st.dragging || st.pressed)
+                        && event.pressed_button != Some(MouseButton::Left)
+                    {
+                        // A release the up listeners missed (e.g. swallowed by drag
+                        // machinery or released outside the window): release the lens
+                        // and commit any pending preview cleanly.
+                        st.dragging = false;
+                        st.set_pressed(false, reduced);
+                        let pending = st.drag_preview.take();
+                        if let Some(level) = pending {
+                            on_commit(this, level, cx);
+                        } else {
                             cx.notify();
                         }
                     }
@@ -425,14 +706,20 @@ pub(crate) fn render_thinking_slider<V: 'static>(
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    let reduced = motion::reduced_motion(cx);
                     let st = get_state(this);
-                    if !st.dragging {
+                    if !st.dragging && !st.pressed {
                         return;
                     }
+                    let was_dragging = st.dragging;
                     st.dragging = false;
-                    let picked = st
-                        .level_at(event.position.x, &levels_up)
-                        .or(st.drag_preview);
+                    st.set_pressed(false, reduced);
+                    let picked = if was_dragging {
+                        st.level_at(event.position.x, &levels_up)
+                            .or(st.drag_preview)
+                    } else {
+                        None
+                    };
                     st.drag_preview = None;
                     if let Some(level) = picked {
                         on_commit(this, level, cx);
@@ -444,14 +731,20 @@ pub(crate) fn render_thinking_slider<V: 'static>(
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(move |this, event: &gpui::MouseUpEvent, _, cx| {
+                    let reduced = motion::reduced_motion(cx);
                     let st = get_state(this);
-                    if !st.dragging {
+                    if !st.dragging && !st.pressed {
                         return;
                     }
+                    let was_dragging = st.dragging;
                     st.dragging = false;
-                    let picked = st
-                        .level_at(event.position.x, &levels_up_out)
-                        .or(st.drag_preview);
+                    st.set_pressed(false, reduced);
+                    let picked = if was_dragging {
+                        st.level_at(event.position.x, &levels_up_out)
+                            .or(st.drag_preview)
+                    } else {
+                        None
+                    };
                     st.drag_preview = None;
                     if let Some(level) = picked {
                         on_commit(this, level, cx);
@@ -533,6 +826,7 @@ pub(crate) fn render_thinking_slider<V: 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn slider_step_index_clamps_and_snaps_cleanly() {
@@ -568,7 +862,11 @@ mod tests {
             ]
         );
         let narrowed = Model {
-            reasoning_levels: vec![ReasoningLevel::Low, ReasoningLevel::Medium, ReasoningLevel::High],
+            reasoning_levels: vec![
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+            ],
             ..empty.clone()
         };
         assert_eq!(
@@ -587,5 +885,234 @@ mod tests {
                 ReasoningLevel::Medium,
             ]
         );
+    }
+
+    #[test]
+    fn thinking_slider_press_state_machine_and_spring_settling() {
+        let mut state = ThinkingSliderState::new();
+        let t0 = Instant::now();
+
+        // Resting state starts settled at 0.0.
+        assert!(!state.pressed);
+        assert_eq!(state.press_progress_at(t0, false), (0.0, true));
+
+        // Pressing transitions false -> true once; duplicate press is a no-op.
+        assert!(state.set_pressed_at(true, t0, false));
+        assert!(!state.set_pressed_at(true, t0 + Duration::from_millis(5), false));
+        assert!(state.pressed);
+        assert!(state.press_anim.is_some());
+
+        // Mid-flight spring moves past 0 and is not yet settled.
+        let (mid_val, mid_settled) =
+            state.press_progress_at(t0 + Duration::from_millis(24), false);
+        assert!(!mid_settled);
+        assert!(mid_val > 0.0, "spring should advance on press, got {mid_val}");
+
+        // After enough time the spring settles cleanly at 1.0.
+        let (held_val, held_settled) =
+            state.press_progress_at(t0 + Duration::from_secs(2), false);
+        assert!(held_settled);
+        assert!(
+            (held_val - 1.0).abs() <= 1e-3,
+            "held spring should settle at 1.0, got {held_val}"
+        );
+
+        // Releasing mid-flight captures the current spring value and settles back to 0.0.
+        let t_release = t0 + Duration::from_millis(40);
+        let (before_release, _) = state.press_progress_at(t_release, false);
+        assert!(state.set_pressed_at(false, t_release, false));
+        assert!(!state.pressed);
+        assert!(
+            (state.press_anim.unwrap().0 - before_release).abs() <= 1e-4,
+            "release spring must start from live mid-flight value"
+        );
+        let (rest_val, rest_settled) =
+            state.press_progress_at(t_release + Duration::from_secs(2), false);
+        assert!(rest_settled);
+        assert!(
+            rest_val.abs() <= 1e-3,
+            "release spring should settle at 0.0, got {rest_val}"
+        );
+
+        // Reduced motion snaps directly without scheduling an animation.
+        assert!(state.set_pressed_at(true, t0, true));
+        assert!(state.press_anim.is_none());
+        assert_eq!(state.press_progress_at(t0, true), (1.0, true));
+        assert!(state.set_pressed_at(false, t0, true));
+        assert_eq!(state.press_progress_at(t0, true), (0.0, true));
+
+        // Reset clears every interactive field.
+        state.dragging = true;
+        state.drag_preview = Some(ReasoningLevel::High);
+        state.set_pressed_at(true, t0, false);
+        state.reset();
+        assert!(!state.dragging);
+        assert_eq!(state.drag_preview, None);
+        assert!(!state.pressed);
+        assert!(state.press_anim.is_none());
+    }
+
+    struct SliderHarness {
+        levels: Vec<ReasoningLevel>,
+        selected: ReasoningLevel,
+        disabled: bool,
+        slider: ThinkingSliderState,
+        commits: Vec<ReasoningLevel>,
+    }
+
+    impl SliderHarness {
+        fn commit(&mut self, level: ReasoningLevel, cx: &mut Context<Self>) {
+            self.selected = level;
+            self.commits.push(level);
+            cx.notify();
+        }
+    }
+
+    impl gpui::Render for SliderHarness {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let theme = Theme::of(cx).clone();
+            let slider = render_thinking_slider(
+                "test-thinking",
+                &self.levels,
+                Some(self.selected),
+                self.disabled,
+                &self.slider,
+                &theme,
+                |this| &mut this.slider,
+                SliderHarness::commit,
+                window,
+                cx,
+            );
+            div()
+                .w(px(340.0))
+                .p(px(12.0))
+                .child(soft_inset_tray().children(slider))
+        }
+    }
+
+    fn redraw_slider(visual: &mut gpui::VisualTestContext) {
+        visual.run_until_parked();
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear();
+        });
+        visual.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn thinking_slider_click_drag_and_missed_release_fallback(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+        });
+        let window = cx.open_window(gpui::size(px(400.0), px(200.0)), |_, _| SliderHarness {
+            levels: vec![
+                ReasoningLevel::Minimal,
+                ReasoningLevel::Low,
+                ReasoningLevel::Medium,
+                ReasoningLevel::High,
+                ReasoningLevel::Max,
+            ],
+            selected: ReasoningLevel::Low,
+            disabled: false,
+            slider: ThinkingSliderState::new(),
+            commits: Vec::new(),
+        });
+        let view = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        redraw_slider(&mut visual);
+
+        let track = visual
+            .debug_bounds("test-thinking-track")
+            .expect("slider track");
+
+        // 1. Click center of track -> snaps to Medium and unpresses.
+        visual.simulate_click(track.center(), Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert_eq!(v.selected, ReasoningLevel::Medium);
+            assert!(!v.slider.pressed);
+            assert!(!v.slider.dragging);
+            assert_eq!(v.slider.drag_preview, None);
+        });
+
+        // 2. Press on left edge -> pressed=true & drag_preview=Minimal; drag to right edge & release -> commits Max and unpresses.
+        let left_pt = gpui::point(track.left() + px(8.0), track.center().y);
+        let right_pt = gpui::point(track.right() - px(4.0), track.center().y);
+        visual.simulate_mouse_down(left_pt, MouseButton::Left, Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert!(v.slider.pressed);
+            assert!(v.slider.dragging);
+            assert_eq!(v.slider.drag_preview, Some(ReasoningLevel::Minimal));
+        });
+        visual.simulate_mouse_move(right_pt, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_up(right_pt, MouseButton::Left, Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert_eq!(v.selected, ReasoningLevel::Max);
+            assert!(!v.slider.pressed);
+            assert!(!v.slider.dragging);
+            assert_eq!(v.slider.drag_preview, None);
+        });
+
+        // 3a. Missed MouseUp fallback during an active drag (e.g. button released
+        //     outside the window): `on_drag_move` with no button held cancels drag,
+        //     releases the lens, and commits the live drag preview.
+        let mid_pt = track.center();
+        let mid_nudge = gpui::point(mid_pt.x + px(1.0), mid_pt.y);
+        visual.simulate_mouse_down(left_pt, MouseButton::Left, Default::default());
+        redraw_slider(&mut visual);
+        visual.simulate_mouse_move(mid_pt, Some(MouseButton::Left), Default::default());
+        visual.simulate_mouse_move(mid_nudge, Some(MouseButton::Left), Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert!(v.slider.pressed);
+            assert_eq!(v.slider.drag_preview, Some(ReasoningLevel::Medium));
+        });
+        visual.simulate_mouse_move(mid_pt, None, Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert!(
+                !v.slider.pressed,
+                "active-drag fallback must release pressed lens when button is up"
+            );
+            assert!(!v.slider.dragging);
+            assert_eq!(v.selected, ReasoningLevel::Medium);
+        });
+
+        // 3b. Missed MouseUp fallback without crossing drag threshold:
+        //     `on_mouse_move` with no button held releases lens and commits preview.
+        visual.simulate_mouse_down(left_pt, MouseButton::Left, Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert!(v.slider.pressed);
+            assert_eq!(v.slider.drag_preview, Some(ReasoningLevel::Minimal));
+        });
+        visual.simulate_mouse_move(left_pt, None, Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert!(
+                !v.slider.pressed,
+                "fallback mouse_move must release pressed lens"
+            );
+            assert!(!v.slider.dragging);
+            assert_eq!(v.selected, ReasoningLevel::Minimal);
+        });
+
+        // 4. Disabled slider stays resting and ignores clicks.
+        let commits_before = view.read_with(&visual, |v, _| v.commits.len());
+        view.update(&mut visual, |v, cx| {
+            v.disabled = true;
+            cx.notify();
+        });
+        redraw_slider(&mut visual);
+        visual.simulate_click(right_pt, Default::default());
+        redraw_slider(&mut visual);
+        view.read_with(&visual, |v, _| {
+            assert!(!v.slider.pressed);
+            assert!(!v.slider.dragging);
+            assert_eq!(v.commits.len(), commits_before);
+        });
     }
 }

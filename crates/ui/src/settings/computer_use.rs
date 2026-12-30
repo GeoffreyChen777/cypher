@@ -36,8 +36,8 @@ use crate::{
         normalize_model_rows, offered_harnesses, provider_brand_icon, provider_display_name,
         rail_mark_color,
         slider::{
-            ThinkingSliderState, cu_reasoning_levels_for_model, render_thinking_slider,
-            soft_inset_tray, soft_option_pill,
+            ThinkingSliderState, cu_icon_tile, cu_reasoning_levels_for_model,
+            render_thinking_slider, soft_inset_tray,
         },
     },
     state::AppState,
@@ -1168,6 +1168,7 @@ impl ComputerUsePage {
         &self,
         settings: &ComputerUseSettings,
         theme: &Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let choice = settings.default_model.as_ref().and_then(|c| c.normalized());
@@ -1380,9 +1381,9 @@ impl ComputerUsePage {
                         let mut el = div()
                             .id(("settings-cu-model-row", ix))
                             .debug_selector(move || selector.clone())
-                            .h(px(32.0))
-                            .px(px(8.0))
-                            .rounded(px(8.0))
+                            .h(px(40.0))
+                            .px(px(11.0))
+                            .rounded(px(9.0))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -1412,7 +1413,7 @@ impl ComputerUsePage {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(12.5))
+                                            .text_size(px(13.0))
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(theme.text)
                                             .child(SharedString::from(row.model.label.clone())),
@@ -1421,7 +1422,7 @@ impl ComputerUsePage {
                                         el.child(
                                             div()
                                                 .flex_none()
-                                                .text_size(px(11.0))
+                                                .text_size(px(11.5))
                                                 .text_color(theme.text_muted.opacity(0.65))
                                                 .child(row.provider_title.clone()),
                                         )
@@ -1447,7 +1448,7 @@ impl ComputerUsePage {
                             .size_full()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(4.0))
                             .px(px(6.0))
                             .overflow_y_scroll()
                             .track_scroll(&scroll)
@@ -1467,8 +1468,7 @@ impl ComputerUsePage {
                 .children(rail)
                 .child(list_pane);
 
-            // Soft-inset bottom tray (zero dividers, zero borders):
-            // Draggable Thinking slider + Follow chat / Background only / Cursor
+            // ── 2. Independent Liquid Glass Thinking slider block (zero dividers)
             let slider_disabled = follow_selected || !can_edit;
             let thinking_slider = render_thinking_slider(
                 "settings-cu-thinking",
@@ -1479,63 +1479,78 @@ impl ComputerUsePage {
                 theme,
                 |page| &mut page.thinking_slider,
                 ComputerUsePage::pick_default_reasoning,
+                window,
                 cx,
             );
+            let thinking_block = soft_inset_tray()
+                .id("settings-cu-thinking-block")
+                .debug_selector(|| "settings-cu-thinking-block".into())
+                .children(thinking_slider);
 
-            let follow_pill = soft_option_pill(theme, follow_selected, !can_edit)
-                .id("settings-cu-opt-follow-chat")
-                .debug_selector(|| "settings-cu-opt-follow-chat".into())
-                .when(can_edit, |el| {
-                    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            cx.stop_propagation();
-                            page.pick_default_follow_chat(cx);
-                        }))
-                })
-                .child("Follow chat");
+            // ── 3. Independent 3-column vertical icon tiles block (zero dividers)
+            let follow_tile = cu_icon_tile(
+                theme,
+                icons::CHAT_ROUND_LINE,
+                "Follow",
+                follow_selected,
+                !can_edit,
+            )
+            .id("settings-cu-opt-follow-chat")
+            .debug_selector(|| "settings-cu-opt-follow-chat".into())
+            .when(can_edit, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        cx.stop_propagation();
+                        page.pick_default_follow_chat(cx);
+                    }))
+            });
 
-            let bg_only_pill = soft_option_pill(theme, bg_only, !can_edit)
-                .id("settings-cu-opt-background-only")
-                .debug_selector(|| "settings-cu-opt-background-only".into())
-                .when(can_edit, |el| {
-                    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            cx.stop_propagation();
-                            page.toggle_default_background_only(cx);
-                        }))
-                })
-                .child("Background only");
+            let bg_only_tile = cu_icon_tile(
+                theme,
+                icons::WINDOW_FRAME,
+                "Bg only",
+                bg_only,
+                !can_edit,
+            )
+            .id("settings-cu-opt-background-only")
+            .debug_selector(|| "settings-cu-opt-background-only".into())
+            .when(can_edit, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        cx.stop_propagation();
+                        page.toggle_default_background_only(cx);
+                    }))
+            });
 
-            let cursor_pill = soft_option_pill(theme, show_cursor, !can_edit)
-                .id("settings-cu-opt-cursor")
-                .debug_selector(|| "settings-cu-opt-cursor".into())
-                .when(can_edit, |el| {
-                    el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|page, _, _, cx| {
-                            cx.stop_propagation();
-                            page.toggle_default_show_cursor(cx);
-                        }))
-                })
-                .child("Cursor");
+            let cursor_tile = cu_icon_tile(
+                theme,
+                icons::TARGET,
+                "Cursor",
+                show_cursor,
+                !can_edit,
+            )
+            .id("settings-cu-opt-cursor")
+            .debug_selector(|| "settings-cu-opt-cursor".into())
+            .when(can_edit, |el| {
+                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|page, _, _, cx| {
+                        cx.stop_propagation();
+                        page.toggle_default_show_cursor(cx);
+                    }))
+            });
 
-            let options_row = div()
-                .id("settings-cu-option-pills")
-                .debug_selector(|| "settings-cu-option-pills".into())
-                .w_full()
+            let options_block = div()
+                .id("settings-cu-options-block")
+                .debug_selector(|| "settings-cu-options-block".into())
+                .flex_none()
+                .mx(px(8.0))
+                .mt(px(6.0))
                 .flex()
                 .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap(px(5.0))
-                .child(follow_pill)
-                .child(bg_only_pill)
-                .child(cursor_pill);
-
-            let tray = soft_inset_tray()
-                .id("settings-cu-soft-inset-tray")
-                .debug_selector(|| "settings-cu-soft-inset-tray".into())
-                .children(thinking_slider)
-                .child(options_row);
+                .gap(px(6.0))
+                .child(follow_tile)
+                .child(bg_only_tile)
+                .child(cursor_tile);
 
             card = card.child(
                 div()
@@ -1547,7 +1562,8 @@ impl ComputerUsePage {
                     .flex()
                     .flex_col()
                     .child(top_area)
-                    .child(tray),
+                    .child(thinking_block)
+                    .child(options_block),
             );
         }
 
@@ -1895,6 +1911,7 @@ impl Render for ComputerUsePage {
                             .child(self.render_execution_model_section(
                                 &loaded.settings,
                                 &theme,
+                                window,
                                 cx,
                             ))
                             .child(self.render_permissions_section(&loaded.status, &theme, cx))
@@ -2699,17 +2716,50 @@ mod tests {
         wait_until(&mut visual, |v| {
             v.debug_bounds("settings-cu-model-row-0").is_some()
         });
-        assert!(visual.debug_bounds("settings-cu-soft-inset-tray").is_some());
+        let thinking_block = visual
+            .debug_bounds("settings-cu-thinking-block")
+            .expect("independent Settings CU Thinking block");
+        let options_block = visual
+            .debug_bounds("settings-cu-options-block")
+            .expect("independent Settings CU options tile block");
+        assert!(
+            options_block.top() > thinking_block.bottom(),
+            "Settings CU options block must sit strictly below Thinking block without overlap"
+        );
         assert!(visual.debug_bounds("settings-cu-thinking-slider").is_some());
-        assert!(visual.debug_bounds("settings-cu-opt-follow-chat").is_some());
-        assert!(visual.debug_bounds("settings-cu-opt-background-only").is_some());
-        assert!(visual.debug_bounds("settings-cu-opt-cursor").is_some());
+        let tile_follow = visual
+            .debug_bounds("settings-cu-opt-follow-chat")
+            .expect("Settings Follow tile");
+        let tile_bg = visual
+            .debug_bounds("settings-cu-opt-background-only")
+            .expect("Settings Bg only tile");
+        let tile_cursor = visual
+            .debug_bounds("settings-cu-opt-cursor")
+            .expect("Settings Cursor tile");
+        for tile in [tile_follow, tile_bg, tile_cursor] {
+            assert!(
+                (f32::from(tile.size.height) - 56.0).abs() <= 1.0,
+                "Settings CU icon tile height must be ~56px, got {:?}",
+                tile.size.height
+            );
+            assert!(
+                (f32::from(tile.top()) - f32::from(tile_follow.top())).abs() <= 1.0,
+                "all 3 Settings CU tiles must sit on one horizontal row"
+            );
+            assert!(
+                (f32::from(tile.size.width) - f32::from(tile_follow.size.width)).abs() <= 1.5,
+                "all 3 Settings CU tiles must be equal width: {:?} vs {:?}",
+                tile.size.width,
+                tile_follow.size.width
+            );
+        }
         let row0 = visual
             .debug_bounds("settings-cu-model-row-0")
             .expect("single-line model row 0");
         assert!(
-            (f32::from(row0.size.height) - 32.0).abs() <= 1.0,
-            "Settings CU model rows must be single-line 32px rows, got {:?}",
+            f32::from(row0.size.height) >= 39.0
+                && (f32::from(row0.size.height) - 40.0).abs() <= 1.0,
+            "Settings CU model rows must be spacious 40px rows, got {:?}",
             row0.size.height
         );
 

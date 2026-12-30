@@ -1737,11 +1737,20 @@ fn chat_model_picker_has_slider_inline_options_merged_chip_suffix_and_no_cu_chro
     assert!(visual.debug_bounds("model-picker-popover").is_some());
     let row0 = visual.debug_bounds("model-row-0").expect("single-line row 0");
     assert!(
-        (f32::from(row0.size.height) - 32.0).abs() <= 1.0,
-        "model rows must be crisp single-line 32px rows, got {:?}",
+        f32::from(row0.size.height) >= 39.0 && (f32::from(row0.size.height) - 40.0).abs() <= 1.0,
+        "model rows must be spacious 40px rows, got {:?}",
         row0.size.height
     );
-    assert!(visual.debug_bounds("model-soft-inset-tray").is_some());
+    let thinking_block = visual
+        .debug_bounds("model-thinking-block")
+        .expect("independent model Thinking block");
+    let options_block = visual
+        .debug_bounds("model-options-block")
+        .expect("independent model options block");
+    assert!(
+        options_block.top() > thinking_block.bottom(),
+        "model options block must sit strictly below Thinking block without overlap"
+    );
     assert!(visual.debug_bounds("model-thinking-slider").is_some());
     assert!(visual.debug_bounds("model-option-speed").is_some());
     assert!(visual.debug_bounds("model-option-contextWindow").is_some());
@@ -2063,33 +2072,71 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
     redraw_visual(&mut visual);
     assert!(visual.debug_bounds("cu-session-popover").is_some());
     let body_bounds = visual.debug_bounds("cu-popover-body").expect("top body");
-    let tray_bounds = visual
-        .debug_bounds("cu-soft-inset-tray")
-        .expect("soft inset tray");
+    let thinking_bounds = visual
+        .debug_bounds("cu-thinking-block")
+        .expect("independent CU Thinking block");
+    let options_bounds = visual
+        .debug_bounds("cu-options-block")
+        .expect("independent CU options icon tile block");
     let footer_bounds = visual
         .debug_bounds("cu-popover-footer-toggle")
         .expect("last-row CU toggle");
     assert!(
-        tray_bounds.top() >= body_bounds.bottom()
-            && footer_bounds.top() >= tray_bounds.bottom(),
-        "layout order must be top model area -> soft inset tray -> last-row CU switch"
+        thinking_bounds.top() > body_bounds.bottom()
+            && options_bounds.top() > thinking_bounds.bottom()
+            && footer_bounds.top() > options_bounds.bottom(),
+        "layout order must be top model area -> Thinking block -> CU tile block -> last-row CU switch"
     );
     let cu_row0 = visual
         .debug_bounds("cu-model-row-0")
         .expect("single-line CU model row");
     assert!(
-        (f32::from(cu_row0.size.height) - 32.0).abs() <= 1.0,
-        "CU model rows must be single-line 32px rows, got {:?}",
+        f32::from(cu_row0.size.height) >= 39.0
+            && (f32::from(cu_row0.size.height) - 40.0).abs() <= 1.0,
+        "CU model rows must be spacious 40px rows, got {:?}",
         cu_row0.size.height
     );
-    assert!(visual.debug_bounds("cu-opt-default").is_some());
-    assert!(visual.debug_bounds("cu-opt-follow-chat").is_some());
-    assert!(visual.debug_bounds("cu-opt-background-only").is_some());
-    assert!(visual.debug_bounds("cu-opt-cursor").is_some());
-    assert!(visual.debug_bounds("cu-opt-settings").is_some());
+    let tile_default = visual.debug_bounds("cu-opt-default").expect("Default tile");
+    let tile_follow = visual
+        .debug_bounds("cu-opt-follow-chat")
+        .expect("Follow tile");
+    let tile_bg = visual
+        .debug_bounds("cu-opt-background-only")
+        .expect("Bg only tile");
+    let tile_cursor = visual.debug_bounds("cu-opt-cursor").expect("Cursor tile");
+    let tiles = [tile_default, tile_follow, tile_bg, tile_cursor];
+    for tile in tiles {
+        assert!(
+            (f32::from(tile.size.height) - 56.0).abs() <= 1.0,
+            "CU icon tile height must be ~56px, got {:?}",
+            tile.size.height
+        );
+        assert!(
+            (f32::from(tile.top()) - f32::from(tile_default.top())).abs() <= 1.0,
+            "all 4 CU icon tiles must sit on one horizontal row"
+        );
+        assert!(
+            (f32::from(tile.size.width) - f32::from(tile_default.size.width)).abs() <= 1.5,
+            "all 4 CU icon tiles must be equal width: {:?} vs {:?}",
+            tile.size.width,
+            tile_default.size.width
+        );
+    }
+    let settings_btn = visual
+        .debug_bounds("cu-opt-settings")
+        .expect("gear settings button in footer");
+    let footer_toggle = visual
+        .debug_bounds("cu-popover-session-toggle")
+        .expect("session toggle in footer");
+    assert!(
+        settings_btn.top() >= footer_bounds.top()
+            && settings_btn.bottom() <= footer_bounds.bottom()
+            && settings_btn.right() <= footer_toggle.left(),
+        "gear settings button must sit beside the toggle in the footer row"
+    );
     assert!(
         visual.debug_bounds("cu-opt-stop").is_none(),
-        "Stop pill must stay hidden when this chat does not hold the active lock"
+        "Stop bar must stay hidden when this chat does not hold the active lock"
     );
     assert!(
         visual.debug_bounds("cu-popover-antigravity-hint").is_none(),
@@ -2171,7 +2218,8 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
         assert_eq!(cu.show_cursor, Some(false));
     });
 
-    // 4. Active lock on this chat surfaces the subtle red `Stop` pill inside the tray.
+    // 4. Active lock on this chat surfaces the full-width soft red `Stop` bar above the 4 tiles;
+    //    releasing the lock hides it again.
     state.update(&mut visual, |s, cx| {
         let mut status = s.computer_use.clone().unwrap();
         status.active_lock = Some(cypher_proto::ComputerUseLockHolder {
@@ -2184,9 +2232,39 @@ fn standalone_cu_popover_unified_soft_inset_slider_options_lock_stop_and_bottom_
         cx.notify();
     });
     redraw_visual(&mut visual);
+    let stop_bar = visual
+        .debug_bounds("cu-opt-stop")
+        .expect("Stop bar must appear while this session holds the active desktop lock");
+    let options_block_locked = visual
+        .debug_bounds("cu-options-block")
+        .expect("CU options block while locked");
+    let default_tile_locked = visual
+        .debug_bounds("cu-opt-default")
+        .expect("Default tile while locked");
     assert!(
-        visual.debug_bounds("cu-opt-stop").is_some(),
-        "Stop pill must appear while this session holds the active desktop lock"
+        (f32::from(stop_bar.size.width) - f32::from(options_block_locked.size.width)).abs() <= 1.5,
+        "Stop bar must span full width of cu-options-block"
+    );
+    assert!(
+        (f32::from(stop_bar.size.height) - 34.0).abs() <= 1.0,
+        "Stop bar height must be ~34px, got {:?}",
+        stop_bar.size.height
+    );
+    assert!(
+        stop_bar.bottom() < default_tile_locked.top(),
+        "Stop bar must sit above the 4-column tile row"
+    );
+
+    state.update(&mut visual, |s, cx| {
+        let mut status = s.computer_use.clone().unwrap();
+        status.active_lock = None;
+        s.apply_computer_use(status);
+        cx.notify();
+    });
+    redraw_visual(&mut visual);
+    assert!(
+        visual.debug_bounds("cu-opt-stop").is_none(),
+        "Stop bar must hide once the active desktop lock is released"
     );
 
     // 5. Toggle bottom-row CU switch OFF -> writes disabled().

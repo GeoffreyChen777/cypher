@@ -839,14 +839,20 @@ impl Pickers {
     }
 
     /// The unified divider-free Chat Model Picker:
-    /// 1. Top (~248px): left floating rounded provider icon rail + borderless
-    ///    search bar + subtle uppercase heading + crisp single-line (32px)
-    ///    model rows (⌘1..⌘9 + favorite star).
-    /// 2. Bottom soft-inset tray (zero dividers, zero borders): draggable
-    ///    stepped Thinking slider + compact inline model option pills.
+    /// 1. Top (`276px`): left floating rounded provider icon rail + borderless
+    ///    search bar + subtle uppercase heading + spacious single-line (`40px`)
+    ///    model rows (`⌘1..⌘9` + favorite star).
+    /// 2. Independent Thinking block (`model-thinking-block`, zero dividers):
+    ///    macOS 26 Liquid Glass draggable stepped Thinking slider.
+    /// 3. Independent Model options block (`model-options-block`, only when
+    ///    `model.options` is non-empty, zero dividers): compact option pills.
     ///
     /// Never contains any Computer Use switch or CU controls.
-    fn render_harness_model_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_harness_model_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx).clone();
 
         // Catalog-level loading/error take over the whole card.
@@ -967,7 +973,7 @@ impl Pickers {
                         .size_full()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .px(px(6.0))
                         .overflow_y_scroll()
                         .track_scroll(&model_scroll)
@@ -987,7 +993,7 @@ impl Pickers {
             .children(rail)
             .child(pane);
 
-        // ── Bottom soft-inset tray: draggable Thinking slider + inline model options
+        // ── 2. Independent Liquid Glass Thinking slider block (zero dividers)
         let levels = self.trait_ladder(cx);
         let current_reasoning = self.effective_reasoning(cx);
         let thinking_slider = slider::render_thinking_slider(
@@ -999,18 +1005,26 @@ impl Pickers {
             &theme,
             |this| &mut this.model_thinking_slider,
             Pickers::pick_reasoning,
+            window,
             cx,
         );
-        let options_row = selected_model
-            .as_ref()
-            .and_then(|model| self.render_model_option_pills(model, &theme, cx));
-        let tray = (thinking_slider.is_some() || options_row.is_some()).then(|| {
+        let thinking_block = thinking_slider.map(|slider| {
             slider::soft_inset_tray()
-                .id("model-soft-inset-tray")
-                .debug_selector(|| "model-soft-inset-tray".into())
-                .children(thinking_slider)
-                .children(options_row)
+                .id("model-thinking-block")
+                .debug_selector(|| "model-thinking-block".into())
+                .child(slider)
         });
+
+        // ── 3. Independent Model options block (only when model advertises options)
+        let options_block = selected_model
+            .as_ref()
+            .and_then(|model| self.render_model_option_pills(model, &theme, cx))
+            .map(|options| {
+                slider::soft_inset_tray()
+                    .id("model-options-block")
+                    .debug_selector(|| "model-options-block".into())
+                    .child(options)
+            });
 
         div()
             .id("model-picker-popover")
@@ -1020,7 +1034,8 @@ impl Pickers {
             .flex()
             .flex_col()
             .child(top_area)
-            .children(tray)
+            .children(thinking_block)
+            .children(options_block)
             .into_any_element()
     }
 
@@ -1259,7 +1274,7 @@ impl Pickers {
             )
     }
 
-    /// Crisp single-line model row (`32px` height): model label on left
+    /// Spacious single-line model row (`40px` height): model label on left
     /// (with subtle inline provider name ONLY during cross-provider search or
     /// Favorites view), plus optional `⌘1..⌘9` hint and favorite star on right.
     fn model_row(
@@ -1290,9 +1305,9 @@ impl Pickers {
         let mut el = div()
             .id(("model-row", ix))
             .debug_selector(move || selector.clone())
-            .h(px(32.0))
-            .px(px(8.0))
-            .rounded(px(8.0))
+            .h(px(40.0))
+            .px(px(11.0))
+            .rounded(px(9.0))
             .flex()
             .flex_row()
             .items_center()
@@ -1327,7 +1342,7 @@ impl Pickers {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(label),
@@ -1336,7 +1351,7 @@ impl Pickers {
                         el.child(
                             div()
                                 .flex_none()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(theme.text_muted.opacity(0.65))
                                 .child(row.provider_title.clone()),
                         )
@@ -1349,9 +1364,9 @@ impl Pickers {
             div()
                 .id(("model-star", ix))
                 .flex_none()
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded(px(6.0))
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(7.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1367,7 +1382,7 @@ impl Pickers {
                     } else {
                         crate::kit::icons::STAR
                     })
-                    .size(px(13.0))
+                    .size(px(14.0))
                     .text_color(if is_fav {
                         theme.warning
                     } else {
@@ -1480,7 +1495,7 @@ struct TriggerChip {
 
 /// Top model-selection area height shared by the unified Chat Model Picker,
 /// the standalone CU session popover, and `Settings → Computer Use`.
-pub(crate) const MODEL_TOP_HEIGHT: f32 = 248.0;
+pub(crate) const MODEL_TOP_HEIGHT: f32 = 276.0;
 
 /// The model popover's per-frame state, shared by its rail and rows.
 struct ModelListView {
@@ -1664,7 +1679,7 @@ fn attach_overlay_end(
 }
 
 impl Render for Pickers {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         // Eager-load the harness catalog + every offered harness's models so
         // the chip reads "Fable 5" (a concrete pick) before any popover
@@ -1738,7 +1753,7 @@ impl Render for Pickers {
             | Some(PickerKind::Space)
             | Some(PickerKind::Device) => None,
             Some(PickerKind::HarnessModel) => {
-                let content = self.render_harness_model_popover(cx);
+                let content = self.render_harness_model_popover(window, cx);
                 Some((
                     PickerKind::HarnessModel,
                     // Unified 360px soft-inset model picker.
@@ -1753,7 +1768,7 @@ impl Render for Pickers {
                 ))
             }
             Some(PickerKind::ComputerUse) => {
-                let content = self.render_computer_use_popover(cx);
+                let content = self.render_computer_use_popover(window, cx);
                 Some((
                     PickerKind::ComputerUse,
                     self.popover_frame_flush(360.0, content, cx),

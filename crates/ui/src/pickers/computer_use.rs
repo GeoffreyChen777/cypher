@@ -16,10 +16,11 @@ use super::render::{
     generic_provider_mark, rail_mark_color,
 };
 use super::slider::{
-    cu_reasoning_levels_for_model, render_thinking_slider, soft_danger_pill, soft_icon_pill,
-    soft_inset_tray, soft_option_pill,
+    cu_icon_tile, cu_reasoning_levels_for_model, cu_stop_bar, render_thinking_slider,
+    soft_inset_tray,
 };
 use super::*;
+use crate::kit::{icons, theme::ink};
 
 /// Resolve the effective sub-runner [`HarnessId`] for an enabled dedicated
 /// Computer Use configuration, mirroring `cypher_engine::computer_use::runner`.
@@ -712,7 +713,11 @@ impl Pickers {
     // Rendering: unified divider-free "soft inset" CU session popover (360px)
     // -----------------------------------------------------------------------
 
-    pub(super) fn render_computer_use_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_computer_use_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx).clone();
         let raw = self.effective_computer_use_raw(cx);
         let effective = self.effective_computer_use(cx);
@@ -746,7 +751,7 @@ impl Pickers {
         let active = self.active;
         let cu_scroll = self.cu_model_scroll.clone();
 
-        // ── 1. Top area (Model selection — 248px, zero dividers)
+        // ── 1. Top area (Model selection — 276px, zero dividers)
         let detail = group_detail(rows.iter().map(|row| &row.model)).map(str::to_owned);
         let heading_text = model_list_heading(
             searching,
@@ -832,7 +837,7 @@ impl Pickers {
                         .size_full()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .px(px(6.0))
                         .overflow_y_scroll()
                         .track_scroll(&cu_scroll)
@@ -855,8 +860,7 @@ impl Pickers {
             .children(rail)
             .child(list_pane);
 
-        // ── 2. Bottom Soft Inset Tray (NO border, NO divider):
-        //       Draggable Thinking slider + CU option pills + Stop + ⚙
+        // ── 2. Independent Liquid Glass Thinking slider block (zero dividers)
         let slider_disabled = !enabled || is_follow_chat;
         let thinking_slider = render_thinking_slider(
             "cu-thinking",
@@ -867,58 +871,17 @@ impl Pickers {
             &theme,
             |this| &mut this.cu_thinking_slider,
             Pickers::pick_computer_use_reasoning,
+            window,
             cx,
         );
+        let thinking_block = soft_inset_tray()
+            .id("cu-thinking-block")
+            .debug_selector(|| "cu-thinking-block".into())
+            .children(thinking_slider);
 
-        let default_pill = soft_option_pill(&theme, using_default, false)
-            .id("cu-opt-default")
-            .debug_selector(|| "cu-opt-default".into())
-            .when(!enabled, |el| el.opacity(0.55))
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                cx.stop_propagation();
-                this.pick_computer_use_default(cx);
-            }))
-            .child("Default");
-
-        let follow_pill = soft_option_pill(&theme, is_follow_chat, !enabled)
-            .id("cu-opt-follow-chat")
-            .debug_selector(|| "cu-opt-follow-chat".into())
-            .when(enabled, |el| {
-                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_computer_use_follow_chat(cx);
-                    }))
-            })
-            .child("Follow chat");
-
-        let bg_only_pill = soft_option_pill(&theme, enabled && bg_only, !enabled)
-            .id("cu-opt-background-only")
-            .debug_selector(|| "cu-opt-background-only".into())
-            .when(enabled, |el| {
-                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_computer_use_background_only(cx);
-                    }))
-            })
-            .child("Background only");
-
-        let cursor_pill = soft_option_pill(&theme, enabled && show_cursor, !enabled)
-            .id("cu-opt-cursor")
-            .debug_selector(|| "cu-opt-cursor".into())
-            .when(enabled, |el| {
-                el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_computer_use_show_cursor(cx);
-                    }))
-            })
-            .child("Cursor");
-
-        let stop_pill = holds_lock.then(|| {
-            soft_danger_pill(&theme)
+        // ── 3. Independent CU option icon tiles block (4-col Control Center grid + conditional Stop bar)
+        let stop_bar = holds_lock.then(|| {
+            cu_stop_bar(&theme)
                 .id("cu-opt-stop")
                 .debug_selector(|| "cu-opt-stop".into())
                 .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -926,57 +889,124 @@ impl Pickers {
                     cx.stop_propagation();
                     this.stop_computer_use_lock(cx);
                 }))
-                .child("Stop")
         });
 
-        let settings_btn = soft_icon_pill(&theme)
+        let default_tile = cu_icon_tile(&theme, icons::RESTART, "Default", using_default, false)
+            .id("cu-opt-default")
+            .debug_selector(|| "cu-opt-default".into())
+            .when(!enabled, |el| el.opacity(0.55))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.pick_computer_use_default(cx);
+            }));
+
+        let follow_tile = cu_icon_tile(
+            &theme,
+            icons::CHAT_ROUND_LINE,
+            "Follow",
+            is_follow_chat,
+            !enabled,
+        )
+        .id("cu-opt-follow-chat")
+        .debug_selector(|| "cu-opt-follow-chat".into())
+        .when(enabled, |el| {
+            el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_computer_use_follow_chat(cx);
+                }))
+        });
+
+        let bg_only_tile = cu_icon_tile(
+            &theme,
+            icons::WINDOW_FRAME,
+            "Bg only",
+            enabled && bg_only,
+            !enabled,
+        )
+        .id("cu-opt-background-only")
+        .debug_selector(|| "cu-opt-background-only".into())
+        .when(enabled, |el| {
+            el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_computer_use_background_only(cx);
+                }))
+        });
+
+        let cursor_tile = cu_icon_tile(
+            &theme,
+            icons::TARGET,
+            "Cursor",
+            enabled && show_cursor,
+            !enabled,
+        )
+        .id("cu-opt-cursor")
+        .debug_selector(|| "cu-opt-cursor".into())
+        .when(enabled, |el| {
+            el.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_computer_use_show_cursor(cx);
+                }))
+        });
+
+        let tiles_row = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .gap(px(6.0))
+            .child(default_tile)
+            .child(follow_tile)
+            .child(bg_only_tile)
+            .child(cursor_tile);
+
+        let options_block = div()
+            .id("cu-options-block")
+            .debug_selector(|| "cu-options-block".into())
+            .flex_none()
+            .mx(px(8.0))
+            .mt(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .children(stop_bar)
+            .child(tiles_row);
+
+        // ── 4. Last Row — Computer Use Toggle Switch + ⚙ Settings button (ONLY in CU picker, NO divider)
+        let settings_hover_text = theme.text;
+        let settings_btn = div()
             .id("cu-opt-settings")
             .debug_selector(|| "cu-opt-settings".into())
             .aria_label("Computer Use settings")
+            .flex_none()
+            .size(px(26.0))
+            .rounded(px(7.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(ink(0.045))
+            .text_color(theme.text_muted)
+            .cursor_pointer()
+            .hover(move |s| s.bg(ink(0.085)).text_color(settings_hover_text))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _, _, cx| {
                 cx.stop_propagation();
                 this.close(cx);
                 cx.emit(PickerEvent::OpenComputerUseSettings);
             }))
-            .child(
-                crate::kit::icons::icon(crate::kit::icons::SETTINGS_MINIMALISTIC)
-                    .size(px(13.0)),
-            );
+            .child(icons::icon(icons::SETTINGS_MINIMALISTIC).size(px(14.0)));
 
-        let options_row = div()
-            .id("cu-option-pills")
-            .debug_selector(|| "cu-option-pills".into())
-            .w_full()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(5.0))
-            .child(default_pill)
-            .child(follow_pill)
-            .child(bg_only_pill)
-            .child(cursor_pill)
-            .children(stop_pill)
-            .child(settings_btn);
-
-        let tray = soft_inset_tray()
-            .id("cu-soft-inset-tray")
-            .debug_selector(|| "cu-soft-inset-tray".into())
-            .children(thinking_slider)
-            .child(options_row);
-
-        // ── 3. Last Row — Computer Use Toggle Switch (ONLY in CU picker, NO divider)
         let toggle_row = div()
             .id("cu-popover-footer-toggle")
             .debug_selector(|| "cu-popover-footer-toggle".into())
             .flex_none()
             .mx(px(8.0))
-            .mt(px(6.0))
+            .mt(px(8.0))
             .mb(px(8.0))
             .px(px(11.0))
-            .pt(px(4.0))
-            .pb(px(2.0))
+            .py(px(2.0))
             .flex()
             .flex_row()
             .items_center()
@@ -989,7 +1019,7 @@ impl Pickers {
                     .items_center()
                     .gap(px(7.0))
                     .child(
-                        crate::kit::icons::icon(crate::kit::icons::MONITOR)
+                        icons::icon(icons::MONITOR)
                             .size(px(14.0))
                             .flex_none()
                             .text_color(if enabled {
@@ -1007,17 +1037,25 @@ impl Pickers {
                     ),
             )
             .child(
-                crate::settings::widgets::toggle_switch(&theme, enabled)
-                    .id("cu-popover-session-toggle")
-                    .debug_selector(|| "cu-popover-session-toggle".into())
-                    .cursor_pointer()
-                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_computer_use_enabled(cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(settings_btn)
+                    .child(
+                        crate::settings::widgets::toggle_switch(&theme, enabled)
+                            .id("cu-popover-session-toggle")
+                            .debug_selector(|| "cu-popover-session-toggle".into())
+                            .cursor_pointer()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_computer_use_enabled(cx);
+                            })),
+                    ),
             );
 
         div()
@@ -1027,7 +1065,8 @@ impl Pickers {
             .flex()
             .flex_col()
             .child(top_area)
-            .child(tray)
+            .child(thinking_block)
+            .child(options_block)
             .child(toggle_row)
             .into_any_element()
     }
@@ -1124,7 +1163,7 @@ impl Pickers {
         column.into_any_element()
     }
 
-    /// Crisp single-line CU model row (`32px` height): model label on left
+    /// Spacious single-line CU model row (`40px` height): model label on left
     /// (with subtle inline provider name ONLY during search or Favorites view)
     /// and favorite star on right. No 2-line descriptions or `"Fast"` badges.
     #[allow(clippy::too_many_arguments)]
@@ -1153,9 +1192,9 @@ impl Pickers {
         let mut el = div()
             .id(("cu-model-row", ix))
             .debug_selector(move || selector.clone())
-            .h(px(32.0))
-            .px(px(8.0))
-            .rounded(px(8.0))
+            .h(px(40.0))
+            .px(px(11.0))
+            .rounded(px(9.0))
             .flex()
             .flex_row()
             .items_center()
@@ -1190,7 +1229,7 @@ impl Pickers {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(label),
@@ -1199,7 +1238,7 @@ impl Pickers {
                         el.child(
                             div()
                                 .flex_none()
-                                .text_size(px(11.0))
+                                .text_size(px(11.5))
                                 .text_color(theme.text_muted.opacity(0.65))
                                 .child(row.provider_title.clone()),
                         )
@@ -1209,9 +1248,9 @@ impl Pickers {
                 div()
                     .id(("cu-model-star", ix))
                     .flex_none()
-                    .w(px(22.0))
-                    .h(px(22.0))
-                    .rounded(px(6.0))
+                    .w(px(26.0))
+                    .h(px(26.0))
+                    .rounded(px(7.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -1227,7 +1266,7 @@ impl Pickers {
                         } else {
                             crate::kit::icons::STAR
                         })
-                        .size(px(13.0))
+                        .size(px(14.0))
                         .text_color(if is_fav {
                             theme.warning
                         } else {
