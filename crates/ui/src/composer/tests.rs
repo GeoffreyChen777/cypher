@@ -2161,6 +2161,7 @@ fn pending_input_detection() {
         request_id: "r1".into(),
         questions: vec![question("q", &["a"], false)],
         resolved: false,
+        answers: None,
     };
     let entry = |status: Option<MessageStatus>, parts: Vec<MessagePart>| SessionMessageEntry {
         id: "m".into(),
@@ -2225,6 +2226,7 @@ fn pending_input_detection() {
             ..question("q", &["a"], false)
         }],
         resolved: false,
+        answers: None,
     }];
     assert_eq!(
         pending_input_request(&forwarded).map(|(id, _)| id),
@@ -2236,6 +2238,7 @@ fn pending_input_detection() {
         request_id: "r1".into(),
         questions: vec![],
         resolved: true,
+        answers: None,
     };
     let t = vec![entry(
         Some(MessageStatus::Streaming),

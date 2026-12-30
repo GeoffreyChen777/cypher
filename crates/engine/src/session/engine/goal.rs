@@ -40,6 +40,8 @@ pub(crate) struct GoalRuntime {
     available: OnceLock<Arc<dyn Fn() -> bool + Send + Sync>>,
     shutting_down: AtomicBool,
     poll: OnceLock<Duration>,
+    typing_lease: OnceLock<Duration>,
+    min_wait_delay: OnceLock<Duration>,
 }
 
 #[derive(Default)]
@@ -87,6 +89,18 @@ impl SessionsEngine {
     /// Tests: how often a held intent re-checks.
     pub fn set_goal_poll(&self, poll: Duration) {
         let _ = self.inner.goals.poll.set(poll);
+    }
+
+    /// Tests: override the owner typing lease duration (production default:
+    /// [`goal::TYPING_LEASE_MS`]).
+    pub fn set_goal_typing_lease(&self, lease: Duration) {
+        let _ = self.inner.goals.typing_lease.set(lease);
+    }
+
+    /// Tests: override the minimum `goal_wait` clamp (production default:
+    /// [`goal::MIN_GOAL_WAIT_DELAY_MS`]).
+    pub fn set_goal_min_wait_delay(&self, delay: Duration) {
+        let _ = self.inner.goals.min_wait_delay.set(delay);
     }
 
     pub fn goals_available(&self) -> bool {
@@ -343,10 +357,17 @@ impl SessionsEngine {
 
     /// The owner is typing in the chat's composer (`NoteComposing`).
     pub fn note_composing(&self, chat_id: &str) {
+        let lease_ms = self
+            .inner
+            .goals
+            .typing_lease
+            .get()
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(goal::TYPING_LEASE_MS);
         lock(&self.inner.goals.chats)
             .entry(chat_id.to_owned())
             .or_default()
-            .typing_until = now_ms() + goal::TYPING_LEASE_MS;
+            .typing_until = now_ms() + lease_ms;
     }
 
     // ----- tools --------------------------------------------------------
@@ -359,10 +380,18 @@ impl SessionsEngine {
         args: &serde_json::Value,
     ) -> Result<ToolReply, EngineError> {
         let handle = self.doc_handle(chat_id)?;
+        let min_wait_ms = self
+            .inner
+            .goals
+            .min_wait_delay
+            .get()
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(goal::MIN_GOAL_WAIT_DELAY_MS);
         let (reply, after) = {
             let _write = lock(&self.inner.goals.write);
             let mut current = handle.doc().goal();
-            let reply = goal::apply_tool(current.as_mut(), tool, args, now_ms());
+            let reply =
+                goal::apply_tool_with_min_wait(current.as_mut(), tool, args, now_ms(), min_wait_ms);
             if reply.accepted {
                 handle.doc().set_goal(current.as_ref())?;
             }

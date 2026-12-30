@@ -610,6 +610,7 @@ async fn idle_waits_for_runs_commands_and_questions() {
                 request_id: "q1".into(),
                 questions: vec![],
                 resolved: false,
+                answers: None,
             }],
             ..entry("ask-1", MessageRole::Assistant, "Which one?")
         })
@@ -797,6 +798,7 @@ async fn owner_topic_command() {
                 request_id: "q1".into(),
                 questions: vec![],
                 resolved: false,
+                answers: None,
             }],
             ..entry("ask-1", MessageRole::Assistant, "Which?")
         })

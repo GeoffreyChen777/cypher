@@ -111,6 +111,55 @@ final class ComposerDraftTests: XCTestCase {
         try await settle { editors(host.view).contains { text($0) == "next prompt" } }
     }
 
+    func testSendWhileFocusedPreservesExpandedHeightWithoutCollapseFlicker() async throws {
+        let draft = ComposerDraft()
+        var currentHeight: CGFloat = 0
+        var minObservedDuringSend: CGFloat = .greatestFiniteMagnitude
+        var trackingSend = false
+        let hosted = try HostedWindow(
+            FocusComposerFixture(draft: draft) { next in
+                currentHeight = next
+                if trackingSend, next > 0 {
+                    minObservedDuringSend = min(minObservedDuringSend, next)
+                }
+            })
+        defer { hosted.close() }
+        let host = hosted.host
+        func editors(_ view: UIView) -> [UIView] {
+            if view is UITextView || view is UITextField { return [view] }
+            return view.subviews.flatMap { editors($0) }
+        }
+        func settle(_ message: String, _ condition: @MainActor () -> Bool) async throws {
+            try await waitUntil("\(message); height=\(currentHeight)") {
+                host.view.layoutIfNeeded()
+                return condition()
+            }
+        }
+
+        try await settle("initial collapsed composer") { !editors(host.view).isEmpty && currentHeight > 0 }
+        let old = try XCTUnwrap(editors(host.view).first)
+        XCTAssertTrue(old.becomeFirstResponder())
+        try await settle("focused composer expands") { old.isFirstResponder && currentHeight > 100 }
+        draft.binding.wrappedValue = "hi"
+        await nextFrames(2)
+
+        trackingSend = true
+        minObservedDuringSend = currentHeight
+        draft.clearAfterSend()
+
+        try await settle("replacement editor takes first responder without collapsing") {
+            let current = editors(host.view)
+            return !current.isEmpty && current.allSatisfy { $0 !== old } && current.contains { $0.isFirstResponder }
+        }
+        await nextFrames(6)
+        trackingSend = false
+
+        XCTAssertGreaterThan(
+            minObservedDuringSend, 100,
+            "Accepted send while focused must keep the composer expanded without collapsing to a pill")
+        XCTAssertGreaterThan(currentHeight, 100)
+    }
+
     func testHuggingPillOutlineIsConcentricWithSendCircle() {
         let metrics = HuggingPillMetrics.composer
         let h = metrics.height

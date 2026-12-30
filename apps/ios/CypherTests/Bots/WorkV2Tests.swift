@@ -29,6 +29,34 @@ final class WorkV2Tests: XCTestCase {
         return try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
     }
 
+    private func sameJSON(_ a: Any?, _ b: Any?) -> Bool {
+        switch (a, b) {
+        case (nil, nil), (is NSNull, is NSNull):
+            return true
+        case (let x as [String: Any], let y as [String: Any]):
+            guard x.count == y.count else { return false }
+            return x.allSatisfy { k, v in y.keys.contains(k) && sameJSON(v, y[k]) }
+        case (let x as [Any], let y as [Any]):
+            guard x.count == y.count else { return false }
+            return zip(x, y).allSatisfy { sameJSON($0, $1) }
+        case (let x as NSNumber, let y as NSNumber):
+            // Distinguish booleans from numbers (NSNumber bridges both).
+            let xBool = CFGetTypeID(x) == CFBooleanGetTypeID()
+            let yBool = CFGetTypeID(y) == CFBooleanGetTypeID()
+            guard xBool == yBool else { return false }
+            return x == y
+        case (let x as String, let y as String):
+            return x == y
+        default:
+            return false
+        }
+    }
+
+    func testWireJSONDistinguishesBooleansFromNumbers() {
+        XCTAssertFalse(sameJSON(["flag": [true]], ["flag": [1]]))
+        XCTAssertFalse(sameJSON(0, false))
+    }
+
     // MARK: - protocol/vectors/work-v2-v1.json
 
     func testWorkV2WireCompatVectors() throws {
@@ -83,7 +111,7 @@ final class WorkV2Tests: XCTestCase {
             ) { asking.contains($0) }
 
             XCTAssertEqual(actual, expect, name)
-            XCTAssertTrue(E2EFields.same(try encodeJSON(actual), c["expect"]), "\(name): wire JSON mismatch")
+            XCTAssertTrue(sameJSON(try encodeJSON(actual), c["expect"]), "\(name): wire JSON mismatch")
         }
     }
 
@@ -137,14 +165,14 @@ final class WorkV2Tests: XCTestCase {
                 works: works, segments: segments, botId: botId, query: query, includeCancelled: includeCancelled)
             XCTAssertEqual(actualGroups, expectGroups, "\(name): topicWorkGroups")
             XCTAssertTrue(
-                E2EFields.same(try encodeJSON(actualGroups), c["expectGroups"]),
+                sameJSON(try encodeJSON(actualGroups), c["expectGroups"]),
                 "\(name): topicWorkGroups wire JSON")
 
             let actualAllWork = allWorkEntries(
                 works: works, segments: segments, botId: botId, query: query, includeCancelled: includeCancelled)
             XCTAssertEqual(actualAllWork, expectAllWork, "\(name): allWorkEntries")
             XCTAssertTrue(
-                E2EFields.same(try encodeJSON(actualAllWork), c["expectAllWork"]),
+                sameJSON(try encodeJSON(actualAllWork), c["expectAllWork"]),
                 "\(name): allWorkEntries wire JSON")
         }
     }

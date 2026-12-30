@@ -671,6 +671,14 @@ export interface EscalationProposal {
 const ELEVATE_HINT =
   "If the access is needed, call request_permission with the paths (and, for bash, the exact command), then retry.";
 
+/** Optional immutable git-probe cache shared across test runs over a fixed fixture machine. */
+export interface GitProbeCache {
+  roots: Map<string, { top?: string; gitDirs: string[]; gitDir?: string; common?: string }>;
+  facts: Map<string, GitFacts | undefined>;
+  repositories: Map<string, string | undefined>;
+  tags: Map<string, boolean>;
+}
+
 export interface PermissionsInit {
   agentDir: string;
   chatId?: string;
@@ -703,6 +711,8 @@ export interface PermissionsInit {
    * pass Pi's own (`piRipgrepFetch`), started at once and waited for before the first index. Tests pass none.
    */
   fetchRipgrep?: RipgrepFetch;
+  /** Tests running over fixed fixture repositories may share immutable git probe results across instances. */
+  gitCache?: GitProbeCache;
 }
 
 /** How long the sensitive-file discovery waits for a ripgrep fetch before it walks without one. */
@@ -864,6 +874,7 @@ export class Permissions {
   private configStamp = "";
   private readonly homeIndex: HomeIndexCache;
   private readonly fetchRipgrep: RipgrepFetch | undefined;
+  private readonly gitCache: GitProbeCache | undefined;
   private approvalQueue: Promise<unknown> = Promise.resolve();
   /** Approvals of in-flight calls the Runtime patch hooks consult (apply_patch). */
   readonly inflight = new Map<string, Approved>();
@@ -898,9 +909,22 @@ export class Permissions {
     this.status = init.landstrip ?? landstripStatus();
     this.homeIndex = new HomeIndexCache(join(init.agentDir, "cypher-permissions", "home-index.json"), this.home);
     this.fetchRipgrep = init.fetchRipgrep;
+    this.gitCache = init.gitCache;
+    this.repositories = init.gitCache?.repositories ?? new Map();
+    this.gitFacts = init.gitCache?.facts ?? new Map();
     // Started now, so it is usually there by the first sandboxed command (`concretePaths` waits for it).
     if (this.fetchRipgrep && this.status.available) void ripgrepFor(this.agentDir, this.fetchRipgrep, 0);
     this.reload(init.cwd, []);
+  }
+
+  private gitRootsOf(dir: string): { top?: string; gitDirs: string[]; gitDir?: string; common?: string } {
+    if (!this.gitCache) return gitRoots(dir);
+    let cached = this.gitCache.roots.get(dir);
+    if (!cached) {
+      cached = gitRoots(dir);
+      this.gitCache.roots.set(dir, cached);
+    }
+    return cached;
   }
 
   /** Whether the extension enforces anything on this host and level. */
@@ -1005,11 +1029,11 @@ export class Permissions {
     } catch {
       // A missing cwd stays as given.
     }
-    const git = gitRoots(canonicalCwd);
+    const git = this.gitRootsOf(canonicalCwd);
     this.gitDirs = git.gitDirs;
     this.worktreeGit = git.gitDir && git.common && git.gitDir !== git.common ? { gitDir: git.gitDir, common: git.common } : undefined;
     this.project = git.common ? (basename(git.common) === ".git" ? dirname(git.common) : git.common) : canonicalCwd;
-    this.gitFacts.clear();
+    if (!this.gitCache) this.gitFacts.clear();
     this.baseRoots = [...new Set([canonicalCwd, ...(git.top ? [git.top] : [])])];
     this.extraRoots = this.rootsFromEntries(entries);
     const roots = [...new Set([...this.baseRoots, ...this.extraRoots])];
@@ -2211,7 +2235,7 @@ export class Permissions {
   }
 
   /** Repositories (shared git directories) by directory, for the catalogue. */
-  private readonly repositories = new Map<string, string | undefined>();
+  private readonly repositories: Map<string, string | undefined>;
 
   /** What the catalogue (catalogue.ts) and the lifecycle table (lifecycle.ts) need from this machine. */
   catalogueFacts(): CatalogueFacts & LifecycleFacts {
@@ -2577,7 +2601,7 @@ export class Permissions {
     if (!commands.slice(bulk + 1).some((item) => gitSub(item)?.sub === "push")) return undefined;
     const at = commands[bulk].cwd;
     if (at === undefined) return undefined;
-    const top = gitRoots(this.paths.canonical(at, this.cwd)).top;
+    const top = this.gitRootsOf(this.paths.canonical(at, this.cwd)).top;
     if (!top) return undefined;
     const ignoreFile = (path: string) => /(^|\/)\.gitignore$|\/\.git\/info\/exclude$/.test(path);
     const editsIgnore = commands.slice(0, bulk).some((item) => {
@@ -3116,13 +3140,20 @@ export class Permissions {
     let by = "";
     const hooks = triggeredHooks(words);
     if (hooks.length && at !== undefined) {
-      const top = gitRoots(at).top ?? at;
-      for (const hook of hooks) {
-        const path = this.classify(join(top, ".git", "hooks", hook), at).path;
-        const text = written.has(path) ? written.get(path) : this.taskWrote(path) ? readScript(path).text : undefined;
-        if (text) {
-          lines.push(...shellLines(text));
-          by = `the git hook ${hook} \`${words.slice(0, 2).join(" ")}\` runs`;
+      const mayHaveHook =
+        written.size > 0 ||
+        this.written.size > 0 ||
+        this.created.ledger.all().length > 0 ||
+        (this.transcript?.()?.length ?? 0) > 0;
+      if (mayHaveHook) {
+        const top = this.gitRootsOf(at).top ?? at;
+        for (const hook of hooks) {
+          const path = this.classify(join(top, ".git", "hooks", hook), at).path;
+          const text = written.has(path) ? written.get(path) : this.taskWrote(path) ? readScript(path).text : undefined;
+          if (text) {
+            lines.push(...shellLines(text));
+            by = `the git hook ${hook} \`${words.slice(0, 2).join(" ")}\` runs`;
+          }
         }
       }
     }
@@ -3870,7 +3901,7 @@ export class Permissions {
       const discarded = gitDiscards(unwrapped(item.words));
       if (discarded) {
         const tree = discarded.dir === undefined ? here : discarded.dir === UNKNOWN ? undefined : this.paths.canonical(discarded.dir, here);
-        const top = tree === undefined ? undefined : (gitRoots(tree).top ?? tree);
+        const top = tree === undefined ? undefined : (this.gitRootsOf(tree).top ?? tree);
         if (top !== undefined && !this.inOwnTrees(top)) extra.push({ effects: ["change"], scopes: [{ kind: "path", name: top, says: [displayPath(top, this.home)] }, { kind: "worktree", name: top, says: [displayPath(top, this.home)] }], destroys: true });
       }
       // Inline code's own effects (final pass): the commands it spawns, read as lines of their own, and the processes
@@ -4848,7 +4879,11 @@ export class Permissions {
   /** A tag of that name exists in the repository at `dir`. */
   tagExists(dir: string, name: string): boolean {
     if (name === UNKNOWN || name.startsWith("-")) return false;
-    return spawnSync("git", ["-C", dir, "rev-parse", "-q", "--verify", `refs/tags/${name}`], { stdio: "ignore", timeout: 3000 }).status === 0;
+    const key = `${dir}\0${name}`;
+    if (this.gitCache?.tags.has(key)) return this.gitCache.tags.get(key)!;
+    const exists = spawnSync("git", ["-C", dir, "rev-parse", "-q", "--verify", `refs/tags/${name}`], { stdio: "ignore", timeout: 3000 }).status === 0;
+    this.gitCache?.tags.set(key, exists);
+    return exists;
   }
 
   /** The `owner/name` of the repository `origin` points at in `dir`. */
@@ -4955,11 +4990,12 @@ export class Permissions {
 
   // --- Facts for the risk classifier -----------------------------------------
 
-  private readonly gitFacts = new Map<string, GitFacts | undefined>();
+  private readonly gitFacts: Map<string, GitFacts | undefined>;
   private kubeCurrent: string | null | undefined;
 
   /** What risk.ts needs to know about this machine. */
   riskFacts(): RiskFacts {
+    let places: string[] | undefined;
     return {
       classify: (path, cwd) => (cwd === undefined && !isAbsolute(path) && !path.startsWith("~") ? undefined : this.classify(path, cwd ?? this.cwd)),
       disposable: (path) => this.paths.inWorkspace(path) || this.paths.inScratch(path) || this.paths.isWritableSupport(path),
@@ -4983,7 +5019,7 @@ export class Permissions {
       tainted: (path) => this.taintedPath(path),
       taintedRepo: (dir) => this.taintedRepo(dir),
       secretInside: (dir) => this.secretInside(dir),
-      permissionPlaces: () => this.permissionPlaces(),
+      permissionPlaces: () => (places ??= this.permissionPlaces()),
       installedApp: (path) => this.installedApp(path),
       git: (dir) => this.gitAt(dir),
       inWorkspace: (dir) => this.paths.inWorkspace(this.paths.canonical(dir, this.cwd)),

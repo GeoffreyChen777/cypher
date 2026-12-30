@@ -9,9 +9,11 @@ Two areas are optional; every other job always runs:
 
   rust  Test (Linux), Build (Linux), Lint (macOS) and Test (macOS). Skipped
         only when every changed file is one of NOT_RUST below, files no Rust
-        build or test reads. A path this script has never heard of runs them.
+        build or full test suite needs. The repository-wide source policy runs
+        in the always-on scripts job. An unknown path runs the full Rust jobs.
   ios   Test (iOS). Runs when a changed file is one of IOS below, what the app
         and its tests are built from.
+The two vector stages fill in the other language when only one suite runs.
 
 In ci.yml the changed files are a pull request's whole diff against its base,
 or what a push to main added. When they cannot be determined, and on manual
@@ -30,43 +32,10 @@ EVERYTHING = (
     "scripts/ci/changed_areas.py",
 )
 
-# What `check.sh macos-test` compiles from the iOS app and the binary embeds
-# from the Edge; test_changed_areas.py checks these against their users.
+# What a Rust build or test reads from a directory NOT_RUST otherwise skips;
+# test_changed_areas.py checks these against their users.
 RUST_READS = (
     "apps/edge/src/install.sh",
-    "apps/ios/Cypher/Bots/BotModels.swift",
-    "apps/ios/Cypher/Bots/BotNetwork.swift",
-    "apps/ios/Cypher/Bots/BotRecordSet.swift",
-    "apps/ios/Cypher/Bots/BotRecords.swift",
-    "apps/ios/Cypher/Bots/BotTopics.swift",
-    "apps/ios/Cypher/Bots/MemoryModels.swift",
-    "apps/ios/Cypher/Bots/ParallelTopics.swift",
-    "apps/ios/Cypher/Bots/TopicPlain.swift",
-    "apps/ios/Cypher/Sync/ChatFrames.swift",
-    "apps/ios/Cypher/Sync/CommandSignature.swift",
-    "apps/ios/Cypher/Sync/DeviceTrust.swift",
-    "apps/ios/Cypher/Sync/E2EEnvelope.swift",
-    "apps/ios/Cypher/Sync/E2EFields.swift",
-    "apps/ios/Cypher/Sync/E2EKeys.swift",
-    "apps/ios/Cypher/Sync/E2EPolicy.swift",
-    "apps/ios/Cypher/Sync/E2ERecovery.swift",
-    "apps/ios/Cypher/Sync/PreviewProjection.swift",
-    "apps/ios/Cypher/Sync/StreamPreview.swift",
-    # The vendored Argon2 C, its headers and the bridging header (the e2e vectors link them).
-    "apps/ios/Cypher/Vendor/Argon2/Cypher-Bridging-Header.h",
-    "apps/ios/Cypher/Vendor/Argon2/argon2.c",
-    "apps/ios/Cypher/Vendor/Argon2/argon2.h",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blake2-impl.h",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blake2.h",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blake2b.c",
-    "apps/ios/Cypher/Vendor/Argon2/blake2/blamka-round-ref.h",
-    "apps/ios/Cypher/Vendor/Argon2/core.c",
-    "apps/ios/Cypher/Vendor/Argon2/core.h",
-    "apps/ios/Cypher/Vendor/Argon2/encoding.c",
-    "apps/ios/Cypher/Vendor/Argon2/encoding.h",
-    "apps/ios/Cypher/Vendor/Argon2/ref.c",
-    "apps/ios/Cypher/Vendor/Argon2/thread.c",
-    "apps/ios/Cypher/Vendor/Argon2/thread.h",
 )
 
 NOT_RUST = (
@@ -92,6 +61,17 @@ IOS = (
 )
 
 
+# The two normal test suites each validate the committed wire fixtures.
+# Avoid a second Swift build when XCTest already checks them, except when
+# changing the standalone runners themselves (or explicitly running all CI).
+SWIFT_MIRRORS = (
+    "apps/ios/Cypher/Sync/*", "apps/ios/Cypher/Bots/*",
+    "apps/ios/Cypher/Vendor/Argon2/*", "apps/ios/CypherTests/Sync/*",
+    "apps/ios/CypherTests/Bots/WorkV2Tests.swift",
+)
+RUST_MIRRORS = tuple(f"crates/{name}/*" for name in ("sync", "doc", "trust", "e2e", "proto"))
+
+
 def matches(path, patterns):
     # fnmatch's `*` crosses `/`, so `docs/*` is everything under docs/.
     return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
@@ -104,6 +84,19 @@ def areas(files):
     return {
         "rust": any(path in RUST_READS or not matches(path, NOT_RUST) for path in files),
         "ios": any(matches(path, IOS) for path in files),
+    }
+
+
+def vector_stages(files):
+    full = areas(files)
+    standalone = files is None or any(matches(path, EVERYTHING + (
+        "scripts/tests/*-vectors.swift", "scripts/check.sh",
+    )) for path in files)
+    return {
+        "rust_vectors": not full["rust"] and any(matches(path, SWIFT_MIRRORS) for path in files),
+        "swift_vectors": standalone or (
+            not full["ios"] and any(matches(path, RUST_MIRRORS) for path in files)
+        ),
     }
 
 
@@ -149,7 +142,7 @@ def main():
         files = diff(git("merge-base", options.base, "HEAD").strip(), "HEAD")
     else:
         files = changed_in_ci(os.environ.get("GITHUB_EVENT_NAME", ""), os.environ.get("BEFORE", ""))
-    needed = areas(files)
+    needed = {**areas(files), **vector_stages(files)}
     if files is None:
         print("changed files unknown: every job runs")
     else:

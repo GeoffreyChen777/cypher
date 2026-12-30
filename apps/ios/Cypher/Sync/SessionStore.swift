@@ -58,6 +58,11 @@ final class SessionStore {
     private(set) var connected = false
     /// Client-minted ids of sends the host hasn't materialized yet.
     private(set) var pendingSends: [PendingSend] = []
+    /// Monotonic counter incremented whenever a local send (run, steer, or
+    /// direct side-chat prompt) is successfully queued, so any mounted
+    /// `TranscriptView` knows to re-pin and scroll to the new message even if
+    /// triggered outside `ComposerView` (e.g. tablet sidebar shortcuts).
+    private(set) var localSendSequence: UInt64 = 0
     /// Messages precede the loaded window: the transcript can page back.
     private(set) var hasEarlier = false
     /// The rounds above the loaded window, for the turn scrubber: it reaches
@@ -341,19 +346,34 @@ final class SessionStore {
         }
     }
 
+    /// How many window refreshes (`publishFed` / `project`) were started by
+    /// `refreshWindow` (tests).
+    @ObservationIgnored private(set) var windowRefreshCount = 0
+
+    /// True when the held window includes earlier pages (or fell behind new
+    /// tail messages) and releasing the last hold needs to trim back to the tail.
+    private var windowNeedsTailTrim: Bool {
+        guard let start = windowStart else { return false }
+        let count = fed ? fedEntries.count : Int(doc.getList(id: "messages").len())
+        let tail = max(0, count - Self.openMessages)
+        return start < tail || shownStart < tail
+    }
+
     /// A transcript went on screen: until it lets go, the window only grows.
     func holdWindow() {
         windowHolds += 1
     }
 
     /// A transcript went away for good. With none left, the window follows
-    /// the tail again and drops the pages its reader loaded.
+    /// the tail again and drops the pages its reader loaded — skipping the
+    /// background projection when the window is already at the tail.
     func releaseWindow() {
         windowHolds = max(0, windowHolds - 1)
-        if windowHolds == 0 { refreshWindow() }
+        if windowHolds == 0, windowNeedsTailTrim { refreshWindow() }
     }
 
     private func refreshWindow() {
+        windowRefreshCount += 1
         if fed {
             publishFed()
         } else if started {
@@ -1299,9 +1319,17 @@ final class SessionStore {
             {
                 questions = decoded
             }
+            var answers: [UserInputAnswer] = []
+            if let list = m["answers"]?.listValue,
+                let data = try? JSONSerialization.data(withJSONObject: list.map(\.jsonObject)),
+                let decoded = try? JSONDecoder().decode([UserInputAnswer].self, from: data)
+            {
+                answers = decoded
+            }
             return .input(
                 id: id, requestId: id, questions: questions,
-                resolved: m["resolved"]?.boolValue ?? false)
+                resolved: m["resolved"]?.boolValue ?? false,
+                answers: answers)
         case "error":
             return .error(id: id, message: m["message"]?.stringValue ?? "")
         case "post":
@@ -1405,7 +1433,7 @@ final class SessionStore {
             for part in entry.parts.reversed() {
                 // An empty question list can't be answered, so it must not take
                 // the composer's place — leaving the user with no way to type.
-                if case .input(_, let requestId, let questions, let resolved) = part,
+                if case .input(_, let requestId, let questions, let resolved, _) = part,
                     !resolved, !questions.isEmpty, answeredInputs[requestId] == nil
                 {
                     return (entry.id, requestId, questions)
@@ -1420,7 +1448,7 @@ final class SessionStore {
         var ids = Set<String>()
         for entry in durableEntries {
             for part in entry.parts {
-                if case .input(_, let requestId, _, false) = part { ids.insert(requestId) }
+                if case .input(_, let requestId, _, false, _) = part { ids.insert(requestId) }
             }
         }
         return ids
@@ -1496,6 +1524,7 @@ final class SessionStore {
         if let directTransport { return sendDirect(prompt, isSteer: false, via: directTransport) }
         if offline {
             demoResponder?(prompt, false, MessageComment.fromAgentPrompt(agentPrompt ?? ""))
+            localSendSequence &+= 1
             return true
         }
         let messageId = UUID().uuidString.lowercased()
@@ -1521,6 +1550,7 @@ final class SessionStore {
                 messageId: messageId, text: prompt, at: nowMs(),
                 comments: MessageComment.fromAgentPrompt(agentPrompt ?? "")))
         revision &+= 1
+        localSendSequence &+= 1
         return true
     }
 
@@ -1531,6 +1561,7 @@ final class SessionStore {
         if let directTransport { return sendDirect(prompt, isSteer: true, via: directTransport) }
         if offline {
             demoResponder?(prompt, true, MessageComment.fromAgentPrompt(agentPrompt ?? ""))
+            localSendSequence &+= 1
             return true
         }
         let messageId = UUID().uuidString.lowercased()
@@ -1547,6 +1578,7 @@ final class SessionStore {
                 messageId: messageId, text: prompt, at: nowMs(), isSteer: true,
                 comments: MessageComment.fromAgentPrompt(agentPrompt ?? "")))
         revision &+= 1
+        localSendSequence &+= 1
         return true
     }
 
@@ -1590,6 +1622,7 @@ final class SessionStore {
         guard transport.send(prompt, messageId) else { return false }
         pendingSends.append(PendingSend(messageId: messageId, text: prompt, at: nowMs(), isSteer: isSteer))
         revision &+= 1
+        localSendSequence &+= 1
         return true
     }
 

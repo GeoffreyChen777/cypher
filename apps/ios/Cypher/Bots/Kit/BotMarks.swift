@@ -160,8 +160,8 @@ extension BotWork {
 
 /// A session's state as a mark on a workspace page (items.rs
 /// `session_mark`): the ring while it works, an amber question mark while
-/// it asks, a check when it finished unseen, a red mark when it failed, a
-/// quiet dot at rest.
+/// it asks, a red mark when it failed, and a quiet dot at rest (finished
+/// workspace sessions settle to idle without a green completion checkmark).
 struct WorkspaceSessionMark: View {
     let indicator: ChatIndicator
 
@@ -169,9 +169,8 @@ struct WorkspaceSessionMark: View {
         switch indicator {
         case .working: ProgressRing(state: .running, size: 13)
         case .awaitingInput: BoardGlyph(symbol: "questionmark.circle", color: Theme.warning)
-        case .completed: BoardGlyph(symbol: "checkmark", color: Theme.success)
         case .errored: BoardGlyph(symbol: "xmark.circle", color: Theme.danger)
-        case .idle: Circle().fill(Theme.textFaint.opacity(0.6)).frame(width: 5, height: 5)
+        case .completed, .idle: Circle().fill(Theme.textFaint.opacity(0.6)).frame(width: 5, height: 5)
         }
     }
 }

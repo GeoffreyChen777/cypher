@@ -202,6 +202,10 @@ pub enum MessagePart {
         questions: Vec<UserInputQuestion>,
         #[serde(default)]
         resolved: bool,
+        /// The user's chosen/typed answers when resolved (additive; absent on
+        /// older records and withdrawn/unanswered prompts).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answers: Option<Vec<cypher_proto::UserInputAnswer>>,
     },
     Error {
         id: String,
@@ -267,8 +271,13 @@ impl MessagePart {
                         .as_ref()
                         .map_or(0, |p| serde_json::to_vec(p).map_or(0, |v| v.len()))
             }
-            MessagePart::Input { questions, .. } => {
+            MessagePart::Input {
+                questions, answers, ..
+            } => {
                 serde_json::to_vec(questions).map_or(0, |v| v.len())
+                    + answers
+                        .as_ref()
+                        .map_or(0, |a| serde_json::to_vec(a).map_or(0, |v| v.len()))
             }
             MessagePart::Error { message, .. } => message.len(),
             MessagePart::Reasoning { text, .. } => text.len(),
@@ -469,19 +478,27 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
                     request_id: request_id.clone(),
                     questions: questions.clone(),
                     resolved: false,
+                    answers: None,
                 });
             }
         }
-        AgentEvent::InputResolved { request_id } => {
+        AgentEvent::InputResolved {
+            request_id,
+            answers: incoming,
+        } => {
             for p in out.iter_mut() {
                 if let MessagePart::Input {
                     request_id: rid,
                     resolved,
+                    answers,
                     ..
                 } = p
                     && rid == request_id
                 {
                     *resolved = true;
+                    if let Some(incoming) = incoming.as_ref().filter(|a| !a.is_empty()) {
+                        *answers = Some(incoming.clone());
+                    }
                 }
             }
         }

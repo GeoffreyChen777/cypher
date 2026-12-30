@@ -291,10 +291,9 @@ struct WorkspaceSidebarBoard: View {
     }
 
     private func boardContent(bot: Bot, data: any WorkspaceData) -> some View {
+        let tree = data.chatTree
         let notice = data.boardNotice(bot)
-        let needRows = data.boardNeedRows(bot)
-        let focusedChatId = model.focusedTopicChatId(for: bot)
-        let openTopicsList = data.openTopics(of: bot, primaryChat: focusedChatId)
+        let needRows = data.boardNeedRows(bot, tree: tree)
         let projects = data.boardProjects(bot)
         let archivedTopicsList = data.archivedTopics(of: bot.id)
         let shortcuts = data.shortcuts(of: bot.id)
@@ -314,12 +313,28 @@ struct WorkspaceSidebarBoard: View {
                     if !needRows.isEmpty {
                         needsYouCard(rows: needRows, bot: bot, drawn: drawn)
                     }
-                    topicsCard(
+                    SidebarTopicsCard(
                         bot: bot,
                         data: data,
-                        topics: openTopicsList,
-                        focusedChatId: focusedChatId,
-                        drawn: drawn)
+                        tree: tree,
+                        drawn: drawn,
+                        shell: shell,
+                        isCollapsed: collapsed.contains(.topics),
+                        actionsBusy: actions.busy,
+                        onToggleCollapsed: {
+                            withAnimation(Motion.collapse) {
+                                if collapsed.remove(.topics) == nil {
+                                    collapsed.insert(.topics)
+                                }
+                            }
+                        },
+                        onNewTopic: { confirmNewTopicBotId = bot.id },
+                        onArchiveTopic: { chatId in
+                            actions.run {
+                                _ = try await model.archiveWorkspaceTopic(botId: bot.id, chatId: chatId)
+                            }
+                        },
+                        onToggleRightDetail: toggle)
 
                     // Subtle zone boundary separating Active Topics from Workspace Base.
                     Rectangle()
@@ -495,8 +510,10 @@ struct WorkspaceSidebarBoard: View {
 
         return Button {
             if case .chat(let chatId) = row.item {
+                if shell.isLeftSidebarDrawer {
+                    shell.closeLeftDrawer()
+                }
                 model.selectWorkspaceTopic(botId: bot.id, chatId: chatId)
-                shell.closeLeftDrawer()
             } else if let target {
                 toggle(target)
             }
@@ -527,283 +544,6 @@ struct WorkspaceSidebarBoard: View {
         .hoverEffect(.highlight)
         .padding(.horizontal, 4)
         .accessibilityIdentifier("need-\(row.id)")
-    }
-
-    // MARK: - Active Topics card (with shallow 2-level child spine)
-
-    private func topicsCard(
-        bot: Bot,
-        data: any WorkspaceData,
-        topics: [BotSegment],
-        focusedChatId: String,
-        drawn: Set<WorkspaceBoardCard>
-    ) -> some View {
-        let isCollapsed = collapsed.contains(.topics)
-        let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
-
-        // Legacy workspaces without `botSegments` rows still surface their primary chat.
-        let displayedTopics: [BotSegment] =
-            topics.isEmpty
-            ? [
-                BotSegment(
-                    id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
-                    openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
-            ]
-            : topics
-
-        return VStack(alignment: .leading, spacing: 2) {
-            cardHeader(
-                title: "Topics",
-                card: .topics,
-                botId: bot.id,
-                drawn: drawn,
-                isCollapsed: isCollapsed,
-                identifier: "board-topics-header"
-            ) {
-                Button {
-                    confirmNewTopicBotId = bot.id
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Theme.textMuted)
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .hoverEffect(.highlight)
-                .disabled(actions.busy)
-                .accessibilityLabel("New topic")
-                .accessibilityIdentifier("board-new-topic")
-            }
-
-            if !isCollapsed {
-                TimelineView(.everyMinute) { context in
-                    let now = Int64(context.date.timeIntervalSince1970 * 1000)
-                    let tree = data.chatTree
-                    VStack(alignment: .leading, spacing: 2) {
-                        if let softCapHint {
-                            Text(softCapHint)
-                                .font(Theme.sans(11, relativeTo: .caption2))
-                                .foregroundStyle(Theme.textFaint)
-                                .lineLimit(2)
-                                .padding(.horizontal, 12)
-                                .padding(.bottom, 4)
-                                .accessibilityIdentifier("board-topics-cap-hint")
-                        }
-                        ForEach(displayedTopics) { segment in
-                            let activity = data.topicActivity(for: segment.chatId, tree: tree, now: now)
-                            let indicator = data.chat(id: segment.chatId).map { model.indicator(for: $0) } ?? .idle
-                            let children = data.topicSpineChildren(of: segment.chatId, tree: tree, now: now)
-                            topicRowWithSpine(
-                                segment: segment,
-                                bot: bot,
-                                data: data,
-                                activity: activity,
-                                indicator: indicator,
-                                children: children,
-                                isFocusedTopic: segment.chatId == focusedChatId,
-                                canArchive: !topics.isEmpty,
-                                now: now)
-                        }
-                    }
-                    .padding(.bottom, 6)
-                }
-            }
-        }
-        .sidebarFocusedCardPlate(card: .topics, botId: bot.id, drawn: drawn, shell: shell)
-    }
-
-    @ViewBuilder
-    private func topicRowWithSpine(
-        segment: BotSegment,
-        bot: Bot,
-        data: any WorkspaceData,
-        activity: TopicActivity,
-        indicator: ChatIndicator,
-        children: [TopicSpineChild],
-        isFocusedTopic: Bool,
-        canArchive: Bool,
-        now: Int64
-    ) -> some View {
-        let wtLabel = worktreeChipLabel(segment.worktreePath)
-        let cornerTime: String? =
-            activity.status == .idle
-            ? relativeTime(activity.lastActivityAt > 0 ? activity.lastActivityAt : (segment.lastAt ?? segment.openedAt))
-            : nil
-
-        VStack(alignment: .leading, spacing: 1) {
-            Button {
-                model.selectWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
-                shell.closeLeftDrawer()
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .center, spacing: Self.rowMarkGap) {
-                        TopicLeadingMark(status: activity.status, indicator: indicator, isFocused: isFocusedTopic)
-                            .frame(width: Self.rowMarkWidth)
-                        Text(singleLine(segment.cardTitle))
-                            .font(
-                                Theme.sans(
-                                    12.5, weight: isFocusedTopic ? .semibold : .regular, relativeTo: .footnote)
-                            )
-                            .foregroundStyle(
-                                isFocusedTopic || activity.status == .unread ? Theme.text : Theme.text.opacity(0.86)
-                            )
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let cornerTime {
-                            Text(cornerTime)
-                                .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
-                                .foregroundStyle(Theme.textFaint)
-                                .monospacedDigit()
-                                .fixedSize()
-                        }
-                    }
-                    if let wtLabel {
-                        TopicWorktreeChip(label: wtLabel)
-                            .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
-                    }
-                }
-                .padding(.horizontal, Self.rowHorizontalPad)
-                .padding(.vertical, 6)
-                .background(
-                    isFocusedTopic ? Theme.text.opacity(0.08) : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .hoverEffect(.highlight)
-            .padding(.horizontal, 4)
-            .contextMenu {
-                Button("Focus topic", systemImage: "bubble.left") {
-                    model.selectWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
-                    shell.closeLeftDrawer()
-                }
-                if canArchive {
-                    Divider()
-                    Button("Archive topic", systemImage: "archivebox") {
-                        actions.run {
-                            _ = try await model.archiveWorkspaceTopic(botId: bot.id, chatId: segment.chatId)
-                        }
-                    }
-                }
-            }
-            .accessibilityAddTraits(isFocusedTopic ? .isSelected : [])
-            .accessibilityIdentifier("board-topic-\(segment.chatId)")
-
-            // Strictly shallow 2-level vertical hairline spine for live/unread
-            // `Work` and live topic-scoped `Routine` children only.
-            if !children.isEmpty {
-                HStack(alignment: .top, spacing: 0) {
-                    Rectangle()
-                        .fill(Theme.border.opacity(0.65))
-                        .frame(width: 1)
-                        .padding(.vertical, 4)
-                    VStack(alignment: .leading, spacing: 1) {
-                        ForEach(children, id: \.listId) { child in
-                            spineChildRow(
-                                child: child,
-                                bot: bot,
-                                data: data,
-                                now: now)
-                        }
-                    }
-                    .padding(.leading, 8)
-                }
-                .padding(.leading, 19)
-                .padding(.trailing, 4)
-                .padding(.bottom, 2)
-            }
-        }
-    }
-
-    /// Tapping a 2-level spine child opens Right Detail Panel WITHOUT switching
-    /// the focused center Topic, and dispatches seen state for unread items.
-    private func spineChildRow(
-        child: TopicSpineChild,
-        bot: Bot,
-        data: any WorkspaceData,
-        now: Int64
-    ) -> some View {
-        let target: RightDetailTarget =
-            switch child.kind {
-            case .work: .botPage(botId: bot.id, page: .workItem(child.id))
-            case .routine: .botPage(botId: bot.id, page: .routine(child.id))
-            }
-        let work = child.kind == .work ? data.work(id: child.id) : nil
-        let routine = child.kind == .routine ? data.routine(id: child.id) : nil
-        // Main-parity icon-only status: no status words or bright blue dots;
-        // finished unread Work shows green check / red X on the left and quiet
-        // relative time on the right; unread Routines use medium title + subtle
-        // 4.5 pt neutral dot beside the next schedule time.
-        let showRoutineUnread = child.kind == .routine && child.status == .unread
-        let note: String? =
-            switch child.kind {
-            case .work:
-                work.flatMap {
-                    spineWorkCorner(work: $0, status: child.status, now: now) { ts, _ in relativeTime(ts) }
-                }
-            case .routine:
-                if let routine {
-                    switch child.status {
-                    case .running:
-                        routine.lastRun.map { BotTime.span(now - $0.at) }
-                    case .awaitingInput:
-                        nil
-                    case .unread, .idle, .waiting:
-                        if case .next(let at) = BoardRoutineState(routine, now: now) {
-                            BotTime.next(at, now: now)
-                        } else {
-                            nil
-                        }
-                    }
-                } else {
-                    nil
-                }
-            }
-
-        return Button {
-            toggle(target)
-            switch child.kind {
-            case .work:
-                if work?.isUnread == true {
-                    Task { try? await model.markBotWorkSeen(workId: child.id) }
-                }
-            case .routine:
-                if routine?.hasUnreadRun == true {
-                    Task { try? await model.markBotRoutineSeen(routineId: child.id) }
-                }
-            }
-        } label: {
-            HStack(alignment: .center, spacing: 6) {
-                SpineChildMark(child: child, work: work, routine: routine)
-                    .frame(width: 14)
-                SidebarSelectableRowTitle(
-                    text: singleLine(child.title),
-                    target: target,
-                    shell: shell,
-                    size: 12,
-                    relativeTo: .caption,
-                    emphasize: showRoutineUnread,
-                    unselectedColor: Theme.textMuted)
-                if showRoutineUnread {
-                    UnreadDot()
-                }
-                if let note {
-                    Text(note)
-                        .font(Theme.sans(10, weight: .medium, relativeTo: .caption2))
-                        .foregroundStyle(Theme.textFaint)
-                        .monospacedDigit()
-                        .fixedSize()
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 5)
-            .sidebarRowSelectionPlate(target: target, shell: shell, cornerRadius: 7)
-        }
-        .buttonStyle(.plain)
-        .hoverEffect(.highlight)
-        .accessibilityIdentifier("board-spine-\(child.kind.rawValue)-\(child.id)")
     }
 
     // MARK: - Routines card (standing workspace routines only)
@@ -1098,15 +838,13 @@ struct WorkspaceSidebarBoard: View {
             Image(systemName: "questionmark.circle")
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(Theme.warning)
-        case .completed:
-            Image(systemName: "checkmark")
-                .font(.system(size: 10.5, weight: .bold))
-                .foregroundStyle(Theme.success)
         case .errored:
             Image(systemName: "xmark.circle")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(Theme.danger)
-        case .idle:
+        // Defense-in-depth: workspace sessions settle to .idle in
+        // `chatIndicator`, and never paint a green check on Projects card rows.
+        case .completed, .idle:
             Color.clear.frame(width: 1, height: 1)
         }
     }
@@ -1519,6 +1257,343 @@ struct WorkspaceSidebarBoard: View {
     }
 }
 
+// MARK: - Isolated Active Topics card & leaf focus modifiers
+
+/// Leaf modifier observing `model.focusedTopicChatId(for: bot) == chatId` so
+/// switching between open parallel topics animates ONLY the affected topic
+/// rows' highlight plates without invalidating `WorkspaceSidebarBoard` or even
+/// `SidebarTopicsCard` when open topic count is within `openTopicsSoftCap`.
+private struct SidebarTopicRowFocusPlate: ViewModifier {
+    @Environment(AppModel.self) private var model
+    let bot: Bot
+    let chatId: String
+
+    func body(content: Content) -> some View {
+        let isFocused = model.focusedTopicChatId(for: bot) == chatId
+        content
+            .background(
+                isFocused ? Theme.text.opacity(0.08) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .motionAnimation(Motion.fadeQuick, value: isFocused)
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .accessibilityAddTraits(isFocused ? .isSelected : [])
+    }
+}
+
+/// Leaf topic title isolating focus-weight/color observation from the topic list.
+private struct SidebarTopicRowTitle: View {
+    @Environment(AppModel.self) private var model
+    let bot: Bot
+    let chatId: String
+    let title: String
+    let isUnread: Bool
+
+    var body: some View {
+        let isFocused = model.focusedTopicChatId(for: bot) == chatId
+        Text(title)
+            .font(Theme.sans(12.5, weight: isFocused ? .semibold : .regular, relativeTo: .footnote))
+            .foregroundStyle(isFocused || isUnread ? Theme.text : Theme.text.opacity(0.86))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Leaf leading status mark isolating focus observation from the topic list.
+private struct SidebarTopicLeadingMark: View {
+    @Environment(AppModel.self) private var model
+    let bot: Bot
+    let chatId: String
+    let status: TopicStatus
+    let indicator: ChatIndicator
+
+    var body: some View {
+        let isFocused = model.focusedTopicChatId(for: bot) == chatId
+        TopicLeadingMark(status: status, indicator: indicator, isFocused: isFocused)
+    }
+}
+
+/// Isolated Active Topics section for `WorkspaceSidebarBoard`. Keeps
+/// `model.focusedTopicChatByBot` completely out of `WorkspaceSidebarBoard.body`
+/// (and out of this card's body too whenever open count <= `openTopicsSoftCap`)
+/// so tapping a topic never re-evaluates Needs you, Routines, Projects,
+/// Connections, History, or Shortcuts.
+private struct SidebarTopicsCard: View {
+    @Environment(AppModel.self) private var model
+    let bot: Bot
+    let data: any WorkspaceData
+    let tree: ChatTree
+    let drawn: Set<WorkspaceBoardCard>
+    let shell: TabletShellController
+    let isCollapsed: Bool
+    let actionsBusy: Bool
+    let onToggleCollapsed: () -> Void
+    let onNewTopic: () -> Void
+    let onArchiveTopic: (String) -> Void
+    let onToggleRightDetail: (RightDetailTarget) -> Void
+
+    private static let rowMarkWidth: CGFloat = 15
+    private static let rowMarkGap: CGFloat = 8
+    private static let rowHorizontalPad: CGFloat = 8
+
+    var body: some View {
+        let allOpen = data.allOpenTopics(of: bot.id)
+        // `openTopics` only consults `primaryChat` when capping above
+        // `openTopicsSoftCap`; skipping that read at or below the cap keeps
+        // even this card's body out of topic-switch invalidations.
+        let primaryForCap: String? =
+            allOpen.count > openTopicsSoftCap ? model.focusedTopicChatId(for: bot) : nil
+        let topics = data.openTopics(of: bot, primaryChat: primaryForCap, tree: tree)
+        let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
+
+        // Legacy workspaces without `botSegments` rows still surface their primary chat.
+        let displayedTopics: [BotSegment] =
+            topics.isEmpty
+            ? [
+                BotSegment(
+                    id: bot.chatId, botId: bot.id, chatId: bot.chatId, seq: 1, state: .open, reason: .first,
+                    openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
+            ]
+            : topics
+
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Button(action: onToggleCollapsed) {
+                    HStack(spacing: 5) {
+                        SidebarCardTitle(title: "Topics", card: .topics, botId: bot.id, drawn: drawn, shell: shell)
+                        if isCollapsed {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Theme.textFaint)
+                        }
+                        Spacer(minLength: 4)
+                    }
+                    .frame(height: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("board-topics-header")
+
+                Button(action: onNewTopic) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.textMuted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                .disabled(actionsBusy)
+                .accessibilityLabel("New topic")
+                .accessibilityIdentifier("board-new-topic")
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+
+            if !isCollapsed {
+                TimelineView(.everyMinute) { context in
+                    let now = Int64(context.date.timeIntervalSince1970 * 1000)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let softCapHint {
+                            Text(softCapHint)
+                                .font(Theme.sans(11, relativeTo: .caption2))
+                                .foregroundStyle(Theme.textFaint)
+                                .lineLimit(2)
+                                .padding(.horizontal, 12)
+                                .padding(.bottom, 4)
+                                .accessibilityIdentifier("board-topics-cap-hint")
+                        }
+                        ForEach(displayedTopics) { segment in
+                            let activity = data.topicActivity(for: segment.chatId, tree: tree, now: now)
+                            let indicator = data.chat(id: segment.chatId).map { model.indicator(for: $0) } ?? .idle
+                            let children = data.topicSpineChildren(of: segment.chatId, tree: tree, now: now)
+                            topicRowWithSpine(
+                                segment: segment,
+                                activity: activity,
+                                indicator: indicator,
+                                children: children,
+                                canArchive: !topics.isEmpty,
+                                now: now)
+                        }
+                    }
+                    .padding(.bottom, 6)
+                }
+            }
+        }
+        .sidebarFocusedCardPlate(card: .topics, botId: bot.id, drawn: drawn, shell: shell)
+    }
+
+    private func selectTopic(_ chatId: String) {
+        if shell.isLeftSidebarDrawer {
+            shell.closeLeftDrawer()
+        }
+        model.selectWorkspaceTopic(botId: bot.id, chatId: chatId)
+    }
+
+    @ViewBuilder
+    private func topicRowWithSpine(
+        segment: BotSegment,
+        activity: TopicActivity,
+        indicator: ChatIndicator,
+        children: [TopicSpineChild],
+        canArchive: Bool,
+        now: Int64
+    ) -> some View {
+        let wtLabel = worktreeChipLabel(segment.worktreePath)
+        let cornerTime: String? =
+            activity.status == .idle
+            ? relativeTime(activity.lastActivityAt > 0 ? activity.lastActivityAt : (segment.lastAt ?? segment.openedAt))
+            : nil
+
+        VStack(alignment: .leading, spacing: 1) {
+            Button {
+                selectTopic(segment.chatId)
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .center, spacing: Self.rowMarkGap) {
+                        SidebarTopicLeadingMark(
+                            bot: bot, chatId: segment.chatId, status: activity.status, indicator: indicator
+                        )
+                        .frame(width: Self.rowMarkWidth)
+                        SidebarTopicRowTitle(
+                            bot: bot, chatId: segment.chatId, title: singleLine(segment.cardTitle),
+                            isUnread: activity.status == .unread)
+                        if let cornerTime {
+                            Text(cornerTime)
+                                .font(Theme.sans(10.5, weight: .medium, relativeTo: .caption2))
+                                .foregroundStyle(Theme.textFaint)
+                                .monospacedDigit()
+                                .fixedSize()
+                        }
+                    }
+                    if let wtLabel {
+                        TopicWorktreeChip(label: wtLabel)
+                            .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
+                    }
+                }
+                .padding(.horizontal, Self.rowHorizontalPad)
+                .padding(.vertical, 6)
+                .modifier(SidebarTopicRowFocusPlate(bot: bot, chatId: segment.chatId))
+            }
+            .buttonStyle(.plain)
+            .hoverEffect(.highlight)
+            .padding(.horizontal, 4)
+            .contextMenu {
+                Button("Focus topic", systemImage: "bubble.left") {
+                    selectTopic(segment.chatId)
+                }
+                if canArchive {
+                    Divider()
+                    Button("Archive topic", systemImage: "archivebox") {
+                        onArchiveTopic(segment.chatId)
+                    }
+                }
+            }
+            .accessibilityIdentifier("board-topic-\(segment.chatId)")
+
+            // Strictly shallow 2-level vertical hairline spine for live/unread
+            // `Work` and live topic-scoped `Routine` children only.
+            if !children.isEmpty {
+                HStack(alignment: .top, spacing: 0) {
+                    Rectangle()
+                        .fill(Theme.border.opacity(0.65))
+                        .frame(width: 1)
+                        .padding(.vertical, 4)
+                    VStack(alignment: .leading, spacing: 1) {
+                        ForEach(children, id: \.listId) { child in
+                            spineChildRow(child: child, now: now)
+                        }
+                    }
+                    .padding(.leading, 8)
+                }
+                .padding(.leading, 19)
+                .padding(.trailing, 4)
+                .padding(.bottom, 2)
+            }
+        }
+    }
+
+    /// Tapping a 2-level spine child opens Right Detail Panel WITHOUT switching
+    /// the focused center Topic, and dispatches seen state for unread items.
+    private func spineChildRow(child: TopicSpineChild, now: Int64) -> some View {
+        let target: RightDetailTarget =
+            switch child.kind {
+            case .work: .botPage(botId: bot.id, page: .workItem(child.id))
+            case .routine: .botPage(botId: bot.id, page: .routine(child.id))
+            }
+        let work = child.kind == .work ? data.work(id: child.id) : nil
+        let routine = child.kind == .routine ? data.routine(id: child.id) : nil
+        let showRoutineUnread = child.kind == .routine && child.status == .unread
+        let note: String? =
+            switch child.kind {
+            case .work:
+                work.flatMap {
+                    spineWorkCorner(work: $0, status: child.status, now: now) { ts, _ in relativeTime(ts) }
+                }
+            case .routine:
+                if let routine {
+                    switch child.status {
+                    case .running:
+                        routine.lastRun.map { BotTime.span(now - $0.at) }
+                    case .awaitingInput:
+                        nil
+                    case .unread, .idle, .waiting:
+                        if case .next(let at) = BoardRoutineState(routine, now: now) {
+                            BotTime.next(at, now: now)
+                        } else {
+                            nil
+                        }
+                    }
+                } else {
+                    nil
+                }
+            }
+
+        return Button {
+            onToggleRightDetail(target)
+            switch child.kind {
+            case .work:
+                if work?.isUnread == true {
+                    Task { try? await model.markBotWorkSeen(workId: child.id) }
+                }
+            case .routine:
+                if routine?.hasUnreadRun == true {
+                    Task { try? await model.markBotRoutineSeen(routineId: child.id) }
+                }
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 6) {
+                SpineChildMark(child: child, work: work, routine: routine)
+                    .frame(width: 14)
+                SidebarSelectableRowTitle(
+                    text: singleLine(child.title),
+                    target: target,
+                    shell: shell,
+                    size: 12,
+                    relativeTo: .caption,
+                    emphasize: showRoutineUnread,
+                    unselectedColor: Theme.textMuted)
+                if showRoutineUnread {
+                    UnreadDot()
+                }
+                if let note {
+                    Text(note)
+                        .font(Theme.sans(10, weight: .medium, relativeTo: .caption2))
+                        .foregroundStyle(Theme.textFaint)
+                        .monospacedDigit()
+                        .fixedSize()
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .sidebarRowSelectionPlate(target: target, shell: shell, cornerRadius: 7)
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .accessibilityIdentifier("board-spine-\(child.kind.rawValue)-\(child.id)")
+    }
+}
+
 // MARK: - Pinned Shortcuts footer
 
 /// Pinned bottom footer in `WorkspaceSidebarBoard` displaying wrapping neutral
@@ -1531,7 +1606,6 @@ private struct SidebarShortcutsFooter: View {
     let delete: (BotShortcut) -> Void
 
     @State private var asking: BotShortcut?
-    @State private var input = ""
     @State private var sent: String?
     @State private var failure: String?
 
@@ -1560,18 +1634,7 @@ private struct SidebarShortcutsFooter: View {
         .padding(.top, 8)
         .padding(.bottom, 14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .alert(
-            asking?.label ?? "Shortcut",
-            isPresented: Binding(get: { asking != nil }, set: { if !$0 { asking = nil } }),
-            presenting: asking
-        ) { shortcut in
-            TextField("Optional text", text: $input)
-            Button("Cancel", role: .cancel) {}
-            Button("Send") { fire(shortcut, input: input) }
-                .disabled(shortcut.request(with: input).isEmpty)
-        } message: { shortcut in
-            Text(clip(shortcut.request, max: 160))
-        }
+        .modifier(ShortcutSendConfirmation(pending: $asking, send: fire))
         .accessibilityIdentifier("workspace-shortcuts")
     }
 
@@ -1580,12 +1643,7 @@ private struct SidebarShortcutsFooter: View {
         let done = sent == shortcut.id
 
         return Button {
-            if shortcut.wantsInput {
-                input = ""
-                asking = shortcut
-            } else {
-                fire(shortcut, input: "")
-            }
+            asking = shortcut
         } label: {
             HStack(spacing: 5) {
                 Image(systemName: done ? "checkmark" : BotStyle.shortcutSymbol(shortcut.icon))
@@ -1615,12 +1673,11 @@ private struct SidebarShortcutsFooter: View {
             Divider()
             Button("Delete", systemImage: "trash", role: .destructive) { delete(shortcut) }
         }
-        .accessibilityHint(shortcut.wantsInput ? "Asks for optional text, then sends" : "Sends this request")
+        .accessibilityHint("Shows the request for confirmation before sending")
         .accessibilityIdentifier("shortcut-\(shortcut.id)")
     }
 
-    private func fire(_ shortcut: BotShortcut, input: String) {
-        let request = shortcut.wantsInput ? shortcut.request(with: input) : shortcut.request
+    private func fire(_ shortcut: BotShortcut, request: String) {
         guard send(request) else {
             failure = "Couldn't send \(shortcut.label). Please retry."
             return

@@ -89,6 +89,8 @@ extension AppModel {
     }
 
     func enterDemoMode() {
+        resetCatalogCaches()
+        activeWorkspaceId = nil
         demo = DemoDataset.standard()
         demo?.markEncryptedForDemo()
         // The demo's account, not saved: an initial, never a network picture.
@@ -125,6 +127,8 @@ extension AppModel {
         sessionStores.values.forEach { $0.stop() }
         sessionStores.removeAll()
         recentSessionIds.removeAll()
+        activeWorkspaceId = nil
+        resetCatalogCaches()
         config = nil
         demo = nil
         Keychain.delete(key: "accessToken")
@@ -151,6 +155,8 @@ extension AppModel {
         self.config?.trust?.stop()
         self.config?.e2e?.stop()
         self.config?.invalidate()
+        activeWorkspaceId = nil
+        resetCatalogCaches()
         let config = AppConfig(
             edgeURL: url, mode: mode, userId: userId, orgId: orgId,
             deviceId: deviceId, deviceName: deviceName,

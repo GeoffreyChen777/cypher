@@ -52,13 +52,23 @@ pub struct GoalsControl {
     busy: bool,
     error: Option<String>,
     task: Option<Task<()>>,
+    bare: bool,
     _target_observer: Subscription,
 }
 
 impl GoalsControl {
-    pub fn new(
+    pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        bare: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let generation = target.read(cx).generation();
@@ -82,10 +92,30 @@ impl GoalsControl {
             busy: false,
             error: None,
             task: None,
+            bare,
             _target_observer: target_observer,
         };
         page.call(None, cx);
         page
+    }
+
+    pub fn summary_badge(&self) -> (SharedString, bool) {
+        match &self.limits {
+            Loadable::Ready(limits) => {
+                let turns = match limits.automatic_turns {
+                    Some(n) => format!("{n} turns"),
+                    None => "Unlimited".into(),
+                };
+                let label = if limits.retry_usage_limits {
+                    format!("{turns} · Retry on")
+                } else {
+                    turns
+                };
+                (label.into(), limits.retry_usage_limits)
+            }
+            Loadable::Error(_) => ("Error".into(), false),
+            _ => ("Loading…".into(), false),
+        }
     }
 
     /// Load the limits (`save: None`) or save new ones.
@@ -208,45 +238,32 @@ impl Render for GoalsControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let Loadable::Ready(limits) = self.limits.clone() else {
+            let loading = div()
+                .text_size(px(12.0))
+                .text_color(theme.text_muted)
+                .child(match &self.limits {
+                    Loadable::Error(error) => SharedString::from(error.clone()),
+                    _ => "Loading the goal limits…".into(),
+                });
+            if self.bare {
+                return div()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .child(loading)
+                    .into_any_element();
+            }
             return widgets::section_card(&theme)
                 .mt(px(24.0))
                 .p(px(16.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(match &self.limits {
-                            Loadable::Error(error) => SharedString::from(error.clone()),
-                            _ => "Loading the goal limits…".into(),
-                        }),
-                )
+                .child(loading)
                 .into_any_element();
         };
         let retry = limits.retry_usage_limits;
-        widgets::section_card(&theme)
-            .mt(px(24.0))
-            .child(
-                div()
-                    .px(px(20.0))
-                    .py(px(18.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(widgets::row_tile(&theme, crate::kit::icons::FLAG))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(widgets::row_title(&theme, "Goals"))
-                            .child(
-                                div()
-                                    .mt(px(3.0))
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
-                                    .child("When a chat\u{2019}s /goal pauses on its own, on this device"),
-                            ),
-                    ),
-            )
+        let rows = div()
+            .flex()
+            .flex_col()
             .child(self.choice_row(
                 &theme,
                 ChoiceRow {
@@ -295,7 +312,9 @@ impl Render for GoalsControl {
                                     .mt(px(3.0))
                                     .text_size(px(11.5))
                                     .text_color(theme.text_muted)
-                                    .child("Wait 15 minutes and continue, instead of stopping the goal."),
+                                    .child(
+                                        "Wait 15 minutes and continue, instead of stopping the goal.",
+                                    ),
                             ),
                     )
                     .child(widgets::toggle_switch(&theme, retry)),
@@ -310,11 +329,40 @@ impl Render for GoalsControl {
                         .child("Saving…"),
                 )
             })
-            .children(
-                self.error
-                    .clone()
-                    .map(|error| div().px(px(20.0)).pb(px(14.0)).child(widgets::error_strip(&theme, error))),
+            .children(self.error.clone().map(|error| {
+                div()
+                    .px(px(20.0))
+                    .pb(px(14.0))
+                    .child(widgets::error_strip(&theme, error))
+            }));
+        if self.bare {
+            return rows.into_any_element();
+        }
+        widgets::section_card(&theme)
+            .mt(px(24.0))
+            .child(
+                div()
+                    .px(px(20.0))
+                    .py(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(widgets::row_tile(&theme, crate::kit::icons::FLAG))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(widgets::row_title(&theme, "Goals"))
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("When a chat\u{2019}s /goal pauses on its own, on this device"),
+                            ),
+                    ),
             )
+            .child(rows)
             .into_any_element()
     }
 }

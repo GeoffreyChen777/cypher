@@ -405,14 +405,23 @@ struct RoutinePage: View {
                 default: BotStatusText(BotStatusLabel(when, .muted, symbol: "checkmark"))
                 }
                 if let summary = run.summary?.trimmingCharacters(in: .whitespacesAndNewlines), !summary.isEmpty {
-                    BotMarkdown(text: summary, cacheKey: "routine-\(routine.id)-summary")
-                        .padding(.vertical, 2)
+                    BotMarkdownListRows(
+                        text: summary,
+                        cacheKey: "routine-\(routine.id)-summary",
+                        verticalPadding: 2)
                 }
             } header: {
                 ListSectionHeader(title: "Last run")
             }
             .groupedRowStyle()
         }
+    }
+
+    /// Routine session rows show a live status mark only while running, asking,
+    /// or errored; settled runs (including hidden workspace routine threads
+    /// whose `chatIndicator` is `.completed`) keep the quiet chat glyph.
+    static func showsLiveSessionMark(_ indicator: ChatIndicator) -> Bool {
+        indicator != .idle && indicator != .completed
     }
 
     /// The sessions its runs happen in: the standing one scheduled runs
@@ -432,8 +441,9 @@ struct RoutinePage: View {
                         title: session.label, sub: chat == nil ? "Not on this device yet" : nil,
                         trailing: chat.map { BotTime.ago($0.lastMessageAt ?? $0.createdAt) }
                     ) {
-                        if let chat, model.indicator(for: chat) != .idle {
-                            WorkspaceSessionMark(indicator: model.indicator(for: chat))
+                        let indicator = chat.map { model.indicator(for: $0) } ?? .idle
+                        if Self.showsLiveSessionMark(indicator) {
+                            WorkspaceSessionMark(indicator: indicator)
                         } else {
                             BoardGlyph(symbol: "bubble.left")
                         }

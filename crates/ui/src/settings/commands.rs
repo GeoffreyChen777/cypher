@@ -56,15 +56,26 @@ pub struct CommandsPage {
     load_task: Option<Task<()>>,
     /// "Your commands" (docs/design/commands.md §5.4): the owner's custom commands.
     custom: Entity<CustomCommandsControl>,
+    embedded: bool,
 }
 
 impl EventEmitter<CommandsEvent> for CommandsPage {}
 
 impl CommandsPage {
-    pub fn new(
+    pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
         shown: Vec<String>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, shown, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        shown: Vec<String>,
+        embedded: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let generation = target.read(cx).generation();
@@ -94,6 +105,7 @@ impl CommandsPage {
             shown,
             advanced_open: HashSet::new(),
             load_task: None,
+            embedded,
         };
         page.load(cx);
         page
@@ -392,7 +404,7 @@ impl Render for CommandsPage {
                         .text_size(px(13.0))
                         .text_color(theme.text_muted)
                         .child(SharedString::from(
-                            "No slash commands yet. Install Pi and extensions in Agents.",
+                            "No slash commands yet. Download the Agent Runtime in Providers.",
                         )),
                 )
                 .into_any_element(),
@@ -427,25 +439,35 @@ impl Render for CommandsPage {
             _ => None,
         };
 
+        let content = div()
+            .flex()
+            .flex_col()
+            .when(!self.embedded, |el| {
+                el.child(widgets::page_header(&theme, "Commands", visible_count))
+            })
+            .child(
+                widgets::page_subtitle(
+                    &theme,
+                    "The composer's / menu shows only the commands you turn on here. A hidden command still runs if you type it. Saved on this client only.",
+                )
+                .when(self.embedded, |el| el.mt(px(0.0)))
+                .max_w(px(560.0))
+                .line_height(px(20.0)),
+            )
+            .child(div().mt(px(20.0)).child(self.custom.clone()))
+            .when_some(self.target.read(cx).unavailable(cx), |el, error| {
+                el.child(widgets::warning_strip(&theme, error))
+            })
+            .child(body);
+
+        if self.embedded {
+            return div().id("commands-page").w_full().child(content);
+        }
+
         div()
             .id("commands-page")
             .size_full()
             .overflow_y_scroll()
-            .child(
-                widgets::page_column()
-                    .child(widgets::page_header(&theme, "Commands", visible_count))
-                    .child(
-                        widgets::page_subtitle(
-                            &theme,
-                            "The composer's / menu shows only the commands you turn on here. A hidden command still runs if you type it. Saved on this client only.",
-                        )
-                        .max_w(px(560.0))
-                        .line_height(px(20.0)),
-                    )
-                    .child(div().mt(px(20.0)).child(self.custom.clone()))
-                    .when_some(self.target.read(cx).unavailable(cx), |el, error|
-                        el.child(widgets::warning_strip(&theme, error)))
-                    .child(body),
-            )
+            .child(widgets::page_column().child(content))
     }
 }

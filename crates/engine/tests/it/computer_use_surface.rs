@@ -928,7 +928,7 @@ async fn v3_permission_prompt_summary_show_app_polling_auto_resume_and_gentle_co
                     .await
                     .unwrap()
                     .unwrap();
-                if let AgentEvent::InputResolved { request_id } = je.event {
+                if let AgentEvent::InputResolved { request_id, .. } = je.event {
                     break request_id;
                 }
             };

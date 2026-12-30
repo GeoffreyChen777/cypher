@@ -11,6 +11,151 @@
 
 import SwiftUI
 
+/// Isolates per-chat `ScrollState` instances while `SessionView` stays mounted
+/// across same-workspace parallel topic switches. Carries the surviving
+/// composer's measured inset boundary (`insetTopGlobalY`) onto each new topic's
+/// `ScrollState` on frame 0 (without tripping the 120ms movement delay), and
+/// stashes outgoing states so `onChange(of: chatId)` can save scroll anchors
+/// without letting a disappearing `TranscriptView` clobber the incoming one.
+@MainActor
+final class SessionScrollCoordinator {
+    /// Strictly monotonic identity for each `TranscriptView` mount so a fast
+    /// `A -> B -> A` topic switch never collides with an outgoing `TranscriptView`
+    /// that SwiftUI hasn't finished removing yet (which would revive the old view
+    /// with a fresh, unwired `ScrollState` and skip `.task` / `settleToBottom()`).
+    struct MountID: Hashable {
+        let chatId: String
+        let generation: UInt64
+    }
+
+    private var currentChatId: String?
+    private var currentGeneration: UInt64 = 0
+    private var current = ScrollState()
+    private var retired: [String: ScrollState] = [:]
+    private var insetTopGlobalY: CGFloat = 0
+    private var keyboardTransitioning = false
+    private var keyboardTransitionDeadline: TimeInterval = 0
+    private var keyboardTransitionGeneration: UInt64 = 0
+    private var keyboardTransitionTimeoutTask: Task<Void, Never>?
+    private var statusRowTrailing = false
+
+    var active: ScrollState { current }
+
+    func state(for chatId: String, now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> ScrollState {
+        if currentChatId == chatId { return current }
+        if let previousId = currentChatId {
+            retired[previousId] = current
+        }
+        currentGeneration &+= 1
+        let next = ScrollState()
+        next.insetTopGlobalY = insetTopGlobalY
+        next.insetTopChangedAt = 0
+        if keyboardTransitioning, keyboardTransitionDeadline > 0, now >= keyboardTransitionDeadline {
+            keyboardTransitioning = false
+            keyboardTransitionDeadline = 0
+            keyboardTransitionTimeoutTask?.cancel()
+            keyboardTransitionTimeoutTask = nil
+        }
+        if keyboardTransitioning {
+            let remaining =
+                keyboardTransitionDeadline > 0
+                ? max(0.05, keyboardTransitionDeadline - now)
+                : ScrollState.keyboardTransitionTimeout
+            next.setKeyboardTransitioning(true, timeout: remaining, now: now, triggerCorrectionOnTimeout: false)
+        } else {
+            next.setKeyboardTransitioning(false, now: now, triggerCorrectionOnTimeout: false)
+        }
+        next.statusRowTrailing = statusRowTrailing
+        currentChatId = chatId
+        current = next
+        return next
+    }
+
+    func activeTranscript(
+        for chatId: String,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> (scroll: ScrollState, mountId: MountID) {
+        let scroll = state(for: chatId, now: now)
+        return (scroll, MountID(chatId: chatId, generation: currentGeneration))
+    }
+
+    func takeStateForSaving(chatId: String) -> ScrollState? {
+        if currentChatId == chatId { return current }
+        return retired.removeValue(forKey: chatId)
+    }
+
+    func updateInsetTop(_ globalY: CGFloat) {
+        guard globalY.isFinite else { return }
+        let previous = insetTopGlobalY
+        insetTopGlobalY = globalY
+        current.updateInsetTop(globalY)
+        if previous <= 0 || abs(globalY - previous) > 1 {
+            current.padSignal.notify()
+        }
+    }
+
+    func setStatusRowTrailing(_ occupied: Bool) {
+        statusRowTrailing = occupied
+        if current.statusRowTrailing != occupied {
+            current.statusRowTrailing = occupied
+        }
+    }
+
+    func setKeyboardTransitioning(
+        _ transitioning: Bool,
+        timeout: TimeInterval = ScrollState.keyboardTransitionTimeout,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) {
+        keyboardTransitionGeneration &+= 1
+        let generation = keyboardTransitionGeneration
+        keyboardTransitionTimeoutTask?.cancel()
+        keyboardTransitionTimeoutTask = nil
+        keyboardTransitioning = transitioning
+        current.setKeyboardTransitioning(transitioning, timeout: timeout, now: now, triggerCorrectionOnTimeout: false)
+        guard transitioning else {
+            keyboardTransitionDeadline = 0
+            return
+        }
+        let clampedTimeout = max(0.05, timeout)
+        keyboardTransitionDeadline = now + clampedTimeout
+        keyboardTransitionTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(clampedTimeout))
+            guard let self, !Task.isCancelled, self.keyboardTransitionGeneration == generation else { return }
+            self.keyboardTransitionTimeoutTask = nil
+            guard self.keyboardTransitioning else { return }
+            self.keyboardTransitioning = false
+            self.keyboardTransitionDeadline = 0
+            self.current.setKeyboardTransitioning(false)
+            self.current.requestCorrection()
+        }
+    }
+
+    func scrollToBottomAfterSend() {
+        current.scrollToBottomAfterSend()
+    }
+
+    /// Resolves the topmost visible entry id from `visibleRowIds` in document
+    /// order. User bubble rows use `entry.id`; assistant and system rows use
+    /// `"\(entry.id)#..."` (see `TranscriptRowBuilder`).
+    nonisolated static func scrollAnchorEntryId(
+        entries: [MessageEntry],
+        visibleRowIds: [String]
+    ) -> String? {
+        guard !entries.isEmpty, !visibleRowIds.isEmpty else { return nil }
+        let visibleSet = Set(visibleRowIds)
+        let visiblePrefixes = Set(
+            visibleRowIds.compactMap { rowId -> String? in
+                guard let hash = rowId.firstIndex(of: "#") else { return nil }
+                return String(rowId[..<hash])
+            })
+        return entries.first(where: { entry in
+            visibleSet.contains(entry.id)
+                || visiblePrefixes.contains(entry.id)
+                || visibleRowIds.contains(where: { $0.hasPrefix("\(entry.id)#") })
+        })?.id
+    }
+}
+
 /// Isolated geometry carrier for `SessionView` so horizontal width changes
 /// (such as toggling a docked tablet/Duo sidebar) never invalidate
 /// `SessionView.body`, `topicLead(chat)`, `TranscriptView.body`, or
@@ -109,13 +254,14 @@ struct SessionView: View {
         layoutMetrics.height > layoutMetrics.width && layoutMetrics.trailingSafeArea >= 40
     }
 
-    /// Shared with TranscriptView; owned here so the composer inset (which
-    /// this view composes) can report its global top edge — the measured
-    /// bottom boundary TranscriptView's correctPin re-pins against.
-    @State private var scroll = ScrollState()
+    /// Per-chat scroll state coordinator; owned here so the surviving composer
+    /// inset reports `insetTopGlobalY` while each topic's `TranscriptView` gets
+    /// an isolated `ScrollState`.
+    @State private var scrollCoordinator = SessionScrollCoordinator()
+    @State private var topicLeadMemo = TopicLeadMemo()
+    @State private var topicLeadActions = TopicLeadActionBox()
     @State private var controlError: String?
     @State private var commentDrafts = CommentDrafts()
-    @State private var catalog = RemotePiCatalog()
     @State private var connectionRetry = 0
     /// The progress card, opened by tapping the working strip's bar.
     @State private var showingProgress = false
@@ -177,8 +323,14 @@ struct SessionView: View {
     @State private var unlockingKeys = false
     /// "Encrypt this chat" waiting on its one-time explanation.
     @State private var encrypting: Chat?
-    /// An entry of the current topic to land on (a search hit).
-    @State private var reveal: TranscriptReveal?
+    /// An entry of the current topic to land on (a search hit or saved anchor),
+    /// tagged with its owning `chatId` so topic switches never leak a reveal.
+    @State private var scopedReveal: (chatId: String, reveal: TranscriptReveal)?
+    @State private var revealToken = 0
+    /// Currently published inspector / vertical rail owner ids so dynamic
+    /// `chatId` transitions withdraw prior owners cleanly.
+    @State private var publishedInspectorOwner: String?
+    @State private var publishedRailOwner: String?
 
     /// Narrower than this beside the inspector, the chat takes the
     /// sidebar's room instead.
@@ -214,9 +366,75 @@ struct SessionView: View {
         return parent
     }
 
-    private func applyPendingReveal(_ pending: PendingTranscriptReveal?) {
-        guard let pending, pending.chatId == chatId, reveal?.token != pending.token else { return }
-        reveal = TranscriptReveal(entryId: pending.entryId, token: pending.token)
+    private func setReveal(chatId targetId: String, entryId: String, token: Int? = nil) {
+        let nextToken = token ?? (revealToken + 1)
+        revealToken = max(revealToken, nextToken)
+        scopedReveal = (targetId, TranscriptReveal(entryId: entryId, token: nextToken))
+    }
+
+    private func activeReveal(for targetId: String) -> TranscriptReveal? {
+        guard let scopedReveal, scopedReveal.chatId == targetId else { return nil }
+        return scopedReveal.reveal
+    }
+
+    private func applyPendingReveal(_ pending: PendingTranscriptReveal?, for targetId: String? = nil) {
+        let resolvedChatId = targetId ?? chatId
+        guard let pending, pending.chatId == resolvedChatId else { return }
+        if let existing = scopedReveal, existing.chatId == resolvedChatId, existing.reveal.token == pending.token {
+            return
+        }
+        setReveal(chatId: resolvedChatId, entryId: pending.entryId, token: pending.token)
+    }
+
+    private func restoreReveal(for targetId: String) {
+        if let pending = tabletShell?.pendingReveal, pending.chatId == targetId {
+            applyPendingReveal(pending, for: targetId)
+        } else if scopedReveal?.chatId == targetId {
+            return
+        } else if workspaceBot != nil, let savedEntryId = model.topicScrollAnchors[targetId] {
+            setReveal(chatId: targetId, entryId: savedEntryId)
+        } else {
+            scopedReveal = nil
+        }
+    }
+
+    private func saveScrollAnchor(chatId targetId: String) {
+        guard workspaceBot != nil, let savedScroll = scrollCoordinator.takeStateForSaving(chatId: targetId) else {
+            return
+        }
+        if savedScroll.pinned {
+            model.topicScrollAnchors[targetId] = nil
+            return
+        }
+        let entries = (model.demo?.sessionStore(for: targetId) ?? model.sessionStores[targetId])?.entries ?? []
+        if let entryId = SessionScrollCoordinator.scrollAnchorEntryId(
+            entries: entries, visibleRowIds: savedScroll.visibleRowIds)
+        {
+            model.topicScrollAnchors[targetId] = entryId
+        }
+    }
+
+    private func handleChatSwitch(from oldId: String, to newId: String) {
+        saveScrollAnchor(chatId: oldId)
+        model.markSeen(chatId: oldId)
+        model.markSeen(chatId: newId)
+        workspaceDestination = nil
+        controlError = nil
+        showingProgress = false
+        dismissedNotice = nil
+        forkingEntry = nil
+        rewindingEntry = nil
+        rewindCandidate = nil
+        notice = nil
+        noticeClear?.cancel()
+        noticeClear = nil
+        confirmNewTopicChat = nil
+        unlockingKeys = false
+        encrypting = nil
+        endSideChat()
+        commentDrafts.reset()
+        commentDrafts.bind(to: newId)
+        restoreReveal(for: newId)
     }
 
     private func isFilesDestination(_ destination: WorkspaceDestination?) -> Bool {
@@ -240,7 +458,8 @@ struct SessionView: View {
     // what timed out HomeView on CI's older Xcode.
     var body: some View {
         withSheets
-            .onChange(of: chatId) { _, _ in workspaceDestination = nil }
+            .trackSessionOnScreen(chatId, releaseOnLeave: true)
+            .onChange(of: chatId) { oldId, newId in handleChatSwitch(from: oldId, to: newId) }
             // Reading it here reads it everywhere: the marker syncs, the desktop
             // Dock drops it and the Worker clears the other phones' badges. The
             // desktop marks its focused session live the same way.
@@ -285,39 +504,29 @@ struct SessionView: View {
                 encrypt: { model.data?.requestEncryption(chatId: $0.id) }
             )
             .onAppear {
-                model.sessionOnScreen(chatId)
                 publishInspector()
                 publishVerticalRail()
-                if let pending = tabletShell?.pendingReveal, pending.chatId == chatId {
-                    applyPendingReveal(pending)
-                } else if workspaceBot != nil, let savedEntryId = model.topicScrollAnchors[chatId] {
-                    reveal = TranscriptReveal(entryId: savedEntryId, token: (reveal?.token ?? 0) + 1)
-                }
+                restoreReveal(for: chatId)
             }
             .onDisappear {
-                if workspaceBot != nil {
-                    if scroll.pinned {
-                        model.topicScrollAnchors[chatId] = nil
-                    } else if let topRowId = scroll.visibleRowIds.first,
-                        let chat,
-                        let entries = model.sessionStore(for: chat)?.entries,
-                        let entryId = entries.last(where: {
-                            topRowId == $0.id || topRowId.hasPrefix("\($0.id)/")
-                                || topRowId.hasPrefix("\($0.id)-") || topRowId.hasPrefix("\($0.id):")
-                        })?.id
-                    {
-                        model.topicScrollAnchors[chatId] = entryId
-                    }
-                }
+                saveScrollAnchor(chatId: chatId)
                 if path.last != ownRoute { commentDrafts.reset() }
                 // The side chat belongs to this session's screen: it ends
                 // when the session leaves the path, not under a cover.
                 if !path.contains(ownRoute) { endSideChat() }
-                detailInspector?.withdraw(owner: chatId)
-                verticalRailHost?.withdraw(owner: chatId)
-                model.sessionOffScreen(chatId)
+                if let owner = publishedInspectorOwner {
+                    detailInspector?.withdraw(owner: owner)
+                    publishedInspectorOwner = nil
+                } else {
+                    detailInspector?.withdraw(owner: chatId)
+                }
+                if let owner = publishedRailOwner {
+                    verticalRailHost?.withdraw(owner: owner)
+                    publishedRailOwner = nil
+                } else {
+                    verticalRailHost?.withdraw(owner: verticalRailOwner)
+                }
                 model.markSeen(chatId: chatId)
-                model.releaseSessionStore(chatId: chatId)
             }
     }
 
@@ -418,7 +627,7 @@ struct SessionView: View {
         _ chat: Chat, bot: Bot, shell: TabletShellController
     ) -> some View {
         FramelessWorkspaceControlsView(bot: bot, shell: shell) {
-            workspaceMenuItems(chat, bot: bot)
+            workspaceMenuItems(bot: bot)
         }
     }
 
@@ -461,15 +670,27 @@ struct SessionView: View {
         }
     }
 
+    /// Stable owner key for `DuoVerticalRailHost`: workspace screens stay
+    /// keyed on `bot.id` so switching open parallel topics never withdraws or
+    /// recreates the right vertical rail pill.
+    private var verticalRailOwner: String {
+        workspaceBot.map { "bot:\($0.id)" } ?? chatId
+    }
+
     /// What the Duo vertical bar rail depends on: republished when the screen
-    /// identity or menu actions change. Panel open/close state and `needs`
-    /// counts are observed inside `DuoWorkspaceVerticalRailActionsView` so
-    /// toggling left/right panels never re-evaluates `SessionView.body` or
-    /// recreates the vertical rail glass pill.
+    /// identity or menu actions change. Workspace keys intentionally omit
+    /// `chatId`, and panel open/close state + `needs` counts are observed inside
+    /// `DuoWorkspaceVerticalRailActionsView` so toggling panels or switching
+    /// open parallel topics never recreates the vertical rail glass pill.
     private var verticalRailKey: String {
-        [
-            "\(usesTabletCanvasHeader)", "\(duoVerticalRail.isActive)", chatId,
-            workspaceBot?.id ?? "", "\(workspaceBot?.paused ?? false)",
+        if let bot = workspaceBot {
+            return [
+                "bot", "\(usesTabletCanvasHeader)", "\(duoVerticalRail.isActive)",
+                bot.id, "\(bot.paused)",
+            ].joined(separator: "|")
+        }
+        return [
+            "chat", "\(usesTabletCanvasHeader)", "\(duoVerticalRail.isActive)", chatId,
             "\(inspectorShown)", "\(inspectorPane)", workspaceDestination?.id ?? "",
             sideChat.map { "\(ObjectIdentifier($0))" } ?? "", "\(chat?.archived ?? false)",
             "\(chat?.isEncrypted ?? false)", "\(chat?.isReadOnlyThread ?? false)",
@@ -480,23 +701,32 @@ struct SessionView: View {
     /// Bar when active, or withdraws them on iPad / compact phones.
     private func publishVerticalRail() {
         guard let verticalRailHost else { return }
+        let owner = verticalRailOwner
+        if let previous = publishedRailOwner, previous != owner {
+            verticalRailHost.withdraw(owner: previous)
+            publishedRailOwner = nil
+        }
         guard usesTabletCanvasHeader, duoVerticalRail.isActive, let chat else {
-            verticalRailHost.withdraw(owner: chatId)
+            verticalRailHost.withdraw(owner: owner)
+            publishedRailOwner = nil
             return
         }
         if let bot = workspaceBot, let tabletShell {
+            publishedRailOwner = owner
             verticalRailHost.present(
-                owner: chatId,
+                owner: owner,
                 content: AnyView(
                     DuoWorkspaceVerticalRailActionsView(bot: bot, shell: tabletShell) {
-                        workspaceMenuItems(chat, bot: bot)
+                        workspaceMenuItems(bot: bot)
                     }))
         } else if !chat.isReadOnlyThread {
+            publishedRailOwner = owner
             verticalRailHost.present(
-                owner: chatId,
+                owner: owner,
                 content: AnyView(duoSessionVerticalRailActions(chat)))
         } else {
-            verticalRailHost.withdraw(owner: chatId)
+            verticalRailHost.withdraw(owner: owner)
+            publishedRailOwner = nil
         }
     }
 
@@ -563,7 +793,7 @@ struct SessionView: View {
     @ViewBuilder
     private func tabletWorkspaceHeaderTrailing(_ chat: Chat, bot: Bot, shell: TabletShellController) -> some View {
         TabletWorkspaceHeaderTrailingView(bot: bot, shell: shell) {
-            workspaceMenuItems(chat, bot: bot)
+            workspaceMenuItems(bot: bot)
         }
     }
 
@@ -660,10 +890,17 @@ struct SessionView: View {
         }
     }
 
+    private func canControlWorkspace(_ bot: Bot) -> Bool {
+        let controllable = model.data?.botChat(bot)?.isControllable ?? true
+        return controllable && (model.demo != nil || (model.connected && model.deviceOnline(bot.hostDeviceId)))
+    }
+
     @ViewBuilder
-    private func workspaceMenuItems(_ chat: Chat, bot: Bot) -> some View {
-        Button("New Topic", systemImage: "arrow.counterclockwise") { confirmNewTopicChat = chat }
-            .disabled(!canControl(chat))
+    private func workspaceMenuItems(bot: Bot) -> some View {
+        Button("New Topic", systemImage: "arrow.counterclockwise") {
+            confirmNewTopicChat = model.focusedTopicChat(for: bot) ?? model.data?.botChat(bot)
+        }
+        .disabled(!canControlWorkspace(bot))
         Button("Decisions", systemImage: "flag") { openBoard(.decisions(segmentId: nil), botId: bot.id) }
         Divider()
         Button("Activity", systemImage: "waveform.path.ecg") { openBoard(.activity, botId: bot.id) }
@@ -830,7 +1067,7 @@ struct SessionView: View {
         .duoAxisBehavior(.verticalPreferred)
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                workspaceMenuItems(chat, bot: bot)
+                workspaceMenuItems(bot: bot)
             } label: {
                 Image(systemName: "ellipsis")
             }
@@ -999,37 +1236,42 @@ struct SessionView: View {
     }
 
     /// The earlier topics above this workspace chat's current one, and what
-    /// their cards do; nil outside a workspace's own chat.
-    private func topicLead(_ chat: Chat) -> TopicLeadContext? {
-        guard let bot = workspaceBot, let store = model.sessionStore(for: chat) else { return nil }
+    /// their cards do; nil outside a workspace's own chat. Memoized across
+    /// body passes and open-topic switches via `topicLeadMemo` + stable
+    /// `topicLeadActions` so `TranscriptView`'s environment stays `Equatable`.
+    private func topicLead(_ chat: Chat, store: SessionStore) -> TopicLeadContext? {
+        guard let bot = workspaceBot else { return nil }
         let records = model.botRecords
-        let items = Topics.lead(
-            botId: bot.id, chatId: chat.id, segments: records.segments, decisions: records.decisions,
-            currentPost: Topics.openingPost(store.entries, chatId: chat.id))
-        guard !items.isEmpty else { return nil }
-        return TopicLeadContext(
-            items: items,
-            open: { segment in openBoard(.topic(segment.id), botId: bot.id) },
-            retry: { segmentId in
-                Task {
-                    do {
-                        try await model.workspaceData().retryTopicSummary(botId: bot.id, segmentId: segmentId)
-                    } catch {
-                        controlError = error.localizedDescription
-                    }
+        topicLeadActions.open = { segment in openBoard(.topic(segment.id), botId: bot.id) }
+        topicLeadActions.retry = { segmentId in
+            Task {
+                do {
+                    try await model.workspaceData().retryTopicSummary(botId: bot.id, segmentId: segmentId)
+                } catch {
+                    controlError = error.localizedDescription
                 }
-            },
-            digest: { chatId in try await model.workspaceData().topicDigest(bot: bot, chatId: chatId) })
+            }
+        }
+        topicLeadActions.digest = { chatId in try await model.workspaceData().topicDigest(bot: bot, chatId: chatId) }
+        let resolved = topicLeadMemo.resolve(
+            botId: bot.id,
+            chatId: chat.id,
+            segments: records.segments,
+            decisions: records.decisions,
+            recordsVersion: model.data?.topicLeadVersion,
+            currentPost: Topics.openingPost(store.entries, chatId: chat.id))
+        guard !resolved.items.isEmpty else { return nil }
+        return TopicLeadContext(items: resolved.items, actions: topicLeadActions, cacheToken: resolved.token)
     }
 
     /// A history hit: the current (or another open) topic scrolls to it, an earlier one opens.
     private func land(_ jump: TopicJump, bot: Bot) {
         if jump.current {
+            if !jump.entryId.isEmpty {
+                setReveal(chatId: jump.chatId, entryId: jump.entryId)
+            }
             if jump.chatId != chatId {
                 model.selectWorkspaceTopic(botId: bot.id, chatId: jump.chatId)
-            }
-            if !jump.entryId.isEmpty {
-                reveal = TranscriptReveal(entryId: jump.entryId, token: (reveal?.token ?? 0) + 1)
             }
         } else {
             openBoard(.topic(jump.segmentId, entryId: jump.entryId.isEmpty ? nil : jump.entryId), botId: bot.id)
@@ -1040,7 +1282,11 @@ struct SessionView: View {
     /// question); the composer's draft stays. A live run takes it as a
     /// steer, as the composer would.
     private func sendRequest(_ text: String, chat: Chat, store: SessionStore) -> Bool {
-        model.sendChatRequest(text, chat: chat, store: store)
+        let queued = model.sendChatRequest(text, chat: chat, store: store)
+        if queued {
+            scrollCoordinator.scrollToBottomAfterSend()
+        }
+        return queued
     }
 
     /// What `openRequestedBoard` waits on: a request, this workspace and
@@ -1274,7 +1520,7 @@ struct SessionView: View {
     /// What the published panel depends on: republished when it changes.
     private var inspectorKey: String {
         [
-            "\(docked)", "\(inspectorShown)", "\(inspectorPane)",
+            chatId, "\(docked)", "\(inspectorShown)", "\(inspectorPane)",
             sideChat.map { "\(ObjectIdentifier($0))" } ?? "", workspaceDestination?.id ?? "",
             chat?.deviceId ?? "", chat?.cwd ?? "", chat?.config?.harness ?? "", boardDocked?.id ?? "",
         ].joined(separator: "|")
@@ -1283,8 +1529,13 @@ struct SessionView: View {
     /// Hand the panel to the split layout's inspector, or take it down.
     private func publishInspector() {
         guard let detailInspector else { return }
+        if let previous = publishedInspectorOwner, previous != chatId {
+            detailInspector.withdraw(owner: previous)
+            publishedInspectorOwner = nil
+        }
         guard docked, inspectorShown, let chat else {
             detailInspector.withdraw(owner: chatId)
+            publishedInspectorOwner = nil
             return
         }
         // On tablet/Duo tiers, workspace details are owned exclusively by
@@ -1292,6 +1543,7 @@ struct SessionView: View {
         if usesTabletCanvasHeader {
             guard workspaceBot == nil else {
                 detailInspector.withdraw(owner: chatId)
+                publishedInspectorOwner = nil
                 return
             }
         } else if let board = boardDocked {
@@ -1305,6 +1557,7 @@ struct SessionView: View {
             .inspectorColumnWidth(min: 320, ideal: SessionInspector.idealWidth, max: 560)
             .environment(\.openBotChat, { openChat($0) })
             .environment(\.openBotRoute, { openRoute($0) })
+            publishedInspectorOwner = chatId
             detailInspector.present(owner: chatId, content: AnyView(panel), onHide: hideInspector)
             return
         }
@@ -1317,6 +1570,7 @@ struct SessionView: View {
             endSideChat()
             path = SessionNavigation.opening(chatId, in: path)
         }
+        publishedInspectorOwner = chatId
         detailInspector.present(owner: chatId, content: AnyView(panel), onHide: hideInspector)
     }
 
@@ -1584,211 +1838,205 @@ struct SessionView: View {
     private func content(chat: Chat, store: SessionStore) -> some View {
         let status = liveStatus(chat: chat)
         let encryption = model.encryptionNotice(for: chat, store: store)
+        let (activeScroll, transcriptMountId) = scrollCoordinator.activeTranscript(for: chat.id)
+        let catalog = model.piCatalog(for: chat.deviceId)
         // The composer is a bottom SAFE-AREA BAR on the transcript, not a
         // VStack sibling: the scroll view then spans the full height down to
         // the keyboard, which is what lets UIKit's interactive
         // keyboard-dismiss (scrollDismissesKeyboard(.interactively) in
         // TranscriptView) track a downward drag — with a sibling composer the
         // scroll view ends above the keyboard and the pan never engages it.
-        return TranscriptView(store: store, chatId: chat.id, scroll: scroll)
-            .padding(.leading, duoOcclusionInsets.leading)
-            .padding(.trailing, duoOcclusionInsets.trailing)
-            .environment(\.transcriptTopicLead, topicLead(chat))
-            .environment(\.transcriptRevealEntry, reveal)
-            // The registry row says this session HAS messages; an empty
-            // transcript is therefore still hydrating (no disk snapshot yet,
-            // checkpoint in flight) — show the pulse, not a black void. This
-            // was "the session is blank when I open it" on a phone that had
-            // never cached the doc.
-            .overlay {
-                // The fade is scoped to the overlay: on the transcript it also
-                // animated the scroll view's jump to the arriving rows (see
-                // TranscriptView's reveal).
-                ZStack {
-                    // An encrypted chat with no key here shows its notice,
-                    // not a skeleton that never fills.
-                    if store.entries.isEmpty, store.pendingSends.isEmpty,
-                        chat.lastMessageAt != nil, encryption != .locked
-                    {
-                        TranscriptSkeleton()
-                            .background(Theme.bg)
-                    } else if store.entries.isEmpty, store.pendingSends.isEmpty, let bot = workspaceBot,
-                        // A new topic of a workspace with history: its
-                        // earlier topics lead it, not the start screen.
-                        !model.botRecords.segments.contains(where: { $0.botId == bot.id && $0.chatId != chat.id })
-                    {
-                        // A new workspace opens on its start screen.
-                        workspaceStart(bot, chat: chat, store: store)
-                            .background(Theme.bg)
-                    }
-                }
-                .motionAnimation(Motion.fadeQuick, value: store.entries.isEmpty)
-            }
-            // The keyboard's own transition bounds the transcript's no-correct
-            // window; didShow/didHide land the single measured glide.
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
-                // Re-arm the pin while the numbers are still honest (the
-                // keyboard inset hasn't applied yet): a few points of
-                // scroll-up breaks the pin though the feed still reads as
-                // at-bottom, and the didShow correction only lifts a PINNED
-                // feed — that near-bottom feed was left parked behind the
-                // keyboard. Same 70pt band as the re-engage rule.
-                if !scroll.userScrolling,
-                    scroll.distanceFromBottom <= TranscriptView.stickThreshold
+        // `.id(transcriptMountId)` is scoped ONLY to `TranscriptView` inside a
+        // stable `ZStack` container so `.safeAreaBar(edge: .bottom)` (which
+        // hosts `ComposerView` and `ComposerUITextView`) keeps its identity
+        // across same-workspace parallel topic switches without tearing down,
+        // while the monotonic generation prevents a rapid `A -> B -> A` switch
+        // from reviving a still-departing `TranscriptView(A)` with an unwired
+        // `ScrollState`.
+        return ZStack {
+            TranscriptView(store: store, chatId: chat.id, scroll: activeScroll)
+                .id(transcriptMountId)
+                .transition(.identity)
+        }
+        .padding(.leading, duoOcclusionInsets.leading)
+        .padding(.trailing, duoOcclusionInsets.trailing)
+        .environment(\.transcriptTopicLead, topicLead(chat, store: store))
+        .environment(\.transcriptRevealEntry, activeReveal(for: chat.id))
+        // The registry row says this session HAS messages; an empty
+        // transcript is therefore still hydrating (no disk snapshot yet,
+        // checkpoint in flight) — show the pulse, not a black void. This
+        // was "the session is blank when I open it" on a phone that had
+        // never cached the doc.
+        .overlay {
+            // The fade is scoped to the overlay: on the transcript it also
+            // animated the scroll view's jump to the arriving rows (see
+            // TranscriptView's reveal).
+            ZStack {
+                // An encrypted chat with no key here shows its notice,
+                // not a skeleton that never fills.
+                if store.entries.isEmpty, store.pendingSends.isEmpty,
+                    chat.lastMessageAt != nil, encryption != .locked
                 {
-                    scroll.pinned = true
-                }
-                scroll.keyboardTransitioning = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidShowNotification)) { _ in
-                scroll.keyboardTransitioning = false
-                scroll.requestCorrection()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
-                scroll.keyboardTransitioning = true
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                scroll.keyboardTransitioning = false
-                scroll.requestCorrection()
-            }
-            .safeAreaBar(edge: .top, spacing: 0) {
-                if chat.isHiddenFromSessions, let data = model.data, let origin = ThreadOrigin.of(chat, in: data) {
-                    ThreadBanner(origin: origin, open: originAction(origin))
+                    TranscriptSkeleton()
+                        .background(Theme.bg)
+                } else if store.entries.isEmpty, store.pendingSends.isEmpty, let bot = workspaceBot,
+                    // A new topic of a workspace with history: its
+                    // earlier topics lead it, not the start screen.
+                    !model.botRecords.segments.contains(where: { $0.botId == bot.id && $0.chatId != chat.id })
+                {
+                    // A new workspace opens on its start screen.
+                    workspaceStart(bot, chat: chat, store: store)
+                        .background(Theme.bg)
                 }
             }
-            .safeAreaBar(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
+            .motionAnimation(Motion.fadeQuick, value: store.entries.isEmpty)
+        }
+        // The keyboard's own transition bounds the transcript's no-correct
+        // window; didShow/didHide land the single measured glide (with timeout
+        // fallback if a transition is cancelled or interrupted).
+        .transcriptKeyboardTracking(
+            activeScroll: { scrollCoordinator.active },
+            setTransitioning: { scrollCoordinator.setKeyboardTransitioning($0) }
+        )
+        .safeAreaBar(edge: .top, spacing: 0) {
+            if chat.isHiddenFromSessions, let data = model.data, let origin = ThreadOrigin.of(chat, in: data) {
+                ThreadBanner(origin: origin, open: originAction(origin))
+            }
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    statusStrip(chat: chat, store: store, status: status, catalog: catalog)
+                        // Only the progress bar's strip takes a tap (its card).
+                        .allowsHitTesting(status == .working && sessionRow(chat: chat)?.progress != nil)
+                        .lineLimit(1)
                     HStack(spacing: 8) {
-                        statusStrip(chat: chat, store: store, status: status)
-                            // Only the progress bar's strip takes a tap (its card).
-                            .allowsHitTesting(status == .working && sessionRow(chat: chat)?.progress != nil)
-                            .lineLimit(1)
-                        HStack(spacing: 8) {
-                            if let bot = workspaceBot {
-                                WorkspaceStatusAccessory(
-                                    bot: bot, needs: model.data?.needsYouCount(botId: bot.id) ?? 0,
-                                    hostOnline: model.data?.botHostOnline(bot) ?? false,
-                                    device: model.deviceName(bot.hostDeviceId),
-                                    openNeeds: { openBoard(.needsYou, botId: bot.id) },
-                                    resume: { setPaused(bot, false) })
-                            }
-                            SessionSubagentsAccessorySlot(
-                                parent: chat, store: store, layoutMetrics: layoutMetrics
-                            ) { childId in
-                                path = SessionNavigation.opening(childId, in: path)
-                            }
+                        if let bot = workspaceBot {
+                            WorkspaceStatusAccessory(
+                                bot: bot, needs: model.data?.needsYouCount(botId: bot.id) ?? 0,
+                                hostOnline: model.data?.botHostOnline(bot) ?? false,
+                                device: model.deviceName(bot.hostDeviceId),
+                                openNeeds: { openBoard(.needsYou, botId: bot.id) },
+                                resume: { setPaused(bot, false) })
                         }
-                        // Capsules here: the jump button rises clear of them.
-                        .onGeometryChange(for: Bool.self) {
-                            $0.size.width > 12
-                        } action: { [scroll] occupied in
-                            scroll.statusRowTrailing = occupied
-                        }
-                        .padding(.trailing, 16)
-                    }
-                    .frame(minHeight: 44)
-                    if forkingEntry != nil || rewindingEntry != nil {
-                        HStack(spacing: 6) {
-                            ProgressView().controlSize(.mini)
-                            Text(forkingEntry != nil ? "Forking…" : "Restarting…")
-                                .font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
-                        }
-                    } else if let controlError {
-                        Text(controlError).font(Theme.sans(12)).foregroundStyle(Theme.danger)
-                            .padding(.horizontal, 20)
-                    } else if let notice {
-                        Text(notice).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
-                            .padding(.horizontal, 20)
-                    } else if let line = store.sentOutcomeLine {
-                        // The host's word on the last answer or Stop sent
-                        // from here (CommandOutcome).
-                        Text(line).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
-                            .padding(.horizontal, 20)
-                            .accessibilityIdentifier("session-sent-outcome")
-                    } else if encryption == .unreadableRows {
-                        EncryptionNoticeView(notice: .unreadableRows)
-                    }
-                    // On tablet/Duo tiers, WorkspaceSidebarBoard pins Shortcuts
-                    // at the foot of the left sidebar so the chat keeps full
-                    // vertical height. Compact mobile keeps the inline strip.
-                    if !shellTier.isTabletShell, let bot = workspaceBot, store.openInputRequest == nil,
-                        case let shortcuts = model.data?.shortcuts(of: bot.id) ?? [], !shortcuts.isEmpty
-                    {
-                        ShortcutBar(
-                            shortcuts: shortcuts,
-                            send: { sendRequest($0, chat: chat, store: store) },
-                            reorder: { ids in
-                                Task { try? await model.workspaceData().orderShortcuts(botId: bot.id, ids: ids) }
-                            },
-                            delete: { shortcut in
-                                Task { try? await model.workspaceData().deleteShortcut(shortcutId: shortcut.id) }
-                            }
-                        )
-                        .padding(.bottom, 8)
-                    }
-                    Group {
-                        if chat.isReadOnlyThread {
-                            // Only the workspace writes in its threads.
-                            ThreadReadOnlyNote()
-                        } else if let encryption, encryption.blocksSending {
-                            // Nothing can be read or sent here yet.
-                            EncryptionNoticeView(
-                                notice: encryption,
-                                unlock: model.config?.e2e?.status.recoverySet == true || model.demo != nil
-                                    ? { unlockingKeys = true } : nil)
-                        } else if let request = store.openInputRequest, chat.isControllable {
-                            QuestionPanel(
-                                requestId: request.requestId, questions: request.questions,
-                                maximumHeight: min(560, max(180, layoutMetrics.height * 0.72)),
-                                canRespond: canControl(chat),
-                                notice: store.inputAnswerFailure,
-                                stop: {
-                                    guard canControl(chat) else { return }
-                                    controlError = store.sendInterrupt() ? nil : "Couldn't queue Stop. Please retry."
-                                }
-                            ) { requestId, answers in
-                                guard canControl(chat) else { return }
-                                controlError =
-                                    store.respondInput(requestId: requestId, answers: answers)
-                                    ? nil : "Couldn't queue your answer. Please retry."
-                            }
-                            .id(request.requestId)
-                        } else {
-                            // The `/` menu gets what's left above the composer
-                            // and its status row (~175pt), so it never runs
-                            // under the navigation bar with the keyboard up.
-                            ComposerView(
-                                store: store, chat: chat, runLive: runLive(chat: chat),
-                                catalog: catalog, connectionRetry: connectionRetry,
-                                slashMenuMaxHeight: min(
-                                    SlashMenuView.defaultMaxHeight,
-                                    max(160, layoutMetrics.height - 175)))
+                        SessionSubagentsAccessorySlot(
+                            parent: chat, store: store, layoutMetrics: layoutMetrics
+                        ) { childId in
+                            path = SessionNavigation.opening(childId, in: path)
                         }
                     }
+                    // Capsules here: the jump button rises clear of them.
+                    .onGeometryChange(for: Bool.self) {
+                        $0.size.width > 12
+                    } action: { [scrollCoordinator] occupied in
+                        scrollCoordinator.setStatusRowTrailing(occupied)
+                    }
+                    .padding(.trailing, 16)
+                }
+                .frame(minHeight: 44)
+                if forkingEntry != nil || rewindingEntry != nil {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(forkingEntry != nil ? "Forking…" : "Restarting…")
+                            .font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
+                    }
+                } else if let controlError {
+                    Text(controlError).font(Theme.sans(12)).foregroundStyle(Theme.danger)
+                        .padding(.horizontal, 20)
+                } else if let notice {
+                    Text(notice).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
+                        .padding(.horizontal, 20)
+                } else if let line = store.sentOutcomeLine {
+                    // The host's word on the last answer or Stop sent
+                    // from here (CommandOutcome).
+                    Text(line).font(Theme.sans(12)).foregroundStyle(Theme.textMuted)
+                        .padding(.horizontal, 20)
+                        .accessibilityIdentifier("session-sent-outcome")
+                } else if encryption == .unreadableRows {
+                    EncryptionNoticeView(notice: .unreadableRows)
+                }
+                // On tablet/Duo tiers, WorkspaceSidebarBoard pins Shortcuts
+                // at the foot of the left sidebar so the chat keeps full
+                // vertical height. Compact mobile keeps the inline strip.
+                if !shellTier.isTabletShell, let bot = workspaceBot, store.openInputRequest == nil,
+                    case let shortcuts = model.data?.shortcuts(of: bot.id) ?? [], !shortcuts.isEmpty
+                {
+                    ShortcutBar(
+                        shortcuts: shortcuts,
+                        send: { sendRequest($0, chat: chat, store: store) },
+                        reorder: { ids in
+                            Task { try? await model.workspaceData().orderShortcuts(botId: bot.id, ids: ids) }
+                        },
+                        delete: { shortcut in
+                            Task { try? await model.workspaceData().deleteShortcut(shortcutId: shortcut.id) }
+                        }
+                    )
                     .padding(.bottom, 8)
                 }
-                // The transcript's reading column, so a wide window (iPad)
-                // keeps the composer under the messages.
-                .frame(maxWidth: TranscriptView.maxContentWidth)
-                .frame(maxWidth: .infinity)
-                .padding(.leading, duoOcclusionInsets.leading)
-                .padding(.trailing, duoOcclusionInsets.trailing)
-                .padding(.bottom, duoOcclusionInsets.bottom)
-                // Report the inset's global top edge — the visual line the
-                // transcript's bottom pad should meet while pinned. Global
-                // frames stay honest when the keyboard's inset math doesn't
-                // (see TranscriptView.correctPin).
-                .onGeometryChange(for: CGFloat.self) {
-                    $0.frame(in: .global).minY
-                } action: { [scroll] new in
-                    scroll.updateInsetTop(new)
+                Group {
+                    if chat.isReadOnlyThread {
+                        // Only the workspace writes in its threads.
+                        ThreadReadOnlyNote()
+                    } else if let encryption, encryption.blocksSending {
+                        // Nothing can be read or sent here yet.
+                        EncryptionNoticeView(
+                            notice: encryption,
+                            unlock: model.config?.e2e?.status.recoverySet == true || model.demo != nil
+                                ? { unlockingKeys = true } : nil)
+                    } else if let request = store.openInputRequest, chat.isControllable {
+                        QuestionPanel(
+                            requestId: request.requestId, questions: request.questions,
+                            maximumHeight: min(560, max(180, layoutMetrics.height * 0.72)),
+                            canRespond: canControl(chat),
+                            notice: store.inputAnswerFailure,
+                            stop: {
+                                guard canControl(chat) else { return }
+                                controlError = store.sendInterrupt() ? nil : "Couldn't queue Stop. Please retry."
+                            }
+                        ) { requestId, answers in
+                            guard canControl(chat) else { return }
+                            controlError =
+                                store.respondInput(requestId: requestId, answers: answers)
+                                ? nil : "Couldn't queue your answer. Please retry."
+                        }
+                        .id(request.requestId)
+                    } else {
+                        // The `/` menu gets what's left above the composer
+                        // and its status row (~175pt), so it never runs
+                        // under the navigation bar with the keyboard up.
+                        ComposerView(
+                            store: store, chat: chat, runLive: runLive(chat: chat),
+                            catalog: catalog, connectionRetry: connectionRetry,
+                            slashMenuMaxHeight: min(
+                                SlashMenuView.defaultMaxHeight,
+                                max(160, layoutMetrics.height - 175)),
+                            onSent: { scrollCoordinator.scrollToBottomAfterSend() })
+                    }
                 }
-                // safeAreaBar gives this custom control area the system's
-                // scroll-edge treatment, like the navigation title above.
-                // No additional material slab or tinted overlay.
+                .padding(.bottom, 8)
             }
-            .background(Theme.bg.ignoresSafeArea())
-            .motionAnimation(Motion.fadeQuick, value: store.openInputRequest?.requestId)
+            // The transcript's reading column, so a wide window (iPad)
+            // keeps the composer under the messages.
+            .frame(maxWidth: TranscriptView.maxContentWidth)
+            .frame(maxWidth: .infinity)
+            .padding(.leading, duoOcclusionInsets.leading)
+            .padding(.trailing, duoOcclusionInsets.trailing)
+            .padding(.bottom, duoOcclusionInsets.bottom)
+            // Report the inset's global top edge — the visual line the
+            // transcript's bottom pad should meet while pinned. Global
+            // frames stay honest when the keyboard's inset math doesn't
+            // (see TranscriptView.correctPin).
+            .onGeometryChange(for: CGFloat.self) {
+                $0.frame(in: .global).minY
+            } action: { [scrollCoordinator] new in
+                scrollCoordinator.updateInsetTop(new)
+            }
+            // safeAreaBar gives this custom control area the system's
+            // scroll-edge treatment, like the navigation title above.
+            // No additional material slab or tinted overlay.
+        }
+        .background(Theme.bg.ignoresSafeArea())
+        .motionAnimation(Motion.fadeQuick, value: store.openInputRequest?.requestId)
     }
 
     private func liveStatus(chat: Chat) -> SessionStatus? {
@@ -1824,7 +2072,9 @@ struct SessionView: View {
     /// latest notice (a rate-limit warning, compact) shows in faint ink for
     /// 90 s where the strip is otherwise quiet, dismissable, and after the
     /// elapsed time while a turn works without a bar.
-    private func statusStrip(chat: Chat, store: SessionStore, status: SessionStatus?) -> some View {
+    private func statusStrip(
+        chat: Chat, store: SessionStore, status: SessionStatus?, catalog: RemotePiCatalog
+    ) -> some View {
         let transportReady =
             model.demo != nil || (model.connected && model.deviceOnline(chat.deviceId) && store.connected)
         let connection = SessionConnectionPhase.resolve(
@@ -1841,16 +2091,18 @@ struct SessionView: View {
         return Group {
             if needsTick {
                 TimelineView(.periodic(from: .now, by: 1)) { _ in
-                    statusStripContent(chat: chat, connection: connection, status: status, now: nowMs())
+                    statusStripContent(
+                        chat: chat, connection: connection, status: status, catalogReason: catalog.reason, now: nowMs())
                 }
             } else {
-                statusStripContent(chat: chat, connection: connection, status: status, now: nowMs())
+                statusStripContent(
+                    chat: chat, connection: connection, status: status, catalogReason: catalog.reason, now: nowMs())
             }
         }
     }
 
     private func statusStripContent(
-        chat: Chat, connection: SessionConnectionPhase, status: SessionStatus?, now: Int64
+        chat: Chat, connection: SessionConnectionPhase, status: SessionStatus?, catalogReason: String?, now: Int64
     ) -> some View {
         // The working strip wins, as the desktop's working trailer does;
         // a recovery an engine left behind stops showing once stale.
@@ -1872,7 +2124,7 @@ struct SessionView: View {
         return HStack(spacing: 6) {
             if connection != .ready {
                 SessionConnectionIndicator(
-                    phase: connection, reason: catalog.reason, retryRevision: connectionRetry
+                    phase: connection, reason: catalogReason, retryRevision: connectionRetry
                 ) {
                     connectionRetry += 1
                     model.foregrounded()

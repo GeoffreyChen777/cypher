@@ -141,14 +141,14 @@ fn missing_pi_runtime(harness: Option<HarnessId>, message: &str) -> bool {
 fn runtime_install_guidance(device: &str, remote: bool) -> String {
     if remote {
         format!(
-            "Pi Runtime is not installed on the remote device “{device}” that runs this chat. \
-             Open Settings → Agents, select “{device}”, and click Download runtime. \
+            "Agent Runtime is not installed on the remote device “{device}” that runs this chat. \
+             Open Settings → Providers, select “{device}”, and click Download runtime. \
              Installing it on this Mac will not install it on the remote device."
         )
     } else {
         format!(
-            "Pi Runtime is not installed on “{device}”. \
-             Open Settings → Agents and click Download runtime."
+            "Agent Runtime is not installed on “{device}”. \
+             Open Settings → Providers and click Download runtime."
         )
     }
 }

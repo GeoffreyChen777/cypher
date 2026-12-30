@@ -142,8 +142,9 @@ export class PathContext {
   readonly permissionSystem: CompiledPattern[];
   readonly scratch: readonly string[];
   readonly ownFolders: readonly string[];
-  /** Per-assessment cache of `existingMatches` results (re-entrant via `withMatchCache`). */
+  /** Per-assessment caches (re-entrant via `withMatchCache`, cleared on exit so nothing goes stale). */
   private matchCache: Map<string, string[]> | undefined;
+  private canonicalCache: Map<string, string> | undefined;
 
   constructor(input: PathContextInput) {
     this.scratch = input.scratch ?? [];
@@ -158,7 +159,14 @@ export class PathContext {
   }
 
   canonical(path: string, cwd: string): string {
-    return canonicalize(path, cwd, this.home);
+    if (!this.canonicalCache) return canonicalize(path, cwd, this.home);
+    const key = `${cwd}\0${path}`;
+    let hit = this.canonicalCache.get(key);
+    if (hit === undefined) {
+      hit = canonicalize(path, cwd, this.home);
+      this.canonicalCache.set(key, hit);
+    }
+    return hit;
   }
 
   inWorkspace(path: string): boolean {
@@ -185,10 +193,12 @@ export class PathContext {
   withMatchCache<T>(fn: () => T): T {
     if (this.matchCache) return fn();
     this.matchCache = new Map();
+    this.canonicalCache = new Map();
     try {
       return fn();
     } finally {
       this.matchCache = undefined;
+      this.canonicalCache = undefined;
     }
   }
 

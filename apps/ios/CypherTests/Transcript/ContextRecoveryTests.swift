@@ -156,7 +156,10 @@ final class ContextRecoveryTests: XCTestCase {
         let chatId = DemoDataset.recoveryReplayChatId
         let store = demo.sessionStore(for: chatId)
         demo.recoveryTask?.cancel()
-        demo.playRecoveryStory(store: store, chatId: chatId, prompt: "Deploy it.")
+        demo.playRecoveryStory(store: store, chatId: chatId, prompt: "Deploy it.") { _ in
+            await Task.yield()
+            return !Task.isCancelled
+        }
         let replay = try XCTUnwrap(demo.recoveryTask)
         // The stages the strip shows on the way.
         let recorder = StageRecorder { demo.sessions[chatId]?.recovery?.stage }

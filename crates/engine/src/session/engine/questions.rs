@@ -127,6 +127,7 @@ mod tests {
                 request_id: request_id.into(),
                 questions: vec![question(asked_by)],
                 resolved,
+                answers: None,
             }],
             created_at: 7,
             device_id: "dev".into(),

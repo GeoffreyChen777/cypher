@@ -1652,6 +1652,7 @@ async fn boot_recovery_resolves_dead_mirrors_and_keeps_own_questions() {
             request_id: id.into(),
             questions: vec![question(asked_by)],
             resolved: false,
+            answers: None,
         }];
         handle.doc().push_message(&entry).expect("push question");
     }

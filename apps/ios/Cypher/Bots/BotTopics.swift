@@ -479,87 +479,137 @@ func topicAbstractEndsSentence(_ text: String) -> Bool {
 /// follows: `true` is the only honest answer to "was anything left out".
 /// Nothing here measures layout: `topicFittedAbstract` checks the result
 /// against the text as drawn, and the card still clamps under that.
-func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> (text: String, cut: Bool) {
-    let text = topicPlainParagraph(summary ?? "")
-    if text.isEmpty { return ("", false) }
-    let perLine = max(perLine, 0)
-    let (product, overflow) = max(lines, 0).multipliedReportingOverflow(by: perLine)
-    let fits = overflow ? Int.max : product
-    if fits == 0 { return ("", true) }
-    let chars = Array(text.unicodeScalars)
-    func char(_ n: Int) -> Unicode.Scalar? { chars.indices.contains(n) ? chars[n] : nil }
-    // Where each character ends, in columns counted line after line
-    // (bot_topics.rs): a CJK cell never straddles a line's end, so one that
-    // doesn't fit what is left of a line starts the next, and the column it
-    // leaves counts as used.
-    var cols: [Int] = []
-    cols.reserveCapacity(chars.count)
-    var line = 0
-    var x = 0
-    for c in chars {
-        let width = TopicAbstract.columns(c)
-        if x > 0 && x + width > perLine {
-            line += 1
-            x = 0
+/// Precomputed plain-text representation of a topic summary so
+/// `topicFittedAbstract` runs `topicPlainParagraph` and scalar analysis ONCE
+/// before its `columns -= 1` shrink loop rather than on every iteration.
+private struct PreparedTopicAbstract {
+    let text: String
+    let chars: [Unicode.Scalar]
+    let charWidths: [Int]
+    /// Indices `last` (inclusive) of every valid sentence ending in `chars`,
+    /// in strictly increasing order.
+    let sentenceEndIndices: [Int]
+    /// Whether `chars[n + 1]` is trailing punctuation that may not start a line.
+    let nextTrails: [Bool]
+
+    init(_ summary: String?) {
+        let plain = topicPlainParagraph(summary ?? "")
+        self.text = plain
+        guard !plain.isEmpty else {
+            self.chars = []
+            self.charWidths = []
+            self.sentenceEndIndices = []
+            self.nextTrails = []
+            return
         }
-        x += width
-        let (start, over) = line.multipliedReportingOverflow(by: perLine)
-        cols.append(over ? Int.max : start &+ x)
-    }
-    let total = cols.last ?? 0
-    if total <= fits { return (text, false) }
-    let budget = fits
-    // A text cut mid-sentence keeps room for its '…', a cell wide in a CJK
-    // font (bot_topics.rs `TOPIC_ABSTRACT_ELLIPSIS_COLS`); whole sentences
-    // end on their own mark.
-    let cutBudget = max(0, fits - TopicAbstract.ellipsisCols)
-    // Where whole sentences end: the sentence end plus the closers it takes.
-    var sentence: Int?
-    for n in chars.indices where TopicAbstract.sentenceEnds.contains(chars[n]) {
-        var last = n
-        while let next = char(last + 1), TopicAbstract.closers.contains(next) { last += 1 }
-        if chars[n].isASCII {
-            if let after = char(last + 1), !TopicAbstract.isSpace(after) { continue }
-            var letters = 0
-            var dots = 0
-            var back = n - 1
-            while let c = char(back), !TopicAbstract.isSpace(c) {
-                letters += 1
-                if c == "." { dots += 1 }
-                back -= 1
+        let chars = Array(plain.unicodeScalars)
+        self.chars = chars
+        self.charWidths = chars.map(TopicAbstract.columns)
+
+        func char(_ n: Int) -> Unicode.Scalar? { chars.indices.contains(n) ? chars[n] : nil }
+
+        var ends: [Int] = []
+        for n in chars.indices where TopicAbstract.sentenceEnds.contains(chars[n]) {
+            var last = n
+            while let next = char(last + 1), TopicAbstract.closers.contains(next) { last += 1 }
+            if chars[n].isASCII {
+                if let after = char(last + 1), !TopicAbstract.isSpace(after) { continue }
+                var letters = 0
+                var dots = 0
+                var back = n - 1
+                while let c = char(back), !TopicAbstract.isSpace(c) {
+                    letters += 1
+                    if c == "." { dots += 1 }
+                    back -= 1
+                }
+                if letters < 2 || dots > 0 { continue }
             }
-            if letters < 2 || dots > 0 { continue }
+            ends.append(last)
         }
-        if cols[last] > budget { break }
-        sentence = last + 1
+        self.sentenceEndIndices = ends
+
+        var trails: [Bool] = []
+        trails.reserveCapacity(chars.count)
+        for n in chars.indices {
+            trails.append(char(n + 1).map { TopicAbstract.trailing.contains($0) } ?? false)
+        }
+        self.nextTrails = trails
     }
-    // Failing that, the last character inside the budget that doesn't leave
-    // the punctuation trailing it behind, and the last space before it.
-    var cut: Int?
-    var space: Int?
-    for n in chars.indices {
-        if cols[n] > cutBudget { break }
-        if chars[n] == " " { space = n }
-        let nextTrails = char(n + 1).map { TopicAbstract.trailing.contains($0) } ?? false
-        if !nextTrails { cut = n + 1 }
+
+    func abstract(lines: Int, cols perLine: Int) -> (text: String, cut: Bool) {
+        if text.isEmpty { return ("", false) }
+        let perLine = max(perLine, 0)
+        let (product, overflow) = max(lines, 0).multipliedReportingOverflow(by: perLine)
+        let fits = overflow ? Int.max : product
+        if fits == 0 { return ("", true) }
+        // Where each character ends, in columns counted line after line
+        // (bot_topics.rs): a CJK cell never straddles a line's end, so one that
+        // doesn't fit what is left of a line starts the next, and the column it
+        // leaves counts as used. Stop scanning once the budget is exceeded: no
+        // later character can fall inside `budget` or `cutBudget`.
+        var cols: [Int] = []
+        cols.reserveCapacity(min(chars.count, fits < Int.max ? fits + 1 : Int.max))
+        var line = 0
+        var x = 0
+        var exceeded = false
+        for width in charWidths {
+            if x > 0 && width > perLine - x {
+                line += 1
+                x = 0
+            }
+            x += width
+            let (start, over) = line.multipliedReportingOverflow(by: perLine)
+            let (sum, sumOver) = start.addingReportingOverflow(x)
+            let col = (over || sumOver) ? Int.max : sum
+            cols.append(col)
+            if col > fits {
+                exceeded = true
+                break
+            }
+        }
+        if !exceeded { return (text, false) }
+        let budget = fits
+        // A text cut mid-sentence keeps room for its '…', a cell wide in a CJK
+        // font (bot_topics.rs `TOPIC_ABSTRACT_ELLIPSIS_COLS`); whole sentences
+        // end on their own mark.
+        let cutBudget = max(0, fits - TopicAbstract.ellipsisCols)
+        // Where whole sentences end: the sentence end plus the closers it takes.
+        var sentence: Int?
+        for last in sentenceEndIndices {
+            guard last < cols.count, cols[last] <= budget else { break }
+            sentence = last + 1
+        }
+        // Failing that, the last character inside the budget that doesn't leave
+        // the punctuation trailing it behind, and the last space before it.
+        var cut: Int?
+        var space: Int?
+        for n in cols.indices {
+            if cols[n] > cutBudget { break }
+            if chars[n] == " " { space = n }
+            if !nextTrails[n] { cut = n + 1 }
+        }
+        let end: Int
+        if let sentence {
+            end = sentence
+        } else if let cut {
+            // A Latin word is never cut in half.
+            let midWord =
+                (chars.indices.contains(cut) ? chars[cut] : nil).map {
+                    !TopicAbstract.isSpace($0) && !TopicAbstract.isWide($0) && !TopicAbstract.isSpace(chars[cut - 1])
+                } ?? false
+            end = midWord ? (space ?? cut) : cut
+        } else {
+            return ("", true)
+        }
+        var kept = Array(chars[0..<end])
+        while let last = kept.last, TopicAbstract.isSpace(last) { kept.removeLast() }
+        let out = String(String.UnicodeScalarView(kept))
+        return (topicAbstractEndsSentence(out) ? out : out + "…", true)
     }
-    let end: Int
-    if let sentence {
-        end = sentence
-    } else if let cut {
-        // A Latin word is never cut in half.
-        let midWord =
-            char(cut).map {
-                !TopicAbstract.isSpace($0) && !TopicAbstract.isWide($0) && !TopicAbstract.isSpace(chars[cut - 1])
-            } ?? false
-        end = midWord ? (space ?? cut) : cut
-    } else {
-        return ("", true)
-    }
-    var kept = Array(chars[0..<end])
-    while let last = kept.last, TopicAbstract.isSpace(last) { kept.removeLast() }
-    let out = String(String.UnicodeScalarView(kept))
-    return (topicAbstractEndsSentence(out) ? out : out + "…", true)
+}
+
+func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> (text: String, cut: Bool) {
+    PreparedTopicAbstract(summary).abstract(lines: lines, cols: perLine)
 }
 
 /// The abstract a card draws: `topicSummaryAbstract` at the card's own
@@ -579,7 +629,8 @@ func topicSummaryAbstract(_ summary: String?, lines: Int, cols perLine: Int) -> 
 func topicFittedAbstract(
     _ summary: String?, lines: Int, cols: Int, fits: (String) -> Bool
 ) -> (text: String, cut: Bool) {
-    let first = topicSummaryAbstract(summary, lines: lines, cols: cols)
+    let prepared = PreparedTopicAbstract(summary)
+    let first = prepared.abstract(lines: lines, cols: cols)
     var tried = first
     var columns = cols
     while !tried.text.isEmpty {
@@ -589,7 +640,7 @@ func topicFittedAbstract(
         var next = tried
         while columns > 0, next.text == tried.text {
             columns -= 1
-            next = topicSummaryAbstract(summary, lines: lines, cols: columns)
+            next = prepared.abstract(lines: lines, cols: columns)
         }
         tried = next
     }
@@ -689,6 +740,14 @@ enum TopicDates {
     /// This phone's clock, epoch ms: what a card's date is read against.
     static var now: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
+    /// The Gregorian year of `ms` in `zone`, reusing the cached calendar.
+    static func year(of ms: Int64, zone: TimeZone = .current) -> Int {
+        let date = Date(timeIntervalSince1970: Double(ms) / 1000)
+        return cache.withLock { state in
+            state.calendar(zone).component(.year, from: date)
+        }
+    }
+
     /// A card's one date, in `zone`: "5 Dec", and "5 Dec 2025" when its year
     /// is not the year `now` falls in (bot_topics.rs `topic_card_date`).
     /// Empty for no time. `now` is the clock of the client drawing the card,
@@ -744,28 +803,24 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
     var detail: String
     /// The topic's active decisions, oldest first — all of them.
     var decisionRows: [TopicDecision]
+    /// Non-empty trimmed summary, computed once on init.
+    var summary: String?
+    /// Whether the card's own text reads as Chinese (`topicTextIsChinese` of
+    /// its title, summary and decisions), computed once on init.
+    var chinese: Bool
+    /// A resting card's last line: "5 decisions · open to read", "5 项决定 ·
+    /// 展开查看"; nil with no decisions (bot_topics.rs `topic_card_count_line`).
+    /// The decisions themselves are the open card's.
+    var countLine: String?
 
     var id: String { segment.id }
     var title: String { segment.cardTitle }
-    var summary: String? {
-        segment.summary.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-    }
     var summarizing: Bool { segment.summarizing }
     /// What it says in place of a summary it doesn't have yet.
     var summaryNote: String? { segment.summaryNote }
     var fallback: Bool { segment.summaryState == .fallback }
     /// How many decisions the topic stands for.
     var decisions: Int { decisionRows.count }
-    /// Whether the card's own text reads as Chinese (`topicTextIsChinese` of
-    /// its title, summary and decisions), which words its count line.
-    var chinese: Bool {
-        let all = ([title, segment.summary ?? ""] + decisionRows.map(\.shownText)).joined(separator: "\n")
-        return topicTextIsChinese(all)
-    }
-    /// A resting card's last line: "5 decisions · open to read", "5 项决定 ·
-    /// 展开查看"; nil with no decisions (bot_topics.rs `topic_card_count_line`).
-    /// The decisions themselves are the open card's.
-    var countLine: String? { topicCardCountLine(decisions, chinese: chinese) }
 
     /// The summary as the resting card's abstract, on a card whose lines
     /// hold `cols` columns (`TopicLimits.abstractCols(width:fontPx:)`), and
@@ -788,13 +843,28 @@ struct TopicCardModel: Hashable, Identifiable, Sendable {
         _ segment: BotSegment, decisions: [TopicDecision], now: Int64 = TopicDates.now,
         zone: TimeZone = .current
     ) {
+        let filtered = Topics.cardDecisions(decisions, of: segment.botId, segmentId: segment.id)
+        self.init(segment, cardDecisions: filtered, now: now, zone: zone)
+    }
+
+    /// Builds a card from decisions already filtered and ordered for
+    /// `(segment.botId, segment.id)` (used by `Topics.lead` in O(S + D)).
+    init(
+        _ segment: BotSegment, cardDecisions: [TopicDecision], now: Int64 = TopicDates.now,
+        zone: TimeZone = .current
+    ) {
         self.segment = segment
         when = TopicDates.span(
             first: segment.firstAt ?? segment.openedAt, last: segment.lastAt ?? segment.closedAt, zone: zone)
         size = topicMessagesLabel(segment.entries)
         date = TopicDates.card(at: segment.firstAt ?? segment.openedAt, now: now, zone: zone)
-        decisionRows = Topics.cardDecisions(decisions, of: segment.botId, segmentId: segment.id)
-        detail = topicCardDetail(segment, decisions: decisionRows.count, zone: zone)
+        decisionRows = cardDecisions
+        detail = topicCardDetail(segment, decisions: cardDecisions.count, zone: zone)
+        summary = segment.summary.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
+        let all = ([segment.cardTitle, segment.summary ?? ""] + cardDecisions.map(\.shownText)).joined(separator: "\n")
+        let isChinese = topicTextIsChinese(all)
+        chinese = isChinese
+        countLine = topicCardCountLine(cardDecisions.count, chinese: isChinese)
     }
 }
 
@@ -824,47 +894,139 @@ enum TopicLeadItem: Hashable, Identifiable, Sendable {
 }
 
 extension Topics {
-    /// The timeline without its current transcript, as models.
+    /// The timeline without its current transcript, as models (O(S + D)).
     /// `currentPost` is the current doc's opening post (time and reason),
     /// which names the last divider while its row is on its way.
     static func lead(
         botId: String, chatId: String, segments all: [BotSegment], decisions: [TopicDecision],
-        currentPost: (at: Int64, reason: SegmentReason)? = nil, zone: TimeZone = .current
+        currentPost: (at: Int64, reason: SegmentReason)? = nil, zone: TimeZone = .current,
+        now: Int64 = TopicDates.now
     ) -> [TopicLeadItem] {
         let mine = segments(all, of: botId)
+        let cards = mine.filter { $0.state != .open && $0.id != chatId }
+        guard !cards.isEmpty else { return [] }
+
+        var indexById: [String: Int] = Dictionary(minimumCapacity: mine.count)
+        for (index, segment) in mine.enumerated() where indexById[segment.id] == nil {
+            indexById[segment.id] = index
+        }
+        let fallbackPrevious = mine.last { $0.id != chatId }
         func previous(_ id: String) -> BotSegment? {
-            if let index = mine.firstIndex(where: { $0.id == id }) {
+            if let index = indexById[id] {
                 return index > 0 ? mine[index - 1] : nil
             }
-            return mine.last { $0.id != chatId }
+            return fallbackPrevious
         }
-        return timeline(botId: botId, chatId: chatId, segments: all).compactMap { item in
-            switch item {
-            case .card(let id):
-                return mine.first { $0.id == id }.map { .card(TopicCardModel($0, decisions: decisions, zone: zone)) }
-            case .divider(let id):
-                let row = mine.first { $0.id == id }
-                var at: Int64 = 0
-                var reason: String?
-                if let row {
-                    at = row.openedAt
-                    reason = topicDividerReason(row, previous: previous(id))
-                } else if let currentPost {
-                    at = currentPost.at
-                    let standIn = BotSegment(
-                        id: id, botId: botId, chatId: id, seq: 0, reason: currentPost.reason,
-                        openedAt: currentPost.at)
-                    reason = topicDividerReason(standIn, previous: previous(id))
-                }
-                let digest: String? = row.map { $0.isRange ? nil : $0.chatId } ?? id
-                return .divider(
-                    TopicDividerModel(
-                        segmentId: id, label: TopicDates.divider(at: at, zone: zone), reason: reason,
-                        digestChatId: digest))
-            case .current:
-                return nil
+
+        var decisionsBySegment: [String: [TopicDecision]] = [:]
+        for decision in decisions where decision.botId == botId && decision.isActive {
+            decisionsBySegment[decision.segmentId, default: []].append(decision)
+        }
+        for key in decisionsBySegment.keys {
+            decisionsBySegment[key]?.sort { $0.at != $1.at ? $0.at < $1.at : $0.id < $1.id }
+        }
+
+        var items: [TopicLeadItem] = []
+        items.reserveCapacity(cards.count * 2)
+        for (index, card) in cards.enumerated() {
+            if index > 0 {
+                items.append(
+                    .divider(
+                        makeDivider(
+                            id: card.id, botId: botId, row: card, previous: previous(card.id),
+                            currentPost: nil, zone: zone)))
             }
+            let cardDecisions = decisionsBySegment[card.id] ?? []
+            items.append(.card(TopicCardModel(card, cardDecisions: cardDecisions, now: now, zone: zone)))
         }
+        let currentRow = indexById[chatId].map { mine[$0] }
+        items.append(
+            .divider(
+                makeDivider(
+                    id: chatId, botId: botId, row: currentRow, previous: previous(chatId),
+                    currentPost: currentPost, zone: zone)))
+        return items
+    }
+
+    /// Builds only the archived card+divider prefix shared by every open topic
+    /// of `botId` (`state != .open`), along with the indexed `mine` list so
+    /// switching between open parallel topics appends only the single trailing
+    /// divider in O(1).
+    static func archivedLeadPrefix(
+        botId: String, segments all: [BotSegment], decisions: [TopicDecision],
+        zone: TimeZone = .current, now: Int64 = TopicDates.now
+    ) -> (mine: [BotSegment], indexById: [String: Int], archivedIds: Set<String>, items: [TopicLeadItem]) {
+        let mine = segments(all, of: botId)
+        let cards = mine.filter { $0.state != .open }
+        guard !cards.isEmpty else { return (mine, [:], [], []) }
+
+        var indexById: [String: Int] = Dictionary(minimumCapacity: mine.count)
+        for (index, segment) in mine.enumerated() where indexById[segment.id] == nil {
+            indexById[segment.id] = index
+        }
+        var decisionsBySegment: [String: [TopicDecision]] = [:]
+        for decision in decisions where decision.botId == botId && decision.isActive {
+            decisionsBySegment[decision.segmentId, default: []].append(decision)
+        }
+        for key in decisionsBySegment.keys {
+            decisionsBySegment[key]?.sort { $0.at != $1.at ? $0.at < $1.at : $0.id < $1.id }
+        }
+
+        var items: [TopicLeadItem] = []
+        items.reserveCapacity(cards.count * 2)
+        var archivedIds: Set<String> = Set(minimumCapacity: cards.count)
+        for (index, card) in cards.enumerated() {
+            archivedIds.insert(card.id)
+            if index > 0 {
+                let prev = indexById[card.id].flatMap { $0 > 0 ? mine[$0 - 1] : nil }
+                items.append(
+                    .divider(
+                        makeDivider(
+                            id: card.id, botId: botId, row: card, previous: prev,
+                            currentPost: nil, zone: zone)))
+            }
+            let cardDecisions = decisionsBySegment[card.id] ?? []
+            items.append(.card(TopicCardModel(card, cardDecisions: cardDecisions, now: now, zone: zone)))
+        }
+        return (mine, indexById, archivedIds, items)
+    }
+
+    static func trailingDivider(
+        botId: String, chatId: String, mine: [BotSegment], indexById: [String: Int],
+        currentPost: (at: Int64, reason: SegmentReason)?, zone: TimeZone = .current
+    ) -> TopicDividerModel {
+        let currentRow = indexById[chatId].map { mine[$0] }
+        let prev: BotSegment? =
+            if let index = indexById[chatId] {
+                index > 0 ? mine[index - 1] : nil
+            } else {
+                mine.last { $0.id != chatId }
+            }
+        return makeDivider(
+            id: chatId, botId: botId, row: currentRow, previous: prev,
+            currentPost: currentPost, zone: zone)
+    }
+
+    private static func makeDivider(
+        id: String, botId: String, row: BotSegment?, previous: BotSegment?,
+        currentPost: (at: Int64, reason: SegmentReason)?, zone: TimeZone
+    ) -> TopicDividerModel {
+        var at: Int64 = 0
+        var reason: String?
+        if let row {
+            at = row.openedAt
+            reason = topicDividerReason(row, previous: previous)
+        } else if let currentPost {
+            at = currentPost.at
+            let standIn = BotSegment(
+                id: id, botId: botId, chatId: id, seq: 0, reason: currentPost.reason,
+                openedAt: currentPost.at)
+            reason = topicDividerReason(standIn, previous: previous)
+        }
+        let digest: String? = row.map { $0.isRange ? nil : $0.chatId } ?? id
+        return TopicDividerModel(
+            segmentId: id, label: TopicDates.divider(at: at, zone: zone), reason: reason,
+            digestChatId: digest)
     }
 
     /// The current doc's opening post: its time and reason.

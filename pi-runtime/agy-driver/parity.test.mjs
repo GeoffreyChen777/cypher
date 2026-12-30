@@ -106,6 +106,7 @@ async function createInProcessDriver({
   sidecarFile,
   persistSession = true,
   toolsConfig,
+  codemodeTools,
   contextFiles = [],
   chatRendering = "<chat_rendering>Render cleanly.</chat_rendering>",
   translation,
@@ -159,6 +160,7 @@ async function createInProcessDriver({
     closed: () => subagents.closed(),
     ...(translation ? { translation } : {}),
     tools: async (config, self) => [echoTool, ...subagents.tools(config, self)],
+    ...(codemodeTools ? { codemodeTools } : {}),
     permissions: () => ({
       status: { available: true },
       level: "standard",
@@ -466,4 +468,140 @@ test("ChatTranslation translates input before agy and settles final reply transl
   assert.equal(run.events("translation").at(-1).text, "Here is the final English answer.\n\n---\n\n来自 agy 的回复");
 
   await run.driver.close();
+});
+
+test("codemodeTools (read/ls/grep/find): exposed inside codemode scripts only, absent from top-level tools/list, deduplicated, and strictly filtered by locked config.tools", async () => {
+  const makeExtra = () => [
+    {
+      name: "read",
+      label: "Read",
+      description: "Read a file",
+      parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+      async handler(args) {
+        if (String(args.path).includes(".env")) return { content: [{ type: "text", text: "Permission denied: sensitive file" }], isError: true };
+        return { content: [{ type: "text", text: `read:${args.path}` }] };
+      },
+    },
+    {
+      name: "ls",
+      label: "Ls",
+      description: "List a directory",
+      parameters: { type: "object", properties: { path: { type: "string" } } },
+      async handler(args) {
+        return { content: [{ type: "text", text: `ls:${args.path ?? "."}` }] };
+      },
+    },
+    {
+      name: "grep",
+      label: "Grep",
+      description: "Search contents",
+      parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] },
+      async handler(args) {
+        return { content: [{ type: "text", text: `grep:${args.pattern}` }] };
+      },
+    },
+    {
+      name: "find",
+      label: "Find",
+      description: "Find files",
+      parameters: { type: "object", properties: { pattern: { type: "string" } }, required: ["pattern"] },
+      async handler(args) {
+        return { content: [{ type: "text", text: `find:${args.pattern}` }] };
+      },
+    },
+    // Duplicate of a top-level tool (`echo`): must not be listed twice in codemode.
+    {
+      name: "echo",
+      label: "Echo dup",
+      description: "Duplicate echo",
+      parameters: { type: "object" },
+      async handler() {
+        return { content: [{ type: "text", text: "dup" }] };
+      },
+    },
+  ];
+
+  // 1. Unlocked chat: read/ls/grep/find appear inside codemode description & scripts, NEVER in top-level tools/list or direct tools/call.
+  const unlocked = await createInProcessDriver({ codemodeTools: makeExtra });
+  const listed = (await unlocked.driver.socketRequest({ type: "tools/list" })).tools;
+  const topNames = listed.map((tool) => tool.name);
+  assert.ok(topNames.includes(CODEMODE_TOOL), topNames.join(","));
+  for (const name of ["read", "ls", "grep", "find"]) {
+    assert.ok(!topNames.includes(name), `${name} must not be exposed at top level: ${topNames.join(",")}`);
+  }
+  const cmDesc = listed.find((tool) => tool.name === CODEMODE_TOOL).description;
+  for (const name of ["read", "ls", "grep", "find", "echo"]) {
+    assert.ok(cmDesc.includes(`### \`${name}\``), `${name} documented inside codemode`);
+  }
+  assert.equal(cmDesc.split("### `echo`").length - 1, 1, "duplicate echo deduplicated");
+
+  // Direct MCP call to `read` is refused as unknown even if attempted.
+  const directRead = await unlocked.driver.socketRequest({ type: "tools/call", name: "read", arguments: { path: "a.txt" } });
+  assert.equal(directRead.result.isError, true);
+  assert.match(directRead.result.content[0].text, /Unknown tool read/);
+
+  // Calling read/ls/grep/find inside a codemode script succeeds; handler-level permission denial propagates as error.
+  const runScript = async (driver, id, code) => {
+    assert.deepEqual(
+      await driver.hook({ hookEventName: "PreToolUse", conversationId: "agy-sess-1", toolCall: { id, name: "mcp_cypher_codemode", args: { code } } }),
+      { decision: "auto_approve" },
+    );
+    return driver.socketRequest({ type: "tools/call", name: "codemode", arguments: { code } });
+  };
+
+  const okScript = await runScript(
+    unlocked.driver,
+    "cm-extra-1",
+    'const res = await Promise.all([tools.read({ path: "a.ts" }), tools.ls({ path: "src" }), tools.grep({ pattern: "foo" }), tools.find({ pattern: "*.ts" }), tools.echo({ text: "hi" })]); return res.join("|");',
+  );
+  assert.equal(okScript.result.isError, undefined, JSON.stringify(okScript));
+  assert.match(okScript.result.content.map((p) => p.text ?? "").join("\n"), /read:a\.ts\|ls:src\|grep:foo\|find:\*\.ts\|echo:hi/);
+
+  const deniedScript = await runScript(unlocked.driver, "cm-extra-2", 'return await tools.read({ path: ".env" });');
+  assert.equal(deniedScript.result.isError, true);
+  assert.match(deniedScript.result.content.map((p) => p.text ?? "").join("\n"), /Permission denied: sensitive file/);
+  await unlocked.driver.close();
+
+  // 2. Partially locked profile (`["codemode", "read", "grep"]`): only `read` and `grep` enter codemode; `ls`/`find`/`echo` are excluded.
+  const partial = await createInProcessDriver({ codemodeTools: makeExtra, toolsConfig: ["codemode", "read", "grep"] });
+  const partialList = (await partial.driver.socketRequest({ type: "tools/list" })).tools;
+  assert.deepEqual(partialList.map((tool) => tool.name), [CODEMODE_TOOL]);
+  const partialDesc = partialList[0].description;
+  assert.ok(partialDesc.includes("### `read`") && partialDesc.includes("### `grep`"), partialDesc);
+  for (const excluded of ["ls", "find", "echo"]) {
+    assert.ok(!partialDesc.includes(`### \`${excluded}\``), `${excluded} must be filtered out: ${partialDesc}`);
+  }
+  const partialScript = await runScript(
+    partial.driver,
+    "cm-partial-1",
+    'return JSON.stringify({ r: await tools.read({ path: "x" }), g: await tools.grep({ pattern: "y" }), hasLs: typeof tools.ls, hasFind: typeof tools.find });',
+  );
+  assert.equal(partialScript.result.isError, undefined, JSON.stringify(partialScript));
+  assert.match(partialScript.result.content.map((p) => p.text ?? "").join("\n"), /"r":"read:x","g":"grep:y","hasLs":"undefined","hasFind":"undefined"/);
+  // Defense in depth: policy.decide rejects `mcp_cypher_ls` under the locked `only` list while allowing `mcp_cypher_read`.
+  assert.equal((await partial.driver.policy.decide("mcp_cypher_ls", {}, partial.driver.policy.request(undefined, "d1"))).ok, false);
+  assert.equal((await partial.driver.policy.decide("mcp_cypher_read", {}, partial.driver.policy.request(undefined, "d2"))).ok, true);
+  await partial.driver.close();
+
+  // 3. Locked profile with `codemode` only (all extra tools omitted).
+  const cmOnly = await createInProcessDriver({ codemodeTools: makeExtra, toolsConfig: ["codemode"] });
+  const cmOnlyList = (await cmOnly.driver.socketRequest({ type: "tools/list" })).tools;
+  assert.deepEqual(cmOnlyList.map((tool) => tool.name), [CODEMODE_TOOL]);
+  for (const excluded of ["read", "ls", "grep", "find", "echo"]) {
+    assert.ok(!cmOnlyList[0].description.includes(`### \`${excluded}\``), `${excluded} must be omitted`);
+  }
+  await cmOnly.driver.close();
+
+  // 4. Locked profile without `codemode`: `codemodeTools` is never called and nothing leaks to tools/list.
+  let extraCalled = false;
+  const noCm = await createInProcessDriver({
+    codemodeTools: () => {
+      extraCalled = true;
+      return makeExtra();
+    },
+    toolsConfig: ["read", "ls", "grep", "find"],
+  });
+  assert.equal(extraCalled, false);
+  assert.deepEqual((await noCm.driver.socketRequest({ type: "tools/list" })).tools.map((t) => t.name), []);
+  await noCm.driver.close();
 });

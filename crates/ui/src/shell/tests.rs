@@ -1739,20 +1739,18 @@ fn settings_navigation_groups_are_disjoint_and_complete() {
         );
     }
     assert_eq!(
-        SettingsSection::DEVICE_SETTINGS,
+        SettingsSection::HOST_SETTINGS,
         [
-            SettingsSection::Harnesses,
             SettingsSection::Providers,
-            SettingsSection::Subagents,
-            SettingsSection::Commands,
-            SettingsSection::Mcp,
             SettingsSection::Permissions,
             SettingsSection::ComputerUse,
-            SettingsSection::Github,
+            SettingsSection::Behavior,
+            SettingsSection::Workflows,
+            SettingsSection::Integrations,
         ]
     );
     assert_eq!(
-        SettingsSection::CLIENT_SETTINGS,
+        SettingsSection::APP_SETTINGS,
         [
             SettingsSection::Appearance,
             SettingsSection::Notifications,
@@ -1760,9 +1758,9 @@ fn settings_navigation_groups_are_disjoint_and_complete() {
         ]
     );
     assert_eq!(
-        SettingsSection::WORKSPACE_SETTINGS,
+        SettingsSection::ACCOUNT_SETTINGS,
         [
-            SettingsSection::Devices,
+            SettingsSection::AccountDevices,
             SettingsSection::Encryption,
             SettingsSection::Memory,
             SettingsSection::Archived,
@@ -1782,7 +1780,7 @@ fn nav_history_starts_with_nothing_to_walk() {
 fn nav_push_then_back_and_forward() {
     let mut nav = NavHistory::new(chat("a"));
     nav.push(chat("b"));
-    nav.push(NavEntry::Settings(SettingsSection::Devices));
+    nav.push(NavEntry::Settings(SettingsSection::AccountDevices));
     assert!(nav.can_back());
     assert!(!nav.can_forward());
 
@@ -1801,7 +1799,7 @@ fn nav_push_then_back_and_forward() {
     assert_eq!(nav.forward(), Some(chat("b")));
     assert_eq!(
         nav.forward(),
-        Some(NavEntry::Settings(SettingsSection::Devices))
+        Some(NavEntry::Settings(SettingsSection::AccountDevices))
     );
     assert!(!nav.can_forward());
     assert_eq!(nav.forward(), None);
@@ -1871,12 +1869,12 @@ fn nav_replace_swaps_in_place() {
 #[test]
 fn nav_settings_sections_are_distinct_entries() {
     let mut nav = NavHistory::new(chat("a"));
-    nav.push(NavEntry::Settings(SettingsSection::Devices));
+    nav.push(NavEntry::Settings(SettingsSection::AccountDevices));
     nav.push(NavEntry::Settings(SettingsSection::Shortcuts));
     assert_eq!(nav.len(), 3, "section changes are navigations");
     assert_eq!(
         nav.back(),
-        Some(NavEntry::Settings(SettingsSection::Devices))
+        Some(NavEntry::Settings(SettingsSection::AccountDevices))
     );
     assert_eq!(nav.back(), Some(chat("a")));
 }
@@ -3928,6 +3926,78 @@ fn the_decisions_page_edits_undoes_and_restores(cx: &mut gpui::TestAppContext) {
     );
 }
 
+#[gpui::test]
+fn shortcuts_only_send_after_confirmation(cx: &mut gpui::TestAppContext) {
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    state.update(vcx, |state, cx| {
+        state.bot_records.shortcuts = [
+            ("plain", "Status?"),
+            ("input", "Fix {input}"),
+            ("required", "{input}"),
+        ]
+        .into_iter()
+        .map(|(id, request)| cypher_proto::BotShortcut {
+            id: id.into(),
+            bot_id: "bob".into(),
+            label: id.into(),
+            request: request.into(),
+            icon: None,
+            order: 0,
+            created_at: 1,
+            updated_at: 1,
+        })
+        .collect();
+        cx.notify();
+    });
+    let refresh = |vcx: &mut gpui::VisualTestContext| {
+        vcx.run_until_parked();
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    };
+    let click = |name: &'static str, vcx: &mut gpui::VisualTestContext| {
+        let bounds = vcx
+            .debug_bounds(name)
+            .unwrap_or_else(|| panic!("missing {name}"));
+        vcx.simulate_click(bounds.center(), Default::default());
+        refresh(vcx);
+    };
+    let sends = |vcx: &mut gpui::VisualTestContext| {
+        shell
+            .update(vcx, |shell, _| shell.board_calls_for_test())
+            .into_iter()
+            .filter_map(|(method, value)| (method == "send").then_some(value))
+            .collect::<Vec<_>>()
+    };
+    refresh(vcx);
+    click("bot-shortcut-plain", vcx);
+    assert!(sends(vcx).is_empty());
+    click("board-confirm-cancel", vcx);
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    assert!(sends(vcx).is_empty());
+
+    click("bot-shortcut-plain", vcx);
+    click("board-confirm-ok", vcx);
+    assert_eq!(sends(vcx), [serde_json::json!("Status?")]);
+    click("bot-shortcut-input", vcx);
+    assert!(sends(vcx).is_empty());
+    vcx.simulate_keystrokes("4 2");
+    refresh(vcx);
+    click("board-confirm-ok", vcx);
+    assert_eq!(sends(vcx), [serde_json::json!("Fix 42")]);
+
+    click("bot-shortcut-required", vcx);
+    click("board-confirm-ok", vcx);
+    vcx.simulate_keystrokes("enter");
+    refresh(vcx);
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_some());
+    assert!(sends(vcx).is_empty());
+    vcx.simulate_keystrokes("escape");
+    refresh(vcx);
+    assert!(vcx.debug_bounds("board-confirm-dialog").is_none());
+    assert!(sends(vcx).is_empty());
+}
+
 /// New topic asks for confirmation, then sends `/topic` from the workspace chat's composer.
 #[gpui::test]
 fn new_topic_sends_the_topic_command(cx: &mut gpui::TestAppContext) {
@@ -4379,6 +4449,7 @@ fn a_routine_question_of_every_kind_is_answered_in_its_needs_you_card(
                 request_id: request.into(),
                 questions,
                 resolved,
+                answers: None,
             }],
             ..crate::test_fixtures::entry()
         };
@@ -7284,5 +7355,517 @@ fn desktop_control_status_bar_shows_holder_stops_lock_and_hides_on_computer_use_
     assert!(
         vcx.debug_bounds("desktop-control-status-bar").is_none(),
         "status bar must disappear once desktop control lock is released"
+    );
+}
+
+/// Active horizontal width tweens (`panel_tween`, `dock.tween`, `sidebar_tween`)
+/// freeze the transcript's horizontal layout width and defer `set_viewport_size`
+/// width updates across all mid-flight frames, while allowing vertical
+/// `terminal_tween` height updates immediately, then snap cleanly in ONE pass
+/// once the tween settles.
+#[gpui::test]
+fn horizontal_tweens_hold_transcript_width_until_settle_and_reflow_once(
+    cx: &mut gpui::TestAppContext,
+) {
+    use bots::PanelItem;
+    use session::HorizontalWidthHold;
+    use std::time::{Duration, Instant};
+
+    let (shell, vcx, sid) = workspace_board(cx);
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+
+    let transcript = shell.read_with(vcx, |s, _| s.tiles.slots[&sid].transcript.clone());
+    let resting_w = transcript
+        .read_with(vcx, |t, _| t.viewport_size())
+        .expect("initial viewport size")
+        .0;
+    assert!(resting_w > 300.0);
+
+    // 1. Botboard Right Detail Panel (`panel_tween`) open:
+    //    Multiple mid-flight frames must trigger ZERO transcript width updates
+    //    even while `slot.area` shrinks frame-by-frame.
+    let updates_before = transcript.read_with(vcx, |t, _| t.viewport_width_updates());
+    let t0 = Instant::now();
+    shell.update(vcx, |s, cx| {
+        s.open_panel(PanelItem::NeedsYou, cx);
+        if let Some(t) = s.board.panel_tween.as_mut() {
+            t.started = t0;
+        }
+    });
+    for ms in [30_u64, 90, 150] {
+        shell.update(vcx, |s, cx| {
+            s.motion.clock_override = Some(t0 + Duration::from_millis(ms));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(
+            transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+            updates_before,
+            "mid-flight panel_tween at {ms}ms must not reflow transcript width"
+        );
+        assert!(
+            (transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0) - resting_w).abs()
+                <= 0.5,
+            "transcript width must remain held at {resting_w} during panel_tween"
+        );
+        shell.read_with(vcx, |s, _| {
+            assert!(s.is_horizontal_tween_active(sid));
+            assert!(matches!(
+                s.tiles.slots[&sid].horizontal_hold,
+                HorizontalWidthHold::Holding { outer: true, .. }
+            ));
+        });
+    }
+
+    // Simultaneous vertical height change (`terminal_tween`) still updates
+    // height immediately while horizontal width stays held.
+    let height_before = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().1);
+    shell.update(vcx, |s, cx| {
+        let slot = s.tiles.slots.get_mut(&sid).unwrap();
+        slot.terminal_open = true;
+        slot.terminal_tween = Some(WidthTween {
+            from: 0.0,
+            to: 180.0,
+            started: t0 + Duration::from_millis(50),
+        });
+        s.motion.clock_override = Some(t0 + Duration::from_millis(150));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let (w_mid, h_mid) = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap());
+    assert!((w_mid - resting_w).abs() <= 0.5);
+    assert!(
+        h_mid < height_before - 10.0,
+        "vertical terminal_tween height must still update during horizontal hold"
+    );
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before
+    );
+    // Close terminal again cleanly before settling panel_tween.
+    shell.update(vcx, |s, cx| {
+        let slot = s.tiles.slots.get_mut(&sid).unwrap();
+        slot.terminal_open = false;
+        slot.terminal_tween = None;
+        cx.notify();
+    });
+
+    // Settle `panel_tween`: frame 1 paints final `slot.area` (`AwaitAreaPaint`),
+    // frame 2 releases to `Idle` with EXACTLY ONE width update to the final width.
+    shell.update(vcx, |s, cx| {
+        s.motion.clock_override = Some(t0 + Duration::from_secs(1));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let narrowed_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    assert!(
+        narrowed_w < resting_w - 50.0,
+        "settled panel should narrow transcript ({narrowed_w} vs {resting_w})"
+    );
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before + 1,
+        "panel_tween settle must trigger exactly one transcript width update"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            HorizontalWidthHold::Idle
+        );
+    });
+
+    // 2. Left Sidebar (`sidebar_tween`) collapse:
+    let updates_before = transcript.read_with(vcx, |t, _| t.viewport_width_updates());
+    let t1 = t0 + Duration::from_secs(2);
+    shell.update(vcx, |s, cx| {
+        s.toggle_sidebar(cx);
+        if let Some(t) = s.motion.sidebar_tween.as_mut() {
+            t.started = t1;
+        }
+    });
+    for ms in [40_u64, 120] {
+        shell.update(vcx, |s, cx| {
+            s.motion.clock_override = Some(t1 + Duration::from_millis(ms));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(
+            transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+            updates_before,
+            "mid-flight sidebar_tween at {ms}ms must not reflow transcript width"
+        );
+    }
+    shell.update(vcx, |s, cx| {
+        s.motion.clock_override = Some(t1 + Duration::from_secs(1));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let expanded_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    assert!(expanded_w > narrowed_w + 50.0);
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before + 1,
+        "sidebar_tween settle must trigger exactly one transcript width update"
+    );
+
+    // 3. Session Right Dock (`dock.tween`): close panel immediately first so the
+    //    dock is free to open beside the chat.
+    shell.update(vcx, |s, cx| {
+        s.close_panel_now(cx);
+        s.clear_all_horizontal_holds();
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let pre_dock_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    let updates_before = transcript.read_with(vcx, |t, _| t.viewport_width_updates());
+    let t2 = t1 + Duration::from_secs(2);
+    shell.update(vcx, |s, cx| {
+        s.toggle_dock(sid, cx);
+        if let Some(t) = s.tiles.slots.get_mut(&sid).unwrap().dock.tween.as_mut() {
+            t.started = t2;
+        }
+    });
+    for ms in [30_u64, 110] {
+        shell.update(vcx, |s, cx| {
+            s.motion.clock_override = Some(t2 + Duration::from_millis(ms));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+        assert_eq!(
+            transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+            updates_before,
+            "mid-flight dock.tween at {ms}ms must not reflow transcript width"
+        );
+        assert!(
+            (transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0) - pre_dock_w).abs()
+                <= 0.5
+        );
+    }
+    shell.update(vcx, |s, cx| {
+        s.motion.clock_override = Some(t2 + Duration::from_secs(1));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let post_dock_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    assert!(post_dock_w < pre_dock_w - 50.0);
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before + 1,
+        "dock.tween settle must trigger exactly one transcript width update"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            HorizontalWidthHold::Idle
+        );
+    });
+}
+
+/// Reversing a panel tween mid-flight keeps holding the original pre-tween
+/// resting width until the reversed tween completes, then settles back to
+/// `Idle` with zero intermediate reflows and zero stuck hold.
+#[gpui::test]
+fn mid_flight_horizontal_tween_reversal_settles_cleanly_without_reflow(
+    cx: &mut gpui::TestAppContext,
+) {
+    use bots::PanelItem;
+    use session::HorizontalWidthHold;
+    use std::time::{Duration, Instant};
+
+    let (shell, vcx, sid) = workspace_board(cx);
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+
+    let transcript = shell.read_with(vcx, |s, _| s.tiles.slots[&sid].transcript.clone());
+    let resting_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    let updates_before = transcript.read_with(vcx, |t, _| t.viewport_width_updates());
+
+    // Begin opening panel and advance mid-flight.
+    let t0 = Instant::now();
+    shell.update(vcx, |s, cx| {
+        s.open_panel(PanelItem::NeedsYou, cx);
+        if let Some(t) = s.board.panel_tween.as_mut() {
+            t.started = t0;
+        }
+        s.motion.clock_override = Some(t0 + Duration::from_millis(90));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before
+    );
+
+    // Reverse mid-flight: close panel before open completes.
+    let t1 = t0 + Duration::from_millis(90);
+    shell.update(vcx, |s, cx| {
+        s.close_panel(cx);
+        if let Some(t) = s.board.panel_tween.as_mut() {
+            t.started = t1;
+        }
+        s.motion.clock_override = Some(t1 + Duration::from_millis(80));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before
+    );
+
+    // Settle reversed close tween: returns to original width with ZERO reflows.
+    shell.update(vcx, |s, cx| {
+        s.motion.clock_override = Some(t1 + Duration::from_secs(1));
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    assert_eq!(
+        transcript.read_with(vcx, |t, _| t.viewport_width_updates()),
+        updates_before,
+        "mid-flight open->close reversal back to the same resting width must cause zero reflows"
+    );
+    assert!(
+        (transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0) - resting_w).abs() <= 0.5
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            HorizontalWidthHold::Idle
+        );
+    });
+}
+
+/// Reduced motion and live manual drag-resize bypass the horizontal tween hold
+/// and update transcript width immediately.
+#[gpui::test]
+fn reduced_motion_and_manual_drag_resize_update_width_immediately(cx: &mut gpui::TestAppContext) {
+    use bots::PanelItem;
+    use session::HorizontalWidthHold;
+
+    let (shell, vcx, sid) = workspace_board(cx);
+    let transcript = shell.read_with(vcx, |s, _| s.tiles.slots[&sid].transcript.clone());
+
+    // 1. Reduced motion: snap immediately with zero hold.
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    let resting_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    shell.update(vcx, |s, cx| s.open_panel(PanelItem::NeedsYou, cx));
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert!(!s.is_horizontal_tween_active(sid));
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            HorizontalWidthHold::Idle
+        );
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let after_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    assert!(
+        after_w < resting_w - 50.0,
+        "reduced motion must update width immediately"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            HorizontalWidthHold::Idle
+        );
+    });
+
+    // 2. Manual drag-resize (no active tween) with animations enabled updates immediately.
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    let before_drag_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    shell.update(vcx, |s, cx| {
+        s.settings.bot_panel_width = (s.settings.bot_panel_width + 80.0)
+            .clamp(crate::prefs::BOT_PANEL_MIN, crate::prefs::BOT_PANEL_MAX);
+        s.board.panel_tween = None;
+        s.clear_horizontal_hold_for_slot(sid);
+        cx.notify();
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    let after_drag_w = transcript.read_with(vcx, |t, _| t.viewport_size().unwrap().0);
+    assert!(
+        after_drag_w < before_drag_w - 40.0,
+        "manual panel drag-resize must narrow transcript immediately without hold"
+    );
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            HorizontalWidthHold::Idle
+        );
+    });
+}
+
+/// Sliding a heavy markdown `WorkItem` panel across `panel_tween` frames must
+/// not re-parse its markdown (`panel_markdown`) or re-shape its `JustifiedText`
+/// paragraphs on intermediate animation frames.
+#[gpui::test]
+fn right_panel_slide_caches_markdown_parses_and_justified_text_shaping(
+    cx: &mut gpui::TestAppContext,
+) {
+    use bots::PanelItem;
+    use cypher_proto::{WorkKind, WorkState};
+    use std::time::{Duration, Instant};
+
+    let (shell, vcx, sid) = workspace_board(cx);
+    let state = shell.read_with(vcx, |s, _| s.state.clone());
+
+    let unique_tag = "rp-cache-unique-body-9f1a";
+    let mut work = parallel_work(
+        "w-md-cache",
+        "c-bob",
+        "Long markdown panel cache check",
+        WorkState::Done,
+        Some(5_000),
+        Some(10_000),
+    );
+    work.kind = WorkKind::Orchestrate;
+    work.instruction = format!(
+        "Audit the invoice rounding across all currency paths ({unique_tag}).\n\n\
+         Ensure every subtotal matches the ledger totals without drift across multi-line invoices."
+    );
+    work.result = Some(format!(
+        "## Summary ({unique_tag})\n\n\
+         Verified 38 rounding paths across the billing client and ledger API. Every total now \
+         matches to the cent under half-up rounding with zero regressions in the invoice PDF layout.\n\n\
+         - Normalized per-line rounding in `src/billing/rounding.rs` before summing subtotals.\n\
+         - Added golden fixtures covering EUR, JPY, and USD credit-note adjustments."
+    ));
+
+    state.update(vcx, |s, cx| {
+        s.apply_bot_records(cypher_proto::BotRecords {
+            work: vec![work],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+
+    // Open the heavy markdown work panel and paint frame 0 of `panel_tween`.
+    let t0 = Instant::now();
+    shell.update(vcx, |s, cx| {
+        s.open_panel(PanelItem::WorkItem("w-md-cache".into()), cx);
+        if let Some(t) = s.board.panel_tween.as_mut() {
+            t.started = t0;
+        }
+        s.motion.clock_override = Some(t0);
+    });
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+
+    let parses_after_frame0 = bots::panel_markdown_parse_count();
+    let justified_misses_after_frame0 = crate::markdown::justified::justified_layout_cache_misses();
+
+    // Advance across multiple mid-flight `panel_tween` frames: zero redundant
+    // markdown parses and zero redundant CoreText `JustifiedText` shaping misses!
+    for ms in [35_u64, 70, 110, 155, 190] {
+        shell.update(vcx, |s, cx| {
+            s.motion.clock_override = Some(t0 + Duration::from_millis(ms));
+            cx.notify();
+        });
+        vcx.update(|window, _| window.refresh());
+        vcx.run_until_parked();
+    }
+
+    assert_eq!(
+        bots::panel_markdown_parse_count(),
+        parses_after_frame0,
+        "mid-flight panel_tween frames must hit the panel_markdown parse cache"
+    );
+    assert_eq!(
+        crate::markdown::justified::justified_layout_cache_misses(),
+        justified_misses_after_frame0,
+        "mid-flight panel_tween frames at fixed panel width must hit the JustifiedText layout cache"
+    );
+
+    // At rest (no shell notify, only pulse ticks), the cached `BotPanelPane`
+    // must not re-render on pulse_ticker notifications. Enabling reduce_motion
+    // completes unrelated root `fade_in` AnimationElements immediately without
+    // wall-clock sleeps; `ViewElement::cached` replay is independent of it.
+    shell.update(vcx, |s, cx| {
+        s.settle_panel_for_test();
+        s.motion.clock_override = Some(t0 + Duration::from_secs(10));
+        cx.notify();
+    });
+    vcx.update(|window, cx| {
+        cx.set_reduce_motion(true);
+        window.refresh();
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, _| window.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        window.simulate_next_frame(cx);
+    });
+    vcx.run_until_parked();
+    shell.read_with(vcx, |s, _| {
+        assert_eq!(
+            s.tiles.slots[&sid].horizontal_hold,
+            session::HorizontalWidthHold::Idle
+        );
+    });
+    vcx.update(|window, cx| {
+        assert_eq!(
+            window.simulate_next_frame(cx),
+            0,
+            "settled panel at rest must not keep requesting animation frames"
+        );
+    });
+
+    let pane = shell.read_with(vcx, |s, _| s.panel_pane.clone());
+    let ticker = shell.read_with(vcx, |s, _| s.pulse_ticker.clone());
+    let renders_at_rest = pane.read_with(vcx, |p, _| p.render_count());
+    for _ in 0..3 {
+        ticker.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        pane.read_with(vcx, |p, _| p.render_count()),
+        renders_at_rest,
+        "pulse_ticker frames at rest must replay the cached BotPanelPane without re-rendering"
     );
 }

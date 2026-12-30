@@ -1,7 +1,7 @@
 // Standalone Foundation runner: tests the real iOS Work v2 Swift model and
 // projection sources (`BotRecords.swift`, `ParallelTopics.swift`, etc.) against
 // `protocol/vectors/work-v2-v1.json` on macOS without requiring CoreSimulator.
-// `scripts/check.sh`'s `macos-test` stage builds and runs it.
+// CI runs these vectors via `CypherTests` (`WorkV2Tests`).
 
 import Foundation
 

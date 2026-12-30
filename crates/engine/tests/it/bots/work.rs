@@ -2847,3 +2847,499 @@ async fn bodies_without_rows_are_cleaned_after_the_hour() {
     assert!(left.contains_key("old-1") && left.contains_key(&kept));
     rig.core.shutdown().await;
 }
+
+// ── cross-runtime harness routing (Antigravity / ClaudeCode / Pi) ───────────
+
+type MultiWorkRuns = Arc<Mutex<Vec<(HarnessId, String, RunRequest)>>>;
+
+struct MultiWorkRig {
+    core: EngineCore,
+    runs: MultiWorkRuns,
+    _root: tempfile::TempDir,
+}
+
+fn multi_work_harness(id: HarnessId, runs: MultiWorkRuns) -> Arc<dyn cypher_harness::Harness> {
+    Arc::new(support::TestHarness::new(
+        id,
+        "WorkMulti",
+        move |request, controls| {
+            if controls.host.one_shot || request.prompt.contains("concise 3-5 word title") {
+                return support::reply(id, &request, "title", "Title");
+            }
+            let chat_id = controls.host.chat_id.clone().unwrap_or_default();
+            runs.lock()
+                .unwrap()
+                .push((id, chat_id.clone(), request.clone()));
+            let session = format!("sess-{id:?}-{chat_id}");
+            if request.prompt.starts_with("Carry out this approved plan") {
+                let started = support::session_started(id, "mock-1", &request.cwd, &session, "a-1");
+                let interrupt = controls.interrupt.clone();
+                let session_done = session.clone();
+                let rest = futures::stream::once(async move {
+                    interrupt.cancelled().await;
+                    futures::stream::iter([Ok(support::done_with(
+                        DoneStatus::Interrupted,
+                        Some(&session_done),
+                    ))])
+                })
+                .flatten();
+                return Ok(futures::stream::iter([
+                    Ok(started),
+                    Ok(support::text("Coordinating.")),
+                ])
+                .chain(rest)
+                .boxed());
+            }
+            support::reply(id, &request, &session, "Done.")
+        },
+    ))
+}
+
+impl MultiWorkRig {
+    async fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let data = root_path.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let runs: MultiWorkRuns = Arc::default();
+        let registry = cypher_engine::HarnessRegistry::new();
+        for id in [HarnessId::Pi, HarnessId::ClaudeCode, HarnessId::Antigravity] {
+            registry.register(multi_work_harness(id, runs.clone()));
+        }
+        let core = support::test_engine(|| {
+            EngineCore::assemble(&data, Arc::new(registry), HarnessId::Pi, None)
+        });
+        core.repos.set_worktrees_root(root_path.join("worktrees"));
+        let billing_path = root_path.join("sp-billing");
+        support::init_repo(&billing_path, "initial\n").await;
+        core.workspace
+            .create_space(
+                "sp-billing",
+                &core.device_id,
+                billing_path.to_str().unwrap(),
+                Some("Billing".into()),
+                true,
+            )
+            .unwrap();
+        Self {
+            core,
+            runs,
+            _root: root,
+        }
+    }
+
+    fn client(&self) -> cypher_rpc::RpcClient {
+        cypher_rpc::memory_client(self.core.rpc_service())
+    }
+
+    async fn create_bot(&self) -> Bot {
+        let value = self
+            .client()
+            .call(
+                cypher_rpc::methods::CREATE_BOT,
+                serde_json::json!({
+                    "targetDeviceId": self.core.device_id,
+                    "name": "CrossRuntimeBot",
+                    "scope": billing_only(),
+                    "capabilities": coordinate(),
+                }),
+            )
+            .await
+            .expect("CreateBot");
+        serde_json::from_value(value).expect("Bot")
+    }
+
+    async fn mutate(&self, op: serde_json::Value) {
+        self.client()
+            .call(cypher_rpc::methods::MUTATE, op.clone())
+            .await
+            .unwrap_or_else(|err| panic!("{op}: {err}"));
+    }
+
+    async fn tool(&self, chat_id: &str, name: &str, args: serde_json::Value) -> String {
+        tool(&self.client(), chat_id, name, args, Some("tc-cross")).await
+    }
+
+    fn runs_for(&self, chat_id: &str) -> Vec<(HarnessId, RunRequest)> {
+        self.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, cid, _)| cid == chat_id)
+            .map(|(h, _, req)| (*h, req.clone()))
+            .collect()
+    }
+
+    async fn wait_delegate_done(&self, bot_id: &str, title: &str) -> BotWork {
+        wait_for_some(&format!("delegate work \"{title}\" finishes"), || {
+            self.core
+                .workspace
+                .read_bot_records()
+                .work
+                .into_iter()
+                .find(|w| w.bot_id == bot_id && w.title == title && w.state == WorkState::Done)
+        })
+        .await
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_runtime_delegate_work_and_propose_plan_from_antigravity_topic() {
+    let rig = MultiWorkRig::new().await;
+    let bot = rig.create_bot().await;
+
+    // Configure the workspace topic on Antigravity (`gemini-4-neon`, runtime = "antigravity").
+    rig.mutate(serde_json::json!({
+        "op": "setChatConfig",
+        "chatId": bot.chat_id,
+        "config": p::ChatConfig {
+            harness: HarnessId::Antigravity,
+            model: Some("gemini-4-neon".into()),
+            reasoning: Some(p::ReasoningLevel::Medium),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
+        },
+    }))
+    .await;
+    rig.core
+        .workspace
+        .set_chat_runtime(&bot.chat_id, "antigravity")
+        .unwrap();
+
+    // 1. delegate_work with GPT (`openai-codex/gpt-6.3-astra`, xhigh) -> Pi, 0 Antigravity worker calls.
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Delegate GPT from Agy",
+                "project": "sp-billing",
+                "prompt": "Implement GPT task",
+                "worktree": false,
+                "session": { "model": "openai-codex/gpt-6.3-astra", "thinking": "xhigh" },
+            }),
+        )
+        .await;
+    assert!(reply.contains("is starting now"), "{reply}");
+    let work = rig
+        .wait_delegate_done(&bot.id, "Delegate GPT from Agy")
+        .await;
+    let worker_id = work.steps[0].sessions[0].clone();
+    let runs = rig.runs_for(&worker_id);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, HarnessId::Pi);
+    assert_eq!(
+        runs[0].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert_eq!(runs[0].1.reasoning, Some(p::ReasoningLevel::XHigh));
+    assert!(
+        !runs.iter().any(|(h, _)| *h == HarnessId::Antigravity),
+        "Antigravity must receive 0 worker calls"
+    );
+
+    // 2. delegate_work with Claude subscription (`claude-bridge/claude-opus-5-5`) -> ClaudeCode + runtime = "claude-sdk".
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Delegate Claude from Agy",
+                "project": "sp-billing",
+                "prompt": "Implement Claude task",
+                "worktree": false,
+                "session": { "model": "claude-bridge/claude-opus-5-5" },
+            }),
+        )
+        .await;
+    assert!(reply.contains("is starting now"), "{reply}");
+    let work = rig
+        .wait_delegate_done(&bot.id, "Delegate Claude from Agy")
+        .await;
+    let worker_id = work.steps[0].sessions[0].clone();
+    let runs = rig.runs_for(&worker_id);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, HarnessId::ClaudeCode);
+    assert_eq!(runs[0].1.model.as_deref(), Some("claude-opus-5-5"));
+    let worker_row = rig.core.workspace.chat(&worker_id).unwrap().unwrap();
+    assert_eq!(
+        worker_row.runtime.as_deref(),
+        Some(p::CLAUDE_SDK_RUNTIME),
+        "worker row stamped with native Claude runtime"
+    );
+    assert!(
+        !runs.iter().any(|(h, _)| *h == HarnessId::Antigravity),
+        "Antigravity must receive 0 worker calls"
+    );
+
+    // 3. delegate_work with no session override and empty bot.session_choice -> inherits Antigravity.
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Delegate inherit Agy",
+                "project": "sp-billing",
+                "prompt": "Implement Antigravity task",
+                "worktree": false,
+            }),
+        )
+        .await;
+    assert!(reply.contains("is starting now"), "{reply}");
+    let work = rig
+        .wait_delegate_done(&bot.id, "Delegate inherit Agy")
+        .await;
+    let worker_id = work.steps[0].sessions[0].clone();
+    let runs = rig.runs_for(&worker_id);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, HarnessId::Antigravity);
+    assert_eq!(runs[0].1.model.as_deref(), Some("gemini-4-neon"));
+    let worker_row = rig.core.workspace.chat(&worker_id).unwrap().unwrap();
+    assert_eq!(worker_row.runtime.as_deref(), Some("antigravity"));
+
+    // 4. delegate_work with no session override, but bot.session_choice = GPT -> Pi.
+    rig.mutate(serde_json::json!({
+        "op": "updateBot",
+        "botId": bot.id,
+        "name": bot.name,
+        "scope": bot.scope,
+        "sessionChoice": { "model": "openai-codex/gpt-6.3-astra" },
+    }))
+    .await;
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Delegate bot choice GPT",
+                "project": "sp-billing",
+                "prompt": "Use bot session choice",
+                "worktree": false,
+            }),
+        )
+        .await;
+    assert!(reply.contains("is starting now"), "{reply}");
+    let work = rig
+        .wait_delegate_done(&bot.id, "Delegate bot choice GPT")
+        .await;
+    let worker_id = work.steps[0].sessions[0].clone();
+    let runs = rig.runs_for(&worker_id);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, HarnessId::Pi);
+    assert_eq!(
+        runs[0].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(!runs.iter().any(|(h, _)| *h == HarnessId::Antigravity));
+
+    // Reset bot.session_choice before propose_plan so step & coordinator choices are tested directly.
+    rig.mutate(serde_json::json!({
+        "op": "updateBot",
+        "botId": bot.id,
+        "name": bot.name,
+        "scope": bot.scope,
+        "sessionChoice": {},
+    }))
+    .await;
+
+    // 5. propose_plan with coordinator + step GPT choices -> both coordinator thread and start_session run on Pi.
+    rig.core
+        .doc_host
+        .open(&bot.chat_id)
+        .unwrap()
+        .write_user_message("m-plan-agy", "Run a GPT plan", 1_000)
+        .unwrap();
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "propose_plan",
+            serde_json::json!({
+                "title": "Plan GPT from Agy",
+                "summary": "Coordinate and execute on GPT",
+                "coordinator": { "model": "openai-codex/gpt-6.3-astra" },
+                "steps": [{
+                    "title": "Step 1",
+                    "project": "sp-billing",
+                    "detail": "Run on GPT",
+                    "session": { "model": "openai-codex/gpt-6.3-astra" },
+                }],
+            }),
+        )
+        .await;
+    assert!(
+        reply.contains("is waiting for your owner's approval"),
+        "{reply}"
+    );
+    let plan_id = rig
+        .core
+        .workspace
+        .read_bot_records()
+        .work
+        .into_iter()
+        .find(|w| w.bot_id == bot.id && w.title == "Plan GPT from Agy")
+        .expect("proposed plan")
+        .id;
+    rig.mutate(serde_json::json!({
+        "op": "resolveBotPlan",
+        "workId": plan_id,
+        "approve": true,
+    }))
+    .await;
+    let thread_id = wait_for_some("coordinator thread created", || {
+        rig.core
+            .workspace
+            .record::<BotWork>(p::KIND_BOT_WORK, &plan_id)
+            .and_then(|w| w.thread_chat_id)
+    })
+    .await;
+    let coord_run = wait_for_some("coordinator brief dispatched", || {
+        rig.runs_for(&thread_id).into_iter().next()
+    })
+    .await;
+    assert_eq!(coord_run.0, HarnessId::Pi);
+    assert_eq!(
+        coord_run.1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(
+        !rig.runs_for(&thread_id)
+            .iter()
+            .any(|(h, _)| *h == HarnessId::Antigravity)
+    );
+
+    let started = rig
+        .tool(
+            &thread_id,
+            "start_session",
+            serde_json::json!({
+                "step": 1,
+                "project": "sp-billing",
+                "prompt": "Run step 1 on GPT",
+            }),
+        )
+        .await;
+    assert!(started.starts_with("Started session"), "{started}");
+    let step_session_id = wait_for_some("step session recorded", || {
+        rig.core
+            .workspace
+            .record::<BotWork>(p::KIND_BOT_WORK, &plan_id)
+            .and_then(|w| w.steps.first().and_then(|s| s.sessions.first()).cloned())
+    })
+    .await;
+    let step_run = wait_for_some("step session dispatched", || {
+        rig.runs_for(&step_session_id).into_iter().next()
+    })
+    .await;
+    assert_eq!(step_run.0, HarnessId::Pi);
+    assert_eq!(
+        step_run.1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(
+        !rig.runs_for(&step_session_id)
+            .iter()
+            .any(|(h, _)| *h == HarnessId::Antigravity)
+    );
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_runtime_delegate_work_from_native_claude_and_pi_topics() {
+    let rig = MultiWorkRig::new().await;
+    let bot = rig.create_bot().await;
+
+    // 1. Native Claude topic -> delegate_work with GPT -> Pi (never ClaudeCode).
+    rig.mutate(serde_json::json!({
+        "op": "setChatConfig",
+        "chatId": bot.chat_id,
+        "config": p::ChatConfig {
+            harness: HarnessId::ClaudeCode,
+            model: Some("claude-opus-5-5".into()),
+            reasoning: Some(p::ReasoningLevel::High),
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
+        },
+    }))
+    .await;
+    rig.core
+        .workspace
+        .set_chat_runtime(&bot.chat_id, p::CLAUDE_SDK_RUNTIME)
+        .unwrap();
+
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Delegate GPT from Claude",
+                "project": "sp-billing",
+                "prompt": "Run GPT from native Claude topic",
+                "worktree": false,
+                "session": { "model": "openai-codex/gpt-6.3-astra" },
+            }),
+        )
+        .await;
+    assert!(reply.contains("is starting now"), "{reply}");
+    let work = rig
+        .wait_delegate_done(&bot.id, "Delegate GPT from Claude")
+        .await;
+    let worker_id = work.steps[0].sessions[0].clone();
+    let runs = rig.runs_for(&worker_id);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, HarnessId::Pi);
+    assert_eq!(
+        runs[0].1.model.as_deref(),
+        Some("openai-codex/gpt-6.3-astra")
+    );
+    assert!(!runs.iter().any(|(h, _)| *h == HarnessId::ClaudeCode));
+
+    // 2. Pi topic -> delegate_work with Antigravity -> Antigravity (model stripped to bare id).
+    rig.mutate(serde_json::json!({
+        "op": "setChatConfig",
+        "chatId": bot.chat_id,
+        "config": p::ChatConfig {
+            harness: HarnessId::Pi,
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            reasoning: None,
+            model_options: Default::default(),
+            sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
+        },
+    }))
+    .await;
+    rig.core
+        .workspace
+        .set_chat_runtime(&bot.chat_id, "pi")
+        .unwrap();
+
+    let reply = rig
+        .tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Delegate Agy from Pi",
+                "project": "sp-billing",
+                "prompt": "Run Antigravity from Pi topic",
+                "worktree": false,
+                "session": { "model": "antigravity/gemini-4-neon" },
+            }),
+        )
+        .await;
+    assert!(reply.contains("is starting now"), "{reply}");
+    let work = rig
+        .wait_delegate_done(&bot.id, "Delegate Agy from Pi")
+        .await;
+    let worker_id = work.steps[0].sessions[0].clone();
+    let runs = rig.runs_for(&worker_id);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0].0, HarnessId::Antigravity);
+    assert_eq!(runs[0].1.model.as_deref(), Some("gemini-4-neon"));
+    let worker_row = rig.core.workspace.chat(&worker_id).unwrap().unwrap();
+    assert_eq!(worker_row.runtime.as_deref(), Some("antigravity"));
+    assert!(!runs.iter().any(|(h, _)| *h == HarnessId::Pi));
+
+    rig.core.shutdown().await;
+}

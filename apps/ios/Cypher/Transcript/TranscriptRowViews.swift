@@ -9,15 +9,18 @@ import os
 /// Caches a user bubble's parsed attachments and styled `NSAttributedString`
 /// so parent re-renders never rebuild `Mentions.inlineRuns` or `TranscriptTextStyle.inline`.
 @MainActor
-private final class UserBubbleTextMemo {
+final class UserBubbleTextMemo {
     private var lastRaw: String?
     private var lastParsed = ParsedUserMessage(text: "", attachments: [])
     private var lastAttributed = NSAttributedString()
+    /// How many times `TranscriptTextStyle.inline` was built (tests).
+    private(set) var builds = 0
 
     func resolve(_ raw: String) -> (parsed: ParsedUserMessage, attributed: NSAttributedString) {
         if lastRaw == raw {
             return (lastParsed, lastAttributed)
         }
+        builds += 1
         let parsed = parseUserMessageImages(raw)
         let attributed: NSAttributedString =
             if parsed.text.isEmpty {
@@ -43,13 +46,15 @@ struct UserBubble: View {
     var comments: [MessageComment] = []
     /// The chat's host device — where attachment files live (read-back key).
     var deviceId = ""
-    @State private var memo = UserBubbleTextMemo()
+    /// Store-owned memo surviving view churn across topic switches.
+    var cachedMemo: UserBubbleTextMemo? = nil
+    @State private var fallbackMemo = UserBubbleTextMemo()
 
     var body: some View {
         // Attachment refs ride the message text (message-attachments.ts
         // transport); split them out and render thumbnails above the bubble,
         // exactly like the desktop's user rows.
-        let resolved = memo.resolve(text)
+        let resolved = (cachedMemo ?? fallbackMemo).resolve(text)
         let parsed = resolved.parsed
         VStack(alignment: .trailing, spacing: 4) {
             if isSteer {
@@ -363,15 +368,18 @@ struct ProseRowView: View {
     let blocks: [MDBlock]
     let streaming: Bool
     let veils: VeilStore
-    @State private var memo = ProseTextMemo()
+    /// Store-owned memo surviving view churn across topic switches.
+    var cachedMemo: ProseTextMemo? = nil
+    @State private var fallbackMemo = ProseTextMemo()
 
     var body: some View {
-        let base = memo.resolve(blocks: blocks, muted: row.muted)
+        let activeMemo = cachedMemo ?? fallbackMemo
+        let base = activeMemo.resolve(blocks: blocks, muted: row.muted)
         let veil = streaming ? veils.veil(for: row.id, seeded: false) : nil
         let deadline: Date?
         if let veil {
             let now = Date()
-            veil.noteLength(memo.characterCount, now: now)
+            veil.noteLength(activeMemo.characterCount, now: now)
             deadline = veil.activeUntil(at: now)
         } else {
             deadline = nil
@@ -379,7 +387,7 @@ struct ProseRowView: View {
         // Keep the native text view's identity when a live block settles,
         // so an active selection is not destroyed.
         return TimelineView(VeilTimelineSchedule(deadline: deadline)) { context in
-            let segments = veil.map { memo.veilSegments(for: $0, at: context.date) } ?? []
+            let segments = veil.map { activeMemo.veilSegments(for: $0, at: context.date) } ?? []
             SelectableTranscriptText(attributed: base, veil: segments)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -465,10 +473,72 @@ struct ToolGroupView: View {
     }
 }
 
+/// Shared geometry and surface alphas for the Option A frameless narrative
+/// timeline rail on iOS: the 1pt rail centers directly under
+/// `SummaryHeaderToggle`'s 18pt chevron tile (center x = 9.0 -> rail left 8.5).
+enum TimelineMetrics {
+    static let railX: CGFloat = 8.5
+    static let railAlpha: Double = 0.10
+    static let dotSize: CGFloat = 6
+    static let dotX: CGFloat = 6
+    /// Leading inset of narrative thought and overflow rows past the rail.
+    static let narrativeLeading: CGFloat = 16
+    /// Leading inset of depth-0 tool rows past the rail (4pt deeper than
+    /// narrative thoughts so actions visually sit under their thought beat).
+    static let toolLeading: CGFloat = 20
+    /// Subtle frameless surface alpha (surface appears only when expanded).
+    static let openSurfaceAlpha: Double = 0.038
+}
+
+/// Optional circular node anchored to the primary timeline rail.
+enum TimelineNodeKind {
+    /// Hollow circle aligned to a narrative thought line.
+    case thought(dotTop: CGFloat)
+    /// Solid muted dot aligned to a running tool row's header.
+    case running(dotTop: CGFloat)
+}
+
+/// Full-height 1pt vertical rail centered under the disclosure chevron,
+/// optionally punctuated by a 6pt circular node aligned to the row's header.
+struct TimelineRailOverlay: View {
+    var node: TimelineNodeKind?
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            Rectangle()
+                .fill(whiteAlpha(TimelineMetrics.railAlpha))
+                .frame(width: 1)
+                .frame(maxHeight: .infinity)
+                .padding(.leading, TimelineMetrics.railX)
+            if let node {
+                switch node {
+                case .thought(let dotTop):
+                    Circle()
+                        .fill(Theme.bg)
+                        .overlay(
+                            Circle()
+                                .stroke(Theme.textFaint.opacity(0.75), lineWidth: 1)
+                        )
+                        .frame(width: TimelineMetrics.dotSize, height: TimelineMetrics.dotSize)
+                        .padding(.leading, TimelineMetrics.dotX)
+                        .padding(.top, dotTop)
+                case .running(let dotTop):
+                    Circle()
+                        .fill(Theme.textMuted)
+                        .frame(width: TimelineMetrics.dotSize, height: TimelineMetrics.dotSize)
+                        .padding(.leading, TimelineMetrics.dotX)
+                        .padding(.top, dotTop)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 /// The row over the calls a tool group or a work run shows (transcript.rs
 /// `tool_overflow_row`, `render_run_overflow`): "Show N earlier tool calls"
 /// while the cap folds some away, "Show fewer tool calls" once the reader
-/// revealed them. Quiet text on the chips' icon column; the whole row taps.
+/// revealed them. Quiet text on the timeline rail; the whole row taps.
 struct ToolOverflowRow: View {
     let label: String
     /// The earlier calls are showing: a tap folds them back.
@@ -477,70 +547,81 @@ struct ToolOverflowRow: View {
 
     var body: some View {
         Button(action: toggle) {
-            HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text("···")
+                    .font(Theme.sans(11, weight: .medium))
+                    .foregroundStyle(Theme.textFaint.opacity(0.75))
+                    .accessibilityHidden(true)
                 Text(label)
-                    .font(Theme.sans(12))
+                    .font(Theme.sans(11.5))
                     .foregroundStyle(Theme.textFaint)
                     .lineLimit(1)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8)
-            .frame(height: 30)
+            .frame(height: 24)
             .contentShape(Rectangle())
         }
-        .buttonStyle(PressWashButtonStyle(cornerRadius: 9))
-        .padding(.leading, 12)
+        .buttonStyle(PressWashButtonStyle(cornerRadius: 6))
+        .padding(.leading, TimelineMetrics.narrativeLeading)
+        .padding(.vertical, 1)
+        .overlay(alignment: .leading) { TimelineRailOverlay() }
+        .accessibilityLabel(label)
         .accessibilityValue(revealed ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("tool-overflow")
     }
 }
 
-/// A thought inside a work run (transcript.rs `render_thought_chip`): a chip
-/// like the tool calls around it — the bulb, "Thought" and the thought's
-/// first line, a spinner while it streams. Tapping shows or hides its text
-/// below.
+/// A thought inside a work run (transcript.rs `render_thought_chip`): a
+/// frameless narrative beat anchored to a hollow node on the run's timeline
+/// rail, showing the thought's first line directly. Tapping shows or hides its
+/// prose below.
 struct ThoughtChipRow: View {
     let live: Bool
     let preview: String
     let open: Bool
     let toggle: () -> Void
 
-    /// The thought's text lines up with the chips' icons (card inset 12 +
-    /// header padding 8).
-    static let textInset: CGFloat = 20
-    private static let radius: CGFloat = 9
+    /// Expanded thought prose aligns with the thought beat text above it
+    /// (narrative leading 16 + inner horizontal padding 8).
+    static let textInset: CGFloat = TimelineMetrics.narrativeLeading + 8
+    private static let radius: CGFloat = 6
+    private static let topPad: CGFloat = 3
+    private static let lineHeight: CGFloat = 26
+
+    private var displayText: String {
+        let trimmed = preview.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return live ? "Thinking…" : "Thought" }
+        return preview
+    }
 
     var body: some View {
         Button(action: toggle) {
-            HStack(spacing: 8) {
-                Image(systemName: "lightbulb")
-                    .font(.system(size: 10))
-                    .foregroundStyle(Theme.textMuted)
-                    .frame(width: 18, height: 18)
-                Text(live ? "Thinking…" : "Thought")
-                    .font(Theme.sans(12, weight: .medium))
-                    .foregroundStyle(Theme.textMuted)
-                Text(preview)
-                    .font(Theme.sans(12))
-                    .foregroundStyle(Theme.text.opacity(0.85))
+            HStack(spacing: 6) {
+                Text(displayText)
+                    .font(Theme.sans(12.5, weight: open ? .medium : .regular))
+                    .foregroundStyle(open ? Theme.text : Theme.text.opacity(0.86))
                     .lineLimit(1)
                 Spacer(minLength: 0)
                 if live { ToolStatusIcon(status: .running) }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.textMuted.opacity(0.8))
+                    .foregroundStyle(Theme.textFaint.opacity(open ? 0.8 : 0.35))
                     .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16, height: 16)
             }
             .padding(.horizontal, 8)
-            .frame(height: 30)
+            .frame(height: Self.lineHeight)
             .contentShape(Rectangle())
         }
         .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
-        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha))
-        .clipShape(RoundedRectangle(cornerRadius: Self.radius))
-        .padding(.leading, 12)
-        .padding(.vertical, 4)
+        .padding(.leading, TimelineMetrics.narrativeLeading)
+        .padding(.top, Self.topPad)
+        .padding(.bottom, 1)
+        .overlay(alignment: .leading) {
+            TimelineRailOverlay(
+                node: .thought(dotTop: Self.topPad + (Self.lineHeight - TimelineMetrics.dotSize) / 2))
+        }
         .accessibilityValue(open ? "Expanded" : "Collapsed")
         .accessibilityIdentifier("thought-chip")
     }
@@ -901,9 +982,10 @@ struct FoldToggle: View {
     }
 }
 
-/// 38pt row containing a 30pt card (transcript.rs tool_chip). A Script's
-/// card opens onto its code, like the desktop's expandable chip card; the
-/// calls a script made hang off the script's icon on a guide rail.
+/// Compact frameless tool row anchored to the timeline rail (transcript.rs
+/// `tool_chip` / `render_tool_chip`): transparent at rest, gaining a quiet
+/// surface only when expanded or failed; nested script calls hang off the
+/// caller's icon on secondary vertical rails.
 struct ToolChipRow: View {
     let tool: ToolItem
     var open = false
@@ -932,24 +1014,38 @@ struct ToolChipRow: View {
         onHeaderMeasured(whole)
     }
 
-    /// transcript.rs NESTED_RAIL_INSET: one nesting level's indent, so each
-    /// rail lands under its caller's icon and the card starts 12pt past it.
-    static let nestedIndent: CGFloat = 30
+    /// One nesting level's indent, so each nested rail lands centered under its
+    /// caller's 16pt icon and the nested card keeps the same 10.5pt gap past it.
+    static let nestedIndent: CGFloat = 27
     /// Past a few levels the indent stops helping and starts eating the row.
     static let maxIndentLevels = 3
-    /// A depth-0 chip's icon center (card inset 12 + padding 8 + half the
-    /// 18pt icon), less half the 1pt rail.
-    private static let firstRailX: CGFloat = 28.5
-    private static let radius: CGFloat = 9
+    /// A depth-0 chip's icon center (tool leading 20 + header padding 8 + half
+    /// the 16pt icon), less half the 1pt rail.
+    private static let firstNestedRailX: CGFloat = 35.5
+    private static let headerHeight: CGFloat = 28
+    private static let verticalPad: CGFloat = 1
 
     private var levels: Int { min(tool.depth, Self.maxIndentLevels) }
+    private var cardRadius: CGFloat { open ? 8 : 7 }
+    private var detailFont: Font { tool.call.chipDetailIsCode ? Theme.mono(11) : Theme.sans(12) }
+
+    private var cardBackground: Color {
+        open ? whiteAlpha(TimelineMetrics.openSurfaceAlpha) : .clear
+    }
+
+    private var expandableAccessibilityValue: String {
+        let fold = open ? "Expanded" : "Collapsed"
+        return tool.status == .completed ? "\(fold), Completed" : fold
+    }
 
     var body: some View {
         let script = tool.call.script.flatMap(RenderToolCall.scriptBody)
         card(script: script)
-            .padding(.leading, 12 + CGFloat(levels) * Self.nestedIndent)
-            .padding(.vertical, 4)
+            .padding(.leading, TimelineMetrics.toolLeading + CGFloat(levels) * Self.nestedIndent)
+            .padding(.vertical, Self.verticalPad)
             .overlay(alignment: .leading) { rails }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("tool-row")
     }
 
     private func card(script: (code: String, truncatedBy: Int)?) -> some View {
@@ -961,16 +1057,18 @@ struct ToolChipRow: View {
         return VStack(alignment: .leading, spacing: 0) {
             if script != nil {
                 Button(action: toggle) { header(expandable: true) }
-                    .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
+                    .buttonStyle(PressWashButtonStyle(cornerRadius: cardRadius))
+                    .accessibilityValue(expandableAccessibilityValue)
                     .accessibilityHint(open ? "Hides the script" : "Shows the script")
                     .accessibilityIdentifier("script-chip")
             } else if opensOntoKeptInput || opensOntoTypedText {
                 Button(action: toggle) { header(expandable: true) }
-                    .buttonStyle(PressWashButtonStyle(cornerRadius: Self.radius))
+                    .buttonStyle(PressWashButtonStyle(cornerRadius: cardRadius))
+                    .accessibilityValue(expandableAccessibilityValue)
                     .accessibilityHint(open ? "Hides the details" : "Shows the details")
                     .accessibilityIdentifier("tool-chip")
             } else {
-                header(expandable: false)
+                nonExpandableHeader
             }
             if open, let script {
                 Rectangle().fill(whiteAlpha(0.05)).frame(height: 1)
@@ -992,8 +1090,20 @@ struct ToolChipRow: View {
                 TypedInputBody(text: text)
             }
         }
-        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha))
-        .clipShape(RoundedRectangle(cornerRadius: Self.radius))
+        .background(cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: cardRadius))
+    }
+
+    @ViewBuilder
+    private var nonExpandableHeader: some View {
+        if tool.status == .completed {
+            header(expandable: false)
+                .accessibilityElement(children: .combine)
+                .accessibilityValue("Completed")
+        } else {
+            header(expandable: false)
+                .accessibilityElement(children: .combine)
+        }
     }
 
     /// A call permission control held back did not fail: it reads calm,
@@ -1001,17 +1111,23 @@ struct ToolChipRow: View {
     private var failed: Bool { tool.isError && !tool.held }
 
     private func header(expandable: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: tool.call.chipSymbol)
-                .font(.system(size: 10))
-                .foregroundStyle(Theme.textMuted)
-                .frame(width: 18, height: 18)
+        HStack(spacing: 6) {
+            if failed {
+                ToolStatusIcon(status: .failed)
+            } else if let permission = tool.permission {
+                PermissionBadge(permission: permission)
+            } else {
+                Image(systemName: tool.call.chipSymbol)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(open ? Theme.textMuted : Theme.textFaint)
+                    .frame(width: 16, height: 16)
+            }
             Text(tool.call.chipLabel)
                 .font(Theme.sans(12, weight: .medium))
                 .foregroundStyle(failed ? Theme.danger : Theme.textMuted)
             Text(tool.call.chipDetail)
-                .font(Theme.sans(12))
-                .foregroundStyle(failed ? Theme.danger : Theme.text.opacity(0.85))
+                .font(detailFont)
+                .foregroundStyle(failed ? Theme.danger : Theme.text.opacity(tool.call.chipDetailIsCode ? 0.80 : 0.85))
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .layoutPriority(-1)
@@ -1025,7 +1141,7 @@ struct ToolChipRow: View {
                 }
                 .background(alignment: .leading) {
                     Text(tool.call.chipDetail)
-                        .font(Theme.sans(12))
+                        .font(detailFont)
                         .lineLimit(1)
                         .fixedSize()
                         .hidden()
@@ -1041,32 +1157,37 @@ struct ToolChipRow: View {
             if let image = tool.call.imagePath, tool.status == .completed {
                 ImageThumbnail(src: image)
             }
-            if let permission = tool.permission {
-                PermissionBadge(permission: permission)
+            if tool.status == .running || tool.status == .started {
+                ToolStatusIcon(status: tool.status)
             }
-            ToolStatusIcon(status: tool.status)
             if expandable {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Theme.textMuted.opacity(0.8))
+                    .foregroundStyle(Theme.textFaint.opacity(open ? 0.85 : 0.4))
                     .rotationEffect(.degrees(open ? 90 : 0))
-                    .frame(width: 18, height: 18)
+                    .frame(width: 16, height: 16)
             }
         }
         .padding(.horizontal, 8)
-        .frame(height: 30)
+        .frame(height: Self.headerHeight)
         .contentShape(Rectangle())
     }
 
-    /// One guide rail per nesting level, each the row's full height so
-    /// consecutive nested chips draw one continuous line.
+    /// Primary timeline rail (with a solid muted dot while running) plus one
+    /// secondary vertical rail per nesting level, each the row's full height.
     private var rails: some View {
-        ZStack(alignment: .leading) {
+        let runningNode: TimelineNodeKind? =
+            tool.status == .running
+            ? .running(dotTop: Self.verticalPad + (Self.headerHeight - TimelineMetrics.dotSize) / 2)
+            : nil
+        return ZStack(alignment: .topLeading) {
+            TimelineRailOverlay(node: runningNode)
             ForEach(0..<levels, id: \.self) { level in
                 Rectangle()
-                    .fill(whiteAlpha(0.08))
+                    .fill(whiteAlpha(TimelineMetrics.railAlpha))
                     .frame(width: 1)
-                    .padding(.leading, Self.firstRailX + CGFloat(level) * Self.nestedIndent)
+                    .frame(maxHeight: .infinity)
+                    .padding(.leading, Self.firstNestedRailX + CGFloat(level) * Self.nestedIndent)
             }
         }
         .allowsHitTesting(false)
@@ -1151,7 +1272,7 @@ struct ToolStatusIcon: View {
 
     var body: some View {
         glyph
-            .frame(width: status == .started ? nil : 18, height: 18)
+            .frame(width: status == .started ? nil : 16, height: 16)
             .accessibilityElement()
             .accessibilityLabel(label)
             .accessibilityIdentifier("tool-status")
@@ -1300,63 +1421,94 @@ struct ErrorChipView: View {
     }
 }
 
+/// A frameless inline Q&A row marking a resolved question or permission prompt
+/// (`render.rs` `input_chip`): no outer card, nested pill, type label, or
+/// expand toggle. A quiet leading icon distinguishes permission vs. question,
+/// and every recorded `question · answer` pair renders inline so multi-question
+/// answers read directly with natural wrapping.
 struct InputChipView: View {
     let header: String
     let resolved: Bool
-    /// A permission prompt with no call to file it under: a shield and
-    /// "Permission", never "Question".
+    /// A permission prompt with no call to file it under: a shield instead of
+    /// the question bubble.
     var permission = false
+    var answers: [InputAnswerPair] = []
 
     var body: some View {
         // Neutral throughout — resolution never recolors.
-        HStack(spacing: 8) {
+        HStack(alignment: .top, spacing: 8) {
             Group {
                 if permission {
-                    LineIconView(.shieldCheck, size: 12, color: Theme.textMuted)
+                    LineIconView(.shieldCheck, size: 12, color: Theme.textFaint)
                 } else {
                     Image(systemName: "bubble.left.and.text.bubble.right")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Theme.textMuted)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Theme.textFaint)
                 }
             }
-            .frame(width: 20, height: 20)
-            .background(whiteAlpha(0.09), in: RoundedRectangle(cornerRadius: 6))
-            Text(permission ? "Permission" : "Question")
-                .font(Theme.sans(12, weight: .medium))
-                .foregroundStyle(Theme.text)
-            Text(resolved ? (header == "Your input" ? "Answered" : header) : "Awaiting your answer…")
-                .font(Theme.sans(12))
-                .foregroundStyle(Theme.textMuted)
-                .lineLimit(1)
-            Spacer(minLength: 0)
+            .frame(width: 16, height: 19)
+            .accessibilityLabel(permission ? "Permission" : "Question")
+
+            VStack(alignment: .leading, spacing: 4) {
+                if resolved, !answers.isEmpty {
+                    ForEach(Array(answers.enumerated()), id: \.offset) { _, pair in
+                        Text(answerLine(pair))
+                            .font(Theme.sans(12.5))
+                            .lineSpacing(3)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                } else {
+                    Text(resolved ? (header == "Your input" ? "Answered" : header) : "Awaiting your answer…")
+                        .font(Theme.sans(12.5))
+                        .foregroundStyle(Theme.textMuted)
+                        .lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 8)
-        .frame(height: 34)
-        .background(whiteAlpha(SummaryHeaderMetrics.pillFillAlpha), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.vertical, 3)
+        .accessibilityIdentifier("input-chip")
+    }
+
+    private func answerLine(_ pair: InputAnswerPair) -> AttributedString {
+        var result = AttributedString()
+        if !pair.question.isEmpty {
+            var question = AttributedString(pair.question)
+            question.foregroundColor = Theme.textMuted
+            result += question
+            if !pair.answer.isEmpty {
+                var sep = AttributedString(" · ")
+                sep.foregroundColor = Theme.textFaint
+                result += sep
+            }
+        }
+        if !pair.answer.isEmpty {
+            var answer = AttributedString(pair.answer)
+            answer.foregroundColor = Theme.text
+            answer.font = Theme.sans(12.5, weight: .medium)
+            result += answer
+        }
+        return result
     }
 }
 
 // MARK: - Permission badge (transcript render.rs `permission_badge`)
 
-/// What permission control did with a call, after its text: the shield with
-/// the outcome's mark and a few words, on no background. Running outside
-/// the sandbox is the one worth noticing (the warning tint); the rest stay
-/// muted.
+/// Leading 16pt permission shield icon: running outside the sandbox takes
+/// `Theme.warning`, other outcomes stay muted; VoiceOver keeps the full
+/// semantic text from `PermissionBadge.text(_:)`.
 struct PermissionBadge: View {
     let permission: ToolPermission
 
     var body: some View {
         let tint = permission.outcome == .outside ? Theme.warning : Theme.textMuted
-        HStack(spacing: 4) {
-            LineIconView(Self.icon(permission.outcome), size: 11, color: tint)
-            Text(Self.text(permission))
-                .font(Theme.sans(11))
-                .foregroundStyle(tint)
-                .lineLimit(1)
-        }
-        .fixedSize()
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("permission-badge")
+        LineIconView(Self.icon(permission.outcome), size: 12, color: tint)
+            .frame(width: 16, height: 16)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.text(permission))
+            .accessibilityIdentifier("permission-badge")
     }
 
     /// render.rs `permission_badge_icon`.

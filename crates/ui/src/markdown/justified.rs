@@ -71,9 +71,121 @@ pub(super) fn baseline_shift(line: (Pixels, Pixels), own: (Pixels, Pixels)) -> P
 
 struct Laid {
     width: Option<Pixels>,
-    rows: Vec<Vec<Piece>>,
+    rows: Rc<Vec<Vec<Piece>>>,
     line_height: Pixels,
     font_size: Pixels,
+}
+
+const JUSTIFIED_CACHE_CAPACITY: usize = 256;
+
+struct JustifiedCacheEntry {
+    fingerprint: u64,
+    text: SharedString,
+    runs: Vec<TextRun>,
+    keep: Vec<Range<usize>>,
+    font_size: Pixels,
+    width: Option<Pixels>,
+    scale_bits: u32,
+    rows: Rc<Vec<Vec<Piece>>>,
+}
+
+#[derive(Default)]
+struct JustifiedLayoutCache {
+    entries: std::collections::VecDeque<JustifiedCacheEntry>,
+    #[cfg(test)]
+    misses: usize,
+}
+
+thread_local! {
+    static JUSTIFIED_LAYOUT_CACHE: RefCell<JustifiedLayoutCache> =
+        RefCell::new(JustifiedLayoutCache::default());
+}
+
+fn justified_fingerprint(
+    text: &str,
+    runs: &[TextRun],
+    keep: &[Range<usize>],
+    font_size: Pixels,
+    width: Option<Pixels>,
+    scale_bits: u32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    runs.len().hash(&mut hasher);
+    for run in runs {
+        run.len.hash(&mut hasher);
+        f32::from(run.font_size.unwrap_or(px(0.0)))
+            .to_bits()
+            .hash(&mut hasher);
+        run.color.h.to_bits().hash(&mut hasher);
+        run.color.s.to_bits().hash(&mut hasher);
+        run.color.l.to_bits().hash(&mut hasher);
+        run.color.a.to_bits().hash(&mut hasher);
+    }
+    keep.hash(&mut hasher);
+    f32::from(font_size).to_bits().hash(&mut hasher);
+    width.map(|w| f32::from(w).to_bits()).hash(&mut hasher);
+    scale_bits.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn lay_out_cached(
+    text: &SharedString,
+    runs: &[TextRun],
+    keep: &[Range<usize>],
+    font_size: Pixels,
+    width: Option<Pixels>,
+    window: &mut Window,
+) -> Rc<Vec<Vec<Piece>>> {
+    let scale_bits = window.scale_factor().to_bits();
+    let fp = justified_fingerprint(text, runs, keep, font_size, width, scale_bits);
+    if let Some(hit) = JUSTIFIED_LAYOUT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .entries
+            .iter()
+            .rev()
+            .find(|e| {
+                e.fingerprint == fp
+                    && e.scale_bits == scale_bits
+                    && e.font_size == font_size
+                    && e.width == width
+                    && e.text == *text
+                    && e.keep == keep
+                    && e.runs == runs
+            })
+            .map(|e| Rc::clone(&e.rows))
+    }) {
+        return hit;
+    }
+    let rows = Rc::new(lay_out(text, runs, keep, font_size, width, window));
+    JUSTIFIED_LAYOUT_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        #[cfg(test)]
+        {
+            cache.misses += 1;
+        }
+        cache.entries.push_back(JustifiedCacheEntry {
+            fingerprint: fp,
+            text: text.clone(),
+            runs: runs.to_vec(),
+            keep: keep.to_vec(),
+            font_size,
+            width,
+            scale_bits,
+            rows: Rc::clone(&rows),
+        });
+        while cache.entries.len() > JUSTIFIED_CACHE_CAPACITY {
+            cache.entries.pop_front();
+        }
+    });
+    rows
+}
+
+#[cfg(test)]
+pub fn justified_layout_cache_misses() -> usize {
+    JUSTIFIED_LAYOUT_CACHE.with(|cache| cache.borrow().misses)
 }
 
 pub struct JustifiedText {
@@ -327,7 +439,7 @@ impl Element for JustifiedText {
                     .as_ref()
                     .is_some_and(|l| l.width == width && l.font_size == font_size);
                 if !cached {
-                    let rows = lay_out(&text, &runs, &keep, font_size, width, window);
+                    let rows = lay_out_cached(&text, &runs, &keep, font_size, width, window);
                     *laid.borrow_mut() = Some(Laid {
                         width,
                         rows,

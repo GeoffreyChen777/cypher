@@ -1,6 +1,6 @@
 // Runs protocol/vectors/command-signing-v1.json against the iOS command
 // signer (apps/ios/Cypher/Sync/CommandSignature.swift) without a simulator.
-// The vectors come from crates/doc/tests/command_vectors.rs.
+// The vectors come from crates/doc/tests/it/command_vectors.rs.
 //
 //   swiftc apps/ios/Cypher/Sync/CommandSignature.swift \
 //     scripts/tests/command-signing-vectors.swift -o /tmp/command-vectors

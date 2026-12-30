@@ -218,6 +218,32 @@ pub struct SessionChoice {
 /// The `modelOptions` key a run's GPT Fast mode travels in.
 pub const FAST_MODEL_OPTION: &str = "fast";
 
+/// Resolve the target harness and stored model id for a trimmed model pick on
+/// top of `base_harness`. Returns `(target_harness, target_model, explicit)`
+/// where `explicit` is `true` when the model pick itself identified a runtime
+/// (`antigravity/<id>` or `<provider>/<model>`), rather than inheriting
+/// `base_harness`.
+fn resolve_model_route(
+    raw: &str,
+    base_harness: crate::HarnessId,
+) -> (crate::HarnessId, &str, bool) {
+    if let Some(bare) = crate::antigravity_model(raw) {
+        return (crate::HarnessId::Antigravity, bare, true);
+    }
+    if let Some((provider, id)) = raw.split_once('/')
+        && !provider.is_empty()
+        && !id.is_empty()
+    {
+        let harness = if base_harness == crate::HarnessId::Mock && provider == "mock" {
+            crate::HarnessId::Mock
+        } else {
+            crate::HarnessId::Pi
+        };
+        return (harness, raw, true);
+    }
+    (base_harness, raw, false)
+}
+
 impl SessionChoice {
     pub fn is_empty(&self) -> bool {
         self.model.is_none() && self.thinking.is_none() && self.fast.is_none()
@@ -237,10 +263,26 @@ impl SessionChoice {
         self.model = clip_opt(&self.model, MODEL_ID_MAX);
     }
 
-    /// What a chat config chooses, as a choice.
+    /// What a chat config chooses, as a choice. Bare model ids from
+    /// Antigravity and native Claude carry their provider prefixes so applying
+    /// the choice onto another baseline routes back to the same runtime.
     pub fn of_config(config: &crate::ChatConfig) -> SessionChoice {
+        let model = config
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(|m| match config.harness {
+                crate::HarnessId::Antigravity if crate::antigravity_model(m).is_none() => {
+                    format!("{}/{m}", crate::ANTIGRAVITY_PROVIDER)
+                }
+                crate::HarnessId::ClaudeCode if !m.contains('/') => {
+                    format!("{}/{m}", crate::CLAUDE_SUBSCRIPTION_PROVIDER)
+                }
+                _ => m.to_string(),
+            });
         SessionChoice {
-            model: config.model.clone(),
+            model,
             thinking: config.reasoning,
             fast: config
                 .model_options
@@ -250,16 +292,29 @@ impl SessionChoice {
     }
 
     /// Apply the choice to a session's config: a model it names replaces
-    /// the config's (and the old model's options, Fast mode aside), a
-    /// thinking level replaces its level, Fast mode its switch.
+    /// the config's harness and model (and the old model's options, Fast mode
+    /// aside), a thinking level replaces its level, Fast mode its switch.
     pub fn apply(&self, config: &mut crate::ChatConfig) {
-        if let Some(model) = self.model.as_deref().filter(|m| !m.trim().is_empty()) {
-            if config.model.as_deref() != Some(model) {
+        self.apply_with_explicit_harness(config);
+    }
+
+    fn apply_with_explicit_harness(&self, config: &mut crate::ChatConfig) -> bool {
+        let mut explicit_harness = false;
+        if let Some(raw) = self
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            let (target_harness, target_model, explicit) = resolve_model_route(raw, config.harness);
+            explicit_harness = explicit;
+            if config.harness != target_harness || config.model.as_deref() != Some(target_model) {
                 config
                     .model_options
                     .retain(|key, _| key == FAST_MODEL_OPTION);
             }
-            config.model = Some(model.trim().to_string());
+            config.harness = target_harness;
+            config.model = Some(target_model.to_string());
         }
         if let Some(thinking) = self.thinking {
             config.reasoning = Some(thinking);
@@ -269,19 +324,24 @@ impl SessionChoice {
                 .model_options
                 .insert(FAST_MODEL_OPTION.into(), fast.into());
         }
+        explicit_harness
     }
 
     /// [`Self::apply`] to a run's request.
     pub fn apply_to_run(&self, request: &mut crate::RunRequest) {
+        let original_harness = request.harness;
         let mut config = crate::ChatConfig {
-            harness: request.harness.unwrap_or(crate::HarnessId::Pi),
+            harness: original_harness.unwrap_or(crate::HarnessId::Pi),
             model: request.model.take(),
             reasoning: request.reasoning,
             model_options: std::mem::take(&mut request.model_options),
             sandbox: request.sandbox,
             computer_use: None,
         };
-        self.apply(&mut config);
+        let explicit_harness = self.apply_with_explicit_harness(&mut config);
+        if original_harness.is_some() || explicit_harness {
+            request.harness = Some(config.harness);
+        }
         request.model = config.model;
         request.reasoning = config.reasoning;
         request.model_options = config.model_options;
@@ -2617,6 +2677,284 @@ mod tests {
     }
 
     #[test]
+    fn session_choice_routes_cross_runtime_models_and_round_trips_of_config() {
+        use crate::{ChatConfig, HarnessId, ReasoningLevel, RunRequest, SandboxLevel};
+
+        let make_config = |harness: HarnessId, model: Option<&str>| {
+            let mut model_options = serde_json::Map::new();
+            model_options.insert("effort".into(), "stale".into());
+            model_options.insert(FAST_MODEL_OPTION.into(), true.into());
+            ChatConfig {
+                harness,
+                model: model.map(str::to_string),
+                reasoning: Some(ReasoningLevel::Medium),
+                model_options,
+                sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
+            }
+        };
+
+        // Antigravity -> GPT (Pi)
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            thinking: Some(ReasoningLevel::XHigh),
+            fast: None,
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Pi);
+        assert_eq!(cfg.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+        assert_eq!(cfg.reasoning, Some(ReasoningLevel::XHigh));
+        assert_eq!(
+            serde_json::Value::Object(cfg.model_options.clone()),
+            serde_json::json!({ "fast": true }),
+            "non-fast options cleared on cross-runtime model switch"
+        );
+
+        // Antigravity -> multi-segment Pi model (e.g. openrouter/openai/...)
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("openrouter/openai/gpt-5".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Pi);
+        assert_eq!(cfg.model.as_deref(), Some("openrouter/openai/gpt-5"));
+
+        // Antigravity -> Claude subscription (`claude-bridge/*` stages onto Pi so
+        // fresh rows stay controllable and doc_host::route_run promotes to ClaudeCode).
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("claude-bridge/claude-opus-5-5".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Pi);
+        assert_eq!(cfg.model.as_deref(), Some("claude-bridge/claude-opus-5-5"));
+        assert!(!cfg.model_options.contains_key("effort"));
+
+        // Antigravity -> Antigravity (prefixed same model keeps options; new model drops stale)
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("antigravity/gemini-4-neon".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Antigravity);
+        assert_eq!(cfg.model.as_deref(), Some("gemini-4-neon"));
+        assert!(
+            cfg.model_options.contains_key("effort"),
+            "same harness and bare model keeps existing options"
+        );
+
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("antigravity/gemini-4-hydrogen".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Antigravity);
+        assert_eq!(cfg.model.as_deref(), Some("gemini-4-hydrogen"));
+        assert!(!cfg.model_options.contains_key("effort"));
+
+        // Antigravity -> Antigravity (bare model id inherits base harness)
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("gemini-4-hydrogen".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Antigravity);
+        assert_eq!(cfg.model.as_deref(), Some("gemini-4-hydrogen"));
+
+        // ClaudeCode -> GPT (Pi)
+        let mut cfg = make_config(HarnessId::ClaudeCode, Some("claude-opus-5-5"));
+        SessionChoice {
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Pi);
+        assert_eq!(cfg.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+        assert!(!cfg.model_options.contains_key("effort"));
+
+        // ClaudeCode -> Claude (`claude-bridge/*` normalizes to Pi; bare keeps ClaudeCode)
+        let mut cfg = make_config(HarnessId::ClaudeCode, Some("claude-sonnet-5-5"));
+        SessionChoice {
+            model: Some("claude-bridge/claude-opus-5-5".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Pi);
+        assert_eq!(cfg.model.as_deref(), Some("claude-bridge/claude-opus-5-5"));
+
+        let mut cfg = make_config(HarnessId::ClaudeCode, Some("claude-sonnet-5-5"));
+        SessionChoice {
+            model: Some("claude-opus-5-5".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::ClaudeCode);
+        assert_eq!(cfg.model.as_deref(), Some("claude-opus-5-5"));
+
+        // Pi -> Antigravity
+        let mut cfg = make_config(HarnessId::Pi, Some("openai-codex/gpt-6.3-astra"));
+        SessionChoice {
+            model: Some("antigravity/gemini-4-neon".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Antigravity);
+        assert_eq!(cfg.model.as_deref(), Some("gemini-4-neon"));
+        assert!(!cfg.model_options.contains_key("effort"));
+
+        // Empty choice inherits Antigravity unchanged.
+        let mut cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        let before = cfg.clone();
+        SessionChoice::default().apply(&mut cfg);
+        assert_eq!(cfg, before);
+
+        // Mock harness is preserved for `mock/*`, but overridden by other providers.
+        let mut cfg = make_config(HarnessId::Mock, Some("mock/a"));
+        SessionChoice {
+            model: Some("mock/b".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Mock);
+        assert_eq!(cfg.model.as_deref(), Some("mock/b"));
+
+        SessionChoice {
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            ..Default::default()
+        }
+        .apply(&mut cfg);
+        assert_eq!(cfg.harness, HarnessId::Pi);
+        assert_eq!(cfg.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+
+        // apply_to_run: harness None vs Some(Antigravity)
+        let make_run = |harness: Option<HarnessId>, model: Option<&str>| RunRequest {
+            prompt: "hi".into(),
+            harness,
+            model: model.map(str::to_string),
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: "/tmp".into(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            attachments: Vec::new(),
+            pending_attachments: Vec::new(),
+            resume: None,
+            worktree: None,
+        };
+
+        // None + bare model keeps harness = None.
+        let mut req = make_run(None, None);
+        SessionChoice {
+            model: Some("ws-model".into()),
+            thinking: Some(ReasoningLevel::Low),
+            fast: None,
+        }
+        .apply_to_run(&mut req);
+        assert_eq!(req.harness, None);
+        assert_eq!(req.model.as_deref(), Some("ws-model"));
+        assert_eq!(req.reasoning, Some(ReasoningLevel::Low));
+
+        // None + explicit provider sets harness.
+        let mut req = make_run(None, None);
+        SessionChoice {
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            ..Default::default()
+        }
+        .apply_to_run(&mut req);
+        assert_eq!(req.harness, Some(HarnessId::Pi));
+        assert_eq!(req.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+
+        let mut req = make_run(None, None);
+        SessionChoice {
+            model: Some("antigravity/gemini-4-neon".into()),
+            ..Default::default()
+        }
+        .apply_to_run(&mut req);
+        assert_eq!(req.harness, Some(HarnessId::Antigravity));
+        assert_eq!(req.model.as_deref(), Some("gemini-4-neon"));
+
+        // Some(Antigravity) + GPT switches harness to Some(Pi).
+        let mut req = make_run(Some(HarnessId::Antigravity), Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("openai-codex/gpt-6.3-astra".into()),
+            thinking: Some(ReasoningLevel::XHigh),
+            fast: Some(true),
+        }
+        .apply_to_run(&mut req);
+        assert_eq!(req.harness, Some(HarnessId::Pi));
+        assert_eq!(req.model.as_deref(), Some("openai-codex/gpt-6.3-astra"));
+        assert_eq!(req.reasoning, Some(ReasoningLevel::XHigh));
+        assert_eq!(req.model_options.get(FAST_MODEL_OPTION), Some(&true.into()));
+
+        // Some(Antigravity) + bare model keeps Some(Antigravity).
+        let mut req = make_run(Some(HarnessId::Antigravity), Some("gemini-4-neon"));
+        SessionChoice {
+            model: Some("gemini-4-hydrogen".into()),
+            ..Default::default()
+        }
+        .apply_to_run(&mut req);
+        assert_eq!(req.harness, Some(HarnessId::Antigravity));
+        assert_eq!(req.model.as_deref(), Some("gemini-4-hydrogen"));
+
+        // Some(Antigravity) + empty choice keeps Some(Antigravity).
+        let mut req = make_run(Some(HarnessId::Antigravity), Some("gemini-4-neon"));
+        SessionChoice::default().apply_to_run(&mut req);
+        assert_eq!(req.harness, Some(HarnessId::Antigravity));
+        assert_eq!(req.model.as_deref(), Some("gemini-4-neon"));
+
+        // of_config round-trips Antigravity and ClaudeCode with provider prefixes.
+        let agy_cfg = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        let agy_choice = SessionChoice::of_config(&agy_cfg);
+        assert_eq!(
+            agy_choice.model.as_deref(),
+            Some("antigravity/gemini-4-neon")
+        );
+        let mut rebuilt = make_config(HarnessId::Pi, Some("openai-codex/gpt-6.3-astra"));
+        agy_choice.apply(&mut rebuilt);
+        assert_eq!(rebuilt.harness, HarnessId::Antigravity);
+        assert_eq!(rebuilt.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(SessionChoice::of_config(&rebuilt), agy_choice);
+
+        // Already-prefixed Antigravity config does not double-prefix.
+        let agy_prefixed = make_config(HarnessId::Antigravity, Some("antigravity/gemini-4-neon"));
+        assert_eq!(
+            SessionChoice::of_config(&agy_prefixed).model.as_deref(),
+            Some("antigravity/gemini-4-neon")
+        );
+
+        // Native Claude bare model gets `claude-bridge/` prefix.
+        let cc_cfg = make_config(HarnessId::ClaudeCode, Some("claude-opus-5-5"));
+        let cc_choice = SessionChoice::of_config(&cc_cfg);
+        assert_eq!(
+            cc_choice.model.as_deref(),
+            Some("claude-bridge/claude-opus-5-5")
+        );
+        let mut cc_rebuilt = make_config(HarnessId::Antigravity, Some("gemini-4-neon"));
+        cc_choice.apply(&mut cc_rebuilt);
+        assert_eq!(cc_rebuilt.harness, HarnessId::Pi);
+        assert_eq!(
+            cc_rebuilt.model.as_deref(),
+            Some("claude-bridge/claude-opus-5-5")
+        );
+
+        // Empty / blank model yields None for Antigravity and ClaudeCode too.
+        assert_eq!(
+            SessionChoice::of_config(&make_config(HarnessId::Antigravity, None)).model,
+            None
+        );
+        assert_eq!(
+            SessionChoice::of_config(&make_config(HarnessId::ClaudeCode, Some("  "))).model,
+            None
+        );
+    }
+
+    #[test]
     fn plan_levels_read_old_rows_and_round_trip() {
         use crate::SandboxLevel;
         // A row and settings from before levels: workspace-write, nothing
@@ -3079,7 +3417,7 @@ mod tests {
     /// listed under the step session; (2) a step session whose row stopped
     /// being refreshed (its run ended with a forwarded question held, its
     /// host offline) is listed, offline when its device is; the step reads
-    /// Asking on the same rule. Every case: `tests/plan_asks_vectors.rs`.
+    /// Asking on the same rule. Every case: `tests/vectors/plan_asks_vectors.rs`.
     #[test]
     fn plan_questions_outside_fresh_step_rows_are_needs_you() {
         use crate::view::{ChatLink, ChatTree, PlanQuestion, plan_question};

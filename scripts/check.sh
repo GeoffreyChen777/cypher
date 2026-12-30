@@ -9,6 +9,7 @@
 #                node --check, and clippy over the headless crate set
 #   rust         rust-test and rust-build
 #   rust-test    the headless crate tests
+#   rust-vectors Rust counterpart for Swift-only protocol changes
 #   rust-build   the development-profile suites, the headless build and its CLI
 #                tests
 #   edge         apps/edge typecheck, unit and workerd tests
@@ -17,8 +18,9 @@
 #   workflows    actionlint and the workflow policy (downloads actionlint)
 #   macos        macOS only: macos-lint and macos-test
 #   macos-lint   workspace clippy (gpui included)
-#   macos-test   icon, UI tests, and the Rust/Swift preview, trust and e2e vectors
-#   ios          swift-format lint and the iOS unit tests on a simulator, with the
+#   macos-test   icon and desktop UI (cypher-ui) tests
+#   macos-vectors  standalone Swift counterpart for Rust-only protocol changes
+#   ios          swift-format, simulator unit tests and an offline launch with the
 #                Xcode pinned in .xcode-version
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
 #
@@ -33,6 +35,8 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
 
 CARGO="${CARGO:-cargo}"
 PYTHON="${PYTHON:-python3}"
@@ -82,15 +86,19 @@ stage_rust_test() {
     --features cypher-sync/mock-server
 }
 
+stage_rust_vectors() {
+  run "$CARGO" test --locked --no-default-features --lib --tests \
+    -p cypher-sync -p cypher-doc -p cypher-trust -p cypher-e2e -p cypher-proto -- vector
+}
+
 stage_rust_build() {
-  # Both development suites select the same packages and features, so the
-  # second reuses the first's build.
-  local development=(--locked --no-default-features -p cypher -p cypher-engine
-    --features cypher/development)
-  run "$CARGO" test "${development[@]}" --test development_profile
-  run "$CARGO" test "${development[@]}" --lib development_auth_tests
-  run "$CARGO" build --locked --no-default-features -p cypher
   local target_dir="${CARGO_TARGET_DIR:-$ROOT/target}"
+  # Both development suites select the same packages and features; running
+  # them in one invocation builds and tests all 7 cases in a single pass.
+  run "$CARGO" test --locked --no-fail-fast --no-default-features -p cypher -p cypher-engine \
+    --features cypher/development --lib --test development_profile \
+    -- development_profile_tests development_auth_tests
+  run "$CARGO" build --locked --no-default-features -p cypher
   run "$PYTHON" scripts/ci/check-production-profile.py "$target_dir/debug/cypher"
   run "$PYTHON" scripts/tests/test-linux-cli.py --binary "$target_dir/debug/cypher"
 }
@@ -106,7 +114,19 @@ stage_edge() {
   run npm --prefix apps/edge test
 }
 
+# This guard walks all source trees, including Swift and web changes which
+# skip cargo test. Compile the exact same std-only test without the workspace.
+check_source_policy() (
+  local out
+  out="$(mktemp -d)"
+  trap 'rm -rf "$out"' EXIT
+  CARGO_MANIFEST_DIR="$ROOT/crates/harness" run rustc --edition 2024 --test \
+    crates/harness/tests/it/agy_never_names_credentials.rs -o "$out/source-policy"
+  run "$out/source-policy"
+)
+
 stage_scripts() {
+  check_source_policy
   run "$PYTHON" -m unittest discover -s scripts/ci -p 'test_*.py'
   run "$PYTHON" scripts/ci/check-test-sleeps.py
   run "$PYTHON" scripts/ci/check-production-profile.py
@@ -144,12 +164,15 @@ stage_macos_lint() {
 stage_macos_test() {
   require_macos macos-test
   run bash scripts/tests/test-macos-icon.sh
-  # cypher-sync's library holds the Rust side of the preview vectors; testing
-  # it with cypher-ui compiles their shared crates once.
-  run "$CARGO" test --locked --no-fail-fast -p cypher-ui -p cypher-sync --lib
+  run "$CARGO" test --locked --no-fail-fast -p cypher-ui --lib
+}
+
+stage_macos_vectors() (
+  require_macos macos-vectors
   local out
   out="$(mktemp -d)"
-  run xcrun swiftc apps/ios/Cypher/Sync/ChatFrames.swift apps/ios/Cypher/Sync/StreamPreview.swift \
+  trap 'rm -rf "$out"' EXIT
+  run xcrun swiftc -module-cache-path "$out/module-cache" apps/ios/Cypher/Sync/ChatFrames.swift apps/ios/Cypher/Sync/StreamPreview.swift \
     apps/ios/Cypher/Sync/PreviewProjection.swift scripts/tests/stream-preview-vectors.swift \
     -o "$out/preview-vectors"
   run "$out/preview-vectors" protocol/vectors/stream-preview-v1.json \
@@ -179,8 +202,7 @@ stage_macos_test() {
     apps/ios/Cypher/Bots/MemoryModels.swift apps/ios/Cypher/Bots/ParallelTopics.swift \
     scripts/tests/work-v2-vectors.swift -o "$out/work-v2-vectors"
   run "$out/work-v2-vectors" protocol/vectors/work-v2-v1.json
-  rm -rf "$out"
-}
+)
 
 stage_macos() {
   stage_macos_lint
@@ -211,9 +233,18 @@ stage_all() {
 
 [[ $# -gt 0 ]] || { awk 'NR > 1 && !/^#/ {exit} NR > 1' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 for stage in "$@"; do
+  # The child has an explicit target, so it never re-enters the wrapper.
+  # Keep the lease through tests and all follow-up uses of their binaries.
+  case "$stage" in
+    lint|rust|rust-test|rust-build|rust-vectors|macos|macos-lint|macos-test|all)
+      if cypher_cache_enabled rust; then
+        python3 scripts/ci/build_cache.py run verify bash scripts/check.sh "$stage"
+        continue
+      fi ;;
+  esac
   case "$stage" in
     fmt | lint | rust | rust-test | rust-build | edge | scripts | runtime | workflows | macos | \
-      macos-lint | macos-test | ios | all)
+      macos-lint | macos-test | macos-vectors | rust-vectors | ios | all)
       "stage_${stage//-/_}"
       ;;
     *) echo "unknown stage: $stage (run without arguments for the list)" >&2; exit 2 ;;

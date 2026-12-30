@@ -2259,11 +2259,9 @@ impl Shell {
                         ),
                     );
                 }
-                // Opening fades the details in.
-                content = content.child(motion::fade_quick(
-                    SharedString::from(format!("{key}-details")),
-                    details,
-                ));
+                // Render details directly so the cached `BotPanelPane` never
+                // captures a fade-in's initial `opacity(0.0)` frame.
+                content = content.child(details);
             } else if let Some(detail) = &detail {
                 // Closed, it keeps what it reported to one line.
                 content = content.child(

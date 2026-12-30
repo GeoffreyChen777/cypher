@@ -29,6 +29,7 @@ struct HomeView: View {
     /// Tracks window size so `DuoVerticalBarMetricsProbe` re-reads on rotation.
     @State private var shellSize: CGSize = .zero
     @State private var showNewSpace = false
+    @State private var showSettings = false
     @State private var showNotifications = false
     @State private var showPermissions = false
     @State private var showProviders = false
@@ -94,12 +95,6 @@ struct HomeView: View {
         case .bot(let id): model.bot(id: id).map { model.focusedTopicChatId(for: $0) }
         default: nil
         }
-    }
-
-    /// The live chat currently shown on screen (follows parallel-topic switches
-    /// inside an open workspace as well as stack pushes/pops).
-    private var activeViewedChat: String? {
-        viewedChat(path.last)
     }
 
     private var botsKey: String {
@@ -185,7 +180,14 @@ struct HomeView: View {
             }
             .allowsHitTesting(false)
             ShellInspectorSyncBridge(shell: shell, inspector: inspector)
+            ActiveViewedChatBridge(activeRoute: path.last)
+            WorkspaceTopicPreloadBridge(botId: preloadWorkspaceId)
         }
+    }
+
+    private var preloadWorkspaceId: String? {
+        if case .bot(let id) = path.last { return id }
+        return isTablet && mode == .workspaces ? activeWorkspace?.id : nil
     }
 
     private func compactLayout(occlusionInsets: OcclusionInsets) -> some View {
@@ -215,11 +217,12 @@ struct HomeView: View {
             DetailColumn(path: $path, probe: navigation, inspectorHost: inspector) {
                 detailPlaceholder
             }
-        } rightPanel: { target, inspectorContent in
+        } rightPanel: { target, inspectorContent, warmShell in
             RightDetailHost(
                 shell: shell,
                 target: target,
                 inspectorContent: inspectorContent,
+                warmShell: warmShell,
                 onOpenRoute: open)
         }
         .environment(\.tabletShell, shell)
@@ -556,7 +559,7 @@ struct HomeView: View {
             guard parts.count >= 2, let delay = Double(parts[0]), delay >= 0 else { continue }
             let action = parts[1]
             let arg1 = parts.count > 2 ? parts[2] : ""
-            let arg2 = parts.count > 3 ? parts[3] : ""
+            let arg2 = parts.count > 3 ? parts[3...].joined(separator: ":") : ""
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(delay))
                 switch action {
@@ -612,11 +615,6 @@ struct HomeView: View {
                     lastSessionRoute = route.first
                 default:
                     break
-                }
-            }
-            .onChange(of: activeViewedChat) { _, chatId in
-                if model.notifications.currentChat != chatId {
-                    model.notifications.viewing(chatId)
                 }
             }
             // Each list starts from its own top, unsearched; entering Workspace
@@ -807,6 +805,7 @@ struct HomeView: View {
                     open(.newSession(spaceId: spaceId))
                 }
             }
+            .sheet(isPresented: $showSettings) { SettingsSheet() }
             .sheet(isPresented: $showNotifications) { NotificationSettingsView() }
             .sheet(isPresented: $showPermissions) { PermissionSettingsView() }
             .sheet(isPresented: $showProviders) { ProvidersSettingsView() }
@@ -1003,7 +1002,10 @@ struct HomeView: View {
     /// with `-route bot:<id>` opens on the workspace's screen.)
     private func applyWorkspaceLaunchSheet() {
         guard model.demo != nil, let spec = model.launchSheet else { return }
-        if spec == "memory" {
+        if spec == "settings" {
+            model.launchSheet = nil
+            showSettings = true
+        } else if spec == "memory" {
             model.launchSheet = nil
             showMemory = true
         } else if spec == "encryption" {
@@ -1031,34 +1033,9 @@ struct HomeView: View {
 
     // MARK: Chrome
 
-    @ViewBuilder private var accountMenuItems: some View {
-        if let profile = model.profile, model.demo == nil {
-            // Who's signed in, as the desktop's account menu heads it.
-            Section {
-                Text(profile.name ?? profile.email ?? "Signed in")
-                if profile.name != nil, let email = profile.email { Text(email) }
-            }
-        }
-        if model.demo != nil {
-            Text("Demo mode")
-        }
-        AppearancePicker()
-        Button("Notifications") { showNotifications = true }
-        Button("Permissions") { showPermissions = true }
-            .disabled(model.devices.isEmpty)
-        Button("Providers") { showProviders = true }
-            .disabled(model.devices.isEmpty)
-        Button("Paired devices") { showPairing = true }
-            .disabled(model.config?.trust == nil)
-        Button("Encryption") { showEncryption = true }
-            .disabled(model.config?.e2e == nil && model.demo == nil)
-        Button("Memory") { showMemory = true }
-        Button("Sign out", role: .destructive) { model.signOut() }
-    }
-
     private var accountMenu: some View {
-        Menu {
-            accountMenuItems
+        Button {
+            showSettings = true
         } label: {
             if let profile = model.profile {
                 AccountAvatar(profile: profile)
@@ -1067,11 +1044,12 @@ struct HomeView: View {
             }
         }
         .accessibilityLabel("Account")
+        .accessibilityIdentifier("account-menu")
     }
 
     private var tabletAccountMenu: some View {
-        Menu {
-            accountMenuItems
+        Button {
+            showSettings = true
         } label: {
             if let profile = model.profile {
                 AccountAvatar(profile: profile, size: 26)
@@ -1080,6 +1058,7 @@ struct HomeView: View {
                     .font(.system(size: 18, weight: .regular))
             }
         }
+        .buttonStyle(.plain)
         .frame(width: 30, height: 30)
         .contentShape(Circle())
         .hoverEffect(.highlight)
@@ -1088,8 +1067,8 @@ struct HomeView: View {
     }
 
     private var duoRailAccountMenu: some View {
-        Menu {
-            accountMenuItems
+        Button {
+            showSettings = true
         } label: {
             Group {
                 if let profile = model.profile {
@@ -1244,15 +1223,8 @@ struct HomeView: View {
     }
 
     private var sessionsEmptyState: some View {
-        ContentUnavailableView {
-            Label("No Projects", systemImage: "folder.badge.plus")
-        } description: {
-            Text(
-                "Connect Cypher on a Mac or Linux device, then add a project folder. This phone is a remote control — no Runtime is needed here."
-            )
-        } actions: {
-            Button("Add Project") { showNewSpace = true }
-                .buttonStyle(.glass)
+        SessionsEmptyStateView(devices: model.devices) {
+            showNewSpace = true
         }
     }
 
@@ -1392,6 +1364,59 @@ struct HomeView: View {
                 .listRowBackground(Color.clear)
             }
         }
+    }
+}
+
+/// Zero-UI observer bridge that warms up to `openTopicsSoftCap` open parallel
+/// topics (snapshot-only, zero extra ChatRoom sockets) for the active workspace
+/// without subscribing `HomeView.body` to `botRecords.segments` changes or
+/// `focusedTopicChatByBot`.
+private struct WorkspaceTopicPreloadBridge: View {
+    @Environment(AppModel.self) private var model
+    let botId: String?
+
+    private var preloadKey: String {
+        guard let botId else { return "" }
+        let openIds = model.data?.allOpenTopics(of: botId).map(\.chatId).sorted() ?? []
+        return "\(botId)|\(openIds.joined(separator: ","))"
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .task(id: preloadKey) {
+                if let botId {
+                    model.preloadWorkspaceOpenTopics(botId: botId)
+                } else {
+                    model.activeWorkspaceId = nil
+                }
+            }
+    }
+}
+
+/// Zero-UI observer bridge that keeps `NotificationController.currentChat`
+/// synchronized with parallel-topic focus changes without subscribing
+/// `HomeView.body` to `model.focusedTopicChatByBot`.
+struct ActiveViewedChatBridge: View {
+    @Environment(AppModel.self) private var model
+    let activeRoute: Route?
+
+    private var activeViewedChat: String? {
+        switch activeRoute {
+        case .chat(let id): id
+        case .bot(let id): model.bot(id: id).map { model.focusedTopicChatId(for: $0) }
+        default: nil
+        }
+    }
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: activeViewedChat, initial: true) { _, chatId in
+                if model.notifications.currentChat != chatId {
+                    model.notifications.viewing(chatId)
+                }
+            }
     }
 }
 

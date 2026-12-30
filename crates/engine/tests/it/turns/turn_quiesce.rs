@@ -26,6 +26,9 @@ const QUIESCE_MS: u64 = 300;
 /// fast park can only have come through the short self-continued window.
 const LONG_QUIESCE_MS: u64 = 600_000;
 const SELF_QUIESCE_MS: u64 = 400;
+/// Tokio time is paused throughout this suite. Cross the production one-second
+/// resume gate only after observing Idle, without a wall-clock scheduling race.
+const PAST_RESUME_GATE_MS: u64 = 1_200;
 
 fn done(status: DoneStatus) -> AgentEvent {
     support::done_with(status, Some("hs-q"))
@@ -89,7 +92,7 @@ fn assistant_texts(core: &EngineCore) -> Vec<(String, Option<MessageStatus>)> {
 /// output must land in the transcript (it used to be dropped), the session
 /// must read Working while it streams, and — with no Done ever coming for a
 /// self-started turn — the watchdog must settle it back to Idle.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn parked_self_continuation_folds_and_requiesces() {
     let rig = assemble("pull waku and benchmark it");
     rig.core
@@ -116,7 +119,7 @@ async fn parked_self_continuation_folds_and_requiesces() {
     // Self-continuation: streamed output with NO turn behind it, arriving
     // well past the resume gate (a real one follows a whole agent round
     // trip — the incident's came five minutes after the park).
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed
         .send(text("Build finished successfully. Launching Waku."))
         .unwrap();
@@ -149,7 +152,7 @@ async fn parked_self_continuation_folds_and_requiesces() {
 /// Step 3 of the incident: a steer becomes the next turn, the agent answers,
 /// and the turn-end reply is LOST. The session must not read Working forever
 /// — the watchdog settles it, and the answer text survives in the doc.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn missing_turn_end_settles_instead_of_working_forever() {
     let rig = assemble("pull waku and benchmark it");
     rig.core
@@ -211,7 +214,7 @@ async fn missing_turn_end_settles_instead_of_working_forever() {
 /// The guard the design comment insists on: a long-running tool call is
 /// legitimately silent for minutes — an unresolved tool part must hold the
 /// watchdog off no matter how long the stream is quiet.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn open_tool_call_never_quiesces() {
     let rig = assemble("run the slow build");
     rig.core
@@ -242,7 +245,7 @@ async fn open_tool_call_never_quiesces() {
     .await;
 
     // Several full watchdog windows of silence mid-tool-call.
-    tokio::time::sleep(Duration::from_millis(QUIESCE_MS * 4)).await;
+    tokio::time::sleep(Duration::from_millis(QUIESCE_MS * 3)).await;
     assert_eq!(
         status(&rig.core, CHAT),
         Some(SessionStatus::Working),
@@ -273,7 +276,7 @@ async fn open_tool_call_never_quiesces() {
 /// Post-turn noise (the original eternally-running-session bug) must STILL be
 /// gated: a stale tool echo for an id folded in a prior segment does not
 /// resume a parked session.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stale_tool_echo_stays_parked() {
     let rig = assemble("do a thing");
     rig.core
@@ -313,7 +316,7 @@ async fn stale_tool_echo_stays_parked() {
     // A late tool_call_update re-emitted as a full ToolCall for the OLD id —
     // sent past the resume gate, so it is the seen-tools guard (not the
     // gate) keeping the session parked.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed
         .send(AgentEvent::ToolCall {
             id: "tool-echoed".into(),
@@ -334,7 +337,7 @@ async fn stale_tool_echo_stays_parked() {
     rig.core.sessions.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn self_continued_turn_parks_on_the_short_window() {
     let rig = assemble_self_turn("watch the build");
     rig.core
@@ -354,7 +357,7 @@ async fn self_continued_turn_parks_on_the_short_window() {
     .await;
 
     // Background wake: self-continued output past the resume gate.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed
         .send(text("The build is green. Released."))
         .unwrap();
@@ -375,7 +378,7 @@ async fn self_continued_turn_parks_on_the_short_window() {
     rig.core.sessions.shutdown().await;
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn steered_turn_keeps_the_normal_window() {
     let rig = assemble_self_turn("watch the build again");
     rig.core
@@ -399,7 +402,7 @@ async fn steered_turn_keeps_the_normal_window() {
     .await;
 
     // Background wake resumes the session (short window armed)…
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    tokio::time::sleep(Duration::from_millis(PAST_RESUME_GATE_MS)).await;
     rig.feed.send(text("Build done.")).unwrap();
     wait_for(
         || status(&rig.core, CHAT) == Some(SessionStatus::Working),
@@ -422,7 +425,7 @@ async fn steered_turn_keeps_the_normal_window() {
     )
     .await;
     rig.feed.send(text("Answering the steer.")).unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    tokio::time::sleep(Duration::from_millis(SELF_QUIESCE_MS * 3)).await;
     assert_eq!(
         status(&rig.core, CHAT),
         Some(SessionStatus::Working),
@@ -487,7 +490,7 @@ async fn quiesce_first_turn(rig: &FeedRig, prompt: &str) {
 /// turn coming back (its Done never came), not a self-started one. It must
 /// run on the normal window — on the short self-turn window every quiet
 /// reasoning step re-parked it.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn quiesced_turn_resumes_on_the_normal_window() {
     let rig = assemble_quiesced("refactor the scheduler");
     quiesce_first_turn(&rig, "refactor the scheduler").await;
@@ -529,7 +532,7 @@ async fn quiesced_turn_resumes_on_the_normal_window() {
 /// A reasoning heartbeat (an empty delta: redacted thinking, or the pi
 /// harness's liveness probe) is proof the quiesced turn is alive: the
 /// session reads Working again instead of Idle while the agent works.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn heartbeat_reopens_a_quiesced_turn() {
     let rig = assemble_quiesced("think hard");
     quiesce_first_turn(&rig, "think hard").await;
@@ -559,7 +562,7 @@ async fn heartbeat_reopens_a_quiesced_turn() {
 /// a child death, the stream closing) closes the journal with a terminal
 /// Done — never a dangling one that subagent parents wait on forever and
 /// boot recovery reads as a crash mid-stream.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn run_end_closes_a_quiesced_turn_in_the_journal() {
     let rig = assemble_quiesced("migrate the database");
     quiesce_first_turn(&rig, "migrate the database").await;
@@ -592,7 +595,7 @@ async fn run_end_closes_a_quiesced_turn_in_the_journal() {
 /// A question asked after a watchdog park belongs to the outstanding turn:
 /// it must reach the user (AwaitingInput), not be auto-declined as post-turn
 /// noise.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn question_on_a_quiesced_turn_reaches_the_user() {
     const PROMPT: &str = "pick a migration strategy";
     let (feed_tx, feed_rx) = mpsc::unbounded_channel::<AgentEvent>();

@@ -48,6 +48,17 @@ const AGY_PRINT_API = "antigravity-print";
  */
 export const AGY_CHECKED_TOOLS = ["bash", "request_permission"];
 
+/**
+ * Read-only Cypher checked tools callable ONLY inside `codemode` scripts (never exposed in
+ * top-level MCP `tools/list`, so they never duplicate agy's native `read_file`/`write_file`/`edit_file`).
+ * Filtered through `config.tools` when locked; each runs full Cypher permission enforcement via `guarded`.
+ */
+export const AGY_CODEMODE_EXTRA_TOOLS = ["read", "ls", "grep", "find"] as const;
+
+export function agyCodemodeTools(_config?: StartConfig): CypherTool<any, any>[] {
+  return offeredCheckedTools(permissionControlEnabled(getAgentDir()), AGY_CODEMODE_EXTRA_TOOLS);
+}
+
 export async function agyTools(config: StartConfig, driver?: Driver, subagents?: AgySubagents): Promise<CypherTool<any, any>[]> {
   return [
     // `request_permission` only while permission control is on, as on Pi (checked-tools.ts `offeredCheckedTools`).
@@ -157,6 +168,7 @@ export async function runDriver({ runtime, here }: { runtime: string; here: stri
     hookBridge: join(here, "hook-bridge.mjs"),
     mcpBridge: join(here, "mcp-bridge.mjs"),
     tools: (config, self) => agyTools(config, self, subagents),
+    codemodeTools: (config) => agyCodemodeTools(config),
     permissions(config: StartConfig) {
       const agentDir = getAgentDir();
       return chatPermissions({ agentDir, cwd: config.cwd, enabled: permissionControlEnabled(agentDir) });

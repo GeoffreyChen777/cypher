@@ -8,9 +8,18 @@ export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Develope
 sim="${CYPHER_DEV_SIMULATOR:?Set the dedicated development simulator UUID}"
 env_file="${CYPHER_DEV_ENV_FILE:-$HOME/Documents/cypher-development.env}"
 [[ -f "$env_file" ]] || { echo "Missing $env_file (set CYPHER_DEV_ENV_FILE to the private development env file)" >&2; exit 1; }
-out="$HOME/.cypher-development/ios-build"
+# shellcheck source=ci/cache-env.sh
+source scripts/ci/cache-env.sh
+if cypher_cache_enabled ios; then
+  exec python3 scripts/ci/build_cache.py run ios bash scripts/dev-ios.sh "$@"
+fi
+out="${IOS_TEST_DERIVED_DATA:-$HOME/.cypher-development/ios-build}"
+packages=()
+if [[ -n "${CYPHER_SPM_CACHE:-}" ]]; then
+  packages=(-clonedSourcePackagesDirPath "$CYPHER_SPM_CACHE")
+fi
 xcodebuild -project apps/ios/Cypher.xcodeproj -scheme CypherDev -configuration Development \
-  -destination "platform=iOS Simulator,id=$sim" -derivedDataPath "$out" \
+  -destination "platform=iOS Simulator,id=$sim" -derivedDataPath "$out" ${packages[@]+"${packages[@]}"} \
   -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
   CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- build
 xcrun simctl install "$sim" "$out/Build/Products/Development-iphonesimulator/Cypher.app"

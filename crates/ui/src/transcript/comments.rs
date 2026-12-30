@@ -501,9 +501,9 @@ impl Transcript {
             .into_any_element()
     }
 
-    /// A thought inside a work run: a chip on the run's rail like the tool
-    /// calls around it — the bulb, "Thought" and the thought's first line, a
-    /// spinner while it streams. Clicking shows or hides its text below.
+    /// A thought inside a work run: a frameless narrative beat anchored to a
+    /// hollow node on the run's timeline rail, displaying the thought's first
+    /// line directly. Clicking shows or hides its text below.
     pub(super) fn render_thought_chip(
         &self,
         row_id: &SharedString,
@@ -514,83 +514,53 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = row_id.clone();
-        let chip_bg = theme.text.opacity(CHIP_SURFACE_BG_ALPHA);
-        let chip_hover_bg = theme.text.opacity(CHIP_SURFACE_HOVER_BG_ALPHA);
-        let header = div()
-            .h(px(CHIP_CARD_HEIGHT))
-            .w_full()
-            .min_w_0()
+        let group_name: SharedString = format!("{row_id}-thought-grp").into();
+        let hover_bg = theme.text.opacity(TIMELINE_ROW_HOVER_ALPHA);
+        let label = if preview.trim().is_empty() {
+            SharedString::from(if live { "Thinking…" } else { "Thought" })
+        } else {
+            preview
+        };
+        let chev = div()
+            .size(px(16.0))
+            .flex_none()
             .flex()
-            .flex_row()
             .items_center()
-            .gap(px(8.0))
-            .px(px(8.0))
-            .text_size(px(12.0))
-            .child(
-                div()
-                    .size(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        crate::kit::icons::icon(crate::kit::icons::LIGHTBULB)
-                            .size(px(12.0))
-                            .text_color(theme.text_muted),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(theme.text_muted)
-                    .child(SharedString::from(if live {
-                        "Thinking…"
-                    } else {
-                        "Thought"
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.text.opacity(0.85))
-                    .child(preview),
-            )
-            .when(live, |row| {
-                row.child(tool_status_icon(ToolStatus::Running, theme, cx.entity_id()))
-            })
-            .child(
-                div()
-                    .size(px(18.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(10.0))
-                    .text_color(theme.text_muted.opacity(0.8))
-                    .child(SharedString::from(if open { "▾" } else { "▸" })),
-            );
+            .justify_center()
+            .text_size(px(10.0))
+            .text_color(theme.text_muted)
+            .child(SharedString::from(if open { "▾" } else { "▸" }));
+        let chev = if open {
+            chev.opacity(0.8)
+        } else {
+            chev.opacity(0.0)
+                .group_hover(group_name.clone(), |s| s.opacity(0.8))
+        };
         div()
-            .h(px(CHIP_HEIGHT))
+            .h(px(THOUGHT_ROW_HEIGHT))
             .w_full()
             .flex_none()
             .flex()
             .flex_row()
-            .items_center()
-            .child(guide_rail().h_full())
+            .child(timeline_gutter(Some(TimelineNode::Thought), theme).h_full())
             .child(
                 div()
                     .id(SharedString::from(format!("{row_id}-toggle")))
-                    .ml(px(12.0))
-                    .h(px(CHIP_CARD_HEIGHT))
+                    .group(group_name)
+                    .ml(px(6.0))
+                    .mt(px(THOUGHT_TOP_PAD))
+                    .mb(px(1.0))
+                    .h(px(THOUGHT_CARD_HEIGHT))
                     .min_w_0()
                     .flex_1()
                     .overflow_hidden()
-                    .rounded(px(9.0))
-                    .bg(chip_bg)
-                    .hover(move |s| s.bg(chip_hover_bg))
+                    .rounded(px(6.0))
+                    .px(px(8.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .hover(move |s| s.bg(hover_bg))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_pins.insert(key.clone(), !open);
@@ -600,14 +570,35 @@ impl Transcript {
                         this.sync(cx);
                         cx.notify();
                     }))
-                    .child(header),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(if open {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
+                            .text_color(if open {
+                                theme.text
+                            } else {
+                                theme.text.opacity(0.86)
+                            })
+                            .child(label),
+                    )
+                    .when(live, |row| {
+                        row.children(tool_status_icon(ToolStatus::Running, theme, cx.entity_id()))
+                    })
+                    .child(chev),
             )
             .into_any_element()
     }
 
-    /// The row a capped work run folds its start behind, on the run's rail
-    /// like the group's own overflow row. A click reveals the run whole, or
-    /// caps it again.
+    /// The row a capped work run folds its start behind, on the run's timeline
+    /// rail like the group's own overflow row. A click reveals the run whole,
+    /// or caps it again.
     pub(super) fn render_run_overflow(
         &self,
         row_id: &SharedString,
@@ -618,35 +609,56 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = run.clone();
+        let hover_bg = theme.text.opacity(TIMELINE_ROW_HOVER_ALPHA);
+        let hover_color = theme.text_muted;
         div()
-            .id(SharedString::from(format!("{row_id}-toggle")))
             .h(px(OVERFLOW_ROW_HEIGHT))
             .w_full()
             .flex_none()
             .flex()
             .flex_row()
             .items_center()
-            .cursor_pointer()
-            .text_size(px(11.0))
-            .text_color(theme.text_faint)
-            .hover(|s| s.text_color(theme.text_muted))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.tool_overflow.remove(&key) {
-                    this.tool_overflow.insert(key.clone());
-                }
-                // The cap is applied when rows are built: rebuild despite an
-                // unchanged state revision.
-                this.synced_revision = None;
-                this.sync(cx);
-                cx.notify();
-            }))
-            .child(guide_rail().h_full())
+            .child(timeline_gutter(None, theme).h_full())
             .child(
                 div()
-                    .ml(px(12.0))
+                    .id(SharedString::from(format!("{row_id}-toggle")))
+                    .ml(px(6.0))
+                    .h(px(24.0))
                     .min_w_0()
-                    .truncate()
-                    .child(SharedString::from(run_overflow_label(tools, thoughts))),
+                    .flex_1()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_faint)
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_color))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.tool_overflow.remove(&key) {
+                            this.tool_overflow.insert(key.clone());
+                        }
+                        // The cap is applied when rows are built: rebuild despite an
+                        // unchanged state revision.
+                        this.synced_revision = None;
+                        this.sync(cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(theme.text_faint.opacity(0.75))
+                            .child("···"),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(SharedString::from(run_overflow_label(tools, thoughts))),
+                    ),
             )
             .into_any_element()
     }
@@ -976,9 +988,10 @@ impl Transcript {
         let detail = paint.detail;
         let invocation = paint.invocation;
         let key = SharedString::from(format!("{row_id}#d{ix}"));
+        let badge_id = SharedString::from(format!("{key}-perm"));
         let thumb = self.tool_thumbnail(tool, row_id, &key, cx);
         if detail.is_none() && invocation.is_none() {
-            return tool_chip(tool, thumb, theme, cx.entity_id());
+            return tool_chip(tool, badge_id, thumb, theme, cx.entity_id());
         }
         let affordance = paint.affordance;
         let affordance_h = if affordance.is_some() {
@@ -988,10 +1001,10 @@ impl Transcript {
         };
         let open = paint.open;
         let dfold = paint.fold;
-        // Expandable chip: ONE card whose header row is the chip and
-        // whose body is the detail — not a floating card below it.
-        // The guide rail stretches with the row, so an open detail
-        // never breaks the rail.
+        // Expandable tool row: transparent at rest, gaining a quiet frameless
+        // surface only when expanded (failures stay transparent at rest and
+        // signal via red text/icon ink). The timeline gutter stretches with
+        // the row, so an open detail never breaks the vertical rail.
         //
         // The card's height is EXPLICIT, matching the group's analytic height
         // and driving the open/close tween.
@@ -1008,57 +1021,70 @@ impl Transcript {
             && dfold
                 .toggled_at
                 .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
+        let surface_open = open || animating;
+        let running = ToolStatus::of(tool) == ToolStatus::Running;
         let toggle_key = key.clone();
         let group_key = row_id.clone();
-        let chip_bg = theme.text.opacity(CHIP_SURFACE_BG_ALPHA);
-        let header_hover_bg = theme.text.opacity(CHIP_HEADER_HOVER_WASH_ALPHA);
+        let hover_group = SharedString::from(format!("{key}-grp"));
+        let header_hover_bg = theme.text.opacity(TIMELINE_ROW_HOVER_ALPHA);
         let mut card = div()
             .my(px((CHIP_HEIGHT - CHIP_CARD_HEIGHT) / 2.0))
-            .ml(px(12.0))
+            .ml(px(10.0))
             .min_w_0()
             .flex_1()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded(px(9.0))
-            .bg(chip_bg)
-            .child(
-                div()
-                    .id(key.clone())
-                    .debug_selector({
-                        let selector = key.clone();
-                        move || selector.to_string()
-                    })
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(header_hover_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let entry = this.tool_details.entry(toggle_key.clone()).or_default();
-                        let currently_open = entry.open.unwrap_or(false);
-                        entry.from = if currently_open { open_h } else { closed_h };
-                        entry.open = Some(!currently_open);
-                        entry.epoch += 1;
-                        entry.toggled_at = Some(Instant::now());
-                        // Arm the GROUP body's height tween too (open
-                        // state untouched): the body's height is
-                        // analytic over the final detail state, so
-                        // without a tween the row snaps to the target
-                        // height while the card is still mid-tween —
-                        // content below teleported on expand and the
-                        // shrinking card clipped on collapse (user
-                        // report). `open_height` was computed with
-                        // the detail still in its pre-click state,
-                        // which is exactly the tween's start; both
-                        // tweens share the click instant and the
-                        // RESIZE curve, so the row tracks the card's
-                        // bottom edge frame-for-frame.
-                        let group = this.folds.entry(group_key.clone()).or_default();
-                        group.from = open_height;
-                        group.epoch += 1;
-                        group.toggled_at = Some(Instant::now());
-                        cx.notify();
-                    }))
-                    .child(chip_header(tool, thumb, open, theme, cx.entity_id())),
-            );
+            .rounded(px(if surface_open { 8.0 } else { 7.0 }));
+        if surface_open {
+            card = card.bg(theme.text.opacity(TOOL_OPEN_SURFACE_ALPHA));
+        }
+        card = card.child(
+            div()
+                .id(key.clone())
+                .debug_selector({
+                    let selector = key.clone();
+                    move || selector.to_string()
+                })
+                .group(hover_group.clone())
+                .cursor_pointer()
+                .hover(move |s| s.bg(header_hover_bg))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let entry = this.tool_details.entry(toggle_key.clone()).or_default();
+                    let currently_open = entry.open.unwrap_or(false);
+                    entry.from = if currently_open { open_h } else { closed_h };
+                    entry.open = Some(!currently_open);
+                    entry.epoch += 1;
+                    entry.toggled_at = Some(Instant::now());
+                    // Arm the GROUP body's height tween too (open
+                    // state untouched): the body's height is
+                    // analytic over the final detail state, so
+                    // without a tween the row snaps to the target
+                    // height while the card is still mid-tween —
+                    // content below teleported on expand and the
+                    // shrinking card clipped on collapse (user
+                    // report). `open_height` was computed with
+                    // the detail still in its pre-click state,
+                    // which is exactly the tween's start; both
+                    // tweens share the click instant and the
+                    // RESIZE curve, so the row tracks the card's
+                    // bottom edge frame-for-frame.
+                    let group = this.folds.entry(group_key.clone()).or_default();
+                    group.from = open_height;
+                    group.epoch += 1;
+                    group.toggled_at = Some(Instant::now());
+                    cx.notify();
+                }))
+                .child(chip_header(
+                    tool,
+                    badge_id,
+                    thumb,
+                    open,
+                    hover_group,
+                    theme,
+                    cx.entity_id(),
+                )),
+        );
         // The body stays mounted while the close tween shrinks over it.
         // Invocation first (what was asked), then output/diff (what
         // came back), each under its own hairline.
@@ -1118,9 +1144,12 @@ impl Transcript {
             .flex_none()
             .flex()
             .flex_row()
-            // Guide rail: no fixed height — stretches to the card,
+            // Timeline gutter: no fixed height — stretches to the card,
             // detail included.
-            .child(guide_rail())
+            .child(timeline_gutter(
+                running.then_some(TimelineNode::Running),
+                theme,
+            ))
             .children(nested_rails(tool.depth))
             .child(card)
             .into_any_element()
@@ -1414,7 +1443,7 @@ fn tool_overflow_row(
     frame: &ToolGroupFrame<'_>,
     hidden: usize,
     cx: &mut Context<Transcript>,
-) -> gpui::Stateful<gpui::Div> {
+) -> gpui::Div {
     let ToolGroupFrame {
         row_id,
         open_height,
@@ -1429,41 +1458,62 @@ fn tool_overflow_row(
         "Show fewer tool calls".to_string()
     };
     let key = row_id.clone();
+    let hover_bg = theme.text.opacity(TIMELINE_ROW_HOVER_ALPHA);
+    let hover_color = theme.text_muted;
     div()
-        .id(SharedString::from(format!("{row_id}-overflow")))
         .h(px(OVERFLOW_ROW_HEIGHT))
         .w_full()
         .flex_none()
         .flex()
         .flex_row()
         .items_center()
-        .cursor_pointer()
-        .text_size(px(11.0))
-        .text_color(theme.text_faint)
-        .hover(|s| s.text_color(theme.text_muted))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if !this.tool_overflow.remove(&key) {
-                this.tool_overflow.insert(key.clone());
-            }
-            // Same trick as a detail toggle: arm the group body's
-            // height tween (open state untouched) so the chips slide
-            // in and the content below tracks them instead of
-            // teleporting. `open_height` is the pre-click height,
-            // i.e. exactly the tween's start.
-            let group = this.folds.entry(key.clone()).or_default();
-            group.from = open_height;
-            group.epoch += 1;
-            group.toggled_at = Some(Instant::now());
-            cx.notify();
-        }))
-        // The guide rail runs through this row like it does through
+        // The timeline rail runs through this row like it does through
         // the chips, so the fold reads as part of the same stack.
-        .child(guide_rail().h_full())
+        .child(timeline_gutter(None, theme).h_full())
         .child(
             div()
-                .ml(px(12.0))
+                .id(SharedString::from(format!("{row_id}-overflow")))
+                .ml(px(6.0))
+                .h(px(24.0))
                 .min_w_0()
-                .truncate()
-                .child(SharedString::from(label)),
+                .flex_1()
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .text_size(px(11.0))
+                .text_color(theme.text_faint)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_color))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.tool_overflow.remove(&key) {
+                        this.tool_overflow.insert(key.clone());
+                    }
+                    // Same trick as a detail toggle: arm the group body's
+                    // height tween (open state untouched) so the chips slide
+                    // in and the content below tracks them instead of
+                    // teleporting. `open_height` is the pre-click height,
+                    // i.e. exactly the tween's start.
+                    let group = this.folds.entry(key.clone()).or_default();
+                    group.from = open_height;
+                    group.epoch += 1;
+                    group.toggled_at = Some(Instant::now());
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.text_faint.opacity(0.75))
+                        .child("···"),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(SharedString::from(label)),
+                ),
         )
 }

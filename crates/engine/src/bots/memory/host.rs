@@ -400,17 +400,32 @@ impl Bots {
                 .request_from_chat_row(&session, &prompt)
                 .ok_or_else(|| EngineError::Other("the routine thread has no row".into()))
                 .map(|mut request| {
+                    let prior_runtime = self
+                        .inner
+                        .workspace
+                        .chat(&session)
+                        .ok()
+                        .flatten()
+                        .as_ref()
+                        .and_then(crate::session::native::chat_runtime);
                     // The routine's choice, else its topic chat's (or workspace
                     // primary chat's) as it is now.
-                    let chat = self
+                    let source_config = self
                         .routine_source_chat(bot, routine)
-                        .and_then(|chat| chat.config)
-                        .map(|config| p::SessionChoice::of_config(&config))
-                        .unwrap_or_default();
-                    routine
-                        .session_choice()
-                        .or(&chat)
-                        .apply_to_run(&mut request);
+                        .and_then(|chat| chat.config);
+                    if let Some(mut config) = source_config {
+                        config.sandbox = request.sandbox;
+                        config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
+                        routine.session_choice().apply(&mut config);
+                        request.harness = Some(config.harness);
+                        request.model = config.model;
+                        request.reasoning = config.reasoning;
+                        request.model_options = config.model_options;
+                    } else {
+                        request.model_options.remove(p::SWITCH_RUNTIME_OPTION);
+                        routine.session_choice().apply_to_run(&mut request);
+                    }
+                    attach_runtime_switch(&mut request, prior_runtime);
                     (request, None)
                 }),
             Some(space) => Ok(self
@@ -461,19 +476,15 @@ impl Bots {
         );
         // The routine's choice, else the workspace's for sessions, else the
         // workspace chat's.
-        let choice = {
+        let (source_config, choice) = {
             let workspace = &self.inner.workspace;
             let bot = workspace.bot(&routine.bot_id).ok().flatten();
-            let chat = bot
+            let source_config = bot
                 .as_ref()
                 .and_then(|bot| self.routine_source_chat(bot, routine))
-                .and_then(|chat| chat.config)
-                .map(|config| p::SessionChoice::of_config(&config))
-                .unwrap_or_default();
-            routine
-                .session_choice()
-                .or(&bot.map(|b| b.session_choice).unwrap_or_default())
-                .or(&chat)
+                .and_then(|chat| chat.config);
+            let bot_choice = bot.map(|b| b.session_choice).unwrap_or_default();
+            (source_config, routine.session_choice().or(&bot_choice))
         };
         let own = routine
             .worktree_path
@@ -509,6 +520,14 @@ impl Bots {
         {
             tracing::warn!(chat = %session, error = %err, "routine session cwd not moved");
         }
+        let prior_runtime = self
+            .inner
+            .workspace
+            .chat(session)
+            .ok()
+            .flatten()
+            .as_ref()
+            .and_then(crate::session::native::chat_runtime);
         let mut request = p::RunRequest {
             prompt: prompt.to_string(),
             harness: None,
@@ -523,7 +542,18 @@ impl Bots {
             resume: None,
             worktree: spec,
         };
-        choice.apply_to_run(&mut request);
+        if let Some(mut config) = source_config {
+            config.sandbox = p::SandboxLevel::WorkspaceWrite;
+            config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
+            choice.apply(&mut config);
+            request.harness = Some(config.harness);
+            request.model = config.model;
+            request.reasoning = config.reasoning;
+            request.model_options = config.model_options;
+        } else {
+            choice.apply_to_run(&mut request);
+        }
+        attach_runtime_switch(&mut request, prior_runtime);
         let agent_prompt = format!(
             "This is a background run of the routine \"{}\". Questions and permission \
              requests pause this run until your owner answers in Needs you. Never bypass \
@@ -558,9 +588,24 @@ impl Bots {
         }
         let folder = self.inner.root.join(&bot.id);
         super::super::create_private_dir(&folder)?;
-        let config = self
+        let mut config = self
             .routine_source_chat(bot, routine)
             .and_then(|chat| chat.config);
+        let choice = routine.session_choice();
+        if !choice.is_empty() {
+            let config = config.get_or_insert_with(|| p::ChatConfig {
+                harness: p::HarnessId::Pi,
+                model: None,
+                reasoning: None,
+                model_options: Default::default(),
+                sandbox: p::SandboxLevel::ReadOnly,
+                computer_use: None,
+            });
+            choice.apply(config);
+        }
+        if let Some(config) = config.as_mut() {
+            config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
+        }
         let chat = hidden_chat(
             self.device_id(),
             &routine.name,
@@ -826,6 +871,27 @@ impl Bots {
     }
 }
 
+/// Attach the transient `SWITCH_RUNTIME_OPTION` flag when reusing a standing
+/// routine chat whose active runtime is Antigravity and the new request moves
+/// off it (or Claude Code moving to Pi's default model), so
+/// `doc_host::route_run` performs a clean cross-runtime handoff.
+fn attach_runtime_switch(request: &mut p::RunRequest, prior_runtime: Option<p::HarnessId>) {
+    request.model_options.remove(p::SWITCH_RUNTIME_OPTION);
+    let switching_off_agy = prior_runtime == Some(p::HarnessId::Antigravity)
+        && request
+            .harness
+            .is_some_and(|harness| harness != p::HarnessId::Antigravity);
+    let switching_claude_to_default_pi = prior_runtime == Some(p::HarnessId::ClaudeCode)
+        && request.harness == Some(p::HarnessId::Pi)
+        && request.model.is_none();
+    if switching_off_agy || switching_claude_to_default_pi {
+        request.model_options.insert(
+            p::SWITCH_RUNTIME_OPTION.into(),
+            serde_json::Value::Bool(true),
+        );
+    }
+}
+
 /// A hidden routine chat row on this device.
 fn hidden_chat(
     device_id: &str,
@@ -966,5 +1032,69 @@ mod tests {
         assert!(result.aborted);
         assert!(result.error.unwrap().starts_with("This run is unattended"));
         assert!(run_result(vec![], 10).text.is_none());
+    }
+
+    #[test]
+    fn attach_runtime_switch_marks_cross_runtime_handoffs_only_when_needed() {
+        use p::{HarnessId, RunRequest, SWITCH_RUNTIME_OPTION, SandboxLevel};
+
+        let make_req = |harness: Option<HarnessId>, model: Option<&str>| RunRequest {
+            prompt: "p".into(),
+            harness,
+            model: model.map(str::to_string),
+            reasoning: None,
+            model_options: Default::default(),
+            cwd: "/tmp".into(),
+            sandbox: SandboxLevel::WorkspaceWrite,
+            auto_approve: false,
+            attachments: Vec::new(),
+            pending_attachments: Vec::new(),
+            resume: None,
+            worktree: None,
+        };
+
+        // Leaving Antigravity -> Pi or ClaudeCode attaches switchRuntime.
+        let mut req = make_req(Some(HarnessId::Pi), Some("openai-codex/gpt-6.3-astra"));
+        attach_runtime_switch(&mut req, Some(HarnessId::Antigravity));
+        assert_eq!(
+            req.model_options.get(SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        let mut req = make_req(Some(HarnessId::ClaudeCode), Some("claude-opus-5-5"));
+        attach_runtime_switch(&mut req, Some(HarnessId::Antigravity));
+        assert_eq!(
+            req.model_options.get(SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        // Staying on Antigravity clears any stray switchRuntime.
+        let mut req = make_req(Some(HarnessId::Antigravity), Some("gemini-4-neon"));
+        req.model_options
+            .insert(SWITCH_RUNTIME_OPTION.into(), serde_json::Value::Bool(true));
+        attach_runtime_switch(&mut req, Some(HarnessId::Antigravity));
+        assert!(!req.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+        // ClaudeCode -> Pi default model (model: None) attaches switchRuntime.
+        let mut req = make_req(Some(HarnessId::Pi), None);
+        attach_runtime_switch(&mut req, Some(HarnessId::ClaudeCode));
+        assert_eq!(
+            req.model_options.get(SWITCH_RUNTIME_OPTION),
+            Some(&serde_json::Value::Bool(true))
+        );
+
+        // ClaudeCode -> explicit Pi model or Pi -> Antigravity needs no flag.
+        let mut req = make_req(Some(HarnessId::Pi), Some("openai-codex/gpt-6.3-astra"));
+        attach_runtime_switch(&mut req, Some(HarnessId::ClaudeCode));
+        assert!(!req.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+        let mut req = make_req(Some(HarnessId::Antigravity), Some("gemini-4-neon"));
+        attach_runtime_switch(&mut req, Some(HarnessId::Pi));
+        assert!(!req.model_options.contains_key(SWITCH_RUNTIME_OPTION));
+
+        // No prior runtime -> no switch flag.
+        let mut req = make_req(Some(HarnessId::Pi), Some("openai-codex/gpt-6.3-astra"));
+        attach_runtime_switch(&mut req, None);
+        assert!(!req.model_options.contains_key(SWITCH_RUNTIME_OPTION));
     }
 }

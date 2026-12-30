@@ -12,6 +12,7 @@ impl Shell {
         &mut self,
         sid: SlotId,
         chat_height: f32,
+        held_chat_width: Option<f32>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -73,16 +74,28 @@ impl Shell {
         } else if has_selection {
             // Cached, so loader pulses replay the transcript instead of
             // rebuilding its rows; its live layer paints their frames over
-            // it, inside the same edge fade.
+            // it, inside the same edge fade. While a horizontal width tween
+            // (`panel_tween`, `dock.tween`, `sidebar_tween`) is in flight,
+            // pin the inner transcript wrapper to its pre-tween resting width
+            // inside `overflow_hidden` so GPUI/CoreText never re-wraps across
+            // 12–24 intermediate column widths.
             let live = transcript.update(cx, |transcript, _| transcript.live_layer());
-            div()
-                .size_full()
+            let inner = div()
+                .h_full()
+                .when_some(held_chat_width, |el, w| el.w(px(w)).flex_none())
+                .when(held_chat_width.is_none(), |el| el.w_full())
                 .child(
                     transcript
                         .clone()
                         .cached(gpui::StyleRefinement::default().size_full()),
                 )
-                .child(live.overlay(transcript.entity_id(), self.pulse_ticker.entity_id()))
+                .child(live.overlay(transcript.entity_id(), self.pulse_ticker.entity_id()));
+            div()
+                .size_full()
+                .flex()
+                .flex_row()
+                .overflow_hidden()
+                .child(inner)
                 .into_any_element()
         } else if !has_spaces {
             // Onboarding (first boot / after the destructive wipe / a
@@ -686,7 +699,7 @@ fn locked_canvas(
                                         SettingsSection::Encryption
                                     }
                                     crate::encryption::LockedAction::Pair => {
-                                        SettingsSection::Devices
+                                        SettingsSection::AccountDevices
                                     }
                                 },
                                 cx,

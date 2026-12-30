@@ -63,14 +63,24 @@ pub struct TranslationControl {
     busy: bool,
     error: Option<String>,
     task: Option<Task<()>>,
+    bare: bool,
     _target_observer: Subscription,
     _input_observers: Vec<Subscription>,
 }
 
 impl TranslationControl {
-    pub fn new(
+    pub fn new_embedded(
         state: Entity<AppState>,
         target: Entity<DeviceTarget>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(state, target, true, cx)
+    }
+
+    fn build(
+        state: Entity<AppState>,
+        target: Entity<DeviceTarget>,
+        bare: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let source = cx.new(|cx| TextInput::settings_field("auto or Chinese", false, cx));
@@ -134,11 +144,31 @@ impl TranslationControl {
             busy: false,
             error: None,
             task: None,
+            bare,
             _target_observer: observer,
             _input_observers: input_observers,
         };
         page.load(cx);
         page
+    }
+
+    pub fn summary_badge(&self) -> (SharedString, bool) {
+        match &self.settings {
+            Loadable::Ready(settings) => {
+                if self.enabled_models.is_empty() {
+                    ("Off".into(), false)
+                } else {
+                    let target = settings.target_language.trim();
+                    if target.is_empty() {
+                        ("On".into(), true)
+                    } else {
+                        (format!("On · {target}").into(), true)
+                    }
+                }
+            }
+            Loadable::Error(_) => ("Error".into(), false),
+            _ => ("Loading…".into(), false),
+        }
     }
 
     fn clear_inputs(&mut self, cx: &mut Context<Self>) {
@@ -772,33 +802,54 @@ pub(super) fn mode_button(
 impl Render for TranslationControl {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
+        let wrap_inline = |content: AnyElement, bare: bool| -> AnyElement {
+            if bare {
+                div()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .child(content)
+                    .into_any_element()
+            } else {
+                widgets::section_card(&theme)
+                    .p(px(16.0))
+                    .child(content)
+                    .into_any_element()
+            }
+        };
         let Loadable::Ready(_) = self.settings.clone() else {
-            return widgets::section_card(&theme)
-                .p(px(16.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .text_color(theme.text_muted)
-                        .child(match &self.settings {
-                            Loadable::Error(error) => SharedString::from(error.clone()),
-                            _ => "Loading translation settings…".into(),
-                        }),
-                )
-                .into_any_element();
+            return wrap_inline(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme.text_muted)
+                    .child(match &self.settings {
+                        Loadable::Error(error) => SharedString::from(error.clone()),
+                        _ => "Loading translation settings…".into(),
+                    })
+                    .into_any_element(),
+                self.bare,
+            );
         };
         let models = match self.models.clone() {
             Loadable::Ready(models) => models,
             Loadable::Error(error) => {
-                return widgets::section_card(&theme)
-                    .p(px(16.0))
-                    .child(widgets::error_strip(&theme, error))
-                    .into_any_element();
+                return wrap_inline(
+                    widgets::error_strip(&theme, error)
+                        .mt(px(0.0))
+                        .into_any_element(),
+                    self.bare,
+                );
             }
             _ => {
-                return widgets::section_card(&theme)
-                    .p(px(16.0))
-                    .child("Loading available Pi models…")
-                    .into_any_element();
+                return wrap_inline(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_muted)
+                        .child("Loading available models…")
+                        .into_any_element(),
+                    self.bare,
+                );
             }
         };
         let writable = self.target.read(cx).can_write(cx);
@@ -841,51 +892,53 @@ impl Render for TranslationControl {
         let target_popup = self
             .target_menu_open
             .then(|| self.language_popup(false, &target_value, &theme, cx));
+        let body = div()
+            .border_t_1()
+            .border_color(theme.border)
+            .px(px(20.0))
+            .py(px(18.0))
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(self.language_direction_row(
+                (source_label, target_label),
+                (source_popup, target_popup),
+                writable,
+                &theme,
+                cx,
+            ))
+            .child(self.translate_with_row(
+                translation_label,
+                translation_popup,
+                writable,
+                &theme,
+                cx,
+            ))
+            .child(self.session_models_row(
+                session_label,
+                session_popup,
+                models.len(),
+                writable,
+                &theme,
+                cx,
+            ))
+            .child(self.final_response_row(&theme, cx))
+            .child(self.intermediate_row(writable, &theme, cx))
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| widgets::error_strip(&theme, error)),
+            );
+        if self.bare {
+            return body.into_any_element();
+        }
         widgets::section_card(&theme)
             .child(translation_header(
                 self.enabled_models.is_empty(),
                 status,
                 &theme,
             ))
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .px(px(20.0))
-                    .py(px(18.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .child(self.language_direction_row(
-                        (source_label, target_label),
-                        (source_popup, target_popup),
-                        writable,
-                        &theme,
-                        cx,
-                    ))
-                    .child(self.translate_with_row(
-                        translation_label,
-                        translation_popup,
-                        writable,
-                        &theme,
-                        cx,
-                    ))
-                    .child(self.session_models_row(
-                        session_label,
-                        session_popup,
-                        models.len(),
-                        writable,
-                        &theme,
-                        cx,
-                    ))
-                    .child(self.final_response_row(&theme, cx))
-                    .child(self.intermediate_row(writable, &theme, cx))
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|error| widgets::error_strip(&theme, error)),
-                    ),
-            )
+            .child(body)
             .into_any_element()
     }
 }

@@ -20,16 +20,182 @@
 
 import SwiftUI
 
+/// Reference box holding the callbacks for earlier-topic cards and dividers so
+/// `TopicLeadContext` stays `Equatable` by object identity and `SessionView.body`
+/// never churns `TranscriptView`'s environment with fresh closure instances.
+@MainActor
+final class TopicLeadActionBox {
+    var open: (BotSegment) -> Void
+    var retry: (String) -> Void
+    var digest: (String) async throws -> String?
+
+    init(
+        open: @escaping (BotSegment) -> Void = { _ in },
+        retry: @escaping (String) -> Void = { _ in },
+        digest: @escaping (String) async throws -> String? = { _ in nil }
+    ) {
+        self.open = open
+        self.retry = retry
+        self.digest = digest
+    }
+}
+
 /// What the transcript draws above a workspace's current topic, and what
 /// its cards can do.
-struct TopicLeadContext {
+struct TopicLeadContext: Equatable {
     var items: [TopicLeadItem]
+    var actions: TopicLeadActionBox
+    /// Monotonic token from `TopicLeadMemo` enabling O(1) equality when the
+    /// lead items did not change between `SessionView.body` passes.
+    var cacheToken: UInt64?
+
     /// Show the topic's conversation, read-only.
-    var open: (BotSegment) -> Void
+    @MainActor var open: (BotSegment) -> Void { actions.open }
     /// "Summarize again" on a fallback summary.
-    var retry: (String) -> Void
+    @MainActor var retry: (String) -> Void { actions.retry }
     /// The frozen digest of a topic's chat (nil: none), from its host.
-    var digest: (String) async throws -> String?
+    @MainActor var digest: (String) async throws -> String? { actions.digest }
+
+    init(items: [TopicLeadItem], actions: TopicLeadActionBox, cacheToken: UInt64? = nil) {
+        self.items = items
+        self.actions = actions
+        self.cacheToken = cacheToken
+    }
+
+    @MainActor
+    init(
+        items: [TopicLeadItem],
+        open: @escaping (BotSegment) -> Void,
+        retry: @escaping (String) -> Void,
+        digest: @escaping (String) async throws -> String?
+    ) {
+        self.items = items
+        self.actions = TopicLeadActionBox(open: open, retry: retry, digest: digest)
+        self.cacheToken = nil
+    }
+
+    static func == (lhs: TopicLeadContext, rhs: TopicLeadContext) -> Bool {
+        guard lhs.actions === rhs.actions else { return false }
+        if let l = lhs.cacheToken, let r = rhs.cacheToken, l == r {
+            return true
+        }
+        return lhs.items == rhs.items
+    }
+}
+
+/// Memoizes `Topics.lead` across `SessionView.body` re-evaluations and across
+/// open parallel topic switches within the same workspace: the archived card +
+/// divider prefix is built ONCE per `(botId, segments/decisions, zone, year)`,
+/// and switching to another open topic appends only its single trailing divider.
+@MainActor
+final class TopicLeadMemo {
+    private struct CurrentPostKey: Hashable {
+        var at: Int64
+        var reason: SegmentReason
+    }
+
+    private struct PrefixCache {
+        var botId: String
+        var recordsVersion: UInt64?
+        var segments: [BotSegment]?
+        var decisions: [TopicDecision]?
+        var zoneId: String
+        var year: Int
+        var mine: [BotSegment]
+        var indexById: [String: Int]
+        var archivedIds: Set<String>
+        var items: [TopicLeadItem]
+    }
+
+    private struct ChatKey: Hashable {
+        var chatId: String
+        var currentPost: CurrentPostKey?
+    }
+
+    private var prefix: PrefixCache?
+    private var byChat: [ChatKey: (items: [TopicLeadItem], token: UInt64)] = [:]
+    private var nextToken: UInt64 = 1
+    /// Count of archived prefix rebuilds (tests).
+    private(set) var prefixBuilds = 0
+    /// Count of per-chat lead assemblies (tests).
+    private(set) var leadBuilds = 0
+
+    func resolve(
+        botId: String,
+        chatId: String,
+        segments: [BotSegment],
+        decisions: [TopicDecision],
+        recordsVersion: UInt64? = nil,
+        currentPost: (at: Int64, reason: SegmentReason)? = nil,
+        zone: TimeZone = .current,
+        now: Int64 = TopicDates.now
+    ) -> (items: [TopicLeadItem], token: UInt64) {
+        let year = TopicDates.year(of: now, zone: zone)
+        let zoneId = zone.identifier
+        let prefixMatches: Bool = {
+            guard let cached = prefix, cached.botId == botId, cached.zoneId == zoneId, cached.year == year else {
+                return false
+            }
+            if let version = recordsVersion, let cachedVersion = cached.recordsVersion {
+                return version == cachedVersion
+            }
+            return cached.segments == segments && cached.decisions == decisions
+        }()
+
+        if !prefixMatches {
+            let built = Topics.archivedLeadPrefix(
+                botId: botId, segments: segments, decisions: decisions, zone: zone, now: now)
+            prefix = PrefixCache(
+                botId: botId,
+                recordsVersion: recordsVersion,
+                segments: recordsVersion == nil ? segments : nil,
+                decisions: recordsVersion == nil ? decisions : nil,
+                zoneId: zoneId,
+                year: year,
+                mine: built.mine,
+                indexById: built.indexById,
+                archivedIds: built.archivedIds,
+                items: built.items)
+            byChat.removeAll(keepingCapacity: true)
+            prefixBuilds += 1
+        }
+
+        let postKey = currentPost.map { CurrentPostKey(at: $0.at, reason: $0.reason) }
+        let chatKey = ChatKey(chatId: chatId, currentPost: postKey)
+        if let hit = byChat[chatKey] {
+            return hit
+        }
+
+        leadBuilds += 1
+        let items: [TopicLeadItem]
+        if let cached = prefix {
+            if cached.items.isEmpty {
+                items = []
+            } else if !cached.archivedIds.contains(chatId) {
+                let divider = Topics.trailingDivider(
+                    botId: botId, chatId: chatId, mine: cached.mine, indexById: cached.indexById,
+                    currentPost: currentPost, zone: zone)
+                var combined = cached.items
+                combined.append(.divider(divider))
+                items = combined
+            } else {
+                items = Topics.lead(
+                    botId: botId, chatId: chatId, segments: segments, decisions: decisions,
+                    currentPost: currentPost, zone: zone, now: now)
+            }
+        } else {
+            items = []
+        }
+
+        let token = nextToken
+        nextToken &+= 1
+        if byChat.count >= 16 {
+            byChat.removeAll(keepingCapacity: true)
+        }
+        let result = (items: items, token: token)
+        byChat[chatKey] = result
+        return result
+    }
 }
 
 extension EnvironmentValues {
@@ -87,17 +253,19 @@ struct TopicCardView: View {
     @State private var expanded = false
     /// The width the layout gives the abstract; nil until it has said.
     @State private var abstractWidth: CGFloat?
-    @State private var abstractMemo = TopicAbstractMemo()
+    @State private var abstractMemo = TopicAbstractMemo(shared: .shared)
     /// The abstract's text size as drawn: `TopicAbstractLayout.fontPoints`
     /// through the `.footnote` metrics, as `Theme.sans(_:relativeTo:)` does.
     @ScaledMetric(relativeTo: .footnote) private var abstractFontPx: CGFloat = TopicAbstractLayout.fontPoints
 
     /// `expanded`: whether the card starts open (a snapshot of the open
     /// card; the timeline always starts it folded).
+    @MainActor
     init(card: TopicCardModel, lead: TopicLeadContext, expanded: Bool = false) {
         self.card = card
         self.lead = lead
         _expanded = State(initialValue: expanded)
+        _abstractWidth = State(initialValue: TopicAbstractCache.shared.lastMeasuredWidth)
     }
 
     var body: some View {
@@ -176,9 +344,10 @@ struct TopicCardView: View {
                 // text in it: that is the width the abstract is cut to.
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) {
-                    $0.size.width
+                    ($0.size.width * 2).rounded() / 2
                 } action: {
-                    abstractWidth = $0
+                    if $0 > 0 { TopicAbstractCache.shared.lastMeasuredWidth = $0 }
+                    if abstractWidth != $0 { abstractWidth = $0 }
                 }
         } else if let note = card.summaryNote {
             Text(note)
@@ -189,13 +358,16 @@ struct TopicCardView: View {
 
     /// The resting card's abstract: the rule's, on this card's own columns.
     private var abstract: String {
+        guard let summary = card.summary else { return "" }
         // Until the layout has said how wide the card is (its first pass):
         // a wide card's columns, under the line limit.
         guard let width = abstractWidth, width > 0 else {
-            return card.abstract(cols: TopicLimits.abstractCols).text
+            return abstractMemo.text(.init(summary: summary, width: 0, fontPx: 0)) {
+                card.abstract(cols: TopicLimits.abstractCols).text
+            }
         }
         let fontPx = abstractFontPx
-        return abstractMemo.text(.init(summary: card.summary, width: width, fontPx: fontPx)) {
+        return abstractMemo.text(.init(summary: summary, width: width, fontPx: fontPx)) {
             let cols = TopicLimits.abstractCols(width: Double(width), fontPx: Double(fontPx))
             return card.abstract(cols: cols) {
                 TopicAbstractLayout.lines($0, width: width, fontPx: fontPx) <= TopicLimits.abstractLines
@@ -291,9 +463,72 @@ enum TopicAbstractLayout {
     }
 }
 
+/// Bounded main-actor cache of fitted card abstracts keyed by
+/// `(summary, quantizedWidth, quantizedFontPx)` so already-measured topic
+/// cards skip `topicPlainParagraph` and TextKit 1 `NSLayoutManager` work
+/// across scrolling and topic switches.
+@MainActor
+final class TopicAbstractCache {
+    static let shared = TopicAbstractCache()
+
+    struct Key: Hashable {
+        var summary: String
+        var widthHalfPt: Int
+        var fontHalfPt: Int
+    }
+
+    private var entries: [Key: String] = [:]
+    private var order: [Key] = []
+    private let maxEntries: Int
+    /// Count of cache misses computed (tests).
+    private(set) var builds = 0
+    /// Number of currently cached entries (tests).
+    var count: Int { entries.count }
+    /// Last measured abstract text width so newly mounted cards in the same
+    /// window hit the fitted cache on frame 0 without a width-0 reflow pass.
+    var lastMeasuredWidth: CGFloat?
+
+    init(maxEntries: Int = 256) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    static func quantize(_ value: CGFloat) -> Int {
+        guard value.isFinite, value > 0 else { return 0 }
+        return Int((value * 2).rounded())
+    }
+
+    func text(summary: String, width: CGFloat, fontPx: CGFloat, make: () -> String) -> String {
+        let key = Key(
+            summary: summary,
+            widthHalfPt: Self.quantize(width),
+            fontHalfPt: Self.quantize(fontPx))
+        if let hit = entries[key] {
+            return hit
+        }
+        builds += 1
+        let built = make()
+        entries[key] = built
+        order.append(key)
+        if order.count > maxEntries {
+            let evicted = order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        return built
+    }
+
+    func removeAll() {
+        entries.removeAll(keepingCapacity: false)
+        order.removeAll(keepingCapacity: false)
+        builds = 0
+        lastMeasuredWidth = nil
+    }
+}
+
 /// One card's fitted abstract, kept while its summary, its width and its
 /// text size stay what they were: a card's body runs far more often than
-/// any of the three changes, and the fit measures text.
+/// any of the three changes, and the fit measures text. Optionally backed by
+/// a shared `TopicAbstractCache` so remounted cards do zero TextKit work.
+@MainActor
 final class TopicAbstractMemo {
     struct Key: Equatable {
         var summary: String?
@@ -301,11 +536,21 @@ final class TopicAbstractMemo {
         var fontPx: CGFloat
     }
 
+    private let shared: TopicAbstractCache?
     private var kept: (key: Key, text: String)?
+
+    init(shared: TopicAbstractCache? = nil) {
+        self.shared = shared
+    }
 
     func text(_ key: Key, make: () -> String) -> String {
         if let kept, kept.key == key { return kept.text }
-        let text = make()
+        let text: String
+        if let shared, let summary = key.summary {
+            text = shared.text(summary: summary, width: key.width, fontPx: key.fontPx, make: make)
+        } else {
+            text = make()
+        }
         kept = (key, text)
         return text
     }

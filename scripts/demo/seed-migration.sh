@@ -29,8 +29,9 @@ if [[ -f "$ENGINE_DIR/.migration-demo-seeded" ]]; then
   exit 0
 fi
 
-[[ -x target/debug/examples/rpc_probe ]] || cargo build -p cypher-rpc --example rpc_probe -q
-probe() { ./target/debug/examples/rpc_probe "$ENGINE_DIR" "$@"; }
+probe_bin="${CYPHER_DEMO_PROBE:-${CARGO_TARGET_DIR:-target}/debug/examples/rpc_probe}"
+[[ -x "$probe_bin" ]] || cargo build -p cypher-rpc --example rpc_probe -q
+probe() { "$probe_bin" "$ENGINE_DIR" "$@"; }
 new_id() { uuidgen | tr 'A-Z' 'a-z'; }
 mutate() { probe Mutate "$1" >/dev/null; }
 hours_ago_ms() { echo $(( ($(date +%s) - $1 * 3600) * 1000 )); }

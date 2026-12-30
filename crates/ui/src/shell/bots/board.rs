@@ -619,11 +619,11 @@ impl Shell {
                     ChatIndicator::AwaitingInput => {
                         Some(card_glyph(icons::QUESTION_CIRCLE, theme.warning))
                     }
-                    ChatIndicator::Completed => {
-                        Some(card_glyph(icons::CHECK, theme.success.opacity(0.9)))
-                    }
                     ChatIndicator::Errored => Some(card_glyph(icons::CLOSE_CIRCLE, theme.danger)),
-                    ChatIndicator::Idle => None,
+                    // Defense-in-depth: workspace sessions settle to Idle in
+                    // `chat_indicator`; never paint a green check on Projects
+                    // card rows.
+                    ChatIndicator::Completed | ChatIndicator::Idle => None,
                 };
                 rows.push(
                     card_item(
@@ -1284,6 +1284,85 @@ mod tests {
         assert_eq!(
             board_notice(false, true, "Mac", ChatIndicator::Errored),
             Some(BoardNotice::Failed)
+        );
+    }
+
+    #[test]
+    fn project_workspace_sessions_omit_done_word_while_scoped_user_sessions_keep_it() {
+        use cypher_proto::{BotChat, BotOrigin, BotThread, ChatStartedBy, Session, SessionStatus};
+
+        let now = Utc::now();
+        let theme = Theme::dark();
+        let unseen_in_a = |id: &str, minutes: i64| Chat {
+            last_message_at: Some(
+                chrono::DateTime::<Utc>::UNIX_EPOCH + chrono::TimeDelta::minutes(minutes + 1),
+            ),
+            last_seen_at: None,
+            ..chat(id, "a", minutes)
+        };
+        let mut worker_done = unseen_in_a("worker-done", 10);
+        worker_done.started_by = Some(ChatStartedBy {
+            bot_id: "b".into(),
+            work_id: Some("w1".into()),
+        });
+        let mut routine_done = unseen_in_a("routine-done", 11);
+        routine_done.bot = Some(BotChat::thread(
+            "b",
+            BotOrigin::Routine,
+            BotThread::RoutineSession {
+                routine_id: "r1".into(),
+            },
+        ));
+        let mut worker_errored = unseen_in_a("worker-errored", 12);
+        worker_errored.started_by = Some(ChatStartedBy {
+            bot_id: "b".into(),
+            work_id: Some("w2".into()),
+        });
+        let user_done = unseen_in_a("user-done", 13);
+
+        let mut state = crate::state::AppState::new();
+        state.apply_chats(vec![worker_done, routine_done, worker_errored, user_done]);
+        state.apply_sessions(vec![Session {
+            chat_id: "worker-errored".into(),
+            status: SessionStatus::Errored,
+            updated_at: now,
+            ..test_fixtures::session()
+        }]);
+
+        // Workspace "Sessions" section: finished sessions are Idle with no "Done" word;
+        // unseen errored still shows "Failed".
+        let ws = state.workspace_sessions("b", "a");
+        let ws_statuses: Vec<(&str, ChatIndicator, Option<&str>)> = ws
+            .iter()
+            .map(|c| {
+                let st = state.display_status_for(c, now);
+                let word = super::super::items::session_word(st, &theme).map(|(w, _)| w);
+                (c.id.as_str(), st, word)
+            })
+            .collect();
+        assert_eq!(
+            ws_statuses,
+            [
+                ("worker-errored", ChatIndicator::Errored, Some("Failed")),
+                ("routine-done", ChatIndicator::Idle, None),
+                ("worker-done", ChatIndicator::Idle, None),
+            ]
+        );
+
+        // "Your sessions it reads" (`scoped_sessions`): ordinary unseen user sessions
+        // keep Completed and the "Done" label.
+        let scoped = scoped_sessions(&selected(&["a"]), &state.chats, "a");
+        let scoped_statuses: Vec<(&str, ChatIndicator, Option<&str>)> = scoped
+            .iter()
+            .map(|c| {
+                let st = state.display_status_for(c, now);
+                let word = super::super::items::session_word(st, &theme).map(|(w, _)| w);
+                (c.id.as_str(), st, word)
+            })
+            .collect();
+        assert_eq!(
+            scoped_statuses,
+            [("user-done", ChatIndicator::Completed, Some("Done"))]
         );
     }
 }

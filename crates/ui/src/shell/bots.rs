@@ -41,8 +41,10 @@ mod work;
 pub(super) use column::BoardSide;
 pub(super) use dialog::BotDialog;
 #[cfg(test)]
+pub(super) use items::panel_markdown_parse_count;
+#[cfg(test)]
 pub(super) use kept::KEPT_BOARD_SLOTS;
-pub(super) use panel::PanelItem;
+pub(super) use panel::{BotPanelPane, PanelItem};
 #[cfg(test)]
 pub(super) use topics::project_two_zone_sidebar;
 
@@ -95,7 +97,9 @@ pub(super) struct BoardUi {
     /// opens it on again.
     panel_recent: Option<PanelItem>,
     /// The panel's width tween (0 ↔ its width and gap).
-    panel_tween: Option<WidthTween>,
+    pub(super) panel_tween: Option<WidthTween>,
+    /// Live loaders & hover-fade layer painted over the cached [`BotPanelPane`].
+    panel_live: crate::kit::live_layer::LiveLayer,
     /// What the right side showed last, the detail panel or the chat's
     /// dock: what the chat's side panel button opens again.
     pub(super) side: BoardSide,
@@ -950,7 +954,7 @@ impl Shell {
 
     /// A bot palette that just created `bot`: show it on the Botboard (its
     /// row may trail the reply; the slot holds on to its chat meanwhile).
-    fn show_new_bot(&mut self, bot: Bot, cx: &mut Context<Self>) {
+    pub(super) fn show_new_bot(&mut self, bot: Bot, cx: &mut Context<Self>) {
         self.expect_chat(&bot.chat_id);
         self.settings.botboard_bot = Some(bot.id.clone());
         self.close_panel_now(cx);

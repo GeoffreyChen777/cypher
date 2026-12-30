@@ -321,6 +321,8 @@ impl Shell {
                     gpui::point(px(0.0), px(0.0)),
                     gpui::size(px(1000.0), px(800.0)),
                 ))),
+                resting_chat_width: 0.0,
+                horizontal_hold: HorizontalWidthHold::Idle,
                 terminal,
                 // Opened on first render (`render_terminal_container`).
                 terminal_open: docks.terminal_open,
@@ -673,7 +675,7 @@ impl Shell {
                     target.select(Some(target_device.clone()), cx)
                 });
                 match result {
-                    Ok(()) => self.open_settings(SettingsSection::Harnesses, cx),
+                    Ok(()) => self.open_settings(SettingsSection::Providers, cx),
                     Err(error) => {
                         composer.update(cx, |composer, cx| composer.report_error(error, cx))
                     }
@@ -707,7 +709,10 @@ impl Shell {
                     target.select(Some(target_device.clone()), cx)
                 });
                 match result {
-                    Ok(()) => self.open_settings(SettingsSection::Github, cx),
+                    Ok(()) => self.open_settings_target(
+                        SettingsTarget::integrations(IntegrationsTab::Github),
+                        cx,
+                    ),
                     Err(error) => {
                         composer.update(cx, |composer, cx| composer.report_error(error, cx))
                     }

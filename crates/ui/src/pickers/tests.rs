@@ -20,7 +20,7 @@ fn runtime_install_errors_support_old_and_new_engines_without_hiding_other_error
     ));
     let remote = runtime_install_guidance("Training server", true);
     assert!(remote.contains("Training server"));
-    assert!(remote.contains("Settings → Agents"));
+    assert!(remote.contains("Settings → Providers"));
     assert!(remote.contains("Download runtime"));
     assert!(remote.contains("will not install it on the remote device"));
     assert!(!runtime_install_guidance("My Mac", false).contains("remote device"));

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the iOS unit tests (CypherTests) on an iPhone simulator.
+# Run hosted unit tests and one real, offline app launch on an iPhone simulator.
 #
 #   bash scripts/ci/ios-unit-tests.sh
 #
@@ -10,6 +10,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
+# shellcheck source=cache-env.sh
+source scripts/ci/cache-env.sh
+if cypher_cache_enabled ios; then
+  exec python3 scripts/ci/build_cache.py run ios bash scripts/ci/ios-unit-tests.sh
+fi
 simulator="${IOS_SIMULATOR:-}"
 if [[ -z "$simulator" ]]; then
   simulator="$(xcrun simctl list devices available --json | python3 -c '
@@ -30,9 +35,22 @@ else
   destination="platform=iOS Simulator,name=$simulator"
 fi
 echo "destination: $destination"
-xcodebuild -project apps/ios/Cypher.xcodeproj -scheme Cypher \
-  -destination "$destination" -derivedDataPath target/ios-unit-tests \
-  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
-  -only-testing:CypherTests \
-  CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- \
-  test
+common=(
+  -project apps/ios/Cypher.xcodeproj -destination "$destination"
+  -derivedDataPath "${IOS_TEST_DERIVED_DATA:-target/ios-unit-tests}"
+  -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile
+  CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=-
+)
+if [[ -n "${CYPHER_SPM_CACHE:-}" ]]; then
+  common+=(-clonedSourcePackagesDirPath "$CYPHER_SPM_CACHE")
+fi
+# Manual full CI also compiles unit tests against the non-DEBUG Dev app.
+if [[ "${CYPHER_STRESS_TESTS:-0}" == 1 ]]; then
+  xcodebuild "${common[@]}" -scheme CypherDev -only-testing:CypherTests build-for-testing
+fi
+xcodebuild "${common[@]}" -scheme Cypher -skip-testing:CypherTests/AppLaunchTests test
+
+# Reuse the same products in a fresh process. This scheme runs the actual
+# app with an offline route, not the blank host or an external UI driver.
+xcodebuild "${common[@]}" -scheme CypherLaunch \
+  -only-testing:CypherTests/AppLaunchTests test-without-building

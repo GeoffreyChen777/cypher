@@ -55,17 +55,17 @@ struct WorkspaceRenderedView: View {
     }
 }
 
-/// Markdown rendered with the transcript's blocks.
+/// Markdown rendered with coalesced, memoized transcript blocks.
 private struct WorkspaceMarkdownView: View {
     let text: String
-    @State private var blocks: [TopBlock]?
+    @State private var chunks: [MarkdownDocumentChunk]?
 
     var body: some View {
         ScrollView {
-            if let blocks {
+            if let chunks {
                 LazyVStack(alignment: .leading, spacing: MD.blockGap) {
-                    ForEach(Array(blocks.enumerated()), id: \.offset) { ix, top in
-                        MarkdownBlockView(block: top.block, cacheKey: "workspace-md/\(ix)")
+                    ForEach(Array(chunks.enumerated()), id: \.offset) { ix, chunk in
+                        MarkdownChunkView(chunk: chunk, cacheKey: "workspace-md/\(ix)")
                     }
                 }
                 .padding(16)
@@ -74,14 +74,19 @@ private struct WorkspaceMarkdownView: View {
             }
         }
         .overlay {
-            if blocks == nil { ProgressView() }
+            if chunks == nil { ProgressView() }
         }
         .accessibilityIdentifier("workspace-markdown")
         .task(id: text) {
             let source = text
-            let parsed = await Task.detached(priority: .userInitiated) { MarkdownParser.parse(source) }.value
+            let coalesced = await Task.detached(priority: .userInitiated) {
+                MarkdownDocumentChunk.coalesce(
+                    MarkdownParser.parse(source),
+                    maxProseBlocks: 6,
+                    maxProseCharacters: 1_400)
+            }.value
             guard !Task.isCancelled else { return }
-            blocks = parsed
+            chunks = coalesced
         }
     }
 }

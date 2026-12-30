@@ -2135,6 +2135,7 @@ impl Bots {
             sandbox: level,
             ..bot_config
         };
+        config.model_options.remove(p::SWITCH_RUNTIME_OPTION);
         choice.apply(&mut config);
         let session_id = new_id();
         ws.create_chat(
@@ -3036,6 +3037,7 @@ mod state_tests {
                         asked_by: None,
                     }],
                     resolved: false,
+                    answers: None,
                 },
             ],
         )]

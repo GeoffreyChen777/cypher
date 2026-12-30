@@ -344,10 +344,10 @@ struct WorkItemPage: View {
             // What it produced comes before how it got there.
             if let result {
                 Section {
-                    VStack(alignment: .leading, spacing: 2) {
-                        BotMarkdown(text: result, cacheKey: "work-result-\(work.id)")
-                            .padding(.vertical, 4)
-                        if text.resultSource.isPreview { PlanLoadingLine(part: .result) }
+                    BotMarkdownListRows(text: result, cacheKey: "work-result-\(work.id)")
+                    if text.resultSource.isPreview {
+                        PlanLoadingLine(part: .result)
+                            .listRowSeparator(.hidden)
                     }
                 } header: {
                     ListSectionHeader(title: "Result") {
@@ -524,20 +524,27 @@ struct WorkItemPage: View {
 
         if detail.summary != nil || detail.brief != nil {
             Section {
-                VStack(alignment: .leading, spacing: 8) {
-                    if let summary = detail.summary {
-                        BotMarkdown(text: summary, cacheKey: "work-delegate-summary-\(work.id)")
-                            .foregroundStyle(Theme.text)
-                    }
-                    if let brief = detail.brief {
-                        BotMarkdown(text: brief, cacheKey: "work-delegate-brief-\(work.id)")
-                            .foregroundStyle(Theme.textMuted)
-                        if detail.briefLoading {
-                            PlanLoadingLine(part: .plan)
-                        }
+                if let summary = detail.summary {
+                    BotMarkdownListRows(
+                        text: summary,
+                        cacheKey: "work-delegate-summary-\(work.id)",
+                        verticalPadding: 2
+                    )
+                    .foregroundStyle(Theme.text)
+                    .listRowSeparator(.hidden)
+                }
+                if let brief = detail.brief {
+                    BotMarkdownListRows(
+                        text: brief,
+                        cacheKey: "work-delegate-brief-\(work.id)",
+                        verticalPadding: 2
+                    )
+                    .foregroundStyle(Theme.textMuted)
+                    if detail.briefLoading {
+                        PlanLoadingLine(part: .plan)
+                            .listRowSeparator(.hidden)
                     }
                 }
-                .padding(.vertical, 2)
             } header: {
                 ListSectionHeader(title: "Brief")
             }
@@ -883,6 +890,12 @@ struct WorkSteerBar: View {
     @State private var sent = false
     @State private var clearSentTask: Task<Void, Never>?
 
+    /// Shared single-line height of the send button and the text field's
+    /// minimum vertical slot so 1-line placeholder/input text stays vertically
+    /// centered against the button while 2–3 wrapped lines still anchor the
+    /// button to the bottom row.
+    static let inputRowMinHeight: CGFloat = 28
+
     private var canSend: Bool {
         !busy && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -918,6 +931,8 @@ struct WorkSteerBar: View {
                             clearSentTask = nil
                         }
                     }
+                    .padding(.vertical, 4)
+                    .frame(minHeight: Self.inputRowMinHeight, alignment: .center)
                     .accessibilityIdentifier("work-steer-input")
 
                 Button(action: submit) {
@@ -931,7 +946,7 @@ struct WorkSteerBar: View {
                                 .foregroundStyle(canSend ? Theme.text : Theme.textFaint.opacity(0.6))
                         }
                     }
-                    .frame(width: 28, height: 28)
+                    .frame(width: Self.inputRowMinHeight, height: Self.inputRowMinHeight)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

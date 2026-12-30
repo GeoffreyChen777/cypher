@@ -40,6 +40,8 @@ struct ChatComputerUseConfig: Hashable, Codable {
     var harness: String? = nil
     var model: String? = nil
     var reasoning: String? = nil
+    var backgroundOnly: Bool? = nil
+    var showCursor: Bool? = nil
 }
 
 struct ChatConfig: Hashable, Codable {
@@ -443,14 +445,19 @@ func sessionRunLive(_ row: SessionRow?, now: Int64) -> Bool {
     return now - row.updatedAt <= sessionStaleMs
 }
 
-/// entities.rs:147 — live Working/AwaitingInput win; Errored only if unseen;
-/// else unseen ⇒ Completed; else Idle.
+/// entities.rs `chat_indicator` — live Working/AwaitingInput win; Errored only
+/// if unseen; else unseen ⇒ Completed for user-facing chats. Workspace-managed
+/// project sessions (`workspaceSessionOf != nil`: `startedBy` plan/delegate
+/// workers and `BotThread.routineSession` runs) settle straight to Idle instead
+/// of Completed because their outcomes are reported by the workspace to Topics,
+/// Work, and Routines (matching `Chat::is_user_facing()` and
+/// `AppState::attention_count()`).
 func chatIndicator(chat: Chat, live: SessionStatus?) -> ChatIndicator {
     switch live {
     case .working: return .working
     case .awaitingInput: return .awaitingInput
     case .errored: return chat.unseen ? .errored : .idle
-    default: return chat.unseen ? .completed : .idle
+    default: return (chat.unseen && chat.workspaceSessionOf == nil) ? .completed : .idle
     }
 }
 
@@ -590,7 +597,9 @@ enum MessagePart: Hashable, Identifiable {
     /// rendering is `agentText`, a rule, then the translation.
     case text(id: String, text: String, agentText: String? = nil)
     case tool(id: String, call: RenderToolCall, isError: Bool, resolved: Bool)
-    case input(id: String, requestId: String, questions: [UserInputQuestion], resolved: Bool)
+    case input(
+        id: String, requestId: String, questions: [UserInputQuestion], resolved: Bool,
+        answers: [UserInputAnswer] = [])
     case error(id: String, message: String)
     /// The model's thinking (doc parts.rs `Reasoning`), stored under the
     /// part's `reasoning` key.
@@ -601,7 +610,7 @@ enum MessagePart: Hashable, Identifiable {
 
     var id: String {
         switch self {
-        case .text(let id, _, _), .tool(let id, _, _, _), .input(let id, _, _, _), .error(let id, _),
+        case .text(let id, _, _), .tool(let id, _, _, _), .input(let id, _, _, _, _), .error(let id, _),
             .reasoning(let id, _), .post(let id, _, _):
             return id
         }

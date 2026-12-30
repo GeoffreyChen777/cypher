@@ -75,10 +75,13 @@ impl Rig {
         rig
     }
 
-    /// One display-link tick: the frame callbacks (spring / own-turn step),
-    /// then the draw that lays their result out.
+    /// One clock for every simulated display tick. Advancing only in selected
+    /// tests leaves other glides frozen at their first frame.
     fn frames(&mut self, n: usize) {
         for _ in 0..n {
+            self.visual
+                .executor()
+                .advance_clock(Duration::from_millis(16));
             self.visual.update(|w, cx| {
                 w.simulate_next_frame(cx);
             });
@@ -91,16 +94,7 @@ impl Rig {
         }
     }
 
-    /// Advance `n` real-time frames (wall-clock eased scroll animations).
-    fn realtime_frames(&mut self, n: usize) {
-        for _ in 0..n {
-            std::thread::sleep(Duration::from_millis(16));
-            self.frames(1);
-        }
-    }
-
-    /// Real-time frames until the own-send glide (wall-clock eased) lands the
-    /// prompt at its hold.
+    /// Virtual frames until the own-send glide lands the prompt at its hold.
     fn land_hold(&mut self) {
         for _ in 0..300 {
             let positioned = self.transcript.read_with(&self.visual, |t, _| {
@@ -110,7 +104,7 @@ impl Rig {
                 self.frames(2);
                 return;
             }
-            self.realtime_frames(1);
+            self.frames(1);
         }
         panic!("the own-send glide never landed");
     }
@@ -351,9 +345,19 @@ fn wedges(cx: &mut gpui::TestAppContext, seed: u64) -> Option<String> {
 #[gpui::test]
 fn interleaved_input_never_wedges_the_wheel(cx: &mut gpui::TestAppContext) {
     // Seeds that wedged the distance-baseline escape, plus a few fresh ones.
-    for seed in [
+    // Run the core regression seeds by default; run the full 10-seed sweep when
+    // `CYPHER_STRESS_TESTS=1` is set.
+    const DEFAULT_SEEDS: &[u64] = &[79191, 316761, 1053228];
+    const STRESS_SEEDS: &[u64] = &[
         79191, 316761, 340518, 736468, 855253, 1053228, 1148256, 1, 2, 3,
-    ] {
+    ];
+    let seeds =
+        if std::env::var_os("CYPHER_STRESS_TESTS").is_some_and(|v| !v.is_empty() && v != "0") {
+            STRESS_SEEDS
+        } else {
+            DEFAULT_SEEDS
+        };
+    for &seed in seeds {
         if let Some(report) = wedges(cx, seed) {
             panic!("{report}");
         }
@@ -444,10 +448,6 @@ fn held_arrow_keeps_stepping_mid_glide(cx: &mut gpui::TestAppContext) {
         if rig.prompt_at_top() == Some(first - 1) {
             return;
         }
-        std::thread::sleep(Duration::from_millis(16));
-        rig.visual
-            .executor()
-            .advance_clock(Duration::from_millis(16));
         rig.frames(1);
     }
     panic!("the glide never landed u{}", first - 1);
@@ -693,7 +693,7 @@ fn a_card_after_the_column_resized_under_a_held_prompt_leaves_it_visible(
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -718,11 +718,11 @@ fn a_card_under_a_released_reservation_at_the_bottom_leaves_content_visible(
             t.set_scroll_task(gpui::Task::ready(()));
             t.jump_to_bottom(cx);
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),
@@ -768,11 +768,11 @@ fn a_card_under_a_hold_armed_before_the_first_column_size_leaves_the_prompt_visi
             assert!(t.viewport_size.is_none(), "no column size yet");
             t.set_viewport_size(800.0, first_height, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         rig.transcript.update(&mut rig.visual, |t, cx| {
             t.set_bottom_clearance(clearance, cx)
         });
-        rig.realtime_frames(30);
+        rig.frames(30);
         let visible = rig.visible_above_clearance(clearance);
         assert!(
             visible.iter().any(|id| id.starts_with("sent")),

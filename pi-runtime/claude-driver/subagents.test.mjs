@@ -13,6 +13,7 @@ import { after, test } from "node:test";
 import { childMessagingTools } from "../tools/subagent-messages.ts";
 import {
   agentsText,
+  chatDelegationSection,
   discoverAgents,
   ORCHESTRATOR_MODE_ENTRY,
   ORCHESTRATOR_PROMPT_MARKER,
@@ -20,6 +21,7 @@ import {
   SUBAGENT_COMMANDS,
   SUBAGENT_DESCRIPTION_WITH_MESSAGING,
   SUBAGENT_USAGE_DISABLED_GUARD,
+  subagents as subagentToolFactory,
 } from "../tools/subagent.ts";
 import { Driver, transcriptDir } from "./driver.ts";
 import { claudeSubagents, DELEGATION_GIVEN_ENTRY, delegationNote } from "./subagents.ts";
@@ -194,6 +196,144 @@ const sidecarEntries = (path) =>
     .split("\n")
     .filter(Boolean)
     .map((line) => JSON.parse(line));
+
+const turn = () => new Promise((resolve) => setImmediate(resolve));
+
+test("subagent: two calls in flight at once (readOnlyHint), both results returned; the profile and model go to StartSubagent as given", async () => {
+  const engine = fakeEngine();
+  const dir = join(scratch, `agents-sync-${Math.random()}`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "reviewer.md"), "---\nname: reviewer\ndescription: Reviews\ntools: read, grep, bash\nmodel: openai/gpt-5.5\n---\nYou review.\n");
+  writeFileSync(join(dir, "actor.md"), "---\nname: actor\ndescription: Acts\n---\nYou act.\n");
+  const sdk = fakeSdk();
+  const out = [];
+  const driver = new Driver({
+    query: sdk.query,
+    sdk: sdk.sdk,
+    write: (frame) => {
+      out.push(JSON.parse(JSON.stringify(frame)));
+      bump();
+    },
+    versions: { sdk: "0.3.321", cli: "2.1.321" },
+    tools: async (_config, self) => [subagentToolFactory({ agentDirs: () => [dir], deliver: (text) => self.deliver(text), connect: engine.connect, env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), parentModel: () => "claude-bridge/claude-haiku-5-5" }).tool],
+    permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
+    pidFile: join(scratch, `pids-${Math.random()}.jsonl`),
+    exit: () => {},
+  });
+  drivers.push(driver);
+  const callTool = (name, args, id) => sdk.state.tools.get(name).handler(args, { _meta: { "claudecode/toolUseId": id }, signal: new AbortController().signal });
+  await driver.handle({ type: "start", config: { cwd: scratch } });
+  assert.deepEqual(sdk.state.tools.get("subagent").extras, { annotations: { readOnlyHint: true } });
+  const first = callTool("subagent", { agent: "reviewer", task: "review A" }, "toolu_a");
+  const second = callTool("subagent", { agent: "actor", task: "do B", thinking: "high" }, "toolu_b");
+  // Both started before either finished.
+  await until(() => engine.started.length === 2, "both child chats");
+  assert.equal(engine.started.length, 2);
+  const [a, b] = engine.started;
+  assert.equal(a.parentChatId, "parent-1");
+  assert.equal(a.mode, "sync");
+  assert.equal(a.toolCallId, "toolu_a");
+  assert.deepEqual(a.tools, ["read", "grep", "bash"]);
+  assert.equal(a.model, "openai/gpt-5.5");
+  assert.equal(a.systemPrompt, "You review.");
+  // A thinking-only call keeps the parent's model (as Pi), named as Pi names it.
+  assert.equal(b.model, "claude-bridge/claude-haiku-5-5");
+  assert.equal(b.thinking, "high");
+  assert.ok(!("harness" in a) && !("runtime" in a));
+  engine.emit("child-2", { type: "sessionStarted", model: "claude-haiku-5-5" }, { type: "done", status: "completed", result: "B done" });
+  engine.emit("child-1", { type: "sessionStarted" }, { type: "textDelta", text: "A " }, { type: "done", status: "completed", result: "A looks fine" });
+  const [ra, rb] = await Promise.all([first, second]);
+  assert.deepEqual(ra, { content: [{ type: "text", text: "A looks fine" }] });
+  assert.deepEqual(rb, { content: [{ type: "text", text: "B done" }] });
+  // Pi's texts for an unknown agent and a bare model id.
+  // They are failures, so the call is one (round 6 step 4: an unknown agent's chip showed a green check on agy).
+  const unknown = await callTool("subagent", { agent: "nobody", task: "x" }, "toolu_c");
+  assert.match(unknown.content[0].text, /^Unknown subagent "nobody"\. Available: (reviewer, actor|actor, reviewer)$/);
+  assert.equal(unknown.isError, true, "an unknown agent fails the call");
+  const bareModel = await callTool("subagent", { agent: "actor", task: "x", model: "gpt-5.5" }, "toolu_d");
+  assert.equal(bareModel.content[0].text, 'Model "gpt-5.5" must be given as provider/model.');
+  assert.equal(bareModel.isError, true, "a launch it refuses fails the call");
+  await driver.close();
+});
+
+test("subagent async: the call returns at once; the result reaches the parent chat later, not as the owner's words", async () => {
+  const engine = fakeEngine();
+  const dir = agentsDir();
+  const sdk = fakeSdk();
+  const driver = new Driver({
+    query: sdk.query,
+    sdk: sdk.sdk,
+    write: () => bump(),
+    versions: { sdk: "0.3.321", cli: "2.1.321" },
+    tools: async (_config, self) => [subagentToolFactory({ agentDirs: () => [dir], deliver: (text) => self.deliver(text), connect: engine.connect, env: { CYPHER_CHAT_ID: "parent-1" }, messageRoot: join(scratch, "root"), mint: () => "0123456789abcdef" }).tool],
+    permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
+    pidFile: join(scratch, `pids-${Math.random()}.jsonl`),
+    exit: () => {},
+  });
+  drivers.push(driver);
+  await driver.handle({ type: "start", config: { cwd: scratch } });
+  const reply = await sdk.state.tools.get("subagent").handler({ agent: "actor", task: "long job", async: true }, { _meta: { "claudecode/toolUseId": "toolu_bg" }, signal: new AbortController().signal });
+  assert.deepEqual(reply, {
+    content: [{ type: "text", text: "Started background subagent actor at address actor#01234567 (run 01234567). Send messages to that address to reach this exact process; the logical name actor resolves to the newest active run." }],
+  });
+  await until(() => engine.started.length === 1, "the child chat");
+  assert.equal(engine.started[0].mode, "async");
+  assert.equal(engine.started[0].toolCallId, "toolu_bg");
+  assert.equal(sdk.state.pushed.length, 0);
+  engine.emit("child-1", { type: "done", status: "completed", result: "all done" });
+  await until(() => sdk.state.pushed.length >= 1, "the background result");
+  // Barrier: a second delivery would come through the same promise chains.
+  await turn();
+  assert.equal(sdk.state.pushed.length, 1);
+  assert.equal(sdk.state.pushed[0].message.content, "[background subagent done] Subagent actor done (run 01234567)\n\n--- result ---\nall done");
+  assert.equal(sdk.state.pushed[0].priority, undefined);
+  assert.deepEqual(driver.conversation, []);
+  await driver.close();
+});
+
+test("the delegation section ends a Claude parent's prompt, as on Pi: the guard, the orchestrator prompt once the sidecar says /orchestrate on; a child's has none", async () => {
+  const bareDriver = (promptSection) => {
+    const sdk = fakeSdk();
+    const driver = new Driver({
+      query: sdk.query,
+      sdk: sdk.sdk,
+      write: () => bump(),
+      versions: { sdk: "0.3.321", cli: "2.1.321" },
+      tools: async () => [],
+      permissions: () => ({ async syncLevel() {}, enforcing: false, floorOnly: false, config: { judge: {} }, useHost() {}, reload() {}, setTurn() {}, async stopProxy() {} }),
+      pidFile: join(scratch, `pids-${Math.random()}.jsonl`),
+      exit: () => {},
+      promptSection,
+    });
+    drivers.push(driver);
+    return { driver, sdk };
+  };
+  const section = (configDir, env) => {
+    const { driver, sdk } = bareDriver((self) => chatDelegationSection(self.chatHost?.transcript() ?? [], self.config?.appendSystemPrompt ?? "", env));
+    return { driver, sdk, start: () => driver.handle({ type: "start", config: { cwd: scratch, configDir, appendSystemPrompt: "PROFILE" } }) };
+  };
+  const parent = section(join(scratch, `cc-${Math.random()}`), {});
+  await parent.start();
+  assert.ok(own(parent.sdk.state.options.systemPrompt.append).startsWith("PROFILE"));
+  assert.ok(parent.sdk.state.options.systemPrompt.append.endsWith(SUBAGENT_USAGE_DISABLED_GUARD));
+  await parent.driver.close();
+
+  // A resumed chat whose sidecar holds `/orchestrate on` (the entry Pi's command writes).
+  const configDir = join(scratch, `cc-${Math.random()}`);
+  const dir = transcriptDir(scratch, configDir);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "sess-o.cypher.jsonl"), `${JSON.stringify({ type: "orchestrator-mode", data: { enabled: true } })}\n`);
+  const orchestrating = bareDriver((self) => chatDelegationSection(self.chatHost?.transcript() ?? [], "", {}));
+  await orchestrating.driver.handle({ type: "start", config: { cwd: scratch, configDir, resume: "sess-o" } });
+  assert.match(own(orchestrating.sdk.state.options.systemPrompt.append), new RegExp(`^${ORCHESTRATOR_PROMPT_MARKER}`));
+  assert.ok(!orchestrating.sdk.state.options.systemPrompt.append.includes(SUBAGENT_USAGE_DISABLED_GUARD));
+  await orchestrating.driver.close();
+
+  const child = section(join(scratch, `cc-${Math.random()}`), { PI_SUBAGENT_ROLE: "child" });
+  await child.start();
+  assert.equal(own(child.sdk.state.options.systemPrompt.append), "PROFILE", "a child never delegates further");
+  await child.driver.close();
+});
 
 test("the host lists the commands the driver answers, with Pi's names and descriptions (the vector's nativeCommands)", () => {
   const vectors = JSON.parse(readFileSync(new URL("../../protocol/vectors/chat-controls-v1.json", import.meta.url), "utf8"));

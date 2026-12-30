@@ -30,20 +30,37 @@ impl Transcript {
         }
     }
 
+    #[cfg(test)]
+    pub fn viewport_size(&self) -> Option<(f32, f32)> {
+        self.viewport_size
+    }
+
+    #[cfg(test)]
+    pub fn viewport_width_updates(&self) -> usize {
+        self.viewport_width_updates
+    }
+
     /// Shell-driven: the tile's chat column size. A layout change or tile
     /// resize moves the viewport under a list anchored for the old size —
     /// the pinned tail could sit off screen (blank until the next commit),
     /// so re-anchor: a pinned list snaps back to its end, a held own-turn
     /// prompt re-sizes its runway.
     pub fn set_viewport_size(&mut self, width: f32, height: f32, cx: &mut Context<Self>) {
-        let changed = self
+        let width_changed = self
             .viewport_size
-            .is_none_or(|(w, h)| (w - width).abs() > 0.5 || (h - height).abs() > 0.5);
-        if !changed {
+            .is_none_or(|(w, _)| (w - width).abs() > 0.5);
+        let height_changed = self
+            .viewport_size
+            .is_none_or(|(_, h)| (h - height).abs() > 0.5);
+        if !width_changed && !height_changed {
             return;
         }
         let first = self.viewport_size.is_none();
         self.viewport_size = Some((width, height));
+        #[cfg(test)]
+        if !first && width_changed {
+            self.viewport_width_updates += 1;
+        }
         if first || self.rows.is_empty() {
             return;
         }
@@ -97,10 +114,12 @@ impl Transcript {
         if self.attachment_preview.is_some() {
             return;
         }
+        // Use the executor's clock for both frame timestamps and timers.
         let glide = motion::SCROLL_GLIDE.total();
+        let now = cx.background_executor().now();
         let in_flight = self
             .prompt_nav
-            .filter(|(_, started)| started.elapsed() < glide)
+            .filter(|(_, started)| now.saturating_duration_since(*started) < glide)
             .map(|(row, _)| row);
         let top = match in_flight {
             Some(row) => (row, 0.0),
@@ -130,7 +149,7 @@ impl Transcript {
         match crate::transcript::rail::prompt_step(&rows, top, forward) {
             Some(target) => {
                 self.scroll_to_row(target, cx);
-                self.prompt_nav = Some((target, Instant::now()));
+                self.prompt_nav = Some((target, cx.background_executor().now()));
             }
             None if forward => {
                 self.scroll_anim = None;
@@ -621,9 +640,9 @@ impl Transcript {
             match self.list.bounds_for_item(anchor_ix) {
                 Some(b) => {
                     let err = f32::from(b.top()) - (f32::from(viewport.top()) + inset);
-                    let now = Instant::now();
+                    let now = cx.background_executor().now();
                     let frames = match self.own_turn_last_tick {
-                        Some(last) => (now.duration_since(last).as_secs_f32() * 1000.0
+                        Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
                             / SPRING_FRAME_MS)
                             .min(SPRING_MAX_CATCHUP_FRAMES),
                         None => 1.0,
@@ -662,9 +681,10 @@ impl Transcript {
             inset,
             ..
         } = *frame;
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let frames = match self.own_turn_last_tick {
-            Some(last) => (now.duration_since(last).as_secs_f32() * 1000.0 / SPRING_FRAME_MS)
+            Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
+                / SPRING_FRAME_MS)
                 .min(SPRING_MAX_CATCHUP_FRAMES),
             None => 1.0,
         };
@@ -818,9 +838,10 @@ impl Transcript {
             self.spring_last_tick = None;
             return;
         }
-        let now = Instant::now();
+        let now = cx.background_executor().now();
         let frames = match self.spring_last_tick {
-            Some(last) => (now.duration_since(last).as_secs_f32() * 1000.0 / SPRING_FRAME_MS)
+            Some(last) => (now.saturating_duration_since(last).as_secs_f32() * 1000.0
+                / SPRING_FRAME_MS)
                 .min(SPRING_MAX_CATCHUP_FRAMES),
             None => 1.0,
         };
@@ -843,7 +864,8 @@ impl Transcript {
 
         if target - next <= 0.5 {
             let settled = *self.spring_settled_at.get_or_insert(now);
-            if now.duration_since(settled) >= Duration::from_millis(SPRING_SETTLE_GRACE_MS)
+            if now.saturating_duration_since(settled)
+                >= Duration::from_millis(SPRING_SETTLE_GRACE_MS)
                 && self.spring.is_idle()
             {
                 // Park: stop scheduling frames until the next wake.

@@ -198,6 +198,7 @@ fn transcript_context_serializes_safe_visible_content_only() {
                         asked_by: None,
                     }],
                     resolved: true,
+                    answers: None,
                 },
             ],
             created_at: 1,

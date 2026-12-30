@@ -141,7 +141,7 @@ impl CommandGroup {
             Self::Yours => "Your commands",
             Self::Other => "Other",
             Self::SettingsShortcuts => "Settings shortcuts",
-            Self::PiOnly => "Pi only",
+            Self::PiOnly => "Runtime only",
         }
     }
 
@@ -155,7 +155,7 @@ impl CommandGroup {
             Self::Other => "From other extensions and prompt templates.",
             Self::SettingsShortcuts => "Open or repeat what a Settings page already does.",
             Self::PiOnly => {
-                "Your Pi extensions, prompt templates and skills. Shown and run in Pi chats only."
+                "Extensions, prompt templates, and skills from this host's Agent Runtime."
             }
         }
     }

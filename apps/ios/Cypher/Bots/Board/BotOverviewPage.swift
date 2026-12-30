@@ -33,7 +33,6 @@ struct BotOverviewPage: View {
     @State private var selectedTab: WorkspaceBoardTab = .topics
     @State private var actions = BotActionRunner()
     @State private var askingShortcut: BotShortcut?
-    @State private var shortcutInput = ""
     @State private var confirmNewTopic = false
 
     /// Routines it lists before "All routines".
@@ -54,12 +53,13 @@ struct BotOverviewPage: View {
     }
 
     private func content(_ data: any WorkspaceData, _ bot: Bot) -> some View {
-        List {
+        let tree = data.chatTree
+        return List {
             header(data, bot)
             switch selectedTab {
             case .topics:
-                needsYou(data, bot)
-                activeTopics(data, bot)
+                needsYou(data, bot, tree: tree)
+                activeTopics(data, bot, tree: tree)
             case .base:
                 standingRoutinesSection(data, bot)
                 projects(data, bot)
@@ -90,23 +90,11 @@ struct BotOverviewPage: View {
         .toolbar {
             ToolbarItem(placement: .principal) { Text("") }
         }
-        .alert(
-            askingShortcut?.label ?? "Shortcut",
-            isPresented: Binding(get: { askingShortcut != nil }, set: { if !$0 { askingShortcut = nil } }),
-            presenting: askingShortcut
-        ) { shortcut in
-            TextField("Optional text", text: $shortcutInput)
-            Button("Cancel", role: .cancel) {}
-            Button("Send") {
-                let text = shortcut.request(with: shortcutInput)
-                if model.sendWorkspaceShortcutRequest(text, bot: bot) {
-                    dismiss()
-                }
+        .modifier(
+            ShortcutSendConfirmation(pending: $askingShortcut) { _, request in
+                if model.sendWorkspaceShortcutRequest(request, bot: bot) { dismiss() }
             }
-            .disabled(shortcut.request(with: shortcutInput).isEmpty)
-        } message: { shortcut in
-            Text(clip(shortcut.request, max: 160))
-        }
+        )
         .confirmationDialog(
             "Start a new topic?",
             isPresented: $confirmNewTopic,
@@ -195,8 +183,8 @@ struct BotOverviewPage: View {
     // MARK: Upper Zone (`话题线`) — Needs you
 
     @ViewBuilder
-    private func needsYou(_ data: any WorkspaceData, _ bot: Bot) -> some View {
-        let rows = data.boardNeedRows(bot)
+    private func needsYou(_ data: any WorkspaceData, _ bot: Bot, tree: ChatTree) -> some View {
+        let rows = data.boardNeedRows(bot, tree: tree)
         if !rows.isEmpty {
             Section {
                 ForEach(rows) { row in
@@ -242,9 +230,9 @@ struct BotOverviewPage: View {
 
     // MARK: Upper Zone (`话题线`) — Open Topics + shallow 2-level child spine
 
-    private func activeTopics(_ data: any WorkspaceData, _ bot: Bot) -> some View {
+    private func activeTopics(_ data: any WorkspaceData, _ bot: Bot, tree: ChatTree) -> some View {
         let focusedChatId = model.focusedTopicChatId(for: bot)
-        let topics = data.openTopics(of: bot, primaryChat: focusedChatId)
+        let topics = data.openTopics(of: bot, primaryChat: focusedChatId, tree: tree)
         let softCapHint: String? = model.topicSoftCapNoticeByBot[bot.id]
         let displayedTopics: [BotSegment] =
             topics.isEmpty
@@ -254,7 +242,6 @@ struct BotOverviewPage: View {
                     openedAt: bot.createdAt, title: data.botChat(bot)?.displayTitle ?? bot.name)
             ]
             : topics
-        let tree = data.chatTree
         let now = nowMs()
 
         return Section {
@@ -578,12 +565,7 @@ struct BotOverviewPage: View {
                 WrappingFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                     ForEach(shortcuts) { shortcut in
                         Button {
-                            if shortcut.wantsInput {
-                                shortcutInput = ""
-                                askingShortcut = shortcut
-                            } else if model.sendWorkspaceShortcutRequest(shortcut.request, bot: bot) {
-                                dismiss()
-                            }
+                            askingShortcut = shortcut
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: BotStyle.shortcutSymbol(shortcut.icon))
@@ -598,6 +580,7 @@ struct BotOverviewPage: View {
                             .background(Theme.groupedInset, in: Capsule())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityHint("Shows the request for confirmation before sending")
                         .accessibilityIdentifier("board-shortcut-\(shortcut.id)")
                     }
                 }

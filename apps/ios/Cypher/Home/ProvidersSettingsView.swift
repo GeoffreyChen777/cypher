@@ -9,6 +9,8 @@
 import SwiftUI
 
 struct ProvidersSettingsView: View {
+    var embedded = false
+
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
@@ -21,60 +23,17 @@ struct ProvidersSettingsView: View {
     @State private var error: String?
 
     var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    Picker("Device", selection: $deviceId) {
-                        ForEach(model.devices) { device in
-                            Text(model.deviceOnline(device.id) ? device.name : "\(device.name) (offline)")
-                                .tag(Optional(device.id))
-                        }
-                    }
-                    .accessibilityIdentifier("providers-device")
-                } footer: {
-                    Text("Providers are connected on the computer, in its Settings → Providers.")
-                }
-                let groups = PiProviderRow.groups(providers ?? [])
-                Section("Subscriptions") {
-                    if let claude = groups.claude {
-                        PiProviderRowView(row: claude)
-                    }
-                    ForEach(groups.signIns) { PiProviderRowView(row: $0) }
-                    if let status {
-                        NavigationLink {
-                            AntigravityDetailView(status: status, checking: checking, deviceId: deviceId) {
-                                await load(probe: true)
+        Group {
+            if embedded {
+                formBody
+            } else {
+                NavigationStack {
+                    formBody
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("Done") { dismiss() }
                             }
-                        } label: {
-                            AntigravityProviderRow(status: status)
                         }
-                        .accessibilityIdentifier("providers-antigravity")
-                    } else if loading {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Checking providers…").foregroundStyle(Theme.textMuted)
-                        }
-                    } else if let error {
-                        Text(error).font(Theme.sans(13)).foregroundStyle(Theme.danger)
-                        Button("Retry") { Task { await load(probe: false) } }
-                    }
-                }
-                if !groups.gateways.isEmpty {
-                    Section("API keys") {
-                        ForEach(groups.gateways) { PiProviderRowView(row: $0) }
-                    }
-                }
-                if let providersError {
-                    Section {
-                        Text(providersError).font(Theme.sans(13)).foregroundStyle(Theme.danger)
-                    }
-                }
-            }
-            .navigationTitle("Providers")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
                 }
             }
         }
@@ -84,6 +43,59 @@ struct ProvidersSettingsView: View {
                 deviceId = model.devices.first { model.deviceOnline($0.id) }?.id ?? model.devices.first?.id
             }
         }
+    }
+
+    private var formBody: some View {
+        Form {
+            Section {
+                Picker("Device", selection: $deviceId) {
+                    ForEach(model.devices) { device in
+                        Text(model.deviceOnline(device.id) ? device.name : "\(device.name) (offline)")
+                            .tag(Optional(device.id))
+                    }
+                }
+                .accessibilityIdentifier("providers-device")
+            } footer: {
+                Text("Providers are connected on the computer, in its Settings → Providers.")
+            }
+            let groups = PiProviderRow.groups(providers ?? [])
+            Section("Subscriptions") {
+                if let claude = groups.claude {
+                    PiProviderRowView(row: claude)
+                }
+                ForEach(groups.signIns) { PiProviderRowView(row: $0) }
+                if let status {
+                    NavigationLink {
+                        AntigravityDetailView(status: status, checking: checking, deviceId: deviceId) {
+                            await load(probe: true)
+                        }
+                    } label: {
+                        AntigravityProviderRow(status: status)
+                    }
+                    .accessibilityIdentifier("providers-antigravity")
+                } else if loading {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Checking providers…").foregroundStyle(Theme.textMuted)
+                    }
+                } else if let error {
+                    Text(error).font(Theme.sans(13)).foregroundStyle(Theme.danger)
+                    Button("Retry") { Task { await load(probe: false) } }
+                }
+            }
+            if !groups.gateways.isEmpty {
+                Section("API keys") {
+                    ForEach(groups.gateways) { PiProviderRowView(row: $0) }
+                }
+            }
+            if let providersError {
+                Section {
+                    Text(providersError).font(Theme.sans(13)).foregroundStyle(Theme.danger)
+                }
+            }
+        }
+        .navigationTitle("Providers")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private func load(probe: Bool) async {

@@ -1,9 +1,7 @@
 //! **Shortcuts**: buttons pinned at the foot of a workspace's sidebar, each
-//! a request the owner makes often. A click sends it to the workspace's
-//! agent in its chat, as if the owner had typed it; a request holding
-//! `{input}` asks for one line of text first, in a field under the chips
-//! (optional: Enter on an empty field, or a double-click on the chip, sends
-//! it with the blank left empty).
+//! a request the owner makes often. Clicking shows the request for confirmation.
+//! A request holding `{input}` asks for one line of text in the same dialog;
+//! leaving it empty drops the blank.
 //!
 //! Nobody makes shortcuts here: the owner asks the agent in the workspace
 //! chat ("make this a button") and it saves, changes or removes them with
@@ -41,10 +39,6 @@ const SENT_MS: u64 = 1600;
 const DELETE_ARM_MS: u64 = 4000;
 /// The most of a request a chip's tooltip shows.
 const TIP_CHARS: usize = 160;
-/// The input field's text metrics: the chips' size, not a settings field's.
-const INPUT_SIZE: f32 = 12.0;
-const INPUT_LINE: f32 = 18.0;
-
 /// A shortcut's icon: the one it names, else a chat bubble (it talks to
 /// the agent).
 pub(super) fn shortcut_glyph(shortcut: &BotShortcut) -> &'static str {
@@ -106,22 +100,28 @@ enum Sent {
     Failed(String),
 }
 
-/// The shortcut waiting on its input, and the field it is typed in.
-struct Asking {
-    id: String,
-    input: Entity<TextInput>,
-    _submit: Subscription,
+/// Keep the request as previewed, never a later revision synced under the same id.
+pub(super) struct ShortcutConfirmation {
+    pub(super) shortcut: BotShortcut,
+    pub(super) input: Option<Entity<TextInput>>,
+    _events: Option<Subscription>,
 }
 
-/// The shortcuts' own state: the latest click's outcome by shortcut id
-/// (with the click that set it, so a stale reset leaves a newer one
-/// alone), the field asking for an input, and the chip menu with its
-/// armed Delete.
+impl ShortcutConfirmation {
+    pub(super) fn can_send(&self, cx: &App) -> bool {
+        sends_without_input(&self.shortcut)
+            || self
+                .input
+                .as_ref()
+                .is_some_and(|field| !field.read(cx).text().trim().is_empty())
+    }
+}
+
+/// The latest send outcome by shortcut id, and the chip menu with its armed Delete.
 #[derive(Default)]
 pub(super) struct ShortcutsUi {
     sent: std::collections::HashMap<String, (u64, Sent)>,
     last_click: u64,
-    asking: Option<Asking>,
     /// The chip menu: (shortcut id, window position).
     menu: popover::Popup<(String, Point<Pixels>)>,
     delete_armed: Option<String>,
@@ -155,36 +155,21 @@ impl Shell {
     // ── the area ────────────────────────────────────────────────────────────
 
     /// The shortcuts pinned under the workspace's cards: a quiet head, then
-    /// the chips, the field a chip asks for its input in, and what a failed
-    /// click said. `None` with no workspace or no shortcuts: the area shows
-    /// only once the agent has made one.
+    /// the chips and any send errors. Hidden until a workspace has shortcuts.
     pub(in crate::shell) fn render_board_shortcuts(
         &mut self,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let (_, shortcuts) = self.board_shortcuts(cx)?;
-        if self
-            .board
-            .shortcuts
-            .asking
-            .as_ref()
-            .is_some_and(|asking| !shortcuts.iter().any(|s| s.id == asking.id))
-        {
-            self.board.shortcuts.asking = None;
-        }
         if shortcuts.is_empty() {
             return None;
         }
         let header = header_frame("bot-shortcuts-header", "Shortcuts", false, theme);
         let mut card = super::board::card(theme).child(header);
-        let asking = self.board.shortcuts.asking.as_ref().map(|a| a.id.clone());
         let chips: Vec<_> = shortcuts
             .iter()
-            .map(|shortcut| {
-                let selected = asking.as_deref() == Some(shortcut.id.as_str());
-                self.shortcut_chip(shortcut, selected, theme, cx)
-            })
+            .map(|shortcut| self.shortcut_chip(shortcut, theme, cx))
             .collect();
         let failures: Vec<_> = shortcuts
             .iter()
@@ -229,7 +214,6 @@ impl Shell {
                         .gap(px(4.0))
                         .children(chips),
                 )
-                .children(self.render_shortcut_input(theme, cx))
                 .children(failures),
         );
         Some(
@@ -248,13 +232,10 @@ impl Shell {
     }
 
     /// One chip: its icon (a check once its request went out, a warning
-    /// when it didn't) and label, a pill that lifts on hover; `selected`
-    /// while it asks for its input. A click sends it; a right-click opens
-    /// its menu.
+    /// when it didn't) and label. Click to confirm, right-click for its menu.
     fn shortcut_chip(
         &self,
         shortcut: &BotShortcut,
-        selected: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
@@ -290,14 +271,11 @@ impl Shell {
         }
         .into();
         let hover = crate::appearance::surface_style::sidebar_hover(theme);
-        let rest = if selected {
-            crate::appearance::surface_style::sidebar_selected(theme)
-        } else {
-            crate::kit::theme::ink(0.045)
-        };
+        let rest = crate::kit::theme::ink(0.045);
         let (menu_id, click_id) = (shortcut.id.clone(), shortcut.id.clone());
         div()
             .id(SharedString::from(key.clone()))
+            .debug_selector(|| key.clone())
             .flex_none()
             .max_w_full()
             .h(px(26.0))
@@ -314,7 +292,7 @@ impl Shell {
             .text_size(px(12.0))
             .text_color(motion::hover_blend(
                 &key,
-                theme.text.opacity(if selected { 1.0 } else { 0.85 }),
+                theme.text.opacity(0.85),
                 theme.text,
             ))
             .on_hover(motion::hover_listener(key))
@@ -322,11 +300,9 @@ impl Shell {
                 cx.new(|_| super::super::session::FindTooltip(tip.clone()))
                     .into()
             })
-            .on_click(
-                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    this.click_shortcut(&click_id, event.click_count(), window, cx)
-                }),
-            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.confirm_shortcut(&click_id, window, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -355,116 +331,65 @@ impl Shell {
             )
     }
 
-    /// The field a chip asks for its input in, sized like the chips above
-    /// it: Enter sends (empty too, leaving the blank out), Esc cancels.
-    fn render_shortcut_input(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let asking = self.board.shortcuts.asking.as_ref()?;
-        Some(
-            div()
-                .mx(px(ROW_MARGIN))
-                .mt(px(6.0))
-                .px(px(ROW_MARK_INSET))
-                .py(px(4.0))
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(crate::kit::theme::hairline(0.08))
-                .bg(crate::kit::theme::ink(0.03))
-                .text_size(px(INPUT_SIZE))
-                .text_color(theme.text)
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    let keys = &event.keystroke;
-                    if keys.key == "escape" && !keys.modifiers.modified() {
-                        this.board.shortcuts.asking = None;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }))
-                .child(asking.input.clone().into_any_element())
-                .into_any_element(),
-        )
-    }
-
     // ── sending ─────────────────────────────────────────────────────────────
 
-    /// A chip's click: ask for its input first when its request has a
-    /// blank, else send it. A double-click sends it at once, the blank left
-    /// empty (the first click's field closes); it never sends twice.
-    fn click_shortcut(
-        &mut self,
-        id: &str,
-        clicks: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn confirm_shortcut(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(shortcut) = self.shortcut_row(id, cx) else {
             return;
         };
-        if !shortcut.wants_input() {
-            if clicks <= 1 {
-                self.send_shortcut(&shortcut, "", cx);
-            }
-            return;
-        }
-        if clicks == 2 && sends_without_input(&shortcut) {
-            if self
-                .board
-                .shortcuts
-                .asking
-                .as_ref()
-                .is_some_and(|asking| asking.id == id)
-            {
-                self.board.shortcuts.asking = None;
-            }
-            return self.send_shortcut(&shortcut, "", cx);
-        }
-        if let Some(asking) = self.board.shortcuts.asking.as_ref()
-            && asking.id == id
-        {
-            window.focus(&asking.input.focus_handle(cx), cx);
-            return;
-        }
-        let input = cx.new(|cx| {
-            let mut input = TextInput::settings_field("Optional text, then Enter", false, cx);
-            input.set_metrics(INPUT_SIZE, INPUT_LINE);
-            input
+        let input = shortcut.wants_input().then(|| {
+            let placeholder = if sends_without_input(&shortcut) {
+                "Optional text"
+            } else {
+                "Text"
+            };
+            cx.new(|cx| TextInput::settings_field(placeholder, false, cx))
         });
-        let shortcut_id = shortcut.id.clone();
-        let submit = cx.subscribe(
-            &input,
-            move |this: &mut Self, input: Entity<TextInput>, event: &TextInputEvent, cx| {
-                if !matches!(event, TextInputEvent::Submitted) {
+        let events = input.as_ref().map(|field| {
+            cx.subscribe(field, |this, field, event: &TextInputEvent, cx| {
+                // A late Enter must never accept a different dialog.
+                if !matches!(&this.board.confirm, Some(parts::Confirm::SendShortcut(pending))
+                    if pending.input.as_ref() == Some(&field))
+                {
                     return;
                 }
-                let text = input.read(cx).text().trim().to_string();
-                let Some(shortcut) = this.shortcut_row(&shortcut_id, cx) else {
-                    this.board.shortcuts.asking = None;
-                    return cx.notify();
-                };
-                // A request that is nothing but its blank has nothing to
-                // send without text.
-                if text.is_empty() && !sends_without_input(&shortcut) {
-                    return;
+                match event {
+                    TextInputEvent::Submitted => this.run_confirm(cx),
+                    TextInputEvent::Edited => cx.notify(),
+                    _ => {}
                 }
-                this.board.shortcuts.asking = None;
-                this.send_shortcut(&shortcut, &text, cx);
-                cx.notify();
-            },
+            })
+        });
+        if let Some(field) = &input {
+            window.focus(&field.focus_handle(cx), cx);
+        } else {
+            // Enter must not send the composer's draft behind the dialog.
+            window.focus(&self.focus.root, cx);
+        }
+        self.ask_confirm(
+            parts::Confirm::SendShortcut(ShortcutConfirmation {
+                shortcut,
+                input,
+                _events: events,
+            }),
+            cx,
         );
-        window.focus(&input.focus_handle(cx), cx);
-        self.board.shortcuts.asking = Some(Asking {
-            id: shortcut.id,
-            input,
-            _submit: submit,
-        });
-        cx.notify();
     }
 
-    /// Send `shortcut`'s request, `input` in its blanks, to its workspace's
-    /// chat (brought to the front) beside whatever the owner is typing
-    /// there. Its chip shows a check for a moment, or why it didn't go.
-    fn send_shortcut(&mut self, shortcut: &BotShortcut, input: &str, cx: &mut Context<Self>) {
+    pub(super) fn send_shortcut(&mut self, pending: ShortcutConfirmation, cx: &mut Context<Self>) {
+        let shortcut = &pending.shortcut;
+        let input = pending
+            .input
+            .as_ref()
+            .map_or("", |field| field.read(cx).text());
         let request = shortcut.request_with(input);
-        let outcome = match self.send_to_board_chat(&shortcut.bot_id, &request, cx) {
+        let result = match self.shortcut_row(&shortcut.id, cx) {
+            Some(row) if row.bot_id == shortcut.bot_id && row.request == shortcut.request => {
+                self.send_to_board_chat(&shortcut.bot_id, &request, cx)
+            }
+            _ => Err("The shortcut changed or was deleted.".into()),
+        };
+        let outcome = match result {
             Ok(()) => Sent::Done,
             Err(why) => Sent::Failed(failure_line(&shortcut.label, &why)),
         };
@@ -501,6 +426,10 @@ impl Shell {
         text: &str,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        #[cfg(test)]
+        self.board
+            .calls
+            .push(("send".into(), serde_json::json!(text)));
         let bot = self
             .bot_row(bot_id, cx)
             .ok_or_else(|| "The workspace was deleted.".to_string())?;
@@ -624,15 +553,6 @@ impl Shell {
         if self.board.shortcuts.delete_armed.as_deref() == Some(id.as_str()) {
             self.close_shortcut_menu(cx);
             self.board.shortcuts.sent.remove(&id);
-            if self
-                .board
-                .shortcuts
-                .asking
-                .as_ref()
-                .is_some_and(|asking| asking.id == id)
-            {
-                self.board.shortcuts.asking = None;
-            }
             self.board_mutate(
                 serde_json::json!({ "op": "deleteBotShortcut", "shortcutId": id }),
                 cx,

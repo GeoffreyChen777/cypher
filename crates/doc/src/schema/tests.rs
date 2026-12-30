@@ -143,6 +143,7 @@ fn resolve_input_stamps_the_part_in_place() {
             request_id: "r1".into(),
             questions: vec![],
             resolved: false,
+            answers: None,
         }],
         created_at: 1,
         device_id: "dev-a".into(),
@@ -157,11 +158,61 @@ fn resolve_input_stamps_the_part_in_place() {
     })
     .unwrap();
     assert!(!doc.resolve_input("nope").unwrap());
-    assert!(doc.resolve_input("r1").unwrap());
+    let chosen = vec![cypher_proto::UserInputAnswer {
+        question_id: "q1".into(),
+        labels: vec!["staging".into()],
+    }];
+    assert!(doc.resolve_input_with_answers("r1", Some(&chosen)).unwrap());
     let entries = doc.read_entries().unwrap();
     assert!(matches!(
         &entries[0].parts[0],
-        MessagePart::Input { resolved: true, .. }
+        MessagePart::Input {
+            resolved: true,
+            answers: Some(saved),
+            ..
+        } if saved == &chosen
+    ));
+
+    // Also prove the streaming SegmentWriter path persists `answers` into Loro.
+    let mut writer = SegmentWriter::begin(&doc, "m-stream", "dev-a", 2).unwrap();
+    let mut folded = Vec::new();
+    let q = cypher_proto::UserInputQuestion {
+        id: "q-env".into(),
+        header: "Env".into(),
+        question: "Which env?".into(),
+        options: vec!["staging".into(), "prod".into()],
+        multi_select: false,
+        permission: None,
+        asked_by: None,
+    };
+    crate::fold_event_into_parts(
+        &mut folded,
+        &cypher_proto::AgentEvent::InputRequested {
+            request_id: "r-stream".into(),
+            questions: vec![q],
+        },
+    );
+    writer.sync(&folded).unwrap();
+    let stream_ans = vec![cypher_proto::UserInputAnswer {
+        question_id: "q-env".into(),
+        labels: vec!["staging".into()],
+    }];
+    crate::fold_event_into_parts(
+        &mut folded,
+        &cypher_proto::AgentEvent::InputResolved {
+            request_id: "r-stream".into(),
+            answers: Some(stream_ans.clone()),
+        },
+    );
+    writer.finish(&folded, MessageStatus::Complete).unwrap();
+    let entries = doc.read_entries().unwrap();
+    assert!(matches!(
+        &entries[1].parts[0],
+        MessagePart::Input {
+            resolved: true,
+            answers: Some(saved),
+            ..
+        } if saved == &stream_ans
     ));
 }
 
@@ -1591,6 +1642,7 @@ fn a_pushed_question_is_never_read_without_its_questions() {
                         asked_by: None,
                     }],
                     resolved: false,
+                    answers: None,
                 }],
                 created_at: 1,
                 device_id: "dev-a".into(),

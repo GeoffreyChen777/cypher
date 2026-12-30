@@ -175,6 +175,7 @@ fn stuck_entries() -> [SessionMessageEntry; 2] {
         request_id: REQUEST.into(),
         questions: vec![escalate_question()],
         resolved: false,
+        answers: None,
     });
     [user, asking]
 }

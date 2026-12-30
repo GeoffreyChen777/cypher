@@ -249,9 +249,9 @@ final class ToolCallCapTests: XCTestCase {
     }
 
     func testACappedGroupDrawsItsLastFiveCallsUnderOneRow() {
-        // 38pt a chip, 30pt the row, whatever the header takes.
+        // 30pt a chip, 26pt the row, whatever the header takes.
         let chip = height(group(2)) - height(group(1))
-        XCTAssertEqual(chip, 38, accuracy: 0.5)
+        XCTAssertEqual(chip, 30, accuracy: 0.5)
         let header = height(group(1)) - chip
         let five = height(group(5))
         XCTAssertEqual(five, header + 5 * chip, accuracy: 0.5)
@@ -259,10 +259,10 @@ final class ToolCallCapTests: XCTestCase {
         // Twelve calls take the room of five and the row, however long the
         // run was.
         let capped = height(group(12, hidden: 7, overflows: true))
-        XCTAssertEqual(capped, five + 30, accuracy: 0.5)
+        XCTAssertEqual(capped, five + 26, accuracy: 0.5)
         XCTAssertEqual(height(group(40, hidden: 35, overflows: true)), capped, accuracy: 0.5)
         // Revealed: every call, and the row stays to fold them back.
-        XCTAssertEqual(height(group(12, overflows: true)), header + 12 * chip + 30, accuracy: 0.5)
+        XCTAssertEqual(height(group(12, overflows: true)), header + 12 * chip + 26, accuracy: 0.5)
         // In a run the group draws its chips only; the run draws the row.
         XCTAssertEqual(height(group(3, hidden: 1, nested: true)), 2 * chip, accuracy: 0.5)
     }

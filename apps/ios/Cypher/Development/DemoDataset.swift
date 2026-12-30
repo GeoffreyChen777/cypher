@@ -11,7 +11,11 @@ import Observation
 final class DemoDataset {
     var devices: [DeviceRow]
     var spaces: [Space]
-    var chats: [Chat]
+    var chats: [Chat] {
+        didSet { cachedChatTree = nil }
+    }
+    @ObservationIgnored private var cachedChatTree: ChatTree?
+    @ObservationIgnored private var topicLeadVersionCounter: UInt64 = 1
     var sessions: [String: SessionRow]
     /// `-demo-sandbox <reason>`: Settings → Permissions shows the sandbox
     /// unavailable for that reason (DemoDataset+Providers.swift).
@@ -66,7 +70,19 @@ final class DemoDataset {
     @ObservationIgnored var progressTask: Task<Void, Never>?
     /// Workspaces (DemoDataset+Bots.swift, DemoDataset+BotFixtures.swift).
     var bots: [Bot] = []
-    var botRecords = BotRecords()
+    var botRecords = BotRecords() {
+        didSet { topicLeadVersionCounter &+= 1 }
+    }
+
+    var chatTree: ChatTree {
+        let currentChats = chats
+        if let cachedChatTree { return cachedChatTree }
+        let built = ChatTree(currentChats)
+        cachedChatTree = built
+        return built
+    }
+
+    var topicLeadVersion: UInt64? { topicLeadVersionCounter }
     /// Each memory store's files, pending writes and changes.
     var memoryViews: [MemoryScope: MemoryView] = [:]
     /// Open `watchMemory` streams, fed on every demo memory edit.

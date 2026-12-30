@@ -49,12 +49,15 @@ fn mcp_tool_label(name: &str) -> Option<String> {
     (!server.is_empty() && !tool.is_empty()).then(|| tool.to_owned())
 }
 
+fn is_js_ident(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
 /// The tools a script calls, in order of first use: `tools.read(…)` and
 /// `tools["read"](…)`, an MCP tool by its tool name. Read off the source, so
 /// a call the script only makes on some branch is listed too — this names
 /// what the script is about, the nested chips under it say what actually ran.
 pub(crate) fn script_tools(code: &str) -> Vec<String> {
-    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     let bytes = code.as_bytes();
     let mut names: Vec<String> = Vec::new();
     let mut from = 0;
@@ -63,12 +66,12 @@ pub(crate) fn script_tools(code: &str) -> Vec<String> {
         let end = start + "tools".len();
         from = end;
         // `ALL_TOOLS`, `myTools.x` and `x.tools.y` are not the global.
-        if start > 0 && (ident(bytes[start - 1]) || bytes[start - 1] == b'.') {
+        if start > 0 && (is_js_ident(bytes[start - 1]) || bytes[start - 1] == b'.') {
             continue;
         }
         let rest = &code[end..];
         let name = if let Some(after) = rest.strip_prefix('.') {
-            &after[..after.bytes().take_while(|b| ident(*b)).count()]
+            &after[..after.bytes().take_while(|b| is_js_ident(*b)).count()]
         } else if let Some(after) = rest.strip_prefix('[') {
             match after.chars().next() {
                 Some(quote @ ('"' | '\'' | '`')) => {
@@ -91,18 +94,279 @@ pub(crate) fn script_tools(code: &str) -> Vec<String> {
     names
 }
 
-/// A script chip's one-line detail: the tools it calls, else its first line
-/// of code (the `// @options:` header is configuration, not content).
+/// Decode a JS string literal (`"..."`, `'...'`, or `` `...` ``) starting at
+/// `start` (the opening quote). Returns `(decoded, next_pos, has_interpolation)`,
+/// where `has_interpolation` is true when a backtick template contains an
+/// unescaped `${`.
+fn parse_js_string(code: &str, start: usize) -> Option<(String, usize, bool)> {
+    let bytes = code.as_bytes();
+    let quote = *bytes.get(start)?;
+    if !matches!(quote, b'"' | b'\'' | b'`') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut out = String::new();
+    let mut has_interpolation = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return Some((out, i + 1, has_interpolation));
+        }
+        if b == b'\\' {
+            i += 1;
+            let escaped = code[i..].chars().next()?;
+            i += escaped.len_utf8();
+            match escaped {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '\'' => out.push('\''),
+                '`' => out.push('`'),
+                '$' => out.push('$'),
+                '\n' => {}
+                '\r' => {
+                    if bytes.get(i) == Some(&b'\n') {
+                        i += 1;
+                    }
+                }
+                other => out.push(other),
+            }
+            continue;
+        }
+        if quote == b'`' && b == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            has_interpolation = true;
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                match bytes[i] {
+                    b'{' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        i += 1;
+                    }
+                    b'"' | b'\'' | b'`' => {
+                        let (_, next, _) = parse_js_string(code, i)?;
+                        i = next;
+                    }
+                    _ => {
+                        let ch = code[i..].chars().next()?;
+                        i += ch.len_utf8();
+                    }
+                }
+            }
+            continue;
+        }
+        let ch = code[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn parse_colon_command_value(code: &str, mut i: usize) -> Option<String> {
+    let bytes = code.as_bytes();
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b':') {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let (decoded, _, has_interpolation) = parse_js_string(code, i)?;
+    if has_interpolation {
+        return None;
+    }
+    let first_line = decoded
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed = single_line(first_line);
+    (!collapsed.is_empty()).then_some(collapsed)
+}
+
+fn extract_command_prop(code: &str, mut i: usize) -> Option<String> {
+    let bytes = code.as_bytes();
+    let mut paren_depth = 1usize;
+    let mut brace_depth = 0usize;
+    let mut expect_key = false;
+    while i < bytes.len() && paren_depth > 0 {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        match b {
+            b'(' => {
+                paren_depth += 1;
+                expect_key = false;
+                i += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                expect_key = false;
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                expect_key = brace_depth == 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                expect_key = false;
+                i += 1;
+            }
+            b',' => {
+                if brace_depth == 1 {
+                    expect_key = true;
+                }
+                i += 1;
+            }
+            b'"' | b'\'' | b'`' => {
+                let was_expect_key = expect_key;
+                expect_key = false;
+                let (text, next, _) = parse_js_string(code, i)?;
+                i = next;
+                if brace_depth == 1
+                    && was_expect_key
+                    && b != b'`'
+                    && text == "command"
+                    && let Some(cmd) = parse_colon_command_value(code, i)
+                {
+                    return Some(cmd);
+                }
+            }
+            _ if is_js_ident(b) => {
+                let was_expect_key = expect_key;
+                expect_key = false;
+                let start = i;
+                while i < bytes.len() && is_js_ident(bytes[i]) {
+                    i += 1;
+                }
+                if brace_depth == 1
+                    && was_expect_key
+                    && &code[start..i] == "command"
+                    && let Some(cmd) = parse_colon_command_value(code, i)
+                {
+                    return Some(cmd);
+                }
+            }
+            _ => {
+                expect_key = false;
+                let ch = code[i..].chars().next()?;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+/// Extract the first literal `command:` property inside a `tools.bash(...)` or
+/// `tools["bash"](...)` call, collapsing its first non-empty line via
+/// [`single_line`]. Backtick template strings with `${` interpolation are skipped.
+fn extract_bash_command(code: &str) -> Option<String> {
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(at) = code[from..].find("tools") {
+        let start = from + at;
+        let end = start + "tools".len();
+        from = end;
+        if start > 0 && (is_js_ident(bytes[start - 1]) || bytes[start - 1] == b'.') {
+            continue;
+        }
+        let after_bash = if code[end..].starts_with(".bash") {
+            let pos = end + ".bash".len();
+            if bytes.get(pos).is_some_and(|b| is_js_ident(*b)) {
+                continue;
+            }
+            pos
+        } else if let Some(rest) = code[end..].strip_prefix('[') {
+            let quote = match rest.as_bytes().first().copied() {
+                Some(q @ (b'"' | b'\'' | b'`')) => q,
+                _ => continue,
+            };
+            let after_quote = &rest[1..];
+            let Some(after_name) = after_quote.strip_prefix("bash") else {
+                continue;
+            };
+            if after_name.as_bytes().first() != Some(&quote)
+                || after_name.as_bytes().get(1) != Some(&b']')
+            {
+                continue;
+            }
+            end + 1 + 1 + "bash".len() + 2
+        } else {
+            continue;
+        };
+
+        let mut i = after_bash;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'(') {
+            continue;
+        }
+        i += 1;
+
+        if let Some(cmd) = extract_command_prop(code, i) {
+            return Some(cmd);
+        }
+    }
+    None
+}
+
+/// A script chip's one-line detail:
+/// 1. a leading descriptive `//` comment (skipping blank lines and `// @options:`),
+/// 2. the literal `command:` of a single-`bash` script,
+/// 3. the tools the script calls (`"read, bash"`),
+/// 4. else the first non-options line of code.
 fn script_summary(code: &str) -> String {
+    let first_line = code
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("// @options:"));
+    if let Some(line) = first_line
+        && line.starts_with("//")
+    {
+        let comment = single_line(line.trim_start_matches('/'));
+        if !comment.is_empty() {
+            return comment;
+        }
+    }
     let tools = script_tools(code);
+    if tools.len() == 1
+        && tools[0] == "bash"
+        && let Some(command) = extract_bash_command(code)
+    {
+        return command;
+    }
     if !tools.is_empty() {
         return tools.join(", ");
     }
-    code.lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("// @options:"))
-        .unwrap_or_default()
-        .to_owned()
+    first_line.map(single_line).unwrap_or_default()
 }
 
 /// An agent bot's own tools (`crate::BOT_TOOLS`, `BOT_WORK_TOOLS`,
@@ -490,6 +754,31 @@ fn action_kind_label(value: &serde_json::Value) -> Option<String> {
 pub fn tool_chip_content(call: &crate::ToolCall) -> (&'static str, String) {
     let (label, detail) = tool_chip_content_raw(call);
     (label, single_line(&detail))
+}
+
+/// Whether a tool call's chip parameter is code, a shell command, a file path,
+/// a search pattern, a URL, or a `codemode` script — rendered in monospace so
+/// tool actions separate visually from prose thoughts.
+pub fn tool_param_is_code(call: &crate::ToolCall) -> bool {
+    use crate::ToolCall;
+    if bot_tool_kind(call).is_some() {
+        return false;
+    }
+    match call {
+        ToolCall::Exec { .. }
+        | ToolCall::ReadFile { .. }
+        | ToolCall::WriteFile { .. }
+        | ToolCall::EditFile { .. }
+        | ToolCall::ApplyPatch { .. }
+        | ToolCall::Search { .. }
+        | ToolCall::Glob { .. }
+        | ToolCall::WebFetch { .. } => true,
+        ToolCall::Unknown { name, .. } if name == CODEMODE_TOOL => true,
+        ToolCall::WebSearch { .. }
+        | ToolCall::Todo { .. }
+        | ToolCall::Mcp { .. }
+        | ToolCall::Unknown { .. } => false,
+    }
 }
 
 fn tool_chip_content_raw(call: &crate::ToolCall) -> (&'static str, String) {
@@ -1029,6 +1318,140 @@ mod tests {
         };
         assert_eq!(tool_chip_content(&call), ("Script", String::new()));
         assert_eq!(codemode_script(&call), None);
+    }
+
+    #[test]
+    fn script_chips_prefer_leading_comment_and_single_bash_command() {
+        // Leading descriptive `//` comment wins over tool names and bash commands.
+        let commented = script(
+            "\n  //   Inspect git   status and recent commits\nawait tools.bash({ command: 'git status' });",
+        );
+        assert_eq!(
+            tool_chip_content(&commented),
+            (
+                "Script",
+                "Inspect git status and recent commits".to_string()
+            )
+        );
+        // `// @options:` header is skipped before checking for a descriptive comment.
+        let with_options = script(
+            "// @options: {\"timeout_ms\": 5000}\n\n/// Check disk usage\nawait tools.read({ path: 'a' });",
+        );
+        assert_eq!(
+            tool_chip_content(&with_options),
+            ("Script", "Check disk usage".to_string())
+        );
+        // Empty leading `//` falls through to tool/command extraction.
+        let empty_comment = script("//   \nawait tools.read({ path: 'a' });");
+        assert_eq!(
+            tool_chip_content(&empty_comment),
+            ("Script", "read".to_string())
+        );
+        // Single-`bash` script extracts the literal `command:` string (single, double, backtick, bracket access).
+        assert_eq!(
+            tool_chip_content(&script(
+                "await tools.bash({ command: \"git status --short\" });"
+            )),
+            ("Script", "git status --short".to_string())
+        );
+        assert_eq!(
+            tool_chip_content(&script(
+                "await tools.bash({ timeout: 30, command: 'ls -la' });"
+            )),
+            ("Script", "ls -la".to_string())
+        );
+        assert_eq!(
+            tool_chip_content(&script(
+                "await tools[\"bash\"]({ \"command\": \"echo \\\"hi\\\"\\necho bye\" });"
+            )),
+            ("Script", "echo \"hi\"".to_string())
+        );
+        assert_eq!(
+            tool_chip_content(&script(
+                "await tools.bash({ command: `\n  rg -n 'foo' crates/\n  git diff\n` });"
+            )),
+            ("Script", "rg -n 'foo' crates/".to_string())
+        );
+        assert_eq!(
+            tool_chip_content(&script(
+                "await tools.bash({ command: `\\n  cargo fmt --check\\n  git status` });"
+            )),
+            ("Script", "cargo fmt --check".to_string())
+        );
+        // Nested objects / ternaries with `.command` do not shadow the top-level `command:` key.
+        assert_eq!(
+            tool_chip_content(&script(
+                "await tools.bash({ escalate: { label: 'command: fake' }, command: 'ssh web uptime' });"
+            )),
+            ("Script", "ssh web uptime".to_string())
+        );
+        // Backtick string containing `${` interpolation falls back to `"bash"`.
+        assert_eq!(
+            tool_chip_content(&script("await tools.bash({ command: `git log -n ${n}` });")),
+            ("Script", "bash".to_string())
+        );
+        // Non-literal command expression falls back to `"bash"`.
+        assert_eq!(
+            tool_chip_content(&script("await tools.bash({ command: cmdVar });")),
+            ("Script", "bash".to_string())
+        );
+        // Multi-tool scripts stay as the tool list.
+        let multi =
+            script("await tools.read({ path: 'a' });\nawait tools.bash({ command: 'ls' });");
+        assert_eq!(
+            tool_chip_content(&multi),
+            ("Script", "read, bash".to_string())
+        );
+    }
+
+    #[test]
+    fn tool_param_is_code_separates_code_targets_from_prose() {
+        assert!(tool_param_is_code(&ToolCall::Exec {
+            command: "ls".into()
+        }));
+        assert!(tool_param_is_code(&ToolCall::ReadFile {
+            path: "README.md".into()
+        }));
+        assert!(tool_param_is_code(&ToolCall::WriteFile {
+            path: "a.rs".into(),
+            content: None
+        }));
+        assert!(tool_param_is_code(&ToolCall::EditFile {
+            path: "a.rs".into(),
+            old_string: None,
+            new_string: None
+        }));
+        assert!(tool_param_is_code(&ToolCall::ApplyPatch { path: None }));
+        assert!(tool_param_is_code(&ToolCall::Search {
+            pattern: "foo".into(),
+            path: None
+        }));
+        assert!(tool_param_is_code(&ToolCall::Glob {
+            pattern: "**/*.rs".into()
+        }));
+        assert!(tool_param_is_code(&ToolCall::WebFetch {
+            url: "https://example.com".into(),
+            prompt: None
+        }));
+        assert!(tool_param_is_code(&script("return 1;")));
+
+        assert!(!tool_param_is_code(&ToolCall::WebSearch {
+            query: "rust gpui".into()
+        }));
+        assert!(!tool_param_is_code(&ToolCall::Todo { items: vec![] }));
+        assert!(!tool_param_is_code(&bot_call(
+            "delegate_work",
+            serde_json::json!({"title": "Fix bug"})
+        )));
+        assert!(!tool_param_is_code(&ToolCall::Unknown {
+            name: TOOL_SEARCH_TOOL.into(),
+            input: Some(serde_json::json!({"query": "discord"})),
+        }));
+        assert!(!tool_param_is_code(&ToolCall::Mcp {
+            server: "github".into(),
+            tool: "create_issue".into(),
+            input: None,
+        }));
     }
 
     #[test]

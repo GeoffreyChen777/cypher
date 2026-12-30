@@ -2812,7 +2812,7 @@ async fn keyboard_actions_blocked_when_self_or_blocked_app_is_frontmost_and_esc_
     );
     let mut saw_resolved = false;
     while let Ok(Ok(je)) = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await {
-        if let AgentEvent::InputResolved { request_id } = je.event
+        if let AgentEvent::InputResolved { request_id, .. } = je.event
             && request_id == stop_req_id
         {
             saw_resolved = true;

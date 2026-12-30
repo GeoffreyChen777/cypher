@@ -307,7 +307,7 @@ impl PairingSection {
                 .child(widgets::row_title(theme, "Add a device"))
                 .child(caption(
                     theme,
-                    "On the new device, open Settings → Devices and enter this code:",
+                    "On the new device, open Settings → Account & Devices and enter this code:",
                 ))
                 .child(copy_code::code_block(
                     theme,
@@ -393,7 +393,7 @@ impl PairingSection {
                     .child(title)
                     .child(caption(
                         theme,
-                        "Paired devices prove who they are to each other with their own keys. On a paired device, open Settings → Devices and click Add a device (on Linux, run cypher pair add). Then enter the code it shows:",
+                        "Paired devices prove who they are to each other with their own keys. On a paired device, open Settings → Account & Devices and click Add a device (on Linux, run cypher pair add). Then enter the code it shows:",
                     ))
                     .when_some(failed, |el, error| el.child(widgets::warning_strip(theme, error)))
                     .child(

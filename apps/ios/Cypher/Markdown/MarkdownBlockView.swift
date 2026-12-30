@@ -89,6 +89,271 @@ extension EnvironmentValues {
     @Entry var markdownTone = MarkdownTone.transcript
 }
 
+// MARK: - Coalesced chunks & attributed-string memoization
+
+/// One coalesced unit of a rendered markdown document: consecutive prose blocks
+/// (`TranscriptTextStyle.isProse`) merge into a single selectable text run
+/// (optionally bounded into chunks for lazy `List` / `LazyVStack` rendering),
+/// while code blocks, tables, quotes, rules, artifacts, and media stay standalone.
+enum MarkdownDocumentChunk: Equatable {
+    case prose([MDBlock])
+    case block(MDBlock)
+
+    /// Merges consecutive `TranscriptTextStyle.isProse` blocks into `.prose`
+    /// runs. When `maxProseBlocks` or `maxProseCharacters` is provided, splits
+    /// long contiguous prose runs at top-level block boundaries so `List` /
+    /// `LazyVStack` virtualize very long documents without creating giant
+    /// monolithic text views or dozens of per-paragraph `UITextView`s.
+    nonisolated static func coalesce(
+        _ blocks: [TopBlock],
+        maxProseBlocks: Int? = nil,
+        maxProseCharacters: Int? = nil
+    ) -> [MarkdownDocumentChunk] {
+        var result: [MarkdownDocumentChunk] = []
+        var run: [MDBlock] = []
+        var runChars = 0
+
+        func flushRun() {
+            guard !run.isEmpty else { return }
+            result.append(.prose(run))
+            run.removeAll(keepingCapacity: true)
+            runChars = 0
+        }
+
+        for top in blocks {
+            let block = top.block
+            if TranscriptTextStyle.isProse(block) {
+                let blockChars = estimatedCharacterCount(block)
+                let hitsBlockCap = maxProseBlocks.map { run.count >= $0 } ?? false
+                let hitsCharCap = maxProseCharacters.map { !run.isEmpty && runChars + blockChars > $0 } ?? false
+                if hitsBlockCap || hitsCharCap {
+                    flushRun()
+                }
+                run.append(block)
+                runChars += blockChars
+            } else {
+                flushRun()
+                result.append(.block(block))
+            }
+        }
+        flushRun()
+        return result
+    }
+
+    nonisolated static func estimatedCharacterCount(_ block: MDBlock) -> Int {
+        switch block {
+        case .paragraph(let runs), .heading(_, let runs):
+            return runs.reduce(0) { $0 + $1.text.count }
+        case .list(_, let items):
+            return items.reduce(0) { total, item in
+                total + 4 + item.children.reduce(0) { $0 + estimatedCharacterCount($1) }
+            }
+        default:
+            return 0
+        }
+    }
+}
+
+/// Shared bounded parse + coalesce cache for non-transcript markdown surfaces
+/// (`BotMarkdown`, `BotMarkdownListRows`, `MemoryMarkdown`) so panel toggles
+/// and re-renders never re-parse unchanged markdown on the main thread.
+@MainActor
+enum MarkdownDocumentCache {
+    private struct ChunkKey: Hashable {
+        let text: String
+        let maxProseBlocks: Int?
+        let maxProseCharacters: Int?
+    }
+
+    private static var blockEntries: [String: [TopBlock]] = [:]
+    private static var blockOrder: [String] = []
+    private static var chunkEntries: [ChunkKey: [MarkdownDocumentChunk]] = [:]
+    private static var chunkOrder: [ChunkKey] = []
+    private static let capacity = 64
+
+    /// Number of full `MarkdownParser.parse` invocations (exposed for tests).
+    private(set) static var parseCount = 0
+
+    static func blocks(_ text: String) -> [TopBlock] {
+        if let hit = blockEntries[text] { return hit }
+        parseCount += 1
+        let parsed = MarkdownParser.parse(text)
+        blockEntries[text] = parsed
+        blockOrder.append(text)
+        if blockOrder.count > capacity {
+            blockEntries[blockOrder.removeFirst()] = nil
+        }
+        return parsed
+    }
+
+    static func chunks(
+        _ text: String,
+        maxProseBlocks: Int? = nil,
+        maxProseCharacters: Int? = nil
+    ) -> [MarkdownDocumentChunk] {
+        let key = ChunkKey(
+            text: text,
+            maxProseBlocks: maxProseBlocks,
+            maxProseCharacters: maxProseCharacters)
+        if let hit = chunkEntries[key] { return hit }
+        let coalesced = MarkdownDocumentChunk.coalesce(
+            blocks(text),
+            maxProseBlocks: maxProseBlocks,
+            maxProseCharacters: maxProseCharacters)
+        chunkEntries[key] = coalesced
+        chunkOrder.append(key)
+        if chunkOrder.count > capacity {
+            chunkEntries[chunkOrder.removeFirst()] = nil
+        }
+        return coalesced
+    }
+}
+
+/// Caches one inline markdown paragraph/heading/cell `NSAttributedString`
+/// across parent re-renders (matching `ProseTextMemo` / `CodeTextMemo`) so
+/// `SelectableTranscriptText` hits pointer equality when content, tone,
+/// appearance, and Dynamic Type are unchanged.
+@MainActor
+final class MarkdownInlineTextMemo {
+    struct Key: Equatable {
+        let runs: [InlineRun]
+        let size: CGFloat
+        let weightRaw: CGFloat
+        let lineHeight: CGFloat
+        let muted: Bool
+        let isDark: Bool
+        let dynamicTypeSize: DynamicTypeSize
+    }
+
+    private var kept: (key: Key, attributed: NSAttributedString)?
+    /// Number of `TranscriptTextStyle.inline` builds performed (exposed for tests).
+    private(set) var builds = 0
+
+    func resolve(
+        runs: [InlineRun],
+        size: CGFloat,
+        weight: UIFont.Weight = .regular,
+        lineHeight: CGFloat,
+        tone: MarkdownTone,
+        colorScheme: ColorScheme,
+        dynamicTypeSize: DynamicTypeSize
+    ) -> NSAttributedString {
+        let key = Key(
+            runs: runs,
+            size: size,
+            weightRaw: weight.rawValue,
+            lineHeight: lineHeight,
+            muted: tone.muted,
+            isDark: colorScheme == .dark,
+            dynamicTypeSize: dynamicTypeSize)
+        if let kept, kept.key == key { return kept.attributed }
+        builds += 1
+        let built = tone.ink(TranscriptTextStyle.inline(runs, size: size, weight: weight, lineHeight: lineHeight))
+        let immutable = (built.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: built)
+        kept = (key, immutable)
+        return immutable
+    }
+}
+
+/// Caches one coalesced prose chunk's `NSAttributedString` across parent
+/// re-renders so right-panel markdown never rebuilds attributed text when
+/// blocks, tone, appearance, and Dynamic Type are unchanged.
+@MainActor
+final class MarkdownProseMemo {
+    struct Key: Equatable {
+        let blocks: [MDBlock]
+        let tone: MarkdownTone
+        let blockGap: CGFloat?
+        let isDark: Bool
+        let dynamicTypeSize: DynamicTypeSize
+    }
+
+    private var kept: (key: Key, attributed: NSAttributedString)?
+    /// Number of `TranscriptTextStyle.prose` builds performed (exposed for tests).
+    private(set) var builds = 0
+
+    func resolve(
+        blocks: [MDBlock],
+        tone: MarkdownTone,
+        blockGap: CGFloat?,
+        colorScheme: ColorScheme,
+        dynamicTypeSize: DynamicTypeSize
+    ) -> NSAttributedString {
+        let key = Key(
+            blocks: blocks,
+            tone: tone,
+            blockGap: blockGap,
+            isDark: colorScheme == .dark,
+            dynamicTypeSize: dynamicTypeSize)
+        if let kept, kept.key == key { return kept.attributed }
+        builds += 1
+        let built = TranscriptTextStyle.prose(blocks, tone: tone, blockGap: blockGap)
+        let immutable = (built.copy() as? NSAttributedString) ?? NSAttributedString(attributedString: built)
+        kept = (key, immutable)
+        return immutable
+    }
+}
+
+/// Memoized inline markdown text view backed by `MarkdownInlineTextMemo`.
+private struct MemoizedInlineMarkdownText: View {
+    let runs: [InlineRun]
+    let size: CGFloat
+    var weight: UIFont.Weight = .regular
+    let lineHeight: CGFloat
+    var wraps = true
+    var hugsContent = false
+
+    @Environment(\.markdownTone) private var tone
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var memo = MarkdownInlineTextMemo()
+
+    var body: some View {
+        SelectableTranscriptText(
+            attributed: memo.resolve(
+                runs: runs,
+                size: size,
+                weight: weight,
+                lineHeight: lineHeight,
+                tone: tone,
+                colorScheme: colorScheme,
+                dynamicTypeSize: dynamicTypeSize),
+            wraps: wraps,
+            hugsContent: hugsContent
+        )
+    }
+}
+
+/// Renders one `MarkdownDocumentChunk` — either a coalesced prose run in a
+/// single memoized `SelectableTranscriptText` or a standalone non-prose block.
+struct MarkdownChunkView: View {
+    let chunk: MarkdownDocumentChunk
+    var cacheKey: String = ""
+    var blockGap: CGFloat? = nil
+
+    @Environment(\.markdownTone) private var tone
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @State private var proseMemo = MarkdownProseMemo()
+
+    var body: some View {
+        switch chunk {
+        case .prose(let blocks):
+            SelectableTranscriptText(
+                attributed: proseMemo.resolve(
+                    blocks: blocks,
+                    tone: tone,
+                    blockGap: blockGap,
+                    colorScheme: colorScheme,
+                    dynamicTypeSize: dynamicTypeSize)
+            )
+            .frame(maxWidth: .infinity, alignment: .leading)
+        case .block(let block):
+            MarkdownBlockView(block: block, cacheKey: cacheKey)
+        }
+    }
+}
+
 // MARK: - Block view
 
 struct MarkdownBlockView: View {
@@ -104,18 +369,20 @@ struct MarkdownBlockView: View {
     var body: some View {
         switch block {
         case .paragraph(let runs):
-            SelectableTranscriptText(
-                attributed: tone.ink(
-                    TranscriptTextStyle.inline(runs, size: tone.textSize, lineHeight: tone.lineHeight))
+            MemoizedInlineMarkdownText(
+                runs: runs,
+                size: tone.textSize,
+                lineHeight: tone.lineHeight
             )
             .frame(maxWidth: .infinity, alignment: .leading)
 
         case .heading(let level, let runs):
             let m = tone.heading(level)
-            SelectableTranscriptText(
-                attributed: tone.ink(
-                    TranscriptTextStyle.inline(
-                        runs, size: m.size, weight: .semibold, lineHeight: m.line))
+            MemoizedInlineMarkdownText(
+                runs: runs,
+                size: m.size,
+                weight: .semibold,
+                lineHeight: m.line
             )
             .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -436,11 +703,13 @@ struct TableBlockView: View {
             column < align.count
             ? (align[column] == .center ? .center : align[column] == .right ? .trailing : .leading)
             : .leading
-        return SelectableTranscriptText(
-            attributed: tone.ink(
-                TranscriptTextStyle.inline(
-                    runs, size: tone.textSize, weight: weight == .bold ? .bold : .regular,
-                    lineHeight: tone.lineHeight)), wraps: false, hugsContent: true
+        return MemoizedInlineMarkdownText(
+            runs: runs,
+            size: tone.textSize,
+            weight: weight == .bold ? .bold : .regular,
+            lineHeight: tone.lineHeight,
+            wraps: false,
+            hugsContent: true
         )
         .padding(12)
         .frame(minWidth: 48, maxWidth: .infinity, alignment: alignment)

@@ -16,8 +16,8 @@
 
 use chrono::{DateTime, Utc};
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Entity, MouseButton, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyElement, App, ClipboardItem, Context, Entity, EventEmitter, MouseButton, SharedString,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -279,6 +279,134 @@ pub fn is_busy_error(message: &str) -> bool {
     message.contains("busy")
 }
 
+/// Account sync action mirrored from Shell's sync lifecycle onto the Account &
+/// Sync card at the top of Settings → Account & Devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountSyncAction {
+    EnableSync,
+    SyncInProgress,
+    FinishSyncSetup,
+    SignOut,
+}
+
+/// Actions emitted by the Account & Sync card to Shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DevicesEvent {
+    EnableSync,
+    ReopenSyncNotice,
+    SignOut,
+}
+
+/// Pure presentation model for the Account & Sync card (unit-tested).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountCardView {
+    pub title: String,
+    pub subtitle: String,
+    pub badge: &'static str,
+    pub badge_active: bool,
+    pub button_label: Option<&'static str>,
+    pub button_enabled: bool,
+    pub button_event: Option<DevicesEvent>,
+    pub button_danger: bool,
+}
+
+pub fn account_card_view(
+    scope: Option<WorkspaceScope>,
+    user_name: Option<&str>,
+    user_email: Option<&str>,
+    action: Option<AccountSyncAction>,
+) -> AccountCardView {
+    match scope {
+        Some(WorkspaceScope::Synced) => {
+            let title = user_name
+                .filter(|s| !s.trim().is_empty())
+                .or(user_email.filter(|s| !s.trim().is_empty()))
+                .unwrap_or("Signed in")
+                .to_string();
+            let subtitle = match (
+                user_name.filter(|s| !s.trim().is_empty()),
+                user_email.filter(|s| !s.trim().is_empty()),
+            ) {
+                (Some(_), Some(email)) => email.to_string(),
+                _ => "Chats, projects, and devices sync across your signed-in machines.".into(),
+            };
+            let (button_label, button_enabled, button_event, button_danger) = match action {
+                Some(AccountSyncAction::FinishSyncSetup) => (
+                    Some("Finish sync setup"),
+                    true,
+                    Some(DevicesEvent::ReopenSyncNotice),
+                    false,
+                ),
+                Some(AccountSyncAction::SyncInProgress) => {
+                    (Some("Sync setup in progress"), false, None, false)
+                }
+                Some(AccountSyncAction::SignOut) | None => {
+                    (Some("Sign out"), true, Some(DevicesEvent::SignOut), true)
+                }
+                Some(AccountSyncAction::EnableSync) => (
+                    Some("Enable sync"),
+                    true,
+                    Some(DevicesEvent::EnableSync),
+                    false,
+                ),
+            };
+            AccountCardView {
+                title,
+                subtitle,
+                badge: "Synced",
+                badge_active: true,
+                button_label,
+                button_enabled,
+                button_event,
+                button_danger,
+            }
+        }
+        Some(WorkspaceScope::Local) => {
+            let (button_label, button_enabled, button_event) = match action {
+                Some(AccountSyncAction::SyncInProgress) => {
+                    (Some("Sync setup in progress"), false, None)
+                }
+                Some(AccountSyncAction::FinishSyncSetup) => (
+                    Some("Finish sync setup"),
+                    true,
+                    Some(DevicesEvent::ReopenSyncNotice),
+                ),
+                _ => (Some("Enable sync"), true, Some(DevicesEvent::EnableSync)),
+            };
+            AccountCardView {
+                title: "Local only".into(),
+                subtitle: "Chats and projects stay stored on this device. Enable sync to access them across your Mac, Linux, and iOS devices.".into(),
+                badge: "Local only",
+                badge_active: false,
+                button_label,
+                button_enabled,
+                button_event,
+                button_danger: false,
+            }
+        }
+        Some(WorkspaceScope::Development) => AccountCardView {
+            title: "Development".into(),
+            subtitle: "Local development runtime".into(),
+            badge: "Development",
+            badge_active: false,
+            button_label: None,
+            button_enabled: false,
+            button_event: None,
+            button_danger: false,
+        },
+        None => AccountCardView {
+            title: "Account".into(),
+            subtitle: "Connecting to runtime…".into(),
+            badge: "Offline",
+            badge_active: false,
+            button_label: None,
+            button_enabled: false,
+            button_event: None,
+            button_danger: false,
+        },
+    }
+}
+
 struct RenameDialog {
     device_id: String,
     input: Entity<TextInput>,
@@ -304,9 +432,13 @@ pub struct DevicesPage {
     menu: popover::Popup<RowMenu>,
     /// Pairing: this device's place in the account's trust group.
     pairing: Entity<crate::settings::device_pairing::PairingSection>,
+    /// Current scope-aware sync action pushed from Shell.
+    sync_action: Option<AccountSyncAction>,
     _observe_pairing: Subscription,
     _observe: Subscription,
 }
+
+impl EventEmitter<DevicesEvent> for DevicesPage {}
 
 impl DevicesPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
@@ -321,6 +453,7 @@ impl DevicesPage {
         Self {
             state,
             pairing,
+            sync_action: None,
             _observe_pairing: observe_pairing,
             rename: None,
             delete_confirm: None,
@@ -334,6 +467,10 @@ impl DevicesPage {
             menu: popover::Popup::default(),
             _observe: observe,
         }
+    }
+
+    pub fn set_sync_action(&mut self, action: Option<AccountSyncAction>) {
+        self.sync_action = action;
     }
 
     fn open_rename(&mut self, device_id: String, current: String, cx: &mut Context<Self>) {
@@ -757,14 +894,17 @@ impl Render for DevicesPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         let now = Utc::now();
-        let (devices, local_id, workspace_scope) = {
+        let (devices, local_id, workspace_scope, auth_user) = {
             let state = self.state.read(cx);
             (
                 state.devices.clone(),
                 state.local_device_id.clone(),
                 state.workspace_scope,
+                state.auth_user().cloned(),
             )
         };
+        let account_card =
+            self.render_account_card(workspace_scope, auth_user.as_ref(), &theme, cx);
         let copied = self.copied.clone();
         let viewport = window.viewport_size();
         let dialog = self.render_rename_dialog(viewport, cx);
@@ -835,15 +975,28 @@ impl Render for DevicesPage {
             .overflow_y_scroll()
             .child(
                 widgets::page_column()
-                    .child(widgets::page_header(
-                        &theme,
-                        "Devices",
-                        (count > 0).then_some(count),
-                    ))
+                    .child(widgets::page_header(&theme, "Account & Devices", None))
                     .child(widgets::page_subtitle(
                         &theme,
                         devices_subtitle(workspace_scope),
                     ))
+                    .child(account_card)
+                    .child(
+                        div()
+                            .mt(px(28.0))
+                            .flex()
+                            .items_baseline()
+                            .gap(px(8.0))
+                            .child(widgets::field_label(&theme, "Devices"))
+                            .when(count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted.opacity(0.7))
+                                        .child(SharedString::from(format!("{count}"))),
+                                )
+                            }),
+                    )
                     // Fleet updates: check every online device, update the
                     // ones with a newer release. Each device applies its own
                     // release and restarts itself; iOS updates through
@@ -877,6 +1030,104 @@ impl Render for DevicesPage {
 }
 
 impl DevicesPage {
+    fn render_account_card(
+        &self,
+        scope: Option<WorkspaceScope>,
+        user: Option<&cypher_proto::UserProfile>,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let view = account_card_view(
+            scope,
+            user.and_then(|u| u.name.as_deref()),
+            user.map(|u| u.email.as_str()),
+            self.sync_action,
+        );
+        let tile_icon = match scope {
+            Some(WorkspaceScope::Synced) => crate::kit::icons::CLOUD,
+            Some(WorkspaceScope::Local) => crate::kit::icons::LAPTOP,
+            Some(WorkspaceScope::Development) => crate::kit::icons::CODE,
+            None => crate::kit::icons::GLOBAL,
+        };
+        let badge = if view.badge_active {
+            widgets::badge_active(theme, view.badge)
+        } else {
+            widgets::badge(theme, view.badge)
+        };
+        let action_btn = view.button_label.map(|label| {
+            let event = view.button_event;
+            let enabled = view.button_enabled && event.is_some();
+            let danger = view.button_danger;
+            widgets::ghost_action(theme)
+                .id("account-sync-action")
+                .debug_selector(|| "account-sync-action".into())
+                .border_1()
+                .border_color(if danger {
+                    theme.danger.opacity(0.35)
+                } else {
+                    theme.border
+                })
+                .text_color(if danger {
+                    theme.danger_muted
+                } else {
+                    theme.text
+                })
+                .when(!enabled, |el| el.opacity(0.5))
+                .when(enabled, |el| {
+                    let hover_theme = theme.clone();
+                    el.hover(move |s| {
+                        if danger {
+                            s.bg(hover_theme.danger.opacity(0.10))
+                                .text_color(hover_theme.danger_muted)
+                        } else {
+                            widgets::ghost_hover(&hover_theme, s)
+                        }
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if let Some(event) = event {
+                            cx.emit(event);
+                        }
+                    }))
+                })
+                .child(SharedString::from(label))
+        });
+
+        widgets::section_card(theme).mt(px(20.0)).child(
+            div()
+                .px(px(20.0))
+                .py(px(16.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(14.0))
+                .child(widgets::row_tile(theme, tile_icon))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(widgets::row_title(theme, view.title))
+                                .child(badge),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .line_height(px(17.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(view.subtitle)),
+                        ),
+                )
+                .children(action_btn),
+        )
+    }
+
     /// One device row: identity tile, name over the meta line, the update and
     /// access pills, Update, and the actions menu.
     fn device_row(
@@ -1873,5 +2124,63 @@ mod tests {
             "mac"
         ));
         assert!(!unpair_on_remove(None, "mac"));
+    }
+
+    #[test]
+    fn account_card_reflects_scope_user_and_sync_action() {
+        let synced = account_card_view(
+            Some(WorkspaceScope::Synced),
+            Some("Ada Lovelace"),
+            Some("ada@example.com"),
+            Some(AccountSyncAction::SignOut),
+        );
+        assert_eq!(synced.title, "Ada Lovelace");
+        assert_eq!(synced.subtitle, "ada@example.com");
+        assert_eq!(synced.badge, "Synced");
+        assert!(synced.badge_active);
+        assert_eq!(synced.button_label, Some("Sign out"));
+        assert_eq!(synced.button_event, Some(DevicesEvent::SignOut));
+        assert!(synced.button_enabled);
+
+        let local_idle = account_card_view(
+            Some(WorkspaceScope::Local),
+            None,
+            None,
+            Some(AccountSyncAction::EnableSync),
+        );
+        assert_eq!(local_idle.title, "Local only");
+        assert_eq!(local_idle.badge, "Local only");
+        assert!(!local_idle.badge_active);
+        assert_eq!(local_idle.button_label, Some("Enable sync"));
+        assert_eq!(local_idle.button_event, Some(DevicesEvent::EnableSync));
+        assert!(local_idle.button_enabled);
+
+        let local_enabling = account_card_view(
+            Some(WorkspaceScope::Local),
+            None,
+            None,
+            Some(AccountSyncAction::SyncInProgress),
+        );
+        assert_eq!(local_enabling.button_label, Some("Sync setup in progress"));
+        assert!(!local_enabling.button_enabled);
+        assert_eq!(local_enabling.button_event, None);
+
+        let local_finish = account_card_view(
+            Some(WorkspaceScope::Local),
+            None,
+            None,
+            Some(AccountSyncAction::FinishSyncSetup),
+        );
+        assert_eq!(local_finish.button_label, Some("Finish sync setup"));
+        assert!(local_finish.button_enabled);
+        assert_eq!(
+            local_finish.button_event,
+            Some(DevicesEvent::ReopenSyncNotice)
+        );
+
+        let dev = account_card_view(Some(WorkspaceScope::Development), None, None, None);
+        assert_eq!(dev.title, "Development");
+        assert_eq!(dev.subtitle, "Local development runtime");
+        assert_eq!(dev.button_label, None);
     }
 }

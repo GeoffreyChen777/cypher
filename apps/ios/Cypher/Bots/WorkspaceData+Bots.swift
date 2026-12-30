@@ -68,13 +68,13 @@ extension WorkspaceData {
 
     /// Aggregated Needs you entries paired with their originating topic context
     /// (`parallel_topics.rs aggregated_needs_you`).
-    func aggregatedNeedsYou(of bot: Bot) -> [AggregatedNeedsYouItem] {
-        let tree = chatTree
+    func aggregatedNeedsYou(of bot: Bot, tree: ChatTree? = nil) -> [AggregatedNeedsYouItem] {
+        let resolvedTree = tree ?? chatTree
         let now = nowMs()
         return Cypher.aggregatedNeedsYou(
             records: botRecords, botId: bot.id, primaryChat: bot.chatId
         ) {
-            planQuestion($0, tree: tree, now: now) != nil
+            planQuestion($0, tree: resolvedTree, now: now) != nil
         }
     }
 
@@ -113,15 +113,15 @@ extension WorkspaceData {
 
     /// Open topics for `bot` sorted by activity and capped at `openTopicsSoftCap`,
     /// preserving `primaryChat ?? bot.chatId`.
-    func openTopics(of bot: Bot, primaryChat: String? = nil) -> [BotSegment] {
-        let tree = chatTree
+    func openTopics(of bot: Bot, primaryChat: String? = nil, tree: ChatTree? = nil) -> [BotSegment] {
+        let resolvedTree = tree ?? chatTree
         let now = nowMs()
         return Cypher.openTopics(
             segments: botRecords.segments,
             botId: bot.id,
             primaryChat: primaryChat ?? bot.chatId
         ) { chatId in
-            topicActivity(for: chatId, tree: tree, now: now)
+            topicActivity(for: chatId, tree: resolvedTree, now: now)
         }
     }
 

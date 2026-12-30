@@ -76,7 +76,7 @@ final class PermissionRowsTests: XCTestCase {
     func testAPermissionPromptWithoutACallIsAPermissionRowNotAQuestion() {
         func chip(_ part: MessagePart) -> Bool? {
             buildRows([.fixture("m1", parts: [part, .text(id: "x", text: "ok")])]).compactMap { row -> Bool? in
-                if case .inputChip(_, _, let permission) = row.kind { return permission }
+                if case .inputChip(_, _, let permission, _) = row.kind { return permission }
                 return nil
             }.first
         }

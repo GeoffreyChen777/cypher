@@ -44,11 +44,21 @@ final class WorkspaceStore: WorkspaceData {
     /// Chats being deleted: hidden at once while the host is told first
     /// (see `deleteChat`), so the list never waits on the network.
     @ObservationIgnored private var deleting: Set<String> = []
+    /// Snapshot of `deleting` used by the last `chats` projection.
+    @ObservationIgnored private var projectedDeleting: Set<String> = []
+    /// Cached `ChatTree` rebuilt only when `chats` actually changes.
+    @ObservationIgnored private var cachedChatTree: ChatTree?
+    /// Monotonic version bumped whenever `botRecords.segments` or
+    /// `botRecords.decisions` changes (or `doc`/`keys` reset).
+    @ObservationIgnored private var topicLeadVersionCounter: UInt64 = 1
     /// The replica. Internal so WorkspaceStore+Bots.swift can write record
     /// rows; every write is followed by `afterLocalWrite()`.
     @ObservationIgnored private(set) var doc: RegistryDoc {
         didSet {
             projectedGenerations = [:]
+            projectedDeleting = []
+            cachedChatTree = nil
+            topicLeadVersionCounter &+= 1
             if doc.sealer == nil { doc.sealer = config.e2e?.cache }
         }
     }
@@ -92,9 +102,21 @@ final class WorkspaceStore: WorkspaceData {
     /// now, so every kind decodes again.
     func keysChanged() {
         projectedGenerations = [:]
-        project()
+        cachedChatTree = nil
+        topicLeadVersionCounter &+= 1
+        project(forceOnProject: true)
         resealIfDue()
     }
+
+    var chatTree: ChatTree {
+        let currentChats = chats
+        if let cachedChatTree { return cachedChatTree }
+        let built = ChatTree(currentChats)
+        cachedChatTree = built
+        return built
+    }
+
+    var topicLeadVersion: UInt64? { topicLeadVersionCounter }
 
     /// §6.2: a title a shipped client renamed in plaintext is sealed again.
     /// And what this phone wrote to an encrypted row before it had the key
@@ -311,133 +333,237 @@ final class WorkspaceStore: WorkspaceData {
 
     // MARK: Projection (rows → typed entities)
 
-    private func project() {
-        devices = doc.overlayRows(kind: "devices").map { row in
-            let f = row.fields
-            let id = f["id"]?.stringValue ?? row.id
-            return DeviceRow(
-                id: id,
-                name: f["name"]?.stringValue ?? id,
-                platform: f["platform"]?.stringValue ?? "",
-                lastSeenAt: f["lastSeenAt"]?.int64Value,
-                createdAt: f["createdAt"]?.int64Value)
-        }.sorted { $0.name < $1.name }
-
-        spaces = doc.overlayRows(kind: "spaces").compactMap { row in
-            let f = row.fields
-            guard let deviceId = f["deviceId"]?.stringValue,
-                let path = f["path"]?.stringValue
-            else { return nil }
-            return Space(
-                id: f["id"]?.stringValue ?? row.id, deviceId: deviceId, path: path,
-                name: f["name"]?.stringValue,
-                gitDetected: f["gitDetected"]?.boolValue ?? false,
-                gitCheckedAt: f["gitCheckedAt"]?.int64Value,
-                checkoutId: f["checkoutId"]?.stringValue,
-                createdAt: f["createdAt"]?.int64Value ?? 0)
-        }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }  // creation order, id tiebreak
-
-        chats = doc.overlayRows(kind: "chats").compactMap { row in
-            let f = row.fields
-            guard let deviceId = f["deviceId"]?.stringValue,
-                !deleting.contains(f["id"]?.stringValue ?? row.id)
-            else { return nil }
-            let child = SubagentProjection.decode(f["child"], as: ChildChat.self)
-            // Don't promote a malformed child relation into the root list.
-            if let rawChild = f["child"], rawChild != .null, child == nil { return nil }
-            // Nor a workspace thread or memory pass whose marker this app
-            // can't read: hidden, as the marker meant.
-            let bot = SubagentProjection.decode(f["bot"], as: BotChatMarker.self)
-            if let raw = f["bot"], raw != .null, bot == nil { return nil }
-            let memory = SubagentProjection.decode(f["memory"], as: MemoryChatMarker.self)
-            if let raw = f["memory"], raw != .null, memory == nil { return nil }
-            // A session a workspace started; one this app can't read stays an
-            // ordinary session, as it was before the field.
-            let startedBy = SubagentProjection.decode(f["startedBy"], as: ChatStartedBy.self)
-            var chatConfig: ChatConfig?
-            if let c = f["config"]?.objectValue {
-                let computerUse = SubagentProjection.decode(c["computerUse"], as: ChatComputerUseConfig.self)
-                chatConfig = ChatConfig(
-                    harness: c["harness"]?.stringValue ?? "pi",
-                    model: c["model"]?.stringValue,
-                    reasoning: c["reasoning"]?.stringValue,
-                    modelOptions: c["modelOptions"]?.objectValue ?? [:],
-                    sandbox: c["sandbox"]?.stringValue,
-                    computerUse: computerUse)
+    func project(forceOnProject: Bool = false) {
+        let devicesGen = doc.generation(of: "devices")
+        if projectedGenerations["devices"] != devicesGen {
+            projectedGenerations["devices"] = devicesGen
+            let nextDevices = doc.overlayRows(kind: "devices").map { row in
+                let f = row.fields
+                let id = f["id"]?.stringValue ?? row.id
+                return DeviceRow(
+                    id: id,
+                    name: f["name"]?.stringValue ?? id,
+                    platform: f["platform"]?.stringValue ?? "",
+                    lastSeenAt: f["lastSeenAt"]?.int64Value,
+                    createdAt: f["createdAt"]?.int64Value)
+            }.sorted { $0.name < $1.name }
+            if devices != nextDevices {
+                devices = nextDevices
             }
-            return Chat(
-                id: f["id"]?.stringValue ?? row.id, deviceId: deviceId,
-                title: f["title"]?.stringValue,
-                archived: f["archived"]?.boolValue ?? false,
-                cwd: f["cwd"]?.stringValue,
-                branch: f["branch"]?.stringValue,
-                checkoutId: f["checkoutId"]?.stringValue,
-                config: chatConfig,
-                lastMessagePreview: f["lastMessagePreview"]?.stringValue,
-                lastMessageAt: f["lastMessageAt"]?.int64Value,
-                createdAt: f["createdAt"]?.int64Value ?? 0,
-                spaceId: f["spaceId"]?.stringValue,
-                lastSeenAt: f["lastSeenAt"]?.int64Value,
-                child: child, bot: bot, memory: memory, startedBy: startedBy,
-                runtime: f["runtime"]?.stringValue,
-                e2e: f["e2e"]?.e2e,
-                encryptRequestedAt: f["encryptRequestedAt"]?.int64Value)
         }
-        let encrypted = chats.filter(\.isEncrypted).map(\.id)
-        if !encrypted.isEmpty { config.e2e?.noteEncrypted(encrypted) }
 
-        var rows: [String: SessionRow] = [:]
-        for row in doc.overlayRows(kind: "sessions") {
-            guard let session = SessionRow(fields: row.fields) else { continue }
-            rows[session.chatId] = session
+        let spacesGen = doc.generation(of: "spaces")
+        if projectedGenerations["spaces"] != spacesGen {
+            projectedGenerations["spaces"] = spacesGen
+            let nextSpaces = doc.overlayRows(kind: "spaces").compactMap { row -> Space? in
+                let f = row.fields
+                guard let deviceId = f["deviceId"]?.stringValue,
+                    let path = f["path"]?.stringValue
+                else { return nil }
+                return Space(
+                    id: f["id"]?.stringValue ?? row.id, deviceId: deviceId, path: path,
+                    name: f["name"]?.stringValue,
+                    gitDetected: f["gitDetected"]?.boolValue ?? false,
+                    gitCheckedAt: f["gitCheckedAt"]?.int64Value,
+                    checkoutId: f["checkoutId"]?.stringValue,
+                    createdAt: f["createdAt"]?.int64Value ?? 0)
+            }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }  // creation order, id tiebreak
+            if spaces != nextSpaces {
+                spaces = nextSpaces
+            }
         }
-        sessions = rows
-        projectWorkspaces()
-        onProject?()
+
+        var chatsChanged = false
+        var chatsE2EChanged = false
+        let chatsGen = doc.generation(of: "chats")
+        if projectedGenerations["chats"] != chatsGen || projectedDeleting != deleting {
+            projectedGenerations["chats"] = chatsGen
+            projectedDeleting = deleting
+            let nextChats = doc.overlayRows(kind: "chats").compactMap { row -> Chat? in
+                let f = row.fields
+                guard let deviceId = f["deviceId"]?.stringValue,
+                    !deleting.contains(f["id"]?.stringValue ?? row.id)
+                else { return nil }
+                let child = SubagentProjection.decode(f["child"], as: ChildChat.self)
+                // Don't promote a malformed child relation into the root list.
+                if let rawChild = f["child"], rawChild != .null, child == nil { return nil }
+                // Nor a workspace thread or memory pass whose marker this app
+                // can't read: hidden, as the marker meant.
+                let bot = SubagentProjection.decode(f["bot"], as: BotChatMarker.self)
+                if let raw = f["bot"], raw != .null, bot == nil { return nil }
+                let memory = SubagentProjection.decode(f["memory"], as: MemoryChatMarker.self)
+                if let raw = f["memory"], raw != .null, memory == nil { return nil }
+                // A session a workspace started; one this app can't read stays an
+                // ordinary session, as it was before the field.
+                let startedBy = SubagentProjection.decode(f["startedBy"], as: ChatStartedBy.self)
+                var chatConfig: ChatConfig?
+                if let c = f["config"]?.objectValue {
+                    let computerUse = SubagentProjection.decode(
+                        c["computerUse"], as: ChatComputerUseConfig.self)
+                    chatConfig = ChatConfig(
+                        harness: c["harness"]?.stringValue ?? "pi",
+                        model: c["model"]?.stringValue,
+                        reasoning: c["reasoning"]?.stringValue,
+                        modelOptions: c["modelOptions"]?.objectValue ?? [:],
+                        sandbox: c["sandbox"]?.stringValue,
+                        computerUse: computerUse)
+                }
+                return Chat(
+                    id: f["id"]?.stringValue ?? row.id, deviceId: deviceId,
+                    title: f["title"]?.stringValue,
+                    archived: f["archived"]?.boolValue ?? false,
+                    cwd: f["cwd"]?.stringValue,
+                    branch: f["branch"]?.stringValue,
+                    checkoutId: f["checkoutId"]?.stringValue,
+                    config: chatConfig,
+                    lastMessagePreview: f["lastMessagePreview"]?.stringValue,
+                    lastMessageAt: f["lastMessageAt"]?.int64Value,
+                    createdAt: f["createdAt"]?.int64Value ?? 0,
+                    spaceId: f["spaceId"]?.stringValue,
+                    lastSeenAt: f["lastSeenAt"]?.int64Value,
+                    child: child, bot: bot, memory: memory, startedBy: startedBy,
+                    runtime: f["runtime"]?.stringValue,
+                    e2e: f["e2e"]?.e2e,
+                    encryptRequestedAt: f["encryptRequestedAt"]?.int64Value)
+            }.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            if chats != nextChats {
+                let prevE2E = Dictionary(uniqueKeysWithValues: chats.compactMap { c in c.e2e.map { (c.id, $0) } })
+                let nextE2E = Dictionary(uniqueKeysWithValues: nextChats.compactMap { c in c.e2e.map { (c.id, $0) } })
+                chatsE2EChanged = prevE2E != nextE2E
+                chats = nextChats
+                cachedChatTree = nil
+                chatsChanged = true
+            }
+            let encrypted = chats.filter(\.isEncrypted).map(\.id)
+            if !encrypted.isEmpty { config.e2e?.noteEncrypted(encrypted) }
+        }
+
+        var sessionsChanged = false
+        let sessionsGen = doc.generation(of: "sessions")
+        if projectedGenerations["sessions"] != sessionsGen || chatsE2EChanged {
+            projectedGenerations["sessions"] = sessionsGen
+            var rows: [String: SessionRow] = [:]
+            for row in doc.overlayRows(kind: "sessions") {
+                guard let session = SessionRow(fields: row.fields) else { continue }
+                rows[session.chatId] = session
+            }
+            if sessions != rows {
+                sessions = rows
+                sessionsChanged = true
+            }
+        }
+
+        let workspacesChanged = projectWorkspaces()
+        if forceOnProject || chatsChanged || sessionsChanged || workspacesChanged {
+            onProject?()
+        }
     }
 
     /// The `bots` rows and every record kind, each decoded only when its
     /// rows changed since the last projection (this runs on every frame).
     /// A row that doesn't decode is skipped, as `read_records` skips it.
-    private func projectWorkspaces() {
+    /// Returns whether `bots` or any `botRecords` field actually changed.
+    private func projectWorkspaces() -> Bool {
+        var changed = false
         if let rows = changedRecords("bots", as: Bot.self) {
-            bots = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            let next = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            if bots != next {
+                bots = next
+                changed = true
+            }
         }
+        var nextRecords = botRecords
+        var recordsChanged = false
+        var topicLeadChanged = false
         if let rows = changedRecords("botWork", as: BotWork.self) {
-            botRecords.work = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            let next = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            if nextRecords.work != next {
+                nextRecords.work = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botRoutines", as: BotRoutine.self) {
-            botRecords.routines = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            let next = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            if nextRecords.routines != next {
+                nextRecords.routines = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botActivity", as: BotActivity.self) {
-            botRecords.activity = rows.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
+            let next = rows.sorted { ($0.at, $0.id) > ($1.at, $1.id) }
+            if nextRecords.activity != next {
+                nextRecords.activity = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botApprovals", as: BotApproval.self) {
-            botRecords.approvals = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            let next = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            if nextRecords.approvals != next {
+                nextRecords.approvals = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botConnections", as: BotConnection.self) {
-            botRecords.connections = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            let next = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
+            if nextRecords.connections != next {
+                nextRecords.connections = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botInvites", as: BotInvite.self) {
-            botRecords.invites = rows.sorted {
+            let next = rows.sorted {
                 $0.createdAt != $1.createdAt ? $0.createdAt > $1.createdAt : $0.id < $1.id
+            }
+            if nextRecords.invites != next {
+                nextRecords.invites = next
+                recordsChanged = true
             }
         }
         if let rows = changedRecords("botExchanges", as: BotExchange.self) {
-            botRecords.exchanges = rows.sorted { $0.askedAt != $1.askedAt ? $0.askedAt > $1.askedAt : $0.id < $1.id }
+            let next = rows.sorted { $0.askedAt != $1.askedAt ? $0.askedAt > $1.askedAt : $0.id < $1.id }
+            if nextRecords.exchanges != next {
+                nextRecords.exchanges = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botShortcuts", as: BotShortcut.self) {
-            botRecords.shortcuts = rows.sorted { ($0.order, $0.createdAt, $0.id) < ($1.order, $1.createdAt, $1.id) }
+            let next = rows.sorted { ($0.order, $0.createdAt, $0.id) < ($1.order, $1.createdAt, $1.id) }
+            if nextRecords.shortcuts != next {
+                nextRecords.shortcuts = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("memoryStores", as: MemoryStore.self) {
-            botRecords.memoryStores = rows.sorted { $0.id < $1.id }
+            let next = rows.sorted { $0.id < $1.id }
+            if nextRecords.memoryStores != next {
+                nextRecords.memoryStores = next
+                recordsChanged = true
+            }
         }
         if let rows = changedRecords("botSegments", as: BotSegment.self) {
-            botRecords.segments = rows.sorted { ($0.botId, $0.seq, $0.id) < ($1.botId, $1.seq, $1.id) }
+            let next = rows.sorted { ($0.botId, $0.seq, $0.id) < ($1.botId, $1.seq, $1.id) }
+            if nextRecords.segments != next {
+                nextRecords.segments = next
+                recordsChanged = true
+                topicLeadChanged = true
+            }
         }
         if let rows = changedRecords("botDecisions", as: TopicDecision.self) {
-            botRecords.decisions = rows.sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
+            let next = rows.sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
+            if nextRecords.decisions != next {
+                nextRecords.decisions = next
+                recordsChanged = true
+                topicLeadChanged = true
+            }
         }
+        if recordsChanged {
+            botRecords = nextRecords
+            if topicLeadChanged {
+                topicLeadVersionCounter &+= 1
+            }
+            changed = true
+        }
+        return changed
     }
 
     @ObservationIgnored private let recordEncoder = JSONEncoder()
@@ -570,12 +696,16 @@ final class WorkspaceStore: WorkspaceData {
         updateChat(chatId, set: ["archived": .bool(archived)])
     }
 
-    /// Synced seen marker (LWW) with a monotonic guard: no write when the
-    /// stored stamp is already current.
+    /// Synced seen marker (LWW) matching desktop `mark_chat_seen`: no-op when
+    /// the chat is not currently unseen (`lastMessageAt == nil` or
+    /// `lastSeenAt >= lastMessageAt`), while retaining the monotonic guard.
     func markSeen(chatId: String) {
         guard let row = doc.overlayRow(kind: "chats", id: chatId) else { return }
-        let at = nowMs()
-        if let current = row.fields["lastSeenAt"]?.int64Value, current >= at { return }
+        guard let lastMessageAt = row.fields["lastMessageAt"]?.int64Value else { return }
+        let current = row.fields["lastSeenAt"]?.int64Value
+        if let current, current >= lastMessageAt { return }
+        let at = max(clockMs(), lastMessageAt)
+        if let current, current >= at { return }
         doc.write(kind: "chats", id: chatId, op: .update, set: ["lastSeenAt": .int(at)])
         afterLocalWrite()
     }

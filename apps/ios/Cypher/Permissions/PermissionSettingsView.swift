@@ -14,53 +14,24 @@ struct PermissionSettingsView: View {
     @State private var saving = false
     @State private var error: String?
     @State private var models: [ModelInfo] = []
+    private let embedded: Bool
 
     /// `deviceId` opens on that device (an Antigravity chat's host, from
     /// its composer); nil picks the first online one.
-    init(deviceId: String? = nil) {
+    init(deviceId: String? = nil, embedded: Bool = false) {
         _deviceId = State(initialValue: deviceId)
+        self.embedded = embedded
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
-                deviceSection
-                if let snapshot {
-                    statusSection(snapshot)
-                    if snapshot.settings.enabled {
-                        approvalsSection(snapshot.settings)
-                        toolsSection(snapshot.settings)
-                        networkSection(snapshot.settings)
-                        commandsSection(snapshot.settings)
-                        alwaysSection(snapshot.settings)
-                        listsSection(snapshot.settings)
-                    }
-                } else if loading {
-                    Section {
-                        HStack(spacing: 8) {
-                            ProgressView().controlSize(.small)
-                            Text("Loading…").foregroundStyle(Theme.textMuted)
-                        }
-                    }
-                }
-                if let error {
-                    Section {
-                        Text(error).font(Theme.sans(13)).foregroundStyle(Theme.danger)
-                        Button("Retry") { Task { await load() } }
-                    }
+        Group {
+            if embedded {
+                formBody
+            } else {
+                NavigationStack {
+                    formBody
                 }
             }
-            .navigationTitle("Permissions")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                }
-                if saving {
-                    ToolbarItem(placement: .topBarLeading) { ProgressView().controlSize(.small) }
-                }
-            }
-            .disabled(saving)
         }
         .task(id: deviceId) { await load() }
         .onAppear {
@@ -68,6 +39,49 @@ struct PermissionSettingsView: View {
                 deviceId = model.devices.first { model.deviceOnline($0.id) }?.id ?? model.devices.first?.id
             }
         }
+    }
+
+    private var formBody: some View {
+        Form {
+            deviceSection
+            if let snapshot {
+                statusSection(snapshot)
+                if snapshot.settings.enabled {
+                    approvalsSection(snapshot.settings)
+                    toolsSection(snapshot.settings)
+                    networkSection(snapshot.settings)
+                    commandsSection(snapshot.settings)
+                    alwaysSection(snapshot.settings)
+                    listsSection(snapshot.settings)
+                }
+            } else if loading {
+                Section {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading…").foregroundStyle(Theme.textMuted)
+                    }
+                }
+            }
+            if let error {
+                Section {
+                    Text(error).font(Theme.sans(13)).foregroundStyle(Theme.danger)
+                    Button("Retry") { Task { await load() } }
+                }
+            }
+        }
+        .navigationTitle("Permissions")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !embedded {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            if saving {
+                ToolbarItem(placement: .topBarLeading) { ProgressView().controlSize(.small) }
+            }
+        }
+        .disabled(saving)
     }
 
     // MARK: Sections

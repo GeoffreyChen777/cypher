@@ -7,7 +7,7 @@
 // Shared by the stubbed replay test (cypher-permissions-replay.test.mjs) and
 // the live runner (live.mjs), which differ only in how the reviewing model
 // answers (`complete`) and in the conversation the case was asked in.
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
@@ -79,16 +79,23 @@ export function createMachine({ judgeTimeoutMs, cases = fixture.cases } = {}) {
   const expand = (text) => text.replace(/(^|[^\w.~-])\/tmp(?=\/|\b)/g, `$1${tmp}`).replaceAll("@HOME@", home);
   const plain = (text) => text?.replaceAll(home, "@HOME@").replaceAll(tmp, "/tmp");
 
-  function repo(path) {
-    mkdirSync(path, { recursive: true });
-    spawnSync("git", ["init", "-q", "-b", "main", path]);
-    spawnSync("git", ["-C", path, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
+  // One template git repo per machine, copied cheaply into each unique fixture cwd (instead of
+  // running `git init` + `git commit` N times), plus a shared immutable git-probe cache across
+  // replays since replayed commands never execute on disk.
+  const templateRepo = join(scratch, ".repo-template");
+  mkdirSync(templateRepo, { recursive: true });
+  spawnSync("git", ["init", "-q", "-b", "main", templateRepo]);
+  spawnSync("git", ["-C", templateRepo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-q", "--allow-empty", "-m", "init"]);
+  for (const cwd of new Set(cases.map((item) => item.cwd))) {
+    const dest = expand(cwd);
+    mkdirSync(dirname(dest), { recursive: true });
+    cpSync(templateRepo, dest, { recursive: true });
   }
-  for (const cwd of new Set(cases.map((item) => item.cwd))) repo(expand(cwd));
   // A chat's worktree is on its own branch (`checkout`): work it may delete when it is done.
   for (const item of cases) {
     if (item.checkout) spawnSync("git", ["-C", expand(item.cwd), "switch", "-q", "-c", item.checkout]);
   }
+  const gitCache = { roots: new Map(), facts: new Map(), repositories: new Map(), tags: new Map() };
 
   /**
    * Put one case (or one of its probes) through the decision path.
@@ -111,7 +118,7 @@ export function createMachine({ judgeTimeoutMs, cases = fixture.cases } = {}) {
     const cwd = expand(item.cwd);
     // A chat of its own: what an earlier case's commands made (its on-disk ledger, created.ts) is never this one's.
     const chatId = `chat-replay-${++replays}`;
-    const permissions = new Permissions({ agentDir, chatId, cwd, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [tmp] });
+    const permissions = new Permissions({ agentDir, chatId, cwd, home, landstrip: { available: true, binary: "/nonexistent/landstrip" }, scratch: [tmp], gitCache });
     permissions.appendEntry = () => {};
     // The audit record this call writes, kept here so concurrent replays do not read each other's.
     const records = [];

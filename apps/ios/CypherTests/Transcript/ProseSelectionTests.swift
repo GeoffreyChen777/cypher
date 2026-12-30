@@ -126,4 +126,144 @@ final class ProseSelectionTests: XCTestCase {
         // "one" and "two" are one prose row: a selection crosses them.
         XCTAssertEqual(rows.map(\.role), [.user, .assistant, .user])
     }
+
+    func testMarkdownDocumentChunkCoalescesProseAndBoundsLongDocuments() {
+        let doc = """
+            # Title
+
+            First paragraph.
+
+            Second paragraph.
+
+            - item a
+            - item b
+
+            ```swift
+            let x = 1
+            ```
+
+            Third paragraph.
+
+            > Quote block.
+
+            Fourth paragraph.
+            """
+        let parsed = MarkdownParser.parse(doc)
+        let unbounded = MarkdownDocumentChunk.coalesce(parsed)
+        XCTAssertEqual(unbounded.count, 5)
+        if case .prose(let firstRun) = unbounded[0] {
+            XCTAssertEqual(firstRun.count, 4, "heading + 2 paragraphs + prose list coalesce into 1 UITextView")
+        } else {
+            XCTFail("expected leading prose chunk")
+        }
+        if case .block(.codeBlock) = unbounded[1] {} else { XCTFail("expected standalone code block") }
+        if case .prose(let midRun) = unbounded[2] {
+            XCTAssertEqual(midRun.count, 1)
+        } else {
+            XCTFail("expected middle prose chunk")
+        }
+        if case .block(.blockquote) = unbounded[3] {} else { XCTFail("expected standalone blockquote") }
+        if case .prose(let tailRun) = unbounded[4] {
+            XCTAssertEqual(tailRun.count, 1)
+        } else {
+            XCTFail("expected trailing prose chunk")
+        }
+
+        // Bounded chunking splits long prose runs at block boundaries for lazy List virtualization.
+        let longProse = (1...14).map { "Paragraph \($0) with enough body text to exceed the chunk cap." }
+            .joined(separator: "\n\n")
+        let bounded = MarkdownDocumentChunk.coalesce(
+            MarkdownParser.parse(longProse),
+            maxProseBlocks: 5,
+            maxProseCharacters: 1_400)
+        XCTAssertEqual(bounded.count, 3)
+        XCTAssertEqual(
+            bounded.map {
+                if case .prose(let blocks) = $0 { return blocks.count }
+                return 0
+            },
+            [5, 5, 4])
+
+        // Shared parse cache reuses parsed blocks without re-parsing unchanged text.
+        let uniqueDoc = "# Cached\n\nBody \(UUID().uuidString)"
+        let before = MarkdownDocumentCache.parseCount
+        let firstChunks = MarkdownDocumentCache.chunks(uniqueDoc)
+        let secondChunks = MarkdownDocumentCache.chunks(uniqueDoc)
+        XCTAssertEqual(MarkdownDocumentCache.parseCount, before + 1)
+        XCTAssertEqual(firstChunks, secondChunks)
+    }
+
+    func testMarkdownProseAndInlineMemosHitPointerEqualityAndInvalidateOnAppearanceChange() throws {
+        let blocks = MarkdownParser.parse("## Heading\n\nParagraph text.").map(\.block)
+        let proseMemo = MarkdownProseMemo()
+
+        let a = proseMemo.resolve(
+            blocks: blocks,
+            tone: .transcript,
+            blockGap: 8,
+            colorScheme: .light,
+            dynamicTypeSize: .large)
+        let b = proseMemo.resolve(
+            blocks: blocks,
+            tone: .transcript,
+            blockGap: 8,
+            colorScheme: .light,
+            dynamicTypeSize: .large)
+        XCTAssertTrue(a === b, "unchanged key must return the exact same NSAttributedString instance")
+        XCTAssertEqual(proseMemo.builds, 1)
+
+        // Custom blockGap is reflected in paragraph spacing.
+        let secondParaLoc = (a.string as NSString).range(of: "Paragraph text.").location
+        let paraStyle = try XCTUnwrap(
+            a.attribute(.paragraphStyle, at: secondParaLoc, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertEqual(paraStyle.paragraphSpacingBefore, 8)
+
+        // Switching colorScheme, dynamicTypeSize, or MarkdownTone rebuilds cleanly.
+        let dark = proseMemo.resolve(
+            blocks: blocks,
+            tone: .transcript,
+            blockGap: 8,
+            colorScheme: .dark,
+            dynamicTypeSize: .large)
+        XCTAssertFalse(a === dark)
+        XCTAssertEqual(proseMemo.builds, 2)
+
+        let cardTone = proseMemo.resolve(
+            blocks: blocks,
+            tone: .card(size: 12.5),
+            blockGap: nil,
+            colorScheme: .dark,
+            dynamicTypeSize: .large)
+        XCTAssertFalse(dark === cardTone)
+        XCTAssertEqual(proseMemo.builds, 3)
+
+        let inlineMemo = MarkdownInlineTextMemo()
+        let runs = [InlineRun(text: "Hello world", style: .plain)]
+        let i1 = inlineMemo.resolve(
+            runs: runs,
+            size: MD.textSize,
+            lineHeight: MD.lineHeight,
+            tone: .transcript,
+            colorScheme: .light,
+            dynamicTypeSize: .large)
+        let i2 = inlineMemo.resolve(
+            runs: runs,
+            size: MD.textSize,
+            lineHeight: MD.lineHeight,
+            tone: .transcript,
+            colorScheme: .light,
+            dynamicTypeSize: .large)
+        XCTAssertTrue(i1 === i2)
+        XCTAssertEqual(inlineMemo.builds, 1)
+
+        let i3 = inlineMemo.resolve(
+            runs: runs,
+            size: MD.textSize,
+            lineHeight: MD.lineHeight,
+            tone: .transcript,
+            colorScheme: .light,
+            dynamicTypeSize: .accessibility1)
+        XCTAssertFalse(i1 === i3)
+        XCTAssertEqual(inlineMemo.builds, 2)
+    }
 }
