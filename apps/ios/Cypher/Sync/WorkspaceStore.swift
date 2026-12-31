@@ -30,6 +30,10 @@ final class WorkspaceStore: WorkspaceData {
     private(set) var bots: [Bot] = []
     /// Every workspace record (WorkspaceStore+Bots.swift writes them).
     private(set) var botRecords = BotRecords()
+    /// Monotonic version bumped ONLY when `botRecords.segments` or
+    /// `botRecords.work` change, isolating History views from unrelated
+    /// registry/record churn.
+    private(set) var historyVersion: UInt64 = 1
 
     /// Presence entries older than this are expired (mirrors the Rust
     /// client's 30s TTL, measured from RECEIPT — beats carry the sender's
@@ -51,6 +55,9 @@ final class WorkspaceStore: WorkspaceData {
     /// Monotonic version bumped whenever `botRecords.segments` or
     /// `botRecords.decisions` changes (or `doc`/`keys` reset).
     @ObservationIgnored private var topicLeadVersionCounter: UInt64 = 1
+    /// Non-observed mirror of `(historyVersion, segments, work)` read through
+    /// `historySnapshot()` so History views subscribe ONLY to `historyVersion`.
+    @ObservationIgnored private var latestHistorySnapshot = HistoryRecordsSnapshot()
     /// The replica. Internal so WorkspaceStore+Bots.swift can write record
     /// rows; every write is followed by `afterLocalWrite()`.
     @ObservationIgnored private(set) var doc: RegistryDoc {
@@ -59,6 +66,11 @@ final class WorkspaceStore: WorkspaceData {
             projectedDeleting = []
             cachedChatTree = nil
             topicLeadVersionCounter &+= 1
+            historyVersion &+= 1
+            latestHistorySnapshot = HistoryRecordsSnapshot(
+                version: historyVersion,
+                segments: botRecords.segments,
+                work: botRecords.work)
             if doc.sealer == nil { doc.sealer = config.e2e?.cache }
         }
     }
@@ -104,6 +116,11 @@ final class WorkspaceStore: WorkspaceData {
         projectedGenerations = [:]
         cachedChatTree = nil
         topicLeadVersionCounter &+= 1
+        historyVersion &+= 1
+        latestHistorySnapshot = HistoryRecordsSnapshot(
+            version: historyVersion,
+            segments: botRecords.segments,
+            work: botRecords.work)
         project(forceOnProject: true)
         resealIfDue()
     }
@@ -117,6 +134,11 @@ final class WorkspaceStore: WorkspaceData {
     }
 
     var topicLeadVersion: UInt64? { topicLeadVersionCounter }
+
+    func historySnapshot() -> HistoryRecordsSnapshot {
+        let _ = historyVersion
+        return latestHistorySnapshot
+    }
 
     /// §6.2: a title a shipped client renamed in plaintext is sealed again.
     /// And what this phone wrote to an encrypted row before it had the key
@@ -475,11 +497,13 @@ final class WorkspaceStore: WorkspaceData {
         var nextRecords = botRecords
         var recordsChanged = false
         var topicLeadChanged = false
+        var historyChanged = false
         if let rows = changedRecords("botWork", as: BotWork.self) {
             let next = rows.sorted { ($0.createdAt, $0.id) < ($1.createdAt, $1.id) }
             if nextRecords.work != next {
                 nextRecords.work = next
                 recordsChanged = true
+                historyChanged = true
             }
         }
         if let rows = changedRecords("botRoutines", as: BotRoutine.self) {
@@ -546,6 +570,7 @@ final class WorkspaceStore: WorkspaceData {
                 nextRecords.segments = next
                 recordsChanged = true
                 topicLeadChanged = true
+                historyChanged = true
             }
         }
         if let rows = changedRecords("botDecisions", as: TopicDecision.self) {
@@ -560,6 +585,13 @@ final class WorkspaceStore: WorkspaceData {
             botRecords = nextRecords
             if topicLeadChanged {
                 topicLeadVersionCounter &+= 1
+            }
+            if historyChanged {
+                historyVersion &+= 1
+                latestHistorySnapshot = HistoryRecordsSnapshot(
+                    version: historyVersion,
+                    segments: nextRecords.segments,
+                    work: nextRecords.work)
             }
             changed = true
         }

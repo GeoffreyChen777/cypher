@@ -1117,8 +1117,14 @@ func historyTopicCards(
                 seq: segment.seq))
     }
 
+    var seqBySegmentId: [String: Int] = [:]
+    seqBySegmentId.reserveCapacity(segments.count)
+    for segment in segments where seqBySegmentId[segment.id] == nil {
+        seqBySegmentId[segment.id] = segment.seq
+    }
+
     for group in groups where !coveredChats.contains(group.topicChatId) {
-        let seq = group.segmentId.flatMap { id in segments.first { $0.id == id }?.seq } ?? 0
+        let seq = group.segmentId.flatMap { seqBySegmentId[$0] } ?? 0
         let cleanTitle =
             group.topicTitle
             .map { $0.split(whereSeparator: \.isWhitespace).joined(separator: " ") }

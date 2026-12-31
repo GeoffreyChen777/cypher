@@ -136,6 +136,18 @@ enum TopicPlain {
     /// Whether `s` is empty or starts with whitespace.
     static func breaks(_ s: ArraySlice<Unicode.Scalar>) -> Bool { s.first.map(isSpace) ?? true }
 
+    private static let taskBoxes: [[Unicode.Scalar]] = [
+        Array("[ ]".unicodeScalars),
+        Array("[x]".unicodeScalars),
+        Array("[X]".unicodeScalars),
+    ]
+
+    private static let autolinkPrefixes: [[Unicode.Scalar]] = [
+        Array("http://".unicodeScalars),
+        Array("https://".unicodeScalars),
+        Array("mailto:".unicodeScalars),
+    ]
+
     /// `strip_block_markers`: the line without its leading block markers,
     /// and whether one of them was a heading.
     static func stripBlockMarkers(_ line: ArraySlice<Unicode.Scalar>) -> (ArraySlice<Unicode.Scalar>, Bool) {
@@ -143,9 +155,13 @@ enum TopicPlain {
         var heading = false
         var bullet = false
         while true {
-            let before = rest
+            let beforeStart = rest.startIndex
+            let beforeEnd = rest.endIndex
             if rest.first == ">" { rest = trimStart(rest.dropFirst()) }
-            let hashes = rest.prefix { $0 == "#" }.count
+            var hashes = 0
+            for c in rest {
+                if c == "#" { hashes += 1 } else { break }
+            }
             if (1...6).contains(hashes) {
                 let after = rest.dropFirst(hashes)
                 if breaks(after) {
@@ -159,14 +175,17 @@ enum TopicPlain {
                     }
                 }
             }
-            for mark: Unicode.Scalar in ["-", "*", "+"] where rest.first == mark {
+            if let first = rest.first, first == "-" || first == "*" || first == "+" {
                 let after = rest.dropFirst()
                 if breaks(after) {
                     rest = trimStart(after)
                     bullet = true
                 }
             }
-            let digits = rest.prefix { isASCIIDigit($0) }.count
+            var digits = 0
+            for c in rest {
+                if isASCIIDigit(c) { digits += 1 } else { break }
+            }
             if (1...9).contains(digits) {
                 let after = rest.dropFirst(digits)
                 if let mark = after.first, mark == "." || mark == ")", breaks(after.dropFirst()) {
@@ -174,14 +193,13 @@ enum TopicPlain {
                 }
             }
             if bullet {
-                for boxed in ["[ ]", "[x]", "[X]"] {
-                    let box = Array(boxed.unicodeScalars)
+                for box in taskBoxes {
                     if rest.starts(with: box), breaks(rest.dropFirst(box.count)) {
                         rest = trimStart(rest.dropFirst(box.count))
                     }
                 }
             }
-            if rest.elementsEqual(before) {
+            if rest.startIndex == beforeStart && rest.endIndex == beforeEnd {
                 return (rest, heading)
             }
         }
@@ -230,25 +248,43 @@ enum TopicPlain {
         return nil
     }
 
+    private static func emphasisBit(_ mark: Unicode.Scalar) -> UInt8 {
+        switch mark {
+        case "*": 1
+        case "_": 2
+        case "~": 4
+        default: 0
+        }
+    }
+
     /// `inline_tokens`: code spans, escapes, links and autolinks resolved.
     static func inlineTokens(_ chars: Scalars) -> [Tok] {
+        inlineTokensWithHints(chars).toks
+    }
+
+    private static func inlineTokensWithHints(_ chars: Scalars) -> (toks: [Tok], emphasisMask: UInt8, hasSpan: Bool) {
         var out: [Tok] = []
         out.reserveCapacity(chars.count)
+        var emphasisMask: UInt8 = 0
+        var hasSpan = false
         var n = 0
-        while n < chars.count {
+        let count = chars.count
+        while n < count {
             let c = chars[n]
-            if c == "\\", n + 1 < chars.count, isASCIIPunctuation(chars[n + 1]) {
+            if c == "\\", n + 1 < count, isASCIIPunctuation(chars[n + 1]) {
                 out.append(Tok(c: chars[n + 1], lit: true))
                 n += 2
                 continue
             }
             if c == "`" {
-                let run = chars[n...].prefix { $0 == "`" }.count
+                var run = 1
+                while n + run < count && chars[n + run] == "`" { run += 1 }
                 var m = n + run
                 var close: Int?
-                while m < chars.count {
+                while m < count {
                     if chars[m] == "`" {
-                        let other = chars[m...].prefix { $0 == "`" }.count
+                        var other = 1
+                        while m + other < count && chars[m + other] == "`" { other += 1 }
                         if other == run {
                             close = m
                             break
@@ -263,21 +299,29 @@ enum TopicPlain {
                     if body.count >= 2, body.first == " ", body.last == " ", body.contains(where: { $0 != " " }) {
                         body = body.dropFirst().dropLast()
                     }
-                    out.append(contentsOf: spanned(body.map { Tok(c: $0, lit: true) }))
+                    let startOut = out.count
+                    for scalar in body {
+                        out.append(Tok(c: scalar, lit: true))
+                    }
+                    if out.count > startOut {
+                        markSpan(&out, startOut..<out.count)
+                        hasSpan = true
+                    }
                     n = end + run
                 } else {
-                    out.append(contentsOf: chars[n..<(n + run)].map { Tok(c: $0, lit: true) })
+                    for idx in n..<(n + run) {
+                        out.append(Tok(c: chars[idx], lit: true))
+                    }
                     n += run
                 }
                 continue
             }
-            let image = c == "!" && n + 1 < chars.count && chars[n + 1] == "["
+            let image = c == "!" && n + 1 < count && chars[n + 1] == "["
             if c == "[" || image {
                 let open = image ? n + 1 : n
                 if let after = matching(chars, open, "[", "]") {
-                    let text = Array(chars[(open + 1)..<(after - 1)])
                     var target: Int?
-                    if after < chars.count {
+                    if after < count {
                         if chars[after] == "(" {
                             target = matching(chars, after, "(", ")")
                         } else if chars[after] == "[" {
@@ -285,7 +329,15 @@ enum TopicPlain {
                         }
                     }
                     if let end = target {
-                        out.append(contentsOf: spanned(inlineTokens(text)))
+                        let text = Array(chars[(open + 1)..<(after - 1)])
+                        let inner = inlineTokensWithHints(text)
+                        emphasisMask |= inner.emphasisMask
+                        let startOut = out.count
+                        out.append(contentsOf: inner.toks)
+                        if out.count > startOut {
+                            markSpan(&out, startOut..<out.count)
+                            hasSpan = true
+                        }
                         n = end
                         continue
                     }
@@ -294,21 +346,27 @@ enum TopicPlain {
             if c == "<" {
                 let rest = chars[(n + 1)...]
                 if let close = rest.firstIndex(of: ">") {
-                    let inner = string(rest[rest.startIndex..<close])
-                    let url = ["http://", "https://", "mailto:"].contains {
-                        inner.unicodeScalars.starts(with: $0.unicodeScalars)
-                    }
-                    if url, !inner.unicodeScalars.contains(where: isSpace) {
-                        out.append(contentsOf: spanned(inner.unicodeScalars.map { Tok(c: $0, lit: true) }))
+                    let inner = rest[rest.startIndex..<close]
+                    let isURL = autolinkPrefixes.contains { inner.starts(with: $0) }
+                    if isURL, !inner.contains(where: isSpace) {
+                        let startOut = out.count
+                        for scalar in inner {
+                            out.append(Tok(c: scalar, lit: true))
+                        }
+                        if out.count > startOut {
+                            markSpan(&out, startOut..<out.count)
+                            hasSpan = true
+                        }
                         n = close + 1
                         continue
                     }
                 }
             }
+            emphasisMask |= emphasisBit(c)
             out.append(Tok(c: c, lit: false))
             n += 1
         }
-        return out
+        return (out, emphasisMask, hasSpan)
     }
 
     /// `EMPHASIS_RUNS`: the longest runs first.
@@ -318,12 +376,24 @@ enum TopicPlain {
 
     /// `strip_emphasis`: the marks that pair up, removed.
     static func stripEmphasis(_ input: [Tok]) -> [Tok] {
+        stripEmphasisWithHints(input, emphasisMask: 0x7).toks
+    }
+
+    private static func stripEmphasisWithHints(_ input: [Tok], emphasisMask: UInt8) -> (toks: [Tok], stripped: Bool) {
+        guard emphasisMask != 0 else { return (input, false) }
         var toks = input
+        var stripped = false
         func runAt(_ at: Int, _ mark: Unicode.Scalar) -> Int {
             if at > 0, !toks[at - 1].lit, toks[at - 1].c == mark { return 0 }
-            return toks[at...].prefix { !$0.lit && $0.c == mark }.count
+            var len = 0
+            let count = toks.count
+            while at + len < count && !toks[at + len].lit && toks[at + len].c == mark {
+                len += 1
+            }
+            return len
         }
         for (mark, len) in emphasisRuns {
+            guard (emphasisMask & emphasisBit(mark)) != 0 else { continue }
             func side(_ at: Int, _ end: Int) -> (Unicode.Scalar?, Unicode.Scalar?, Bool) {
                 let prev = at > 0 ? toks[at - 1].c : nil
                 let next = end < toks.count ? toks[end].c : nil
@@ -360,13 +430,14 @@ enum TopicPlain {
                     toks.removeSubrange(m..<(m + len))
                     toks.removeSubrange(n..<(n + len))
                     markSpan(&toks, n..<(m - len))
+                    stripped = true
                     n = m - len
                 } else {
                     n += len
                 }
             }
         }
-        return toks
+        return (toks, stripped)
     }
 
     /// `tighten`: a run of unescaped whitespace with a span starting right
@@ -377,15 +448,17 @@ enum TopicPlain {
         var out: [Tok] = []
         out.reserveCapacity(toks.count)
         var n = 0
-        while n < toks.count {
+        let count = toks.count
+        while n < count {
             if !space(toks[n]) {
                 out.append(toks[n])
                 n += 1
                 continue
             }
-            let end = n + toks[n...].prefix(while: space).count
+            var end = n + 1
+            while end < count && space(toks[end]) { end += 1 }
             var stray = false
-            if n > 0, end < toks.count {
+            if n > 0, end < count {
                 let (before, after) = (toks[n - 1], toks[end])
                 stray = (before.closes || after.opens) && meetsTight(before.c, after.c)
             }
@@ -397,8 +470,20 @@ enum TopicPlain {
 
     /// `plain_inline`: one line's inline marks resolved, trimmed.
     static func plainInline(_ line: ArraySlice<Unicode.Scalar>) -> Scalars {
-        let toks = tighten(stripEmphasis(inlineTokens(Array(line))))
-        return Array(trimEnd(trimStart(ArraySlice(toks.map(\.c)))))
+        let inline = inlineTokensWithHints(Array(line))
+        let emphasized = stripEmphasisWithHints(inline.toks, emphasisMask: inline.emphasisMask)
+        let toks = (inline.hasSpan || emphasized.stripped) ? tighten(emphasized.toks) : emphasized.toks
+        var start = 0
+        var end = toks.count
+        while start < end && isSpace(toks[start].c) { start += 1 }
+        while end > start && isSpace(toks[end - 1].c) { end -= 1 }
+        guard start < end else { return [] }
+        var out: Scalars = []
+        out.reserveCapacity(end - start)
+        for idx in start..<end {
+            out.append(toks[idx].c)
+        }
+        return out
     }
 
     struct Line {
@@ -406,15 +491,37 @@ enum TopicPlain {
         var heading: Bool
     }
 
+    private static func collapsedColumns(_ scalars: Scalars) -> Int {
+        var cols = 0
+        var lastSpace = false
+        for c in scalars {
+            if isSpace(c) {
+                if !lastSpace {
+                    cols += 1
+                    lastSpace = true
+                }
+            } else {
+                cols += TopicAbstract.columns(c)
+                lastSpace = false
+            }
+        }
+        return cols
+    }
+
     /// `plain_lines`: a summary's lines as card text, blank ones left out.
-    static func lines(_ markdown: String) -> [Line] {
+    /// When `stopAfterColumns` is provided, stops parsing once enough non-empty
+    /// lines have accumulated to exceed that column budget (plus safety margin
+    /// so any preceding heading's trailing colon is always known accurately).
+    static func lines(_ markdown: String, stopAfterColumns: Int? = nil) -> (lines: [Line], truncated: Bool) {
         var out: [Line] = []
         var fenced: (mark: Unicode.Scalar, count: Int)?
+        var accumulatedCols = 0
+        let stopBudget = stopAfterColumns.map { $0 + 24 }
         var raws = Array(markdown.unicodeScalars).split(separator: "\n", omittingEmptySubsequences: false)
         // Rust's `str::lines` yields no last line after a final '\n'.
         if let last = raws.last, last.isEmpty { raws.removeLast() }
-        for raw in raws {
-            var raw = raw
+        for (idx, rawItem) in raws.enumerated() {
+            var raw = rawItem
             if raw.last == "\r" { raw.removeLast() }
             let line = trimEnd(raw)
             let trimmed = trimStart(line)
@@ -427,7 +534,14 @@ enum TopicPlain {
                 if closes {
                     fenced = nil
                 } else if !trimmed.isEmpty {
-                    out.append(Line(text: Array(line), heading: false))
+                    let text = Array(line)
+                    out.append(Line(text: text, heading: false))
+                    if let stopBudget {
+                        accumulatedCols += collapsedColumns(text)
+                        if accumulatedCols > stopBudget, idx + 1 < raws.count {
+                            return (out, true)
+                        }
+                    }
                 }
                 continue
             }
@@ -443,18 +557,34 @@ enum TopicPlain {
                 var cells = body
                 while cells.first == "|" { cells.removeFirst() }
                 while cells.last == "|" { cells.removeLast() }
-                let joined = cells.split(separator: "|", omittingEmptySubsequences: false)
-                    .map { plainInline($0) }
-                    .filter { !$0.isEmpty }
-                    .map { string($0) }
-                    .joined(separator: " · ")
-                text = Array(joined.unicodeScalars)
+                var joinedCells: Scalars = []
+                var firstCell = true
+                for rawCell in cells.split(separator: "|", omittingEmptySubsequences: false) {
+                    let cell = plainInline(rawCell)
+                    guard !cell.isEmpty else { continue }
+                    if !firstCell {
+                        joinedCells.append(" ")
+                        joinedCells.append("\u{00B7}")
+                        joinedCells.append(" ")
+                    }
+                    joinedCells.append(contentsOf: cell)
+                    firstCell = false
+                }
+                text = joinedCells
             } else {
                 text = plainInline(body)
             }
-            if !text.isEmpty { out.append(Line(text: text, heading: heading)) }
+            if !text.isEmpty {
+                out.append(Line(text: text, heading: heading))
+                if let stopBudget {
+                    accumulatedCols += collapsedColumns(text)
+                    if accumulatedCols > stopBudget, idx + 1 < raws.count {
+                        return (out, true)
+                    }
+                }
+            }
         }
-        return out
+        return (out, false)
     }
 }
 
@@ -462,7 +592,7 @@ enum TopicPlain {
 /// (bot_topics.rs `topic_plain_text`): what an expanded card shows of a
 /// summary.
 func topicPlainText(_ markdown: String) -> String {
-    TopicPlain.lines(markdown).map { TopicPlain.string($0.text) }.joined(separator: "\n")
+    TopicPlain.lines(markdown).lines.map { TopicPlain.string($0.text) }.joined(separator: "\n")
 }
 
 /// Markdown as one paragraph of plain text (bot_topics.rs
@@ -472,8 +602,9 @@ func topicPlainText(_ markdown: String) -> String {
 /// otherwise. What an abstract is cut from, and how a decision and the
 /// owner's words are shown.
 func topicPlainParagraph(_ markdown: String) -> String {
-    let lines = TopicPlain.lines(markdown)
+    let lines = TopicPlain.lines(markdown).lines
     var joined: [Unicode.Scalar] = []
+    joined.reserveCapacity(markdown.unicodeScalars.count)
     for (n, line) in lines.enumerated() {
         let last = joined.last
         let first = line.text.first
@@ -488,7 +619,63 @@ func topicPlainParagraph(_ markdown: String) -> String {
             joined.append((end.map(TopicAbstract.isWide) ?? false) ? "：" : ":")
         }
     }
-    return TopicAbstract.oneParagraph(TopicPlain.string(joined))
+    return TopicAbstract.oneParagraphScalars(joined)
+}
+
+/// Bounded plain-paragraph prefix for compact 2-line list previews (e.g.
+/// History topic rows): uses the exact same Markdown flattener as
+/// `topicPlainParagraph`, stops parsing early once `maxColumns` columns have
+/// been produced, and caps the returned string so CoreText never shapes
+/// 1,000+ char summaries for a 2-line `Text(...).lineLimit(2)` cell.
+/// When the full paragraph fits within `maxColumns`, returns the exact same
+/// string as `topicPlainParagraph`.
+func topicPlainParagraphPreview(_ markdown: String, maxColumns: Int = 320) -> String {
+    guard maxColumns > 0 else { return "" }
+    let (lines, stoppedEarly) = TopicPlain.lines(markdown, stopAfterColumns: maxColumns)
+    guard !lines.isEmpty else { return "" }
+    var joined: [Unicode.Scalar] = []
+    joined.reserveCapacity(min(markdown.unicodeScalars.count, maxColumns + 64))
+    for (n, line) in lines.enumerated() {
+        let last = joined.last
+        let first = line.text.first
+        let tight =
+            last.map {
+                TopicPlain.isWidePunct($0) || (TopicAbstract.isWide($0) && (first.map(TopicAbstract.isWide) ?? false))
+            } ?? false
+        if n > 0, !tight { joined.append(" ") }
+        joined.append(contentsOf: line.text)
+        let end = line.text.last
+        if line.heading, n + 1 < lines.count || stoppedEarly,
+            !(end.map { TopicAbstract.trailing.contains($0) } ?? false)
+        {
+            joined.append((end.map(TopicAbstract.isWide) ?? false) ? "：" : ":")
+        }
+    }
+    let paragraph = TopicAbstract.oneParagraphScalars(joined)
+    var cols = 0
+    var cutIndex: String.Index?
+    var idx = paragraph.startIndex
+    while idx < paragraph.endIndex {
+        let next = paragraph.index(after: idx)
+        var charCols = 0
+        for scalar in paragraph[idx..<next].unicodeScalars {
+            charCols += TopicAbstract.columns(scalar)
+        }
+        if cols + charCols > maxColumns {
+            cutIndex = idx
+            break
+        }
+        cols += charCols
+        idx = next
+    }
+    guard let cutIndex else {
+        return stoppedEarly ? paragraph + "…" : paragraph
+    }
+    var trimmed = paragraph[..<cutIndex]
+    while let last = trimmed.last, last.isWhitespace {
+        trimmed = trimmed.dropLast()
+    }
+    return String(trimmed) + "…"
 }
 
 /// Whether a card's own text reads as Chinese (bot_topics.rs

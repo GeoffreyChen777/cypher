@@ -426,17 +426,33 @@ enum TopicAbstract {
     /// summary's bullets included) becomes one space and the ends are
     /// trimmed. Nothing else is touched: this text is shown.
     static func oneParagraph(_ summary: String) -> String {
-        var scalars = Array(summary.unicodeScalars)
-        let start = scalars.firstIndex { !isSpace($0) } ?? scalars.endIndex
-        let end = scalars.lastIndex { !isSpace($0) }.map { $0 + 1 } ?? scalars.endIndex
-        scalars = start < end ? Array(scalars[start..<end]) : []
+        oneParagraphScalars(summary.unicodeScalars)
+    }
+
+    static func oneParagraphScalars<S: BidirectionalCollection>(_ scalars: S) -> String
+    where S.Element == Unicode.Scalar {
+        guard let start = scalars.firstIndex(where: { !isSpace($0) }),
+            let lastNonSpace = scalars.lastIndex(where: { !isSpace($0) })
+        else {
+            return ""
+        }
         var out = String.UnicodeScalarView()
-        for c in scalars {
+        out.reserveCapacity(scalars.distance(from: start, to: lastNonSpace) + 1)
+        var lastWasSpace = false
+        var idx = start
+        while true {
+            let c = scalars[idx]
             if isSpace(c) {
-                if out.last != " " { out.append(" ") }
+                if !lastWasSpace {
+                    out.append(" ")
+                    lastWasSpace = true
+                }
             } else {
                 out.append(c)
+                lastWasSpace = false
             }
+            if idx == lastNonSpace { break }
+            scalars.formIndex(after: &idx)
         }
         return String(out)
     }

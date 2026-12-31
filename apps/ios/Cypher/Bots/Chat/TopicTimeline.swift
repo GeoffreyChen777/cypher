@@ -370,7 +370,7 @@ struct TopicCardView: View {
         return abstractMemo.text(.init(summary: summary, width: width, fontPx: fontPx)) {
             let cols = TopicLimits.abstractCols(width: Double(width), fontPx: Double(fontPx))
             return card.abstract(cols: cols) {
-                TopicAbstractLayout.lines($0, width: width, fontPx: fontPx) <= TopicLimits.abstractLines
+                TopicAbstractLayout.fitsLines($0, maxLines: TopicLimits.abstractLines, width: width, fontPx: fontPx)
             }.text
         }
     }
@@ -432,34 +432,88 @@ enum TopicAbstractLayout {
     /// The abstract's text size at the default Dynamic Type setting.
     static let fontPoints: CGFloat = 13
 
+    /// Reusable main-actor TextKit 1 scratch stack + font cache so cold
+    /// `TopicLead` scroll and `topicFittedAbstract`'s shrink loop never
+    /// allocate fresh `UIFont` / `NSTextStorage` / `NSLayoutManager` /
+    /// `NSTextContainer` instances on every candidate check.
+    @MainActor
+    private final class ScratchStack {
+        static let shared = ScratchStack()
+
+        let paragraphStyle: NSParagraphStyle
+        let storage = NSTextStorage()
+        let manager = NSLayoutManager()
+        let container = NSTextContainer(size: .zero)
+        private var fonts: [Int: UIFont] = [:]
+
+        private init() {
+            let style = NSMutableParagraphStyle()
+            style.lineBreakMode = .byWordWrapping
+            style.lineBreakStrategy = .standard
+            self.paragraphStyle = style
+            container.lineFragmentPadding = 0
+            manager.addTextContainer(container)
+            storage.addLayoutManager(manager)
+        }
+
+        func font(_ fontPx: CGFloat) -> UIFont {
+            let key = Int((fontPx * 4).rounded())
+            if let cached = fonts[key] {
+                return cached
+            }
+            let resolved = UIFont(name: "Geist-Regular", size: fontPx) ?? Theme.sansUI(fontPx)
+            if fonts.count >= 32 {
+                fonts.removeAll(keepingCapacity: true)
+            }
+            fonts[key] = resolved
+            return resolved
+        }
+
+        func lineCount(_ text: String, width: CGFloat, fontPx: CGFloat, limit: Int? = nil) -> Int {
+            guard !text.isEmpty, width > 0, fontPx > 0 else { return 0 }
+            container.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: font(fontPx),
+                .paragraphStyle: paragraphStyle,
+            ]
+            storage.beginEditing()
+            storage.replaceCharacters(in: NSRange(location: 0, length: storage.length), with: text)
+            storage.setAttributes(attrs, range: NSRange(location: 0, length: storage.length))
+            storage.endEditing()
+            let glyphs = manager.numberOfGlyphs
+            var lines = 0
+            var glyph = 0
+            while glyph < glyphs {
+                var fragment = NSRange()
+                manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragment)
+                glyph = max(NSMaxRange(fragment), glyph + 1)
+                lines += 1
+                if let limit, lines > limit {
+                    return lines
+                }
+            }
+            return lines
+        }
+    }
+
     /// `Theme.sans(_:relativeTo:)`'s regular face at `fontPx`, the size
     /// already scaled.
+    @MainActor
     static func font(_ fontPx: CGFloat) -> UIFont {
-        UIFont(name: "Geist-Regular", size: fontPx) ?? Theme.sansUI(fontPx)
+        ScratchStack.shared.font(fontPx)
     }
 
     /// The lines `text` wraps to in `width`, drawn at `fontPx`.
+    @MainActor
     static func lines(_ text: String, width: CGFloat, fontPx: CGFloat) -> Int {
-        guard !text.isEmpty, width > 0, fontPx > 0 else { return 0 }
-        let style = NSMutableParagraphStyle()
-        style.lineBreakMode = .byWordWrapping
-        style.lineBreakStrategy = .standard
-        let storage = NSTextStorage(string: text, attributes: [.font: font(fontPx), .paragraphStyle: style])
-        let manager = NSLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        manager.addTextContainer(container)
-        storage.addLayoutManager(manager)
-        let glyphs = manager.numberOfGlyphs
-        var lines = 0
-        var glyph = 0
-        while glyph < glyphs {
-            var fragment = NSRange()
-            manager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &fragment)
-            glyph = max(NSMaxRange(fragment), glyph + 1)
-            lines += 1
-        }
-        return lines
+        ScratchStack.shared.lineCount(text, width: width, fontPx: fontPx)
+    }
+
+    /// Whether `text` wraps to at most `maxLines` lines in `width` at `fontPx`,
+    /// stopping TextKit line-fragment layout as soon as `maxLines` is exceeded.
+    @MainActor
+    static func fitsLines(_ text: String, maxLines: Int, width: CGFloat, fontPx: CGFloat) -> Bool {
+        ScratchStack.shared.lineCount(text, width: width, fontPx: fontPx, limit: maxLines) <= maxLines
     }
 }
 
