@@ -1549,6 +1549,7 @@ struct ArtifactWebView: UIViewRepresentable {
                     guard let self, let webView = self.webView else { return }
                     let scrollView = webView.scrollView
                     let targetY = -scrollView.contentInset.top + CGFloat(deltaY)
+                    self.hasUserScrolled = deltaY > 0
                     scrollView.setContentOffset(CGPoint(x: scrollView.contentOffset.x, y: targetY), animated: false)
                     self.handleScroll(scrollView)
                 }
@@ -1634,6 +1635,8 @@ struct ArtifactWebView: UIViewRepresentable {
             if locksViewport != locked {
                 locksViewport = locked
                 applyEffectiveTopInset(to: view, forceResetOffset: !hasUserScrolled)
+            } else if !hasUserScrolled {
+                applyEffectiveTopInset(to: view, forceResetOffset: true)
             }
         }
 
@@ -1656,13 +1659,19 @@ struct ArtifactWebView: UIViewRepresentable {
 
         private func handleScroll(_ scrollView: UIScrollView) {
             let scrollY = max(0, scrollView.contentOffset.y + scrollView.contentInset.top)
-            if scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating || scrollY > 4 {
+            if scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating {
                 hasUserScrolled = true
             }
-            let scrolled = scrollY > 24
+            let scrolled = hasUserScrolled && scrollY > 24
             if scrolled != lastReportedScrolled {
                 lastReportedScrolled = scrolled
                 onScrolledChange?(scrolled)
+            }
+        }
+
+        func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+            if !hasUserScrolled {
+                applyEffectiveTopInset(to: webView, forceResetOffset: true)
             }
         }
 
