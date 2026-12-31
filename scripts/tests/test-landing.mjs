@@ -1,56 +1,260 @@
 import assert from "node:assert/strict";
-import { readFileSync, existsSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
 const root = new URL("../../", import.meta.url);
 const publicDir = new URL("apps/landing/public/", root);
+const assetsDir = new URL("assets/", publicDir);
 const html = readFileSync(new URL("index.html", publicDir), "utf8");
+const css = readFileSync(new URL("styles.css", publicDir), "utf8");
 const source = readFileSync(new URL("site.js", publicDir), "utf8");
 const version = readFileSync(new URL("Cargo.toml", root), "utf8").match(/^version = "([^"]+)"/m)[1];
+const INSTALL_CMD = "curl -fsSL https://edge.letscypher.app/install.sh | sh";
 
-test("landing fallback download points at this release and gallery assets exist", () => {
-  assert.ok(html.includes(`href="https://edge.letscypher.app/releases/cypher-${version}-macos-arm64.dmg"`));
+function parseMp4Atoms(buf) {
+  const atoms = [];
+  let pos = 0;
+  while (pos + 8 <= buf.length) {
+    let size = buf.readUInt32BE(pos);
+    const type = buf.subarray(pos + 4, pos + 8).toString("latin1");
+    if (size === 1 && pos + 16 <= buf.length) {
+      size = Number(buf.readBigUInt64BE(pos + 8));
+    } else if (size === 0) {
+      size = buf.length - pos;
+    }
+    if (size < 8) break;
+    atoms.push({ type, offset: pos, size });
+    pos += size;
+  }
+  return atoms;
+}
+
+function makeHarness({ fetchImpl, clipboardImpl, execCommandResult = true, isSecureContext = true, reducedMotion = false } = {}) {
+  const versionNodes = [
+    { textContent: `v${version}` },
+    { textContent: `v${version}` },
+  ];
+  const fallbackHref = `https://edge.letscypher.app/releases/cypher-${version}-macos-arm64.dmg`;
+  const downloadNodes = [
+    { href: fallbackHref },
+    { href: fallbackHref },
+  ];
+  const copyStatus = { textContent: "" };
+  const attrs = new WeakMap();
+  function makeButton(label) {
+    const map = new Map();
+    const listeners = new Map();
+    const btn = {
+      textContent: label,
+      addEventListener(ev, fn) { listeners.set(ev, fn); },
+      setAttribute(k, v) { map.set(k, String(v)); },
+      getAttribute(k) { return map.get(k) ?? null; },
+      removeAttribute(k) { map.delete(k); },
+      async click() { return listeners.get("click")?.(); },
+    };
+    attrs.set(btn, map);
+    return btn;
+  }
+  const copyHero = makeButton("Copy");
+  const copyLedger = makeButton("Copy command");
+  const soundToggle = makeButton("");
+  soundToggle.setAttribute("aria-pressed", "false");
+
+  const film = {
+    muted: true,
+    paused: false,
+    playCalls: 0,
+    pauseCalls: 0,
+    play() { this.playCalls += 1; this.paused = false; return Promise.resolve(); },
+    pause() { this.pauseCalls += 1; this.paused = true; },
+  };
+
+  const revealClasses = new Set();
+  const revealNodes = [{ classList: { add: c => revealClasses.add(c) } }];
+  const docClasses = new Set();
+  const appended = [];
+  const timers = [];
+
+  const elementsById = {
+    download: downloadNodes[0],
+    "copy-status": copyStatus,
+    "hero-film": film,
+    "sound-toggle": soundToggle,
+  };
+
+  const ctx = {
+    document: {
+      documentElement: { classList: { add: c => docClasses.add(c) } },
+      body: { appendChild: el => appended.push(el) },
+      getElementById: id => elementsById[id] ?? null,
+      querySelectorAll(sel) {
+        if (sel === "[data-version]") return versionNodes;
+        if (sel === "[data-download]") return downloadNodes;
+        if (sel === "[data-copy-command]") return [copyHero, copyLedger];
+        if (sel === "[data-reveal]") return revealNodes;
+        return [];
+      },
+      createElement(tag) {
+        return {
+          tag,
+          value: "",
+          style: {},
+          setAttribute() {},
+          select() {},
+          remove() {},
+        };
+      },
+      execCommand(cmd) {
+        return cmd === "copy" ? execCommandResult : false;
+      },
+    },
+    window: {
+      isSecureContext,
+      matchMedia: () => ({ matches: reducedMotion, addEventListener() {} }),
+      setTimeout(fn) { timers.push(fn); return timers.length; },
+      clearTimeout() {},
+    },
+    navigator: clipboardImpl ? { clipboard: clipboardImpl } : {},
+    IntersectionObserver: class {
+      constructor(cb) { this.cb = cb; }
+      observe(el) { this.cb([{ isIntersecting: true, target: el }]); }
+      unobserve() {}
+    },
+    fetch: fetchImpl ?? (async () => ({ ok: true, text: async () => version })),
+  };
+
+  vm.runInNewContext(source, ctx);
+  return { versionNodes, downloadNodes, copyHero, copyLedger, copyStatus, soundToggle, film, docClasses, revealClasses, appended, timers };
+}
+
+test("landing metadata, fallback links, install command, and non-player product design invariants", () => {
+  const expectedDmg = `https://edge.letscypher.app/releases/cypher-${version}-macos-arm64.dmg`;
+  assert.ok(html.includes(`href="${expectedDmg}"`), "static macOS dmg fallback must match Cargo.toml version");
+  assert.ok(html.includes(`v${version}`), "visible version fallback must match Cargo.toml version");
+  assert.ok(html.includes(INSTALL_CMD), "Linux install command must be present");
+  assert.ok(html.includes('href="/styles.css"'));
   assert.ok(html.includes('src="/site.js"'));
-  for (const name of ["workspace", "sessions", "diff"]) {
-    assert.ok(html.includes(`data-shot="${name}"`));
-    assert.ok(existsSync(new URL(`assets/app-${name}.png`, publicDir)));
+  assert.ok(html.includes('<link rel="canonical" href="https://letscypher.app/" />'));
+  assert.ok(html.includes('property="og:title"'));
+  assert.ok(html.includes('property="og:description"'));
+  assert.ok(html.includes('property="og:url" content="https://letscypher.app/"'));
+  assert.ok(html.includes('property="og:image" content="https://letscypher.app/assets/cypher-reel-poster.jpg"'));
+  assert.ok(html.includes('name="twitter:card" content="summary_large_image"'));
+  assert.ok(html.includes('rel="icon" href="/assets/cypher-favicon-v4.png"'));
+  assert.ok(html.includes('rel="apple-touch-icon" href="/assets/cypher-app-icon.png"'));
+  assert.ok(html.includes('aria-live="polite"'));
+  assert.ok(css.includes("@media (prefers-reduced-motion: reduce)"), "must support prefers-reduced-motion");
+
+  // Guard against video-player chrome regression
+  for (const forbidden of ["PRODUCT REEL", "1080P60", "SCENE CUE SHEET", "REEL PROGRAMME", 'type="range"']) {
+    assert.ok(!html.includes(forbidden), `product page must not include video-player UI (${forbidden})`);
   }
 });
 
-test("compact landing initializes without missing-element errors and cached screenshots stay visible", async () => {
-  const classes = new Set(["is-ready"]);
-  const image = {
-    classList: { add: key => classes.add(key), remove: key => classes.delete(key) },
-    set src(value) { this.lastSrc = value; this.onload?.(); },
-  };
-  const tabs = ["workspace", "sessions", "diff"].map(shot => ({
-    dataset: { shot }, selected: false,
-    addEventListener(event, handler) { this[event] = handler; },
-    setAttribute(name, value) { if (name === "aria-selected") this.selected = value === "true"; },
-  }));
-  const visibleVersion = {};
-  const elements = {
-    "preview-image": image, "preview-description": {},
-    copy: { addEventListener() { assert.fail("do not duplicate the compact layout's copy handler"); } },
-    "copy-status": {},
-  };
-  vm.runInNewContext(source, {
-    document: {
-      getElementById: id => elements[id] ?? null,
-      querySelector: () => null,
-      querySelectorAll: selector => selector === "[data-shot]" ? tabs
-        : selector === "[data-version]" ? [visibleVersion] : [],
-    },
-    window: {},
-    fetch: async () => ({ ok: true, text: async () => version }),
-  });
-  for (const tab of tabs) {
-    tab.click();
-    assert.equal(image.lastSrc, `/assets/app-${tab.dataset.shot}.png`);
-    assert.ok(classes.has("is-ready"), "cached image load must not leave the preview hidden");
-    assert.equal(tabs.filter(t => t.selected).length, 1);
+test("all referenced static assets exist and no unreferenced files linger in assets/", () => {
+  const refs = new Set();
+  for (const text of [html, css]) {
+    for (const m of text.matchAll(/(?:https:\/\/letscypher\.app)?\/assets\/([a-zA-Z0-9._-]+)/g)) {
+      refs.add(m[1]);
+    }
   }
+  assert.ok(refs.size >= 9, "expected video, poster, macro stills, icons, and fonts");
+  for (const name of refs) {
+    assert.ok(existsSync(new URL(name, assetsDir)), `referenced asset missing: assets/${name}`);
+  }
+  const actual = readdirSync(assetsDir).filter(name => !name.startsWith("."));
+  for (const name of actual) {
+    assert.ok(refs.has(name), `unreferenced asset in apps/landing/public/assets/: ${name}`);
+  }
+});
+
+test("cypher-reel.mp4 is H.264 + AAC, faststart, and well below Cloudflare Workers 25 MiB limit", () => {
+  const mp4Url = new URL("cypher-reel.mp4", assetsDir);
+  const size = statSync(mp4Url).size;
+  assert.ok(size > 500_000, "MP4 unexpectedly tiny");
+  assert.ok(size < 25 * 1024 * 1024, `MP4 exceeds 25 MiB Cloudflare limit (${size} bytes)`);
+
+  const buf = readFileSync(mp4Url);
+  const atoms = parseMp4Atoms(buf);
+  const types = atoms.map(a => a.type);
+  assert.ok(types.includes("ftyp"), "MP4 missing ftyp atom");
+  assert.ok(types.includes("moov"), "MP4 missing moov atom");
+  assert.ok(types.includes("mdat"), "MP4 missing mdat atom");
+  assert.ok(types.indexOf("moov") < types.indexOf("mdat"), "MP4 must be faststart (moov before mdat)");
+
+  const moov = atoms.find(a => a.type === "moov");
+  const moovSlice = buf.subarray(moov.offset, moov.offset + moov.size);
+  assert.ok(moovSlice.includes(Buffer.from("avc1")), "MP4 video codec must be H.264 (avc1)");
+  assert.ok(moovSlice.includes(Buffer.from("mp4a")), "MP4 must include AAC audio track (mp4a)");
+});
+
+test("latest.txt updates all version labels and dmg links, and ignores malformed or failed responses", async () => {
+  const okHarness = makeHarness({
+    fetchImpl: async () => ({ ok: true, text: async () => "0.9.4\n" }),
+  });
   await new Promise(resolve => setImmediate(resolve));
-  assert.equal(visibleVersion.textContent, `v${version}`);
+  for (const node of okHarness.versionNodes) assert.equal(node.textContent, "v0.9.4");
+  for (const link of okHarness.downloadNodes) {
+    assert.equal(link.href, "https://edge.letscypher.app/releases/cypher-0.9.4-macos-arm64.dmg");
+  }
+
+  for (const badFetch of [
+    async () => ({ ok: true, text: async () => "0.9.4-beta" }),
+    async () => ({ ok: true, text: async () => "<html>not found</html>" }),
+    async () => ({ ok: false, text: async () => "0.9.9" }),
+    async () => { throw new Error("offline"); },
+  ]) {
+    const h = makeHarness({ fetchImpl: badFetch });
+    await new Promise(resolve => setImmediate(resolve));
+    for (const node of h.versionNodes) assert.equal(node.textContent, `v${version}`);
+    for (const link of h.downloadNodes) {
+      assert.equal(link.href, `https://edge.letscypher.app/releases/cypher-${version}-macos-arm64.dmg`);
+    }
+  }
+});
+
+test("copy buttons support Clipboard API, execCommand fallback, aria-live status, and reset", async () => {
+  let copied = "";
+  const secure = makeHarness({
+    isSecureContext: true,
+    clipboardImpl: { writeText: async t => { copied = t; } },
+  });
+  await secure.copyHero.click();
+  assert.equal(copied, INSTALL_CMD);
+  assert.equal(secure.copyHero.textContent, "Copied");
+  assert.equal(secure.copyHero.getAttribute("data-copied"), "true");
+  assert.ok(secure.copyStatus.textContent.toLowerCase().includes("copied"));
+  secure.timers.at(-1)();
+  assert.equal(secure.copyHero.textContent, "Copy");
+  assert.equal(secure.copyStatus.textContent, "");
+
+  const fallback = makeHarness({ isSecureContext: false, execCommandResult: true });
+  await fallback.copyLedger.click();
+  assert.equal(fallback.appended.length, 1);
+  assert.equal(fallback.appended[0].value, INSTALL_CMD);
+  assert.equal(fallback.copyLedger.textContent, "Copied");
+  fallback.timers.at(-1)();
+  assert.equal(fallback.copyLedger.textContent, "Copy command");
+});
+
+test("ambient sound toggle and prefers-reduced-motion fallback behave cleanly", async () => {
+  const normal = makeHarness({ reducedMotion: false });
+  assert.equal(normal.film.muted, true);
+  assert.ok(normal.docClasses.has("js-ready"));
+  assert.ok(normal.revealClasses.has("is-visible"));
+
+  await normal.soundToggle.click();
+  assert.equal(normal.film.muted, false);
+  assert.equal(normal.soundToggle.getAttribute("aria-pressed"), "true");
+  assert.equal(normal.soundToggle.getAttribute("aria-label"), "Mute ambient sound");
+
+  await normal.soundToggle.click();
+  assert.equal(normal.film.muted, true);
+  assert.equal(normal.soundToggle.getAttribute("aria-pressed"), "false");
+
+  const reduced = makeHarness({ reducedMotion: true });
+  assert.equal(reduced.film.paused, true);
+  assert.ok(reduced.film.pauseCalls >= 1);
+  assert.ok(!reduced.docClasses.has("js-ready"), "reduced-motion must never hide reveal sections");
 });
