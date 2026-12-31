@@ -1334,6 +1334,7 @@ impl Bots {
         // The full quote goes to the chat doc first, outside the row lock.
         let mut row = current;
         end(&mut row);
+        row.notify = true;
         let (preview, rev) = self.host_result_fields(row, &result, now);
         let settled = self.edit_work(&work.id, |w| {
             if w.state != WorkState::Running {
@@ -1402,6 +1403,7 @@ impl Bots {
         let result = reason.map(|reason| {
             let mut row = work.clone();
             end(&mut row);
+            row.notify = true;
             self.host_result_fields(row, reason, now)
         });
         let stopped = self.edit_work(&work.id, |w| {

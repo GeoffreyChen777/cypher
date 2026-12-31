@@ -2542,6 +2542,338 @@ mod sealed {
         );
         assert_eq!(doc.reseal_due(), 0);
     }
+
+    #[test]
+    fn bot_work_sealed_row_units_matches_real_sealer_and_always_passes_registry_caps() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        doc.put_record(
+            "bots",
+            "b1",
+            serde_json::from_value(json!({"id": "b1"})).unwrap(),
+        )
+        .unwrap();
+        let (e2e, key) = RowE2e::mint(&ak, "bots", "b1", RowState::On, Some(1));
+        doc.set_row_e2e("bots", "b1", &e2e).unwrap();
+
+        let make_work = |id: &str, detail: String, instruction: String, result: Option<String>| {
+            cypher_proto::BotWork {
+                steered: vec!["s-1".into(), "s-2".into()],
+                id: id.into(),
+                bot_id: "b1".into(),
+                kind: cypher_proto::WorkKind::Delegate,
+                context_entry_id: Some("entry-1".into()),
+                worktree: Some(true),
+                title: "更新示例文档与验证🚀".into(),
+                instruction,
+                summary: Some("摘要：\"引号\"\\\n与控制字符\u{0007}".into()),
+                steps: vec![cypher_proto::WorkStep {
+                    id: "1".into(),
+                    title: "步骤一".into(),
+                    project: Some("sp-1".into()),
+                    detail: Some(detail),
+                    state: cypher_proto::StepState::Done,
+                    sessions: vec!["00000000-0000-0000-0000-000000000099".into()],
+                    note: Some("进度说明".into()),
+                    started_at: Some(1_798_700_000_000),
+                    ended_at: Some(1_798_701_000_000),
+                    session_choice: cypher_proto::SessionChoice {
+                        model: Some("mock/model-1".into()),
+                        thinking: Some(cypher_proto::ReasoningLevel::XHigh),
+                        fast: Some(true),
+                    },
+                }],
+                state: cypher_proto::WorkState::Done,
+                chat_id: "topic-1".into(),
+                tool_call_id: Some("tc-1".into()),
+                thread_chat_id: Some("thread-1".into()),
+                created_at: 1_798_700_000_000,
+                started_at: Some(1_798_700_000_000),
+                ended_at: Some(1_798_701_000_000),
+                result,
+                decision: Some(cypher_proto::PlanDecision {
+                    approve: true,
+                    at: 1_798_700_000_000,
+                }),
+                stop_requested_at: None,
+                notify: true,
+                time_limit_minutes: Some(60),
+                time_added_minutes: Some(30),
+                warned_at: Some(1_798_700_500_000),
+                coordinator_choice: Default::default(),
+                body_rev: Some("0123456789abcdef".into()),
+                result_rev: Some("fedcba9876543210".into()),
+                level: Some(SandboxLevel::WorkspaceWrite),
+                proposed_level: Some(SandboxLevel::WorkspaceWrite),
+                applied_level: Some(SandboxLevel::WorkspaceWrite),
+                level_quote: Some("请直接改代码并跑测试".into()),
+                last_seen_at: Some(1_798_701_000_000),
+            }
+        };
+
+        let cases = [
+            // Legacy stuck-row shape: 4,000 CJK detail + 2,000 CJK result.
+            make_work(
+                "w-cjk",
+                "官".repeat(4_000),
+                "指".repeat(1_000),
+                Some("结".repeat(2_000)),
+            ),
+            // Mixed emoji, CJK, quotes, newlines and control escapes.
+            make_work(
+                "w-mixed",
+                "你🚀\"\n\u{0001}".repeat(800),
+                "指\\\"\t🚀".repeat(400),
+                Some("果🚀\r\n".repeat(500)),
+            ),
+            // Short ASCII row with no result.
+            make_work("w-short", "short detail".into(), "short".into(), None),
+        ];
+
+        for mut work in cases {
+            work.clamp();
+            let Value::Object(map) = serde_json::to_value(&work).unwrap() else {
+                panic!("object");
+            };
+            let sealed: BTreeMap<String, Value> =
+                cypher_e2e::fields::seal_fields(cypher_proto::KIND_BOT_WORK, &work.id, &map, &key)
+                    .into_iter()
+                    .collect();
+            let actual_units = serde_json::to_string(&sealed)
+                .unwrap()
+                .encode_utf16()
+                .count()
+                + cypher_proto::KIND_BOT_WORK.len()
+                + work.id.len();
+            assert_eq!(
+                work.sealed_row_units(),
+                actual_units,
+                "{}: sealed_row_units must match seal_fields + check_record exactly",
+                work.id
+            );
+            assert!(actual_units <= cypher_proto::WORK_ROW_MAX);
+            assert!(actual_units <= RECORD_MAX_BYTES);
+
+            doc.put_record(cypher_proto::KIND_BOT_WORK, &work.id, map)
+                .expect("clamped BotWork must pass put_record under E2E");
+        }
+        let pushable = doc.take_pushable();
+        assert!(!pushable.is_empty());
+        for batch in &pushable {
+            for op in &batch.ops {
+                assert!(
+                    op_units(op) <= EDGE_OP_MAX_UNITS,
+                    "op {} {} exceeded EDGE_OP_MAX_UNITS: {}",
+                    op.kind,
+                    op.id,
+                    op_units(op)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reseal_row_and_write_held_split_oversized_multi_field_writes_and_fit_legacy_work() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer.clone());
+
+        // Plaintext workspace with:
+        // 1) a routine whose combined sealed fields exceed RECORD_MAX_BYTES
+        //    (3,000 CJK prompt ~12,067 + 1,500 CJK runNote ~6,080 + 800 CJK lastRun ~3,300),
+        //    though each individual field fits <= RECORD_MAX_BYTES.
+        // 2) a legacy oversized plaintext botWork row (4,000 CJK detail ~16,100 > EDGE_OP_MAX_UNITS).
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(json!({"id": "w1", "name": "Ops"})).unwrap(),
+        )
+        .unwrap();
+        let routine_prompt = "巡".repeat(3_000);
+        let routine_note = "注".repeat(1_500);
+        let routine_summary = "结".repeat(800);
+        doc.put_record(
+            cypher_proto::KIND_BOT_ROUTINES,
+            "r1",
+            serde_json::from_value(json!({
+                "id": "r1",
+                "botId": "w1",
+                "name": "每日巡检",
+                "prompt": routine_prompt,
+                "runNote": { "at": 10, "text": routine_note },
+                "lastRun": { "at": 10, "endedAt": 20, "outcome": "done", "summary": routine_summary },
+                "createdAt": 1,
+                "updatedAt": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let legacy_work = json!({
+            "id": "wk-legacy",
+            "botId": "w1",
+            "title": "旧任务",
+            "instruction": "旧指令",
+            "steps": [{ "id": "1", "title": "步", "detail": "详".repeat(4_000), "state": "done" }],
+            "state": "done",
+            "chatId": "c1",
+            "createdAt": 1,
+            "result": "果".repeat(2_000),
+        });
+        doc.put_record(
+            cypher_proto::KIND_BOT_WORK,
+            "wk-legacy",
+            serde_json::from_value(legacy_work).unwrap(),
+        )
+        .unwrap();
+        doc.settle_pending_locally();
+
+        // Convert the workspace to E2E: switch_row_on calls reseal_row on r1 and wk-legacy.
+        let (converting, _) = RowE2e::mint(&ak, "bots", "w1", RowState::Converting, None);
+        doc.set_row_e2e("bots", "w1", &converting).unwrap();
+        assert!(doc.switch_row_on("bots", "w1", 99).unwrap());
+
+        // Every pending batch must be pushable (zero held-back oversized ops).
+        let pending_before = doc.pending_len();
+        let pushed = doc.take_pushable();
+        assert_eq!(
+            pushed.len(),
+            pending_before,
+            "no reseal batch may be held back as unpushable"
+        );
+        for batch in &pushed {
+            for op in &batch.ops {
+                assert!(
+                    op_units(op) <= EDGE_OP_MAX_UNITS,
+                    "{} {} op {} > {}",
+                    op.kind,
+                    op.id,
+                    op_units(op),
+                    EDGE_OP_MAX_UNITS
+                );
+            }
+        }
+        // Routine r1 kept ALL three fields intact by splitting into multiple ops.
+        let r1 = doc.record(cypher_proto::KIND_BOT_ROUTINES, "r1").unwrap();
+        assert_eq!(r1["prompt"], routine_prompt);
+        assert_eq!(r1["runNote"]["text"], routine_note);
+        assert_eq!(r1["lastRun"]["summary"], routine_summary);
+        let r1_wire =
+            serde_json::to_string(&doc.raw_row(cypher_proto::KIND_BOT_ROUTINES, "r1").unwrap())
+                .unwrap();
+        assert!(!r1_wire.contains("巡") && !r1_wire.contains("注") && !r1_wire.contains("结"));
+
+        // Legacy botWork wk-legacy was clamped and sealed cleanly (no plaintext left).
+        let wk_wire = serde_json::to_string(
+            &doc.raw_row(cypher_proto::KIND_BOT_WORK, "wk-legacy")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!wk_wire.contains("详") && !wk_wire.contains("果"));
+        let wk_decoded: cypher_proto::BotWork = serde_json::from_value(
+            doc.record(cypher_proto::KIND_BOT_WORK, "wk-legacy")
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(wk_decoded.sealed_row_units() <= cypher_proto::WORK_ROW_MAX);
+
+        // Also verify `write_held` splits multi-field held writes cleanly once a key arrives.
+        let mut no_key = RegistryDoc::new("dev-b");
+        copy_rows(&doc, &["bots"], &mut no_key);
+        no_key
+            .put_record(
+                cypher_proto::KIND_BOT_ROUTINES,
+                "r2",
+                serde_json::from_value(json!({
+                    "id": "r2",
+                    "botId": "w1",
+                    "name": "新巡检",
+                    "prompt": "新".repeat(3_000),
+                    "runNote": { "at": 20, "text": "备".repeat(1_500) },
+                    "createdAt": 1,
+                    "updatedAt": 2,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            no_key.held_fields(cypher_proto::KIND_BOT_ROUTINES, "r2"),
+            vec!["name", "prompt", "runNote"]
+        );
+        no_key.set_sealer(sealer);
+        assert!(
+            no_key
+                .held_fields(cypher_proto::KIND_BOT_ROUTINES, "r2")
+                .is_empty()
+        );
+        let held_pushed = no_key.take_pushable();
+        assert!(!held_pushed.is_empty());
+        for batch in &held_pushed {
+            for op in &batch.ops {
+                assert!(op_units(op) <= EDGE_OP_MAX_UNITS);
+            }
+        }
+        let r2_after = no_key
+            .record(cypher_proto::KIND_BOT_ROUTINES, "r2")
+            .unwrap();
+        assert_eq!(r2_after["name"], "新巡检");
+        assert_eq!(r2_after["prompt"], "新".repeat(3_000));
+        assert_eq!(r2_after["runNote"]["text"], "备".repeat(1_500));
+    }
+
+    #[test]
+    fn reseal_row_skips_impossible_single_field_without_wedging_other_fields() {
+        let (ak, sealer) = ring();
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_sealer(sealer);
+        doc.put_record(
+            "bots",
+            "w1",
+            serde_json::from_value(json!({"id": "w1"})).unwrap(),
+        )
+        .unwrap();
+        // A legacy plaintext botExchanges row with an 8,000-CJK review field
+        // (~32,000 sealed units, impossible in one 16 KiB op) plus a normal question.
+        doc.put_record(
+            cypher_proto::KIND_BOT_EXCHANGES,
+            "ex1",
+            serde_json::from_value(json!({
+                "id": "ex1",
+                "botId": "w1",
+                "connectionId": "c1",
+                "direction": "incoming",
+                "question": "简单问题",
+                "askedAt": 1,
+                "review": { "send": true, "at": 2, "text": "审".repeat(8_000) }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        doc.settle_pending_locally();
+
+        let (converting, _) = RowE2e::mint(&ak, "bots", "w1", RowState::Converting, None);
+        doc.set_row_e2e("bots", "w1", &converting).unwrap();
+        assert!(doc.switch_row_on("bots", "w1", 99).unwrap());
+
+        let pending_before = doc.pending_len();
+        let pushed = doc.take_pushable();
+        assert_eq!(
+            pushed.len(),
+            pending_before,
+            "impossible single field must be skipped rather than enqueueing an unpushable batch"
+        );
+        // The fitting `question` field was still sealed and pushed (`StandIn::Omit`
+        // deletes the plain field via `Value::Null` and writes `questionSealed`).
+        let raw = doc
+            .raw_row(cypher_proto::KIND_BOT_EXCHANGES, "ex1")
+            .unwrap();
+        assert!(raw.fields.contains_key("questionSealed"));
+        assert!(!raw.fields.contains_key("question"));
+        assert_eq!(
+            doc.record(cypher_proto::KIND_BOT_EXCHANGES, "ex1").unwrap()["question"],
+            "简单问题"
+        );
+    }
 }
 
 /// `protocol/vectors/sealed-writes-v1.json`: a write to an encrypted row by

@@ -141,6 +141,15 @@ fn test_harness(runs: RecordedRuns) -> support::TestHarness {
         let started =
             support::session_started(HarnessId::Pi, "mock-1", &request.cwd, "sess", "a-1");
 
+        if request.prompt.contains("MODE:LONG_CJK_RESULT") {
+            return support::reply(
+                HarnessId::Pi,
+                &request,
+                "sess",
+                &format!("已完成文档更新与回归验收🚀\n{}", "结".repeat(2_500)),
+            );
+        }
+
         // Orchestration brief or explicit hold markers run until interrupted.
         let hold = request.prompt.starts_with("Carry out this approved plan")
             || request.prompt.contains("MODE:HOLD")
@@ -2026,6 +2035,582 @@ async fn digest_signals_and_direct_tool_once_per_turn_escalation_hint() {
         .await;
     assert_eq!(fresh_1["text"], "allow");
     assert!(fresh_1.get("hint").is_none());
+
+    rig.core.shutdown().await;
+}
+
+/// Start a full E2E-enabled single-device rig backed by an in-process
+/// `MockEdge`, real `DeviceTrust` and real `Keyring`, with `test_harness`.
+async fn start_e2e_rig() -> (Rig, support::e2e_edge::MockEdge) {
+    let edge = support::e2e_edge::MockEdge::start().await;
+    edge.set_switch(cypher_e2e::Switch::Manual);
+    let dev_id = "dev-e2e-work";
+    let keys = cypher_trust::DeviceKeys::generate(dev_id);
+    let chain = cypher_trust::TrustChain::genesis(&keys, dev_id, 1).unwrap();
+    *edge.trust.entries.lock().unwrap() = chain.entries().to_vec();
+
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("device-id"), dev_id).unwrap();
+    cypher_secrets::Secret::new(data.join("device-keys.json"))
+        .write(&keys.to_bytes())
+        .unwrap();
+
+    let runs = RecordedRuns::default();
+    let registry = cypher_engine::HarnessRegistry::new();
+    registry.register(Arc::new(test_harness(runs.clone())));
+    let config = cypher_engine::EdgeConfig::with_static_token(edge.url(), "user-e2e@org-e2e");
+    let core = support::test_engine(|| {
+        EngineCore::assemble_with_identity(
+            &data,
+            Arc::new(registry),
+            HarnessId::Pi,
+            Some(config),
+            "org-e2e",
+            "user-e2e",
+        )
+    });
+
+    let trust = cypher_engine::device_trust::DeviceTrust::open(
+        &data,
+        "user-e2e",
+        dev_id,
+        dev_id,
+        edge.trust.clone(),
+    )
+    .unwrap();
+    trust.sync().await.unwrap();
+    core.set_trust(trust.clone());
+    let routes = edge.e2e_routes();
+    let keyring =
+        cypher_engine::e2e::Keyring::open(&data, "user-e2e", Arc::new(trust), routes.clone())
+            .unwrap();
+    keyring.set_kdf_for_tests(cypher_e2e::recovery::KdfParams {
+        m: 19_456,
+        t: 1,
+        ..cypher_e2e::recovery::KdfParams::with_salt([0; 16])
+    });
+    core.set_e2e(cypher_engine::e2e::E2e {
+        keyring: keyring.clone(),
+        edge: routes,
+        convert: Default::default(),
+    });
+    wait_for(|| core.workspace.registry_synced(), "e2e registry joined").await;
+    keyring
+        .set_up("correct horse battery staple")
+        .await
+        .expect("e2e keyring setup");
+    keyring
+        .set_new_chats(true)
+        .await
+        .expect("encrypt new chats/workspaces");
+
+    let repo_path = root.path().join("sp-repo");
+    init_git_repo(&repo_path);
+    core.workspace
+        .create_space(
+            "sp-repo",
+            &core.device_id,
+            repo_path.to_str().unwrap(),
+            Some("billing".into()),
+            true,
+        )
+        .unwrap();
+    let non_git_path = root.path().join("sp-plain");
+    std::fs::create_dir_all(&non_git_path).unwrap();
+    core.workspace
+        .create_space(
+            "sp-plain",
+            &core.device_id,
+            non_git_path.to_str().unwrap(),
+            Some("plain-dir".into()),
+            false,
+        )
+        .unwrap();
+    core.workspace
+        .create_space(
+            "sp-remote",
+            "remote-device-2",
+            "/remote/app",
+            Some("remote-app".into()),
+            true,
+        )
+        .unwrap();
+
+    (
+        Rig {
+            core,
+            runs,
+            repo_path,
+            non_git_path,
+            _root: root,
+        },
+        edge,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_delegated_and_orchestrated_long_cjk_work_settles_with_delta_writes() {
+    let (rig, edge) = start_e2e_rig().await;
+
+    let bot = rig.create_bot(PlanSettings::default()).await;
+    assert!(
+        rig.core.workspace.row_e2e("bots", &bot.id).is_some(),
+        "workspace is E2E-encrypted"
+    );
+
+    // Owner message in CJK (~800 chars) + 4,000-char CJK delegate prompt +
+    // worker returning 2,500-char CJK result.
+    let owner_msg = format!("请更新示例文档并补充回归验收：{}", "指".repeat(800));
+    push_message(
+        &rig.core,
+        &bot.chat_id,
+        "owner-cjk-1",
+        MessageRole::User,
+        &owner_msg,
+        1_000,
+    );
+    let long_detail = format!("MODE:LONG_CJK_RESULT {}", "官".repeat(3_950));
+    let expected_result = format!("已完成文档更新与回归验收🚀\n{}", "结".repeat(2_500));
+
+    // 1. E2E Delegated work with long CJK detail + long CJK result settles cleanly.
+    let del_reply = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "更新示例文档并补充回归验证",
+                "project": "sp-repo",
+                "prompt": long_detail,
+                "summary": "更新示例文档页面与交互验证。",
+                "worktree": false,
+            }),
+            Some("tc-e2e-del"),
+        )
+        .await;
+    assert!(
+        del_reply.get("isError").is_none(),
+        "delegate_work must succeed under E2E: {del_reply}"
+    );
+    let del_id = rig
+        .works(&bot.id)
+        .into_iter()
+        .find(|w| w.is_delegate())
+        .expect("delegated work created")
+        .id;
+
+    // Wait for delegated worker to finish and settle to Done.
+    wait_for(
+        || rig.work(&del_id).state == WorkState::Done,
+        "E2E delegated work with long CJK detail+result settles to Done",
+    )
+    .await;
+    let del_work = rig.work(&del_id);
+    assert!(
+        del_work.body_rev.is_some(),
+        "long CJK detail backed by PlanBody"
+    );
+    assert!(
+        del_work.result_rev.is_some(),
+        "long CJK result backed by PlanResult"
+    );
+    assert!(del_work.sealed_row_units() <= p::WORK_ROW_MAX);
+    let del_raw = rig
+        .core
+        .workspace
+        .raw_row(p::KIND_BOT_WORK, &del_id)
+        .expect("raw delegated row");
+    assert!(del_raw.fields.contains_key("stepsSealed"));
+    assert!(del_raw.fields.contains_key("resultSealed"));
+    let del_wire = serde_json::to_string(&del_raw).unwrap();
+    assert!(
+        !del_wire.contains("官官官") && !del_wire.contains("结结结"),
+        "E2E wire row leaks no CJK plaintext"
+    );
+    let del_bodies = rig
+        .core
+        .doc_host
+        .open(&bot.chat_id)
+        .unwrap()
+        .doc()
+        .plan_body(&del_id)
+        .expect("planBodies for delegated work");
+    let del_text = p::PlanText::of(&del_work, Some(&del_bodies));
+    assert_eq!(del_text.detail(0), Some(long_detail.as_str()));
+    assert_eq!(del_text.result.as_deref(), Some(expected_result.as_str()));
+
+    // 2. E2E Orchestrated work: propose_plan with long CJK detail -> approve ->
+    //    delta `edit_work` (`apply_plan_level` & `finish_work`) leaves unchanged
+    //    sealed fields' clocks and ciphertexts untouched -> `finish_work` with
+    //    long CJK result settles cleanly.
+    let orch_detail = format!("编排步骤详情：{}", "设".repeat(3_900));
+    let prop_reply = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "propose_plan",
+            serde_json::json!({
+                "title": "多步骤文档更新验证计划",
+                "summary": "先改结构再补示例与验证。",
+                "steps": [
+                    { "title": "重做页面", "project": "sp-repo", "detail": orch_detail },
+                ],
+            }),
+            Some("tc-e2e-orch"),
+        )
+        .await;
+    assert!(
+        prop_reply.get("isError").is_none(),
+        "propose_plan must succeed under E2E: {prop_reply}"
+    );
+    let orch_id = rig
+        .works(&bot.id)
+        .into_iter()
+        .find(|w| !w.is_delegate())
+        .expect("orchestrated work created")
+        .id;
+
+    // Approve plan via Mutate so reconcile_work starts its coordinator thread.
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "resolveBotPlan",
+                "workId": orch_id,
+                "approve": true,
+            }),
+        )
+        .await
+        .expect("approve plan");
+    let thread_id = wait_for_some("orchestration thread started", || {
+        let w = rig.work(&orch_id);
+        (w.state == WorkState::Running)
+            .then_some(w.thread_chat_id)
+            .flatten()
+    })
+    .await;
+
+    // Snapshot raw sealed fields & clocks BEFORE delta edits (`setBotWorkLevel`
+    // -> `apply_plan_level` and `finish_work`).
+    let raw_before = rig
+        .core
+        .workspace
+        .raw_row(p::KIND_BOT_WORK, &orch_id)
+        .expect("raw running orchestrated row");
+    let title_clock_before = raw_before.clocks.get("titleSealed").cloned();
+    let title_cipher_before = raw_before.fields.get("titleSealed").cloned();
+    let instr_clock_before = raw_before.clocks.get("instructionSealed").cloned();
+    let instr_cipher_before = raw_before.fields.get("instructionSealed").cloned();
+    let summary_clock_before = raw_before.clocks.get("summarySealed").cloned();
+    let summary_cipher_before = raw_before.fields.get("summarySealed").cloned();
+    assert!(title_clock_before.is_some());
+    assert!(instr_clock_before.is_some());
+    assert!(summary_clock_before.is_some());
+
+    // Owner changes permission level -> host `apply_plan_level` runs `edit_work`
+    // touching only `appliedLevel`.
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "setBotWorkLevel",
+                "workId": orch_id,
+                "level": "read-only",
+            }),
+        )
+        .await
+        .expect("setBotWorkLevel");
+    wait_for(
+        || rig.work(&orch_id).applied_level == Some(SandboxLevel::ReadOnly),
+        "appliedLevel updated via delta edit_work",
+    )
+    .await;
+    let raw_after_level = rig
+        .core
+        .workspace
+        .raw_row(p::KIND_BOT_WORK, &orch_id)
+        .unwrap();
+    assert_eq!(
+        raw_after_level.clocks.get("titleSealed").cloned(),
+        title_clock_before,
+        "apply_plan_level delta write must not touch titleSealed"
+    );
+    assert_eq!(
+        raw_after_level.fields.get("titleSealed").cloned(),
+        title_cipher_before
+    );
+    assert_eq!(
+        raw_after_level.clocks.get("instructionSealed").cloned(),
+        instr_clock_before,
+        "apply_plan_level delta write must not touch instructionSealed"
+    );
+    assert_eq!(
+        raw_after_level.fields.get("instructionSealed").cloned(),
+        instr_cipher_before
+    );
+    assert_eq!(
+        raw_after_level.clocks.get("summarySealed").cloned(),
+        summary_clock_before,
+        "apply_plan_level delta write must not touch summarySealed"
+    );
+    assert_eq!(
+        raw_after_level.fields.get("summarySealed").cloned(),
+        summary_cipher_before
+    );
+
+    // Finish the orchestration with a long CJK result via `finish_work`.
+    let orch_result = format!("编排全部完成✅\n{}", "果".repeat(2_800));
+    let finish_reply = rig
+        .call_bot_tool(
+            &thread_id,
+            "finish_work",
+            serde_json::json!({
+                "outcome": "done",
+                "result": orch_result,
+            }),
+            None,
+        )
+        .await;
+    assert!(
+        finish_reply.get("isError").is_none(),
+        "finish_work must succeed under E2E: {finish_reply}"
+    );
+    let orch_done = rig.work(&orch_id);
+    assert_eq!(orch_done.state, WorkState::Done);
+    assert!(orch_done.result_rev.is_some());
+    assert!(orch_done.sealed_row_units() <= p::WORK_ROW_MAX);
+    let raw_after_finish = rig
+        .core
+        .workspace
+        .raw_row(p::KIND_BOT_WORK, &orch_id)
+        .unwrap();
+    // Unchanged sealed fields STILL kept their exact original clocks and ciphertexts.
+    assert_eq!(
+        raw_after_finish.clocks.get("titleSealed").cloned(),
+        title_clock_before,
+        "finish_work delta write must not re-encrypt unchanged titleSealed"
+    );
+    assert_eq!(
+        raw_after_finish.fields.get("titleSealed").cloned(),
+        title_cipher_before
+    );
+    assert_eq!(
+        raw_after_finish.clocks.get("instructionSealed").cloned(),
+        instr_clock_before,
+        "finish_work delta write must not re-encrypt unchanged instructionSealed"
+    );
+    assert_eq!(
+        raw_after_finish.clocks.get("summarySealed").cloned(),
+        summary_clock_before,
+        "finish_work delta write must not re-encrypt unchanged summarySealed"
+    );
+    let orch_bodies = rig
+        .core
+        .doc_host
+        .open(&bot.chat_id)
+        .unwrap()
+        .doc()
+        .plan_body(&orch_id)
+        .expect("planBodies for orchestrated work");
+    let orch_text = p::PlanText::of(&orch_done, Some(&orch_bodies));
+    assert_eq!(orch_text.detail(0), Some(orch_detail.as_str()));
+    assert_eq!(orch_text.result.as_deref(), Some(orch_result.as_str()));
+
+    // 3. E2E Orchestrated auto-settle (coordinator ends without calling `finish_work`).
+    let auto_detail = format!("MODE:LONG_CJK_RESULT {}", "编".repeat(3_500));
+    let auto_prop = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "propose_plan",
+            serde_json::json!({
+                "title": "自动结算长中文编排",
+                "steps": [
+                    { "title": "自动结算", "project": "sp-repo", "detail": auto_detail },
+                ],
+            }),
+            Some("tc-e2e-auto"),
+        )
+        .await;
+    assert!(auto_prop.get("isError").is_none(), "{auto_prop}");
+    let auto_id = rig
+        .works(&bot.id)
+        .into_iter()
+        .find(|w| w.title == "自动结算长中文编排")
+        .expect("auto-settle plan")
+        .id;
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "resolveBotPlan",
+                "workId": auto_id,
+                "approve": true,
+            }),
+        )
+        .await
+        .expect("approve auto-settle plan");
+    wait_for(
+        || rig.work(&auto_id).state == WorkState::Done,
+        "E2E orchestrated work auto-settles with long CJK detail+result",
+    )
+    .await;
+    let auto_done = rig.work(&auto_id);
+    assert!(auto_done.result_rev.is_some());
+    assert!(auto_done.sealed_row_units() <= p::WORK_ROW_MAX);
+    let auto_bodies = rig
+        .core
+        .doc_host
+        .open(&bot.chat_id)
+        .unwrap()
+        .doc()
+        .plan_body(&auto_id)
+        .expect("planBodies for auto-settled work");
+    let auto_text = p::PlanText::of(&auto_done, Some(&auto_bodies));
+    assert_eq!(auto_text.detail(0), Some(auto_detail.as_str()));
+    assert_eq!(auto_text.result.as_deref(), Some(expected_result.as_str()));
+
+    // 4. Legacy near-cap running row (without `body_rev`) settles cleanly via
+    //    `follow_delegate_work` -> `settle_work` when its worker finishes with
+    //    a long CJK answer, without getting stuck in `running`.
+    let now_ms = p::now_ms();
+    let worker_id = "legacy-worker-chat";
+    rig.core
+        .workspace
+        .create_chat(
+            worker_id,
+            Some("sp-repo"),
+            None,
+            None,
+            Some(rig.repo_path.to_str().unwrap().into()),
+        )
+        .unwrap();
+    let legacy_answer = format!("旧任务最终汇报：{}", "汇".repeat(2_200));
+    push_message(
+        &rig.core,
+        worker_id,
+        "legacy-ans-1",
+        MessageRole::Assistant,
+        &legacy_answer,
+        now_ms - 1_000,
+    );
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: worker_id.into(),
+        device_id: rig.core.device_id.clone(),
+        status: SessionStatus::Idle,
+        started_at: Some(chrono::DateTime::from_timestamp_millis(now_ms - 5_000).unwrap()),
+        updated_at: chrono::DateTime::from_timestamp_millis(now_ms - 1_000).unwrap(),
+        subagents: vec![],
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking: None,
+    });
+    // 3,200 CJK chars in `steps[0].detail` without `body_rev` (~13,600 sealed
+    // units before `result`, which previously blew past 14,336 on settle).
+    let legacy_work = BotWork {
+        steered: Vec::new(),
+        id: "w-legacy-stuck".into(),
+        bot_id: bot.id.clone(),
+        kind: WorkKind::Delegate,
+        context_entry_id: None,
+        worktree: Some(false),
+        title: "历史超长中文任务".into(),
+        instruction: "历史指令".into(),
+        summary: None,
+        steps: vec![p::WorkStep {
+            id: "1".into(),
+            title: "执行".into(),
+            project: Some("sp-repo".into()),
+            detail: Some("旧".repeat(3_200)),
+            state: StepState::Running,
+            sessions: vec![worker_id.into()],
+            note: None,
+            started_at: Some(now_ms - 5_000),
+            ended_at: None,
+            session_choice: Default::default(),
+        }],
+        state: WorkState::Running,
+        chat_id: bot.chat_id.clone(),
+        tool_call_id: None,
+        thread_chat_id: None,
+        created_at: now_ms - 10_000,
+        started_at: Some(now_ms - 5_000),
+        ended_at: None,
+        result: None,
+        decision: Some(p::PlanDecision {
+            approve: true,
+            at: now_ms - 10_000,
+        }),
+        stop_requested_at: None,
+        notify: false,
+        time_limit_minutes: Some(60),
+        time_added_minutes: None,
+        warned_at: None,
+        coordinator_choice: Default::default(),
+        body_rev: None,
+        result_rev: None,
+        level: None,
+        proposed_level: Some(SandboxLevel::WorkspaceWrite),
+        level_quote: None,
+        applied_level: Some(SandboxLevel::WorkspaceWrite),
+        last_seen_at: None,
+    };
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &legacy_work.id,
+            &legacy_work,
+            cypher_engine::RecordFields::All,
+        )
+        .expect("insert legacy near-cap running row");
+
+    wait_for(
+        || rig.work("w-legacy-stuck").state == WorkState::Done,
+        "legacy near-cap E2E running row settles cleanly instead of sticking",
+    )
+    .await;
+    let settled_legacy = rig.work("w-legacy-stuck");
+    assert!(settled_legacy.result_rev.is_some());
+    assert!(settled_legacy.sealed_row_units() <= p::WORK_ROW_MAX);
+    let legacy_bodies = rig
+        .core
+        .doc_host
+        .open(&bot.chat_id)
+        .unwrap()
+        .doc()
+        .plan_body("w-legacy-stuck")
+        .expect("planBodies for legacy settled work");
+    let legacy_text = p::PlanText::of(&settled_legacy, Some(&legacy_bodies));
+    assert_eq!(legacy_text.result.as_deref(), Some(legacy_answer.as_str()));
+
+    // Wait for every settled botWork row to reach MockEdge's registry room and
+    // verify zero CJK plaintext leaked anywhere on the Edge.
+    for id in [
+        del_id.as_str(),
+        orch_id.as_str(),
+        auto_id.as_str(),
+        "w-legacy-stuck",
+    ] {
+        wait_for(
+            || {
+                edge.registry
+                    .row(p::KIND_BOT_WORK, id)
+                    .and_then(|r| r.fields.get("state").cloned())
+                    == Some(serde_json::json!("done"))
+            },
+            "settled E2E botWork row synced to MockEdge",
+        )
+        .await;
+    }
+    for canary in ["官官官", "结结结", "设设设", "果果果", "汇汇汇"] {
+        assert!(
+            edge.find(canary).is_empty(),
+            "E2E canary {canary} leaked to MockEdge"
+        );
+    }
 
     rig.core.shutdown().await;
 }

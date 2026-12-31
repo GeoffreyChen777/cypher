@@ -2554,6 +2554,7 @@ impl Bots {
         // row lock; the row then names it.
         let mut row = work.clone();
         end(&mut row);
+        row.notify = true;
         let (preview, rev) = self.result_fields(row, result, now).map_err(|err| {
             tracing::warn!(work = %work.id, error = %err, "could not write a plan's full result");
             refuse(format!(
