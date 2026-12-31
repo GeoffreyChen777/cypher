@@ -33,6 +33,7 @@ import {
   appendRow,
   CHECKPOINT_BLOB,
   commitCheckpoint,
+  createChatLogCache,
   ensureChatLog,
   FRONTIER_BLOB,
   getMeta,
@@ -40,6 +41,7 @@ import {
   existingBatchSeq,
   logStats,
   MAX_ROW_BYTES,
+  resetChatLogCache,
   rowsAfter,
   setMeta
 } from "./chat-log";
@@ -73,6 +75,20 @@ const QUOTA_MAX_PUSHES = 300;
 const QUOTA_MAX_BYTES = 8 * 1024 * 1024;
 /** A stub is one short assistant message (§5.2): a few KB. */
 const MAX_STUB_BYTES = 256 * 1024;
+/** Hello capability: ephemeral live streaming deltas & peer visibility (W3-4). */
+const CAP_EPHEMERAL = "ephemeral";
+const CAP_RE = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const MAX_CAPS = 16;
+
+const helloCaps = (raw: unknown): string[] => {
+  if (!Array.isArray(raw)) return [];
+  const caps: string[] = [];
+  for (const value of raw) {
+    if (typeof value === "string" && CAP_RE.test(value) && !caps.includes(value)) caps.push(value);
+    if (caps.length === MAX_CAPS) break;
+  }
+  return caps;
+};
 
 /** `meta.mode`; absent = `chat2`. */
 export type ChatRoomMode = "chat2" | "e2e1" | "stub";
@@ -86,6 +102,14 @@ interface SocketState {
   ready?: boolean;
   /** Dialled through the `e2e1` route. */
   e2e1?: boolean;
+  /** The hello declared `caps: ["ephemeral"]`: this client understands
+   * `FRAME.stream` (0x0c) and `FRAME.peers` (0x0d) (W3-4). */
+  ephemeral?: boolean;
+}
+
+interface PeerSummary {
+  peers: number;
+  allEphemeral: boolean;
 }
 
 interface PushOutcome {
@@ -121,6 +145,10 @@ export class ChatRoom implements DurableObject {
   /** This instance ran `internalWipe`: its tables are gone. The next event
    * recreates them exactly as a fresh instance's constructor would. */
   private wiped = false;
+  /** In-memory headSeq, batchId dedupe map, and legacy index flag (W3-2). */
+  private readonly logCache = createChatLogCache();
+  /** Last `{ peers, allEphemeral }` view sent to each `ephemeral` socket (W3-4). */
+  private readonly lastPeerView = new WeakMap<WebSocket, PeerSummary>();
   /** Mirror of `meta.mode`; `undefined` = not yet read. */
   private modeCache?: ChatRoomMode;
 
@@ -188,7 +216,15 @@ export class ChatRoom implements DurableObject {
         const refused = refusal(body, "checkpoint") ?? refusal(frontier, "frontier");
         if (refused) return json({ error: "bad_envelope", reason: refused }, 400);
       }
-      const outcome = commitCheckpoint(sql, this.blobs, seqCovered, frontier, body, Date.now());
+      const outcome = commitCheckpoint(
+        sql,
+        this.blobs,
+        seqCovered,
+        frontier,
+        body,
+        Date.now(),
+        this.logCache
+      );
       if (!outcome.ok) return json({ error: outcome.error }, 409);
       this.markBackupDirty();
       return json({ ok: true, seqFloor: outcome.seqFloor, pruned: outcome.pruned });
@@ -237,7 +273,7 @@ export class ChatRoom implements DurableObject {
       const device = url.searchParams.get("device") ?? "";
       const exclude =
         url.searchParams.get("excludeOwn") === "1" && device !== "" ? device : undefined;
-      const stats = logStats(sql);
+      const stats = logStats(sql, this.logCache);
       const frontier = this.blobs.get(FRONTIER_BLOB) ?? new Uint8Array(0);
       const frames: Uint8Array[] = [encodeFrame(FRAME.state, this.stateHeader(stats), frontier)];
       // This endpoint buffers its response, unlike the WS path. Stop before
@@ -259,7 +295,7 @@ export class ChatRoom implements DurableObject {
         }
         frames.push(frame);
       }
-      if (!truncated) frames.push(encodeFrame(FRAME.rowsDone, { headSeq: headSeq(sql) }));
+      if (!truncated) frames.push(encodeFrame(FRAME.rowsDone, { headSeq: headSeq(sql, this.logCache) }));
       const total = frames.reduce((n, frame) => n + 4 + frame.length, 0);
       const body = new Uint8Array(total);
       const view = new DataView(body.buffer);
@@ -303,13 +339,13 @@ export class ChatRoom implements DurableObject {
         this.recordPush(device, false);
         return json({ error: "bad_push", reason: refused, batchId }, 400);
       }
-      const duplicateSeq = existingBatchSeq(sql, batchId);
+      const duplicateSeq = existingBatchSeq(sql, batchId, this.logCache);
       if (duplicateSeq !== undefined) return json({ batchId, seq: duplicateSeq, dup: true });
       if (!this.admitQuota(device, payload.byteLength)) {
         this.recordPush(device, false);
         return json({ error: "quota" }, 429);
       }
-      const outcome = appendRow(sql, device, batchId, payload, Date.now());
+      const outcome = appendRow(sql, device, batchId, payload, Date.now(), this.logCache);
       if (!outcome.ok) {
         this.recordPush(device, false);
         return json({ error: outcome.error }, outcome.error === "too_large" ? 413 : 400);
@@ -359,7 +395,7 @@ export class ChatRoom implements DurableObject {
       if (owner !== userId) return json({ error: "forbidden" }, 403);
       this.sweepPresence();
       return json({
-        ...logStats(sql),
+        ...logStats(sql, this.logCache),
         mode: this.mode(),
         connectedSockets: this.ctx.getWebSockets().length,
         presence: Object.fromEntries(this.presence),
@@ -384,6 +420,7 @@ export class ChatRoom implements DurableObject {
       sql.exec("DELETE FROM blobs");
       // Memory mirrors of the meta rows just wiped. An `e2e1` room stays one:
       // the next claim through its route stores the mode again.
+      resetChatLogCache(this.logCache);
       this.outcomes = new Map();
       this.outcomesDirty = false;
       this.backupDirty = false;
@@ -457,7 +494,7 @@ export class ChatRoom implements DurableObject {
       const owner = getMeta(sql, "owner");
       if (owner && owner !== userId) return json({ error: "forbidden" }, 403);
       if (this.mode() === "e2e1") return json({ error: "e2e1" }, 409);
-      const head = headSeq(sql);
+      const head = headSeq(sql, this.logCache);
       for (const ws of this.ctx.getWebSockets()) {
         try {
           ws.close(4410, "chat encrypted");
@@ -478,6 +515,9 @@ export class ChatRoom implements DurableObject {
       this.blobs.put(CHECKPOINT_BLOB, body);
       this.blobs.put(FRONTIER_BLOB, frontier);
       // Memory mirrors of what was just replaced.
+      resetChatLogCache(this.logCache);
+      this.logCache.headSeq = head;
+      this.logCache.batchIds = new Map();
       this.modeCache = "stub";
       this.outcomes = new Map();
       this.outcomesDirty = false;
@@ -533,6 +573,7 @@ export class ChatRoom implements DurableObject {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     // Memory mirrors of what was just dropped; nothing left to flush.
+    resetChatLogCache(this.logCache);
     this.outcomes = new Map();
     this.outcomesDirty = false;
     this.backupDirty = false;
@@ -559,7 +600,7 @@ export class ChatRoom implements DurableObject {
       return { owner: null, headSeq: 0, rowCount: 0, rowBytes: 0, blobBytes: 0, lastActivityAt: 0,
         sockets: this.ctx.getWebSockets().length, alarm: null, databaseSize: sql.databaseSize, mode: "chat2" };
     }
-    const stats = logStats(sql);
+    const stats = logStats(sql, this.logCache);
     const newest = [...sql.exec("SELECT COALESCE(MAX(received_at), 0) AS t FROM rows")][0]?.t as number;
     const blobBytes = [...sql.exec("SELECT COALESCE(SUM(LENGTH(bytes)), 0) AS b FROM blobs")][0]?.b as number;
     return {
@@ -581,6 +622,7 @@ export class ChatRoom implements DurableObject {
   private reopen(): void {
     if (!this.wiped) return;
     this.wiped = false;
+    resetChatLogCache(this.logCache);
     ensureChatLog(this.ctx.storage.sql);
     this.blobs = createBlobStore(this.ctx.storage.sql);
   }
@@ -616,22 +658,72 @@ export class ChatRoom implements DurableObject {
       case FRAME.presence:
         this.handlePresence(ws, state, frame.header, frame.payload);
         return;
+      case FRAME.stream:
+        this.handleStream(ws, state, frame.payload);
+        return;
       case FRAME.probe:
-        send(ws, FRAME.probeOk, { headSeq: headSeq(this.ctx.storage.sql) });
+        send(ws, FRAME.probeOk, { headSeq: headSeq(this.ctx.storage.sql, this.logCache) });
         return;
       default:
         send(ws, FRAME.error, { code: "bad_frame", message: `unexpected type ${frame.type}` });
     }
   }
 
-  async webSocketClose(_ws: WebSocket): Promise<void> {
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
+  private handleSocketDisconnect(ws: WebSocket): void {
     // Rows are written synchronously on push; only the attribution counters
     // are buffered, and this is their convergence point.
     this.flushOutcomes();
+    this.lastPeerView.delete(ws);
+    const closingState = ws.deserializeAttachment() as SocketState | null;
+    if (closingState?.ready) {
+      this.notifyPeerViews(ws, ws);
+    }
   }
 
-  async webSocketError(_ws: WebSocket): Promise<void> {
-    this.flushOutcomes();
+  /** Compute `{ peers, allEphemeral }` from `forWs`'s perspective across all
+   * live ready sockets (survives DO hibernation via attachments). */
+  private peerSummary(forWs: WebSocket, forState: SocketState, excludeWs?: WebSocket): PeerSummary {
+    const devices = new Set<string>();
+    let anonCount = 0;
+    let allEphemeral = true;
+    for (const other of this.ctx.getWebSockets()) {
+      if (other === forWs || other === excludeWs) continue;
+      const otherState = other.deserializeAttachment() as SocketState | null;
+      if (!otherState?.ready) continue;
+      if (forState.device !== "" && otherState.device === forState.device) continue;
+      if (otherState.device !== "") {
+        devices.add(otherState.device);
+      } else {
+        anonCount += 1;
+      }
+      if (!otherState.ephemeral) allEphemeral = false;
+    }
+    return { peers: devices.size + anonCount, allEphemeral };
+  }
+
+  /** Notify every OTHER ready `ephemeral`-capable socket whose peer view
+   * changed (or had no cached view after hibernation). Never sends `0x0d` to
+   * legacy sockets. */
+  private notifyPeerViews(triggerWs: WebSocket, excludeWs?: WebSocket): void {
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === triggerWs || socket === excludeWs) continue;
+      const socketState = socket.deserializeAttachment() as SocketState | null;
+      if (!socketState?.ready || !socketState.ephemeral) continue;
+      const view = this.peerSummary(socket, socketState, excludeWs);
+      const prev = this.lastPeerView.get(socket);
+      if (!prev || prev.peers !== view.peers || prev.allEphemeral !== view.allEphemeral) {
+        this.lastPeerView.set(socket, view);
+        send(socket, FRAME.peers, { allEphemeral: view.allEphemeral, peers: view.peers });
+      }
+    }
   }
 
   private handleHello(ws: WebSocket, state: SocketState, header: Record<string, unknown>): void {
@@ -639,14 +731,29 @@ export class ChatRoom implements DurableObject {
       state.device = header.device;
     }
     state.ready = true;
+    const caps = helloCaps(header.caps);
+    state.ephemeral = caps.includes(CAP_EPHEMERAL);
     ws.serializeAttachment(state);
     const sql = this.ctx.storage.sql;
-    const stats = logStats(sql);
+    const stats = logStats(sql, this.logCache);
     const frontier = this.blobs.get(FRONTIER_BLOB) ?? new Uint8Array(0);
+    const baseHeader = this.stateHeader(stats);
+    let stateHeader = baseHeader;
+    if (state.ephemeral) {
+      const summary = this.peerSummary(ws, state);
+      this.lastPeerView.set(ws, summary);
+      stateHeader = {
+        ...baseHeader,
+        ephemeral: true,
+        peers: summary.peers,
+        allEphemeral: summary.allEphemeral
+      };
+    }
     // Metadata + frontier only — the CLIENT decides what to load next
     // (frontier included in local doc → rows only; not included → GET
     // /checkpoint first; cursor > headSeq → server lost state, re-seed).
-    send(ws, FRAME.state, this.stateHeader(stats), frontier);
+    send(ws, FRAME.state, stateHeader, frontier);
+    this.notifyPeerViews(ws);
   }
 
   private handleRowsReq(ws: WebSocket, state: SocketState, header: Record<string, unknown>): void {
@@ -660,7 +767,7 @@ export class ChatRoom implements DurableObject {
     for (const row of rowsAfter(sql, after, exclude)) {
       send(ws, FRAME.row, { seq: row.seq, device: row.device, batchId: row.batchId }, row.bytes);
     }
-    send(ws, FRAME.rowsDone, { headSeq: headSeq(sql) });
+    send(ws, FRAME.rowsDone, { headSeq: headSeq(sql, this.logCache) });
   }
 
   private handlePush(
@@ -691,7 +798,7 @@ export class ChatRoom implements DurableObject {
       send(ws, FRAME.error, { code: "bad_push", message: `not a row envelope: ${refused}`, batchId });
       return;
     }
-    const existingSeq = existingBatchSeq(this.ctx.storage.sql, batchId);
+    const existingSeq = existingBatchSeq(this.ctx.storage.sql, batchId, this.logCache);
     if (existingSeq !== undefined) {
       send(ws, FRAME.ack, { batchId, seq: existingSeq, dup: true });
       return;
@@ -702,7 +809,7 @@ export class ChatRoom implements DurableObject {
       return;
     }
     const sql = this.ctx.storage.sql;
-    const outcome = appendRow(sql, state.device, batchId, payload, Date.now());
+    const outcome = appendRow(sql, state.device, batchId, payload, Date.now(), this.logCache);
     if (!outcome.ok) {
       this.recordPush(state.device, false);
       send(ws, FRAME.error, {
@@ -754,6 +861,45 @@ export class ChatRoom implements DurableObject {
       const socketState = socket.deserializeAttachment() as SocketState | null;
       if (!socketState?.ready) continue;
       send(socket, FRAME.presence, { device: state.device, at }, payload);
+    }
+  }
+
+  /** Pure in-memory WebSocket relay for ephemeral streaming deltas (W3-4):
+   * 0 SQLite writes, 0 backupDirty, 0 outcomes, no ack, never sent to legacy
+   * sockets without `ephemeral`. */
+  private handleStream(ws: WebSocket, state: SocketState, payload: Uint8Array): void {
+    if (!state.ready || !state.ephemeral) {
+      send(ws, FRAME.error, {
+        code: "bad_stream",
+        message: "stream requires hello with ephemeral capability"
+      });
+      return;
+    }
+    if (this.mode() === "stub") {
+      send(ws, FRAME.error, {
+        code: "bad_stream",
+        message: "encrypted chat: update Cypher"
+      });
+      return;
+    }
+    if (payload.byteLength === 0) {
+      send(ws, FRAME.error, { code: "bad_stream", message: "empty stream payload" });
+      return;
+    }
+    if (payload.byteLength > MAX_ROW_BYTES) {
+      send(ws, FRAME.error, { code: "too_large", message: "stream payload exceeds max row bytes" });
+      return;
+    }
+    const refused = this.socketE2e1(state) ? refusal(payload, "row") : undefined;
+    if (refused) {
+      send(ws, FRAME.error, { code: "bad_stream", message: `not a row envelope: ${refused}` });
+      return;
+    }
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === ws) continue;
+      const socketState = socket.deserializeAttachment() as SocketState | null;
+      if (!socketState?.ready || !socketState.ephemeral) continue;
+      send(socket, FRAME.stream, { device: state.device }, payload);
     }
   }
 
@@ -842,7 +988,7 @@ export class ChatRoom implements DurableObject {
       this.backupDirty = false;
       return; // idle: stop the chain
     }
-    const head = headSeq(sql);
+    const head = headSeq(sql, this.logCache);
     if (head > Number(getMeta(sql, "backupSeq") ?? "0")) {
       const rows = [...rowsAfter(sql, 0)].map((row) => ({
         seq: row.seq,
@@ -856,7 +1002,7 @@ export class ChatRoom implements DurableObject {
         `backup/chat2/${this.ctx.id.toString()}/latest.json`,
         JSON.stringify({
           at: Date.now(),
-          ...logStats(sql),
+          ...logStats(sql, this.logCache),
           checkpoint: checkpoint ? encodeBase64(checkpoint) : null,
           frontier: frontier ? encodeBase64(frontier) : null,
           rows

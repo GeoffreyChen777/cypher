@@ -16,13 +16,96 @@ import {
 } from "./notifications-model";
 
 interface Recipient { id: string; lease: string; installationId: string; epoch: number }
-interface SessionTarget { clientId: string; platform: "desktop" | "ios"; at: number }
+export interface SessionTarget { clientId: string; platform: "desktop" | "ios"; at: number }
+interface ActivityTargetEntry { chatId: string; at: number }
+interface SocketActivityAttachment {
+  activity?: Activity;
+  activityTargets?: ActivityTargetEntry[];
+}
 interface BadgeJob extends BadgeSnapshot { id: string; due: number; expires: number; attempt: number }
 type UnreadEvent = Pick<
   Notice,
   "id" | "chatId" | "projectId" | "kind" | "eventKind" | "sourceKind" | "standingRoutine" |
   "child" | "eventAt" | "workspace" | "item" | "needsActive" | "from"
 >;
+
+/** Retention window for in-memory ephemeral activity entries (matches legacy 10 min trim). */
+const ACTIVITY_RETAIN_MS = 600_000;
+/** Max client activity entries kept in memory. */
+const MAX_EPHEMERAL_ACTIVITIES = 64;
+/** Max per-chat foreground targets kept in memory. */
+const MAX_EPHEMERAL_TARGETS = 256;
+/** Max recent foreground chat targets persisted on one WebSocket attachment
+ * (keeps serialized attachment well below Cloudflare's 2 KiB limit). */
+const MAX_WS_TARGETS = 6;
+const MAX_WS_ATTACHMENT_BYTES = 1800;
+
+const readSocketActivity = (ws: WebSocket): SocketActivityAttachment | undefined => {
+  try {
+    const raw = ws.deserializeAttachment();
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const obj = raw as Record<string, unknown>;
+    const a = obj.activity;
+    const activity = a && typeof a === "object" && !Array.isArray(a) &&
+      typeof (a as Activity).clientId === "string" &&
+      typeof (a as Activity).sequence === "number" &&
+      typeof (a as Activity).receivedAt === "number"
+      ? a as Activity
+      : undefined;
+    const rawTargets = obj.activityTargets;
+    const activityTargets = Array.isArray(rawTargets)
+      ? rawTargets.filter((entry): entry is ActivityTargetEntry =>
+        !!entry && typeof entry === "object" && !Array.isArray(entry) &&
+        typeof (entry as ActivityTargetEntry).chatId === "string" &&
+        typeof (entry as ActivityTargetEntry).at === "number"
+      )
+      : undefined;
+    if (!activity && !activityTargets?.length) return undefined;
+    return { ...(activity ? { activity } : {}), ...(activityTargets?.length ? { activityTargets } : {}) };
+  } catch {
+    return undefined;
+  }
+};
+
+const writeSocketActivity = (ws: WebSocket, activity: Activity, now: number): void => {
+  try {
+    const raw = ws.deserializeAttachment();
+    const base: Record<string, unknown> =
+      raw && typeof raw === "object" && !Array.isArray(raw) ? { ...(raw as Record<string, unknown>) } : {};
+    const prev = readSocketActivity(ws);
+    const sameClient = prev?.activity?.clientId === activity.clientId &&
+      prev.activity.platform === activity.platform;
+    let targets: ActivityTargetEntry[] = sameClient && prev?.activityTargets
+      ? [...prev.activityTargets]
+      : [];
+    if (activity.chatId && activity.foreground) {
+      targets = targets.filter(entry => entry.chatId !== activity.chatId);
+      targets.push({ chatId: activity.chatId, at: now });
+      if (targets.length > MAX_WS_TARGETS) targets = targets.slice(-MAX_WS_TARGETS);
+    }
+    const build = (list: ActivityTargetEntry[]) => {
+      const next: Record<string, unknown> = { ...base, activity };
+      if (list.length) next.activityTargets = list;
+      else delete next.activityTargets;
+      return next;
+    };
+    const encoder = new TextEncoder();
+    let next = build(targets);
+    while (targets.length > 0 && encoder.encode(JSON.stringify(next)).byteLength > MAX_WS_ATTACHMENT_BYTES) {
+      targets = targets.slice(1);
+      next = build(targets);
+    }
+    ws.serializeAttachment(next);
+  } catch {
+    /* socket closed or attachment unavailable */
+  }
+};
+
+const newerTarget = (a: SessionTarget | undefined, b: SessionTarget | undefined): SessionTarget | undefined => {
+  if (!a) return b;
+  if (!b) return a;
+  return b.at > a.at ? b : a;
+};
 
 function asyncChildren(fields: Row["fields"] | undefined) {
   const runs = (Array.isArray(fields?.subagents) ? fields.subagents : []).slice(0, 32)
@@ -49,8 +132,16 @@ const deferDue = (now: number, target: SessionTarget | undefined): number =>
     : now + 15_000;
 
 /** Per-user, durable policy/outbox. Writes run inside the registry's row
- * mutation event, not a best-effort network callback after committing it. */
+ * mutation event, not a best-effort network callback after committing it.
+ * Ephemeral viewport activity leases live in WebSocket attachments (surviving
+ * hibernation with 0 SQLite writes) plus in-memory fallback maps for HTTP
+ * callers (W3-1). */
 export class Notifications {
+  /** In-memory ephemeral activity fallback for HTTP callers and non-accepted test sockets. */
+  private readonly ephemeralActivities = new Map<string, Activity>();
+  /** In-memory per-chat last foreground target fallback (0 SQLite writes). */
+  private readonly ephemeralTargets = new Map<string, SessionTarget>();
+
   constructor(
     private ctx: DurableObjectState, private env: Env,
     private row: (kind: string, id: string) => Row | undefined,
@@ -523,7 +614,7 @@ export class Notifications {
     // Remember the dedupe marker even if the viewer leaves before flush.
     // Already opened on another device after the host stamped the event
     // (the desktop marks a session it is showing seen immediately).
-    if (iosViewingChat(notice.chatId, this.get<Activity[]>("activity") ?? [], notice.at) ||
+    if (iosViewingChat(notice.chatId, this.currentActivities(notice.at), notice.at) ||
         this.seenSince(notice.chatId, notice.eventAt)) {
       this.clearUnread(notice.chatId);
       return "read";
@@ -541,7 +632,68 @@ export class Notifications {
       ? { ...defaultNotificationSettings(), ...stored, standingRoutines: stored.standingRoutines === true }
       : defaultNotificationSettings();
   }
-  private target(chatId: string): SessionTarget | undefined { return this.get<SessionTarget>(`target:${chatId}`); }
+  /** Current ephemeral activity leases across live WebSocket attachments
+   * (surviving DO hibernation) and the in-memory HTTP fallback map (W3-1). */
+  currentActivities(now = Date.now(), extraWs?: WebSocket): Activity[] {
+    const byClient = new Map<string, Activity>();
+    const consider = (entry: Activity | undefined) => {
+      if (!entry || now - entry.receivedAt >= ACTIVITY_RETAIN_MS) return;
+      const existing = byClient.get(entry.clientId);
+      if (!existing || entry.sequence > existing.sequence ||
+          (entry.sequence === existing.sequence && entry.receivedAt > existing.receivedAt)) {
+        byClient.set(entry.clientId, entry);
+      }
+    };
+    for (const entry of this.ephemeralActivities.values()) consider(entry);
+    for (const ws of this.ctx.getWebSockets()) consider(readSocketActivity(ws)?.activity);
+    if (extraWs) consider(readSocketActivity(extraWs)?.activity);
+    return [...byClient.values()];
+  }
+  /** Latest known activity for `clientId` (including entries past `ACTIVITY_RETAIN_MS`
+   * while still attached/cached so client sequence ordering cannot regress). */
+  private latestActivityFor(clientId: string, extraWs?: WebSocket): Activity | undefined {
+    let best = this.ephemeralActivities.get(clientId);
+    const consider = (entry: Activity | undefined) => {
+      if (!entry || entry.clientId !== clientId) return;
+      if (!best || entry.sequence > best.sequence ||
+          (entry.sequence === best.sequence && entry.receivedAt > best.receivedAt)) {
+        best = entry;
+      }
+    };
+    for (const ws of this.ctx.getWebSockets()) consider(readSocketActivity(ws)?.activity);
+    if (extraWs) consider(readSocketActivity(extraWs)?.activity);
+    return best;
+  }
+  /** Derive the latest foreground session target for `chatId` from live
+   * WebSocket attachments, the in-memory fallback map, and read-only legacy
+   * `notify_kv` rows from pre-Wave-3 rooms (never writes new `target:*` rows). */
+  currentTarget(chatId: string): SessionTarget | undefined {
+    let best: SessionTarget | undefined = this.ephemeralTargets.get(chatId);
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = readSocketActivity(ws);
+      const a = att?.activity;
+      if (!a) continue;
+      if (a.foreground && a.chatId === chatId) {
+        best = newerTarget(best, { clientId: a.clientId, platform: a.platform, at: a.receivedAt });
+      }
+      if (att.activityTargets) {
+        for (const entry of att.activityTargets) {
+          if (entry.chatId === chatId) {
+            best = newerTarget(best, { clientId: a.clientId, platform: a.platform, at: entry.at });
+          }
+        }
+      }
+    }
+    const legacy = this.get<SessionTarget>(`target:${chatId}`);
+    if (legacy && typeof legacy.clientId === "string" &&
+        (legacy.platform === "desktop" || legacy.platform === "ios") &&
+        typeof legacy.at === "number") {
+      // Ephemeral/WS target wins ties over a legacy SQLite row.
+      best = newerTarget(legacy, best);
+    }
+    return best;
+  }
+  private target(chatId: string): SessionTarget | undefined { return this.currentTarget(chatId); }
   /** The session went (back) to work at host time `at`: any question asked
    * before it has been answered. */
   private resumed(chatId: string, at: number): void {
@@ -583,18 +735,38 @@ export class Notifications {
    * `undefined` = the report was a duplicate or arrived out of order and
    * changed nothing; it must not replay a historical read, refresh a lease or
    * route a new event to an old page. */
-  applyActivity(body: Record<string, unknown>): string[] | undefined {
+  applyActivity(body: Record<string, unknown>, ws?: WebSocket): string[] | undefined {
     if (!notificationsAvailable(this.env)) return undefined;
     const now = Date.now(), id = identifier(body.clientId);
-    const current = this.get<Activity[]>("activity") ?? [];
-    const previous = current.find(a => a.clientId === id);
+    const previous = this.latestActivityFor(id, ws);
     const activity = parseActivity(body, previous, now);
     if (activity === previous) return undefined;
-    const remaining = current.filter(a => a.clientId !== id && now - a.receivedAt < 600_000);
-    this.set("activity", [...remaining.slice(-63), activity]);
+    // W3-1: store ephemeral activity in the reporting WebSocket attachment
+    // (survives DO hibernation with 0 SQLite writes) plus bounded in-memory
+    // fallback maps for HTTP callers — never write `activity` or `target:*`
+    // to `notify_kv`.
+    if (ws) writeSocketActivity(ws, activity, now);
+    for (const [key, existing] of this.ephemeralActivities) {
+      if (now - existing.receivedAt >= ACTIVITY_RETAIN_MS) this.ephemeralActivities.delete(key);
+    }
+    this.ephemeralActivities.delete(id);
+    this.ephemeralActivities.set(id, activity);
+    while (this.ephemeralActivities.size > MAX_EPHEMERAL_ACTIVITIES) {
+      const oldest = this.ephemeralActivities.keys().next().value;
+      if (oldest === undefined) break;
+      this.ephemeralActivities.delete(oldest);
+    }
     const readEventIds: string[] = [];
     if (activity.chatId && activity.foreground) {
-      this.set(`target:${activity.chatId}`, { clientId: activity.clientId, platform: activity.platform, at: now });
+      this.ephemeralTargets.delete(activity.chatId);
+      this.ephemeralTargets.set(activity.chatId, {
+        clientId: activity.clientId, platform: activity.platform, at: now
+      });
+      while (this.ephemeralTargets.size > MAX_EPHEMERAL_TARGETS) {
+        const oldest = this.ephemeralTargets.keys().next().value;
+        if (oldest === undefined) break;
+        this.ephemeralTargets.delete(oldest);
+      }
       if (activity.platform === "ios") {
         // Atomically retire only events that already exist for this chat.
         // Keep enqueued:<chat> intact so mirror replay cannot recreate them.
@@ -734,21 +906,21 @@ export class Notifications {
   /** Handle an `event` or `activity` report from either HTTP or the registry
    * WebSocket (`t: "notify"`), returning the exact status and JSON payload so
    * both transports behave identically (N2). */
-  handleReport(path: "event" | "activity", rawBody: unknown): { status: number; body: Record<string, unknown> } {
+  handleReport(path: "event" | "activity", rawBody: unknown, ws?: WebSocket): { status: number; body: Record<string, unknown> } {
     try {
       const body = object(rawBody);
       return {
         status: 200,
-        body: path === "activity" ? this.handleActivityReport(body) : this.handleEventReport(body)
+        body: path === "activity" ? this.handleActivityReport(body, ws) : this.handleEventReport(body)
       };
     } catch {
       return { status: 400, body: { error: "invalid_request" } };
     }
   }
 
-  private handleActivityReport(body: Record<string, unknown>): Record<string, unknown> {
+  private handleActivityReport(body: Record<string, unknown>, ws?: WebSocket): Record<string, unknown> {
     if (!notificationsAvailable(this.env)) return { ok: true, available: false };
-    const readEventIds = this.applyActivity(body);
+    const readEventIds = this.applyActivity(body, ws);
     if (readEventIds === undefined) {
       return { ok: true, available: true, scope: this.scope(), readEventIds: [], ...this.badge() };
     }
@@ -1137,6 +1309,18 @@ export class Notifications {
     for (const prefix of CHAT_STATE_KEYS) sql.exec("DELETE FROM notify_kv WHERE key=?", `${prefix}:${chatId}`);
     sql.exec("DELETE FROM notify_unread WHERE chat_id=?", chatId);
     for (const { notice } of this.events()) if (notice.chatId === chatId) this.remove(notice.id);
+    this.ephemeralTargets.delete(chatId);
+    for (const ws of this.ctx.getWebSockets()) {
+      const att = readSocketActivity(ws);
+      if (!att?.activityTargets?.some(entry => entry.chatId === chatId)) continue;
+      const raw = ws.deserializeAttachment();
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const next = { ...(raw as Record<string, unknown>) };
+      const filtered = att.activityTargets.filter(entry => entry.chatId !== chatId);
+      if (filtered.length) next.activityTargets = filtered;
+      else delete next.activityTargets;
+      try { ws.serializeAttachment(next); } catch { /* socket closed */ }
+    }
   }
   clearPending(): void {
     this.ctx.storage.sql.exec("DELETE FROM notify_events");
@@ -1174,12 +1358,14 @@ export class Notifications {
           !attends(this.attention(chat), notice.kind) || !stillValid) {
         this.remove(notice.id); this.clearUnread(notice.chatId, notice.id); continue;
       }
-      const decision = notificationDecision(notice, this.settings(), this.get<Activity[]>("activity") ?? [], Date.now());
+      const activitiesNow = Date.now();
+      const activities = this.currentActivities(activitiesNow);
+      const decision = notificationDecision(notice, this.settings(), activities, activitiesNow);
       if (decision === "drop") {
         this.remove(notice.id);
         // Alert expiry is not "read". Delivered/unread badges survive the
         // short APNs retry window; pruning handles disabled/muted/deleted rows.
-        if (iosViewingChat(notice.chatId, this.get<Activity[]>("activity") ?? [], Date.now())) {
+        if (iosViewingChat(notice.chatId, activities, activitiesNow)) {
           this.clearUnread(notice.chatId, notice.id);
         }
         continue;
@@ -1209,9 +1395,11 @@ export class Notifications {
         // APNs. Never send a retired event to another device, or resurrect it
         // for retry. A request already accepted by APNs cannot be recalled.
         if (!this.events().some(e => e.notice.id === notice.id)) break;
-        if (notificationDecision(notice, this.settings(), this.get<Activity[]>("activity") ?? [], Date.now()) === "drop") {
+        const checkNow = Date.now();
+        const checkActivities = this.currentActivities(checkNow);
+        if (notificationDecision(notice, this.settings(), checkActivities, checkNow) === "drop") {
           this.remove(notice.id);
-          if (iosViewingChat(notice.chatId, this.get<Activity[]>("activity") ?? [], Date.now())) {
+          if (iosViewingChat(notice.chatId, checkActivities, checkNow)) {
             this.clearUnread(notice.chatId, notice.id);
           }
           break;

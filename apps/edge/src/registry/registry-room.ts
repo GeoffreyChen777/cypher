@@ -31,7 +31,7 @@ import { applyOp, validateOp, type Op, type Row } from "./registry-core";
 import { KEPT_ROOM_KINDS, roomDocIds } from "./room-owners";
 import { AUTH_USER_HEADER, type Env } from "../env";
 import { Notifications } from "../notifications/notifications";
-import { MAX_NOTIFICATION_BODY_BYTES } from "../notifications/notifications-model";
+import { MAX_NOTIFICATION_BODY_BYTES, type Activity } from "../notifications/notifications-model";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Tombstones older than this are purged; cursors from before the purge
@@ -58,6 +58,17 @@ interface SocketState {
   /** The hello declared `caps: ["notify"]`: this client understands the
    * `notify` / `notified` request-reply pair (N2, docs/design/do-cost.md). */
   notify?: boolean;
+  /** The hello declared `caps: ["conn_presence"]`: this client derives peer
+   * liveness from live WebSockets + `presence_gone` / `presence_mode` (W3-5).
+   * Clients without it redial on unknown `t`, so they must never receive
+   * `presence_gone` or `presence_mode`. */
+  connPresence?: boolean;
+  /** Epoch ms when this socket completed `hello` (for hibernation presence reconstruction). */
+  connectedAt?: number;
+  /** Normalized ephemeral viewport activity for W3-1 (survives hibernation with 0 SQLite writes). */
+  activity?: Activity;
+  /** Bounded recent foreground chat targets for W3-1 across hibernation. */
+  activityTargets?: { chatId: string; at: number }[];
 }
 
 /** The E2E head the user's TrustRoom pushes with its chain length
@@ -79,6 +90,8 @@ const CAP_TRUST = "trust";
 const CAP_E2E1 = "e2e1";
 /** Hello capability: notification reports over the registry socket (N2, docs/design/do-cost.md). */
 const CAP_NOTIFY = "notify";
+/** Hello capability: connection-derived presence (`presence_gone` / `presence_mode`, W3-5). */
+const CAP_CONN_PRESENCE = "conn_presence";
 /** `device_seen`: a device's row is rewritten at most this often (its caps
  * changing writes at once), kept this long, and listed this many at most. */
 const SEEN_WRITE_MS = 60 * 60 * 1000;
@@ -129,6 +142,10 @@ export class RegistryRoom implements DurableObject {
    * reads it; losing an unflushed delta to hibernation costs only precision. */
   private outcomes?: Map<string, PushOutcome>;
   private outcomesDirty = false;
+  /** Mirror of the monotonic `seq` counter (`undefined` = not yet seeded).
+   * Seeded lazily from `max(MAX(rows.seq), meta.seq, gcFloor)` so pushes incur
+   * 0 `meta:seq` writes; persisted only on `/reset` and tombstone GC (W3-2). */
+  private currentSeq?: number;
   /** Mirror of `meta:backupDirty` (`undefined` = not yet read), so a batch
    * arriving at an already-dirty room does not rewrite the same flag. */
   private backupDirty?: boolean;
@@ -142,6 +159,8 @@ export class RegistryRoom implements DurableObject {
   private trustSubscribing?: Promise<void>;
   /** device → the `device_seen` row as last read or written. Memory-only. */
   private readonly seen = new Map<string, { at: number; caps: string }>();
+  /** Last `legacyPeers` value sent to each `conn_presence` socket (W3-5). */
+  private readonly lastLegacyPeers = new WeakMap<WebSocket, boolean>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     this.ctx = ctx;
@@ -186,7 +205,14 @@ export class RegistryRoom implements DurableObject {
   }
 
   private seq(): number {
-    return Number(this.getMeta("seq") ?? "0");
+    if (this.currentSeq === undefined) {
+      const maxRowSeq = Number(
+        [...this.ctx.storage.sql.exec("SELECT COALESCE(MAX(seq), 0) AS m FROM rows")][0]?.m ?? 0
+      );
+      const metaSeq = Number(this.getMeta("seq") ?? "0");
+      this.currentSeq = Math.max(maxRowSeq, metaSeq, this.gcFloor());
+    }
+    return this.currentSeq;
   }
 
   private gcFloor(): number {
@@ -324,7 +350,7 @@ export class RegistryRoom implements DurableObject {
         full,
         gcFloor,
         rows: full ? this.rowsSince(0) : this.rowsSince(cursor),
-        presence: Object.fromEntries(this.presence)
+        presence: this.presenceSnapshot(Date.now())
       });
     }
 
@@ -354,7 +380,9 @@ export class RegistryRoom implements DurableObject {
       this.notifications.clearPending();
       this.ctx.storage.sql.exec("DELETE FROM rows");
       this.ctx.storage.sql.exec("DELETE FROM meta");
+      this.setMeta("seq", "0");
       // Memory mirrors of the meta rows just wiped.
+      this.currentSeq = 0;
       this.outcomes = new Map();
       this.outcomesDirty = false;
       this.backupDirty = false;
@@ -412,17 +440,82 @@ export class RegistryRoom implements DurableObject {
     }
   }
 
-  async webSocketClose(): Promise<void> {
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.handleSocketDisconnect(ws);
+  }
+
+  /** Merge in-memory `this.presence` with live ready sockets from
+   * `ctx.getWebSockets()` attachments so connected `conn_presence` devices
+   * appear online even across DO hibernation (W3-5). */
+  private presenceSnapshot(now: number): Record<string, number> {
+    const merged: Record<string, number> = Object.fromEntries(this.presence);
+    for (const socket of this.ctx.getWebSockets()) {
+      const socketState = socket.deserializeAttachment() as SocketState | null;
+      if (!socketState?.ready || socketState.device === "") continue;
+      if (socketState.connPresence) {
+        merged[socketState.device] = Math.max(merged[socketState.device] ?? 0, now);
+      } else if (socketState.connectedAt !== undefined) {
+        merged[socketState.device] = Math.max(merged[socketState.device] ?? 0, socketState.connectedAt);
+      }
+    }
+    return merged;
+  }
+
+  /** True iff any OTHER ready socket (on a different device when `forState.device`
+   * is non-empty) does not have `connPresence === true` (W3-5). */
+  private hasLegacyPeers(forWs: WebSocket, forState: SocketState, excludeWs?: WebSocket): boolean {
+    for (const other of this.ctx.getWebSockets()) {
+      if (other === forWs || other === excludeWs) continue;
+      const otherState = other.deserializeAttachment() as SocketState | null;
+      if (!otherState?.ready) continue;
+      if (forState.device !== "" && otherState.device === forState.device) continue;
+      if (!otherState.connPresence) return true;
+    }
+    return false;
+  }
+
+  private handleSocketDisconnect(ws: WebSocket): void {
     // Rows are written synchronously on push; only the attribution counters
     // are buffered, and this is their convergence point.
     this.flushOutcomes();
-  }
-
-  async webSocketError(): Promise<void> {
-    this.flushOutcomes();
+    this.lastLegacyPeers.delete(ws);
+    const state = ws.deserializeAttachment() as SocketState | null;
+    if (!state?.ready) return;
+    const remaining = this.ctx.getWebSockets().filter((other) => other !== ws);
+    const deviceStillConnected =
+      state.device !== "" &&
+      remaining.some((other) => {
+        const otherState = other.deserializeAttachment() as SocketState | null;
+        return Boolean(otherState?.ready && otherState.device === state.device);
+      });
+    const now = Date.now();
+    if (state.device !== "" && !deviceStillConnected) {
+      this.presence.delete(state.device);
+      // NEVER send `presence_gone` to legacy sockets without `conn_presence`.
+      for (const other of remaining) {
+        const otherState = other.deserializeAttachment() as SocketState | null;
+        if (!otherState?.ready || !otherState.connPresence) continue;
+        send(other, { t: "presence_gone", device: state.device, at: now });
+      }
+    }
+    for (const other of remaining) {
+      const otherState = other.deserializeAttachment() as SocketState | null;
+      if (!otherState?.ready || !otherState.connPresence) continue;
+      const nextLegacy = this.hasLegacyPeers(other, otherState, ws);
+      const prevLegacy = this.lastLegacyPeers.get(other);
+      if (prevLegacy === undefined || prevLegacy !== nextLegacy) {
+        this.lastLegacyPeers.set(other, nextLegacy);
+        send(other, { t: "presence_mode", legacyPeers: nextLegacy });
+      }
+    }
   }
 
   private handleHello(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
+    const now = Date.now();
     const cursor = typeof frame.cursor === "number" && frame.cursor >= 0 ? frame.cursor : null;
     if (typeof frame.device === "string" && frame.device.length > 0) {
       state.device = frame.device;
@@ -432,7 +525,12 @@ export class RegistryRoom implements DurableObject {
     state.trust = caps.includes(CAP_TRUST);
     state.e2e1 = caps.includes(CAP_E2E1);
     state.notify = caps.includes(CAP_NOTIFY);
+    state.connPresence = caps.includes(CAP_CONN_PRESENCE);
+    state.connectedAt = now;
     ws.serializeAttachment(state);
+    if (state.device !== "") {
+      this.presence.set(state.device, now);
+    }
     this.recordSeen(state.device, caps);
     const trustLength = state.trust ? this.trustLength() : undefined;
     const e2eHead = state.trust && state.e2e1 ? this.e2eHead() : undefined;
@@ -447,18 +545,41 @@ export class RegistryRoom implements DurableObject {
     // (former) or re-seeding the server (latter; see registry.rs).
     const full = cursor === null || cursor < gcFloor || cursor > seq;
     const rows = full ? this.rowsSince(0) : this.rowsSince(cursor);
+    const legacyPeers = state.connPresence ? this.hasLegacyPeers(ws, state) : undefined;
+    if (state.connPresence) this.lastLegacyPeers.set(ws, legacyPeers!);
     send(ws, {
       t: "state",
       seq,
       full,
       gcFloor,
       rows,
-      presence: Object.fromEntries(this.presence),
+      presence: this.presenceSnapshot(now),
       ...(trustLength === undefined ? {} : { trust: { length: trustLength, ...(e2eHead ? { e2e: e2eHead } : {}) } }),
       // Shipped clients get the `state` they always got (§8.2).
       ...(state.e2e1 ? { clients: this.clients() } : {}),
-      ...(state.notify ? { notify: true } : {})
+      ...(state.notify ? { notify: true } : {}),
+      ...(state.connPresence ? { connPresence: true, legacyPeers } : {})
     });
+    // Notify already-connected peers: `presence` whenever a `conn_presence`
+    // socket is involved (so connection-derived peers learn of joins without
+    // waiting for 15s beats), and `presence_mode` ONLY to `conn_presence`
+    // sockets whose `legacyPeers` flipped.
+    for (const other of this.ctx.getWebSockets()) {
+      if (other === ws) continue;
+      const otherState = other.deserializeAttachment() as SocketState | null;
+      if (!otherState?.ready) continue;
+      if (state.device !== "" && (state.connPresence || otherState.connPresence)) {
+        send(other, { t: "presence", device: state.device, at: now });
+      }
+      if (otherState.connPresence) {
+        const nextLegacy = this.hasLegacyPeers(other, otherState);
+        const prevLegacy = this.lastLegacyPeers.get(other);
+        if (prevLegacy === undefined || prevLegacy !== nextLegacy) {
+          this.lastLegacyPeers.set(other, nextLegacy);
+          send(other, { t: "presence_mode", legacyPeers: nextLegacy });
+        }
+      }
+    }
   }
 
   // ── devices seen (docs/design/e2e-chats.md §8.2) ──────────────────────────
@@ -708,10 +829,10 @@ export class RegistryRoom implements DurableObject {
     }
     if (applied > 0) {
       for (const row of touched.values()) this.saveRow(row);
+      this.currentSeq = nextSeq;
       const changes = [...touched].map(([key, after]) => ({ before: originals.get(key), after }));
       this.notifications.observe(changes, device);
       this.wipes.observe(changes, userId);
-      this.setMeta("seq", String(nextSeq));
       this.markBackupDirty();
     }
     const seq = applied > 0 ? nextSeq : this.seq();
@@ -742,7 +863,7 @@ export class RegistryRoom implements DurableObject {
     // payload must not take the socket down — presence is liveness first.
     if (frame.activity && typeof frame.activity === "object") {
       try {
-        this.notifications.applyActivity(frame.activity as Record<string, unknown>);
+        this.notifications.applyActivity(frame.activity as Record<string, unknown>, ws);
       } catch {
         /* ignore: an invalid refresh simply lets the lease lapse */
       }
@@ -777,7 +898,7 @@ export class RegistryRoom implements DurableObject {
       send(ws, { t: "notified", id, status: 400, body: { error: "invalid_request" } });
       return;
     }
-    const reply = this.notifications.handleReport(path, body);
+    const reply = this.notifications.handleReport(path, body, ws);
     send(ws, { t: "notified", id, status: reply.status, body: reply.body });
   }
 
@@ -891,7 +1012,11 @@ export class RegistryRoom implements DurableObject {
       purgedMaxSeq = Math.max(purgedMaxSeq, raw.seq as number);
     }
     if (purgedMaxSeq > 0) {
+      const current = this.seq();
       this.ctx.storage.sql.exec("DELETE FROM rows WHERE deleted = 1 AND del_hlc < ?", horizonHlc);
+      // Persist `meta:seq` whenever tombstones are purged so `seq` can never
+      // regress across hibernation even if the highest-seq row was purged (W3-2).
+      this.setMeta("seq", String(current));
       this.setMeta("gcFloor", String(Math.max(this.gcFloor(), purgedMaxSeq)));
       this.setMeta("lastGcAt", String(Date.now()));
     }

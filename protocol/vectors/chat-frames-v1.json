@@ -1,12 +1,14 @@
 {
   "maxHeaderBytes": 4096,
-  "types": {"hello": 1, "state": 2, "rowsReq": 3, "row": 4, "rowsDone": 5, "push": 6, "ack": 7, "presence": 8, "probe": 9, "probeOk": 10, "error": 11},
+  "types": {"hello": 1, "state": 2, "rowsReq": 3, "row": 4, "rowsDone": 5, "push": 6, "ack": 7, "presence": 8, "probe": 9, "probeOk": 10, "error": 11, "stream": 12, "peers": 13},
   "encode": [
     {"name": "push with a payload", "type": 6, "header": {"batchId": "b1"}, "payload": "090807", "hex": "06100000007b2262617463684964223a226231227d090807"},
     {"name": "hello without a payload", "type": 1, "header": {"cursor": 5, "device": "dev-a"}, "payload": "", "hex": "011d0000007b22637572736f72223a352c22646576696365223a226465762d61227d"},
     {"name": "row with seq and payload", "type": 4, "header": {"seq": 7}, "payload": "0101010101010101", "hex": "04090000007b22736571223a377d0101010101010101"},
     {"name": "empty header", "type": 9, "header": {}, "payload": "", "hex": "09020000007b7d"},
-    {"name": "non-ASCII header stays raw UTF-8", "type": 11, "header": {"code": "bad", "message": "naïve 你好"}, "payload": "", "hex": "0b280000007b22636f6465223a22626164222c226d657373616765223a226e61c3af766520e4bda0e5a5bd227d"}
+    {"name": "non-ASCII header stays raw UTF-8", "type": 11, "header": {"code": "bad", "message": "naïve 你好"}, "payload": "", "hex": "0b280000007b22636f6465223a22626164222c226d657373616765223a226e61c3af766520e4bda0e5a5bd227d"},
+    {"name": "stream with device and payload", "type": 12, "header": {"device": "dev-a"}, "payload": "0a0b0c", "hex": "0c120000007b22646576696365223a226465762d61227d0a0b0c"},
+    {"name": "peers summary without a payload", "type": 13, "header": {"allEphemeral": true, "peers": 2}, "payload": "", "hex": "0d1f0000007b22616c6c457068656d6572616c223a747275652c227065657273223a327d"}
   ],
   "malformed": [
     {"name": "empty buffer", "hex": ""},
