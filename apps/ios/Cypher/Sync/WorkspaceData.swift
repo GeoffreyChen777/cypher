@@ -5,6 +5,17 @@
 
 import Foundation
 
+/// Snapshot of the History-relevant workspace records (`segments` + `work`)
+/// paired with their monotonic `historyVersion`. Reading this via
+/// `WorkspaceData.historySnapshot()` subscribes SwiftUI `@Observable` tracking
+/// ONLY to `historyVersion`, isolating History views from unrelated `chats`,
+/// `sessions`, `botActivity`, `botRoutines`, and `botDecisions` writes.
+struct HistoryRecordsSnapshot: Sendable {
+    var version: UInt64 = 1
+    var segments: [BotSegment] = []
+    var work: [BotWork] = []
+}
+
 @MainActor
 protocol WorkspaceData: AnyObject {
     var devices: [DeviceRow] { get }
@@ -17,6 +28,13 @@ protocol WorkspaceData: AnyObject {
     /// `botRecords.decisions` change, enabling O(1) cache validation in
     /// `TopicLeadMemo`. Nil falls back to value equality.
     var topicLeadVersion: UInt64? { get }
+    /// Monotonic version counter bumped ONLY when `botRecords.segments` or
+    /// `botRecords.work` change (never on unrelated `chats`, `sessions`, or
+    /// non-history `BotRecords` fields).
+    var historyVersion: UInt64 { get }
+    /// Returns the latest `(historyVersion, segments, work)` snapshot while
+    /// registering `@Observable` dependency ONLY on `historyVersion`.
+    func historySnapshot() -> HistoryRecordsSnapshot
     func deviceOnline(_ deviceId: String) -> Bool
 
     // MARK: Writes
@@ -211,6 +229,14 @@ struct AntigravityModels: Equatable, Sendable {
 
 extension WorkspaceData {
     var topicLeadVersion: UInt64? { nil }
+    var historyVersion: UInt64 { 0 }
+
+    func historySnapshot() -> HistoryRecordsSnapshot {
+        HistoryRecordsSnapshot(
+            version: historyVersion,
+            segments: botRecords.segments,
+            work: botRecords.work)
+    }
 
     /// A data source without hosts (demo) has no Antigravity.
     func antigravityModels(deviceId: String) async -> AntigravityModels { AntigravityModels() }

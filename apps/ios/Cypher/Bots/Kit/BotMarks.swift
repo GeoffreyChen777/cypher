@@ -326,13 +326,12 @@ struct UnreadDot: View {
 
 /// Subtle 8 pt topic colour dot from `topicPalette` (the ONLY allowed colour
 /// cue for open topics under Parallel Topics visual rules).
-struct TopicColourDot: View {
+struct TopicColourDot: View, Equatable {
     let colourIndex: Int
     var size: CGFloat = 8
 
-    private var color: Color {
-        let hue = topicPalette[abs(colourIndex) % topicPalette.count]
-        return Theme.adaptive(light: Self.sRGB(hue.light), dark: Self.sRGB(hue.dark))
+    private static let paletteColors: [Color] = topicPalette.map { hue in
+        Theme.adaptive(light: sRGB(hue.light), dark: sRGB(hue.dark))
     }
 
     private static func sRGB(_ hex: UInt32) -> Color {
@@ -344,26 +343,65 @@ struct TopicColourDot: View {
 
     var body: some View {
         Circle()
-            .fill(color)
+            .fill(Self.paletteColors[abs(colourIndex) % Self.paletteColors.count])
             .frame(width: size, height: size)
             .accessibilityHidden(true)
+    }
+}
+
+/// Compact value-type snapshot of a Work row's visual glyph state for History
+/// rows so `Equatable` leaf views never retain or diff full `BotWork` structs.
+enum HistoryWorkGlyphState: Hashable, Sendable {
+    case waiting(done: Int, total: Int)
+    case running(asking: Bool, done: Int, total: Int)
+    case stopping(done: Int, total: Int)
+    case awaiting
+    case done
+    case failed
+    case stopped
+
+    init(work: BotWork) {
+        let (done, total) = work.isDelegate ? (0, 0) : work.progress
+        switch work.phase {
+        case .starting:
+            self = .waiting(done: done, total: total)
+        case .running:
+            self = .running(asking: work.asking, done: done, total: total)
+        case .stopping:
+            self = .stopping(done: done, total: total)
+        case .awaiting:
+            self = .awaiting
+        case .done:
+            self = .done
+        case .failed:
+            self = .failed
+        case .stopped, .cancelled, .cancelling:
+            self = .stopped
+        }
     }
 }
 
 /// Strictly neutral status glyph for a Work row in History (respecting
 /// Cypher Workspace's neutral-status-ink rule; mirrors desktop
 /// `history.rs history_work_glyph`).
-struct HistoryWorkGlyph: View {
-    let work: BotWork
+struct HistoryWorkGlyph: View, Equatable {
+    let state: HistoryWorkGlyphState
+
+    init(state: HistoryWorkGlyphState) {
+        self.state = state
+    }
+
+    init(work: BotWork) {
+        self.state = HistoryWorkGlyphState(work: work)
+    }
 
     var body: some View {
-        let (done, total) = work.isDelegate ? (0, 0) : work.progress
-        switch work.phase {
-        case .starting:
+        switch state {
+        case .waiting(let done, let total):
             ProgressRing(state: .waiting, done: done, total: total, size: 13)
-        case .running:
-            ProgressRing(state: work.asking ? .asking : .running, done: done, total: total, size: 13)
-        case .stopping:
+        case .running(let asking, let done, let total):
+            ProgressRing(state: asking ? .asking : .running, done: done, total: total, size: 13)
+        case .stopping(let done, let total):
             ProgressRing(state: .stopping, done: done, total: total, size: 13)
         case .awaiting:
             BoardGlyph(symbol: "checklist", color: Theme.textMuted)
@@ -371,7 +409,7 @@ struct HistoryWorkGlyph: View {
             BoardGlyph(symbol: "checkmark", color: Theme.textMuted)
         case .failed:
             BoardGlyph(symbol: "xmark.circle", color: Theme.textMuted)
-        case .stopped, .cancelled, .cancelling:
+        case .stopped:
             BoardGlyph(symbol: "stop.circle", color: Theme.textMuted)
         }
     }

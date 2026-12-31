@@ -16,6 +16,10 @@ final class DemoDataset {
     }
     @ObservationIgnored private var cachedChatTree: ChatTree?
     @ObservationIgnored private var topicLeadVersionCounter: UInt64 = 1
+    /// Monotonic version bumped ONLY when `botRecords.segments` or
+    /// `botRecords.work` change, isolating History views from unrelated churn.
+    private(set) var historyVersion: UInt64 = 1
+    @ObservationIgnored private var latestHistorySnapshot = HistoryRecordsSnapshot()
     var sessions: [String: SessionRow]
     /// `-demo-sandbox <reason>`: Settings → Permissions shows the sandbox
     /// unavailable for that reason (DemoDataset+Providers.swift).
@@ -71,7 +75,16 @@ final class DemoDataset {
     /// Workspaces (DemoDataset+Bots.swift, DemoDataset+BotFixtures.swift).
     var bots: [Bot] = []
     var botRecords = BotRecords() {
-        didSet { topicLeadVersionCounter &+= 1 }
+        didSet {
+            topicLeadVersionCounter &+= 1
+            if oldValue.segments != botRecords.segments || oldValue.work != botRecords.work {
+                historyVersion &+= 1
+                latestHistorySnapshot = HistoryRecordsSnapshot(
+                    version: historyVersion,
+                    segments: botRecords.segments,
+                    work: botRecords.work)
+            }
+        }
     }
 
     var chatTree: ChatTree {
@@ -83,6 +96,11 @@ final class DemoDataset {
     }
 
     var topicLeadVersion: UInt64? { topicLeadVersionCounter }
+
+    func historySnapshot() -> HistoryRecordsSnapshot {
+        let _ = historyVersion
+        return latestHistorySnapshot
+    }
     /// Each memory store's files, pending writes and changes.
     var memoryViews: [MemoryScope: MemoryView] = [:]
     /// Open `watchMemory` streams, fed on every demo memory edit.

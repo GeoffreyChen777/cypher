@@ -1056,7 +1056,7 @@ struct WorkspaceSidebarBoard: View {
             }
 
             if !isCollapsed {
-                VStack(alignment: .leading, spacing: 2) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     if archived.isEmpty {
                         Button {
                             toggle(.history(botId: bot.id))
@@ -1078,8 +1078,14 @@ struct WorkspaceSidebarBoard: View {
                         .buttonStyle(.plain)
                         .padding(.horizontal, 4)
                     } else {
+                        let workCounts = Self.executedWorkCountsByChat(works: data.botRecords.work)
+                        let now = nowMs()
                         ForEach(slice.visible) { segment in
-                            archivedTopicRow(segment, bot: bot, data: data)
+                            archivedTopicRow(
+                                segment,
+                                bot: bot,
+                                workCount: workCounts[segment.chatId] ?? 0,
+                                now: now)
                         }
                         if let label = slice.toggleLabel {
                             SidebarMoreRow(
@@ -1098,14 +1104,22 @@ struct WorkspaceSidebarBoard: View {
         .sidebarFocusedCardPlate(card: .history, botId: bot.id, drawn: drawn, shell: shell)
     }
 
+    static func executedWorkCountsByChat(works: [BotWork]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for work in works where work.state != .cancelled {
+            counts[work.chatId, default: 0] += 1
+        }
+        return counts
+    }
+
     private func archivedTopicRow(
         _ segment: BotSegment,
         bot: Bot,
-        data: any WorkspaceData
+        workCount: Int,
+        now: Int64
     ) -> some View {
         let target = RightDetailTarget.botPage(botId: bot.id, page: .topic(segment.id, entryId: nil))
-        let works = data.executedWorks(in: segment.chatId)
-        let dateLabel = TopicDates.card(at: segment.closedAt ?? segment.lastAt ?? segment.openedAt, now: nowMs())
+        let dateLabel = TopicDates.card(at: segment.closedAt ?? segment.lastAt ?? segment.openedAt, now: now)
 
         return Button {
             toggle(target)
@@ -1129,8 +1143,8 @@ struct WorkspaceSidebarBoard: View {
                             .fixedSize()
                     }
                 }
-                if !works.isEmpty {
-                    Text(works.count == 1 ? "1 executed work" : "\(works.count) executed works")
+                if workCount > 0 {
+                    Text(workCount == 1 ? "1 executed work" : "\(workCount) executed works")
                         .font(Theme.sans(10.5, relativeTo: .caption2))
                         .foregroundStyle(Theme.textFaint)
                         .padding(.leading, Self.rowMarkWidth + Self.rowMarkGap)
