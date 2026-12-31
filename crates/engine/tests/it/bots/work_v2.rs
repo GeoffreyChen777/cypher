@@ -2614,3 +2614,1006 @@ async fn e2e_delegated_and_orchestrated_long_cjk_work_settles_with_delta_writes(
 
     rig.core.shutdown().await;
 }
+
+fn synthetic_chat_config() -> p::ChatConfig {
+    p::ChatConfig {
+        harness: HarnessId::Pi,
+        model: None,
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: SandboxLevel::WorkspaceWrite,
+        computer_use: None,
+    }
+}
+
+fn insert_orchestrate_thread(rig: &Rig, bot: &Bot, work_id: &str, thread_id: &str, title: &str) {
+    let now = chrono::Utc::now();
+    rig.core
+        .workspace
+        .import_chat_row(&p::Chat {
+            id: thread_id.into(),
+            device_id: rig.core.device_id.clone(),
+            title: Some(title.into()),
+            archived: false,
+            pinned: false,
+            cwd: Some(rig.non_git_path.to_str().unwrap().into()),
+            branch: None,
+            checkout_id: None,
+            config: Some(synthetic_chat_config()),
+            last_message_preview: None,
+            last_message_at: None,
+            created_at: now,
+            harness_session_id: None,
+            harness_session_cwd: None,
+            space_id: None,
+            last_seen_at: Some(now),
+            room_gen: Some(2),
+            child: None,
+            memory: None,
+            started_by: None,
+            bot: Some(BotChat::thread(
+                &bot.id,
+                BotOrigin::Owner,
+                BotThread::Work {
+                    work_id: work_id.into(),
+                },
+            )),
+            runtime: None,
+            encryption: None,
+        })
+        .unwrap();
+}
+
+fn insert_delegate_worker(rig: &Rig, bot: &Bot, work_id: &str, worker_id: &str) {
+    rig.core
+        .workspace
+        .create_chat(
+            worker_id,
+            Some("sp-plain"),
+            None,
+            Some(synthetic_chat_config()),
+            Some(rig.non_git_path.to_str().unwrap().into()),
+        )
+        .unwrap();
+    rig.core
+        .workspace
+        .set_chat_started_by(
+            worker_id,
+            &p::ChatStartedBy {
+                bot_id: bot.id.clone(),
+                work_id: Some(work_id.into()),
+            },
+        )
+        .unwrap();
+}
+
+fn record_session_row(
+    rig: &Rig,
+    chat_id: &str,
+    status: SessionStatus,
+    started_ms: i64,
+    updated_ms: i64,
+    asking: Option<p::SessionAsk>,
+) {
+    rig.core.workspace.record_session(&p::Session {
+        chat_id: chat_id.into(),
+        device_id: rig.core.device_id.clone(),
+        status,
+        started_at: Some(chrono::DateTime::from_timestamp_millis(started_ms).unwrap()),
+        updated_at: chrono::DateTime::from_timestamp_millis(updated_ms).unwrap(),
+        subagents: Vec::new(),
+        context_usage: None,
+        throughput: None,
+        recovery: None,
+        progress: None,
+        notice: None,
+        asking,
+    });
+}
+
+struct SyntheticWork<'a> {
+    id: &'a str,
+    kind: WorkKind,
+    title: &'a str,
+    started_at: i64,
+    time_limit_minutes: u32,
+    thread_chat_id: Option<&'a str>,
+    worker_id: Option<&'a str>,
+    stop_requested_at: Option<i64>,
+}
+
+fn synthetic_running_work(bot: &Bot, spec: SyntheticWork<'_>) -> BotWork {
+    BotWork {
+        steered: Vec::new(),
+        id: spec.id.into(),
+        bot_id: bot.id.clone(),
+        kind: spec.kind,
+        context_entry_id: None,
+        worktree: spec.kind.is_delegate().then_some(false),
+        title: spec.title.into(),
+        instruction: spec.title.into(),
+        summary: None,
+        steps: vec![p::WorkStep {
+            id: "1".into(),
+            title: "Execute".into(),
+            project: Some("sp-plain".into()),
+            detail: Some("Run task".into()),
+            state: StepState::Running,
+            sessions: spec.worker_id.into_iter().map(String::from).collect(),
+            note: None,
+            started_at: Some(spec.started_at),
+            ended_at: None,
+            session_choice: Default::default(),
+        }],
+        state: WorkState::Running,
+        chat_id: bot.chat_id.clone(),
+        tool_call_id: None,
+        thread_chat_id: spec.thread_chat_id.map(String::from),
+        created_at: spec.started_at - 1_000,
+        started_at: Some(spec.started_at),
+        ended_at: None,
+        result: None,
+        decision: Some(p::PlanDecision {
+            approve: true,
+            at: spec.started_at - 1_000,
+        }),
+        stop_requested_at: spec.stop_requested_at,
+        notify: false,
+        time_limit_minutes: Some(spec.time_limit_minutes),
+        time_added_minutes: None,
+        warned_at: None,
+        coordinator_choice: Default::default(),
+        body_rev: None,
+        result_rev: None,
+        level: None,
+        proposed_level: Some(SandboxLevel::WorkspaceWrite),
+        level_quote: None,
+        applied_level: Some(SandboxLevel::WorkspaceWrite),
+        last_seen_at: None,
+    }
+}
+
+fn put_work(rig: &Rig, work: &BotWork) {
+    rig.core
+        .workspace
+        .put_record(
+            p::KIND_BOT_WORK,
+            &work.id,
+            work,
+            cypher_engine::RecordFields::All,
+        )
+        .expect("insert botWork row");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_work_settles_idle_work_before_deadline_warning_and_budget_stop() {
+    let rig = Rig::new();
+    let bot = rig.create_bot(PlanSettings::default()).await;
+    let now_ms = p::now_ms();
+
+    let time_limit_steers = |chat_id: &str| {
+        rig.core
+            .doc_host
+            .open(chat_id)
+            .unwrap()
+            .doc()
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    &c.payload,
+                    SessionCommandPayload::Steer { prompt, .. } if prompt.contains("time limit")
+                )
+            })
+            .count()
+    };
+    let target_runs = |chat_id: &str| {
+        rig.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(cid, _, _)| cid == chat_id)
+            .count()
+    };
+
+    // 1a. Warning-window settlement race (Delegate):
+    // Worker is already Idle with a final answer while started_at is inside the
+    // deadline warning window (50m elapsed of 60m limit, warned_at == None).
+    // reconcile_work must settle Done without queueing a deadline Steer or
+    // waking the worker for a second turn.
+    let warn_del_id = "w-warn-race-delegate";
+    let warn_del_worker = "chat-warn-race-delegate";
+    let warn_del_started = now_ms - 50 * 60_000;
+    let warn_del_answer = "Delegate completed inside warning window.";
+    insert_delegate_worker(&rig, &bot, warn_del_id, warn_del_worker);
+    push_message(
+        &rig.core,
+        warn_del_worker,
+        "wd-ans",
+        MessageRole::Assistant,
+        warn_del_answer,
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        warn_del_worker,
+        SessionStatus::Idle,
+        warn_del_started,
+        now_ms - 1_000,
+        None,
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: warn_del_id,
+                kind: WorkKind::Delegate,
+                title: "Delegate warning race",
+                started_at: warn_del_started,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: Some(warn_del_worker),
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(warn_del_id).state == WorkState::Done,
+        "Delegate settles Done inside warning window",
+    )
+    .await;
+    rig.a_pass().await;
+    let settled = rig.work(warn_del_id);
+    assert_eq!(settled.state, WorkState::Done);
+    assert_eq!(settled.result.as_deref(), Some(warn_del_answer));
+    assert_eq!(
+        settled.warned_at, None,
+        "must not record a deadline warning"
+    );
+    assert_eq!(
+        time_limit_steers(warn_del_worker),
+        0,
+        "must not queue a time-limit Steer onto an Idle Delegate worker"
+    );
+    assert_eq!(
+        target_runs(warn_del_worker),
+        0,
+        "must not wake Idle Delegate worker for a second turn"
+    );
+
+    // 1b. Warning-window settlement race (Orchestrate):
+    // Coordinator thread is already Idle with a final answer inside the
+    // deadline warning window. Must settle Done with no Steer and no rerun.
+    let warn_orch_id = "w-warn-race-orchestrate";
+    let warn_orch_thread = "chat-warn-race-orchestrate";
+    let warn_orch_started = now_ms - 50 * 60_000;
+    let warn_orch_answer = "Orchestrate completed inside warning window.";
+    insert_orchestrate_thread(
+        &rig,
+        &bot,
+        warn_orch_id,
+        warn_orch_thread,
+        "Orchestrate warning race",
+    );
+    push_message(
+        &rig.core,
+        warn_orch_thread,
+        "wo-ans",
+        MessageRole::Assistant,
+        warn_orch_answer,
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        warn_orch_thread,
+        SessionStatus::Idle,
+        warn_orch_started,
+        now_ms - 1_000,
+        None,
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: warn_orch_id,
+                kind: WorkKind::Orchestrate,
+                title: "Orchestrate warning race",
+                started_at: warn_orch_started,
+                time_limit_minutes: 60,
+                thread_chat_id: Some(warn_orch_thread),
+                worker_id: None,
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(warn_orch_id).state == WorkState::Done,
+        "Orchestrate settles Done inside warning window",
+    )
+    .await;
+    rig.a_pass().await;
+    let settled = rig.work(warn_orch_id);
+    assert_eq!(settled.state, WorkState::Done);
+    assert_eq!(settled.result.as_deref(), Some(warn_orch_answer));
+    assert_eq!(
+        settled.warned_at, None,
+        "must not record a deadline warning"
+    );
+    assert_eq!(
+        time_limit_steers(warn_orch_thread),
+        0,
+        "must not queue a time-limit Steer onto an Idle coordinator thread"
+    );
+    assert_eq!(
+        target_runs(warn_orch_thread),
+        0,
+        "must not wake Idle coordinator thread for a second turn"
+    );
+
+    // 1c. Terminal-session guard inside warn_before_deadline:
+    // A dead Idle Delegate worker with an open question stays Running/Asking
+    // (does not settle), yet warn_before_deadline must NOT steer it and wake
+    // the Idle session.
+    let dead_ask_id = "w-warn-dead-asking";
+    let dead_ask_worker = "chat-warn-dead-asking";
+    let dead_ask_started = now_ms - 50 * 60_000;
+    insert_delegate_worker(&rig, &bot, dead_ask_id, dead_ask_worker);
+    record_session_row(
+        &rig,
+        dead_ask_worker,
+        SessionStatus::Idle,
+        dead_ask_started,
+        now_ms - 1_000,
+        Some(p::SessionAsk {
+            request_id: "req-dead-ask".into(),
+            asked_at: now_ms - 2_000,
+            permission: None,
+            tone: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: None,
+        }),
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: dead_ask_id,
+                kind: WorkKind::Delegate,
+                title: "Dead asking session in warn window",
+                started_at: dead_ask_started,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: Some(dead_ask_worker),
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(dead_ask_id).steps[0].state == StepState::Asking,
+        "dead-asking worker moves step to Asking",
+    )
+    .await;
+    rig.a_pass().await;
+    let asking_work = rig.work(dead_ask_id);
+    assert_eq!(asking_work.state, WorkState::Running);
+    assert_eq!(asking_work.warned_at, None);
+    assert_eq!(
+        time_limit_steers(dead_ask_worker),
+        0,
+        "warn_before_deadline must skip Idle sessions even when work stays Running"
+    );
+    assert_eq!(target_runs(dead_ask_worker), 0);
+
+    // 2a. Over-budget settlement race (Delegate):
+    // Worker finished and is Idle with its real result, but reconcile_work runs
+    // after the 60m deadline. Must settle Done and preserve the result instead
+    // of stopping for time limit.
+    let over_del_id = "w-over-budget-race-delegate";
+    let over_del_worker = "chat-over-budget-race-delegate";
+    let over_del_started = now_ms - 65 * 60_000;
+    let over_del_answer = "Delegate finished just before time limit.";
+    insert_delegate_worker(&rig, &bot, over_del_id, over_del_worker);
+    push_message(
+        &rig.core,
+        over_del_worker,
+        "od-ans",
+        MessageRole::Assistant,
+        over_del_answer,
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        over_del_worker,
+        SessionStatus::Idle,
+        over_del_started,
+        now_ms - 1_000,
+        None,
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: over_del_id,
+                kind: WorkKind::Delegate,
+                title: "Delegate over-budget race",
+                started_at: over_del_started,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: Some(over_del_worker),
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(over_del_id).state == WorkState::Done,
+        "Delegate settles Done even when reconcile_work runs past deadline",
+    )
+    .await;
+    rig.a_pass().await;
+    let settled = rig.work(over_del_id);
+    assert_eq!(settled.state, WorkState::Done);
+    assert_eq!(settled.result.as_deref(), Some(over_del_answer));
+
+    // 2b. Over-budget settlement race (Orchestrate):
+    // Coordinator thread finished and is Idle with its real result, but
+    // reconcile_work runs after the 60m deadline. Must settle Done and preserve
+    // the result instead of stopping for time limit.
+    let over_orch_id = "w-over-budget-race-orchestrate";
+    let over_orch_thread = "chat-over-budget-race-orchestrate";
+    let over_orch_started = now_ms - 65 * 60_000;
+    let over_orch_answer = "Orchestrate finished just before time limit.";
+    insert_orchestrate_thread(
+        &rig,
+        &bot,
+        over_orch_id,
+        over_orch_thread,
+        "Orchestrate over-budget race",
+    );
+    push_message(
+        &rig.core,
+        over_orch_thread,
+        "oo-ans",
+        MessageRole::Assistant,
+        over_orch_answer,
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        over_orch_thread,
+        SessionStatus::Idle,
+        over_orch_started,
+        now_ms - 1_000,
+        None,
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: over_orch_id,
+                kind: WorkKind::Orchestrate,
+                title: "Orchestrate over-budget race",
+                started_at: over_orch_started,
+                time_limit_minutes: 60,
+                thread_chat_id: Some(over_orch_thread),
+                worker_id: None,
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(over_orch_id).state == WorkState::Done,
+        "Orchestrate settles Done even when reconcile_work runs past deadline",
+    )
+    .await;
+    rig.a_pass().await;
+    let settled = rig.work(over_orch_id);
+    assert_eq!(settled.state, WorkState::Done);
+    assert_eq!(settled.result.as_deref(), Some(over_orch_answer));
+
+    rig.core.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_work_over_budget_guards_and_manual_stop_priority() {
+    let rig = Rig::new();
+    let bot = rig.create_bot(PlanSettings::default()).await;
+    let expected_timeout = "It ran past its time limit of 1 hour, so it was stopped.";
+
+    let run_commands = |chat_id: &str| {
+        rig.core
+            .doc_host
+            .open(chat_id)
+            .unwrap()
+            .doc()
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .filter(|c| matches!(&c.payload, SessionCommandPayload::Run { .. }))
+            .count()
+    };
+    let target_runs = |chat_id: &str| {
+        rig.runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(cid, _, _)| cid == chat_id)
+            .count()
+    };
+
+    // 3a. Still Working past deadline -> Stopped with timeout reason (Delegate).
+    let hold_del = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Over-budget working Delegate",
+                "project": "sp-plain",
+                "prompt": "MODE:HOLD stay working",
+                "worktree": false,
+                "time_limit_minutes": 60,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(hold_del["isError"], true, "{hold_del}");
+    let working_del = wait_for_some("holding Delegate is Running", || {
+        rig.works(&bot.id).into_iter().find(|w| {
+            w.title == "Over-budget working Delegate"
+                && w.state == WorkState::Running
+                && !w.steps[0].sessions.is_empty()
+        })
+    })
+    .await;
+    let working_del_worker = working_del.steps[0].sessions[0].clone();
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&working_del_worker)
+                .is_some_and(|s| s.status == SessionStatus::Working)
+        },
+        "Delegate worker is Working",
+    )
+    .await;
+    let mut over = serde_json::Map::new();
+    over.insert("startedAt".into(), (p::now_ms() - 65 * 60_000).into());
+    rig.core
+        .workspace
+        .update_record(p::KIND_BOT_WORK, &working_del.id, over)
+        .unwrap();
+    wait_for(
+        || rig.work(&working_del.id).state == WorkState::Stopped,
+        "working Delegate stops past budget",
+    )
+    .await;
+    assert_eq!(
+        rig.work(&working_del.id).result.as_deref(),
+        Some(expected_timeout)
+    );
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&working_del_worker)
+                .is_some_and(|s| s.status == SessionStatus::Idle)
+        },
+        "over-budget Delegate worker interrupted to Idle",
+    )
+    .await;
+
+    // 3a (cont). Still Working past deadline -> Stopped with timeout reason (Orchestrate).
+    push_message(
+        &rig.core,
+        &bot.chat_id,
+        "owner-orch-budget",
+        MessageRole::User,
+        "Run an orchestration plan",
+        p::now_ms(),
+    );
+    let prop = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "propose_plan",
+            serde_json::json!({
+                "title": "Over-budget working Orchestrate",
+                "time_limit_minutes": 60,
+                "steps": [
+                    { "title": "Step 1", "project": "sp-plain" },
+                ],
+            }),
+            Some("tc-over-budget-orch"),
+        )
+        .await;
+    assert!(prop.get("isError").is_none(), "{prop}");
+    let working_orch_id = rig
+        .works(&bot.id)
+        .into_iter()
+        .find(|w| w.title == "Over-budget working Orchestrate")
+        .expect("proposed plan")
+        .id;
+    rig.client()
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "resolveBotPlan",
+                "workId": working_orch_id,
+                "approve": true,
+            }),
+        )
+        .await
+        .expect("approve plan");
+    let working_orch_thread = wait_for_some("Orchestrate thread created", || {
+        let w = rig.work(&working_orch_id);
+        (w.state == WorkState::Running)
+            .then_some(w.thread_chat_id)
+            .flatten()
+    })
+    .await;
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&working_orch_thread)
+                .is_some_and(|s| s.status == SessionStatus::Working)
+        },
+        "Orchestrate thread is Working",
+    )
+    .await;
+    let mut over = serde_json::Map::new();
+    over.insert("startedAt".into(), (p::now_ms() - 65 * 60_000).into());
+    rig.core
+        .workspace
+        .update_record(p::KIND_BOT_WORK, &working_orch_id, over)
+        .unwrap();
+    wait_for(
+        || rig.work(&working_orch_id).state == WorkState::Stopped,
+        "working Orchestrate stops past budget",
+    )
+    .await;
+    assert_eq!(
+        rig.work(&working_orch_id).result.as_deref(),
+        Some(expected_timeout)
+    );
+    wait_for(
+        || {
+            rig.core
+                .sessions
+                .session_status(&working_orch_thread)
+                .is_some_and(|s| s.status == SessionStatus::Idle)
+        },
+        "over-budget Orchestrate thread interrupted to Idle",
+    )
+    .await;
+
+    // 3b. Still Asking past deadline -> Stopped with timeout reason (live AwaitingInput + dead Idle asking).
+    let ask_del = rig
+        .call_bot_tool(
+            &bot.chat_id,
+            "delegate_work",
+            serde_json::json!({
+                "title": "Over-budget asking Delegate",
+                "project": "sp-plain",
+                "prompt": "MODE:ASK ask owner before finishing",
+                "worktree": false,
+                "time_limit_minutes": 60,
+            }),
+            None,
+        )
+        .await;
+    assert_ne!(ask_del["isError"], true, "{ask_del}");
+    let asking_del = wait_for_some("asking Delegate reaches Asking", || {
+        rig.works(&bot.id).into_iter().find(|w| {
+            w.title == "Over-budget asking Delegate"
+                && w.state == WorkState::Running
+                && w.steps[0].state == StepState::Asking
+        })
+    })
+    .await;
+    let mut over = serde_json::Map::new();
+    over.insert("startedAt".into(), (p::now_ms() - 65 * 60_000).into());
+    rig.core
+        .workspace
+        .update_record(p::KIND_BOT_WORK, &asking_del.id, over)
+        .unwrap();
+    wait_for(
+        || rig.work(&asking_del.id).state == WorkState::Stopped,
+        "live Asking Delegate stops past budget",
+    )
+    .await;
+    assert_eq!(
+        rig.work(&asking_del.id).result.as_deref(),
+        Some(expected_timeout)
+    );
+
+    let now_ms = p::now_ms();
+    let dead_ask_over_id = "w-over-budget-dead-asking";
+    let dead_ask_over_worker = "chat-over-budget-dead-asking";
+    insert_delegate_worker(&rig, &bot, dead_ask_over_id, dead_ask_over_worker);
+    push_message(
+        &rig.core,
+        dead_ask_over_worker,
+        "dao-ans",
+        MessageRole::Assistant,
+        "Waiting on your choice.",
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        dead_ask_over_worker,
+        SessionStatus::Idle,
+        now_ms - 65 * 60_000,
+        now_ms - 1_000,
+        Some(p::SessionAsk {
+            request_id: "req-dead-over".into(),
+            asked_at: now_ms - 2_000,
+            permission: None,
+            tone: None,
+            asked_by: None,
+            from_chat_id: None,
+            goal: None,
+        }),
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: dead_ask_over_id,
+                kind: WorkKind::Delegate,
+                title: "Dead asking Delegate past budget",
+                started_at: now_ms - 65 * 60_000,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: Some(dead_ask_over_worker),
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(dead_ask_over_id).state == WorkState::Stopped,
+        "dead-asking Delegate stops past budget instead of settling Done",
+    )
+    .await;
+    assert_eq!(
+        rig.work(dead_ask_over_id).result.as_deref(),
+        Some(expected_timeout)
+    );
+
+    // 3c. Over-budget and never dispatched (`allow_repair = false`):
+    // - Orchestrate missing thread_chat_id must stop without creating a thread.
+    let no_thread_id = "w-over-budget-no-thread";
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: no_thread_id,
+                kind: WorkKind::Orchestrate,
+                title: "Over-budget missing thread",
+                started_at: now_ms - 65 * 60_000,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: None,
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(no_thread_id).state == WorkState::Stopped,
+        "over-budget Orchestrate without thread stops directly",
+    )
+    .await;
+    rig.a_pass().await;
+    let stopped_no_thread = rig.work(no_thread_id);
+    assert_eq!(stopped_no_thread.result.as_deref(), Some(expected_timeout));
+    assert_eq!(
+        stopped_no_thread.thread_chat_id, None,
+        "must not allocate or create a thread past budget"
+    );
+    let created_threads = rig
+        .core
+        .workspace
+        .read_chats()
+        .unwrap()
+        .into_iter()
+        .filter(|c| {
+            matches!(
+                c.bot.as_ref().map(|b| &b.thread),
+                Some(BotThread::Work { work_id }) if work_id == no_thread_id
+            )
+        })
+        .count();
+    assert_eq!(created_threads, 0, "no orchestration thread created");
+
+    // - Orchestrate with existing thread but row.is_none() && !commands.any
+    //   must stop without queueing a brief Run command.
+    let undisp_orch_id = "w-over-budget-undispatched-orch";
+    let undisp_orch_thread = "chat-over-budget-undispatched-orch";
+    insert_orchestrate_thread(
+        &rig,
+        &bot,
+        undisp_orch_id,
+        undisp_orch_thread,
+        "Over-budget undispatched Orchestrate",
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: undisp_orch_id,
+                kind: WorkKind::Orchestrate,
+                title: "Over-budget undispatched Orchestrate",
+                started_at: now_ms - 65 * 60_000,
+                time_limit_minutes: 60,
+                thread_chat_id: Some(undisp_orch_thread),
+                worker_id: None,
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(undisp_orch_id).state == WorkState::Stopped,
+        "over-budget undispatched Orchestrate stops directly",
+    )
+    .await;
+    rig.a_pass().await;
+    assert_eq!(
+        rig.work(undisp_orch_id).result.as_deref(),
+        Some(expected_timeout)
+    );
+    assert_eq!(
+        run_commands(undisp_orch_thread),
+        0,
+        "must not dispatch brief Run past budget"
+    );
+    assert_eq!(target_runs(undisp_orch_thread), 0);
+
+    // - Delegate with existing worker chat but row.is_none() && !commands.any
+    //   must stop without queueing a delegate Run command.
+    let undisp_del_id = "w-over-budget-undispatched-del";
+    let undisp_del_worker = "chat-over-budget-undispatched-del";
+    insert_delegate_worker(&rig, &bot, undisp_del_id, undisp_del_worker);
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: undisp_del_id,
+                kind: WorkKind::Delegate,
+                title: "Over-budget undispatched Delegate",
+                started_at: now_ms - 65 * 60_000,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: Some(undisp_del_worker),
+                stop_requested_at: None,
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(undisp_del_id).state == WorkState::Stopped,
+        "over-budget undispatched Delegate stops directly",
+    )
+    .await;
+    rig.a_pass().await;
+    assert_eq!(
+        rig.work(undisp_del_id).result.as_deref(),
+        Some(expected_timeout)
+    );
+    assert_eq!(
+        run_commands(undisp_del_worker),
+        0,
+        "must not dispatch delegate Run past budget"
+    );
+    assert_eq!(target_runs(undisp_del_worker), 0);
+
+    // 4. Manual Stop priority does not regress (Delegate + Orchestrate):
+    // stop_requested_at.is_some() still wins over both Idle settlement and
+    // over-budget timeout stop.
+    let manual_del_id = "w-manual-stop-priority-del";
+    let manual_del_worker = "chat-manual-stop-priority-del";
+    insert_delegate_worker(&rig, &bot, manual_del_id, manual_del_worker);
+    push_message(
+        &rig.core,
+        manual_del_worker,
+        "msd-ans",
+        MessageRole::Assistant,
+        "Delegate finished right as owner stopped.",
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        manual_del_worker,
+        SessionStatus::Idle,
+        now_ms - 65 * 60_000,
+        now_ms - 1_000,
+        None,
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: manual_del_id,
+                kind: WorkKind::Delegate,
+                title: "Manual stop Delegate",
+                started_at: now_ms - 65 * 60_000,
+                time_limit_minutes: 60,
+                thread_chat_id: None,
+                worker_id: Some(manual_del_worker),
+                stop_requested_at: Some(now_ms),
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(manual_del_id).state == WorkState::Stopped,
+        "manual Stop wins for Delegate",
+    )
+    .await;
+    assert_eq!(
+        rig.work(manual_del_id).result,
+        None,
+        "manual Stop does not write timeout reason or settled result"
+    );
+
+    let manual_orch_id = "w-manual-stop-priority-orch";
+    let manual_orch_thread = "chat-manual-stop-priority-orch";
+    insert_orchestrate_thread(
+        &rig,
+        &bot,
+        manual_orch_id,
+        manual_orch_thread,
+        "Manual stop Orchestrate",
+    );
+    push_message(
+        &rig.core,
+        manual_orch_thread,
+        "mso-ans",
+        MessageRole::Assistant,
+        "Orchestrate finished right as owner stopped.",
+        now_ms - 1_000,
+    );
+    record_session_row(
+        &rig,
+        manual_orch_thread,
+        SessionStatus::Idle,
+        now_ms - 65 * 60_000,
+        now_ms - 1_000,
+        None,
+    );
+    put_work(
+        &rig,
+        &synthetic_running_work(
+            &bot,
+            SyntheticWork {
+                id: manual_orch_id,
+                kind: WorkKind::Orchestrate,
+                title: "Manual stop Orchestrate",
+                started_at: now_ms - 65 * 60_000,
+                time_limit_minutes: 60,
+                thread_chat_id: Some(manual_orch_thread),
+                worker_id: None,
+                stop_requested_at: Some(now_ms),
+            },
+        ),
+    );
+    wait_for(
+        || rig.work(manual_orch_id).state == WorkState::Stopped,
+        "manual Stop wins for Orchestrate",
+    )
+    .await;
+    assert_eq!(
+        rig.work(manual_orch_id).result,
+        None,
+        "manual Stop does not write timeout reason or settled result"
+    );
+
+    rig.core.shutdown().await;
+}

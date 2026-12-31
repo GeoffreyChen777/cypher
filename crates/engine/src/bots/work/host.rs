@@ -204,23 +204,38 @@ impl Bots {
                         }
                         None => Ok(()),
                     },
-                    WorkState::Running if w.stop_requested_at.is_some() => {
-                        self.stop_work(bot, w, &sessions, None)
-                    }
-                    // The time limit (§6.6) stops it like the owner would.
-                    WorkState::Running if over_budget(bot, w, p::now_ms()) => {
-                        let limit = w.limit_minutes(bot.plans.time_limit_minutes());
-                        let reason = format!(
-                            "It ran past its time limit of {}, so it was stopped.",
-                            p::describe_minutes(limit)
-                        );
-                        self.stop_work(bot, w, &sessions, Some(&reason))
-                    }
                     WorkState::Running => {
-                        running += 1;
-                        self.warn_before_deadline(bot, w, p::now_ms());
-                        self.apply_plan_level(bot, w);
-                        self.follow_work(bot, w, &sessions)
+                        let now_ms = p::now_ms();
+                        match running_phase(bot, w, now_ms) {
+                            RunningPhase::StopRequested => self.stop_work(bot, w, &sessions, None),
+                            RunningPhase::Follow {
+                                allow_repair,
+                                expired,
+                            } => match self.follow_work(bot, w, &sessions, allow_repair) {
+                                Ok(settled) => match post_follow(settled, expired) {
+                                    PostFollow::Settled => Ok(()),
+                                    // The time limit (§6.6) stops it like the owner would.
+                                    PostFollow::StopOverBudget => {
+                                        let limit = w.limit_minutes(bot.plans.time_limit_minutes());
+                                        let reason = format!(
+                                            "It ran past its time limit of {}, so it was stopped.",
+                                            p::describe_minutes(limit)
+                                        );
+                                        self.stop_work(bot, w, &sessions, Some(&reason))
+                                    }
+                                    PostFollow::KeepRunning => {
+                                        running += 1;
+                                        self.apply_plan_level(bot, w);
+                                        self.warn_before_deadline(bot, w, now_ms, &sessions);
+                                        Ok(())
+                                    }
+                                },
+                                Err(err) => {
+                                    running += 1;
+                                    Err(err)
+                                }
+                            },
+                        }
                     }
                     // Ended work whose steps were left open (a row from an
                     // engine that closed them only on Stop): close them, or
@@ -514,7 +529,9 @@ impl Bots {
             Some(&work.id),
             None,
         );
-        self.dispatch_brief(bot, &work.id, &thread)?;
+        if self.dispatch_brief(bot, &work.id, &thread)? {
+            return Ok(false);
+        }
         tracing::info!(bot = %bot.id, work = %work.id, thread = %thread_id, "orchestration started");
         Ok(true)
     }
@@ -967,15 +984,23 @@ impl Bots {
 
     /// Queue the thread's first run: the brief. Its message id is fixed per
     /// work item, so a repeat after a crash never shows twice.
-    fn dispatch_brief(&self, bot: &Bot, work_id: &str, thread: &Chat) -> Result<(), EngineError> {
+    ///
+    /// Returns `Ok(true)` if the work item has already left `WorkState::Running`
+    /// (missing, already ended, or failed because its body was missing), or
+    /// `Ok(false)` once the brief has been queued for the still-running work.
+    fn dispatch_brief(&self, bot: &Bot, work_id: &str, thread: &Chat) -> Result<bool, EngineError> {
         let ws = &self.inner.workspace;
-        let Some(work) = ws.record::<BotWork>(p::KIND_BOT_WORK, work_id) else {
-            return Ok(());
+        let Some(work) = ws
+            .record::<BotWork>(p::KIND_BOT_WORK, work_id)
+            .filter(|w| w.state == WorkState::Running)
+        else {
+            return Ok(true);
         };
         // The brief carries the full text; without it the plan fails.
         let plan_text = self.plan_text(&work)?;
         if plan_text.plan.is_preview() {
-            return self.fail_without_body(bot, &work);
+            self.fail_without_body(bot, &work)?;
+            return Ok(true);
         }
         let marker = thread
             .bot
@@ -1027,28 +1052,44 @@ impl Bots {
             },
             cypher_doc::command_author::PLAN,
         )?;
-        Ok(())
+        Ok(false)
     }
 
     /// Running work: branch on `work.kind`. `Delegate` watches its single
     /// worker session directly (no coordinator thread); `Orchestrate` repairs
     /// a missing thread or first run, settles once its run ends, and follows
     /// its sessions' questions.
+    ///
+    /// Returns `Ok(true)` once the work item has left `WorkState::Running`
+    /// (settled in this pass or already ended concurrently), or `Ok(false)`
+    /// while it remains running. When `allow_repair` is `false` (already past
+    /// its time budget), missing threads or initial runs are not created or
+    /// dispatched and step states are not updated so the caller can stop it.
     fn follow_work(
         &self,
         bot: &Bot,
         work: &BotWork,
         sessions: &HashMap<String, Session>,
-    ) -> Result<(), EngineError> {
-        if work.is_delegate() {
-            return self.follow_delegate_work(bot, work, sessions);
-        }
+        allow_repair: bool,
+    ) -> Result<bool, EngineError> {
         let ws = &self.inner.workspace;
+        if ws
+            .record::<BotWork>(p::KIND_BOT_WORK, &work.id)
+            .is_none_or(|current| current.state != WorkState::Running)
+        {
+            return Ok(true);
+        }
+        if work.is_delegate() {
+            return self.follow_delegate_work(bot, work, sessions, allow_repair);
+        }
         let thread = match &work.thread_chat_id {
             Some(id) => ws.chat(id)?,
             None => None,
         };
         let Some(thread) = thread else {
+            if !allow_repair {
+                return Ok(false);
+            }
             // Approved but its thread never got written (a crash in
             // between): create it now.
             let thread_id = work.thread_chat_id.clone().unwrap_or_else(new_id);
@@ -1062,6 +1103,9 @@ impl Bots {
         let commands = commands_of(&handle.doc().read_commands()?);
         let row = sessions.get(&thread.id);
         if row.is_none() && !commands.any {
+            if !allow_repair {
+                return Ok(false);
+            }
             return self.dispatch_brief(bot, &work.id, &thread);
         }
         if let Some(reason) = &commands.refused {
@@ -1114,6 +1158,9 @@ impl Bots {
             };
             return self.settle_work(bot, work, error, last);
         }
+        if !allow_repair {
+            return Ok(false);
+        }
         // The plan-question rule every Needs you reads (plan-asks.md): the
         // chat or a child chat under it has an open question, whatever its
         // row's age; a question on an offline device still asks.
@@ -1130,7 +1177,7 @@ impl Bots {
                 }
             })?;
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Follow a running `WorkKind::Delegate` item by watching its single worker
@@ -1142,7 +1189,8 @@ impl Bots {
         bot: &Bot,
         work: &BotWork,
         sessions: &HashMap<String, Session>,
-    ) -> Result<(), EngineError> {
+        allow_repair: bool,
+    ) -> Result<bool, EngineError> {
         let ws = &self.inner.workspace;
         let Some(worker_id) = work.steps.first().and_then(|s| s.sessions.first()) else {
             return self.settle_work(
@@ -1164,11 +1212,15 @@ impl Bots {
         let commands = commands_of(&handle.doc().read_commands()?);
         let row = sessions.get(worker_id);
         if row.is_none() && !commands.any {
+            if !allow_repair {
+                return Ok(false);
+            }
             // Crash between recording `session_id` and queueing its run:
             // re-dispatch idempotently with the fixed message id.
             let plan_text = self.plan_text(work)?;
             if plan_text.plan.is_preview() {
-                return self.fail_without_body(bot, work);
+                self.fail_without_body(bot, work)?;
+                return Ok(true);
             }
             let space_id = work
                 .steps
@@ -1199,7 +1251,7 @@ impl Bots {
                         .unwrap_or_default(),
                     checkout_id: worker_chat.checkout_id.clone(),
                 });
-                return self.dispatch_delegate_run(
+                self.dispatch_delegate_run(
                     bot,
                     work,
                     &plan_text,
@@ -1208,7 +1260,8 @@ impl Bots {
                     worker_id,
                     &config,
                     &cwd,
-                );
+                )?;
+                return Ok(false);
             }
             return self.settle_work(
                 bot,
@@ -1234,15 +1287,15 @@ impl Bots {
             p::view::plan_question(&tree, id, |c| sessions.get(c), |_| true, now).is_some()
         };
         let worker_asking = asking(worker_id);
-        if let Some(states) = settle_steps(work, asking) {
-            self.edit_work(&work.id, |w| {
-                for (step, state) in w.steps.iter_mut().zip(&states) {
-                    step.state = *state;
-                }
-            })?;
-        }
         if worker_asking {
-            return Ok(());
+            if allow_repair && let Some(states) = settle_steps(work, asking) {
+                self.edit_work(&work.id, |w| {
+                    for (step, state) in w.steps.iter_mut().zip(&states) {
+                        step.state = *state;
+                    }
+                })?;
+            }
+            return Ok(false);
         }
         let started = work.started_at.unwrap_or(work.created_at);
         let now_ms = p::now_ms();
@@ -1292,18 +1345,28 @@ impl Bots {
             };
             return self.settle_work(bot, work, error, result);
         }
-        Ok(())
+        if allow_repair && let Some(states) = settle_steps(work, asking) {
+            self.edit_work(&work.id, |w| {
+                for (step, state) in w.steps.iter_mut().zip(&states) {
+                    step.state = *state;
+                }
+            })?;
+        }
+        Ok(false)
     }
 
     /// The thread's run ended without `finish_work`: done with its last
     /// message, or failed with `error`.
+    ///
+    /// Returns `Ok(true)` once the work item is no longer `Running` (settled
+    /// here or already ended concurrently).
     fn settle_work(
         &self,
         bot: &Bot,
         work: &BotWork,
         error: Option<String>,
         last: Option<String>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
         let now = p::now_ms();
         let failed = error.is_some();
         // The row as it is now: a body is written only for work still
@@ -1314,7 +1377,7 @@ impl Bots {
             .record::<BotWork>(p::KIND_BOT_WORK, &work.id)
             .filter(|w| w.state == WorkState::Running)
         else {
-            return Ok(());
+            return Ok(true);
         };
         let state = if failed {
             WorkState::Failed
@@ -1361,7 +1424,7 @@ impl Bots {
                 work.steps.first().and_then(|s| s.project.as_deref()),
             );
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Stop: interrupt the thread and every session it started that still
@@ -1439,6 +1502,49 @@ impl Bots {
     }
 }
 
+/// First decision for a `WorkState::Running` item in `reconcile_work`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningPhase {
+    /// Owner manual Stop always takes priority over settlement and budget checks.
+    StopRequested,
+    /// Follow the work to settle finished/refused/missing-worker runs first.
+    /// Crash-repair thread creation / initial dispatch is only allowed while
+    /// within budget (`allow_repair = !expired`).
+    Follow { allow_repair: bool, expired: bool },
+}
+
+fn running_phase(bot: &Bot, work: &BotWork, now_ms: i64) -> RunningPhase {
+    if work.stop_requested_at.is_some() {
+        return RunningPhase::StopRequested;
+    }
+    let expired = over_budget(bot, work, now_ms);
+    RunningPhase::Follow {
+        allow_repair: !expired,
+        expired,
+    }
+}
+
+/// Action after `follow_work` succeeds for a `WorkState::Running` item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PostFollow {
+    /// Work left `Running`: release its slot and skip level/warning/timeout work.
+    Settled,
+    /// Still `Running` past its budget: stop it with a timeout reason.
+    StopOverBudget,
+    /// Still `Running` within budget: keep slot, apply level, and warn if owed.
+    KeepRunning,
+}
+
+fn post_follow(settled: bool, expired: bool) -> PostFollow {
+    if settled {
+        PostFollow::Settled
+    } else if expired {
+        PostFollow::StopOverBudget
+    } else {
+        PostFollow::KeepRunning
+    }
+}
+
 /// Running work past its time limit ([`BotWork::deadline_ms`]).
 fn over_budget(bot: &Bot, work: &BotWork, now_ms: i64) -> bool {
     work.deadline_ms(bot.plans.time_limit_minutes())
@@ -1456,17 +1562,35 @@ fn owes_warning(bot: &Bot, work: &BotWork, now_ms: i64) -> bool {
     now_ms >= warn_at && now_ms <= deadline && work.warned_at.is_none_or(|at| at < warn_at)
 }
 
+/// Whether a session row can accept a deadline-warning `Steer` without risking
+/// waking a settled (`Idle` / `Errored`) session as a fresh turn.
+fn warnable_session(session: Option<&Session>) -> bool {
+    match session.map(|s| s.status) {
+        Some(SessionStatus::Idle | SessionStatus::Errored) => false,
+        Some(SessionStatus::Working | SessionStatus::AwaitingInput) | None => true,
+    }
+}
+
 impl Bots {
     /// Tell a running plan's coordinating session (or a running `Delegate`'s
     /// worker session) its time is nearly up, once per deadline, so it can wrap
     /// up and report before it is stopped.
-    fn warn_before_deadline(&self, bot: &Bot, work: &BotWork, now_ms: i64) {
+    fn warn_before_deadline(
+        &self,
+        bot: &Bot,
+        work: &BotWork,
+        now_ms: i64,
+        sessions: &HashMap<String, Session>,
+    ) {
         if !owes_warning(bot, work, now_ms) {
             return;
         }
         let Some(target) = work.steer_target_chat_id() else {
             return;
         };
+        if !warnable_session(sessions.get(target)) {
+            return;
+        }
         let left = work
             .deadline_ms(bot.plans.time_limit_minutes())
             .map_or(0, |deadline| ((deadline - now_ms).max(0) / 60_000) as u32);
@@ -1650,6 +1774,69 @@ mod tests {
         assert!(
             !owes_warning(&bot, &work, 121 * MINUTE),
             "past it: it stops instead"
+        );
+    }
+
+    #[test]
+    fn warnable_session_skips_terminal_sessions() {
+        let session = |status| Session {
+            chat_id: "c".into(),
+            device_id: "d".into(),
+            status,
+            started_at: None,
+            updated_at: chrono::DateTime::from_timestamp_millis(0).unwrap(),
+            subagents: Vec::new(),
+            context_usage: None,
+            throughput: None,
+            recovery: None,
+            progress: None,
+            notice: None,
+            asking: None,
+        };
+        assert!(warnable_session(None), "no session row yet still warns");
+        assert!(warnable_session(Some(&session(SessionStatus::Working))));
+        assert!(warnable_session(Some(&session(
+            SessionStatus::AwaitingInput
+        ))));
+        assert!(!warnable_session(Some(&session(SessionStatus::Idle))));
+        assert!(!warnable_session(Some(&session(SessionStatus::Errored))));
+    }
+
+    #[test]
+    fn running_phase_and_post_follow_order_settlement_before_budget_and_warning() {
+        let bot = bot(Default::default());
+        let mut w = work("w", WorkState::Running, 0);
+        w.started_at = Some(0);
+        w.time_limit_minutes = Some(60);
+
+        // Within budget (including the warning window): follow with repair allowed.
+        assert_eq!(
+            running_phase(&bot, &w, 50 * MINUTE),
+            RunningPhase::Follow {
+                allow_repair: true,
+                expired: false,
+            }
+        );
+        assert_eq!(post_follow(true, false), PostFollow::Settled);
+        assert_eq!(post_follow(false, false), PostFollow::KeepRunning);
+
+        // Past budget: still follow first to preserve completed results, but
+        // disable crash-repair thread/run creation.
+        assert_eq!(
+            running_phase(&bot, &w, 61 * MINUTE),
+            RunningPhase::Follow {
+                allow_repair: false,
+                expired: true,
+            }
+        );
+        assert_eq!(post_follow(true, true), PostFollow::Settled);
+        assert_eq!(post_follow(false, true), PostFollow::StopOverBudget);
+
+        // Owner manual Stop always takes priority, even when past budget.
+        w.stop_requested_at = Some(61 * MINUTE);
+        assert_eq!(
+            running_phase(&bot, &w, 61 * MINUTE),
+            RunningPhase::StopRequested
         );
     }
 
