@@ -1095,7 +1095,10 @@ impl RpcService for EngineRpc {
             }
             methods::GET_COMPUTER_USE_STATUS => computer_use::get_computer_use_status(self),
             methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS => {
-                Box::pin(computer_use::open_computer_use_system_settings(self, params)).await
+                Box::pin(computer_use::open_computer_use_system_settings(
+                    self, params,
+                ))
+                .await
             }
             methods::STOP_DESKTOP_CONTROL => computer_use::stop_desktop_control(self, params),
             methods::PRESENT_DESKTOP_PAUSE_WINDOW => {

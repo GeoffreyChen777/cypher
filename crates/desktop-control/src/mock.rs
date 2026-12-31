@@ -232,6 +232,9 @@ pub struct SystemSink {
     pub busy: bool,
     /// Number of `quiet()` polls that report busy before becoming idle (simulates user pausing).
     pub busy_polls_before_idle: usize,
+    /// Deterministic cancellation hook: after `N` busy `quiet()` polls, cancel the given token
+    /// (simulates physical `Esc` arriving during pre-dispatch idle wait without spawning a thread).
+    pub cancel_after_busy_polls: Option<(usize, CancellationToken)>,
     pub hide_notice: bool,
     pub activate_fails: bool,
     /// Simulate user mouse/keyboard activity arriving during activation (triggers `UserActive`).
@@ -282,11 +285,32 @@ impl Driver for MockDesktopBackend {
 
     fn quiet(&self) -> bool {
         let mut s = self.sink.lock().unwrap();
-        if s.busy_polls_before_idle > 0 {
+        let is_quiet = if s.busy_polls_before_idle > 0 {
             s.busy_polls_before_idle -= 1;
-            return false;
+            false
+        } else {
+            !s.busy
+        };
+        if !is_quiet {
+            let cancel_token = if let Some((remaining, token)) = s.cancel_after_busy_polls.as_mut()
+            {
+                if *remaining <= 1 {
+                    let token = token.clone();
+                    s.cancel_after_busy_polls = None;
+                    Some(token)
+                } else {
+                    *remaining -= 1;
+                    None
+                }
+            } else {
+                None
+            };
+            drop(s);
+            if let Some(token) = cancel_token {
+                token.cancel("physical Esc pressed");
+            }
         }
-        !s.busy
+        is_quiet
     }
 
     fn activate(&self, input: &SystemInput<'_>, env: Environment) -> ActivateOutcome {
@@ -517,7 +541,9 @@ impl MockDesktopBackend {
         pane: SystemSettingsPane,
         outcome: TccPermissionRequestOutcome,
     ) {
-        self.lock().permission_request_outcomes.insert(pane, outcome);
+        self.lock()
+            .permission_request_outcomes
+            .insert(pane, outcome);
     }
 
     /// Configure the default outcome returned by `request_tcc_permission` when no
@@ -1449,7 +1475,9 @@ impl DesktopBackend for MockDesktopBackend {
             let preferred_window_id = guard
                 .windows
                 .iter()
-                .find(|w| w.is_on_screen && w.layer == 0 && Some(w.pid) == focused_pid && w.is_focused)
+                .find(|w| {
+                    w.is_on_screen && w.layer == 0 && Some(w.pid) == focused_pid && w.is_focused
+                })
                 .map(|w| w.window_id)
                 .or_else(|| visible_window_ids.first().copied());
             return Ok(OpenAppOutcome {

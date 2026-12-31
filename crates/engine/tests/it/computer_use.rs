@@ -27,9 +27,7 @@ use cypher_proto::{
     PermissionPromptKind, ReasoningLevel, RunRequest, SandboxLevel, SessionStatus,
     StopDesktopControlReply, UserInputAnswer,
 };
-use cypher_rpc::{
-    ComputerUsePermissionPromptOutcome, RpcClient, RpcError, memory_client, methods,
-};
+use cypher_rpc::{ComputerUsePermissionPromptOutcome, RpcClient, RpcError, memory_client, methods};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
@@ -1005,7 +1003,8 @@ async fn answer_next_approval(
                         .en
                         .why
                         .iter()
-                        .any(|s| s.text.contains("system mouse & keyboard") && s.text.contains("Esc"))
+                        .any(|s| s.text.contains("system mouse & keyboard")
+                            && s.text.contains("Esc"))
                 );
                 assert!(q.question.contains("Background-first"));
                 assert!(card.lasting.is_none());
@@ -4826,8 +4825,8 @@ async fn open_app_only_binds_a_single_visible_window_of_the_approved_process() {
             assert_eq!(result["windowStatus"], "bound");
             assert_eq!(result["window"]["windowId"], WIN_NOTES);
             assert_eq!(reply.images.len(), 1);
-            let visible_ids: Vec<u64> = serde_json::from_value(result["visibleWindowIds"].clone())
-                .unwrap_or_default();
+            let visible_ids: Vec<u64> =
+                serde_json::from_value(result["visibleWindowIds"].clone()).unwrap_or_default();
             if case == "multiple_windows" {
                 assert_eq!(visible_ids, vec![WIN_NOTES as u64, other.window_id as u64]);
                 assert_eq!(result["windows"].as_array().unwrap().len(), 2);
@@ -9362,8 +9361,7 @@ async fn v3_open_app_multi_window_preferred_binding_and_natural_activation() {
     assert_eq!(body["activated"], true);
     assert_eq!(body["window"]["windowId"], secondary.window_id);
     assert_eq!(body["window"]["title"], "Notes — Active Draft");
-    let visible_ids: Vec<u64> =
-        serde_json::from_value(body["visibleWindowIds"].clone()).unwrap();
+    let visible_ids: Vec<u64> = serde_json::from_value(body["visibleWindowIds"].clone()).unwrap();
     assert_eq!(
         visible_ids,
         vec![primary.window_id as u64, secondary.window_id as u64]
@@ -9484,21 +9482,22 @@ async fn v3_session_approvals_persist_across_user_turns_and_clear_on_stop_esc_di
     let prompt_count_b = Arc::new(AtomicUsize::new(0));
     let pca = Arc::clone(&prompt_count_a);
     let pcb = Arc::clone(&prompt_count_b);
-    core.desktop.set_approval_bridge(Some(Arc::new(move |chat, qs| {
-        if chat == "chat-persist-a" {
-            pca.fetch_add(1, Ordering::SeqCst);
-        } else if chat == "chat-persist-b" {
-            pcb.fetch_add(1, Ordering::SeqCst);
-        }
-        let q = &qs[0];
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        tx.send(vec![UserInputAnswer {
-            question_id: q.id.clone(),
-            labels: vec![CU_ALLOW_SESSION_ACK.into()],
-        }])
-        .unwrap();
-        Ok(rx)
-    })));
+    core.desktop
+        .set_approval_bridge(Some(Arc::new(move |chat, qs| {
+            if chat == "chat-persist-a" {
+                pca.fetch_add(1, Ordering::SeqCst);
+            } else if chat == "chat-persist-b" {
+                pcb.fetch_add(1, Ordering::SeqCst);
+            }
+            let q = &qs[0];
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            tx.send(vec![UserInputAnswer {
+                question_id: q.id.clone(),
+                labels: vec![CU_ALLOW_SESSION_ACK.into()],
+            }])
+            .unwrap();
+            Ok(rx)
+        })));
 
     let client = memory_client(core.rpc_service());
     let agent = memory_client(core.agent_rpc_service());
@@ -9524,9 +9523,7 @@ async fn v3_session_approvals_persist_across_user_turns_and_clear_on_stop_esc_di
     assert_eq!(prompt_count_a.load(Ordering::SeqCst), 1);
 
     // End Turn 1 cleanly (TurnCompleted), then start Turn 2 on Chat A (new run_id!).
-    tx_a1
-        .send(done_with(DoneStatus::Completed, None))
-        .unwrap();
+    tx_a1.send(done_with(DoneStatus::Completed, None)).unwrap();
     wait_for(
         || !core.sessions.has_run("chat-persist-a"),
         "turn 1 finished",
@@ -9564,9 +9561,7 @@ async fn v3_session_approvals_persist_across_user_turns_and_clear_on_stop_esc_di
     );
 
     // Release Chat A lock via TurnCompleted so Chat B can run — Chat B MUST prompt independently (session isolation).
-    tx_a2
-        .send(done_with(DoneStatus::Completed, None))
-        .unwrap();
+    tx_a2.send(done_with(DoneStatus::Completed, None)).unwrap();
     wait_for(
         || !core.sessions.has_run("chat-persist-a"),
         "turn 2 finished",
@@ -9583,9 +9578,7 @@ async fn v3_session_approvals_persist_across_user_turns_and_clear_on_stop_esc_di
     .unwrap();
     assert!(!shot_b.is_error, "{shot_b:?}");
     assert_eq!(prompt_count_b.load(Ordering::SeqCst), 1);
-    tx_b1
-        .send(done_with(DoneStatus::Completed, None))
-        .unwrap();
+    tx_b1.send(done_with(DoneStatus::Completed, None)).unwrap();
     wait_for(
         || !core.sessions.has_run("chat-persist-b"),
         "chat B finished",
@@ -9686,9 +9679,7 @@ async fn v3_session_approvals_persist_across_user_turns_and_clear_on_stop_esc_di
         "disabling Computer Use must clear session approvals"
     );
 
-    tx_a4
-        .send(done_with(DoneStatus::Completed, None))
-        .unwrap();
+    tx_a4.send(done_with(DoneStatus::Completed, None)).unwrap();
     core.shutdown().await;
 }
 
@@ -9941,9 +9932,13 @@ async fn v3_runner_goal_verified_and_transient_recovery_preserves_final_summary(
                 )
             };
             // Step 1: initial screenshot.
-            let s1 = call("desktop_screenshot", json!({ "windowId": WIN_SAFARI }), "s1")
-                .await
-                .unwrap();
+            let s1 = call(
+                "desktop_screenshot",
+                json!({ "windowId": WIN_SAFARI }),
+                "s1",
+            )
+            .await
+            .unwrap();
             assert!(!s1.is_error, "{s1:?}");
             // Step 2: activation geometry change -> not_sent_reobserve (must NOT count as refusal!).
             let reobs = call(
@@ -10260,7 +10255,8 @@ async fn desktop_act_parallel_post_action_ax_refresh_and_opt_out() {
         .await
         .expect_err("refs must stay empty after screenshotAfter=false");
     assert!(
-        neither_stale.to_string().contains("stale") || neither_stale.to_string().contains("unknown"),
+        neither_stale.to_string().contains("stale")
+            || neither_stale.to_string().contains("unknown"),
         "{neither_stale}"
     );
 
@@ -10835,9 +10831,44 @@ async fn fallback_sleep_is_capped_when_max_settle_ms_is_large_and_subtracts_trai
 
 #[tokio::test]
 async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_corrupting_refs() {
+    enum InspectMode {
+        Immediate,
+        BlockUntilReleased { released: bool },
+        Delay(Duration),
+    }
+
+    struct InspectGate {
+        mode: Mutex<InspectMode>,
+        cvar: std::sync::Condvar,
+        finished: tokio::sync::Notify,
+    }
+
+    impl InspectGate {
+        fn new() -> Self {
+            Self {
+                mode: Mutex::new(InspectMode::Immediate),
+                cvar: std::sync::Condvar::new(),
+                finished: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn set_mode(&self, next: InspectMode) {
+            *self.mode.lock().unwrap() = next;
+            self.cvar.notify_all();
+        }
+
+        fn release(&self) {
+            let mut guard = self.mode.lock().unwrap();
+            if let InspectMode::BlockUntilReleased { released } = &mut *guard {
+                *released = true;
+            }
+            self.cvar.notify_all();
+        }
+    }
+
     struct SlowAxBackend {
         inner: Arc<MockDesktopBackend>,
-        delay_ms: Arc<std::sync::atomic::AtomicU64>,
+        gate: Arc<InspectGate>,
     }
 
     impl DesktopBackend for SlowAxBackend {
@@ -10865,11 +10896,50 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
             options: &AxInspectOptions,
             policy: &AccessPolicy,
         ) -> DesktopResult<(UiTreeSnapshot, UiRefTable)> {
-            let ms = self.delay_ms.load(std::sync::atomic::Ordering::SeqCst);
-            if ms > 0 {
-                std::thread::sleep(Duration::from_millis(ms));
+            let mut notify_finished = false;
+            {
+                let mut guard = self.gate.mode.lock().unwrap();
+                match *guard {
+                    InspectMode::Immediate => {}
+                    InspectMode::BlockUntilReleased { .. } => {
+                        notify_finished = true;
+                        let safety_deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while matches!(*guard, InspectMode::BlockUntilReleased { released: false })
+                        {
+                            let Some(rem) =
+                                safety_deadline.checked_duration_since(std::time::Instant::now())
+                            else {
+                                break;
+                            };
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (g, _) = self.gate.cvar.wait_timeout(guard, rem).unwrap();
+                            guard = g;
+                        }
+                    }
+                    InspectMode::Delay(dur) => {
+                        let deadline = std::time::Instant::now() + dur;
+                        while let Some(rem) =
+                            deadline.checked_duration_since(std::time::Instant::now())
+                        {
+                            if rem.is_zero() {
+                                break;
+                            }
+                            let (g, _) = self.gate.cvar.wait_timeout(guard, rem).unwrap();
+                            guard = g;
+                            if !matches!(*guard, InspectMode::Delay(_)) {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
-            self.inner.inspect_ui(window_id, options, policy)
+            let res = self.inner.inspect_ui(window_id, options, policy);
+            if notify_finished {
+                self.gate.finished.notify_one();
+            }
+            res
         }
         fn capture_screenshot(
             &self,
@@ -10985,10 +11055,10 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
             .with_children(big_children),
     );
 
-    let delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let gate = Arc::new(InspectGate::new());
     let backend = Arc::new(SlowAxBackend {
         inner: inner.clone(),
-        delay_ms: Arc::clone(&delay_ms),
+        gate: Arc::clone(&gate),
     });
     let dir = tempfile::tempdir().unwrap();
     let desktop = DesktopController::new(
@@ -11041,9 +11111,9 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
         "prioritized button must retain @(x,y) in budgeted outline:\n{obs_outline}"
     );
 
-    // 2. Slow post-action AX (1500ms) hits 800ms soft timeout without stalling desktop_act
+    // 2. Slow post-action AX hits 800ms soft timeout without stalling desktop_act
     //    and leaves active.ui_refs cleanly cleared (never corrupted when slow task wakes up!).
-    delay_ms.store(1_500, std::sync::atomic::Ordering::SeqCst);
+    gate.set_mode(InspectMode::BlockUntilReleased { released: false });
     let t0 = std::time::Instant::now();
     let act = desktop
         .execute_tool(
@@ -11063,15 +11133,27 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
     assert_eq!(act.images.len(), 1, "screenshot must still be returned");
     assert!(
         act_wall < Duration::from_millis(1_300),
-        "post-action AX soft timeout must stop waiting around 800ms instead of 1500ms; took {act_wall:?}"
+        "post-action AX soft timeout must stop waiting around 800ms instead of blocking indefinitely; took {act_wall:?}"
     );
     let act_body: Value = serde_json::from_str(&act.text).unwrap();
-    assert!(act_body.get("outline").is_none(), "timed-out AX outline must be omitted");
-    assert!(act_body.get("generation").is_none(), "timed-out AX generation must be omitted");
+    assert!(
+        act_body.get("outline").is_none(),
+        "timed-out AX outline must be omitted"
+    );
+    assert!(
+        act_body.get("generation").is_none(),
+        "timed-out AX generation must be omitted"
+    );
     assert!(act_body["timing"].get("postAxMs").is_none());
 
-    // Wait past when the detached slow inspect_ui completes, then verify active.ui_refs was NOT corrupted!
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    // Release the detached slow inspect_ui and wait deterministically for it to finish,
+    // then verify active.ui_refs was NOT corrupted!
+    gate.release();
+    support::within(
+        "detached slow inspect_ui to finish",
+        gate.finished.notified(),
+    )
+    .await;
     let gen_after_slow = desktop.active_ref_generation("chat-soft-ax").unwrap();
     assert!(
         desktop
@@ -11091,7 +11173,7 @@ async fn desktop_act_post_action_ax_soft_timeout_omits_ax_without_stalling_or_co
     );
 
     // 3. Explicit desktop_inspect_ui is NOT cut off by the 800ms post-action soft timeout!
-    delay_ms.store(950, std::sync::atomic::Ordering::SeqCst);
+    gate.set_mode(InspectMode::Delay(Duration::from_millis(950)));
     let explicit = desktop
         .execute_tool(
             "chat-soft-ax",
@@ -11564,7 +11646,10 @@ async fn background_only_and_show_cursor_session_and_host_options_take_effect_li
     )
     .await
     .unwrap();
-    assert!(!rebind.is_error, "background inspect_ui must bind cleanly: {rebind:?}");
+    assert!(
+        !rebind.is_error,
+        "background inspect_ui must bind cleanly: {rebind:?}"
+    );
 
     let fg_err = call_desktop_tool(
         &agent,

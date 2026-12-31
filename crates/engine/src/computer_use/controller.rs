@@ -12,8 +12,7 @@ use cypher_desktop_control::{
     AccessPolicy, ActionOutcome, AppTargetQuery, AxInspectOptions, CancellationToken,
     DeliveryRoute, DesktopAction, DesktopBackend, DesktopError, DesktopTarget, EscMonitorGuard,
     FocusMode, FrameSignature, HitTestResult, HudMode, HudState, INSPECT_UI_OUTLINE_MAX_BYTES,
-    ImageFormat,
-    MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, POST_ACTION_OUTLINE_MAX_BYTES, Point,
+    ImageFormat, MAX_SCREENSHOT_DIMENSION, OpenAppOutcome, POST_ACTION_OUTLINE_MAX_BYTES, Point,
     ResolvedAppInfo, ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotOutput,
     ScreenshotRequest, ScreenshotTarget, SystemSettingsPane, TccPermission,
     TccPermissionRequestOutcome, TccStatus, UiRefTable, WindowInfo, approved_operation,
@@ -2178,7 +2177,10 @@ impl DesktopController {
                     }) {
                         continue;
                     }
-                    if !surfaces.iter().any(|existing| existing.window_id == win.window_id) {
+                    if !surfaces
+                        .iter()
+                        .any(|existing| existing.window_id == win.window_id)
+                    {
                         surfaces.push(win);
                     }
                 }
@@ -2420,9 +2422,9 @@ impl DesktopController {
 
         let cap_backend = Arc::clone(guard.backend());
         let cap_policy = guard.policy().clone();
-        let epoch =
-            self.inner
-                .resolve_system_epoch(guard.chat_id(), win, guard.backend().as_ref());
+        let epoch = self
+            .inner
+            .resolve_system_epoch(guard.chat_id(), win, guard.backend().as_ref());
         let cap_fut = async move {
             let start = std::time::Instant::now();
             let req = ScreenshotRequest {
@@ -2510,8 +2512,10 @@ impl DesktopController {
                             );
                         }
                     }
-                    let (outline, outline_truncated) = snapshot
-                        .format_compact_for_model(cap_space.as_ref(), POST_ACTION_OUTLINE_MAX_BYTES);
+                    let (outline, outline_truncated) = snapshot.format_compact_for_model(
+                        cap_space.as_ref(),
+                        POST_ACTION_OUTLINE_MAX_BYTES,
+                    );
                     obs.generation = Some(snapshot.generation);
                     obs.outline = Some(outline);
                     obs.node_count = Some(snapshot.node_count);
@@ -2547,7 +2551,12 @@ impl DesktopController {
         let active = self.active_coordinate_space(chat_id)?;
         let matches_target = active.window_id == Some(win.window_id)
             || (active.window_id.is_none() && active.display_id == win.display_id);
-        if matches_target && active.coordinate_space.logical_bounds().intersect(win.bounds).is_some()
+        if matches_target
+            && active
+                .coordinate_space
+                .logical_bounds()
+                .intersect(win.bounds)
+                .is_some()
         {
             Some(active.coordinate_space)
         } else {
@@ -3143,31 +3152,30 @@ impl DesktopController {
                 .and_then(|a| a.system_target.as_ref())
                 .is_some_and(|(w, _)| same_window(w, win))
         });
-        let continuing_system_target = if has_matching_system_target
-            && let Some(win) = expected_window.as_ref()
-        {
-            let backend = Arc::clone(guard.backend());
-            let win_clone = win.clone();
-            let is_live_focused = tokio::task::spawn_blocking(move || {
-                if backend.frontmost_pid().ok().flatten() != Some(win_clone.pid) {
-                    return false;
-                }
-                backend.system_environment(&win_clone).is_some_and(|env| {
-                    env.front == win_clone.pid && env.focused_window == win_clone.window_id
+        let continuing_system_target =
+            if has_matching_system_target && let Some(win) = expected_window.as_ref() {
+                let backend = Arc::clone(guard.backend());
+                let win_clone = win.clone();
+                let is_live_focused = tokio::task::spawn_blocking(move || {
+                    if backend.frontmost_pid().ok().flatten() != Some(win_clone.pid) {
+                        return false;
+                    }
+                    backend.system_environment(&win_clone).is_some_and(|env| {
+                        env.front == win_clone.pid && env.focused_window == win_clone.window_id
+                    })
                 })
-            })
-            .await
-            .unwrap_or(false);
-            if !is_live_focused {
-                // Target window is no longer the live frontmost focused window (e.g. user
-                // switched to Terminal); drop stale Tier 3 stickiness so TypeText/Hotkey
-                // tries Tier 2 background delivery first without stealing focus.
-                self.inner.clear_system_target(guard);
-            }
-            is_live_focused
-        } else {
-            false
-        };
+                .await
+                .unwrap_or(false);
+                if !is_live_focused {
+                    // Target window is no longer the live frontmost focused window (e.g. user
+                    // switched to Terminal); drop stale Tier 3 stickiness so TypeText/Hotkey
+                    // tries Tier 2 background delivery first without stealing focus.
+                    self.inner.clear_system_target(guard);
+                }
+                is_live_focused
+            } else {
+                false
+            };
         if !continuing_system_target {
             if let Some(win) = expected_window.as_ref() {
                 guard.update_hud(
@@ -3206,7 +3214,8 @@ impl DesktopController {
             }
 
             if let DesktopAction::Wait { duration_ms } = action {
-                if let Err(err) = cancellable_sleep(guard, Duration::from_millis(*duration_ms)).await
+                if let Err(err) =
+                    cancellable_sleep(guard, Duration::from_millis(*duration_ms)).await
                 {
                     return Err(if completed.is_empty() {
                         err
@@ -3447,10 +3456,7 @@ impl DesktopController {
                             "Window geometry changed on activation; no action events were sent for this step. Locate the target in the refreshed screenshot before acting."
                                 .into(),
                         );
-                        payload.insert(
-                            "timing".into(),
-                            serde_json::json!({ "totalMs": total_ms }),
-                        );
+                        payload.insert("timing".into(), serde_json::json!({ "totalMs": total_ms }));
                         return Ok(DesktopToolReply {
                             text: Value::Object(payload).to_string(),
                             images: image.into_iter().collect(),
@@ -3475,10 +3481,7 @@ impl DesktopController {
                             "User is currently using mouse or keyboard. Pause briefly and retry without re-requesting approval."
                                 .into(),
                         );
-                        payload.insert(
-                            "timing".into(),
-                            serde_json::json!({ "totalMs": total_ms }),
-                        );
+                        payload.insert("timing".into(), serde_json::json!({ "totalMs": total_ms }));
                         return Ok(DesktopToolReply {
                             text: Value::Object(payload).to_string(),
                             images: Vec::new(),
@@ -3517,19 +3520,12 @@ impl DesktopController {
         }
 
         let delivery_route = summarize_delivery_route_wire(&completed);
-        let completed_json = Value::Array(
-            completed
-                .iter()
-                .map(serialize_completed_outcome)
-                .collect(),
-        );
+        let completed_json =
+            Value::Array(completed.iter().map(serialize_completed_outcome).collect());
 
         // Check landed click/drag hit-tests against desktop, Dock, or expected target window.
-        let hit_mismatch = detect_hit_mismatch(
-            &completed,
-            expected_window_id,
-            expected_window.as_ref(),
-        );
+        let hit_mismatch =
+            detect_hit_mismatch(&completed, expected_window_id, expected_window.as_ref());
 
         struct PostActionAx {
             generation: u64,
@@ -3584,9 +3580,10 @@ impl DesktopController {
                 let options = AxInspectOptions::default().clamped();
                 Some(tokio::task::spawn_blocking(move || {
                     verify_window(ax_backend.as_ref(), &ax_policy, &ax_target)?;
-                    let res = approved_operation(&ax_cancel_worker, Some(&ax_target), None, || {
-                        ax_backend.inspect_ui(window_id, &options, &ax_policy)
-                    })?;
+                    let res =
+                        approved_operation(&ax_cancel_worker, Some(&ax_target), None, || {
+                            ax_backend.inspect_ui(window_id, &options, &ax_policy)
+                        })?;
                     if ax_cancel_worker.is_cancelled() {
                         return Err(DesktopError::Aborted {
                             completed_actions: 0,
@@ -3615,11 +3612,9 @@ impl DesktopController {
                 let policy = guard.policy().clone();
                 let expected = win.clone();
                 let cancel = guard.cancel.clone();
-                let epoch = self.inner.resolve_system_epoch(
-                    guard.chat_id(),
-                    win,
-                    guard.backend().as_ref(),
-                );
+                let epoch =
+                    self.inner
+                        .resolve_system_epoch(guard.chat_id(), win, guard.backend().as_ref());
                 let res = tokio::task::spawn_blocking(move || {
                     verify_window(backend.as_ref(), &policy, &expected)?;
                     let result = visual::capture(
@@ -3808,13 +3803,7 @@ impl DesktopController {
         let (settle, mode, capture, post_ax_ms) =
             attempted.unwrap_or((0, SettleMode::Skipped, None, None));
         let timing = build_act_timing(
-            act_ms,
-            ax_ms_opt,
-            post_ax_ms,
-            settle,
-            mode,
-            capture,
-            total_ms,
+            act_ms, ax_ms_opt, post_ax_ms, settle, mode, capture, total_ms,
         );
         let observation_skipped = should_observe_after && post_shot.is_none() && post_ax.is_none();
         let mut payload = serde_json::json!({
@@ -3934,7 +3923,14 @@ impl DesktopController {
                     detail: "Desktop permission changed or read-only".into(),
                 });
             }
-            verify_step(backend.as_ref(), &policy, &win, focus_mode, &action, &cancel)?;
+            verify_step(
+                backend.as_ref(),
+                &policy,
+                &win,
+                focus_mode,
+                &action,
+                &cancel,
+            )?;
             if cancel.is_cancelled()
                 || !lock(&inner.lock_state).as_ref().is_some_and(|a| {
                     a.lock_id == lock_id
@@ -3955,21 +3951,17 @@ impl DesktopController {
             target.ax_identity = ax_identity;
             target.show_overlay = show_cursor;
             input_attempted.store(true, std::sync::atomic::Ordering::Release);
-            let mut out = match backend.perform_action_targeted(
-                &action,
-                Some(&target),
-                &policy,
-                &cancel,
-            ) {
-                Ok(out) => out,
-                Err(DesktopError::Aborted { reason, .. }) => {
-                    return Err(DesktopError::Aborted {
-                        completed_actions: index,
-                        reason,
-                    });
-                }
-                Err(other) => return Err(other),
-            };
+            let mut out =
+                match backend.perform_action_targeted(&action, Some(&target), &policy, &cancel) {
+                    Ok(out) => out,
+                    Err(DesktopError::Aborted { reason, .. }) => {
+                        return Err(DesktopError::Aborted {
+                            completed_actions: index,
+                            reason,
+                        });
+                    }
+                    Err(other) => return Err(other),
+                };
             out.index = index;
             Ok(out)
         })
@@ -4119,8 +4111,7 @@ impl DesktopController {
                 }
                 None => {
                     // Persistent stream became unavailable mid-settle: finish a bounded fallback.
-                    let target_fallback =
-                        Duration::from_millis(fallback_sleep_ms()).min(max_wait);
+                    let target_fallback = Duration::from_millis(fallback_sleep_ms()).min(max_wait);
                     let remaining = target_fallback.saturating_sub(start.elapsed());
                     if !remaining.is_zero() {
                         cancellable_sleep(guard, remaining).await?;
@@ -4714,9 +4705,13 @@ impl DesktopInner {
         let chat_cu = self
             .runtime_links()
             .and_then(|(_, workspace)| {
-                workspace
-                    .launch_config(chat_id)
-                    .or_else(|| workspace.chat(chat_id).ok().flatten().and_then(|c| c.config))
+                workspace.launch_config(chat_id).or_else(|| {
+                    workspace
+                        .chat(chat_id)
+                        .ok()
+                        .flatten()
+                        .and_then(|c| c.config)
+                })
             })
             .and_then(|c| c.computer_use);
         let background_only = chat_cu
@@ -5723,7 +5718,8 @@ fn attach_window_observation(
     obs.image
 }
 
-const DISPATCH_GUIDANCE: &str = "Check the post-action screenshot or outline to verify the intended effect before moving on.";
+const DISPATCH_GUIDANCE: &str =
+    "Check the post-action screenshot or outline to verify the intended effect before moving on.";
 const OBSERVATION_SKIPPED_GUIDANCE: &str = "Post-action screenshot and UI outline were both unavailable. Call desktop_screenshot or desktop_inspect_ui before issuing the next desktop_act.";
 
 fn is_tier2_fallback_eligible_error(err: &DesktopError) -> bool {
@@ -5855,7 +5851,8 @@ mod tests {
                     .into(),
             },
             DesktopError::InvalidArgument {
-                detail: "[pointer.unverified-target] Background scroll target window changed".into(),
+                detail: "[pointer.unverified-target] Background scroll target window changed"
+                    .into(),
             },
             DesktopError::InvalidArgument {
                 detail: "[keyboard.surface-blocked] Background hotkey blocked".into(),

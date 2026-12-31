@@ -231,12 +231,15 @@ impl DesktopController {
             }
             *cached_frame = frame_opt;
         }
-        let frame = cached_frame.as_ref().map(clone_visual_frame).ok_or_else(|| {
-            DesktopToolError::ToolFailed(
+        let frame = cached_frame
+            .as_ref()
+            .map(clone_visual_frame)
+            .ok_or_else(|| {
+                DesktopToolError::ToolFailed(
                 "[system.not-sent] Could not obtain a verified window observation for system input."
                     .into(),
             )
-        })?;
+            })?;
 
         let worker = tokio::select! {
             biased;
@@ -319,7 +322,8 @@ impl DesktopController {
                     return false;
                 }
                 let now = std::time::Instant::now();
-                if now.saturating_duration_since(last_full_check.get()) >= Duration::from_millis(250)
+                if now.saturating_duration_since(last_full_check.get())
+                    >= Duration::from_millis(250)
                 {
                     if !full_authorized() {
                         return false;

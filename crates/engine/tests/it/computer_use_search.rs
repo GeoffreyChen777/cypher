@@ -77,14 +77,12 @@ impl App {
     }
 
     async fn until(&self, predicate: impl Fn(&Value) -> bool) {
-        let start = Instant::now();
-        while !self.state().as_ref().is_some_and(&predicate) {
-            assert!(
-                start.elapsed() < Duration::from_secs(5),
-                "missing receipt or interrupted"
-            );
-            tokio::time::sleep(Duration::from_millis(15)).await;
-        }
+        crate::support::wait_until(
+            "fixture receipt",
+            || self.state(),
+            |state| state.as_ref().is_some_and(&predicate),
+        )
+        .await;
     }
 }
 
@@ -354,8 +352,106 @@ async fn fixture_mode(b: &Restricted, mode: &str) {
     fs::write(path.with_extension("tmp"), mode).unwrap();
     fs::rename(path.with_extension("tmp"), path).unwrap();
     b.app.until(|s| s["mode"] == mode).await;
-    // Let AppKit finish attaching/detaching before the single observation.
-    tokio::time::sleep(Duration::from_millis(380)).await;
+    // Wait deterministically for AppKit to finish attaching/detaching the mode's surface.
+    let policy = AccessPolicy::with_exclude_pid(std::process::id());
+    let cancel = CancellationToken::new();
+    let what = format!("fixture mode {mode} surface readiness");
+    crate::support::wait_until(
+        &what,
+        || {
+            let state = b.app.state()?;
+            if state["mode"] != mode {
+                return None;
+            }
+            let host_id = u32::try_from(state["window"].as_u64()?).ok()?;
+            let child_id = u32::try_from(state["child"].as_u64()?).ok()?;
+            let windows = b.list_windows(&policy).ok()?;
+            let host_win = windows.iter().find(|w| w.window_id == host_id)?;
+            let surface = b.resolve_surface(host_win, &policy, &cancel);
+            let ready = match mode {
+                "ordinary" | "pointer" => {
+                    child_id != 0
+                        && windows.iter().any(|w| w.window_id == child_id)
+                        && matches!(
+                            surface,
+                            Ok(Some(ref s))
+                                if s.kind == SurfaceKind::Sheet && s.window_id == child_id
+                        )
+                }
+                "permission" => {
+                    child_id != 0
+                        && windows.iter().any(|w| w.window_id == child_id)
+                        && matches!(
+                            surface,
+                            Ok(Some(ref s))
+                                if s.kind == SurfaceKind::Sheet
+                                    && s.window_id == child_id
+                                    && s.decision.is_some()
+                        )
+                }
+                "dialog" => {
+                    child_id != 0
+                        && windows.iter().any(|w| w.window_id == child_id)
+                        && matches!(
+                            surface,
+                            Ok(Some(ref s))
+                                if s.kind == SurfaceKind::Dialog && s.window_id == child_id
+                        )
+                }
+                "popover" => {
+                    child_id != 0
+                        && windows
+                            .iter()
+                            .find(|w| w.window_id == child_id)
+                            .is_some_and(|child_win| {
+                                matches!(
+                                    b.resolve_surface(child_win, &policy, &cancel),
+                                    Ok(Some(ref s))
+                                        if s.kind == SurfaceKind::Popover
+                                            && s.window_id == child_id
+                                            && s.root_id == host_id
+                                )
+                            })
+                }
+                "ambiguous" => {
+                    child_id != 0
+                        && matches!(
+                            surface,
+                            Err(ref err) if err.to_string().contains("[surface.unverified]")
+                        )
+                }
+                "multi" => {
+                    child_id != 0
+                        && windows.len() == 2
+                        && matches!(
+                            surface,
+                            Ok(Some(ref s))
+                                if s.kind == SurfaceKind::Window && s.window_id == host_id
+                        )
+                }
+                "ready" => {
+                    child_id == 0
+                        && windows.len() == 1
+                        && matches!(
+                            surface,
+                            Ok(Some(ref s))
+                                if s.kind == SurfaceKind::Window
+                                    && s.window_id == host_id
+                                    && s.decision.is_none()
+                        )
+                }
+                _ => true,
+            };
+            Some((
+                ready,
+                child_id,
+                windows.len(),
+                surface.map(|s| s.map(|v| (v.kind, v.window_id, v.decision))),
+            ))
+        },
+        |state| state.as_ref().is_some_and(|(ready, ..)| *ready),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -669,7 +765,8 @@ async fn isolated_engine_surfaces() {
     b.app
         .until(|s| s["searches"] == 1 && s["query"] == "fixture")
         .await;
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Use a same-process AX read as a runloop barrier before asserting final counters.
+    let _ = call(&d, "desktop_inspect_ui", json!({"windowId": host})).await;
     let s = b.app.state().unwrap();
     for (key, n) in [
         ("confirms", if tcc.screen_recording { 4 } else { 3 }),

@@ -1693,7 +1693,8 @@ mod tests {
         );
 
         struct ComputerUseStub {
-            open_calls: std::sync::Mutex<Vec<(cypher_proto::ComputerUseSystemSettingsPane, Option<bool>)>>,
+            open_calls:
+                std::sync::Mutex<Vec<(cypher_proto::ComputerUseSystemSettingsPane, Option<bool>)>>,
         }
 
         #[async_trait]
@@ -1763,7 +1764,8 @@ mod tests {
                     }
                     methods::PRESENT_DESKTOP_PAUSE_WINDOW => {
                         let chat_id = params.get("chatId").and_then(serde_json::Value::as_str);
-                        let request_id = params.get("requestId").and_then(serde_json::Value::as_str);
+                        let request_id =
+                            params.get("requestId").and_then(serde_json::Value::as_str);
                         assert!(chat_id.is_some() && request_id.is_some());
                         RpcReply::value(&cypher_proto::PresentDesktopPauseWindowReply {
                             presented: true,

@@ -1377,11 +1377,13 @@ impl DesktopBackend for NativeDesktopBackend {
                 detail: "HUD action text must not contain NUL bytes".to_string(),
             })?;
         let c_target_app = match &state.target_app {
-            Some(app) => Some(CString::new(app.as_str()).map_err(|_| {
-                DesktopError::InvalidArgument {
-                    detail: "HUD target_app must not contain NUL bytes".to_string(),
-                }
-            })?),
+            Some(app) => {
+                Some(
+                    CString::new(app.as_str()).map_err(|_| DesktopError::InvalidArgument {
+                        detail: "HUD target_app must not contain NUL bytes".to_string(),
+                    })?,
+                )
+            }
             None => None,
         };
         let app_ptr = c_target_app.as_ref().map_or(ptr::null(), |s| s.as_ptr());

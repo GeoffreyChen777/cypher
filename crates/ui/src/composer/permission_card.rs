@@ -291,7 +291,9 @@ pub fn option_roles(options: &[String]) -> Vec<OptionRole> {
 }
 
 pub fn is_desktop_checkpoint(options: &[String]) -> bool {
-    options.iter().any(|o| o == cypher_proto::CU_CONTINUE_OPTION)
+    options
+        .iter()
+        .any(|o| o == cypher_proto::CU_CONTINUE_OPTION)
         && options.iter().any(|o| o == cypher_proto::CU_STOP_OPTION)
         && options.iter().all(|o| {
             o == cypher_proto::CU_CONTINUE_OPTION

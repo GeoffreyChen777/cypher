@@ -398,9 +398,8 @@ fn project_node_image_coords(
     if node.is_secure_field() {
         return None;
     }
-    let eligible = node.ref_id.is_some()
-        || node.is_interactive()
-        || is_coordinate_target_role(&node.role);
+    let eligible =
+        node.ref_id.is_some() || node.is_interactive() || is_coordinate_target_role(&node.role);
     if !eligible {
         return None;
     }

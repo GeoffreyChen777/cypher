@@ -237,10 +237,7 @@ impl DesktopController {
         let mut stops = lock(&self.inner.turn_stops);
         if let Some((run, code)) = stops.get(guard.chat_id()).cloned() {
             if run == active.run {
-                return Err(handoff_error(
-                    code,
-                    checkpoint_stop_detail(code),
-                ));
+                return Err(handoff_error(code, checkpoint_stop_detail(code)));
             }
             stops.remove(guard.chat_id());
         }
@@ -393,9 +390,7 @@ impl DesktopController {
         }
         let selected = match self.probe_surface(guard, &root).await {
             Ok(win) => win,
-            Err(first_err)
-                if is_surface_unverified_error(&first_err) && !guard.is_cancelled() =>
-            {
+            Err(first_err) if is_surface_unverified_error(&first_err) && !guard.is_cancelled() => {
                 tokio::select! {
                     biased;
                     _ = guard.async_cancel_token().cancelled() => {
@@ -568,7 +563,11 @@ impl DesktopController {
                             })
                             && let Ok(settled) = self.probe_surface(guard, &live_root).await
                         {
-                            if settled.surface.as_ref().is_some_and(|s| s.decision.is_some()) {
+                            if settled
+                                .surface
+                                .as_ref()
+                                .is_some_and(|s| s.decision.is_some())
+                            {
                                 return Err(self.record_decision_surface(guard, settled)?);
                             }
                             if is_same_authorized_root(&settled) {
@@ -784,8 +783,7 @@ impl DesktopController {
         let mut still_open = false;
 
         let record_stop_code = |code: &'static str| {
-            lock(&self.inner.turn_stops)
-                .insert(guard.chat_id.clone(), (active_run.clone(), code));
+            lock(&self.inner.turn_stops).insert(guard.chat_id.clone(), (active_run.clone(), code));
         };
 
         'handoff: loop {
@@ -859,18 +857,19 @@ impl DesktopController {
                     WaitEvent::Cancelled => {
                         drop(rx);
                         drop(pause_guard);
-                        let (code, detail) =
-                            if is_physical_escape_reason(guard.cancel_token().reason().as_deref()) {
-                                (
-                                    "decision.escape",
-                                    "Physical Esc pressed while paused on permission prompt.",
-                                )
-                            } else {
-                                (
-                                    "decision.cancelled",
-                                    "Desktop control cancelled while paused on permission prompt.",
-                                )
-                            };
+                        let (code, detail) = if is_physical_escape_reason(
+                            guard.cancel_token().reason().as_deref(),
+                        ) {
+                            (
+                                "decision.escape",
+                                "Physical Esc pressed while paused on permission prompt.",
+                            )
+                        } else {
+                            (
+                                "decision.cancelled",
+                                "Desktop control cancelled while paused on permission prompt.",
+                            )
+                        };
                         record_stop_code(code);
                         return Err(handoff_error(code, detail));
                     }
@@ -1178,8 +1177,6 @@ pub(in crate::computer_use) fn checkpoint_stop_detail(code: &'static str) -> &'s
         "decision.unavailable" => {
             "Unable to present the permission pause card locally. No further input sent."
         }
-        _ => {
-            "Desktop task stopped by user at permission prompt. No further input sent."
-        }
+        _ => "Desktop task stopped by user at permission prompt. No further input sent.",
     }
 }

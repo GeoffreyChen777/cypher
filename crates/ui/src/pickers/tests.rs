@@ -286,7 +286,11 @@ fn traits_summary_formats_non_defaults() {
     );
     // All defaults: model chip suffix stays concise (reasoning only, no "Standard · Normal" noise).
     assert_eq!(
-        model_chip_traits_suffix(Some(&model), Some(ReasoningLevel::High), &serde_json::Map::new()),
+        model_chip_traits_suffix(
+            Some(&model),
+            Some(ReasoningLevel::High),
+            &serde_json::Map::new()
+        ),
         Some("High".to_string())
     );
     assert_eq!(
@@ -1621,17 +1625,17 @@ fn computer_use_pure_helpers_summary_tooltip_fast_and_matching() {
         normalize_computer_use_config(ChatComputerUseConfig::disabled()),
         ChatComputerUseConfig::disabled()
     );
-    let mut dirty = ChatComputerUseConfig::dedicated(
-        Some(HarnessId::Pi),
-        "   ",
-        Some(ReasoningLevel::Medium),
-    );
+    let mut dirty =
+        ChatComputerUseConfig::dedicated(Some(HarnessId::Pi), "   ", Some(ReasoningLevel::Medium));
     dirty.background_only = Some(true);
     dirty.show_cursor = Some(false);
     let mut expected_follow = ChatComputerUseConfig::follow_chat();
     expected_follow.background_only = Some(true);
     expected_follow.show_cursor = Some(false);
-    assert_eq!(normalize_computer_use_config(dirty.clone()), expected_follow);
+    assert_eq!(
+        normalize_computer_use_config(dirty.clone()),
+        expected_follow
+    );
     dirty.enabled = false;
     assert_eq!(
         normalize_computer_use_config(dirty),
@@ -1668,7 +1672,8 @@ fn chat_model_picker_has_slider_inline_options_merged_chip_suffix_and_no_cu_chro
                 enabled: Some(true),
             }]);
             let mut neon = bare_model("openai-codex/gemini-4-neon", "Gemini 4 Neon");
-            neon.description = Some("Verbose description that must never create a second row line".into());
+            neon.description =
+                Some("Verbose description that must never create a second row line".into());
             neon.reasoning_levels = vec![
                 ReasoningLevel::Minimal,
                 ReasoningLevel::Low,
@@ -1748,7 +1753,9 @@ fn chat_model_picker_has_slider_inline_options_merged_chip_suffix_and_no_cu_chro
     redraw_visual(&mut visual);
 
     assert!(visual.debug_bounds("model-picker-popover").is_some());
-    let row0 = visual.debug_bounds("model-row-0").expect("single-line row 0");
+    let row0 = visual
+        .debug_bounds("model-row-0")
+        .expect("single-line row 0");
     assert!(
         f32::from(row0.size.height) >= 39.0 && (f32::from(row0.size.height) - 40.0).abs() <= 1.0,
         "model rows must be spacious 40px rows, got {:?}",
@@ -1807,7 +1814,9 @@ fn chat_model_picker_has_slider_inline_options_merged_chip_suffix_and_no_cu_chro
     });
 
     // 3. Toggle binary options (Fast, 1M) and peer option (Plan) in one click -> keeps popover open!
-    let fast_pill = visual.debug_bounds("model-option-speed").expect("Fast pill");
+    let fast_pill = visual
+        .debug_bounds("model-option-speed")
+        .expect("Fast pill");
     visual.simulate_click(fast_pill.center(), Default::default());
     redraw_visual(&mut visual);
     let ctx_pill = visual
@@ -1976,7 +1985,11 @@ fn model_picker_is_pure_and_cu_pill_only_appears_for_cu_active_or_used_sessions(
     });
     redraw_visual(&mut visual);
     assert!(visual.debug_bounds("picker-computer-use").is_some());
-    assert!(visual.debug_bounds("picker-computer-use-lock-dot").is_some());
+    assert!(
+        visual
+            .debug_bounds("picker-computer-use-lock-dot")
+            .is_some()
+    );
 
     // 5. Turning global Computer Use OFF hides the pill live; headless or bot chats hide it too.
     state.update(&mut visual, |s, cx| {
@@ -2582,9 +2595,7 @@ fn model_and_cu_pickers_keep_40px_row_height_without_flex_shrink_with_many_model
         "cu-model-row-12",
         "cu-model-row-13",
     ];
-    let cu_btn = visual
-        .debug_bounds("picker-computer-use")
-        .expect("CU chip");
+    let cu_btn = visual.debug_bounds("picker-computer-use").expect("CU chip");
     visual.simulate_click(cu_btn.center(), Default::default());
     redraw_visual(&mut visual);
     assert!(visual.debug_bounds("cu-session-popover").is_some());

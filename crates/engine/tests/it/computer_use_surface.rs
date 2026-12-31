@@ -475,7 +475,9 @@ async fn stop_timeout_cancel_revocation_and_identity_changes_never_resume() {
             .await
             .unwrap()
             .unwrap();
-        let err_text = outcome.expect_err(&format!("{case}: expected error")).to_string();
+        let err_text = outcome
+            .expect_err(&format!("{case}: expected error"))
+            .to_string();
         let expected_code = match case {
             "stop" | "stale" | "mixed" | "drop" => "decision.stopped",
             "timeout" => "decision.timeout",
@@ -982,7 +984,10 @@ async fn dismissing_ordinary_sheet_clears_awaiting_observation_for_host_window()
     // 2. Pressing OK on the sheet dismisses CHILD, leaving only host WIN_SAFARI.
     let dismiss_mock = m.clone();
     m.set_action_hook(Some(Arc::new(move |action| {
-        if matches!(action, cypher_desktop_control::DesktopAction::AxPress { .. }) {
+        if matches!(
+            action,
+            cypher_desktop_control::DesktopAction::AxPress { .. }
+        ) {
             dismiss_mock.set_windows(windows(false, None));
         }
     })));
@@ -1025,7 +1030,10 @@ async fn dismissing_ordinary_sheet_clears_awaiting_observation_for_host_window()
     //    clears awaiting_observation once neither the window nor its root exists anymore.
     let close_mock = m.clone();
     m.set_action_hook(Some(Arc::new(move |action| {
-        if matches!(action, cypher_desktop_control::DesktopAction::AxPress { .. }) {
+        if matches!(
+            action,
+            cypher_desktop_control::DesktopAction::AxPress { .. }
+        ) {
             let remaining: Vec<_> = windows(false, None)
                 .into_iter()
                 .filter(|w| w.window_id != WIN_SAFARI)
@@ -1138,7 +1146,8 @@ impl cypher_desktop_control::DesktopBackend for SurfaceHookBackend {
         policy: &AccessPolicy,
         cancel: &CancellationToken,
     ) -> DesktopResult<bool> {
-        self.inner.needs_system_input(window, action, policy, cancel)
+        self.inner
+            .needs_system_input(window, action, policy, cancel)
     }
     fn perform_system_input(
         &self,
@@ -1641,7 +1650,9 @@ async fn open_app_cold_start_retries_transient_not_found_and_surface_unverified_
             None,
         )
         .await
-        .expect("cold-start open_app must retry transient NotFound/surface.unverified within waitMs");
+        .expect(
+            "cold-start open_app must retry transient NotFound/surface.unverified within waitMs",
+        );
     assert!(!reply.is_error, "{}", reply.text);
     let body: Value = serde_json::from_str(&reply.text).unwrap();
     assert_eq!(body["launched"], true);
@@ -1789,7 +1800,10 @@ async fn desktop_run_completes_read_goal_after_dispatched_surface_changed_sheet_
         }
     );
     let reply = reply.unwrap();
-    assert!(!reply.is_error, "read-only goal after opening detail sheet must succeed: {reply:?}");
+    assert!(
+        !reply.is_error,
+        "read-only goal after opening detail sheet must succeed: {reply:?}"
+    );
     let body: Value = serde_json::from_str(&reply.text).unwrap();
     assert_eq!(body["completed"], true, "{body}");
     assert_eq!(body["goalVerified"], true, "{body}");
@@ -1817,7 +1831,12 @@ async fn continue_after_permission_prompt_retries_fading_sheet_until_window_sett
 
     let probe_count = Arc::new(AtomicUsize::new(0));
     let (reply, ()) = tokio::join!(
-        d.execute_tool(CHAT, "desktop_inspect_ui", json!({"windowId": WIN_SAFARI}), None),
+        d.execute_tool(
+            CHAT,
+            "desktop_inspect_ui",
+            json!({"windowId": WIN_SAFARI}),
+            None
+        ),
         async {
             let q = tokio::time::timeout(Duration::from_secs(3), rx.recv())
                 .await

@@ -71,11 +71,7 @@ mod runner {
     unsafe extern "C" {
         fn NSApplicationLoad() -> bool;
         static kCFRunLoopDefaultMode: *const c_void;
-        fn CFRunLoopRunInMode(
-            mode: *const c_void,
-            seconds: f64,
-            return_after_source: bool,
-        ) -> i32;
+        fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source: bool) -> i32;
         fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
         fn CGEventSourceFlagsState(state: i32) -> u64;
     }
@@ -114,11 +110,8 @@ mod runner {
                 c"AXWindows".as_ptr(),
                 0x0800_0100, // kCFStringEncodingUTF8
             );
-            let k_children = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"AXChildren".as_ptr(),
-                0x0800_0100,
-            );
+            let k_children =
+                CFStringCreateWithCString(std::ptr::null(), c"AXChildren".as_ptr(), 0x0800_0100);
             let mut wins_ref: *const c_void = std::ptr::null();
             let err = AXUIElementCopyAttributeValue(app, k_windows, &mut wins_ref);
             let mut total = 0usize;
@@ -808,7 +801,9 @@ mod runner {
         .await
         .unwrap();
         fixture
-            .wait_until("textarea re-focused", |s| s.dom.active_element_id == "notes")
+            .wait_until("textarea re-focused", |s| {
+                s.dom.active_element_id == "notes"
+            })
             .await;
 
         let multiline_text = "你好世界\nLine 2 — CU v3";
@@ -858,9 +853,10 @@ mod runner {
         .await
         .expect("type multiline Unicode into native NSTextView");
         let st_native_typed = fixture
-            .wait_until("exact multiline Unicode received in native NSTextView", |s| {
-                s.native_text == native_multiline
-            })
+            .wait_until(
+                "exact multiline Unicode received in native NSTextView",
+                |s| s.native_text == native_multiline,
+            )
             .await;
         assert_eq!(
             st_native_typed.pasteboard_change_count, pb_before_text,
@@ -891,7 +887,9 @@ mod runner {
                     None,
                 )
                 .await
-                .unwrap_or_else(|e| panic!("hotkey {spec} failed when no AXTextField focused: {e}"));
+                .unwrap_or_else(|e| {
+                    panic!("hotkey {spec} failed when no AXTextField focused: {e}")
+                });
             assert!(
                 !hk_reply.is_error,
                 "hotkey {spec} returned is_error=true: {}",
@@ -912,7 +910,9 @@ mod runner {
         );
         // Verify synthetic hotkeys left ZERO stuck modifier flags in macOS HIDSystemState!
         let hid_mod_mask: u64 = 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0080_0000;
-        let hid_flags_after = unsafe { CGEventSourceFlagsState(1 /* kCGEventSourceStateHIDSystemState */) };
+        let hid_flags_after = unsafe {
+            CGEventSourceFlagsState(1 /* kCGEventSourceStateHIDSystemState */)
+        };
         assert_eq!(
             hid_flags_after & hid_mod_mask,
             0,
@@ -931,7 +931,7 @@ mod runner {
         let drag_from_x = cv.x + 50.0;
         let drag_from_y = cv.y + 45.0;
         let drag_to_x = cv.x + 210.0; // +160px
-        let drag_to_y = cv.y + 69.0;  // +24px
+        let drag_to_y = cv.y + 69.0; // +24px
         let drag_reply = ctrl
             .execute_tool(
                 chat,
@@ -1040,7 +1040,10 @@ mod runner {
             .expect("open_app on multi-window app must succeed without failing on 2+ windows");
         assert!(!open_reply.is_error);
         let open_json: Value = serde_json::from_str(&open_reply.text).unwrap();
-        assert_eq!(open_json["windowStatus"], "bound", "open_app must auto-bind: {open_json}");
+        assert_eq!(
+            open_json["windowStatus"], "bound",
+            "open_app must auto-bind: {open_json}"
+        );
         let bound_wid = open_json["window"]["windowId"].as_u64().unwrap_or(0) as u32;
         let visible_wids: Vec<u32> = open_json["visibleWindowIds"]
             .as_array()
@@ -1099,7 +1102,9 @@ mod runner {
                 None,
             )
             .await
-            .expect("Tier 3 multi-window system_activate on secondary window must succeed in same step");
+            .expect(
+                "Tier 3 multi-window system_activate on secondary window must succeed in same step",
+            );
         assert!(!sec_act.is_error);
         let sec_act_json: Value = serde_json::from_str(&sec_act.text).unwrap();
         assert_eq!(sec_act_json["status"], "dispatched_unverified");
@@ -1121,7 +1126,9 @@ mod runner {
         fixture.send_cmd("show_ordinary_sheet").await;
         let st_ord = fixture
             .wait_until("ordinary sheet open", |s| {
-                s.ordinary_sheet_open && s.sheet_window_id != 0 && s.sheet_apply_button_bounds.is_some()
+                s.ordinary_sheet_open
+                    && s.sheet_window_id != 0
+                    && s.sheet_apply_button_bounds.is_some()
             })
             .await;
 
@@ -1210,11 +1217,10 @@ mod runner {
         let native_clicks_before_perm = st_perm.native_clicks;
 
         // Wire a channel-based approval bridge to observe pause cards interactively!
-        let (card_tx, mut card_rx) =
-            tokio::sync::mpsc::unbounded_channel::<(
-                UserInputQuestion,
-                tokio::sync::oneshot::Sender<Vec<UserInputAnswer>>,
-            )>();
+        let (card_tx, mut card_rx) = tokio::sync::mpsc::unbounded_channel::<(
+            UserInputQuestion,
+            tokio::sync::oneshot::Sender<Vec<UserInputAnswer>>,
+        )>();
         ctrl.set_approval_bridge(Some(Arc::new(move |_chat, qs| {
             let (tx, rx) = tokio::sync::oneshot::channel();
             card_tx.send((qs[0].clone(), tx)).unwrap();
@@ -1281,11 +1287,10 @@ mod runner {
                     labels: vec![CU_CONTINUE_ACK.to_string()],
                 }])
                 .unwrap();
-            let (next_q, next_tx) =
-                tokio::time::timeout(Duration::from_secs(8), card_rx.recv())
-                    .await
-                    .unwrap_or_else(|_| panic!("timeout waiting for Still waiting card #{attempt}"))
-                    .expect("card channel closed");
+            let (next_q, next_tx) = tokio::time::timeout(Duration::from_secs(8), card_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timeout waiting for Still waiting card #{attempt}"))
+                .expect("card channel closed");
             assert!(
                 next_q.header == "Still waiting" && next_q.question.contains("Still waiting"),
                 "Continue #{attempt} while sheet open must show gentle Still waiting, got header={} q={}",
@@ -1492,7 +1497,9 @@ mod runner {
                 None,
             ),
             async {
-                fixture.wait_until("drag held in canvas", |s| s.dom.drag_held).await;
+                fixture
+                    .wait_until("drag held in canvas", |s| s.dom.drag_held)
+                    .await;
                 ctrl.stop_desktop_control(Some(chat));
             }
         );
@@ -1568,7 +1575,10 @@ mod runner {
             "Background only caused decoy focus resignation!"
         );
         assert_eq!(decoy_after_bgonly.click_count, decoy_before_bg.click_count);
-        assert_eq!(decoy_after_bgonly.key_down_count, decoy_before_bg.key_down_count);
+        assert_eq!(
+            decoy_after_bgonly.key_down_count,
+            decoy_before_bg.key_down_count
+        );
         assert!(decoy_after_bgonly.typed_text.is_empty());
         let clicks_after_bgonly = fixture.read_state().unwrap().native_clicks;
         assert!(
@@ -1742,12 +1752,14 @@ mod runner {
                         &request_id,
                         vec![UserInputAnswer {
                             question_id: q.id.clone(),
-                            labels: vec![if ok {
-                                CU_ALLOW_SESSION_ACK
-                            } else {
-                                CU_DENY_OPTION
-                            }
-                            .to_string()],
+                            labels: vec![
+                                if ok {
+                                    CU_ALLOW_SESSION_ACK
+                                } else {
+                                    CU_DENY_OPTION
+                                }
+                                .to_string(),
+                            ],
                         }],
                     );
                 }
@@ -1780,10 +1792,7 @@ mod runner {
                 )
                 .unwrap();
             turn_started.notified().await;
-            let grant = {
-                captured_grant.lock().unwrap().take()
-            }
-            .expect("desktop grant");
+            let grant = { captured_grant.lock().unwrap().take() }.expect("desktop grant");
             let reply: cypher_proto::DesktopToolReply = agent_client
                 .call_as(
                     methods::DESKTOP_TOOL,
@@ -1860,9 +1869,10 @@ mod runner {
         assert_eq!(focus_json["focused"]["isFocused"], true);
         assert_eq!(backend.frontmost_pid().unwrap(), Some(fixture.pid));
         fixture
-            .wait_until("fixture active & main window key after bg focus_window", |s| {
-                s.is_active && s.main_window_is_key
-            })
+            .wait_until(
+                "fixture active & main window key after bg focus_window",
+                |s| s.is_active && s.main_window_is_key,
+            )
             .await;
 
         // 12b. Put CuDecoyFrontApp genuinely frontmost AGAIN so our test binary is in the
@@ -1893,9 +1903,10 @@ mod runner {
         assert_eq!(bg_t3_json["deliveryRoute"], "system_input");
         assert_eq!(backend.frontmost_pid().unwrap(), Some(fixture.pid));
         fixture
-            .wait_until("webSubmitCount incremented from background-caller Tier 3 click", |s| {
-                s.dom.web_submit_count == submits_before_bg_t3 + 1
-            })
+            .wait_until(
+                "webSubmitCount incremented from background-caller Tier 3 click",
+                |s| s.dom.web_submit_count == submits_before_bg_t3 + 1,
+            )
             .await;
 
         // 12c. `cmd+d` permitted in Tier 3 while fixture is frontmost!
@@ -2139,7 +2150,9 @@ mod runner {
         let disabled_line = ov_sec_outline
             .lines()
             .find(|l| l.contains("Disabled Route Field") && l.contains("[disabled]"))
-            .unwrap_or_else(|| panic!("expected Disabled Route Field in outline:\n{ov_sec_outline}"));
+            .unwrap_or_else(|| {
+                panic!("expected Disabled Route Field in outline:\n{ov_sec_outline}")
+            });
         let (dis_x, dis_y) = parse_at_xy(disabled_line)
             .unwrap_or_else(|| panic!("expected @(x,y) on disabled field line: {disabled_line}"));
         // Click disabled field via its @(x,y) image coordinates cleanly (default coordinateSpace="image").
@@ -2182,9 +2195,10 @@ mod runner {
             .expect("Scenario 14 click Secondary Confirm via @(x,y)");
         assert!(!btn_click.is_error, "{btn_click:?}");
         let st_14_btn = fixture
-            .wait_until("Scenario 14 @(x,y) first-click hit Secondary Confirm", |s| {
-                s.secondary_clicks > sec_clicks_before_14
-            })
+            .wait_until(
+                "Scenario 14 @(x,y) first-click hit Secondary Confirm",
+                |s| s.secondary_clicks > sec_clicks_before_14,
+            )
             .await;
         assert_eq!(st_14_btn.secondary_clicks, sec_clicks_before_14 + 1);
 
@@ -2210,7 +2224,10 @@ mod runner {
             "total tool JSON must stay well under 10KB truncation limit, got {}",
             ov_main.text.len()
         );
-        assert!(ov_main_outline.contains("@("), "main outline must include @(x,y) coordinates");
+        assert!(
+            ov_main_outline.contains("@("),
+            "main outline must include @(x,y) coordinates"
+        );
 
         // 14c. 3-action Tier 3 batch [click, cmd+a, type_text("NW9 4GB")] finishes fast (< 800ms)
         //      and FallbackSleep with maxSettleMs: 2000 finishes within bounded cap (<= 450ms)!
@@ -2289,7 +2306,9 @@ mod runner {
             include_child_windows: true,
         };
         let mut main_win_14 = backend.resolve_window(init.window_id, &policy).unwrap();
-        main_win_14.surface = backend.resolve_surface(&main_win_14, &policy, &cancel).unwrap();
+        main_win_14.surface = backend
+            .resolve_surface(&main_win_14, &policy, &cancel)
+            .unwrap();
         let t_cold = Instant::now();
         let _ = approved_operation(&cancel, Some(&main_win_14), None, || {
             backend.capture_screenshot(&req_14, &policy)
@@ -2462,19 +2481,27 @@ mod runner {
         // + an initial ordinary non-permission "Find Options" sheet!
         let fixture = FixtureGuard::spawn(bundles, false, true, Some("ordinary"));
         let init = fixture
-            .wait_until("CuV3Fixture ready with ordinary sheet + live canvas", |st| {
-                st.window_id != 0
-                    && st.ordinary_sheet_open
-                    && st.web_submit_bounds.is_some()
-                    && st.web_textarea_bounds.is_some()
-                    && st.dom.canvas_frames >= 5
-            })
+            .wait_until(
+                "CuV3Fixture ready with ordinary sheet + live canvas",
+                |st| {
+                    st.window_id != 0
+                        && st.ordinary_sheet_open
+                        && st.web_submit_bounds.is_some()
+                        && st.web_textarea_bounds.is_some()
+                        && st.dom.canvas_frames >= 5
+                },
+            )
             .await;
         let clipboard_before = init.pasteboard_change_count;
         let (raw_nodes, raw_depth) = count_raw_ax_nodes_for_pid(fixture.pid, 3000);
         println!(
             "Pillar 3 fixture ready: pid={} wid={} raw_ax_nodes={} depth={} ordinary_sheet_open={} clipboard={}",
-            init.pid, init.window_id, raw_nodes, raw_depth, init.ordinary_sheet_open, clipboard_before
+            init.pid,
+            init.window_id,
+            raw_nodes,
+            raw_depth,
+            init.ordinary_sheet_open,
+            clipboard_before
         );
 
         let harness_id = match harness_mode {
@@ -2582,7 +2609,9 @@ mod runner {
                 Some(data_root.display().to_string()),
             )
             .unwrap();
-        core.workspace.rename_chat(chat_id, "CU v3 Pillar 3").unwrap();
+        core.workspace
+            .rename_chat(chat_id, "CU v3 Pillar 3")
+            .unwrap();
 
         // Scoped auto-approver for CuV3Fixture only (answers CU_ALLOW_SESSION_ACK).
         let fixture_pid = fixture.pid;
@@ -2615,7 +2644,10 @@ mod runner {
                         approval_prompts_c.fetch_add(1, Ordering::SeqCst);
                         CU_ALLOW_SESSION_ACK
                     } else {
-                        println!("[Pillar 3 DENY unexpected InputRequested] id={} q={}", q.id, q.question);
+                        println!(
+                            "[Pillar 3 DENY unexpected InputRequested] id={} q={}",
+                            q.id, q.question
+                        );
                         CU_DENY_OPTION
                     };
                     let _ = core_app.sessions.respond_input(
@@ -2687,7 +2719,9 @@ mod runner {
                         ..
                     } => {
                         if desktop_run_ids.contains(&id) {
-                            println!("  [desktop_run result] is_error={is_error} output={output:?}");
+                            println!(
+                                "  [desktop_run result] is_error={is_error} output={output:?}"
+                            );
                             desktop_run_output = output;
                         }
                     }
@@ -2731,7 +2765,9 @@ mod runner {
                         match call {
                             ToolCall::ReadFile { path } => {
                                 sub_read_file_calls += 1;
-                                println!("  [sub read_file #{sub_read_file_calls}] id={id} path={path}");
+                                println!(
+                                    "  [sub read_file #{sub_read_file_calls}] id={id} path={path}"
+                                );
                             }
                             ToolCall::Unknown { name, .. }
                                 if name == "read_file" || name == "view_file" =>
@@ -2811,7 +2847,9 @@ mod runner {
             }
         }
 
-        let final_st = fixture.read_state().expect("read Pillar 3 final fixture state");
+        let final_st = fixture
+            .read_state()
+            .expect("read Pillar 3 final fixture state");
         println!("\n=== PILLAR 3 RESULTS ===");
         println!("harness={harness_id:?} model={model} wall_ms={wall_ms}ms");
         println!("done_status={done_status:?} done_error={done_error:?}");
@@ -2864,16 +2902,29 @@ mod runner {
         wait_pid_dead(f_pid, "Pillar 3 CuV3Fixture").await;
 
         assert!(wait_res.is_ok(), "Pillar 3 timed out after 210s");
-        assert_eq!(done_status, Some(DoneStatus::Completed), "error={done_error:?}");
+        assert_eq!(
+            done_status,
+            Some(DoneStatus::Completed),
+            "error={done_error:?}"
+        );
         assert_eq!(bash_calls, 0, "must make 0 bash/osascript calls");
         assert_eq!(hook_denials, 0, "must have 0 hook denials");
         assert_eq!(
             final_st.pasteboard_change_count, clipboard_before,
             "clipboard must stay unchanged during Pillar 3"
         );
-        assert!(!final_st.ordinary_sheet_open, "ordinary sheet must be dismissed");
-        assert!(final_st.ordinary_sheet_applied >= 1, "ordinary sheet OK must be clicked");
-        assert!(final_st.dom.web_submit_count >= 1, "Submit Task must be clicked");
+        assert!(
+            !final_st.ordinary_sheet_open,
+            "ordinary sheet must be dismissed"
+        );
+        assert!(
+            final_st.ordinary_sheet_applied >= 1,
+            "ordinary sheet OK must be clicked"
+        );
+        assert!(
+            final_st.dom.web_submit_count >= 1,
+            "Submit Task must be clicked"
+        );
         assert!(
             final_st.dom.textarea_value.contains("你好世界")
                 && final_st.dom.textarea_value.contains("Line 2"),
@@ -2925,7 +2976,9 @@ mod runner {
             let n = sorted.len();
             let min = sorted[0];
             let p50 = sorted[n / 2];
-            let p95 = sorted[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
+            let p95 = sorted[((n as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(n - 1)];
             let max = sorted[n - 1];
             let avg = samples.iter().sum::<f64>() / n as f64;
             let avg_kb = (bytes.iter().sum::<usize>() as f64 / n as f64) / 1024.0;
@@ -2936,45 +2989,53 @@ mod runner {
             println!("  samples_ms=[{}]", ms_list.join(", "));
         };
 
-        let run_series = |label: &str, max_dim: u32, quality: f32, count: usize, save_path: Option<&str>| {
-            let mut times = Vec::with_capacity(count);
-            let mut sizes = Vec::with_capacity(count);
-            let mut last_dims = (0u32, 0u32);
-            for i in 0..count {
-                let req = ScreenshotRequest {
-                    target: ScreenshotTarget::Window {
-                        window_id: win.window_id,
-                    },
-                    region: None,
-                    max_dimension: max_dim,
-                    format: ImageFormat::Jpeg { quality },
-                    include_cursor: false,
-                    include_child_windows: true,
-                };
-                let t0 = Instant::now();
-                let out = approved_operation(&cancel, Some(&win), None, || {
-                    backend.capture_screenshot(&req, &policy)
-                })
-                .expect("capture fixture window");
-                let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                times.push(ms);
-                sizes.push(out.bytes.len());
-                last_dims = (out.coordinate_space.image_width, out.coordinate_space.image_height);
-                if i == 0
-                    && let Some(path) = save_path
-                {
-                    fs::write(path, &out.bytes).expect("write benchmark sample JPEG");
+        let run_series =
+            |label: &str, max_dim: u32, quality: f32, count: usize, save_path: Option<&str>| {
+                let mut times = Vec::with_capacity(count);
+                let mut sizes = Vec::with_capacity(count);
+                let mut last_dims = (0u32, 0u32);
+                for i in 0..count {
+                    let req = ScreenshotRequest {
+                        target: ScreenshotTarget::Window {
+                            window_id: win.window_id,
+                        },
+                        region: None,
+                        max_dimension: max_dim,
+                        format: ImageFormat::Jpeg { quality },
+                        include_cursor: false,
+                        include_child_windows: true,
+                    };
+                    let t0 = Instant::now();
+                    let out = approved_operation(&cancel, Some(&win), None, || {
+                        backend.capture_screenshot(&req, &policy)
+                    })
+                    .expect("capture fixture window");
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    times.push(ms);
+                    sizes.push(out.bytes.len());
+                    last_dims = (
+                        out.coordinate_space.image_width,
+                        out.coordinate_space.image_height,
+                    );
+                    if i == 0
+                        && let Some(path) = save_path
+                    {
+                        fs::write(path, &out.bytes).expect("write benchmark sample JPEG");
+                    }
                 }
-            }
-            println!(
-                "[{label}] output_dims={}x{} saved={:?}",
-                last_dims.0, last_dims.1, save_path
-            );
-            summarize(label, &times, &sizes);
-            if times.len() > 1 {
-                summarize(&format!("{label} (warm #2..#{count})"), &times[1..], &sizes[1..]);
-            }
-        };
+                println!(
+                    "[{label}] output_dims={}x{} saved={:?}",
+                    last_dims.0, last_dims.1, save_path
+                );
+                summarize(label, &times, &sizes);
+                if times.len() > 1 {
+                    summarize(
+                        &format!("{label} (warm #2..#{count})"),
+                        &times[1..],
+                        &sizes[1..],
+                    );
+                }
+            };
 
         // 20 consecutive captures at current default: 1280px @ q=0.75
         run_series(
@@ -3003,7 +3064,9 @@ mod runner {
 
     async fn run_bench_overhaul(bundles: &Bundles) {
         println!("\n============================================================");
-        println!("BENCHMARK: CU v3 Overhaul Metrics (Outline / Tier 3 Batch / 3s Cache / FallbackSleep)");
+        println!(
+            "BENCHMARK: CU v3 Overhaul Metrics (Outline / Tier 3 Batch / 3s Cache / FallbackSleep)"
+        );
         println!("============================================================");
         let backend = Arc::new(NativeDesktopBackend::new());
         let tcc = backend.tcc_status().expect("query TCC");
@@ -3225,7 +3288,9 @@ mod runner {
             warm_avg
         );
 
-        let final_st = fixture.read_state().expect("read final overhaul bench state");
+        let final_st = fixture
+            .read_state()
+            .expect("read final overhaul bench state");
         assert_eq!(final_st.pasteboard_change_count, clipboard_before);
         ctrl.shutdown();
         let f_pid = fixture.pid;

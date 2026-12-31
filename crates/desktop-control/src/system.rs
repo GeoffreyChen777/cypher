@@ -291,7 +291,9 @@ impl<D: Driver> Sequence<'_, D> {
             if wait_start.elapsed() >= budget {
                 return Ok(false);
             }
-            if r.cancel.wait_timeout(Duration::from_millis(IDLE_POLL_SLICE_MS)) {
+            if r.cancel
+                .wait_timeout(Duration::from_millis(IDLE_POLL_SLICE_MS))
+            {
                 return Err(self.aborted_err("cancelled while waiting for user idle"));
             }
         }
@@ -504,7 +506,8 @@ impl<D: Driver> Sequence<'_, D> {
                 let count = (*clicks).clamp(1, 3);
                 for click_state in 1..=count {
                     if click_state > 1
-                        && r.cancel.wait_timeout(Duration::from_millis(MULTI_CLICK_GAP_MS))
+                        && r.cancel
+                            .wait_timeout(Duration::from_millis(MULTI_CLICK_GAP_MS))
                     {
                         return Err(self.aborted_err("cancelled during multi-click"));
                     }
@@ -705,7 +708,10 @@ pub fn is_eligible_system_hotkey(spec: &HotkeySpec) -> bool {
         // Strictly excludes Cmd+Opt+Esc (Force Quit), Cmd+Opt+H (Hide others), Cmd+Opt+M (Minimize all),
         // Cmd+Opt+Space (Spotlight).
         [KeyModifier::Command, KeyModifier::Option] => {
-            matches!(code, 0x03 /* f */ | 0x25 /* l */ | 0x7B /* left */ | 0x7C /* right */)
+            matches!(
+                code,
+                0x03 /* f */ | 0x25 /* l */ | 0x7B /* left */ | 0x7C /* right */
+            )
         }
         // All other combinations (including Ctrl+Cmd+Q Lock Screen and Fn+*) remain strictly blocked.
         _ => false,
@@ -867,8 +873,8 @@ mod tests {
             frame: &frame,
             authorized: &auth,
         };
-        let res = execute(&mock, &input)
-            .expect("user activity during activate must be recoverable");
+        let res =
+            execute(&mock, &input).expect("user activity during activate must be recoverable");
         assert_eq!(res, SystemResult::UserActive);
     }
 }

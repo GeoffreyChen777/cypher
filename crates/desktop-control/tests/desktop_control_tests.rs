@@ -11,11 +11,10 @@ use cypher_desktop_control::{
     MockInstalledApp, MouseButton, OverlayEffect, Point, Rect, ResolvedAppInfo,
     ScreenshotCoordinateSpace, ScreenshotMarker, ScreenshotRequest, SystemSettingsPane,
     TccPermission, TccPermissionRequestOutcome, TccStatus, UNICODE_CHUNK_UTF16_UNITS, UiNode,
-    UiRefEntry, UiRefTable,
-    UnsupportedDesktopBackend, WindowInfo, annotate_screenshot_marker, chunk_utf16_for_cgevent,
-    execute_action_batch, execute_action_batch_with_wait, is_default_blocked_app_name,
-    is_default_blocked_bundle_id, normalize_app_name, prune_and_cap_tree, validate_action,
-    validate_batch,
+    UiRefEntry, UiRefTable, UnsupportedDesktopBackend, WindowInfo, annotate_screenshot_marker,
+    chunk_utf16_for_cgevent, execute_action_batch, execute_action_batch_with_wait,
+    is_default_blocked_app_name, is_default_blocked_bundle_id, normalize_app_name,
+    prune_and_cap_tree, validate_action, validate_batch,
 };
 use image::{ExtendedColorType, ImageEncoder as _, Rgb, RgbImage, Rgba, RgbaImage};
 
@@ -2344,7 +2343,11 @@ fn decision_prompt_sanitization_capping_and_window_surface_serde() {
             "Button 5"
         ]
     );
-    assert!(prompt.summary.starts_with("Notifications Prompt (Not Now / Enable Notifications"));
+    assert!(
+        prompt
+            .summary
+            .starts_with("Notifications Prompt (Not Now / Enable Notifications")
+    );
     assert!(prompt.summary.chars().count() <= 160);
 
     // Fallback category heading when title is absent.
@@ -2404,15 +2407,25 @@ fn text_splitting_preserves_unicode_surrogates_multiline_and_tabs() {
 
     let segs = split_text_for_cgevent("Hello 世界 🚀\r\nLine 2\nLine 3\tDone\rEnd");
     assert_eq!(segs.len(), 9);
-    assert!(matches!(&segs[0], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Hello 世界 🚀"));
+    assert!(
+        matches!(&segs[0], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Hello 世界 🚀")
+    );
     assert_eq!(segs[1], TextInputSegment::Return); // \r\n collapsed to one Return
-    assert!(matches!(&segs[2], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Line 2"));
+    assert!(
+        matches!(&segs[2], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Line 2")
+    );
     assert_eq!(segs[3], TextInputSegment::Return);
-    assert!(matches!(&segs[4], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Line 3"));
+    assert!(
+        matches!(&segs[4], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Line 3")
+    );
     assert_eq!(segs[5], TextInputSegment::Tab);
-    assert!(matches!(&segs[6], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Done"));
+    assert!(
+        matches!(&segs[6], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "Done")
+    );
     assert_eq!(segs[7], TextInputSegment::Return);
-    assert!(matches!(&segs[8], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "End"));
+    assert!(
+        matches!(&segs[8], TextInputSegment::Unicode(u) if String::from_utf16(u).unwrap() == "End")
+    );
 
     // Long emoji sequence never exceeds 20 UTF-16 code units per chunk and never splits surrogate pairs.
     let emoji_line = "🚀".repeat(25);
@@ -2735,13 +2748,12 @@ fn system_input_structural_verification_multi_window_activation_idle_esc_and_cap
     assert_eq!(res_wait, SystemResult::Dispatched);
 
     // 4. Physical Esc during pre-dispatch idle wait aborts immediately (does not wait 1.5s).
-    backend.sink.lock().unwrap().busy = true;
     let esc_cancel = CancellationToken::new();
-    let esc_clone = esc_cancel.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(40));
-        esc_clone.cancel("physical Esc pressed");
-    });
+    {
+        let mut sink = backend.sink.lock().unwrap();
+        sink.busy = true;
+        sink.cancel_after_busy_polls = Some((2, esc_cancel.clone()));
+    }
     let t0 = Instant::now();
     let esc_res = backend.perform_system_input(&SystemInput {
         window: &maps_win2,
@@ -2798,7 +2810,10 @@ fn system_input_structural_verification_multi_window_activation_idle_esc_and_cap
     {
         let mut sink = backend.sink.lock().unwrap();
         sink.intervene_after = None;
-        let last = sink.events.last().expect("cleanup up event must be recorded");
+        let last = sink
+            .events
+            .last()
+            .expect("cleanup up event must be recorded");
         assert_eq!(last.kind, "up");
         assert_eq!(last.button, MouseButton::Right);
         assert!(last.cleanup, "final release event must be cleanup up");
@@ -2988,8 +3003,8 @@ fn ax_format_compact_for_model_emits_image_coords_and_enforces_byte_budget() {
         .with_label("Northern Line · 30 min")
         .with_bounds(Rect::new(150.0, 500.0, 300.0, 60.0)); // center (300, 530) -> img (256, 614)
 
-    let long_static = UiNode::new("AXStaticText")
-        .with_value(format!("Line1\nLine2\r\n{}", "A".repeat(200)));
+    let long_static =
+        UiNode::new("AXStaticText").with_value(format!("Line1\nLine2\r\n{}", "A".repeat(200)));
 
     let root = UiNode::new("AXWindow")
         .with_title("Maps")
@@ -3051,7 +3066,10 @@ fn ax_format_compact_for_model_emits_image_coords_and_enforces_byte_budget() {
         .lines()
         .find(|l| l.contains("AXSecureTextField"))
         .expect("AXSecureTextField line present");
-    assert!(!pw_line.contains("@("), "secure field must never emit @(x,y): {pw_line}");
+    assert!(
+        !pw_line.contains("@("),
+        "secure field must never emit @(x,y): {pw_line}"
+    );
     assert!(!pw_line.contains("top-secret-password"));
     let offscreen_line = outline
         .lines()
@@ -3148,11 +3166,20 @@ fn cancellation_token_child_tracks_parent_without_cancelling_parent() {
     child1.cancel("soft timeout");
     assert!(child1.is_cancelled());
     assert_eq!(child1.reason().as_deref(), Some("soft timeout"));
-    assert!(!parent.is_cancelled(), "cancelling child must never cancel parent");
-    assert!(!child2.is_cancelled(), "cancelling sibling must not cancel sibling");
+    assert!(
+        !parent.is_cancelled(),
+        "cancelling child must never cancel parent"
+    );
+    assert!(
+        !child2.is_cancelled(),
+        "cancelling sibling must not cancel sibling"
+    );
 
     parent.cancel("physical Esc");
     assert!(parent.is_cancelled());
-    assert!(child2.is_cancelled(), "cancelling parent must immediately cancel child");
+    assert!(
+        child2.is_cancelled(),
+        "cancelling parent must immediately cancel child"
+    );
     assert_eq!(child2.reason().as_deref(), Some("physical Esc"));
 }

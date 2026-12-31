@@ -641,11 +641,8 @@ mod tests {
         let pt = Point::new(600.0, 400.0);
 
         // AX confirms layer-3 sheet underneath transparent Notification Center -> overlay skipped!
-        let hit = policy.classify_hit_candidates(
-            pt,
-            &[nc.clone(), third_party_sheet.clone()],
-            Some(700),
-        );
+        let hit =
+            policy.classify_hit_candidates(pt, &[nc.clone(), third_party_sheet.clone()], Some(700));
         assert!(hit.allowed);
         assert_eq!(hit.window_id, Some(301));
         assert_eq!(hit.pid, Some(700));
@@ -663,8 +660,7 @@ mod tests {
 
         // Layer > 10 under window is NOT eligible for overlay passthrough.
         let elevated_under = win(302, 700, "Weather", Some("com.example.ThirdParty"), 11);
-        let high_hit =
-            policy.classify_hit_candidates(pt, &[nc.clone(), elevated_under], Some(700));
+        let high_hit = policy.classify_hit_candidates(pt, &[nc.clone(), elevated_under], Some(700));
         assert_eq!(high_hit.window_id, Some(28));
 
         // Self-PID or blocked bundle at layer 3 NEVER receives overlay passthrough confirmation.

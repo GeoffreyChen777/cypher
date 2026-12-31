@@ -230,10 +230,7 @@ impl EngineRpc {
                             &chat_id,
                             crate::computer_use::ReleaseReason::SettingsDisabled,
                         );
-                    } else if config
-                        .computer_use
-                        .as_ref()
-                        .and_then(|c| c.show_cursor)
+                    } else if config.computer_use.as_ref().and_then(|c| c.show_cursor)
                         == Some(false)
                     {
                         desktop.hide_overlay_for_chat(&chat_id);

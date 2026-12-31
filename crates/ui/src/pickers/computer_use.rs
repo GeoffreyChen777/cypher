@@ -263,9 +263,11 @@ impl Pickers {
         }
         let raw = self.effective_computer_use_raw(cx);
         let host = self.host_default_computer_use(cx);
-        Some(computer_use_pill_tooltip(raw.as_ref(), host.as_ref(), |id| {
-            self.lookup_cu_model_label(id)
-        }))
+        Some(computer_use_pill_tooltip(
+            raw.as_ref(),
+            host.as_ref(),
+            |id| self.lookup_cu_model_label(id),
+        ))
     }
 
     /// Every harness configured on this local host that can back a dedicated
@@ -611,9 +613,7 @@ impl Pickers {
             return;
         }
         let next_bg = !self.effective_computer_use_background_only(cx);
-        let mut cfg = self
-            .effective_computer_use_raw(cx)
-            .unwrap_or(effective);
+        let mut cfg = self.effective_computer_use_raw(cx).unwrap_or(effective);
         cfg.background_only = Some(next_bg);
         self.write_computer_use(Some(cfg), cx);
     }
@@ -627,9 +627,7 @@ impl Pickers {
             return;
         }
         let next_cursor = !self.effective_computer_use_show_cursor(cx);
-        let mut cfg = self
-            .effective_computer_use_raw(cx)
-            .unwrap_or(effective);
+        let mut cfg = self.effective_computer_use_raw(cx).unwrap_or(effective);
         cfg.show_cursor = Some(next_cursor);
         self.write_computer_use(Some(cfg), cx);
     }

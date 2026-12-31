@@ -234,12 +234,11 @@ impl ComputerUsePage {
         let add_input = cx
             .new(|cx| TextInput::settings_field("Add bundle ID (e.g. com.apple.Notes)", false, cx));
         let model_search = cx.new(|cx| TextInput::new("Search models…", cx));
-        let model_search_observer =
-            cx.subscribe(&model_search, |_: &mut Self, _, event, cx| {
-                if matches!(event, TextInputEvent::Edited) {
-                    cx.notify();
-                }
-            });
+        let model_search_observer = cx.subscribe(&model_search, |_: &mut Self, _, event, cx| {
+            if matches!(event, TextInputEvent::Edited) {
+                cx.notify();
+            }
+        });
         let input_observer =
             cx.subscribe(&add_input, |page: &mut Self, _, event, cx| match event {
                 TextInputEvent::Edited => {
@@ -654,11 +653,7 @@ impl ComputerUsePage {
             .or_else(|| default_reasoning(&supported));
         self.selected_provider = Some(model_provider_id(harness, &model_id));
         self.thinking_slider.reset();
-        next.default_model = Some(ComputerUseModelChoice::new(
-            Some(harness),
-            model_id,
-            effort,
-        ));
+        next.default_model = Some(ComputerUseModelChoice::new(Some(harness), model_id, effort));
         self.save_settings(next, false, cx);
     }
 
@@ -728,9 +723,10 @@ impl ComputerUsePage {
             .as_ref()
             .and_then(|c| c.normalized())?;
         let cfg = choice.to_chat_config();
-        self.models.ready()?.iter().find(|row| {
-            computer_use_model_matches(&cfg, row.harness, &row.model.id)
-        })
+        self.models
+            .ready()?
+            .iter()
+            .find(|row| computer_use_model_matches(&cfg, row.harness, &row.model.id))
     }
 
     fn dedicated_default_provider(&self) -> Option<String> {
@@ -871,10 +867,7 @@ impl ComputerUsePage {
         self.error = None;
         let expected_gen = self.generation;
         cx.spawn(async move |this, cx| {
-            let result = engine
-                .client()
-                .request_computer_use_permission(pane)
-                .await;
+            let result = engine.client().request_computer_use_permission(pane).await;
             let _ = this.update(cx, |page, cx| {
                 if page.generation != expected_gen || !page.target.read(cx).is_local() {
                     return;
@@ -1408,11 +1401,8 @@ impl ComputerUsePage {
                 detail.as_deref(),
             )
             .or_else(|| searching.then(|| SharedString::from("Search")));
-            let heading = heading_text.map(|name| {
-                div()
-                    .px(px(6.0))
-                    .child(popover::menu_heading(theme, &name))
-            });
+            let heading = heading_text
+                .map(|name| div().px(px(6.0)).child(popover::menu_heading(theme, &name)));
 
             let list_children: Vec<AnyElement> = match &self.models {
                 Loadable::Idle | Loadable::Loading => {
@@ -1659,11 +1649,7 @@ impl ComputerUsePage {
                 .child(menu_body)
                 .into_any_element();
 
-            popover::anchored_menu_below_end(
-                "settings-cu-model-menu-layer",
-                floating_card,
-                closing,
-            )
+            popover::anchored_menu_below_end("settings-cu-model-menu-layer", floating_card, closing)
         });
 
         let trigger_wrap = div()
@@ -2025,8 +2011,7 @@ impl Render for ComputerUsePage {
 
         let theme = Theme::of(cx).clone();
         let viewport = window.viewport_size();
-        let permission_confirm_dialog =
-            self.render_permission_confirm_dialog(viewport, &theme, cx);
+        let permission_confirm_dialog = self.render_permission_confirm_dialog(viewport, &theme, cx);
         let is_local = self.target.read(cx).is_local();
         let target_label = self.target.read(cx).label(cx);
 
@@ -2974,9 +2959,21 @@ mod tests {
         });
 
         // Initially collapsed: single clean Model trigger, zero separate effort row or Antigravity hint.
-        assert!(visual.debug_bounds("computer-use-default-model-trigger").is_some());
-        assert!(visual.debug_bounds("computer-use-default-effort-low").is_none());
-        assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-model-trigger")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-effort-low")
+                .is_none()
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-antigravity-hint")
+                .is_none()
+        );
 
         // Open unified 360px floating frosted CU popover.
         let permissions_top_before = visual
@@ -3067,8 +3064,16 @@ mod tests {
                     )
             })
         });
-        assert!(visual.debug_bounds("computer-use-default-model-menu").is_some());
-        assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-model-menu")
+                .is_some()
+        );
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-antigravity-hint")
+                .is_none()
+        );
         let thinking_block = visual
             .debug_bounds("settings-cu-thinking-block")
             .expect("independent Settings CU Thinking block");
@@ -3245,7 +3250,11 @@ mod tests {
             })
         });
         assert!(visual.debug_bounds("settings-cu-thinking-block").is_none());
-        assert!(visual.debug_bounds("computer-use-default-antigravity-hint").is_none());
+        assert!(
+            visual
+                .debug_bounds("computer-use-default-antigravity-hint")
+                .is_none()
+        );
 
         // 6. Clicking outside closes the floating popover cleanly (`on_mouse_down_out`).
         visual.simulate_click(gpui::point(px(12.0), px(12.0)), Default::default());

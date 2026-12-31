@@ -47,7 +47,14 @@ pub(super) async fn fixture(mut url: Url) -> Result<Vec<u8>> {
         );
         socket.write_all(response.as_bytes()).await.unwrap();
     };
-    let (_, response) = tokio::join!(serve, fetch(url, addr, reqwest::Client::builder()));
+    let (_, response) = tokio::join!(
+        serve,
+        fetch(
+            url,
+            addr,
+            reqwest::Client::builder().tls_built_in_root_certs(false),
+        )
+    );
     response
 }
 
@@ -472,8 +479,9 @@ async fn exercise_interrupts() {
         }
         assert!(desktop.active_lock_holder().is_none());
         tokio::time::timeout(Duration::from_secs(2), async {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
             while child.1.exists() {
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                tick.tick().await;
             }
         })
         .await

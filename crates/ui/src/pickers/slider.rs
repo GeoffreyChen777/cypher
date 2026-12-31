@@ -498,10 +498,7 @@ pub(crate) fn render_thinking_slider<V: 'static>(
             .filter(|lvl| levels.contains(lvl))
             .unwrap_or(levels[0])
     };
-    let active_ix = levels
-        .iter()
-        .position(|&lvl| lvl == displayed)
-        .unwrap_or(0);
+    let active_ix = levels.iter().position(|&lvl| lvl == displayed).unwrap_or(0);
     let count = levels.len();
     let fraction = slider_fraction(active_ix, count);
     let compact_ticks = count >= 5;
@@ -1062,14 +1059,15 @@ mod tests {
         assert!(state.press_anim.is_some());
 
         // Mid-flight spring moves past 0 and is not yet settled.
-        let (mid_val, mid_settled) =
-            state.press_progress_at(t0 + Duration::from_millis(24), false);
+        let (mid_val, mid_settled) = state.press_progress_at(t0 + Duration::from_millis(24), false);
         assert!(!mid_settled);
-        assert!(mid_val > 0.0, "spring should advance on press, got {mid_val}");
+        assert!(
+            mid_val > 0.0,
+            "spring should advance on press, got {mid_val}"
+        );
 
         // After enough time the spring settles cleanly at 1.0.
-        let (held_val, held_settled) =
-            state.press_progress_at(t0 + Duration::from_secs(2), false);
+        let (held_val, held_settled) = state.press_progress_at(t0 + Duration::from_secs(2), false);
         assert!(held_settled);
         assert!(
             (held_val - 1.0).abs() <= 1e-3,
@@ -1278,11 +1276,7 @@ mod tests {
     #[gpui::test]
     fn cu_option_tooltip_builds_and_renders_all_copy_entries(cx: &mut gpui::TestAppContext) {
         let entries: [(&str, &str, &str); 7] = [
-            (
-                "default",
-                CU_TOOLTIP_DEFAULT.0,
-                CU_TOOLTIP_DEFAULT.1,
-            ),
+            ("default", CU_TOOLTIP_DEFAULT.0, CU_TOOLTIP_DEFAULT.1),
             (
                 "follow-session",
                 CU_TOOLTIP_FOLLOW_CHAT_SESSION.0,
@@ -1359,7 +1353,11 @@ mod tests {
         }
 
         impl gpui::Render for MinSizeTooltipHost {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let tooltip = self.tooltip.clone();
                 let measured_root = self.measured_root.clone();
                 gpui::canvas(
@@ -1463,17 +1461,18 @@ mod tests {
         }
 
         impl gpui::Render for HoverTarget {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-                div()
-                    .size_full()
-                    .p(px(24.0))
-                    .child(
-                        div()
-                            .id("cu-tooltip-hover-target")
-                            .debug_selector(|| "cu-tooltip-hover-target".into())
-                            .size(px(80.0))
-                            .tooltip(cu_option_tooltip(self.title, self.detail)),
-                    )
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full().p(px(24.0)).child(
+                    div()
+                        .id("cu-tooltip-hover-target")
+                        .debug_selector(|| "cu-tooltip-hover-target".into())
+                        .size(px(80.0))
+                        .tooltip(cu_option_tooltip(self.title, self.detail)),
+                )
             }
         }
 

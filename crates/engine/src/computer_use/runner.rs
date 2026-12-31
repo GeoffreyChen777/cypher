@@ -885,7 +885,12 @@ impl DesktopController {
                 list.retain(|s| s.task != task);
             }
         }
-        if let Some(app) = parsed.app.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(app) = parsed
+            .app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             guard.update_hud(
                 format!("Controlling {app} (background)"),
                 Some(app.to_string()),
@@ -1330,16 +1335,17 @@ impl DesktopController {
                 code: r.code,
             });
         }
-        let repeated_abort_reason = (repeated && !guard.is_cancelled() && checkpoint_stop.is_none())
-            .then(|| {
-                tracker_abort_reason.clone().or_else(|| {
-                    last_refusal_detail.as_ref().map(|detail| {
-                        let count = refusal.map_or(REPEATED_REFUSAL_LIMIT, |r| r.count);
-                        format!("{detail} after {count} attempts")
+        let repeated_abort_reason =
+            (repeated && !guard.is_cancelled() && checkpoint_stop.is_none())
+                .then(|| {
+                    tracker_abort_reason.clone().or_else(|| {
+                        last_refusal_detail.as_ref().map(|detail| {
+                            let count = refusal.map_or(REPEATED_REFUSAL_LIMIT, |r| r.count);
+                            format!("{detail} after {count} attempts")
+                        })
                     })
                 })
-            })
-            .flatten();
+                .flatten();
         let aborted = guard.is_cancelled()
             || (!repeated && tracker_abort_reason.is_some())
             || checkpoint_stop.is_some()

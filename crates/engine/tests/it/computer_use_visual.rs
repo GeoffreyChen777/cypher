@@ -552,9 +552,14 @@ async fn real_agent_rpc_principal_app_card_and_native_event_sink() {
     assert!(m.recorded_actions().is_empty());
     // Follow-up coordinate clicks reuse the active window binding cleanly without needing a new
     // generation bitmask.
-    let r2 = call_desktop_tool(&agent, chat, "desktop_act", json!({"action":{"type":"click","x":100,"y":100}}))
-        .await
-        .unwrap();
+    let r2 = call_desktop_tool(
+        &agent,
+        chat,
+        "desktop_act",
+        json!({"action":{"type":"click","x":100,"y":100}}),
+    )
+    .await
+    .unwrap();
     assert!(!r2.is_error, "{}", r2.text);
     assert_eq!(m.sink.lock().unwrap().events.len(), 4);
     core.desktop.stop_desktop_control(Some(chat));
@@ -640,7 +645,9 @@ async fn intervening_during_notice_or_after_dispatch_cannot_reacquire() {
         // Re-observing clears yielded and allows a fresh action cleanly.
         m.sink.lock().unwrap().intervene_after = None;
         let g2 = shot(&d).await;
-        let ok = act(&d, click(g2)).await.expect("fresh shot must heal yielded lock");
+        let ok = act(&d, click(g2))
+            .await
+            .expect("fresh shot must heal yielded lock");
         assert_eq!(ok["deliveryRoute"], "system_input");
     }
 }
@@ -824,7 +831,10 @@ async fn system_target_does_not_force_tier3_when_user_switches_away_or_rebinds()
         .unwrap();
     assert_eq!(type_bg["deliveryRoute"], "background_pid");
     assert_eq!(m.sink.lock().unwrap().activations, activations_before);
-    assert_eq!(m.sink.lock().unwrap().events.len(), sys_events_after_live_hk);
+    assert_eq!(
+        m.sink.lock().unwrap().events.len(),
+        sys_events_after_live_hk
+    );
     assert_eq!(m.frontmost_pid().unwrap(), Some(NOTES_PID));
 
     // Step 4: Re-arm system_target with a Tier 3 drag while WIN_SAFARI is focused, then call
@@ -937,10 +947,10 @@ async fn system_target_clears_between_desktop_run_calls() {
                     .await
                     .expect("run1 shot");
                 assert!(!shot_reply.is_error, "{shot_reply:?}");
-                let g = serde_json::from_str::<Value>(&shot_reply.text).unwrap()
-                    ["visualGeneration"]
-                    .as_u64()
-                    .unwrap();
+                let g =
+                    serde_json::from_str::<Value>(&shot_reply.text).unwrap()["visualGeneration"]
+                        .as_u64()
+                        .unwrap();
                 // Drag uses Tier 3 (`system_input`) and sets `system_target` on the shared lock.
                 let drag_reply = call("desktop_act", drag(g, 80)).await.expect("run1 drag");
                 assert!(!drag_reply.is_error, "{drag_reply:?}");
@@ -954,12 +964,9 @@ async fn system_target_clears_between_desktop_run_calls() {
                     json!({"type":"hotkey","spec":"cmd+d"}),
                     json!({"type":"type_text","text":"fresh-run"}),
                 ] {
-                    let act_reply = call(
-                        "desktop_act",
-                        json!({"settleMs": 0, "action": action}),
-                    )
-                    .await
-                    .expect("run2 act");
+                    let act_reply = call("desktop_act", json!({"settleMs": 0, "action": action}))
+                        .await
+                        .expect("run2 act");
                     assert!(!act_reply.is_error, "{act_reply:?}");
                     let body: Value = serde_json::from_str(&act_reply.text).unwrap();
                     routes_out
