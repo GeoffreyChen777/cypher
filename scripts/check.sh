@@ -5,8 +5,10 @@
 #
 # Stages:
 #   fmt          cargo fmt --check
-#   lint         crate layering, Python byte-compile, shell syntax and ShellCheck,
-#                node --check, and clippy over the headless crate set
+#   lint         scripts-lint and rust-lint
+#   scripts-lint crate layering, Python byte-compile, shell syntax and
+#                ShellCheck, and node --check
+#   rust-lint    clippy over the headless crate set
 #   rust         rust-test and rust-build
 #   rust-test    the headless crate tests
 #   rust-vectors Rust counterpart for Swift-only protocol changes
@@ -24,9 +26,10 @@
 #                Xcode pinned in .xcode-version
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
 #
-# CI runs rust-test, rust-build, macos-lint and macos-test as separate jobs:
-# each builds the workspace with a different feature set, so side by side they
-# finish sooner than one after another.
+# CI runs rust-lint, rust-test and rust-build as separate Linux jobs: each
+# builds the workspace with a different feature set, so side by side they
+# finish sooner than one after another; macos-lint and macos-test share one
+# macOS job gated on Lint (Linux).
 #
 # On a Mac, scripts/check-linux.sh runs the Linux-dependent stages in Docker.
 #
@@ -66,14 +69,22 @@ stage_fmt() {
   run "$CARGO" fmt --all --check
 }
 
-stage_lint() {
+stage_scripts_lint() {
   run "$PYTHON" scripts/ci/check-crate-layers.py
   run "$PYTHON" -W error -m compileall -q scripts
   each 'scripts/*.sh' bash -n
   run sh -n apps/edge/src/install.sh
   each '*.mjs' "$NODE" --check
   run bash scripts/ci/shellcheck.sh
+}
+
+stage_rust_lint() {
   run "$CARGO" clippy --locked --no-default-features "${HEADLESS[@]}" --all-targets -- -D warnings
+}
+
+stage_lint() {
+  stage_scripts_lint
+  stage_rust_lint
 }
 
 # Every headless crate in one invocation, so each is compiled once.
@@ -236,15 +247,16 @@ for stage in "$@"; do
   # The child has an explicit target, so it never re-enters the wrapper.
   # Keep the lease through tests and all follow-up uses of their binaries.
   case "$stage" in
-    lint|rust|rust-test|rust-build|rust-vectors|macos|macos-lint|macos-test|all)
+    lint|rust-lint|rust|rust-test|rust-build|rust-vectors|macos|macos-lint|macos-test|all)
       if cypher_cache_enabled rust; then
         python3 scripts/ci/build_cache.py run verify bash scripts/check.sh "$stage"
         continue
       fi ;;
   esac
   case "$stage" in
-    fmt | lint | rust | rust-test | rust-build | edge | scripts | runtime | workflows | macos | \
-      macos-lint | macos-test | macos-vectors | rust-vectors | ios | all)
+    fmt | lint | scripts-lint | rust-lint | rust | rust-test | rust-build | edge | scripts | \
+      runtime | workflows | macos | macos-lint | macos-test | macos-vectors | rust-vectors | \
+      ios | all)
       "stage_${stage//-/_}"
       ;;
     *) echo "unknown stage: $stage (run without arguments for the list)" >&2; exit 2 ;;

@@ -1,23 +1,36 @@
 #!/usr/bin/env python3
-"""Decide which of ci.yml's expensive jobs a change needs.
+"""Decide which of ci.yml's domain-scoped jobs a change needs.
 
     python3 scripts/ci/changed_areas.py                 # in ci.yml
     python3 scripts/ci/changed_areas.py --base origin/main
     python3 scripts/ci/changed_areas.py --files docs/README.md apps/ios/Cypher/App.swift
 
-Two areas are optional; every other job always runs:
+Six areas are optional; the fast workflows/scripts/source-policy job always
+runs:
 
-  rust  Test (Linux), Build (Linux) and Lint and test (macOS). Skipped only
-        when every changed file is one of NOT_RUST below, files no Rust build
-        or full test suite needs. The repository-wide source policy runs in
-        the always-on scripts job. An unknown path runs the full Rust jobs.
-  ios   Test (iOS). Runs when a changed file is one of IOS below, what the app
-        and its tests are built from.
+  rust       Headless Linux Rust checks: headless clippy in Lint (Linux),
+             Test (Linux) and Build (Linux). Skipped only when every changed
+             file is one of NOT_RUST below (including macOS-only paths) and
+             not in RUST_READS. An unknown path runs both rust and macos.
+  macos      Lint and test (macOS) and the cargo fmt check in Lint (Linux).
+             Runs whenever rust is true or any changed file matches MACOS_ONLY
+             (cypher-ui, packaging and macOS icon/packaging scripts).
+  ios        Test (iOS). Runs when a changed file is one of IOS below, what
+             the app and its tests are built from.
+  edge       Edge. Runs when a changed file touches apps/edge, shared protocol
+             vectors, .node-version or scripts/check.sh.
+  runtime    Pi runtime and Runtime sandbox (Linux x64/arm64). Runs when a
+             changed file touches pi-runtime, crates/harness/src/pi, shared
+             protocol vectors, scripts/package-pi-runtime.sh, .node-version or
+             scripts/check.sh.
+  installer  The Python 3.8 Ubuntu 20.04 installer regression step in Scripts
+             and workflows. Runs when a changed file touches the installer,
+             Linux packaging script, CLI test suite or Ubuntu 20.04 harness.
 The two vector stages fill in the other language when only one suite runs.
 
 In ci.yml the changed files are a pull request's whole diff against its base,
 or what a push to main added. When they cannot be determined, and on manual
-runs, both areas run. Prints the verdict and writes it to $GITHUB_OUTPUT.
+runs, every area runs. Prints the verdict and writes it to $GITHUB_OUTPUT.
 """
 import argparse
 import fnmatch
@@ -43,6 +56,17 @@ RUST_READS = (
     "pi-runtime/provider-service.mjs",
 )
 
+# Paths compiled or exercised only on macOS (gpui desktop app, app bundle
+# assets and macOS icon/packaging scripts). Headless `--no-default-features`
+# Linux builds never compile or read them, while macOS lint/test and rustfmt do.
+MACOS_ONLY = (
+    "crates/ui/*",
+    "packaging/*",
+    "scripts/macos-icon.swift",
+    "scripts/package-macos.sh",
+    "scripts/tests/test-macos-icon.sh",
+)
+
 NOT_RUST = (
     ".agents/*",
     ".editorconfig",
@@ -60,7 +84,7 @@ NOT_RUST = (
     "prototypes/*",
     "scripts/ops/*",
     "scripts/tests/*-vectors.swift",
-)
+) + MACOS_ONLY
 
 IOS = (
     ".xcode-version",
@@ -69,6 +93,31 @@ IOS = (
     "scripts/check.sh",
     "scripts/ci/ios-unit-tests.sh",
     "scripts/ci/select-xcode.sh",
+)
+
+EDGE = (
+    ".node-version",
+    "apps/edge/*",
+    "protocol/*",
+    "scripts/check.sh",
+)
+
+RUNTIME = (
+    ".node-version",
+    "crates/harness/src/pi/*",
+    "pi-runtime/*",
+    "protocol/*",
+    "scripts/check.sh",
+    "scripts/package-pi-runtime.sh",
+)
+
+INSTALLER = (
+    "apps/edge/src/install.sh",
+    "scripts/check.sh",
+    "scripts/ci/apt-install.sh",
+    "scripts/ci/installer-py38.sh",
+    "scripts/package-linux.sh",
+    "scripts/tests/test-linux-cli.py",
 )
 
 
@@ -91,10 +140,22 @@ def matches(path, patterns):
 def areas(files):
     """Which optional areas a list of changed paths needs; None means unknown."""
     if files is None or any(matches(path, EVERYTHING) for path in files):
-        return {"rust": True, "ios": True}
+        return {
+            "rust": True,
+            "macos": True,
+            "ios": True,
+            "edge": True,
+            "runtime": True,
+            "installer": True,
+        }
+    rust = any(matches(path, RUST_READS) or not matches(path, NOT_RUST) for path in files)
     return {
-        "rust": any(matches(path, RUST_READS) or not matches(path, NOT_RUST) for path in files),
+        "rust": rust,
+        "macos": rust or any(matches(path, MACOS_ONLY) for path in files),
         "ios": any(matches(path, IOS) for path in files),
+        "edge": any(matches(path, EDGE) for path in files),
+        "runtime": any(matches(path, RUNTIME) for path in files),
+        "installer": any(matches(path, INSTALLER) for path in files),
     }
 
 

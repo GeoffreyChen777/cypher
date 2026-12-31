@@ -10,8 +10,13 @@ import unittest
 import changed_areas
 
 ROOT = Path(__file__).resolve().parents[2]
-ALL = {"rust": True, "ios": True}
-NONE = {"rust": False, "ios": False}
+ALL_AREAS = ("rust", "macos", "ios", "edge", "runtime", "installer")
+ALL = {area: True for area in ALL_AREAS}
+NONE = {area: False for area in ALL_AREAS}
+
+
+def expect(*enabled):
+    return {area: area in enabled for area in ALL_AREAS}
 
 
 class Areas(unittest.TestCase):
@@ -23,28 +28,76 @@ class Areas(unittest.TestCase):
                      "scripts/ci/changed_areas.py"):
             self.assertEqual(changed_areas.areas(["docs/README.md", path]), ALL, path)
 
-    def test_documentation_and_web_changes_skip_both(self):
+    def test_documentation_and_non_ci_files_skip_all_optional_areas(self):
         for path in ("docs/operations/ci-cd.md", "README.md", "AGENTS.md", "LICENSE",
-                     ".editorconfig", ".agents/skills/cypher-dev-app/SKILL.md",
+                     "THIRD_PARTY_NOTICES.md", ".editorconfig",
+                     ".agents/skills/cypher-dev-app/SKILL.md",
                      ".github/workflows/deploy.yml", ".github/workflows/release-macos.yml",
+                     ".github/workflows/release-linux.yml", ".github/workflows/release-ios.yml",
                      ".github/workflows/cf-usage-guard.yml", ".github/actionlint.yaml",
                      "apps/landing/public/index.html", "apps/www-redirect/wrangler.jsonc",
-                     "apps/edge/src/index.ts", "apps/edge/package-lock.json",
                      "prototypes/example.html", "scripts/ops/cf-usage.py"):
             self.assertEqual(changed_areas.areas([path]), NONE, path)
 
-    def test_pure_pi_runtime_changes_skip_rust_and_ios(self):
+    def test_macos_only_changes_skip_headless_rust_and_run_macos_alone(self):
+        for path in ("crates/ui/src/lib.rs", "crates/ui/assets/sounds/README.md",
+                     "packaging/cypher.png", "packaging/macos/Info.plist",
+                     "scripts/macos-icon.swift", "scripts/package-macos.sh",
+                     "scripts/tests/test-macos-icon.sh"):
+            self.assertEqual(changed_areas.areas([path]), expect("macos"), path)
+
+    def test_pure_edge_changes_run_edge_alone(self):
+        for path in ("apps/edge/src/index.ts", "apps/edge/package-lock.json",
+                     "apps/edge/test/workerd/chat-log.workerd.test.ts"):
+            self.assertEqual(changed_areas.areas([path]), expect("edge"), path)
+
+    def test_install_sh_runs_rust_macos_edge_and_installer(self):
+        self.assertEqual(
+            changed_areas.areas(["apps/edge/src/install.sh"]),
+            expect("rust", "macos", "edge", "installer"),
+        )
+
+    def test_pure_pi_runtime_changes_run_runtime_alone(self):
         for path in ("pi-runtime/agy-driver/driver.ts", "pi-runtime/claude-driver/driver.ts",
                      "pi-runtime/extensions/cypher-permissions.ts", "pi-runtime/release.json"):
-            self.assertEqual(changed_areas.areas([path]), NONE, path)
+            self.assertEqual(changed_areas.areas([path]), expect("runtime"), path)
 
-    def test_rust_read_pi_runtime_files_run_rust_alone(self):
+    def test_rust_read_pi_runtime_files_run_rust_macos_and_runtime(self):
         for path in ("pi-runtime/provider-service.mjs", "pi-runtime/policy/config.ts",
                      "pi-runtime/model-service.mjs", "pi-runtime/agents/planner.md",
                      "pi-runtime/claude-driver/models.json"):
-            self.assertEqual(changed_areas.areas([path]), {"rust": True, "ios": False}, path)
+            self.assertEqual(
+                changed_areas.areas([path]),
+                expect("rust", "macos", "runtime"),
+                path,
+            )
 
-    def test_standalone_swift_vector_runners_skip_rust_and_run_swift_vectors(self):
+    def test_harness_pi_tools_run_rust_macos_and_runtime(self):
+        for path in ("crates/harness/src/pi/desktop-tools.ts",
+                     "crates/harness/src/pi/bot-tools.test.mjs",
+                     "crates/harness/src/pi/memory.ts"):
+            self.assertEqual(
+                changed_areas.areas([path]),
+                expect("rust", "macos", "runtime"),
+                path,
+            )
+
+    def test_installer_harness_files_run_installer(self):
+        for path in ("scripts/ci/installer-py38.sh", "scripts/ci/apt-install.sh",
+                     "scripts/package-linux.sh", "scripts/tests/test-linux-cli.py"):
+            self.assertEqual(
+                changed_areas.areas([path]),
+                expect("rust", "macos", "installer"),
+                path,
+            )
+
+    def test_package_pi_runtime_script_runs_runtime(self):
+        self.assertEqual(
+            changed_areas.areas(["scripts/package-pi-runtime.sh"]),
+            expect("rust", "macos", "runtime"),
+        )
+
+    def test_standalone_swift_vector_runners_skip_all_areas_and_run_swift_vectors(self):
         path = "scripts/tests/e2e-vectors.swift"
         self.assertEqual(changed_areas.areas([path]), NONE)
         self.assertEqual(changed_areas.vector_stages([path]),
@@ -56,27 +109,33 @@ class Areas(unittest.TestCase):
                      "apps/ios/Cypher/Sync/RegistryClient.swift",
                      "apps/ios/Cypher/Sync/StreamPreview.swift",
                      "apps/ios/Cypher/Vendor/Argon2/core.c"):
-            self.assertEqual(changed_areas.areas([path]), {"rust": False, "ios": True}, path)
+            self.assertEqual(changed_areas.areas([path]), expect("ios"), path)
 
-    def test_rust_changes_run_rust_alone(self):
+    def test_headless_rust_changes_run_rust_and_macos(self):
         for path in ("crates/engine/src/lib.rs", "apps/cypher/src/main.rs", "Cargo.lock",
-                     "rust-toolchain.toml", "pi-runtime/provider-service.mjs",
-                     "packaging/cypher.png", "scripts/demo/tasks-app/README.md",
-                     "scripts/tests/test-linux-cli.py", "apps/edge/src/install.sh",
-                     "crates/ui/assets/sounds/README.md"):
-            self.assertEqual(changed_areas.areas([path]), {"rust": True, "ios": False}, path)
+                     "rust-toolchain.toml", "scripts/demo/tasks-app/README.md"):
+            self.assertEqual(changed_areas.areas([path]), expect("rust", "macos"), path)
 
-    def test_shared_inputs_run_both(self):
-        for path in ("protocol/vectors/chat-frames-v1.json", "scripts/check.sh"):
-            self.assertEqual(changed_areas.areas([path]), ALL, path)
+    def test_shared_inputs_run_their_dependent_areas(self):
+        self.assertEqual(
+            changed_areas.areas(["protocol/vectors/chat-frames-v1.json"]),
+            expect("rust", "macos", "ios", "edge", "runtime"),
+        )
+        self.assertEqual(changed_areas.areas(["scripts/check.sh"]), ALL)
+        self.assertEqual(
+            changed_areas.areas([".node-version"]),
+            expect("rust", "macos", "edge", "runtime"),
+        )
 
-    def test_a_path_nobody_listed_runs_rust(self):
-        self.assertEqual(changed_areas.areas(["a-new-directory/file"]),
-                         {"rust": True, "ios": False})
+    def test_a_path_nobody_listed_runs_rust_and_macos(self):
+        self.assertEqual(
+            changed_areas.areas(["a-new-directory/file"]),
+            expect("rust", "macos"),
+        )
 
     def test_one_relevant_file_among_many_is_enough(self):
         files = ["docs/README.md", "apps/landing/public/index.html", "crates/doc/src/lib.rs"]
-        self.assertTrue(changed_areas.areas(files)["rust"])
+        self.assertEqual(changed_areas.areas(files), expect("rust", "macos"))
         self.assertEqual(changed_areas.areas([]), NONE)
 
 
@@ -91,7 +150,7 @@ class Inputs(unittest.TestCase):
             self.assertEqual(changed_areas.vector_stages([path]),
                              {"rust_vectors": True, "swift_vectors": False}, path)
         for files in ([], ["apps/ios/Cypher/Home/HomeView.swift"], ["crates/engine/src/lib.rs"],
-                      ["protocol/vectors/device-trust-v1.json"],
+                      ["crates/ui/src/lib.rs"], ["protocol/vectors/device-trust-v1.json"],
                       ["crates/e2e/src/lib.rs", "apps/ios/Cypher/Sync/E2EKeys.swift"]):
             self.assertFalse(any(changed_areas.vector_stages(files).values()), files)
         self.assertTrue(changed_areas.vector_stages(None)["swift_vectors"])
@@ -106,7 +165,7 @@ class Inputs(unittest.TestCase):
         for path in compiled:
             self.assertTrue(changed_areas.vector_stages([path])["rust_vectors"], path)
 
-    def test_files_rust_sources_include_from_outside_count_as_rust(self):
+    def test_files_rust_sources_include_from_outside_count_as_rust_or_macos(self):
         # include_str!/include_bytes! of a path that leaves crates/ or apps/cypher/.
         include = re.compile(r'include_(?:str|bytes)!\(\s*"((?:\.\./)+[^"]+)"')
         # env!("CARGO_MANIFEST_DIR") relative joins/concats/formats leaving the crate.
@@ -130,20 +189,33 @@ class Inputs(unittest.TestCase):
                     return parent
             raise AssertionError(f"no Cargo.toml above {source}")
 
-        def assert_counts_as_rust(source_rel, target):
+        packaging_reads = 0
+
+        def assert_covered(source_rel, target):
+            nonlocal packaging_reads
             rel = os.path.relpath(target, ROOT).replace(os.sep, "/")
+            is_ui = source_rel.startswith("crates/ui/")
+            if not is_ui:
+                # Headless crates and apps/cypher must never read macOS-only UI or packaging files.
+                self.assertFalse(
+                    rel in ("crates/ui", "packaging") or rel.startswith(("crates/ui/", "packaging/")),
+                    f"headless source {source_rel} reads macOS-only path {rel}",
+                )
             if rel in ("crates", "apps/cypher") or rel.startswith(("crates/", "apps/cypher/")):
                 return False
+            if is_ui and (rel == "packaging" or rel.startswith("packaging/")):
+                packaging_reads += 1
+            area = "macos" if is_ui else "rust"
             if target.is_dir():
                 files = [p for p in sorted(target.rglob("*")) if p.is_file()]
                 self.assertTrue(files, f"{source_rel}: empty directory {rel}")
                 for file in files:
                     file_rel = os.path.relpath(file, ROOT).replace(os.sep, "/")
-                    with self.subTest(source=source_rel, path=file_rel):
-                        self.assertTrue(changed_areas.areas([file_rel])["rust"])
+                    with self.subTest(source=source_rel, path=file_rel, area=area):
+                        self.assertTrue(changed_areas.areas([file_rel])[area])
             else:
-                with self.subTest(source=source_rel, path=rel):
-                    self.assertTrue(changed_areas.areas([rel])["rust"])
+                with self.subTest(source=source_rel, path=rel, area=area):
+                    self.assertTrue(changed_areas.areas([rel])[area])
             return True
 
         manifest_checks = 0
@@ -151,9 +223,8 @@ class Inputs(unittest.TestCase):
             text = source.read_text()
             source_rel = str(source.relative_to(ROOT))
             for target in include.findall(text):
-                path = os.path.relpath(os.path.normpath(source.parent / target), ROOT)
-                with self.subTest(source=source_rel, path=path):
-                    self.assertTrue(changed_areas.areas([path])["rust"])
+                path = Path(os.path.normpath(source.parent / target))
+                assert_covered(source_rel, path)
 
             if "CARGO_MANIFEST_DIR" not in text:
                 continue
@@ -166,11 +237,11 @@ class Inputs(unittest.TestCase):
                         target = target / literal
                     elif ident in consts:
                         target = target / consts[ident]
-                if assert_counts_as_rust(source_rel, Path(os.path.normpath(target))):
+                if assert_covered(source_rel, Path(os.path.normpath(target))):
                     manifest_checks += 1
             for rel_target in manifest_concat.findall(text):
                 target = Path(os.path.normpath(crate_root / rel_target))
-                if assert_counts_as_rust(source_rel, target):
+                if assert_covered(source_rel, target):
                     manifest_checks += 1
             for fmt_target in manifest_format.findall(text):
                 if "{" in fmt_target:
@@ -178,19 +249,78 @@ class Inputs(unittest.TestCase):
                 else:
                     prefix = fmt_target
                 target = Path(os.path.normpath(crate_root / prefix))
-                if assert_counts_as_rust(source_rel, target):
+                if assert_covered(source_rel, target):
                     manifest_checks += 1
 
         self.assertGreater(manifest_checks, 0)
+        self.assertGreater(packaging_reads, 0)
+
+    def _scan_js_external_reads(self, base_dir):
+        rel_lit = re.compile(r'["\'`]((?:\.\./)+[^"\'`\s]+)["\'`]')
+        join_call = re.compile(r'\b(?:join|resolve)\s*\(([^)]+)\)')
+        str_lit = re.compile(r'["\']([^"\']+)["\']')
+        hits = []
+        for pattern in ("**/*.ts", "**/*.mjs", "**/*.js"):
+            for src in sorted((ROOT / base_dir).glob(pattern)):
+                if "node_modules" in src.parts:
+                    continue
+                text = src.read_text(errors="ignore")
+                src_rel = src.relative_to(ROOT).as_posix()
+                candidates = []
+                for literal in rel_lit.findall(text):
+                    if "${" not in literal and "*" not in literal:
+                        candidates.append(Path(os.path.normpath(src.parent / literal)))
+                for args_str in join_call.findall(text):
+                    parts = str_lit.findall(args_str)
+                    if ".." in parts:
+                        sub = parts[parts.index(".."):]
+                        candidates.append(Path(os.path.normpath(src.parent.joinpath(*sub))))
+                for target in candidates:
+                    try:
+                        rel = target.relative_to(ROOT).as_posix()
+                    except ValueError:
+                        continue
+                    if rel != "." and rel != base_dir and not rel.startswith(base_dir + "/") and target.exists():
+                        hits.append((src_rel, target, rel))
+        return hits
+
+    def test_edge_external_reads_stay_under_protocol_and_trigger_edge(self):
+        hits = self._scan_js_external_reads("apps/edge")
+        self.assertTrue(hits)
+        for src_rel, target, rel in hits:
+            with self.subTest(source=src_rel, path=rel):
+                self.assertTrue(rel == "protocol" or rel.startswith("protocol/"),
+                                f"apps/edge source {src_rel} reads outside protocol/: {rel}")
+                sample = next(p for p in sorted(target.rglob("*")) if p.is_file()) if target.is_dir() else target
+                sample_rel = sample.relative_to(ROOT).as_posix()
+                self.assertTrue(changed_areas.areas([sample_rel])["edge"])
+
+    def test_pi_runtime_external_reads_trigger_runtime(self):
+        hits = self._scan_js_external_reads("pi-runtime") + self._scan_js_external_reads("crates/harness/src/pi")
+        self.assertTrue(hits)
+        for src_rel, target, rel in hits:
+            if target.is_dir():
+                files = [p for p in sorted(target.rglob("*")) if p.is_file()]
+                self.assertTrue(files, f"{src_rel}: empty directory {rel}")
+                for file in files:
+                    file_rel = file.relative_to(ROOT).as_posix()
+                    with self.subTest(source=src_rel, path=file_rel):
+                        self.assertTrue(changed_areas.areas([file_rel])["runtime"])
+            else:
+                with self.subTest(source=src_rel, path=rel):
+                    self.assertTrue(changed_areas.areas([rel])["runtime"])
 
     def test_every_listed_file_exists(self):
-        for path in changed_areas.RUST_READS:
-            if "*" in path:
+        for path in (changed_areas.EVERYTHING + changed_areas.RUST_READS + changed_areas.MACOS_ONLY
+                     + changed_areas.IOS + changed_areas.EDGE + changed_areas.RUNTIME
+                     + changed_areas.INSTALLER):
+            if path.endswith("/*"):
+                directory = ROOT / path[:-2]
+                self.assertTrue(directory.is_dir(), path)
+                self.assertTrue(any(p.is_file() for p in directory.rglob("*")), path)
+            elif "*" in path:
                 self.assertTrue(any(p.is_file() for p in ROOT.glob(path)), path)
             else:
-                self.assertTrue((ROOT / path).is_file(), path)
-        for path in changed_areas.EVERYTHING + changed_areas.IOS:
-            if "*" not in path:
                 self.assertTrue((ROOT / path).is_file(), path)
 
 

@@ -65,31 +65,34 @@ pool manager, per-instance executable snapshots and safe reclamation.
 stages, so a stage that passes locally passes in CI.
 
 ```sh
-bash scripts/check.sh fmt        # cargo fmt --check
-bash scripts/check.sh lint       # crate layers, Python byte-compile, bash -n, ShellCheck,
-                                 # node --check, clippy -D warnings (headless crates)
-bash scripts/check.sh rust       # rust-test, then rust-build
-bash scripts/check.sh rust-test  # headless crate tests
-bash scripts/check.sh rust-build # development-profile suites, headless build, CLI tests
-bash scripts/check.sh edge       # apps/edge typecheck, unit and workerd tests
-bash scripts/check.sh scripts    # script/release/installer tests, doc links
-bash scripts/check.sh runtime    # Pi runtime suites that need no staged runtime
-bash scripts/check.sh workflows  # actionlint + workflow policy (downloads actionlint)
-bash scripts/check.sh macos      # macOS: macos-lint, then macos-test
-bash scripts/check.sh macos-lint # workspace clippy -D warnings (gpui included)
-bash scripts/check.sh macos-test # icon and desktop UI (cypher-ui) tests
-bash scripts/check.sh ios        # swift-format lint + iOS unit tests (pinned Xcode)
-bash scripts/check.sh all        # everything except ios; macos only on a Mac
-bash scripts/check-linux.sh      # CI's Linux checks in Docker, from a Mac (below)
+bash scripts/check.sh fmt          # cargo fmt --check
+bash scripts/check.sh lint         # scripts-lint, then rust-lint
+bash scripts/check.sh scripts-lint # crate layers, Python byte-compile, bash -n,
+                                   # sh -n, ShellCheck, node --check
+bash scripts/check.sh rust-lint    # clippy -D warnings (headless crates)
+bash scripts/check.sh rust         # rust-test, then rust-build
+bash scripts/check.sh rust-test    # headless crate tests
+bash scripts/check.sh rust-build   # development-profile suites, headless build, CLI tests
+bash scripts/check.sh edge         # apps/edge typecheck, unit and workerd tests
+bash scripts/check.sh scripts      # script/release/installer tests, doc links
+bash scripts/check.sh runtime      # Pi runtime suites that need no staged runtime
+bash scripts/check.sh workflows    # actionlint + workflow policy (downloads actionlint)
+bash scripts/check.sh macos        # macOS: macos-lint, then macos-test
+bash scripts/check.sh macos-lint   # workspace clippy -D warnings (gpui included)
+bash scripts/check.sh macos-test   # icon and desktop UI (cypher-ui) tests
+bash scripts/check.sh ios          # swift-format lint + iOS unit tests (pinned Xcode)
+bash scripts/check.sh all          # everything except ios; macos only on a Mac
+bash scripts/check-linux.sh        # CI's Linux checks in Docker, from a Mac (below)
 ```
 
-CI skips the heavy Rust jobs or the iOS job when a change cannot affect them;
+CI skips domain-scoped jobs (Edge, Pi runtime, Linux Rust, macOS, iOS and the
+Ubuntu 20.04 installer check) when a change cannot affect them;
 `python3 scripts/ci/changed_areas.py --base origin/main` prints what it will run
 ([CI/CD operations](../operations/ci-cd.md#which-jobs-a-change-runs)).
 
-`lint` and `workflows` download pinned ShellCheck and actionlint binaries on
-first use. `CARGO=…`, `PYTHON=…` and `NODE=…` substitute the tools, for example
-a wrapper that serializes heavy builds.
+`scripts-lint` (`lint`) and `workflows` download pinned ShellCheck and
+actionlint binaries on first use. `CARGO=…`, `PYTHON=…` and `NODE=…` substitute
+the tools, for example a wrapper that serializes heavy builds.
 
 Tests per platform (why tests flaked, every flake since September and the rules
 for fixing one: [flaky-tests.md](flaky-tests.md)):

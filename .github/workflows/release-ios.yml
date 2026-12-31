@@ -100,6 +100,16 @@ jobs:
             | plutil -extract Name raw -)"
           echo "installed provisioning profile: $name"
 
+      # Read-only restore of the SwiftPM checkouts warmed by ci.yml on main;
+      # tag runs never save caches.
+      - name: Restore the SwiftPM package cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target/ios-unit-tests/SourcePackages
+          key: ${{ runner.os }}-spm-${{ hashFiles('apps/ios/Cypher.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+          restore-keys: |
+            ${{ runner.os }}-spm-
+
       # Signing reaches the app target only, through the CYPHER_SIGN_* and
       # CYPHER_PROVISIONING_PROFILE settings its Release configuration reads.
       # CODE_SIGN_* on the command line would apply to every target,
@@ -114,6 +124,7 @@ jobs:
           xcodebuild -project apps/ios/Cypher.xcodeproj -scheme Cypher \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/Cypher.xcarchive" \
+            -clonedSourcePackagesDirPath target/ios-unit-tests/SourcePackages \
             -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             CYPHER_SIGN_STYLE=Manual 'CYPHER_SIGN_IDENTITY=Apple Distribution' \
             'CYPHER_PROVISIONING_PROFILE=Cypher iOS App Store Distribution 2026' \

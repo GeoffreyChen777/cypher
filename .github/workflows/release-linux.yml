@@ -111,7 +111,7 @@ jobs:
 
       - name: Test the CLI and the installer in isolation
         run: |
-          cargo test --locked --no-default-features -p cypher -p cypher-update --bins --lib
+          cargo test --release --locked --no-default-features -p cypher -p cypher-update --bins --lib
           python3 scripts/tests/test-linux-cli.py --binary target/release/cypher
 
       - name: Smoke-test the extracted artifact and recheck its ABI

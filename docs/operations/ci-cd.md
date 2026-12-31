@@ -28,46 +28,69 @@ passes in CI.
 
 | Job | Runner | Runs | Stages |
 | --- | --- | --- | --- |
-| Changed areas | `ubuntu-24.04` | always | decides the two optional areas below |
-| Scripts and workflows | `ubuntu-24.04` | always | `workflows`, `scripts`, the Python 3.8 installer regressions, `runtime` |
-| Edge | `ubuntu-24.04` | always | `edge` |
-| Lint (Linux) | `ubuntu-24.04` | always | `fmt`, `lint` (every script in the repository; clippy `-D warnings` over the headless crates) |
-| Test (Linux) | `ubuntu-24.04` | Rust | `rust-test` (every headless crate's tests) |
+| Changed areas | `ubuntu-24.04` | always | decides the six optional areas and two vector stages below |
+| Scripts and workflows | `ubuntu-24.04` | always | `workflows`, `scripts-lint` (crate layers, Python byte-compile, `bash -n`, `sh -n`, `node --check`, ShellCheck), `scripts` (source policy, CI/release/CLI/doc-link tests) and conditional Python 3.8 Ubuntu 20.04 installer regressions (`installer`) |
+| Edge | `ubuntu-24.04` | Edge | `edge` |
+| Pi runtime | `ubuntu-24.04` | Runtime | `runtime` |
+| Runtime sandbox (`ubuntu-24.04`, `ubuntu-24.04-arm`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | Runtime | Linux Landstrip + AppArmor userns sandbox verification |
+| Lint (Linux) | `ubuntu-24.04` | Rust or macOS | `fmt`, and conditional `rust-lint` (clippy `-D warnings` over the headless crates; skips Cargo cache when only macOS-only paths changed) |
+| Test (Linux) | `ubuntu-24.04` | Rust or Rust vectors | `rust-test` (every headless crate's tests) or `rust-vectors` (Swift-only wire changes) |
 | Build (Linux) | `ubuntu-24.04` | Rust | `rust-build` (development-profile suites, the headless build and its CLI tests) |
-| Lint and test (macOS) | `macos-26` | Rust or Swift vectors (after Lint (Linux)) | `macos-lint` (clippy `-D warnings` over the whole workspace), `macos-test` (icon and `cypher-ui` suite) and conditional `macos-vectors` (standalone Swift wire vectors) |
+| Lint and test (macOS) | `macos-26` | macOS or Swift vectors (after Lint (Linux)) | `macos-lint` (clippy `-D warnings` over the whole workspace), `macos-test` (icon and `cypher-ui` suite) and conditional `macos-vectors` (standalone Swift wire vectors) |
 | Test (iOS) | `xcode-27` | iOS | `ios` (swift-format lint and `CypherTests` on a simulator, with the Xcode the archive job uses) |
 
-The Linux Rust jobs (`Lint (Linux)`, `Test (Linux)` and `Build (Linux)`) each
-build the workspace with a different feature set or mode (lint, test,
-development, production), which Cargo cannot share between them; as separate
-jobs they build side by side rather than one after another. On macOS, `Lint and
-test (macOS)` runs `macos-lint`, `macos-test` and conditional `macos-vectors`
-on one `macos-26` runner after `Lint (Linux)` passes, so formatting, script and
-headless clippy failures never occupy a macOS runner; `Test (iOS)` depends only
-on `Changed areas` so pure iOS pull requests are not delayed.
+`Scripts and workflows` always runs so workflow policy, script linting and the
+repository-wide source policy are never skipped. The Linux Rust jobs (`Lint
+(Linux)`, `Test (Linux)` and `Build (Linux)`) each build the workspace with a
+different feature set or mode (lint, test, development, production), which Cargo
+cannot share between them; as separate jobs they build side by side rather than
+one after another. On pure macOS UI/packaging changes (`rust=false`,
+`macos=true`), `Lint (Linux)` still runs `fmt` without restoring the Cargo cache
+or running headless clippy. On macOS, `Lint and test (macOS)` runs `macos-lint`,
+`macos-test` and conditional `macos-vectors` on one `macos-26` runner after
+`Lint (Linux)` passes (or is skipped for standalone Swift vector runner
+changes), so formatting and headless clippy failures never occupy a macOS
+runner; `Test (iOS)` depends only on `Changed areas` so pure iOS pull requests
+are not delayed.
 
 ### Which jobs a change runs
 
-`scripts/ci/changed_areas.py` reads the changed files and switches two areas
-on or off; a skipped job shows as skipped, not as passed.
+`scripts/ci/changed_areas.py` reads the changed files and switches six optional
+areas (plus two cross-language vector stages) on or off; a skipped job shows as
+skipped, not as passed.
 
-- **Rust** (the three heavy Rust jobs: `Test (Linux)`, `Build (Linux)` and
-  `Lint and test (macOS)`) is skipped only when **every** changed file is known
-  not to reach a Rust build or test: `docs/`, the top-level documentation and
-  editor files (`AGENTS.md`, `LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`,
+- **Rust** (`rust-lint` in `Lint (Linux)`, `Test (Linux)` and `Build (Linux)`)
+  is skipped only when **every** changed file is known not to reach a headless
+  Rust build or test: `docs/`, the top-level documentation and editor files
+  (`AGENTS.md`, `LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`,
   `.editorconfig`), `.agents/`, `.github/` (other than `ci.yml` and
   `.github/actions/`), `apps/ios/`, `apps/edge/`, `apps/landing/`,
-  `apps/www-redirect/`, `pi-runtime/`, `prototypes/`, `scripts/ops/` and
+  `apps/www-redirect/`, `pi-runtime/`, `prototypes/`, `scripts/ops/`,
   standalone `scripts/tests/*-vectors.swift` runners (which still trigger
-  `macos-vectors` without compiling Rust). The exceptions are the files Rust
-  does embed or read in tests (`RUST_READS`): `apps/edge/src/install.sh`,
-  `pi-runtime/agents/*`, `pi-runtime/claude-driver/models.json`,
-  `pi-runtime/model-service.mjs`, `pi-runtime/policy/config.ts` and
-  `pi-runtime/provider-service.mjs`. A path the script does not list runs the
-  Rust jobs.
-- **iOS** runs when the change touches what the app and its tests are built
-  from: `apps/ios/`, `protocol/`, `.xcode-version` and the iOS scripts.
-- A change to `ci.yml`, `.github/actions/` or the script itself runs both.
+  `macos-vectors` without compiling Rust), and the macOS-only paths below
+  (`MACOS_ONLY`: `crates/ui/`, `packaging/`, `scripts/macos-icon.swift`,
+  `scripts/package-macos.sh` and `scripts/tests/test-macos-icon.sh`). The
+  exceptions are the files headless Rust does embed or read in tests
+  (`RUST_READS`): `apps/edge/src/install.sh`, `pi-runtime/agents/*`,
+  `pi-runtime/claude-driver/models.json`, `pi-runtime/model-service.mjs`,
+  `pi-runtime/policy/config.ts` and `pi-runtime/provider-service.mjs`. A path
+  the script does not list runs both `rust` and `macos`.
+- **macOS** (`Lint and test (macOS)` and `fmt` in `Lint (Linux)`) runs whenever
+  `rust` is true or any changed file matches `MACOS_ONLY`.
+- **iOS** (`Test (iOS)`) runs when the change touches what the app and its tests
+  are built from: `apps/ios/`, `protocol/`, `.xcode-version` and the iOS
+  scripts.
+- **Edge** (`Edge`) runs when the change touches `apps/edge/`, `protocol/`,
+  `.node-version` or `scripts/check.sh`.
+- **Runtime** (`Pi runtime` and `Runtime sandbox`) runs when the change touches
+  `pi-runtime/`, `crates/harness/src/pi/`, `protocol/`,
+  `scripts/package-pi-runtime.sh`, `.node-version` or `scripts/check.sh`.
+- **Installer** (the Python 3.8 Ubuntu 20.04 regression step in `Scripts and
+  workflows`) runs when the change touches `apps/edge/src/install.sh`,
+  `scripts/tests/test-linux-cli.py`, `scripts/ci/installer-py38.sh`,
+  `scripts/ci/apt-install.sh`, `scripts/package-linux.sh` or `scripts/check.sh`.
+- A change to `ci.yml`, `.github/actions/` or `scripts/ci/changed_areas.py` runs
+  all areas.
 
 The changed files are a pull request's whole diff against its base (not its
 latest push), or what a push to `main` added. Manual runs, and runs where the
@@ -81,8 +104,10 @@ python3 scripts/ci/changed_areas.py --base origin/main
 A new place where Rust reads a file from outside `crates/` and `apps/cypher/`
 needs no change unless it lies under one of the skipped directories; then add
 it to `RUST_READS`. `test_changed_areas.py` fails when an `include_str!`,
-`include_bytes!` or `env!("CARGO_MANIFEST_DIR")` relative path reaches into a
-skipped directory without being listed.
+`include_bytes!` or `env!("CARGO_MANIFEST_DIR")` relative path in a headless
+crate reaches into a skipped directory (or `crates/ui/` / `packaging/`) without
+being covered, when `apps/edge/` reads outside `protocol/`, or when
+`pi-runtime/` reads an external file not covered by `RUNTIME`.
 
 A newer push cancels a pull request's run in progress. Runs on `main` are never
 cancelled, so every commit there gets a verdict.
@@ -90,9 +115,11 @@ cancelled, so every commit there gets a verdict.
 ### Build cache
 
 The Rust jobs start with `.github/actions/setup-rust`, which installs the
-toolchain pinned in `rust-toolchain.toml` and restores the job's dependency
-cache (`Swatinem/rust-cache`). Workspace crates are not cached and are rebuilt
-on every run.
+toolchain pinned in `rust-toolchain.toml` and (when `cache` is `"true"`, the
+default) restores the job's dependency cache (`Swatinem/rust-cache`). Workspace
+crates are not cached and are rebuilt on every run; `Lint (Linux)` passes
+`cache: ${{ needs.changes.outputs.rust }}` so formatting-only macOS UI changes
+skip Cargo cache restore and save.
 
 - **Only `main` saves a cache.** A cache saved from a pull request or a tag is
   visible to that ref alone and counts against the repository's 10 GB, where it
@@ -107,6 +134,14 @@ on every run.
 - **Release (macOS)** restores what a manual run of that workflow on `main` left
   behind; a tag never saves. Run it manually on `main` after a large dependency
   change to keep the release build warm.
+- **Release (Linux)** runs the `cypher` and `cypher-update` unit tests with
+  `--release` right after `scripts/package-linux.sh` so the container reuses the
+  freshly compiled release profile instead of building an uncached dev profile
+  from scratch.
+- **Release (iOS)** does a read-only restore of the SwiftPM package checkout
+  cache (`target/ios-unit-tests/SourcePackages`, warmed by `ci.yml` on `main`)
+  and passes `-clonedSourcePackagesDirPath` to `xcodebuild archive`; tag runs
+  never save new caches.
 - CI builds workspace crates without debug info (`CARGO_PROFILE_DEV_DEBUG=0`),
   about a tenth off the build. A failing test still reports its file and line;
   set `RUST_BACKTRACE=1` locally for a full backtrace.
