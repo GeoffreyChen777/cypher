@@ -22,17 +22,20 @@
 #   macos-lint   workspace clippy (gpui included)
 #   macos-test   icon and desktop UI (cypher-ui) tests
 #   macos-vectors  standalone Swift counterpart for Rust-only protocol changes
-#   ios          swift-format, simulator unit tests and an offline launch with the
-#                Xcode pinned in .xcode-version
+#   ios          iOS (macOS only): ios-lint and ios-test with the Xcode pinned
+#                in .xcode-version
+#   ios-lint     swift-format lint (strict) over the iOS app and tests
+#   ios-test     simulator unit tests and an offline launch with the pinned Xcode
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
 #
 # CI consolidates checks into six jobs that each depend only on Changed areas:
-# Checks (Linux) (workflows, scripts-lint, scripts, and conditional edge,
-# runtime and installer), Runtime sandbox (Linux x64/arm64), Rust (Linux) (fmt,
-# rust-lint, rust-test, rust-build and conditional rust-vectors on one Cargo
-# cache), Lint and test (macOS) (fmt, macos-lint, macos-test and conditional
-# macos-vectors on one Cargo cache, entering the macos-26 queue immediately
-# with no Linux pre-gate) and Test (iOS).
+# Repo checks (workflows, scripts-lint, scripts, and conditional edge, runtime
+# and installer), Runtime sandbox (Linux x64/arm64), Lint and test (Linux)
+# (fmt, rust-lint, rust-test, rust-build and conditional rust-vectors on one
+# Cargo cache), Lint and test (macOS) (fmt, macos-lint, macos-test and
+# conditional macos-vectors on one Cargo cache, entering the macos-26 queue
+# immediately with no Linux pre-gate) and Lint and test (iOS) (ios-lint and
+# ios-test).
 #
 # On a Mac, scripts/check-linux.sh runs the Linux-dependent stages in Docker.
 #
@@ -223,15 +226,28 @@ stage_macos() {
   stage_macos_test
 }
 
-stage_ios() {
-  # The Xcode pinned in .xcode-version, as in CI: swift-format's output and
-  # the compiler's verdicts differ between toolchain versions.
+# The Xcode pinned in .xcode-version, as in CI: swift-format's output and
+# the compiler's verdicts differ between toolchain versions.
+select_ios_xcode() {
   local selected
   selected="$(bash scripts/ci/select-xcode.sh)" || return 1
   export DEVELOPER_DIR="${selected##*DEVELOPER_DIR=}"
+}
+
+stage_ios_lint() {
+  select_ios_xcode
   run xcrun swift-format lint --strict --recursive --parallel apps/ios/Cypher apps/ios/CypherTests \
     apps/ios/CypherUITests
+}
+
+stage_ios_test() {
+  select_ios_xcode
   run bash scripts/ci/ios-unit-tests.sh
+}
+
+stage_ios() {
+  stage_ios_lint
+  stage_ios_test
 }
 
 stage_all() {
@@ -259,7 +275,7 @@ for stage in "$@"; do
   case "$stage" in
     fmt | lint | scripts-lint | rust-lint | rust | rust-test | rust-build | edge | scripts | \
       runtime | workflows | macos | macos-lint | macos-test | macos-vectors | rust-vectors | \
-      ios | all)
+      ios | ios-lint | ios-test | all)
       "stage_${stage//-/_}"
       ;;
     *) echo "unknown stage: $stage (run without arguments for the list)" >&2; exit 2 ;;

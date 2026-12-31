@@ -80,7 +80,9 @@ bash scripts/check.sh workflows    # actionlint + workflow policy (downloads act
 bash scripts/check.sh macos        # macOS: macos-lint, then macos-test
 bash scripts/check.sh macos-lint   # workspace clippy -D warnings (gpui included)
 bash scripts/check.sh macos-test   # icon and desktop UI (cypher-ui) tests
-bash scripts/check.sh ios          # swift-format lint + iOS unit tests (pinned Xcode)
+bash scripts/check.sh ios          # iOS (macOS): ios-lint, then ios-test (pinned Xcode)
+bash scripts/check.sh ios-lint     # swift-format lint (strict) over apps/ios
+bash scripts/check.sh ios-test     # simulator unit tests + offline launch (pinned Xcode)
 bash scripts/check.sh all          # everything except ios; macos only on a Mac
 bash scripts/check-linux.sh        # CI's Linux checks in Docker, from a Mac (below)
 ```
@@ -112,7 +114,7 @@ for fixing one: [flaky-tests.md](flaky-tests.md)):
   beside each module; the `*.staged.test.mjs` suites need a staged runtime and run
   inside `scripts/package-pi-runtime.sh` (see
   [pi-runtime/README.md](../../pi-runtime/README.md#tests)).
-- **iOS**: `bash scripts/check.sh ios`, or Xcode; see
+- **iOS**: `bash scripts/check.sh ios` (or `ios-lint` / `ios-test` separately), or Xcode; see
   [apps/ios/README.md](../../apps/ios/README.md).
 - **Same tools as CI**: Rust (`rust-toolchain.toml`), Node (`.node-version`) and
   the iOS Xcode (`.xcode-version`, matched by build number) are pinned for both. CI
@@ -249,8 +251,8 @@ local suppression.
   are `private` by default.
 - Tests are named for behaviour, in folders mirroring the app's; helpers live only in
   `TestSupport` (repo fixtures through `TestSupport.repoRoot()`).
-- Formatting is `swift-format` with `apps/ios/.swift-format` (lint runs in the `ios` check
-  stage, with the Xcode pinned in `.xcode-version`); every configuration builds with complete Swift concurrency checking.
+- Formatting is `swift-format` with `apps/ios/.swift-format` (lint runs in the `ios-lint` / `ios`
+  check stages, with the Xcode pinned in `.xcode-version`); every configuration builds with complete Swift concurrency checking.
 
 ### TypeScript (`apps/edge`, `pi-runtime`)
 

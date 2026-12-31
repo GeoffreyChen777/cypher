@@ -1,10 +1,10 @@
 # Checks every change on pull requests, pushes to main and manual runs.
 #
 # Each step runs one stage of scripts/check.sh, the entry point used locally
-# (docs/development/README.md#checks). Checks (Linux) always runs workflow
-# policy, script checks and source policy, plus conditional Edge, Pi runtime
-# and Python 3.8 installer steps. Every other job (Runtime sandbox, Rust
-# (Linux), Lint and test (macOS) and Test (iOS)) depends only on Changed areas
+# (docs/development/README.md#checks). Repo checks always runs workflow policy,
+# script checks and source policy, plus conditional Edge, Pi runtime and Python
+# 3.8 installer steps. Every other job (Runtime sandbox, Lint and test (Linux),
+# Lint and test (macOS) and Lint and test (iOS)) depends only on Changed areas
 # and runs only when the change touches something it builds or reads
 # (scripts/ci/changed_areas.py), so macOS and iOS enter their runner queues
 # immediately without a Linux pre-gate. All Linux Rust stages share one job and
@@ -69,7 +69,7 @@ jobs:
   # Pi runtime and the Ubuntu 20.04 Python 3.8 installer check run only when
   # their inputs change.
   checks:
-    name: Checks (Linux)
+    name: Repo checks
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -176,8 +176,8 @@ jobs:
 
   # Runs all headless Linux Rust stages in one job with a single Cargo cache;
   # Swift-only wire changes run rust-vectors alone without Node.js.
-  rust-linux:
-    name: Rust (Linux)
+  linux:
+    name: Lint and test (Linux)
     needs: changes
     if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.rust_vectors == 'true'
     runs-on: ubuntu-24.04
@@ -209,7 +209,7 @@ jobs:
         if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh rust-test
 
-      - name: Build the headless binary and test the development profile
+      - name: Build and test the headless binary
         if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh rust-build
 
@@ -220,7 +220,7 @@ jobs:
   # Runs on the macOS and SDK major of the release build in release-macos.yml.
   # Depends only on Changed areas so macOS enters the runner queue immediately,
   # and runs cargo fmt so pure macOS UI changes still enforce formatting when
-  # Rust (Linux) is skipped.
+  # Lint and test (Linux) is skipped.
   macos:
     name: Lint and test (macOS)
     needs: changes
@@ -253,12 +253,12 @@ jobs:
         if: needs.changes.outputs.swift_vectors == 'true'
         run: bash scripts/check.sh macos-vectors
 
-  test-ios:
-    name: Test (iOS)
+  # Runs on the runner of the archive job in release-ios.yml; ios-lint and
+  # ios-test select the Xcode pinned in .xcode-version.
+  ios:
+    name: Lint and test (iOS)
     needs: changes
     if: needs.changes.outputs.ios == 'true'
-    # The runner of the archive job in release-ios.yml; the ios stage selects
-    # the Xcode pinned in .xcode-version.
     runs-on: xcode-27
     timeout-minutes: 45
     steps:
@@ -266,6 +266,9 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+
+      - name: Lint the iOS app
+        run: bash scripts/check.sh ios-lint
 
       - name: Restore the SwiftPM package cache
         id: spm-cache
@@ -276,8 +279,8 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-spm-
 
-      - name: Lint and test the iOS app
-        run: bash scripts/check.sh ios
+      - name: Build and test the iOS app
+        run: bash scripts/check.sh ios-test
 
       - name: Save the SwiftPM package cache
         if: github.ref == 'refs/heads/main' && steps.spm-cache.outputs.cache-hit != 'true'

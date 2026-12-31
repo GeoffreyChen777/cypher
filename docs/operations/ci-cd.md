@@ -29,24 +29,28 @@ passes in CI.
 | Job | Runner | Runs | Stages |
 | --- | --- | --- | --- |
 | Changed areas | `ubuntu-24.04` | always | decides the six optional areas and two vector stages below |
-| Checks (Linux) | `ubuntu-24.04` | always | `workflows`, `scripts-lint` (crate layers, Python byte-compile, `bash -n`, `sh -n`, `node --check`, ShellCheck), `scripts` (source policy, CI/release/CLI/doc-link tests), plus conditional `edge`, `runtime` and Python 3.8 Ubuntu 20.04 installer regressions (`installer`) |
+| Repo checks | `ubuntu-24.04` | always | `workflows`, `scripts-lint` (crate layers, Python byte-compile, `bash -n`, `sh -n`, `node --check`, ShellCheck), `scripts` (source policy, CI/release/CLI/doc-link tests), plus conditional `edge`, `runtime` and Python 3.8 Ubuntu 20.04 installer regressions (`installer`) |
 | Runtime sandbox (`ubuntu-24.04`, `ubuntu-24.04-arm`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | Runtime | Linux Landstrip + AppArmor userns sandbox verification |
-| Rust (Linux) | `ubuntu-24.04` | Rust or Rust vectors | `fmt`, `rust-lint` (clippy `-D warnings` over the headless crates), `rust-test` (every headless crate's tests), `rust-build` (development-profile suites, the headless build and its CLI tests), or `rust-vectors` alone (Swift-only wire changes) |
+| Lint and test (Linux) | `ubuntu-24.04` | Rust or Rust vectors | `fmt`, `rust-lint` (clippy `-D warnings` over the headless crates), `rust-test` (every headless crate's tests), `rust-build` (development-profile suites, the headless build and its CLI tests), or `rust-vectors` alone (Swift-only wire changes) |
 | Lint and test (macOS) | `macos-26` | macOS or Swift vectors | `fmt`, `macos-lint` (clippy `-D warnings` over the whole workspace), `macos-test` (icon and `cypher-ui` suite) and conditional `macos-vectors` (standalone Swift wire vectors) |
-| Test (iOS) | `xcode-27` | iOS | `ios` (swift-format lint and `CypherTests` on a simulator, with the Xcode the archive job uses) |
+| Lint and test (iOS) | `xcode-27` | iOS | `ios-lint` (`swift-format` lint, run before restoring SwiftPM cache) and `ios-test` (`CypherTests` and offline launch on a simulator, with the Xcode the archive job uses) |
 
-`Checks (Linux)` always runs workflow policy, script linting and the
+`Repo checks` always runs workflow policy, script linting and the
 repository-wide source policy, and runs `edge`, `runtime` and the Python 3.8
 Ubuntu 20.04 installer regressions conditionally on the same runner. Every
-other job (`Runtime sandbox`, `Rust (Linux)`, `Lint and test (macOS)` and `Test
-(iOS)`) depends only on `Changed areas`, with no Linux pre-gate ahead of macOS,
-so `Lint and test (macOS)` and `Test (iOS)` enter their runner queues
-immediately as soon as `Changed areas` finishes. All headless Linux Rust stages
-share one `Rust (Linux)` job and all desktop macOS stages share one `Lint and
-test (macOS)` job, keeping CI to 2 Cargo caches (1 Linux + 1 macOS instead of
-5) and cutting macOS runner contention in half. Pure macOS UI/packaging changes
-(`rust=false`, `macos=true`) skip `Rust (Linux)` completely and still enforce
-`cargo fmt` inside `Lint and test (macOS)`.
+other job (`Runtime sandbox`, `Lint and test (Linux)`, `Lint and test (macOS)`
+and `Lint and test (iOS)`) depends only on `Changed areas`, with no Linux
+pre-gate ahead of macOS, so `Lint and test (macOS)` and `Lint and test (iOS)`
+enter their runner queues immediately as soon as `Changed areas` finishes. The
+three platform jobs share one symmetric structure (`lint` then `build/test`):
+all headless Linux Rust stages share one `Lint and test (Linux)` job, all
+desktop macOS stages share one `Lint and test (macOS)` job, and `Lint and test
+(iOS)` runs `ios-lint` to fail fast before restoring the SwiftPM cache and
+running `ios-test`. Consolidating Linux and macOS keeps CI to 2 Cargo caches
+(1 Linux + 1 macOS instead of 5) and cuts macOS runner contention in half. Pure
+macOS UI/packaging changes (`rust=false`, `macos=true`) skip `Lint and test
+(Linux)` completely and still enforce `cargo fmt` inside `Lint and test
+(macOS)`.
 
 ### Which jobs a change runs
 
@@ -54,15 +58,15 @@ test (macOS)` job, keeping CI to 2 Cargo caches (1 Linux + 1 macOS instead of
 areas (plus two cross-language vector stages) on or off; a skipped job shows as
 skipped, not as passed.
 
-- **Rust** (`Rust (Linux)`) is skipped only when **every** changed file is
-  known not to reach a headless Rust build or test: `docs/`, the top-level
-  documentation and editor files (`AGENTS.md`, `LICENSE`, `README.md`,
-  `THIRD_PARTY_NOTICES.md`, `.editorconfig`), `.agents/`, `.github/` (other
-  than `ci.yml` and `.github/actions/`), `apps/ios/`, `apps/edge/`,
-  `apps/landing/`, `apps/www-redirect/`, `pi-runtime/`, `prototypes/`,
-  `scripts/ops/`, standalone `scripts/tests/*-vectors.swift` runners (which
-  still trigger `macos-vectors` without compiling Rust), and the macOS-only
-  paths below (`MACOS_ONLY`: `crates/ui/`, `packaging/`,
+- **Rust** (`Lint and test (Linux)`) is skipped only when **every** changed
+  file is known not to reach a headless Rust build or test: `docs/`, the
+  top-level documentation and editor files (`AGENTS.md`, `LICENSE`,
+  `README.md`, `THIRD_PARTY_NOTICES.md`, `.editorconfig`), `.agents/`,
+  `.github/` (other than `ci.yml` and `.github/actions/`), `apps/ios/`,
+  `apps/edge/`, `apps/landing/`, `apps/www-redirect/`, `pi-runtime/`,
+  `prototypes/`, `scripts/ops/`, standalone `scripts/tests/*-vectors.swift`
+  runners (which still trigger `macos-vectors` without compiling Rust), and the
+  macOS-only paths below (`MACOS_ONLY`: `crates/ui/`, `packaging/`,
   `scripts/macos-icon.swift`, `scripts/package-macos.sh` and
   `scripts/tests/test-macos-icon.sh`). The exceptions are the files headless
   Rust does embed or read in tests (`RUST_READS`): `apps/edge/src/install.sh`,
@@ -71,19 +75,18 @@ skipped, not as passed.
   `pi-runtime/provider-service.mjs`. A path the script does not list runs both
   `rust` and `macos`.
 - **macOS** (`Lint and test (macOS)`) runs whenever `rust` is true or any
-  changed file matches `MACOS_ONLY`; pure `MACOS_ONLY` changes skip `Rust
-  (Linux)` completely and still run `fmt` inside `Lint and test (macOS)`.
-- **iOS** (`Test (iOS)`) runs when the change touches what the app and its tests
-  are built from: `apps/ios/`, `protocol/`, `.xcode-version` and the iOS
-  scripts.
-- **Edge** (the Edge steps in `Checks (Linux)`) runs when the change touches
+  changed file matches `MACOS_ONLY`; pure `MACOS_ONLY` changes skip `Lint and
+  test (Linux)` completely and still run `fmt` inside `Lint and test (macOS)`.
+- **iOS** (`Lint and test (iOS)`) runs when the change touches what the app and
+  its tests are built from: `apps/ios/`, `protocol/`, `.xcode-version` and the
+  iOS scripts.
+- **Edge** (the Edge steps in `Repo checks`) runs when the change touches
   `apps/edge/`, `protocol/`, `.node-version` or `scripts/check.sh`.
-- **Runtime** (the Pi runtime step in `Checks (Linux)` and `Runtime sandbox`)
-  runs when the change touches `pi-runtime/`, `crates/harness/src/pi/`,
-  `protocol/`, `scripts/package-pi-runtime.sh`, `.node-version` or
-  `scripts/check.sh`.
-- **Installer** (the Python 3.8 Ubuntu 20.04 regression step in `Checks
-  (Linux)`) runs when the change touches `apps/edge/src/install.sh`,
+- **Runtime** (the Pi runtime step in `Repo checks` and `Runtime sandbox`) runs
+  when the change touches `pi-runtime/`, `crates/harness/src/pi/`, `protocol/`,
+  `scripts/package-pi-runtime.sh`, `.node-version` or `scripts/check.sh`.
+- **Installer** (the Python 3.8 Ubuntu 20.04 regression step in `Repo checks`)
+  runs when the change touches `apps/edge/src/install.sh`,
   `scripts/tests/test-linux-cli.py`, `scripts/ci/installer-py38.sh`,
   `scripts/ci/apt-install.sh`, `scripts/package-linux.sh` or `scripts/check.sh`.
 - A change to `ci.yml`, `.github/actions/` or `scripts/ci/changed_areas.py` runs
@@ -111,7 +114,7 @@ cancelled, so every commit there gets a verdict.
 
 ### Build cache
 
-The Rust jobs (`Rust (Linux)` and `Lint and test (macOS)`) start with
+The Rust jobs (`Lint and test (Linux)` and `Lint and test (macOS)`) start with
 `.github/actions/setup-rust`, which installs the toolchain pinned in
 `rust-toolchain.toml` and restores the job's dependency cache
 (`Swatinem/rust-cache`). Consolidating CI into one Linux Rust job and one macOS
