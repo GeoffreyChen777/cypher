@@ -16,7 +16,6 @@
 1 apps/ios/CypherUITests/DesktopParityUITests.swift
 2 apps/ios/CypherUITests/IPadLayoutUITests.swift
 1 apps/ios/CypherUITests/MermaidUITests.swift
-1 apps/ios/CypherUITests/ModelPickerUITests.swift
 1 apps/ios/CypherUITests/QuestionPanelUITests.swift
 4 apps/ios/CypherUITests/ScreenshotRigUITests.swift
 1 apps/ios/CypherUITests/ScriptChipUITests.swift
