@@ -103,7 +103,7 @@ final class AntigravityTests: XCTestCase {
             "Antigravity needs you to sign in. Open Settings → Providers → Antigravity on this computer and choose Sign in."
         let reconnect =
             "Reconnect Antigravity in Settings → Providers → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it."
-        let off = "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity (beta)."
+        let off = "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity."
         let missing =
             "Antigravity (agy) is not installed on this computer. Install it from antigravity.google, then connect it in Settings → Providers → Antigravity."
         // A host from before Antigravity moved to Providers words them with

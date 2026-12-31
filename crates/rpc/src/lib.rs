@@ -49,7 +49,7 @@ pub mod methods {
     /// Flip a harness's enablement on the target device (Settings → Agents);
     /// replies with the device's fresh `ListHarnesses` catalog.
     pub const SET_HARNESS_ENABLED: &str = "SetHarnessEnabled";
-    /// Settings → Providers → Antigravity (beta) on the target device
+    /// Settings → Providers → Antigravity on the target device
     /// (docs/design/antigravity.md §Q7): `{probe?: bool}` → `AgyStatus`
     /// (`probe: true` starts agy once to learn the sign-in state; no prompt,
     /// no quota).

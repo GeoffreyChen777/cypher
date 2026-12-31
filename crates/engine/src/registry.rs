@@ -100,7 +100,7 @@ struct HarnessPrefsFile {
     /// (A `claudeNative` key that Settings → Agents' "Run Claude models
     /// natively" wrote before phase 4b is ignored.)
     enabled: Option<Vec<HarnessId>>,
-    /// Settings → Providers → Antigravity (beta): `None` until either auto-
+    /// Settings → Providers → Antigravity: `None` until either auto-
     /// connected (when the local agy CLI is already signed in) or explicitly
     /// turned off (`Some(false)` via Disconnect). Persisting `Some(false)`
     /// ensures Cypher respects Disconnect instead of reconnecting on its own.
@@ -120,7 +120,7 @@ pub struct AgyProbeOutcome {
 
 /// What an Antigravity run says while the setting is off.
 pub const AGY_OFF: &str =
-    "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity (beta).";
+    "Antigravity is off on this computer. Connect it in Settings → Providers → Antigravity.";
 
 /// Dev override of the agy driver entry point (a worktree's
 /// `pi-runtime/agy-driver/main.mjs`).
@@ -321,7 +321,7 @@ impl HarnessRegistry {
         lock(&self.agy).clone()
     }
 
-    /// Settings → Providers → Antigravity (beta): on while connected.
+    /// Settings → Providers → Antigravity: on while connected.
     pub fn agy_enabled(&self) -> bool {
         self.prefs().antigravity == Some(true)
     }

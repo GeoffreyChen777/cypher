@@ -647,7 +647,7 @@ Settings → Agents to Settings → Providers (`crates/ui/src/settings/providers
 `crates/ui/src/settings/antigravity.rs`); Agents keeps the Pi Runtime and its device settings.
 
 - **The row** sits with the subscription sign-ins (after Claude, ChatGPT, Devin): "Antigravity",
-  a Beta mark, a status pill (`row_status`: the first step missing — Not installed, Update needed,
+  a status pill (`row_status`: the first step missing — Not installed, Update needed,
   Needs Runtime update, Not connected, Reconnect needed, Needs sign-in, Connected, Signed in) and a
   caption (`row_detail`: "Antigravity · Google AI Ultra" once a signed-in probe named the tier,
   else "Antigravity app"). Manage opens the dialog: App, Cypher plugin, Account, Permission control.

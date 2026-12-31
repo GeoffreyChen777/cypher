@@ -1026,7 +1026,6 @@ impl SetupPage {
                             .items_center()
                             .gap(px(8.0))
                             .child(widgets::row_title(theme, "Antigravity"))
-                            .child(widgets::badge(theme, "Beta"))
                             .when(detected && !connected, |el| {
                                 el.child(widgets::badge(theme, "Detected"))
                             }),
