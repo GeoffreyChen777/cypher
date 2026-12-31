@@ -153,6 +153,7 @@ extension WorkspaceStore {
             var label: String
             var description: String?
             var reasoningLevels: [String]?
+            var options: [ModelOption]?
             var groupDetail: String?
         }
         // A host with no cached catalog starts Pi and waits for its providers:
@@ -163,11 +164,13 @@ extension WorkspaceStore {
         let wire: [WireModel] = try await relayClient(for: deviceId)
             .call(method: "ListModels", params: ["harness": harness], timeoutSeconds: 20)
         var seen = Set<String>()
-        return wire.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }.map {
+        let rows = wire.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }.map {
             ModelInfo(
                 id: $0.id, label: $0.label, description: $0.description,
-                reasoningLevels: $0.reasoningLevels ?? [], groupDetail: $0.groupDetail)
+                reasoningLevels: $0.reasoningLevels ?? [], options: $0.options ?? [],
+                groupDetail: $0.groupDetail)
         }
+        return HarnessCatalog.normalizeModelRows(rows)
     }
 
     /// A harness's slash commands on the target device (Pi discovers them

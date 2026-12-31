@@ -12,6 +12,8 @@ struct ComposerView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.commentDrafts) private var commentDrafts
+    @Environment(\.tabletShell) private var tabletShell
+    @Environment(\.adaptiveShellTier) private var shellTier
     let store: SessionStore
     let chat: Chat
     let runLive: Bool
@@ -276,6 +278,14 @@ struct ComposerView: View {
         HarnessCatalog.chipReasoning(for: currentModel, chosen: shownConfig?.reasoning)
     }
 
+    private var currentModelOptions: [String: JSONValue] {
+        shownConfig?.modelOptions ?? [:]
+    }
+
+    private var usesPopoverPresentation: Bool {
+        tabletShell != nil && shellTier.isTabletShell
+    }
+
     var body: some View {
         VStack(spacing: 6) {
             if !chat.isControllable {
@@ -388,11 +398,40 @@ struct ComposerView: View {
                     ModelChip(
                         model: currentModel,
                         fallbackLabel: shownConfig?.model ?? "Select model",
-                        reasoning: currentReasoning
+                        reasoning: currentReasoning,
+                        modelOptions: currentModelOptions
                     ) {
+                        if usesPopoverPresentation {
+                            UIApplication.shared.sendAction(
+                                #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        }
                         showModelPicker = true
                     }
                     .disabled(!canControl)
+                    .modelPickerPresentation(
+                        isPresented: $showModelPicker,
+                        usePopover: usesPopoverPresentation
+                    ) { style in
+                        // One write per pick, model, level and options together:
+                        // multiple writes from this render's `chat` would let the
+                        // later one undo the earlier.
+                        ModelPickerSheet(
+                            models: models,
+                            modelId: currentModel?.id ?? "",
+                            reasoning: currentReasoning,
+                            modelOptions: currentModelOptions,
+                            loading: catalog.loading,
+                            presentationStyle: style,
+                            onRefresh: { catalogRevision += 1 },
+                            antigravityNote: model.antigravityNotes[chat.deviceId],
+                            // Said once: a chat already on agy says it above its composer.
+                            antigravityControlNote: antigravityControlNote == nil
+                                ? HarnessCatalog.antigravityControlNote(model.antigravityControl[chat.deviceId])
+                                : nil,
+                            permissionsDeviceId: chat.deviceId,
+                            onSelect: { writeConfig(model: $0, reasoning: $1, modelOptions: $2) }
+                        )
+                    }
                     // Only Full access shows: an amber shield that opens the
                     // levels (pickers/render.rs).
                     if offersPermissions, permissionLevel.sandbox == PermissionLevel.fullAccess {
@@ -424,23 +463,6 @@ struct ComposerView: View {
         .onChange(of: pickerItems) { _, items in
             guard !items.isEmpty else { return }
             stage(items)
-        }
-        .sheet(isPresented: $showModelPicker) {
-            // One write per pick, model and level together: two writes from
-            // this render's `chat` would let the second undo the first.
-            ModelPickerSheet(
-                models: models,
-                modelId: currentModel?.id ?? "",
-                reasoning: currentReasoning,
-                loading: catalog.loading,
-                onRefresh: { catalogRevision += 1 },
-                antigravityNote: model.antigravityNotes[chat.deviceId],
-                // Said once: a chat already on agy says it above its composer.
-                antigravityControlNote: antigravityControlNote == nil
-                    ? HarnessCatalog.antigravityControlNote(model.antigravityControl[chat.deviceId]) : nil,
-                permissionsDeviceId: chat.deviceId,
-                onSelect: { writeConfig(model: $0, reasoning: $1) }
-            )
         }
         .sheet(isPresented: $showPermissions, onDismiss: { catalogRevision += 1 }) {
             PermissionSettingsView(deviceId: chat.deviceId)
@@ -582,15 +604,19 @@ struct ComposerView: View {
         }
     }
 
-    /// Merge a model/effort change into the chat's config row (LWW; the host
-    /// picks it up on the next run dispatch). Copies preserve modelOptions.
-    private func writeConfig(model newModel: String?, reasoning newReasoning: String?) {
+    /// Merge a model/effort/options change into the chat's config row (LWW; the
+    /// host picks it up on the next run dispatch). Preserves `switchRuntime`
+    /// and prunes inapplicable options when switching models.
+    private func writeConfig(
+        model newModel: String?, reasoning newReasoning: String?, modelOptions newModelOptions: [String: JSONValue]
+    ) {
         guard canControl, let selected = models.first(where: { $0.id == newModel }) else { return }
         var config =
-            chat.config
+            shownConfig
             ?? ChatConfig(
                 harness: harness, model: nil,
                 reasoning: nil, sandbox: "workspace-write")
+        let previousModelId = currentModel?.id
         if let newModel {
             // A native chat's pick of a Pi model moves it to Pi (its next
             // send hands it off; docs/design/runtimes.md §8).
@@ -601,14 +627,20 @@ struct ComposerView: View {
             config.model = nil
         }
         config.reasoning = newReasoning.flatMap { selected.reasoningLevels.contains($0) ? $0 : nil }
+        let mergedOptions =
+            previousModelId == selected.id
+            ? newModelOptions
+            : HarnessCatalog.prunedModelOptions(newModelOptions, for: selected)
         // Onto or off Antigravity: held for the send, which hands the chat
         // off (docs/design/antigravity.md §Q1); the row stays as it is.
         if HarnessCatalog.crossesRuntime(from: chat.config?.harness, to: config.harness) {
-            // The other runtime's option picks don't apply there.
-            config.modelOptions = [:]
+            var pendingOptions = mergedOptions
+            pendingOptions.removeValue(forKey: HarnessCatalog.switchRuntimeOption)
+            config.modelOptions = pendingOptions
             model.pendingRuntimePicks[chat.id] = config
             return
         }
+        config.modelOptions = mergedOptions
         model.pendingRuntimePicks.removeValue(forKey: chat.id)
         model.setChatConfig(chatId: chat.id, config: config)
     }

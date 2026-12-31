@@ -7,14 +7,33 @@ struct HarnessInfo: Identifiable, Hashable {
     let label: String
 }
 
-struct ModelInfo: Identifiable, Hashable {
+struct ModelOptionChoice: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let label: String
+}
+
+struct ModelOption: Identifiable, Hashable, Codable, Sendable {
+    let id: String
+    let label: String
+    let choices: [ModelOptionChoice]
+    let defaultChoice: String
+}
+
+struct ModelInfo: Identifiable, Hashable, Sendable {
     let id: String
     let label: String
     let description: String?
     let reasoningLevels: [String]
+    var options: [ModelOption] = []
     /// The row's group detail, said once in the picker's group header (the
     /// host's `groupDetail`; agy: the account tier's name, audit A16c).
     var groupDetail: String? = nil
+}
+
+/// Which left-rail pane the model picker displays when not searching.
+enum ModelPickerRail: Hashable, Sendable {
+    case favorites
+    case provider(String)
 }
 
 enum HarnessCatalog {
@@ -23,9 +42,11 @@ enum HarnessCatalog {
         ["pi": "Pi", "claude-code": "Claude Code", "codex": "Codex", antigravity: "Antigravity"][harness] ?? harness
     }
 
+    /// Desktop parity (`pickers/pure.rs::default_reasoning`): prefer High,
+    /// then Medium, else the ladder's first entry.
     static func defaultReasoning(for model: ModelInfo) -> String? {
-        if model.reasoningLevels.contains("xhigh") { return "xhigh" }
         if model.reasoningLevels.contains("high") { return "high" }
+        if model.reasoningLevels.contains("medium") { return "medium" }
         return model.reasoningLevels.first
     }
 
@@ -38,7 +59,188 @@ enum HarnessCatalog {
     }
 
     static func reasoningLabel(_ level: String) -> String {
-        level == "xhigh" ? "X-High" : level.capitalized
+        switch level {
+        case "minimal": return "Minimal"
+        case "low": return "Low"
+        case "medium": return "Medium"
+        case "high": return "High"
+        case "xhigh": return "X-High"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
+        case "ultracode": return "Ultracode"
+        case "ultrathink": return "Ultrathink"
+        default: return level.capitalized
+        }
+    }
+
+    /// Compact tick label under the Thinking slider (`pickers/slider.rs::reasoning_tick_label`):
+    /// keeps 5+ step ladders crisp while the header shows the full `reasoningLabel`.
+    static func reasoningTickLabel(_ level: String, compact: Bool) -> String {
+        guard compact else { return reasoningLabel(level) }
+        switch level {
+        case "minimal": return "Min"
+        case "low": return "Low"
+        case "medium": return "Med"
+        case "high": return "High"
+        case "xhigh": return "XHigh"
+        case "max": return "Max"
+        case "ultra": return "Ultra"
+        case "ultracode": return "UCode"
+        case "ultrathink": return "UThink"
+        default: return reasoningLabel(level)
+        }
+    }
+
+    // MARK: Model options & catalog hygiene (`pickers/pure.rs`)
+
+    /// Display-side model-list hygiene (`pickers/pure.rs::normalize_model_rows`):
+    /// drops a `"default"` alias row when a real row exists, and folds an
+    /// orphan `<model>[1m]` / `<model>-1m` variant onto its base id with a
+    /// `contextWindow` option pinned to `"1m"` (or drops the variant when the
+    /// base row is already present). Idempotent over already-clean lists.
+    static func normalizeModelRows(_ models: [ModelInfo]) -> [ModelInfo] {
+        func strip1m(_ id: String) -> String? {
+            if id.hasSuffix("[1m]") { return String(id.dropLast(4)) }
+            if id.hasSuffix("-1m") { return String(id.dropLast(3)) }
+            return nil
+        }
+        let ids = models.map(\.id)
+        let hasReal = ids.contains { $0.caseInsensitiveCompare("default") != .orderedSame }
+        return models.compactMap { original in
+            if hasReal, original.id.caseInsensitiveCompare("default") == .orderedSame {
+                return nil
+            }
+            var model = original
+            if let base = strip1m(model.id) {
+                if ids.contains(base) {
+                    return nil
+                }
+                var label = model.label
+                if let range = label.range(of: " (", options: .backwards), label.hasSuffix(")") {
+                    label = String(label[..<range.lowerBound])
+                    while label.hasSuffix(" ") {
+                        label.removeLast()
+                    }
+                }
+                var options = model.options
+                if !options.contains(where: { $0.id == "contextWindow" }) {
+                    options.append(
+                        ModelOption(
+                            id: "contextWindow",
+                            label: "Context Window",
+                            choices: [
+                                ModelOptionChoice(id: "200k", label: "200K"),
+                                ModelOptionChoice(id: "1m", label: "1M"),
+                            ],
+                            defaultChoice: "1m"))
+                }
+                model = ModelInfo(
+                    id: base,
+                    label: label,
+                    description: model.description,
+                    reasoningLevels: model.reasoningLevels,
+                    options: options,
+                    groupDetail: model.groupDetail)
+            }
+            return model
+        }
+    }
+
+    /// Identifies a binary toggle-style `ModelOption` (2 choices where one is a
+    /// baseline/off value) and returns `(off, on)`. Peer binary options like
+    /// `Agent` / `Plan` and multi-choice options return `nil`.
+    static func binaryToggleOption(_ option: ModelOption) -> (off: ModelOptionChoice, on: ModelOptionChoice)? {
+        guard option.choices.count == 2 else { return nil }
+        let baselines: Set<String> = [
+            "normal", "standard", "off", "none", "disabled", "default", "false", "200k",
+        ]
+        func isBaseline(_ choice: ModelOptionChoice) -> Bool {
+            let id = choice.id.trimmingCharacters(in: .whitespaces).lowercased()
+            let label = choice.label.trimmingCharacters(in: .whitespaces).lowercased()
+            return baselines.contains(id) || baselines.contains(label)
+        }
+        let a = option.choices[0]
+        let b = option.choices[1]
+        switch (isBaseline(a), isBaseline(b)) {
+        case (true, false): return (a, b)
+        case (false, true): return (b, a)
+        default: return nil
+        }
+    }
+
+    /// Concise label shown on a binary toggle pill (`Fast`, `1M`, or the
+    /// option's own label when the `on` choice is a generic `"On"` / `"Enabled"`).
+    static func binaryTogglePillLabel(option: ModelOption, onChoice: ModelOptionChoice) -> String {
+        let genericOn: Set<String> = ["on", "enabled", "true", "yes"]
+        let lower = onChoice.label.trimmingCharacters(in: .whitespaces).lowercased()
+        return genericOn.contains(lower) ? option.label : onChoice.label
+    }
+
+    /// The effective choice id for `option`: the saved explicit choice if valid
+    /// on this option, else `option.defaultChoice`.
+    static func effectiveChoiceId(for option: ModelOption, in selections: [String: JSONValue]) -> String {
+        if let id = selections[option.id]?.stringValue, option.choices.contains(where: { $0.id == id }) {
+            return id
+        }
+        return option.defaultChoice
+    }
+
+    /// Concise muted suffix rendered inside `ModelChip` (`"High"`, `"High · Fast"`,
+    /// `"High · 1M · Fast"`): shows the effective reasoning level plus active
+    /// non-baseline option picks without cluttering the chip with defaults.
+    static func modelChipTraitsSuffix(
+        model: ModelInfo?, reasoning: String?, selections: [String: JSONValue]
+    ) -> String? {
+        var parts: [String] = []
+        if let reasoning {
+            parts.append(reasoningLabel(reasoning))
+        }
+        if let model {
+            for option in model.options {
+                let choiceId = effectiveChoiceId(for: option, in: selections)
+                if let (_, on) = binaryToggleOption(option) {
+                    if choiceId == on.id {
+                        parts.append(binaryTogglePillLabel(option: option, onChoice: on))
+                    }
+                } else if choiceId != option.defaultChoice,
+                    let choice = option.choices.first(where: { $0.id == choiceId })
+                {
+                    parts.append(choice.label)
+                }
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Drops model-option picks that do not apply to `model` (while keeping
+    /// `switchRuntime` and any explicit non-default pick still valid on `model`).
+    static func prunedModelOptions(_ existing: [String: JSONValue], for model: ModelInfo) -> [String: JSONValue] {
+        var result: [String: JSONValue] = [:]
+        if let switchRuntime = existing[switchRuntimeOption] {
+            result[switchRuntimeOption] = switchRuntime
+        }
+        for option in model.options {
+            guard let id = existing[option.id]?.stringValue,
+                id != option.defaultChoice,
+                option.choices.contains(where: { $0.id == id })
+            else { continue }
+            result[option.id] = .string(id)
+        }
+        return result
+    }
+
+    /// Applies one option choice toggle onto `existing`: removes the key when
+    /// returning to `option.defaultChoice`, otherwise writes `.string(choiceId)`.
+    static func updatingModelOption(
+        _ existing: [String: JSONValue], option: ModelOption, choiceId: String
+    ) -> [String: JSONValue] {
+        var next = existing
+        if choiceId == option.defaultChoice {
+            next.removeValue(forKey: option.id)
+        } else {
+            next[option.id] = .string(choiceId)
+        }
+        return next
     }
 
     /// What a thinking level does, in a few words (the model picker's hint).
@@ -104,11 +306,98 @@ enum HarnessCatalog {
         }
     }
 
+    /// Heading above the model list (`pickers/pure.rs::model_list_heading` +
+    /// `render.rs:897-911`): `"Search"`, `"Favorites"`, or the viewed provider's
+    /// heading (`"Claude subscription"`, `"Antigravity · Google AI Ultra"`).
+    static func listHeading(searching: Bool, favoritesView: Bool, viewedGroup: ProviderGroup?) -> String? {
+        if searching { return "Search" }
+        if favoritesView { return "Favorites" }
+        return viewedGroup?.heading
+    }
+
+    /// Match rank of a label against a search query (`kit/popover.rs::match_rank`):
+    /// `0` prefix match, `1` substring match, `nil` no match.
+    static func matchRank(query: String, label: String) -> Int? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty { return 1 }
+        let l = label.lowercased()
+        if l.hasPrefix(q) { return 0 }
+        if l.contains(q) { return 1 }
+        return nil
+    }
+
+    /// Cross-provider ranked search (`pickers/keyboard.rs::visible_model_rows`):
+    /// label prefix < label substring < provider+label match, with starred rows
+    /// promoted ahead of unstarred ties, then catalog order.
+    static func searchModels(_ models: [ModelInfo], query: String, favorites: Set<String>) -> [ModelInfo] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return models }
+        var ranked: [(rank: Int, unstarred: Int, index: Int, model: ModelInfo)] = []
+        ranked.reserveCapacity(models.count)
+        for (ix, model) in models.enumerated() {
+            let provider = providerName(providerId(of: model.id))
+            let byLabel = matchRank(query: trimmed, label: model.label)
+            let byProvider = matchRank(query: trimmed, label: "\(provider) \(model.label)").map { $0 + 2 }
+            let bestRank: Int?
+            switch (byLabel, byProvider) {
+            case (let a?, let b?): bestRank = min(a, b)
+            case (let a?, nil): bestRank = a
+            case (nil, let b?): bestRank = b
+            case (nil, nil): bestRank = nil
+            }
+            if let bestRank {
+                let unstarred = favorites.contains(model.id) ? 0 : 1
+                ranked.append((bestRank, unstarred, ix, model))
+            }
+        }
+        ranked.sort { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank < rhs.rank }
+            if lhs.unstarred != rhs.unstarred { return lhs.unstarred < rhs.unstarred }
+            return lhs.index < rhs.index
+        }
+        return ranked.map(\.model)
+    }
+
+    /// Rows currently visible in the picker list: cross-provider search when
+    /// `query` is non-empty, all starred models in catalog order for Favorites,
+    /// or the viewed provider's models with starred rows floated to the top.
+    static func visibleModels(
+        in models: [ModelInfo], rail: ModelPickerRail, query: String, favorites: Set<String>
+    ) -> [ModelInfo] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return searchModels(models, query: trimmed, favorites: favorites)
+        }
+        switch rail {
+        case .favorites:
+            return models.filter { favorites.contains($0.id) }
+        case .provider(let provider):
+            var starred: [ModelInfo] = []
+            var rest: [ModelInfo] = []
+            for model in models where providerId(of: model.id) == provider {
+                if favorites.contains(model.id) {
+                    starred.append(model)
+                } else {
+                    rest.append(model)
+                }
+            }
+            return starred + rest
+        }
+    }
+
+    /// Single-letter corner tag for generic/custom providers (`pickers/render.rs::provider_tag`).
+    static func providerInitial(for providerId: String) -> String {
+        let name = providerName(providerId)
+        guard let ch = name.first(where: { $0.isLetter || $0.isNumber }) else { return "?" }
+        return String(ch).uppercased()
+    }
+
     /// The harness key `HarnessBadge` draws a brand mark for; nil = no mark.
     static func providerBadgeHarness(_ id: String) -> String? {
         switch id {
-        case "anthropic", "claude-code", "claude-bridge": return "claude-code"
+        case "anthropic", "claude-code", "claude-bridge", "mock": return "claude-code"
         case "openai-codex", "openai": return "codex"
+        case "pi": return "pi"
         case antigravity: return antigravity
         default: return nil
         }
@@ -196,7 +485,7 @@ enum HarnessCatalog {
             ModelInfo(
                 id: $0.id.hasPrefix(antigravityPrefix) ? $0.id : "\(antigravityPrefix)\($0.id)",
                 label: $0.label, description: $0.description, reasoningLevels: $0.reasoningLevels,
-                groupDetail: $0.groupDetail)
+                options: $0.options, groupDetail: $0.groupDetail)
         }
     }
 
@@ -232,10 +521,14 @@ enum HarnessCatalog {
 
     /// The config a new chat is created with for a catalog pick: an agy row
     /// makes an `antigravity` chat under the bare id.
-    static func newChatConfig(_ catalogId: String, harness: String, reasoning: String?) -> ChatConfig {
+    static func newChatConfig(
+        _ catalogId: String, harness: String, reasoning: String?, modelOptions: [String: JSONValue] = [:]
+    ) -> ChatConfig {
         let pick =
             providerId(of: catalogId) == antigravity ? configPick(catalogId, harness: harness) : (harness, catalogId)
-        return ChatConfig(harness: pick.0, model: pick.1, reasoning: reasoning, sandbox: "workspace-write")
+        return ChatConfig(
+            harness: pick.0, model: pick.1, reasoning: reasoning, modelOptions: modelOptions,
+            sandbox: "workspace-write")
     }
 
     /// What the phone says about the host's Antigravity when `ListModels
@@ -330,9 +623,28 @@ enum HarnessCatalog {
             description: "mock-gateway · 128k context", reasoningLevels: []),
     ]
 
+    private static let demoContextWindowOption = ModelOption(
+        id: "contextWindow",
+        label: "Context Window",
+        choices: [
+            ModelOptionChoice(id: "200k", label: "200K"),
+            ModelOptionChoice(id: "1m", label: "1M"),
+        ],
+        defaultChoice: "200k")
+
+    private static let demoSpeedOption = ModelOption(
+        id: "speed",
+        label: "Speed",
+        choices: [
+            ModelOptionChoice(id: "normal", label: "Normal"),
+            ModelOptionChoice(id: "fast", label: "Fast"),
+        ],
+        defaultChoice: "normal")
+
     /// Used only in explicitly offline demo mode, never a network fallback.
-    /// Several providers, and one model without thinking levels, so the
-    /// picker shows its rail, brand marks and every thinking state offline.
+    /// Several providers, model options, and one model without thinking levels,
+    /// so the picker shows its rail, brand marks, options and every thinking
+    /// state offline.
     static let demoModels = [
         ModelInfo(
             id: "demo/pi", label: "Pi demo model",
@@ -340,16 +652,19 @@ enum HarnessCatalog {
         ModelInfo(
             id: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5",
             description: "anthropic · 1M context",
-            reasoningLevels: ["minimal", "low", "medium", "high", "xhigh"]),
+            reasoningLevels: ["minimal", "low", "medium", "high", "xhigh"],
+            options: [demoContextWindowOption, demoSpeedOption]),
         ModelInfo(
             id: "anthropic/claude-sonnet-5", label: "Claude Sonnet 5",
-            description: "anthropic · 1M context", reasoningLevels: ["low", "medium", "high"]),
+            description: "anthropic · 1M context", reasoningLevels: ["low", "medium", "high"],
+            options: [demoContextWindowOption]),
         ModelInfo(
             id: "anthropic/claude-haiku-4-5", label: "Claude Haiku 4.5",
             description: "anthropic · 200k context", reasoningLevels: []),
         ModelInfo(
             id: "openai-codex/gpt-6.1-sol", label: "GPT-6.1 Sol",
-            description: "openai-codex · 400k context", reasoningLevels: ["low", "medium", "high", "xhigh"]),
+            description: "openai-codex · 400k context", reasoningLevels: ["low", "medium", "high", "xhigh"],
+            options: [demoSpeedOption]),
         ModelInfo(
             id: "openai-codex/gpt-6-luna", label: "GPT-6 Luna",
             description: "openai-codex · 400k context", reasoningLevels: ["low", "medium", "high"]),

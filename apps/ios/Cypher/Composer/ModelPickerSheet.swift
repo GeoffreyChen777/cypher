@@ -1,25 +1,136 @@
-// Model picker sheet (provider rail + model list) and the shared picker row.
+// Unified desktop-aligned Model Picker (Scheme A: PR #168 parity) and shared
+// adaptive Sheet/Popover presentation helper, plus the shared PickRow used by
+// git ref/checkout sheets.
 
 import SwiftUI
+import UIKit
 
-// MARK: - Model picker sheet
+// MARK: - Adaptive presentation
 
-/// One card for both choices. Providers sit in a rail across the top (the
-/// desktop picker's grouping: a flat list of every gateway model was
-/// unreadable on a phone), the viewed provider's models in a card below,
-/// and the chosen model's thinking levels pinned along the bottom, so they
-/// stay in reach however long the list. The rail opens on the current
-/// model's provider.
-///
-/// Every pick reports the model and level together: a model that doesn't
-/// take the current level gets its default, written in the same change.
+/// How `ModelPickerSheet` is hosted: compact bottom sheet on iPhone / folded Duo,
+/// or a fixed-width desktop-style popover anchored above `ModelChip` on iPad /
+/// unfolded Duo.
+enum ModelPickerPresentationStyle: Equatable, Sendable {
+    case sheet
+    case popover
+}
+
+enum ModelPickerLayout {
+    static let popoverWidth: CGFloat = 360
+    static let popoverTopHeight: CGFloat = 276
+    static let railWidth: CGFloat = 44
+    static let railButtonSize: CGFloat = 36
+    static let railPadding: CGFloat = 4
+    static let railGap: CGFloat = 4
+    static let railCornerRadius: CGFloat = 12
+    static let rowHeight: CGFloat = 44
+    static let rowCornerRadius: CGFloat = 10
+    static let trayCornerRadius: CGFloat = 12
+    static let optionPillMinHeight: CGFloat = 32
+    static let optionPillCornerRadius: CGFloat = 8
+
+    static let selectedRowFill = Theme.adaptive(light: .black.opacity(0.06), dark: .white.opacity(0.11))
+    static let selectedRowRing = Theme.adaptive(light: .black.opacity(0.07), dark: .white.opacity(0.09))
+    static let softTrayFill = Theme.adaptive(light: .black.opacity(0.036), dark: .white.opacity(0.04))
+    static let optionPillIdleFill = whiteAlpha(0.05)
+    static let optionPillActiveFill = whiteAlpha(0.13)
+}
+
+/// Shared adaptive presentation modifier used by both `ComposerView` and
+/// `NewSessionView`:
+/// - Compact (`usePopover == false`): lightweight drag-indicator `.sheet` with
+///   no navigation bar.
+/// - Tablet / unfolded Duo (`usePopover == true`): `.popover` anchored above
+///   `ModelChip` (`arrowEdge: .bottom`) with explicit
+///   `.presentationCompactAdaptation(.popover)` so unfolded Duo (669pt wide)
+///   never degrades to a sheet.
+struct ModelPickerPresentationModifier<PickerContent: View>: ViewModifier {
+    @Binding var isPresented: Bool
+    let usePopover: Bool
+    @ViewBuilder let pickerContent: (ModelPickerPresentationStyle) -> PickerContent
+
+    private var popoverBinding: Binding<Bool> {
+        Binding(
+            get: { isPresented && usePopover },
+            set: { next in
+                if usePopover {
+                    isPresented = next
+                } else if !next {
+                    isPresented = false
+                }
+            })
+    }
+
+    private var sheetBinding: Binding<Bool> {
+        Binding(
+            get: { isPresented && !usePopover },
+            set: { next in
+                if !usePopover {
+                    isPresented = next
+                } else if !next {
+                    isPresented = false
+                }
+            })
+    }
+
+    func body(content: Content) -> some View {
+        content
+            .popover(isPresented: popoverBinding, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
+                pickerContent(.popover)
+                    .frame(width: ModelPickerLayout.popoverWidth)
+                    .presentationBackground(SheetStyle.panel)
+                    .presentationCompactAdaptation(.popover)
+            }
+            .sheet(isPresented: sheetBinding) {
+                pickerContent(.sheet)
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                    .presentationCornerRadius(32)
+                    .presentationBackground(SheetStyle.panel)
+            }
+            .onChange(of: usePopover) { _, _ in
+                if isPresented {
+                    isPresented = false
+                }
+            }
+    }
+}
+
+extension View {
+    func modelPickerPresentation<PickerContent: View>(
+        isPresented: Binding<Bool>,
+        usePopover: Bool,
+        @ViewBuilder content: @escaping (ModelPickerPresentationStyle) -> PickerContent
+    ) -> some View {
+        modifier(
+            ModelPickerPresentationModifier(
+                isPresented: isPresented,
+                usePopover: usePopover,
+                pickerContent: content))
+    }
+}
+
+// MARK: - Model picker sheet / popover
+
+/// Desktop PR #168–aligned unified model picker:
+/// 1. Top dual-column area: floating rounded provider icon rail (+ favorites star,
+///    hidden while searching) beside a borderless search bar, uppercase group
+///    heading, and divider-free 44pt single-line model rows with star toggles.
+/// 2. Bottom independent soft-inset trays (zero horizontal divider lines):
+///    - Thinking stepped Liquid Glass slider (hidden when the chosen model has no
+///      reasoning levels).
+///    - Model options pills (shown only when the chosen model advertises options).
 struct ModelPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
     /// Empty means unavailable, never a static fallback.
     let models: [ModelInfo]
     let modelId: String
     let reasoning: String?
+    var modelOptions: [String: JSONValue] = [:]
     var loading = false
+    var presentationStyle: ModelPickerPresentationStyle = .sheet
     var onRefresh: (() -> Void)?
     /// The host's Antigravity when it has no models to offer here
     /// ("Sign in on the desktop"): a read-only line, never a button — the
@@ -29,27 +140,128 @@ struct ModelPickerSheet: View {
     /// off there; HarnessCatalog.antigravityControlNote), under its group.
     var antigravityControlNote: String? = nil
     /// The host whose Settings → Permissions the line opens (over this
-    /// sheet); nil offers no button.
+    /// sheet/popover); nil offers no button.
     var permissionsDeviceId: String? = nil
-    let onSelect: (_ modelId: String, _ reasoning: String?) -> Void
+    /// Local favorites persistence (injectable for isolated unit tests).
+    var favorites: ModelFavoritesStore = .shared
+    let onSelect: (_ modelId: String, _ reasoning: String?, _ modelOptions: [String: JSONValue]) -> Void
 
-    /// The provider whose models the list shows; nil = the current model's.
-    @State private var pickedProvider: String?
-    @Namespace private var thinkingSelection
+    @State private var activeRail: ModelPickerRail?
+    @State private var searchText = ""
     @State private var showPermissions = false
+
+    init(
+        models: [ModelInfo],
+        modelId: String,
+        reasoning: String?,
+        modelOptions: [String: JSONValue] = [:],
+        loading: Bool = false,
+        presentationStyle: ModelPickerPresentationStyle = .sheet,
+        onRefresh: (() -> Void)? = nil,
+        antigravityNote: String? = nil,
+        antigravityControlNote: String? = nil,
+        permissionsDeviceId: String? = nil,
+        favorites: ModelFavoritesStore = .shared,
+        onSelect: @escaping (_ modelId: String, _ reasoning: String?, _ modelOptions: [String: JSONValue]) -> Void
+    ) {
+        self.models = models
+        self.modelId = modelId
+        self.reasoning = reasoning
+        self.modelOptions = modelOptions
+        self.loading = loading
+        self.presentationStyle = presentationStyle
+        self.onRefresh = onRefresh
+        self.antigravityNote = antigravityNote
+        self.antigravityControlNote = antigravityControlNote
+        self.permissionsDeviceId = permissionsDeviceId
+        self.favorites = favorites
+        self.onSelect = onSelect
+    }
+
+    /// Convenience initializer for call sites that do not track `modelOptions`.
+    init(
+        models: [ModelInfo],
+        modelId: String,
+        reasoning: String?,
+        loading: Bool = false,
+        presentationStyle: ModelPickerPresentationStyle = .sheet,
+        onRefresh: (() -> Void)? = nil,
+        antigravityNote: String? = nil,
+        antigravityControlNote: String? = nil,
+        permissionsDeviceId: String? = nil,
+        favorites: ModelFavoritesStore = .shared,
+        onSelect: @escaping (_ modelId: String, _ reasoning: String?) -> Void
+    ) {
+        self.init(
+            models: models,
+            modelId: modelId,
+            reasoning: reasoning,
+            modelOptions: [:],
+            loading: loading,
+            presentationStyle: presentationStyle,
+            onRefresh: onRefresh,
+            antigravityNote: antigravityNote,
+            antigravityControlNote: antigravityControlNote,
+            permissionsDeviceId: permissionsDeviceId,
+            favorites: favorites,
+            onSelect: { id, level, _ in onSelect(id, level) })
+    }
 
     private var groups: [HarnessCatalog.ProviderGroup] { HarnessCatalog.providerGroups(models) }
     private var current: ModelInfo? { models.first { $0.id == modelId } }
+    private var trimmedQuery: String { searchText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isSearching: Bool { !trimmedQuery.isEmpty }
 
-    private var viewedProvider: String? {
-        if let pickedProvider, groups.contains(where: { $0.id == pickedProvider }) { return pickedProvider }
+    private var defaultProviderId: String? {
         let provider = HarnessCatalog.providerId(of: modelId)
         if groups.contains(where: { $0.id == provider }) { return provider }
         return groups.first?.id
     }
 
+    private var effectiveRail: ModelPickerRail {
+        if let activeRail {
+            switch activeRail {
+            case .favorites:
+                return .favorites
+            case .provider(let id) where groups.contains(where: { $0.id == id }):
+                return .provider(id)
+            case .provider:
+                break
+            }
+        }
+        if let provider = defaultProviderId {
+            return .provider(provider)
+        }
+        return .favorites
+    }
+
+    private var isFavoritesView: Bool {
+        !isSearching && effectiveRail == .favorites
+    }
+
+    private var viewedProviderId: String? {
+        guard case .provider(let id) = effectiveRail else { return nil }
+        return id
+    }
+
     private var viewedGroup: HarnessCatalog.ProviderGroup? {
-        groups.first { $0.id == viewedProvider }
+        guard let viewedProviderId else { return nil }
+        return groups.first { $0.id == viewedProviderId }
+    }
+
+    private var visibleRows: [ModelInfo] {
+        HarnessCatalog.visibleModels(
+            in: models,
+            rail: effectiveRail,
+            query: trimmedQuery,
+            favorites: favorites.favoriteIds)
+    }
+
+    private var headingText: String? {
+        HarnessCatalog.listHeading(
+            searching: isSearching,
+            favoritesView: isFavoritesView,
+            viewedGroup: viewedGroup)
     }
 
     /// The level in effect for the current model: the chosen one if it
@@ -60,246 +272,566 @@ struct ModelPickerSheet: View {
         return HarnessCatalog.defaultReasoning(for: current)
     }
 
+    private var showsThinkingTray: Bool {
+        guard !loading, let current else { return false }
+        return !current.reasoningLevels.isEmpty && currentLevel != nil
+    }
+
+    private var showsOptionsTray: Bool {
+        guard !loading, let current else { return false }
+        return !current.options.isEmpty
+    }
+
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if loading {
-                        // Centered in the sheet's visible area, not tucked
-                        // into the list's top-left corner.
-                        VStack(spacing: 10) {
-                            ProgressView()
-                                .controlSize(.regular)
-                                .tint(Theme.textMuted)
-                            Text("Loading models…")
-                                .font(Theme.sans(13))
-                                .foregroundStyle(Theme.textMuted)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 72)
-                    } else if groups.isEmpty {
-                        Text("No models loaded. Close this picker and retry from the session.")
-                            .font(Theme.sans(13))
-                            .foregroundStyle(Theme.textMuted)
-                            .multilineTextAlignment(.center)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 72)
-                            .padding(.horizontal, 12)
-                    } else {
-                        if groups.count > 1 {
-                            providerRail
-                        }
-                        if let viewedGroup {
-                            modelCard(viewedGroup)
-                            if viewedGroup.id == HarnessCatalog.antigravity, let antigravityControlNote {
-                                AntigravityControlLine(
-                                    note: antigravityControlNote,
-                                    onOpen: permissionsDeviceId == nil ? nil : { showPermissions = true }
-                                )
-                                .padding(.horizontal, 4)
-                            }
-                        }
-                    }
-                    if !loading, let antigravityNote,
-                        !groups.contains(where: { $0.id == HarnessCatalog.antigravity })
-                    {
-                        antigravityNoteRow(antigravityNote)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 8)
-                .padding(.bottom, 20)
-                // The loading/empty content has a narrow intrinsic width;
-                // don't wait for full-width rows to size the sheet.
-                .frame(maxWidth: .infinity, alignment: .leading)
+        VStack(spacing: 0) {
+            if loading && models.isEmpty {
+                loadingState
+            } else if groups.isEmpty {
+                emptyCatalogState
+            } else {
+                topDualColumn
+                bottomTrays
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !loading, let current {
-                    thinkingBar(current)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(SheetStyle.panel)
-            .navigationTitle("Model")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                if let onRefresh {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button(action: onRefresh) {
-                            Image(systemName: "arrow.clockwise")
-                                .font(.system(size: 13, weight: .semibold))
-                        }
-                        .disabled(loading)
-                        .accessibilityLabel("Refresh")
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button {
-                        dismiss()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 13, weight: .semibold))
-                    }
-                    .accessibilityLabel("Close")
-                }
-            }
+        }
+        .padding(.top, presentationStyle == .sheet ? 14 : 4)
+        .padding(.bottom, presentationStyle == .sheet ? 10 : 8)
+        .frame(
+            maxWidth: .infinity,
+            maxHeight: presentationStyle == .sheet ? .infinity : nil,
+            alignment: .top
+        )
+        .background(SheetStyle.panel)
+        .accessibilityAction(.escape) {
+            dismiss()
         }
         .sheet(isPresented: $showPermissions, onDismiss: { onRefresh?() }) {
             PermissionSettingsView(deviceId: permissionsDeviceId)
         }
-        .presentationDetents([.medium, .large])
-        .presentationDragIndicator(.visible)
-        .presentationCornerRadius(32)
+        .onAppear {
+            primeInitialRail()
+        }
+        .onChange(of: models.isEmpty) { _, isEmpty in
+            if !isEmpty, activeRail == nil {
+                primeInitialRail()
+            }
+        }
     }
 
-    /// Antigravity's state on the host, read-only.
+    private func primeInitialRail() {
+        guard activeRail == nil, !models.isEmpty else { return }
+        if favorites.hasAny(in: models) {
+            activeRail = .favorites
+        } else if let provider = defaultProviderId {
+            activeRail = .provider(provider)
+        }
+    }
+
+    // MARK: Top dual-column area
+
+    private var topDualColumn: some View {
+        HStack(alignment: .top, spacing: 0) {
+            if !isSearching {
+                providerRailContainer
+                    .padding(.leading, 10)
+                    .padding(.top, 6)
+                    .padding(.bottom, 6)
+            }
+            rightModelPane
+        }
+        .frame(
+            maxWidth: .infinity,
+            minHeight: presentationStyle == .popover ? 150 : nil,
+            idealHeight: presentationStyle == .popover ? ModelPickerLayout.popoverTopHeight : nil,
+            maxHeight: presentationStyle == .popover ? ModelPickerLayout.popoverTopHeight : .infinity,
+            alignment: .top)
+    }
+
+    // MARK: Left floating provider icon rail
+
+    @ViewBuilder
+    private var providerRailContainer: some View {
+        if groups.count > 5 {
+            ScrollView(.vertical, showsIndicators: false) {
+                providerRailItems
+            }
+            .frame(width: ModelPickerLayout.railWidth)
+            .background(railCardChrome)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("model-provider-rail")
+        } else {
+            providerRailItems
+                .frame(width: ModelPickerLayout.railWidth)
+                .background(railCardChrome)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("model-provider-rail")
+        }
+    }
+
+    private var railCardChrome: some View {
+        RoundedRectangle(cornerRadius: ModelPickerLayout.railCornerRadius, style: .continuous)
+            .fill(Theme.surfaceRaised)
+            .overlay(
+                RoundedRectangle(cornerRadius: ModelPickerLayout.railCornerRadius, style: .continuous)
+                    .strokeBorder(whiteAlpha(0.06), lineWidth: 0.5)
+            )
+            .shadow(
+                color: .black.opacity(colorScheme == .dark ? 0.28 : 0.09),
+                radius: colorScheme == .dark ? 5 : 4,
+                x: 0,
+                y: 1.5)
+    }
+
+    private var providerRailItems: some View {
+        VStack(spacing: ModelPickerLayout.railGap) {
+            favoritesRailButton
+            ForEach(groups) { group in
+                providerRailButton(group)
+            }
+        }
+        .padding(ModelPickerLayout.railPadding)
+    }
+
+    private var favoritesRailButton: some View {
+        let selected = isFavoritesView
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(Motion.fadeQuick) {
+                activeRail = .favorites
+            }
+        } label: {
+            Image(systemName: "star.fill")
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(selected ? Theme.text : Theme.textMuted.opacity(0.55))
+                .frame(
+                    width: ModelPickerLayout.railButtonSize,
+                    height: ModelPickerLayout.railButtonSize
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Favorites")
+        .accessibilityIdentifier("model-rail-favorites")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func providerRailButton(_ group: HarnessCatalog.ProviderGroup) -> some View {
+        let viewed = !isFavoritesView && viewedProviderId == group.id
+        return Button {
+            UISelectionFeedbackGenerator().selectionChanged()
+            withAnimation(Motion.fadeQuick) {
+                activeRail = .provider(group.id)
+            }
+        } label: {
+            ProviderRailMark(providerId: group.id, viewed: viewed)
+                .frame(
+                    width: ModelPickerLayout.railButtonSize,
+                    height: ModelPickerLayout.railButtonSize
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(group.name)
+        .accessibilityIdentifier("model-provider-\(group.id)")
+        .accessibilityAddTraits(viewed ? .isSelected : [])
+    }
+
+    // MARK: Right pane (search + heading + model list)
+
+    private var rightModelPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            searchRow
+            if let headingText {
+                Text(headingText.uppercased())
+                    .font(Theme.sans(11, weight: .medium))
+                    .kerning(0.9)
+                    .foregroundStyle(Theme.textMuted.opacity(0.6))
+                    .lineLimit(1)
+                    .padding(.horizontal, 14)
+                    .padding(.top, 2)
+                    .padding(.bottom, 5)
+                    .accessibilityIdentifier("model-list-heading")
+            }
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if visibleRows.isEmpty {
+                        emptyListNote
+                    } else {
+                        ForEach(visibleRows) { model in
+                            modelRow(model)
+                        }
+                    }
+
+                    if !isSearching, !isFavoritesView, viewedProviderId == HarnessCatalog.antigravity,
+                        let antigravityControlNote
+                    {
+                        AntigravityControlLine(
+                            note: antigravityControlNote,
+                            onOpen: permissionsDeviceId == nil ? nil : { showPermissions = true }
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(
+                            ModelPickerLayout.softTrayFill,
+                            in: RoundedRectangle(cornerRadius: ModelPickerLayout.rowCornerRadius, style: .continuous)
+                        )
+                        .padding(.top, 4)
+                    }
+
+                    if !loading, !isSearching, let antigravityNote,
+                        !groups.contains(where: { $0.id == HarnessCatalog.antigravity })
+                    {
+                        antigravityNoteRow(antigravityNote)
+                            .padding(.top, 4)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.top, 2)
+                .padding(.bottom, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var searchRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(Theme.textMuted.opacity(0.7))
+                .accessibilityHidden(true)
+
+            TextField(
+                "",
+                text: $searchText,
+                prompt: Text("Search models…").foregroundStyle(Theme.textMuted.opacity(0.6))
+            )
+            .font(Theme.sans(14))
+            .foregroundStyle(Theme.text)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .submitLabel(.done)
+            .accessibilityIdentifier("model-search-field")
+
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundStyle(Theme.textMuted.opacity(0.65))
+                        .frame(width: 28, height: 28)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+                .accessibilityIdentifier("model-search-clear")
+            }
+
+            if let onRefresh {
+                Button(action: onRefresh) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Theme.textMuted.opacity(loading ? 0.35 : 0.7))
+                        .frame(width: 30, height: 30)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(loading)
+                .accessibilityLabel("Refresh")
+                .accessibilityIdentifier("model-refresh-button")
+            }
+
+            if presentationStyle == .sheet {
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Theme.textMuted.opacity(0.75))
+                        .frame(width: 28, height: 28)
+                        .background(whiteAlpha(0.06), in: Circle())
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close")
+                .accessibilityIdentifier("model-picker-close")
+            }
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 10)
+        .frame(height: 44)
+    }
+
+    private func modelRow(_ m: ModelInfo) -> some View {
+        let selected = m.id == modelId
+        let isFav = favorites.isFavorite(m.id)
+        let showInlineProvider = isSearching || isFavoritesView
+        let providerTitle = HarnessCatalog.providerName(HarnessCatalog.providerId(of: m.id))
+        let rowShape = RoundedRectangle(cornerRadius: ModelPickerLayout.rowCornerRadius, style: .continuous)
+
+        return HStack(spacing: 4) {
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                if isSearching {
+                    activeRail = .provider(HarnessCatalog.providerId(of: m.id))
+                }
+                let nextLevel = Self.level(keeping: reasoning, on: m)
+                let nextOptions =
+                    m.id == modelId
+                    ? modelOptions
+                    : HarnessCatalog.prunedModelOptions(modelOptions, for: m)
+                onSelect(m.id, nextLevel, nextOptions)
+            } label: {
+                HStack(spacing: 6) {
+                    Text(m.label)
+                        .font(Theme.sans(14, weight: selected ? .semibold : .medium))
+                        .foregroundStyle(Theme.text)
+                        .lineLimit(1)
+                    if showInlineProvider {
+                        Text(providerTitle)
+                            .font(Theme.sans(12))
+                            .foregroundStyle(Theme.textMuted.opacity(0.65))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .padding(.leading, 11)
+                .padding(.trailing, 4)
+                .frame(maxWidth: .infinity, minHeight: ModelPickerLayout.rowHeight, alignment: .leading)
+                .contentShape(rowShape)
+            }
+            .buttonStyle(ModelRowPressStyle(cornerRadius: ModelPickerLayout.rowCornerRadius))
+            .accessibilityIdentifier("model-row-\(m.id)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+
+            Button {
+                UISelectionFeedbackGenerator().selectionChanged()
+                withAnimation(Motion.fadeQuick) {
+                    favorites.toggle(m.id)
+                }
+            } label: {
+                Image(systemName: isFav ? "star.fill" : "star")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(isFav ? Theme.warning : Theme.textMuted.opacity(0.45))
+                    .frame(width: 32, height: 32)
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .padding(.trailing, 6)
+            .accessibilityLabel(isFav ? "Remove \(m.label) from favorites" : "Add \(m.label) to favorites")
+            .accessibilityIdentifier("model-star-\(m.id)")
+            .accessibilityAddTraits(isFav ? .isSelected : [])
+        }
+        .frame(minHeight: ModelPickerLayout.rowHeight)
+        .background(selected ? ModelPickerLayout.selectedRowFill : .clear, in: rowShape)
+        .overlay {
+            if selected {
+                rowShape.strokeBorder(ModelPickerLayout.selectedRowRing, lineWidth: 1)
+            }
+        }
+    }
+
+    private var emptyListNote: some View {
+        let message =
+            isSearching
+            ? "No models found"
+            : (isFavoritesView
+                ? "No starred models yet — tap a row\u{2019}s star"
+                : "No models available")
+        return Text(message)
+            .font(Theme.sans(12.5))
+            .foregroundStyle(Theme.textMuted.opacity(0.65))
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 28)
+    }
+
+    private var loadingState: some View {
+        VStack(spacing: 10) {
+            if presentationStyle == .sheet {
+                HStack {
+                    Spacer()
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Theme.textMuted.opacity(0.75))
+                            .frame(width: 28, height: 28)
+                            .background(whiteAlpha(0.06), in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Close")
+                }
+                .padding(.horizontal, 14)
+            }
+            Spacer(minLength: 32)
+            ProgressView()
+                .controlSize(.regular)
+                .tint(Theme.textMuted)
+            Text("Loading models…")
+                .font(Theme.sans(13))
+                .foregroundStyle(Theme.textMuted)
+            Spacer(minLength: 32)
+        }
+        .frame(
+            maxWidth: .infinity,
+            minHeight: presentationStyle == .popover ? ModelPickerLayout.popoverTopHeight : 220)
+    }
+
+    private var emptyCatalogState: some View {
+        VStack(spacing: 12) {
+            searchRow
+            Spacer(minLength: 24)
+            Text("No models loaded. Close this picker and retry from the session.")
+                .font(Theme.sans(13))
+                .foregroundStyle(Theme.textMuted)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 24)
+            if !loading, let antigravityNote {
+                antigravityNoteRow(antigravityNote)
+                    .padding(.horizontal, 14)
+            }
+            Spacer(minLength: 24)
+        }
+        .frame(
+            maxWidth: .infinity,
+            minHeight: presentationStyle == .popover ? ModelPickerLayout.popoverTopHeight : 220)
+    }
+
+    /// Antigravity's state on the host, read-only (soft borderless inset style).
     private func antigravityNoteRow(_ note: String) -> some View {
         HStack(spacing: 10) {
             HarnessBadge(harness: HarnessCatalog.antigravity, size: 14, neutral: Theme.textMuted)
             Text("Antigravity")
-                .font(Theme.sans(15, weight: .medium))
+                .font(Theme.sans(13.5, weight: .medium))
                 .foregroundStyle(Theme.textMuted)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Text(note)
-                .font(Theme.sans(12.5))
+                .font(Theme.sans(12))
                 .foregroundStyle(Theme.textMuted)
                 .lineLimit(2)
                 .multilineTextAlignment(.trailing)
         }
-        .padding(.horizontal, 16)
-        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
-        .background(SheetStyle.cardFill, in: RoundedRectangle(cornerRadius: SheetStyle.cardRadius))
-        .overlay(
-            RoundedRectangle(cornerRadius: SheetStyle.cardRadius)
-                .strokeBorder(whiteAlpha(0.06), lineWidth: 1)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ModelPickerLayout.softTrayFill,
+            in: RoundedRectangle(cornerRadius: ModelPickerLayout.rowCornerRadius, style: .continuous)
         )
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("model-antigravity-note")
     }
 
-    // MARK: Providers
+    // MARK: Bottom independent soft-inset trays (zero dividers)
 
-    /// The provider rail: one chip per provider in catalog order. The viewed
-    /// chip is the filled high-contrast pill; the others carry a faint count.
-    private var providerRail: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(groups) { group in
-                    providerChip(group, viewed: group.id == viewedProvider)
+    @ViewBuilder
+    private var bottomTrays: some View {
+        if showsThinkingTray || showsOptionsTray {
+            VStack(spacing: 8) {
+                if let current, let currentLevel, !current.reasoningLevels.isEmpty {
+                    thinkingTray(model: current, level: currentLevel)
+                }
+                if let current, !current.options.isEmpty {
+                    optionsTray(model: current)
                 }
             }
-            .padding(.horizontal, 2)
+            .padding(.horizontal, 10)
+            .padding(.top, 6)
         }
-        .scrollClipDisabled()
-        .accessibilityIdentifier("model-provider-rail")
     }
 
-    private func providerChip(_ group: HarnessCatalog.ProviderGroup, viewed: Bool) -> some View {
-        Button {
-            UISelectionFeedbackGenerator().selectionChanged()
-            withAnimation(Motion.collapse) { pickedProvider = group.id }
-        } label: {
-            HStack(spacing: 6) {
-                if let badge = HarnessCatalog.providerBadgeHarness(group.id) {
-                    HarnessBadge(harness: badge, size: 14, neutral: viewed ? Theme.bg : Theme.text)
-                } else {
-                    Image(systemName: "globe")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(viewed ? Theme.bg : Theme.textMuted)
-                }
-                Text(group.name)
-                    .font(Theme.sans(13, weight: .medium))
-                    .foregroundStyle(viewed ? Theme.bg : Theme.text)
-                    .lineLimit(1)
-                Text("\(group.models.count)")
-                    .font(Theme.sans(11))
-                    .foregroundStyle(viewed ? Theme.bg.opacity(0.65) : Theme.textFaint)
-            }
-            .padding(.horizontal, 12)
-            .frame(height: 36)
-            .background(
-                viewed ? AnyShapeStyle(Theme.text) : AnyShapeStyle(whiteAlpha(0.06)),
-                in: Capsule()
-            )
-            .overlay(Capsule().strokeBorder(whiteAlpha(viewed ? 0 : 0.08), lineWidth: 1))
-            .contentShape(Capsule())
+    private func thinkingTray(model: ModelInfo, level: String) -> some View {
+        ThinkingSliderView(
+            levels: model.reasoningLevels,
+            selectedLevel: level
+        ) { picked in
+            onSelect(model.id, picked, modelOptions)
         }
-        .buttonStyle(ChipPressButtonStyle())
-        .accessibilityIdentifier("model-provider-\(group.id)")
-        .accessibilityAddTraits(viewed ? .isSelected : [])
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            ModelPickerLayout.softTrayFill,
+            in: RoundedRectangle(cornerRadius: ModelPickerLayout.trayCornerRadius, style: .continuous)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("model-thinking-block")
     }
 
-    // MARK: Models
-
-    /// The viewed provider's models in one card, a line each: the name, its
-    /// context size, and a check on the current one. With a single provider
-    /// there's no rail, so the card is headed by its name; a group with a
-    /// detail (agy's tier) is headed by name and detail, said once here.
-    private func modelCard(_ group: HarnessCatalog.ProviderGroup) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if groups.count == 1 || group.hasDetail {
-                SheetLabel(group.heading)
-            }
-            VStack(spacing: 0) {
-                ForEach(Array(group.models.enumerated()), id: \.element.id) { ix, m in
-                    if ix > 0 {
-                        Rectangle()
-                            .fill(SheetStyle.rowSeparator)
-                            .frame(height: 1)
-                            .padding(.leading, 16)
+    private func optionsTray(model: ModelInfo) -> some View {
+        WrappingOptionFlow(spacing: 6, lineSpacing: 6) {
+            ForEach(model.options) { option in
+                let selectedChoice = HarnessCatalog.effectiveChoiceId(for: option, in: modelOptions)
+                if let toggle = HarnessCatalog.binaryToggleOption(option) {
+                    let isOn = selectedChoice == toggle.on.id
+                    let nextId = isOn ? toggle.off.id : toggle.on.id
+                    let pillLabel = HarnessCatalog.binaryTogglePillLabel(option: option, onChoice: toggle.on)
+                    softOptionPill(
+                        label: pillLabel,
+                        active: isOn,
+                        identifier: "model-option-\(option.id)"
+                    ) {
+                        let nextOptions = HarnessCatalog.updatingModelOption(
+                            modelOptions, option: option, choiceId: nextId)
+                        onSelect(model.id, currentLevel, nextOptions)
                     }
-                    modelRow(m)
+                } else {
+                    ForEach(option.choices) { choice in
+                        let isActive = selectedChoice == choice.id
+                        softOptionPill(
+                            label: choice.label,
+                            active: isActive,
+                            identifier: "model-option-\(option.id)-\(choice.id)"
+                        ) {
+                            let nextOptions = HarnessCatalog.updatingModelOption(
+                                modelOptions, option: option, choiceId: choice.id)
+                            onSelect(model.id, currentLevel, nextOptions)
+                        }
+                    }
                 }
             }
-            .background(SheetStyle.cardFill, in: RoundedRectangle(cornerRadius: SheetStyle.cardRadius))
-            .clipShape(RoundedRectangle(cornerRadius: SheetStyle.cardRadius))
-            .overlay(
-                RoundedRectangle(cornerRadius: SheetStyle.cardRadius)
-                    .strokeBorder(whiteAlpha(0.06), lineWidth: 1))
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            ModelPickerLayout.softTrayFill,
+            in: RoundedRectangle(cornerRadius: ModelPickerLayout.trayCornerRadius, style: .continuous)
+        )
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("model-options-block")
     }
 
-    private func modelRow(_ m: ModelInfo) -> some View {
-        let selected = m.id == modelId
+    private func softOptionPill(
+        label: String,
+        active: Bool,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let pillShape = RoundedRectangle(cornerRadius: ModelPickerLayout.optionPillCornerRadius, style: .continuous)
         return Button {
             UISelectionFeedbackGenerator().selectionChanged()
-            onSelect(m.id, Self.level(keeping: reasoning, on: m))
+            action()
         } label: {
-            HStack(spacing: 10) {
-                Text(m.label)
-                    .font(Theme.sans(15, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                Spacer(minLength: 8)
-                if let context = HarnessCatalog.contextLabel(m) {
-                    Text(context)
-                        .font(Theme.sans(12.5))
-                        .foregroundStyle(Theme.textMuted)
-                        .lineLimit(1)
-                }
-                // Only the picked row draws its checkmark; the column keeps
-                // its width. An image kept at opacity 0 still reached
-                // accessibility as "Selected" on every row that isn't, even
-                // hidden from it; the row's own `.isSelected` trait says it.
-                ZStack {
-                    if selected {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Theme.text)
-                            .accessibilityHidden(true)
-                    }
-                }
-                .frame(width: 16)
-            }
-            .padding(.horizontal, 16)
-            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
-            .background(selected ? whiteAlpha(0.06) : .clear)
-            .contentShape(Rectangle())
+            Text(label)
+                .font(Theme.sans(12.5, weight: active ? .medium : .regular))
+                .foregroundStyle(active ? Theme.text : Theme.textMuted)
+                .lineLimit(1)
+                .padding(.horizontal, 11)
+                .frame(minHeight: ModelPickerLayout.optionPillMinHeight)
+                .background(
+                    active ? ModelPickerLayout.optionPillActiveFill : ModelPickerLayout.optionPillIdleFill,
+                    in: pillShape
+                )
+                .contentShape(pillShape)
         }
-        .buttonStyle(SheetRowButtonStyle())
-        .accessibilityIdentifier("model-row-\(m.id)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
+        .accessibilityAddTraits(active ? .isSelected : [])
     }
 
     /// The level a newly picked model runs at: the current one if it takes
@@ -308,86 +840,129 @@ struct ModelPickerSheet: View {
         if let reasoning, model.reasoningLevels.contains(reasoning) { return reasoning }
         return HarnessCatalog.defaultReasoning(for: model)
     }
+}
 
-    // MARK: Thinking
+// MARK: - Provider rail icons
 
-    /// Pinned under the list: the current model's thinking levels as one
-    /// segmented track, and a line on what the chosen level does.
-    private func thinkingBar(_ model: ModelInfo) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline) {
-                SheetLabel("Thinking")
-                Spacer(minLength: 8)
-                if let currentLevel, let hint = HarnessCatalog.reasoningHint(currentLevel) {
-                    Text(hint)
-                        .font(Theme.sans(12))
-                        .foregroundStyle(Theme.textMuted)
-                        .lineLimit(1)
-                }
-            }
-            if model.reasoningLevels.isEmpty {
-                Text("\(model.label) doesn't take a thinking level.")
-                    .font(Theme.sans(13))
-                    .foregroundStyle(Theme.textMuted)
-                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                    .padding(.horizontal, 4)
-            } else {
-                HStack(spacing: 2) {
-                    ForEach(model.reasoningLevels, id: \.self) { level in
-                        thinkingSegment(level, model: model)
-                    }
-                }
-                .padding(3)
-                .background(whiteAlpha(0.06), in: Capsule())
-                .motionAnimation(Motion.collapse, value: currentLevel)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("thinking-levels")
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
-        .background(SheetStyle.panel)
-        .overlay(alignment: .top) {
-            Rectangle().fill(SheetStyle.rowSeparator).frame(height: 1)
+/// Desktop parity (`pickers/render.rs::model_rail` + `generic_provider_mark`):
+/// selection is ICON COLOR ONLY (uniform muted grey when idle, brand color or
+/// full `Theme.text` when viewed). Generic/custom providers render a globe with
+/// a single-letter corner badge.
+private struct ProviderRailMark: View {
+    let providerId: String
+    let viewed: Bool
+
+    private let iconSize: CGFloat = 18
+
+    private var idleColor: Color { Theme.textMuted.opacity(0.55) }
+
+    var body: some View {
+        if let harness = HarnessCatalog.providerBadgeHarness(providerId),
+            let mark = BrandMark.forHarness(harness)
+        {
+            let realColor = BrandMark.brandTint(for: harness) ?? Theme.text
+            BrandMarkShape(mark: mark)
+                .fill(
+                    viewed ? realColor : idleColor,
+                    style: FillStyle(eoFill: mark.evenOddFill)
+                )
+                .frame(width: iconSize, height: iconSize)
+        } else if providerId == "devin" {
+            BotFaceView(face: .botChip, size: iconSize, color: viewed ? Theme.text : idleColor)
+        } else {
+            genericGlobeMark(color: viewed ? Theme.text : idleColor)
         }
     }
 
-    private func thinkingSegment(_ level: String, model: ModelInfo) -> some View {
-        let selected = level == currentLevel
-        return Button {
-            guard !selected else { return }
-            UISelectionFeedbackGenerator().selectionChanged()
-            onSelect(model.id, level)
-        } label: {
-            Text(HarnessCatalog.reasoningLabel(level))
-                .font(Theme.sans(13, weight: .medium))
-                .foregroundStyle(selected ? Theme.bg : Theme.text.opacity(0.85))
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-                .frame(maxWidth: .infinity, minHeight: 36)
-                .background {
-                    if selected {
-                        Capsule()
-                            .fill(Theme.text)
-                            .matchedGeometryEffect(id: "level", in: thinkingSelection)
-                    }
-                }
-                .contentShape(Capsule())
+    private func genericGlobeMark(color: Color) -> some View {
+        ZStack {
+            Image(systemName: "globe")
+                .font(.system(size: iconSize - 1, weight: .regular))
+                .foregroundStyle(color)
+
+            Text(HarnessCatalog.providerInitial(for: providerId))
+                .font(Theme.sans(7, weight: .semibold))
+                .foregroundStyle(color)
+                .frame(width: 11, height: 11)
+                .background(
+                    Theme.surfaceRaised,
+                    in: RoundedRectangle(cornerRadius: 3, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 3, style: .continuous)
+                        .strokeBorder(whiteAlpha(viewed ? 0.20 : 0.10), lineWidth: 0.5)
+                )
+                .shadow(color: .black.opacity(0.22), radius: 1.2, x: 0, y: 0.5)
+                .offset(x: 6, y: 6)
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("thinking-\(level)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
+        .frame(width: iconSize + 6, height: iconSize + 6)
+    }
+}
+
+private struct ModelRowPressStyle: ButtonStyle {
+    let cornerRadius: CGFloat
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                configuration.isPressed ? whiteAlpha(0.05) : .clear,
+                in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+            )
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Compact left-aligned wrapping flow layout for model option pills.
+private struct WrappingOptionFlow: Layout {
+    var spacing: CGFloat = 6
+    var lineSpacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var lineHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0, currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            usedWidth = max(usedWidth, currentX + size.width)
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
+        return CGSize(width: proposal.width ?? usedWidth, height: currentY + lineHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var lineHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX, currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += lineHeight + lineSpacing
+                lineHeight = 0
+            }
+            subview.place(at: CGPoint(x: currentX, y: currentY), proposal: ProposedViewSize(size))
+            currentX += size.width + spacing
+            lineHeight = max(lineHeight, size.height)
+        }
     }
 }
 
 // MARK: - Shared picker row
 
-/// t3's ModelRow — the ONE row style every picker sheet uses (model, trait,
-/// ref, checkout): the selected row is a filled high-contrast pill with a
-/// trailing checkmark; unselected rows sit almost flat on the sheet. Optional
-/// leading line icon and a busy spinner for rows whose pick runs async (git
-/// checkouts).
+/// t3's ModelRow — the ONE row style every picker sheet uses (ref, checkout):
+/// the selected row is a filled high-contrast pill with a trailing checkmark;
+/// unselected rows sit almost flat on the sheet. Optional leading line icon
+/// and a busy spinner for rows whose pick runs async (git checkouts).
 struct PickRow: View {
     let title: String
     var subtitle: String?
