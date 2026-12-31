@@ -341,7 +341,7 @@ struct ThreadBanner: View {
             }
             .padding(.horizontal, 14)
             .frame(minHeight: 36)
-            .glassEffect(open != nil ? .regular.interactive() : .regular, in: Capsule())
+            .floatingGlassSurface(in: Capsule(), interactive: open != nil)
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)

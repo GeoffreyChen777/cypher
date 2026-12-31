@@ -400,7 +400,7 @@ struct JumpToBottomButton: View {
                         .foregroundStyle(Theme.text)
                         .frame(width: 36, height: 36)
                 }
-                .glassEffect(.regular.interactive(), in: Circle())
+                .floatingGlassSurface(in: Circle(), interactive: true)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }

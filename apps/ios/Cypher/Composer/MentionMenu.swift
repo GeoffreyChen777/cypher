@@ -124,10 +124,7 @@ struct MentionMenuView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .glassEffect(
-            .regular.tint(Theme.surface.opacity(0.72)),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
+        .floatingGlassSurface(in: RoundedRectangle(cornerRadius: 20, style: .continuous))
         .accessibilityIdentifier("mention-menu")
     }
 
