@@ -156,8 +156,9 @@ struct SideChatSheet: View {
                                     .font(Theme.sans(12))
                                     .foregroundStyle(Theme.textMuted)
                             }
+                            .modifier(StatusCapsule())
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 26)
+                            .padding(.leading, 16)
                         }
                         if let request = store.session.openInputRequest {
                             QuestionPanel(

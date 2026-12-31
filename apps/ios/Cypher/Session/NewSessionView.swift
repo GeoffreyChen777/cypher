@@ -205,6 +205,7 @@ struct NewSessionView: View {
                         }
                         .padding(.horizontal, 16)
                     }
+                    .scrollClipDisabled()
                     .padding(.bottom, 8)
                     .disabled(busy)
                 }
@@ -481,10 +482,10 @@ struct NewSessionView: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 40)
-            .background(whiteAlpha(0.08), in: Capsule())
-            .overlay(Capsule().strokeBorder(whiteAlpha(0.08), lineWidth: 1))
+            .floatingGlassSurface(in: Capsule(), interactive: true)
+            .contentShape(Capsule())
         }
-        .buttonStyle(ChipPressButtonStyle())
+        .buttonStyle(.plain)
     }
 
     // MARK: Checkout model (pickers.rs port)

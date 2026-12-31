@@ -113,10 +113,12 @@ struct ComposerShell<Chips: View>: View {
             || draft.contains("\n") || draft.count > 26
     }
 
-    /// One animatable shape for background/glass/hairline: capsule-radius
-    /// collapsed (46pt tall pill), 20pt card expanded (t3's 999↔20 morph).
+    /// One animatable shape for the floating glass shell and hit region:
+    /// true capsule end-caps collapsed (50pt tall pill), 20pt continuous
+    /// corners expanded (t3's 999↔20 morph), keeping clear margin around
+    /// `ContextArc` in both states.
     private var surfaceShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: expanded ? 20 : 24)
+        RoundedRectangle(cornerRadius: expanded ? 20 : 25, style: .continuous)
     }
 
     // Switching between VStack/HStack via AnyLayout (rather than an if/else
@@ -227,16 +229,7 @@ struct ComposerShell<Chips: View>: View {
         .padding(.leading, expanded ? 12 : 5)
         .padding(.trailing, 12)
         .padding(.vertical, expanded ? 12 : 5)
-        .background(whiteAlpha(0.04), in: surfaceShape)
-        // A tall expanded card sits over transcript rows; tint its glass so
-        // the text underneath can't read through the editor and control row
-        // (the collapsed pill stays plain glass).
-        .glassEffect(
-            expanded
-                ? .regular.tint(Theme.surface.opacity(0.72)).interactive()
-                : .regular.interactive(), in: surfaceShape
-        )
-        .overlay(surfaceShape.strokeBorder(whiteAlpha(0.05), lineWidth: 1))
+        .floatingGlassSurface(in: surfaceShape, interactive: true)
         // The whole glass surface focuses the editor, not just the TextField's
         // own text box: the collapsed pill is mostly padding, and a tap that
         // misses the text box falls through to the transcript underneath —

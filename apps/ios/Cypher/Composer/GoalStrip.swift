@@ -85,7 +85,7 @@ struct GoalStripView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 7)
-        .background(RoundedRectangle(cornerRadius: 12).stroke(Theme.textMuted.opacity(0.25)))
+        .floatingGlassSurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(.horizontal, 16)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("goal-strip")

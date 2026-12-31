@@ -289,7 +289,7 @@ struct TurnScrubber: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .frame(width: 230, alignment: .leading)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .floatingGlassSurface(in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }

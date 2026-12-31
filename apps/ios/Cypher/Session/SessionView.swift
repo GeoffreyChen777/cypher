@@ -2247,9 +2247,9 @@ struct SessionView: View {
 }
 
 /// A status item over the transcript (the run status, the subagents count):
-/// its own glass capsule, the collapsed composer pill's material — plain
-/// glass, a faint wash and hairline — so the row reads as one family with
-/// the composer under it. Inactive draws nothing.
+/// its own pure Liquid Glass capsule via `floatingGlassSurface` so the status
+/// row, shortcut chips, jump button, and composer share one glass family.
+/// Inactive draws nothing.
 struct StatusCapsule: ViewModifier {
     var active = true
     /// A button's capsule: the glass itself answers the press.
@@ -2260,9 +2260,7 @@ struct StatusCapsule: ViewModifier {
             content
                 .padding(.horizontal, 10)
                 .frame(height: 28)
-                .background(whiteAlpha(0.04), in: Capsule())
-                .glassEffect(interactive ? .regular.interactive() : .regular, in: Capsule())
-                .overlay(Capsule().strokeBorder(whiteAlpha(0.05), lineWidth: 1).allowsHitTesting(false))
+                .floatingGlassSurface(in: Capsule(), interactive: interactive)
         } else {
             content
                 .frame(height: 28)

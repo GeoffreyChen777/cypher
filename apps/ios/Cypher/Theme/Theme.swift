@@ -282,3 +282,17 @@ private func gammaEncode(_ x: Double) -> Double {
     let x = min(max(x, 0), 1)
     return x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055
 }
+
+// MARK: - Floating Liquid Glass chrome
+
+extension View {
+    /// Unified native Liquid Glass surface for floating session chrome
+    /// (composer shell, status capsules, slash/mention popups, goal strip,
+    /// jump button, banners, and scope chips). Uses pure `.regular` glass —
+    /// with no surface tint slab, background wash, or flat stroke border —
+    /// so every floating control matches `.buttonStyle(.glass)` and native
+    /// toolbar glass in both light and dark appearances.
+    func floatingGlassSurface<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
+        glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+    }
+}
