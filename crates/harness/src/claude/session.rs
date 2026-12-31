@@ -54,6 +54,12 @@ pub const AGY_NEEDS_SIGN_IN: &str = "Antigravity needs you to sign in. Open Sett
 /// gate) is missing or older than the Runtime's (§Q2).
 pub const AGY_RECONNECT: &str = "Reconnect Antigravity in Settings → Providers → Antigravity: Cypher's permission plugin for agy is missing or out of date, so no Antigravity session starts without it.";
 
+/// Internal error prefix emitted on `Done { status: Errored }` when the
+/// Antigravity driver reports `forkFallback` (per-turn `session/fork` at
+/// `forkAt` rejected or unsupported). The engine's run task intercepts this
+/// before publishing any error to the user and retries once as a handoff.
+pub const AGY_FORK_FALLBACK_PREFIX: &str = "cypher:agy-fork-fallback:";
+
 /// Minimum gap between forwarded ToolProgress events of one tool call (the
 /// Pi harness's `PROGRESS_THROTTLE`; the first always forwards).
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(500);
@@ -221,6 +227,22 @@ impl Run {
                 self.refuse(AGY_RECONNECT).await
             }
             Ok(DriverFrame::Auth { .. } | DriverFrame::AgyModels(_)) => Flow::Continue,
+            Ok(DriverFrame::ForkFallback { reason }) => {
+                tracing::info!(%reason, "Antigravity per-turn fork unavailable; requesting handoff fallback");
+                self.started = true;
+                self.in_turn = false;
+                self.done_sent = true;
+                let _ = emit(
+                    &self.event_tx,
+                    done(
+                        DoneStatus::Errored,
+                        Some(format!("{AGY_FORK_FALLBACK_PREFIX}{reason}")),
+                        None,
+                    ),
+                )
+                .await;
+                Flow::Break
+            }
             Ok(DriverFrame::BackgroundActivity { active }) => {
                 self.background_activity.store(active, Ordering::Release);
                 Flow::Continue

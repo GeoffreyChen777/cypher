@@ -27,6 +27,30 @@
    }
   },
   {
+   "name": "usage",
+   "description": "Show session token usage and account quota",
+   "group": "conversation",
+   "icon": "pulse",
+   "shownByDefault": true,
+   "kind": "runtime",
+   "runtimes": {
+    "pi": {
+     "class": 3,
+     "unavailable": "Usage runs in Antigravity chats only",
+     "menu": false
+    },
+    "claude": {
+     "class": 3,
+     "unavailable": "Usage runs in Antigravity chats only",
+     "menu": false
+    },
+    "agy": {
+     "class": 2,
+     "run": "agy:usage"
+    }
+   }
+  },
+  {
    "name": "export-html",
    "description": "Export the session to an HTML file",
    "hint": "output path",
@@ -1151,6 +1175,15 @@
      "shownByDefault": true
     },
     {
+     "name": "usage",
+     "description": "Show session token usage and account quota",
+     "kind": "runtime",
+     "group": "conversation",
+     "icon": "pulse",
+     "shownByDefault": true,
+     "run": "agy:usage"
+    },
+    {
      "badge": "explain",
      "choices": [
       {
@@ -2026,6 +2059,11 @@
        "detail": "Compact the conversation context · <custom instructions>"
       },
       {
+       "label": "/usage",
+       "enabled": true,
+       "detail": "Show session token usage and account quota"
+      },
+      {
        "label": "/explain",
        "enabled": true,
        "detail": "Explain this session's work in a page that keeps up with the chat"
@@ -2367,6 +2405,44 @@
      ]
     }
    ]
+  },
+  {
+   "name": "desktop, Antigravity chat, typed /usage is offered",
+   "platform": "desktop",
+   "listing": "table, Antigravity",
+   "query": "usage",
+   "shown": [
+    "compact",
+    "usage",
+    "goal",
+    "fast",
+    "scripts",
+    "orchestrate",
+    "subagent-status",
+    "explain",
+    "permissions",
+    "memory"
+   ],
+   "expect": [
+    {
+     "group": "Conversation",
+     "rows": [
+      {
+       "label": "/usage",
+       "enabled": true,
+       "detail": "Show session token usage and account quota"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "name": "iOS, Pi chat, typed /usage is hidden (Antigravity only)",
+   "platform": "ios",
+   "listing": "table, Pi",
+   "query": "usage",
+   "shown": null,
+   "expect": []
   }
  ]
 }

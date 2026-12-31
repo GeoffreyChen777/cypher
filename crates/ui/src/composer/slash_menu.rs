@@ -862,6 +862,7 @@ mod tests {
         };
         for name in [
             "compact",
+            "usage",
             "explain",
             "scripts",
             "orchestrate",
@@ -922,8 +923,8 @@ mod tests {
                 }
             }
         }
-        // agy: /fast, /export-html, /subagent-config; Claude: the last two.
-        assert_eq!(hidden, 5);
+        // agy: /fast, /export-html, /subagent-config; Claude: /export-html, /subagent-config, /usage; Pi: /usage.
+        assert_eq!(hidden, 7);
     }
 
     /// docs/design/commands.md §2.5: the desktop's `/` menu over the

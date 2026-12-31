@@ -809,7 +809,8 @@ impl SessionsEngine {
     ) -> Option<cypher_harness::NativeFork> {
         use crate::session::native::{PendingHandoff, RUNTIME_CLAUDE};
         // Antigravity: a pending fork resumes the parent with agy's
-        // `session/fork` (whole session, no cut point; design §3).
+        // `session/fork` (whole session or truncated at `resume_session_at`
+        // via agy 1.5.28+ `messageId`; design §3).
         if harness_id != HarnessId::ClaudeCode && harness_id != HarnessId::Antigravity {
             return None;
         }
@@ -864,11 +865,14 @@ impl SessionsEngine {
 
     /// The pending handoff to `harness_id`'s runtime, if any: the brief of
     /// the doc entries that runtime has not seen, and the chat's notice.
+    /// `exclude_entry_id` omits an in-flight user entry already written to the
+    /// doc by an earlier attempt (e.g. an Antigravity `forkFallback` retry).
     async fn take_handoff(
         &self,
         chat_id: &str,
         harness_id: HarnessId,
         cwd: &str,
+        exclude_entry_id: Option<&str>,
     ) -> Option<(String, String)> {
         use crate::session::native::{RUNTIME_CLAUDE, RUNTIME_PI};
         let store = self.inner.native.get()?.clone();
@@ -884,12 +888,17 @@ impl SessionsEngine {
             }
         });
         let from = from_key.as_str();
-        let entries = self
+        let mut entries = self
             .doc_handle(chat_id)
             .ok()
             .and_then(|handle| handle.doc().read_entries().ok())
             .map(cypher_doc::join_continuation_entries)
             .unwrap_or_default();
+        if let Some(exclude) = exclude_entry_id
+            && entries.last().is_some_and(|entry| entry.id == exclude)
+        {
+            entries.pop();
+        }
         let since = pending.since.min(entries.len());
         let summarizer = store.summarizer();
         let brief = crate::session::native::build_brief(
@@ -1734,8 +1743,9 @@ impl SessionsEngine {
         let native_fork = self.prepare_native_run(chat_id, harness_id, &mut request);
         let mut handoff_notice = None;
         if !is_command
-            && let Some((brief, notice)) =
-                self.take_handoff(chat_id, harness_id, &request.cwd).await
+            && let Some((brief, notice)) = self
+                .take_handoff(chat_id, harness_id, &request.cwd, message_id.as_deref())
+                .await
         {
             let base = agent_prompt
                 .as_deref()

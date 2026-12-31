@@ -964,3 +964,380 @@ async fn input_requested_commits_immediately_to_session_doc() {
         session_id: None,
     }));
 }
+
+/// agy 1.5.28+ per-turn native fork & rewind: when `AssistantMessageCompleted`
+/// carries agy's ACP `messageId` (e.g. `"step-3"`), forking or rewinding from
+/// an earlier turn uses native `session/fork` (`NativeFork { resume_session_at: Some("step-3") }`)
+/// instead of falling back to `<cypher-handoff>`. And if agy later rejects that
+/// `messageId` (`AGY_FORK_FALLBACK_PREFIX`), the engine transparently retries
+/// once with `<cypher-handoff>` (excluding the retried user prompt from the brief)
+/// without publishing any error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_1_5_28_per_turn_native_fork_rewind_and_fallback() {
+    use cypher_proto::{AgentEvent, DoneStatus};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    type ForkRuns = Arc<Mutex<Vec<(RunRequest, Option<cypher_harness::NativeFork>)>>>;
+    let dir = tempfile::tempdir().unwrap();
+    let runs: ForkRuns = Arc::default();
+    let turn_seq = Arc::new(AtomicUsize::new(0));
+    let fail_fork_once = Arc::new(AtomicBool::new(false));
+
+    let runs_c = runs.clone();
+    let turn_seq_c = turn_seq.clone();
+    let fail_fork_once_c = fail_fork_once.clone();
+    let agy = Arc::new(support::TestHarness::new(
+        HarnessId::Antigravity,
+        "Agy167",
+        move |request, controls| {
+            if request.prompt.contains("concise 3-5 word title") {
+                return support::reply(HarnessId::Antigravity, &request, "title", "Title");
+            }
+            runs_c
+                .lock()
+                .unwrap()
+                .push((request.clone(), controls.host.native_fork.clone()));
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            if controls
+                .host
+                .native_fork
+                .as_ref()
+                .and_then(|f| f.resume_session_at.as_deref())
+                .is_some()
+                && fail_fork_once_c.swap(false, Ordering::SeqCst)
+            {
+                let _ = tx.send(AgentEvent::Done {
+                    status: DoneStatus::Errored,
+                    result: None,
+                    error: Some(format!(
+                        "{}unknown messageId",
+                        cypher_harness::agy::AGY_FORK_FALLBACK_PREFIX
+                    )),
+                    session_id: None,
+                });
+                return Ok(support::channel_stream(rx));
+            }
+            let n = turn_seq_c.fetch_add(1, Ordering::SeqCst) + 1;
+            let session_id = if controls.host.native_fork.is_some() {
+                format!("sess-fork-{n}")
+            } else {
+                request
+                    .resume
+                    .clone()
+                    .unwrap_or_else(|| format!("sess-agy-{n}"))
+            };
+            let _ = tx.send(support::session_started(
+                HarnessId::Antigravity,
+                "gemini-4-hydrogen",
+                &request.cwd,
+                &session_id,
+                &format!("a-{n}"),
+            ));
+            let _ = tx.send(support::text(&format!("reply-{n}")));
+            let _ = tx.send(AgentEvent::AssistantMessageCompleted {
+                assistant_message_id: format!("a-{n}"),
+                model: None,
+                usage: None,
+                harness_message_id: Some(format!("step-{}", n * 2)),
+            });
+            let _ = tx.send(support::done(&session_id));
+            Ok(support::channel_stream(rx))
+        },
+    )) as Arc<dyn cypher_harness::Harness>;
+
+    let pi = Arc::new(support::TestHarness::new(
+        HarnessId::Pi,
+        "Pi",
+        |request, _| support::reply(HarnessId::Pi, &request, "sess-pi", "ok"),
+    )) as Arc<dyn cypher_harness::Harness>;
+    let core = support::assemble_with(&dir.path().join("data"), HarnessId::Pi, vec![pi, agy]);
+    let client = cypher_rpc::memory_client(core.rpc_service());
+
+    client
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({ "op": "createChat", "chatId": "c-v167", "deviceId": core.device_id }),
+        )
+        .await
+        .unwrap();
+    core.workspace.rename_chat("c-v167", "Titled").unwrap();
+    client
+        .call(
+            cypher_rpc::methods::MUTATE,
+            serde_json::json!({
+                "op": "setChatConfig",
+                "chatId": "c-v167",
+                "config": { "harness": "antigravity", "model": "gemini-4-hydrogen", "reasoning": "high", "sandbox": "workspace-write" },
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Two settled turns recording agy messageIds step-2 and step-4.
+    for (mid, text, want_done) in [("u-1", "turn one", 1), ("u-2", "turn two", 2)] {
+        core.doc_host
+            .queue_command(
+                "c-v167",
+                SessionCommandPayload::Run {
+                    request: agy_send(text),
+                    message_id: mid.into(),
+                    agent_prompt: None,
+                },
+            )
+            .unwrap();
+        support::wait_for_within(
+            || {
+                support::complete_assistant_count(&core, "c-v167") == want_done
+                    && support::status(&core, "c-v167")
+                        != Some(cypher_proto::SessionStatus::Working)
+            },
+            "turn settled",
+            Duration::from_secs(20),
+        )
+        .await;
+    }
+
+    let entries = support::entries(&core, "c-v167");
+    let first_answer_id = entries
+        .iter()
+        .find(|e| e.role == cypher_doc::MessageRole::Assistant)
+        .unwrap()
+        .id
+        .clone();
+    let second_user_id = entries
+        .iter()
+        .filter(|e| e.role == cypher_doc::MessageRole::User)
+        .nth(1)
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Fork at the FIRST assistant reply (earlier than leaf): must use native per-turn fork!
+    let fork_res = core
+        .session_forks
+        .fork(fork_request("c-v167-fork", "c-v167", &first_answer_id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        fork_res,
+        cypher_proto::SessionForkResponse::Created(_)
+    ));
+    core.doc_host
+        .queue_command(
+            "c-v167-fork",
+            SessionCommandPayload::Run {
+                request: agy_send("branch from turn 1"),
+                message_id: "f-1".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    support::wait_for_within(
+        || runs.lock().unwrap().len() >= 3,
+        "native fork run",
+        Duration::from_secs(20),
+    )
+    .await;
+    {
+        let recorded = runs.lock().unwrap();
+        let (req, fork) = &recorded[2];
+        assert_eq!(req.resume.as_deref(), Some("sess-agy-1"));
+        assert_eq!(
+            fork.as_ref().and_then(|f| f.resume_session_at.as_deref()),
+            Some("step-2")
+        );
+        assert!(
+            !req.prompt.contains("<cypher-handoff>"),
+            "native per-turn fork must not inject handoff brief: {}",
+            req.prompt
+        );
+    }
+
+    // 2. Fork again from first_answer_id, but simulate agy rejecting step-2 (-32602):
+    //    must transparently retry once with <cypher-handoff> brief (excluding retried prompt).
+    fail_fork_once.store(true, Ordering::SeqCst);
+    let fork_res2 = core
+        .session_forks
+        .fork(fork_request("c-v167-fallback", "c-v167", &first_answer_id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        fork_res2,
+        cypher_proto::SessionForkResponse::Created(_)
+    ));
+    core.doc_host
+        .queue_command(
+            "c-v167-fallback",
+            SessionCommandPayload::Run {
+                request: agy_send("retry me smoothly"),
+                message_id: "fb-1".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    support::wait_for_within(
+        || {
+            runs.lock().unwrap().len() >= 5
+                && support::complete_assistant_count(&core, "c-v167-fallback") == 2
+                && support::status(&core, "c-v167-fallback")
+                    != Some(cypher_proto::SessionStatus::Working)
+        },
+        "fallback retry settled",
+        Duration::from_secs(20),
+    )
+    .await;
+    {
+        let recorded = runs.lock().unwrap();
+        // Attempt 1 tried native fork with step-2.
+        assert_eq!(
+            recorded[3]
+                .1
+                .as_ref()
+                .and_then(|f| f.resume_session_at.as_deref()),
+            Some("step-2")
+        );
+        // Attempt 2 fell back to fresh handoff with turn one in the brief, NOT turn two,
+        // and NOT duplicating "retry me smoothly" inside the handoff brief!
+        let (fallback_req, fallback_fork) = &recorded[4];
+        assert_eq!(fallback_req.resume, None);
+        assert_eq!(fallback_fork, &None);
+        assert!(fallback_req.prompt.contains("<cypher-handoff>"));
+        assert!(fallback_req.prompt.contains("turn one"));
+        assert!(!fallback_req.prompt.contains("turn two"));
+        assert_eq!(
+            fallback_req.prompt.matches("retry me smoothly").count(),
+            1,
+            "retried user prompt must appear once, not duplicated inside brief: {}",
+            fallback_req.prompt
+        );
+    }
+
+    // 3. Rewind c-v167 in place to before second_user_id: must use native per-turn fork!
+    let rw_res = core
+        .session_forks
+        .rewind(cypher_proto::SessionRewindRequest {
+            chat_id: "c-v167".into(),
+            anchor_message_id: second_user_id,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rw_res,
+        cypher_proto::SessionRewindResponse::Rewound(_)
+    ));
+    core.doc_host
+        .queue_command(
+            "c-v167",
+            SessionCommandPayload::Run {
+                request: agy_send("rewound natively"),
+                message_id: "rw-1".into(),
+                agent_prompt: None,
+            },
+        )
+        .unwrap();
+    support::wait_for_within(
+        || runs.lock().unwrap().len() >= 6,
+        "native rewind run",
+        Duration::from_secs(20),
+    )
+    .await;
+    {
+        let recorded = runs.lock().unwrap();
+        let (req, fork) = &recorded[5];
+        assert_eq!(req.resume.as_deref(), Some("sess-agy-1"));
+        assert_eq!(
+            fork.as_ref().and_then(|f| f.resume_session_at.as_deref()),
+            Some("step-2")
+        );
+        assert!(!req.prompt.contains("<cypher-handoff>"));
+    }
+}
+
+/// Sidecar sanitization on Antigravity fork/rewind: forks drop background
+/// subagent outbox (`agent-squad-task-state`), and truncated forks/rewinds
+/// drop post-cut sidecar entries while keeping pre-cut mode switches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_sidecar_is_sanitized_on_fork_and_truncated_rewind() {
+    let rig = rig();
+    two_turns(&rig, "c-sidecar").await;
+    rig.core
+        .registry
+        .register_agy(Arc::new(cypher_harness::agy::AgyHarness::new(
+            rig._dir.path().join("data"),
+        )));
+    let entries = support::entries(&rig.core, "c-sidecar");
+    let first_answer = entries
+        .iter()
+        .find(|e| e.role == cypher_doc::MessageRole::Assistant)
+        .unwrap()
+        .id
+        .clone();
+    let second_user = entries
+        .iter()
+        .filter(|e| e.role == cypher_doc::MessageRole::User)
+        .nth(1)
+        .unwrap();
+    let before_cut = chrono::DateTime::from_timestamp_millis(second_user.created_at - 10_000)
+        .unwrap()
+        .to_rfc3339();
+    let after_cut = chrono::DateTime::from_timestamp_millis(second_user.created_at + 10_000)
+        .unwrap()
+        .to_rfc3339();
+
+    let src_sidecar = rig.core.sessions.agy_sidecar_file("c-sidecar").unwrap();
+    std::fs::create_dir_all(src_sidecar.parent().unwrap()).unwrap();
+    std::fs::write(
+        &src_sidecar,
+        format!(
+            concat!(
+                r#"{{"type":"orchestrator-mode","data":{{"enabled":true}},"time":"{before}"}}"#,
+                "\n",
+                r#"{{"type":"agent-squad-task-state","data":{{"runId":"r-1"}},"time":"{before}"}}"#,
+                "\n",
+                r#"{{"type":"codemode-store","data":{{"set":{{"after":1}}}},"time":"{after}"}}"#,
+                "\n",
+            ),
+            before = before_cut,
+            after = after_cut,
+        ),
+    )
+    .unwrap();
+
+    // Truncated fork at first_answer: strips task outbox AND post-cut codemode-store,
+    // keeps pre-cut orchestrator-mode.
+    let res = rig
+        .core
+        .session_forks
+        .fork(fork_request("c-sidecar-fork", "c-sidecar", &first_answer))
+        .await
+        .unwrap();
+    assert!(matches!(res, cypher_proto::SessionForkResponse::Created(_)));
+    let fork_sidecar = rig
+        .core
+        .sessions
+        .agy_sidecar_file("c-sidecar-fork")
+        .unwrap();
+    let fork_text = std::fs::read_to_string(&fork_sidecar).unwrap();
+    assert!(fork_text.contains("orchestrator-mode"), "{fork_text}");
+    assert!(!fork_text.contains("agent-squad-task-state"), "{fork_text}");
+    assert!(!fork_text.contains("codemode-store"), "{fork_text}");
+
+    // Truncated rewind on c-sidecar in place: drops post-cut codemode-store,
+    // keeps pre-cut orchestrator-mode.
+    let rw = rig
+        .core
+        .session_forks
+        .rewind(cypher_proto::SessionRewindRequest {
+            chat_id: "c-sidecar".into(),
+            anchor_message_id: second_user.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        rw,
+        cypher_proto::SessionRewindResponse::Rewound(_)
+    ));
+    let rw_text = std::fs::read_to_string(&src_sidecar).unwrap();
+    assert!(rw_text.contains("orchestrator-mode"), "{rw_text}");
+    assert!(!rw_text.contains("codemode-store"), "{rw_text}");
+}

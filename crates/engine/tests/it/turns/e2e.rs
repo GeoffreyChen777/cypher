@@ -1953,6 +1953,7 @@ async fn each_segment_records_the_models_that_answered_it() {
                 requested: requested.map(str::to_owned),
             }),
             usage: None,
+            harness_message_id: None,
         };
     let script = vec![
         AgentEvent::SessionStarted {

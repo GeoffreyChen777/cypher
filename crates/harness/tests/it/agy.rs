@@ -217,15 +217,25 @@ async fn the_start_frame_carries_the_agy_keys() {
     let start = rig.frames_of("start").remove(0);
     let config = &start["config"];
     assert_eq!(config["model"], "gemini-4-hydrogen");
-    // Cypher's Minimal is agy's `low` (§Q5).
-    assert_eq!(config["reasoning"], "low");
+    // Cypher's Minimal forwards `"minimal"` (mapped by the 1.6.7+ driver to
+    // `"none"` when offered, else `"low"`, and `"low"` on older drivers).
+    assert_eq!(config["reasoning"], "minimal");
     assert_eq!(config["sandbox"], "workspace-write");
     assert_eq!(config["peerRun"], false);
     assert_eq!(config["forkFrom"], Value::Null);
-    assert_eq!(config["nativeCommands"], serde_json::json!(["compact"]));
+    assert_eq!(
+        config["nativeCommands"],
+        serde_json::json!(["compact", "usage"])
+    );
     assert!(config["agyPath"].as_str().unwrap().ends_with("/agy"));
     // Claude-only keys are not sent.
-    for key in ["fastMode", "configDir", "resumeSessionAt", "forkSession"] {
+    for key in [
+        "fastMode",
+        "configDir",
+        "resumeSessionAt",
+        "forkSession",
+        "forkAt",
+    ] {
         assert!(config.get(key).is_none(), "{key}");
     }
     let send = rig.frames_of("send").remove(0);
@@ -244,31 +254,78 @@ fn a_fork_sends_fork_from_instead_of_resume() {
     let frame = rig.harness.start_frame(&req, &fork).unwrap();
     assert_eq!(frame["config"]["forkFrom"], "parent-session");
     assert_eq!(frame["config"]["resume"], Value::Null);
+    assert!(frame["config"].get("forkAt").is_none());
+
+    // Per-turn fork (agy 1.5.28+): forwards `resume_session_at` as `forkAt`.
+    let cut_fork = RunHostContext {
+        native_fork: Some(cypher_harness::NativeFork {
+            resume_session_at: Some("step-5".into()),
+        }),
+        ..host("chat-fork-cut")
+    };
+    let cut_frame = rig.harness.start_frame(&req, &cut_fork).unwrap();
+    assert_eq!(cut_frame["config"]["forkFrom"], "parent-session");
+    assert_eq!(cut_frame["config"]["forkAt"], "step-5");
+    assert_eq!(cut_frame["config"]["resume"], Value::Null);
+
     let frame = rig.harness.start_frame(&req, &host("chat-resume")).unwrap();
     assert_eq!(frame["config"]["resume"], "parent-session");
     assert_eq!(frame["config"]["forkFrom"], Value::Null);
+    assert!(frame["config"].get("forkAt").is_none());
 }
 
 #[test]
 fn effort_maps_onto_agys_thought_levels() {
     use ReasoningLevel::*;
     let cases = [
-        (Minimal, "low"),
+        (Minimal, "minimal"),
         (Low, "low"),
         (Medium, "medium"),
         (High, "high"),
         (XHigh, "xhigh"),
-        (Max, "xhigh"),
-        (Ultra, "xhigh"),
-        (Ultracode, "xhigh"),
-        (Ultrathink, "xhigh"),
+        (Max, "max"),
+        (Ultra, "max"),
+        (Ultracode, "max"),
+        (Ultrathink, "max"),
     ];
     for (level, want) in cases {
         assert_eq!(agy::agy_level(level), want, "{level:?}");
     }
+    assert_eq!(agy::wire::cypher_level("none"), Some(Minimal));
+    assert_eq!(agy::wire::cypher_level("minimal"), Some(Minimal));
+    assert_eq!(agy::wire::cypher_level("low"), Some(Low));
+    assert_eq!(agy::wire::cypher_level("medium"), Some(Medium));
+    assert_eq!(agy::wire::cypher_level("high"), Some(High));
+    assert_eq!(agy::wire::cypher_level("xhigh"), Some(XHigh));
+    assert_eq!(agy::wire::cypher_level("max"), Some(Max));
+    assert_eq!(agy::wire::cypher_level("unknown"), None);
+    let models = agy::models_from_frame(&serde_json::json!({
+        "models": [{
+            "id": "gemini-4-neon",
+            "name": "Gemini 4 Neon",
+            "levels": ["none", "low", "medium", "high", "xhigh", "max"]
+        }]
+    }));
+    assert_eq!(
+        models[0].reasoning_levels,
+        vec![Minimal, Low, Medium, High, XHigh, Max]
+    );
     assert_eq!(agy::agy_model(Some("antigravity/x")).as_deref(), Some("x"));
     assert_eq!(agy::agy_model(Some("x")).as_deref(), Some("x"));
     assert_eq!(agy::agy_model(Some("  ")), None);
+}
+
+#[test]
+fn fork_fallback_frame_decodes_cleanly() {
+    let frame = cypher_harness::claude::wire::decode_line(
+        r#"{"type":"forkFallback","reason":"unknown messageId step-99"}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        frame,
+        cypher_harness::claude::wire::DriverFrame::ForkFallback { reason }
+            if reason == "unknown messageId step-99"
+    ));
 }
 
 #[tokio::test]
@@ -460,6 +517,7 @@ fn the_harness_names_itself_and_its_commands() {
         commands.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         vec![
             "compact",
+            "usage",
             "explain",
             "scripts",
             "orchestrate",
@@ -620,8 +678,9 @@ fn a_childs_start_frame_carries_its_profile_tools() {
             "request_permission"
         ])
     );
-    // The actor profile's `max` is agy's `xhigh` (agy offers low..xhigh).
-    assert_eq!(frame["config"]["reasoning"], "xhigh");
+    // The actor profile's `max` forwards `"max"` (agy 1.6.7+ driver maps to
+    // `"max"` when offered, else `"xhigh"`; older drivers map `"max"` to `"xhigh"`).
+    assert_eq!(frame["config"]["reasoning"], "max");
     // A read-only profile: the driver's policy holds bash to a read-only sandbox.
     let cmd = rig
         .harness

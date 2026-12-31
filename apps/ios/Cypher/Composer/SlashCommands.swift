@@ -238,7 +238,7 @@ enum SlashMenu {
     /// turned on in Settings → Commands; the phone has no such page, so a
     /// typed name finds the host's other commands too (`sections`).
     static let shownByDefault = [
-        "permissions", "compact", "goal", "fast", "scripts", "orchestrate", "subagent-status",
+        "permissions", "compact", "usage", "goal", "fast", "scripts", "orchestrate", "subagent-status",
         "explain",
     ]
 
@@ -353,7 +353,7 @@ enum SlashMenu {
     static func placement(_ name: String) -> (group: SlashCommandGroup, advanced: Bool) {
         let name = name.lowercased()
         switch name {
-        case "compact", "export-html", "explain": return (.conversation, false)
+        case "compact", "usage", "export-html", "explain": return (.conversation, false)
         case "permissions", "goal", "fast", "scripts", "orchestrate": return (.agentModes, false)
         case "subagent-config": return (.subagents, true)
         case "subagents": return (.subagents, false)
@@ -401,6 +401,7 @@ enum SlashMenu {
         switch name {
         case "permissions": return .shieldCheck
         case "compact": return .foldVertical
+        case "usage": return .pulse
         case "export-html": return .archiveUp
         case "explain": return .document
         case "goal": return .flag

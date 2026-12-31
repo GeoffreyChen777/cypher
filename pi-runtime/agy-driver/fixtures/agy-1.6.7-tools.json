@@ -1,0 +1,93 @@
+{
+  "agy": "1.6.7",
+  "recorded": "2026-12-31",
+  "source": "binary inspection of /opt/homebrew/Caskroom/antigravity-cli/1.6.7,6098544143237120/antigravity + live `agy acp` initialize probe",
+  "rerecord": "For a new agy version: copy this file to agy-<version>-tools.json and re-verify against the new binary (cortex/core/tools/tools.init, config.buildDefaultAgent, oneharness tool schemas) and/or scripts/agy-probe/tool-split/ (probe.mjs; see docs/development/agy-tool-split-probe.md §Method). Add the version to driver.ts TESTED_AGY; agy-tools.test.mjs then names every tool without a row in policy-host.ts AGY_POLICY_TOOLS.",
+  "how": [
+    "defaultAgent: verified against agy 1.6.7 binary (oneharness internal/tools and cortex/core/components/config.buildDefaultAgent). Notable changes since 1.5.25: read_file added AudioOptions, DocumentOptions, ImageOptions, SpreadsheetOptions, VideoOptions and removed <line>: prefixes by default (1.6.1); run_command added BypassSandbox; client MCP servers default to lazy loading via call_mcp_tool unless opted in with _meta['antigravity/alwaysLoad']: true (1.5.26).",
+    "registry: extracted registered component constructors and deprecatedEmptyTool entries from cortex/core/tools/tools.init and oneharness/internal/tools in the 1.6.7 arm64 binary.",
+    "initialize: live `agy acp` initialize returned agentInfo.version = 1.6.7, promptCapabilities = { image: true, audio: true, embeddedContext: true }, mcpCapabilities = { http: true }, sessionCapabilities = { resume, close, load, list, additionalDirectories, fork }."
+  ],
+  "defaultAgent": {
+    "read_file": ["AudioOptions", "ByteOffset", "DocumentOptions", "EndLine", "ImageOptions", "Path", "SpreadsheetOptions", "StartLine", "VideoOptions"],
+    "write_file": ["Append", "ArtifactMetadata", "Content", "Overwrite", "Path"],
+    "edit_file": ["ArtifactMetadata", "Edits", "Path", "Replacement", "Target"],
+    "run_command": ["BypassSandbox", "CommandLine", "IsDaemon", "NotificationTimeoutSeconds", "WaitMsBeforeAsync", "toolSummary"],
+    "manage_task": ["Action", "Input", "TaskId"],
+    "ask_question": ["questions"],
+    "update_steps": ["steps"],
+    "search_web": ["domain", "query"],
+    "define_subagent": ["Description", "EnableMCPTools", "EnableSubagentTools", "EnableWriteTools", "Name", "SystemPrompt"],
+    "invoke_subagent": ["Model", "Prompt", "Role", "TypeName", "Workspace"],
+    "manage_subagents": ["Action", "ConversationIds"],
+    "send_message": ["Message", "Recipient"],
+    "schedule": ["CronExpression", "DurationSeconds", "ExactTiming", "IsDaemon", "MaxIterations", "Prompt", "TimerCondition"],
+    "run_workflow": ["Args", "Cwd", "Description", "Script", "ScriptPath", "WaitMsBeforeAsync"],
+    "swarm": ["action", "all", "brief", "fork", "model", "n", "name", "tasks", "title", "workspace"]
+  },
+  "addedWhenClientHasMcpServers": {
+    "call_mcp_tool": ["Arguments", "ServerName", "ToolName"],
+    "list_resources": ["ServerName"],
+    "read_resource": ["ServerName", "Uri"],
+    "mcp_<server>_<tool>": ["<eager tool's own inputSchema properties when _meta['antigravity/alwaysLoad'] is true>", "toolSummary"]
+  },
+  "registry": {
+    "accepted": [
+      "read_file",
+      "write_file",
+      "edit_file",
+      "search_web",
+      "ask_question",
+      "update_steps",
+      "update_focus",
+      "generate_image",
+      "generate_music",
+      "generate_speech",
+      "finish",
+      "run_command",
+      "manage_task",
+      "invoke_subagent",
+      "define_subagent",
+      "manage_subagents",
+      "send_message",
+      "schedule",
+      "ask_custom_permission",
+      "search_marketplace",
+      "run_workflow",
+      "list_plugin_accounts",
+      "command_status",
+      "send_command_input",
+      "post_message",
+      "read_board",
+      "swarm_wait",
+      "enter_plan_mode",
+      "exit_plan_mode",
+      "memory_read",
+      "memory_write",
+      "memory_delete",
+      "memory_search",
+      "list_bots",
+      "read_bot_status",
+      "send_bot_message",
+      "answer_bot_decision",
+      "webview_browser",
+      "desktop",
+      "computer_sandbox_read",
+      "ask_fg_permission"
+    ],
+    "aliases": {
+      "view_file": "read_file (listing both fails: `tool name conflict: multiple tools resolved with name \"read_file\"`)"
+    },
+    "deprecatedNoEffect": [
+      "ask_permission",
+      "find_by_name",
+      "grep_search",
+      "list_dir",
+      "multi_replace_file_content",
+      "notebook_edit",
+      "read_url_content",
+      "wait"
+    ],
+    "note": "In 1.6.7, tools.init registers additional flag-gated built-ins (native swarm board tools, plan mode toggles, audio generation, native memory, native bot tools, webview_browser, and computer-use plugin tools) as well as additional deprecated no-op entries. Every tool exposed or accepted is classified in policy-host.ts AGY_POLICY_TOOLS."
+  }
+}

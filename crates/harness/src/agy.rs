@@ -22,7 +22,7 @@ pub mod detect;
 pub mod probe;
 pub mod wire;
 
-pub use crate::claude::session::{AGY_NEEDS_SIGN_IN, AGY_RECONNECT};
+pub use crate::claude::session::{AGY_FORK_FALLBACK_PREFIX, AGY_NEEDS_SIGN_IN, AGY_RECONNECT};
 pub use wire::{
     AGY_DEFAULT_MODELS, AGY_FREE_TIER_IDS, AGY_LEVELS, AgyTier, AgyTierClass, agy_level, agy_model,
     agy_tier, agy_typed_call, models_from_frame,
@@ -64,17 +64,19 @@ pub const PEER_REFUSED: &str =
     "This workspace's agent runs on Antigravity, which answers only its owner.";
 
 /// The commands an Antigravity chat's host lists (`ListCommands` for
-/// `antigravity`, docs/design/antigravity.md §Q6): agy's own `/compact`
-/// (passed through as a prompt), plus `/explain`, `/scripts`, `/orchestrate`,
+/// `antigravity`, docs/design/antigravity.md §Q6): agy's own `/compact` and
+/// `/usage` (passed through as prompts; agy 1.5.31+ handles `/usage` locally
+/// without a model call), plus `/explain`, `/scripts`, `/orchestrate`,
 /// `/subagents`, `/subagent-retry`, `/subagent-status` answered directly by
 /// the driver through the shared modules (mirroring `claude::NATIVE_COMMANDS`).
 /// Every other agy command is refused by the driver (`nativeCommands`).
-pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 7] = [
+pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 8] = [
     (
         "compact",
         "Compact the conversation context (Antigravity built-in)",
         Some("custom instructions"),
     ),
+    ("usage", "Show session token usage and account quota", None),
     (
         "explain",
         "Explain this session's work in a page that keeps up with the chat",
@@ -105,7 +107,7 @@ pub const NATIVE_COMMANDS: [(&str, &str, Option<&str>); 7] = [
 
 /// The agy commands the driver passes through (start config
 /// `nativeCommands`).
-pub const AGY_COMMANDS: [&str; 1] = ["compact"];
+pub const AGY_COMMANDS: [&str; 2] = ["compact", "usage"];
 
 /// Whether a run answers someone other than the owner: a peer's question
 /// into one of the owner's workspaces (§Q8). The owner's own workspace
@@ -426,9 +428,15 @@ impl AgyHarness {
             .ok_or_else(|| HarnessError::NotInstalled(AGY_NOT_INSTALLED.into()))?;
         let support = crate::pi::support_dir(self.support_dir.as_deref())?;
         let resume = request.resume.clone().filter(|id| !id.is_empty());
-        // A fork (§9, design §3): agy's `session/fork` of the parent, which
-        // keeps its whole history (agy has no cut point).
+        // A fork (§9, design §3): agy's `session/fork` of the parent, whole
+        // session or truncated at `fork_at` (agy 1.5.28+ `messageId`).
         let fork_from = host.native_fork.as_ref().and(resume.clone());
+        let fork_at = fork_from.as_ref().and_then(|_| {
+            host.native_fork
+                .as_ref()
+                .and_then(|fork| fork.resume_session_at.clone())
+                .filter(|id| !id.is_empty())
+        });
         let locked = crate::pi::locked_tools(&host.profile);
         Ok(wire::StartConfig {
             cwd: request.cwd.clone(),
@@ -437,6 +445,7 @@ impl AgyHarness {
             sandbox: request.sandbox,
             resume: if fork_from.is_some() { None } else { resume },
             fork_from,
+            fork_at,
             // The run's tool list in Pi's names (a bot thread's, a pass's or a
             // child's profile): the driver holds agy to it (policy-host.ts
             // `AGY_POLICY_TOOLS` `pi` names), as Pi's `--tools` does.

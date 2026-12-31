@@ -56,6 +56,12 @@ pub enum DriverFrame {
     },
     /// The Antigravity driver's answer to `listModels` (§Q5), as sent.
     AgyModels(Value),
+    /// The Antigravity driver: per-turn `session/fork` with `forkAt` was
+    /// rejected (e.g. `-32602` unknown `messageId` or agy `< 1.5.28`), so the
+    /// engine should seamlessly fall back to a fresh handoff brief instead.
+    ForkFallback {
+        reason: String,
+    },
     /// Driver-reported transition of in-memory / pending background activity
     /// (for example, pending background subagent outbox or delivery turns),
     /// wired into `RunControls::background_activity` so Layer 1's warm-pool
@@ -173,6 +179,13 @@ pub fn decode_frame(value: Value) -> Result<DriverFrame, BadFrame> {
             want: value.get("want").and_then(Value::as_str).map(str::to_owned),
         },
         "agyModels" => DriverFrame::AgyModels(value),
+        "forkFallback" => DriverFrame::ForkFallback {
+            reason: value
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("session/fork with fork point failed")
+                .to_owned(),
+        },
         "backgroundActivity" => {
             let active = value
                 .get("active")

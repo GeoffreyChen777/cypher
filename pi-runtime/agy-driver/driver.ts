@@ -19,11 +19,12 @@
 import { spawn } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer } from "node:net";
 import type { Server, Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { extname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import type { Permissions } from "../policy/core.ts";
 import type { HostEntry } from "../policy/host.ts";
@@ -45,13 +46,13 @@ import type { McpHttpServerLike, McpHttpServerOptions, McpHttpTool } from "./mcp
 import { AgyMapper } from "./mapper.ts";
 import type { Line } from "./mapper.ts";
 import { AGY_POINTERS, AgyPolicy, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
-import { AGY_COMMANDS, commandsNote, refusedCommandText } from "./commands.ts";
+import { AGY_COMMANDS, AGY_OFFERED_COMMANDS, commandsNote, refusedCommandText } from "./commands.ts";
 import { AGY_CAP_NOTES, AGY_CYPHER_PREFIX, CYPHER_SERVER, agyDenyReason, agyInput, agyResolvedCall, agyToolDescription } from "./tool-kinds.ts";
 
 export const WIRE = { major: 1, minor: 1 };
 export const DRIVER_VERSION = "0.1.0";
 /** The agy versions this driver was tested with (R2): others start with a warning Notice. */
-export const TESTED_AGY = ["1.5.25"];
+export const TESTED_AGY = ["1.5.25", "1.6.7"];
 export const PLUGIN_NAME = "cypher-antigravity";
 /**
  * The oldest installed plugin whose gate this driver trusts (the bundle's agy-plugin/plugin.json): 1.0.2, the
@@ -70,11 +71,52 @@ export const KILL_WAIT_MS = 2000;
  */
 export { AGY_COMMANDS, refusedCommandText } from "./commands.ts";
 
-/** Cypher ReasoningLevel → agy's thought_level (§Q5). */
-export function thoughtLevel(reasoning: string | null | undefined): string | undefined {
+/**
+ * Cypher ReasoningLevel → agy's `thought_level` (§Q5, updated for 1.5.31+ / 1.6.7).
+ * When `offered` (the active model family's `thought_level` options from `configOptions`) is
+ * supplied, picks strictly from `offered` so we never send an unoffered level and trigger
+ * `thoughtLevelNotOfferedError`:
+ * - `minimal` / `none` prefers `"none"` when offered, falling back to `"low"` / nearest offered;
+ * - `max` / `ultra` / `ultracode` / `ultrathink` prefers `"max"` when offered, else `"xhigh"` / nearest offered;
+ * - without `offered`, uses the 1.5.25-compatible defaults (`minimal -> low`, `max -> xhigh`).
+ * Returns `undefined` when `reasoning` is unset so agy's server-default effort stands (1.5.31+).
+ */
+export function thoughtLevel(reasoning: string | null | undefined, offered?: readonly string[]): string | undefined {
   if (!reasoning) return undefined;
-  const table: Record<string, string> = { minimal: "low", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh", ultra: "xhigh" };
-  return table[reasoning.toLowerCase()] ?? "xhigh";
+  const key = reasoning.toLowerCase();
+  const allowed = Array.isArray(offered) && offered.length > 0 ? offered : undefined;
+  if (!allowed) {
+    const table: Record<string, string> = {
+      none: "low",
+      minimal: "low",
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+      max: "xhigh",
+      ultra: "xhigh",
+      ultracode: "xhigh",
+      ultrathink: "xhigh",
+    };
+    return table[key] ?? "xhigh";
+  }
+  const preferences: Record<string, readonly string[]> = {
+    none: ["none", "low", "medium", "high", "xhigh", "max"],
+    minimal: ["none", "low", "medium", "high", "xhigh", "max"],
+    low: ["low", "none", "medium", "high", "xhigh", "max"],
+    medium: ["medium", "low", "high", "none", "xhigh", "max"],
+    high: ["high", "medium", "xhigh", "max", "low", "none"],
+    xhigh: ["xhigh", "high", "max", "medium", "low", "none"],
+    max: ["max", "xhigh", "high", "medium", "low", "none"],
+    ultra: ["max", "xhigh", "high", "medium", "low", "none"],
+    ultracode: ["max", "xhigh", "high", "medium", "low", "none"],
+    ultrathink: ["max", "xhigh", "high", "medium", "low", "none"],
+  };
+  const order = preferences[key] ?? preferences.xhigh!;
+  for (const candidate of order) {
+    if (allowed.includes(candidate)) return candidate;
+  }
+  return allowed[0];
 }
 
 export type StartConfig = {
@@ -84,6 +126,8 @@ export type StartConfig = {
   sandbox?: string | null;
   resume?: string | null;
   forkFrom?: string | null;
+  /** Per-turn fork point (`messageId`, e.g. `"step-5"`, agy 1.5.28+ `_meta.jetbrains.air.fork`). */
+  forkAt?: string | null;
   persistSession?: boolean | null;
   appendSystemPrompt?: string | null;
   mcpServers?: Record<string, any> | null;
@@ -163,6 +207,33 @@ export interface DriverDeps {
 
 /** agy's artifact folders, one per conversation (generate_image and agy's plans land there; probe 2026-12-11). */
 export const AGY_ARTIFACT_ROOT = join(homedir(), ".gemini", "antigravity-cli", "brain");
+
+/**
+ * High-frequency core Cypher tools kept eager on `agy 1.5.26+` via `_meta["antigravity/alwaysLoad"]: true`.
+ * Lower-frequency Workspace / Bot tools (30+ descriptors) and history tools omit `alwaysLoad` so `agy`
+ * lazy-loads them via `call_mcp_tool`, keeping prompt token usage well under the 20k customization budget.
+ * Active Computer Use tools (`desktop_*`) are also eager when enabled for the chat.
+ */
+export const AGY_EAGER_CYPHER_TOOLS: ReadonlySet<string> = new Set([
+  "bash",
+  "request_permission",
+  CODEMODE_TOOL,
+  "subagent",
+  "send_message",
+  "reply_message",
+  "read_inbox",
+  "memory",
+  "goal_complete",
+  "goal_blocked",
+  "goal_wait",
+]);
+
+/** Whether a Cypher MCP tool should advertise `_meta: { "antigravity/alwaysLoad": true }` on `agy 1.5.26+`. */
+export function isEagerCypherTool(name: string): boolean {
+  return AGY_EAGER_CYPHER_TOOLS.has(name) || name.startsWith("desktop_");
+}
+
+export const AGY_ALWAYS_LOAD_META: Readonly<Record<string, boolean>> = { "antigravity/alwaysLoad": true };
 
 /**
  * The prompt line that names Cypher's tools for agy's turned-off ones (policy-host.ts
@@ -260,7 +331,48 @@ export function acpServers(servers: Record<string, any>): any[] {
   });
 }
 
-const IMAGE_TYPES: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
+/** agy 1.6.7 `inlineMedia` / `promptToUserMessage` decoded byte caps (exceeding either returns -32602). */
+export const MAX_INLINE_MEDIA_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_INLINE_MEDIA_TOTAL_BYTES = 30 * 1024 * 1024;
+
+const IMAGE_TYPES: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".tif": "image/tiff",
+  ".tiff": "image/tiff",
+};
+/** HEIC/HEIF image support added in agy 1.6.5. */
+const HEIF_IMAGE_TYPES: Record<string, string> = {
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+/** Native `AudioContentBlock` formats supported in agy 1.5.27+ (`promptCapabilities.audio`). */
+const AUDIO_TYPES: Record<string, string> = {
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".opus": "audio/opus",
+  ".flac": "audio/flac",
+};
+/** Native `EmbeddedResourceContentBlock` (`type: "resource"`, blob) media supported in agy 1.5.27+. */
+const RESOURCE_MEDIA_TYPES: Record<string, string> = {
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".m4v": "video/x-m4v",
+  ".3gp": "video/3gpp",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".mpeg": "video/mpeg",
+  ".mpg": "video/mpeg",
+};
 
 /**
  * The chat's model as Pi's tool factories read it from their context (`ctx.model`): Pi's `read`
@@ -312,6 +424,8 @@ export class Driver {
   private runningCalls = new Map<string, AbortController>();
   /** agy's model ids → the names its model list gives them (session/new's configOptions), for the card. */
   private modelNames = new Map<string, string>();
+  /** The `thought_level` values currently offered for the active model family (from `configOptions`). */
+  private offeredThoughtLevels: string[] = [];
   /** The session's model when the start config names none (agy's current one). */
   private sessionModel: string | undefined;
   /** The owner stopped a turn: the next prompt tells agy not to go back to it (STOPPED_NOTE). */
@@ -470,11 +584,17 @@ export class Driver {
   private completeMessage(line: Line): void {
     const type = (line as any).event?.type;
     if (type !== "done" && type !== "steered") return;
+    const harnessMessageId = this.mapper?.takeAgyMessageId();
     if (!this.assistantText && this.assistantCalls.length === 0) return;
     const id = this.config?.model || this.sessionModel;
-    if (!id) return;
-    const label = this.modelNames.get(id);
-    const event = { type: "assistantMessageCompleted", assistantMessageId: (this.deps.mint ?? (() => randomUUID()))(), model: { model: id, ...(label ? { label } : {}) } };
+    if (!id && !harnessMessageId) return;
+    const label = id ? this.modelNames.get(id) : undefined;
+    const event = {
+      type: "assistantMessageCompleted",
+      assistantMessageId: (this.deps.mint ?? (() => randomUUID()))(),
+      ...(id ? { model: { model: id, ...(label ? { label } : {}) } } : {}),
+      ...(harnessMessageId ? { harnessMessageId } : {}),
+    };
     this.deps.write({ type: "event", event } as Line);
   }
 
@@ -667,7 +787,11 @@ export class Driver {
     } catch (error) {
       return this.failStart(`Cypher's permission bridge could not start: ${String(error)}`);
     }
-    await this.open({ resume: config.resume ?? undefined, forkFrom: config.forkFrom ?? undefined });
+    await this.open({
+      resume: config.resume ?? undefined,
+      forkFrom: config.forkFrom ?? undefined,
+      forkAt: config.forkAt ?? undefined,
+    });
   }
 
   private get pluginsDir(): string {
@@ -713,17 +837,36 @@ export class Driver {
     return init;
   }
 
-  /** Open the chat's session: new, resumed by id, or forked from another. */
-  private async open(options: { resume?: string; forkFrom?: string }): Promise<void> {
+  /** Open the chat's session: new, resumed by id, or forked from another (optionally truncated at `forkAt` on agy 1.5.28+). */
+  private async open(options: { resume?: string; forkFrom?: string; forkAt?: string }): Promise<void> {
     const config = this.config!;
     try {
       const init = await this.launch({ chat: true });
       const version = String(init?.agentInfo?.version ?? "");
       if (version && !TESTED_AGY.includes(version)) this.deps.write({ type: "event", event: { type: "notice", level: "warning", text: `Antigravity ${version} is untested with Cypher (tested: ${TESTED_AGY.join(", ")}).` } });
+      // Per-turn fork (`_meta.jetbrains.air.fork.messageId`) requires agy >= 1.5.28. Older agy
+      // versions silently ignore unknown `_meta` keys and would clone the ENTIRE parent session,
+      // leaking discarded turns past the cut point; fall back to handoff instead.
+      if (options.forkFrom && options.forkAt && version && !versionAtLeast(version, "1.5.28")) {
+        this.log(`fork: agy ${version} does not support per-turn session/fork (requires 1.5.28+); falling back to handoff`);
+        this.deps.write({ type: "forkFallback", reason: `Antigravity ${version} does not support per-turn session/fork (requires 1.5.28+).` });
+        this.stopAgy();
+        this.needsRestart = true;
+        return;
+      }
       const openSession = async () => {
         const base = { cwd: config.cwd, mcpServers: [this.cypherServer(), ...acpServers(config.mcpServers ?? {})] };
         const append = this.addendum();
-        if (options.forkFrom) return this.acp!.request("session/fork", { ...base, sessionId: options.forkFrom });
+        if (options.forkFrom) {
+          const forkParams: Record<string, any> = { ...base, sessionId: options.forkFrom };
+          if (options.forkAt) {
+            forkParams._meta = {
+              ...(append ? { antigravity: { systemPrompt: { append } } } : {}),
+              jetbrains: { air: { fork: { messageId: options.forkAt } } },
+            };
+          }
+          return this.acp!.request("session/fork", forkParams);
+        }
         if (options.resume) return this.acp!.request("session/resume", { ...base, sessionId: options.resume });
         return this.acp!.request("session/new", { ...base, ...(append ? { _meta: { antigravity: { systemPrompt: { append } } } } : {}) });
       };
@@ -743,9 +886,9 @@ export class Driver {
       const sessionId = String(result?.sessionId ?? options.resume ?? "");
       this.sessionId = sessionId;
       this.ownSession(sessionId);
-      await this.applyConfig(result?.configOptions);
-      const model = config.model ?? currentValue(result?.configOptions, "model") ?? "";
-      for (const option of optionValues(result?.configOptions ?? [], "model")) if (option.name) this.modelNames.set(option.value, option.name);
+      const finalOptions = await this.applyConfig(result?.configOptions);
+      const model = config.model ?? currentValue(finalOptions, "model") ?? "";
+      this.syncConfigOptions(finalOptions);
       this.sessionModel = model || undefined;
       const first = !this.mapper!.sessionId;
       this.mapper!.sessionId = sessionId;
@@ -758,25 +901,48 @@ export class Driver {
         this.needsRestart = true;
         return;
       }
+      if (options.forkFrom && options.forkAt) {
+        const reason = error instanceof Error ? error.message : String(error);
+        this.log(`fork: session/fork at ${options.forkAt} failed (${reason}); falling back to handoff`);
+        this.deps.write({ type: "forkFallback", reason });
+        this.stopAgy();
+        this.needsRestart = true;
+        return;
+      }
       this.stopAgy();
       this.needsRestart = true;
       this.emit(this.mapper!.fail(`Antigravity could not start the session: ${error instanceof Error ? error.message : String(error)}`));
     }
   }
 
+  /** Record model display names and offered `thought_level` values from ACP `configOptions`. */
+  private syncConfigOptions(options: any[] | undefined): void {
+    if (!Array.isArray(options)) return;
+    for (const option of optionValues(options, "model")) if (option.name) this.modelNames.set(option.value, option.name);
+    const levels = optionValues(options, "thought_level").map((option) => option.value).filter(Boolean);
+    if (levels.length) this.offeredThoughtLevels = levels;
+  }
+
   /** Model, level and the pinned `default` mode, through set_config_option (§Q5, §Q3 layer 3). */
-  private async applyConfig(options: any[] | undefined): Promise<void> {
+  private async applyConfig(options: any[] | undefined): Promise<any[] | undefined> {
     const config = this.config!;
+    this.syncConfigOptions(options);
     const set = async (configId: string, value: string) => {
       if (currentValue(options, configId) === value) return;
       const reply = await this.acp!.request("session/set_config_option", { sessionId: this.sessionId, configId, value });
-      if (Array.isArray(reply?.configOptions)) options = reply.configOptions;
+      if (Array.isArray(reply?.configOptions)) {
+        options = reply.configOptions;
+        this.syncConfigOptions(options);
+      }
     };
     if (config.model) await set("model", config.model);
-    const level = thoughtLevel(config.reasoning);
+    // Only set `thought_level` when `config.reasoning` is explicitly provided; leave agy's
+    // server-default effort untouched otherwise (1.5.31+).
+    const level = thoughtLevel(config.reasoning, this.offeredThoughtLevels);
     if (level) await set("thought_level", level);
     // agy's other modes skip its own asks (accept-edits, auto) or change its loop (plan): never.
     if (currentValue(options, "mode") !== undefined) await set("mode", "default");
+    return options;
   }
 
   /** Cypher's MCP server: in-process loopback Streamable HTTP by default, or legacy stdio bridge on fallback/opt-out. */
@@ -798,6 +964,7 @@ export class Driver {
       name: tool.name,
       description: agyToolDescription(tool.name, tool.description),
       inputSchema: JSON.parse(JSON.stringify(tool.parameters ?? { type: "object" })),
+      ...(isEagerCypherTool(tool.name) ? { _meta: { ...AGY_ALWAYS_LOAD_META } } : {}),
     }));
   }
 
@@ -1089,6 +1256,7 @@ export class Driver {
     if (method !== "session/update") return;
     const update = params?.update;
     if (update?.sessionUpdate === "available_commands_update") for (const command of update.availableCommands ?? []) if (command?.name) this.agyCommands.add(String(command.name));
+    if (update?.sessionUpdate === "config_option_update") this.syncConfigOptions(update.configOptions);
     // §Q3 layer 4: a call that ran without Cypher's allow means the gate failed: stop the turn.
     // Only `completed` proves it ran: agy announces `tool_call` in_progress as it STARTS the hook,
     // before any decision (probe 3's wire: the hook's start and the in_progress frame share a
@@ -1205,7 +1373,7 @@ export class Driver {
     if (reply && !("prompt" in reply)) {
       return this.commandReply(reply);
     }
-    const native = this.config.nativeCommands ?? ["compact"];
+    const native = this.config.nativeCommands ?? AGY_OFFERED_COMMANDS;
     if (!reply && command && this.agyCommands.has(command[1]!) && !native.includes(command[1]!)) {
       return this.commandReply({ text: refusedCommandText(command[1]!), level: "warning" });
     }
@@ -1220,9 +1388,10 @@ export class Driver {
       if (this.needsRestart) return;
     }
     if (!this.acp || this.acp.isClosed) return void this.emit(this.mapper.fail("Antigravity is not running."));
-    const compact = !reply && Boolean(command && command[1] === "compact" && native.includes("compact"));
+    const nativeCmd = !reply && Boolean(command && native.includes(command[1]!));
+    const compact = nativeCmd && command![1] === "compact";
     let promptText = reply ? reply.prompt : text;
-    if (!reply && !compact && this.translation) {
+    if (!reply && !nativeCmd && this.translation) {
       const stops = this.stops;
       promptText = await this.translation.input(promptText);
       if (this.closing || this.stops !== stops) return;
@@ -1260,11 +1429,57 @@ export class Driver {
       this.stoppedByOwner = false;
       prompt.unshift({ type: "text", text: `${STOPPED_NOTE}\n\n` });
     }
+    const caps = this.initResult?.agentCapabilities?.promptCapabilities;
+    const agyVersion = String(this.initResult?.agentInfo?.version ?? "");
+    const supportsAudio = caps?.audio === true;
+    const supportsEmbeddedMedia =
+      supportsAudio || (caps?.embeddedContext === true && Boolean(agyVersion) && versionAtLeast(agyVersion, "1.5.27"));
+    const supportsHeif = Boolean(agyVersion) && versionAtLeast(agyVersion, "1.6.5");
+    let totalInlineBytes = 0;
     for (const path of attachments) {
-      const mimeType = IMAGE_TYPES[extname(path).toLowerCase()];
-      if (!mimeType) continue;
+      const ext = extname(path).toLowerCase();
+      let kind: "image" | "audio" | "resource" | undefined;
+      let mimeType: string | undefined;
+      if (IMAGE_TYPES[ext]) {
+        kind = "image";
+        mimeType = IMAGE_TYPES[ext];
+      } else if (supportsHeif && HEIF_IMAGE_TYPES[ext]) {
+        kind = "image";
+        mimeType = HEIF_IMAGE_TYPES[ext];
+      } else if (supportsAudio && AUDIO_TYPES[ext]) {
+        kind = "audio";
+        mimeType = AUDIO_TYPES[ext];
+      } else if (supportsEmbeddedMedia && RESOURCE_MEDIA_TYPES[ext]) {
+        kind = "resource";
+        mimeType = RESOURCE_MEDIA_TYPES[ext];
+      }
+      if (!kind || !mimeType) continue;
       try {
-        prompt.push({ type: "image", mimeType, data: readFileSync(path).toString("base64") });
+        const st = statSync(path);
+        if (!st.isFile() || st.size <= 0) {
+          this.log(`attachment skipped (empty or not a regular file): ${path}`);
+          continue;
+        }
+        if (st.size > MAX_INLINE_MEDIA_FILE_BYTES) {
+          this.log(`attachment skipped (exceeds 20 MiB inline limit: ${st.size} bytes): ${path}`);
+          continue;
+        }
+        if (totalInlineBytes + st.size > MAX_INLINE_MEDIA_TOTAL_BYTES) {
+          this.log(`attachment skipped (exceeds 30 MiB per-prompt inline media limit): ${path}`);
+          continue;
+        }
+        const data = readFileSync(path).toString("base64");
+        totalInlineBytes += st.size;
+        if (kind === "image") {
+          prompt.push({ type: "image", mimeType, data });
+        } else if (kind === "audio") {
+          prompt.push({ type: "audio", mimeType, data });
+        } else {
+          prompt.push({
+            type: "resource",
+            resource: { uri: pathToFileURL(path).href, mimeType, blob: data },
+          });
+        }
       } catch (error) {
         process.stderr.write(`agy-driver: an attachment could not be read: ${String(error)}\n`);
       }
@@ -1391,10 +1606,11 @@ export class Driver {
     if (!this.config) return;
     if (frame.reasoning !== undefined && frame.reasoning !== this.config.reasoning) {
       this.config.reasoning = frame.reasoning;
-      const level = thoughtLevel(frame.reasoning);
+      const level = thoughtLevel(frame.reasoning, this.offeredThoughtLevels);
       if (level && this.acp && !this.needsRestart) {
         try {
-          await this.acp.request("session/set_config_option", { sessionId: this.sessionId, configId: "thought_level", value: level });
+          const reply = await this.acp.request("session/set_config_option", { sessionId: this.sessionId, configId: "thought_level", value: level });
+          if (Array.isArray(reply?.configOptions)) this.syncConfigOptions(reply.configOptions);
         } catch (error) {
           process.stderr.write(`agy-driver: thought_level was not applied: ${String(error)}\n`);
         }
@@ -1506,5 +1722,6 @@ function envBool(value: string | undefined): boolean {
 function isMcpHttpRejection(error: unknown): boolean {
   if (isAuthError(error)) return false;
   if (!(error instanceof RpcError)) return false;
+  if (/\bfork\b|\bmessageId\b/i.test(error.message)) return false;
   return error.code === -32602 || /\b(mcp|http|transport|streamable|unsupported)\b/i.test(error.message);
 }

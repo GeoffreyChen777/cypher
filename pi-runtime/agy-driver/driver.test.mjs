@@ -2025,3 +2025,216 @@ export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
   });
   assert.ok(!modeBAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
 });
+
+// --- Antigravity CLI 1.6.7 upgrade tests ---------------------------------------------------------------------
+
+test("1.6.7 baseline: starts with no untested warning notice and emits assistantMessageCompleted.harnessMessageId", async () => {
+  const h = harness({ env: { FAKE_AGY_VERSION: "1.6.7", FAKE_AGY_MESSAGE_IDS: "1" } });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  assert.deepEqual(
+    h.events("notice").filter((n) => /untested/i.test(n.text)),
+    [],
+    "1.6.7 must not trigger an untested version warning",
+  );
+  await h.send("say-id step-7 hello from 1.6.7");
+  await h.done(1);
+  const completed = h.events("assistantMessageCompleted");
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0].harnessMessageId, "step-7");
+  await h.close();
+});
+
+test("1.5.28+ per-turn session/fork: sends _meta.jetbrains.air.fork.messageId on 1.6.7, emits forkFallback on -32602 and on agy < 1.5.28", async () => {
+  // 1. Happy path on 1.6.7: sends _meta.jetbrains.air.fork.messageId.
+  const ok = harness({ env: { FAKE_AGY_VERSION: "1.6.7" } });
+  await ok.start({ forkFrom: "parent-sess-1", forkAt: "step-5" });
+  await ok.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const forkReq = ok.acp().find((entry) => entry.in?.method === "session/fork")?.in?.params;
+  assert.equal(forkReq?.sessionId, "parent-sess-1");
+  assert.deepEqual(forkReq?._meta?.jetbrains, { air: { fork: { messageId: "step-5" } } });
+  await ok.close();
+
+  // 2. Rejected by agy 1.6.7 with -32602: emits forkFallback without falling back to stdio or emitting error/done.
+  const rejected = harness({ env: { FAKE_AGY_VERSION: "1.6.7", FAKE_AGY_FORK_REJECT: "1" } });
+  await rejected.start({ forkFrom: "parent-sess-1", forkAt: "step-99" });
+  const fb = await rejected.until((line) => line.type === "forkFallback", "forkFallback on -32602");
+  assert.match(fb.reason, /step-99/);
+  assert.equal(rejected.events("error").length, 0);
+  // Ensure we did NOT retry session/fork twice via stdio fallback.
+  const forkCalls = rejected.acp().filter((entry) => entry.in?.method === "session/fork");
+  assert.equal(forkCalls.length, 1, "fork rejection must not trigger MCP HTTP→stdio retry");
+  await rejected.close();
+
+  // 3. Old agy 1.5.25 (< 1.5.28): emits forkFallback BEFORE calling session/fork (never leaks later turns).
+  const old = harness({ env: { FAKE_AGY_VERSION: "1.5.25" } });
+  await old.start({ forkFrom: "parent-sess-1", forkAt: "step-5" });
+  const oldFb = await old.until((line) => line.type === "forkFallback", "forkFallback on 1.5.25");
+  assert.match(oldFb.reason, /1\.5\.28/);
+  assert.equal(
+    old.acp().filter((entry) => entry.in?.method === "session/fork").length,
+    0,
+    "1.5.25 must never receive session/fork when forkAt is requested",
+  );
+  await old.close();
+});
+
+test("1.5.27+ multimodal attachments: inlines image/audio/PDF/video on 1.6.7 with 20/30 MiB guards, and degrades safely on 1.5.25", async () => {
+  const mediaDir = join(scratch, "media-167");
+  mkdirSync(mediaDir, { recursive: true });
+  const pngPath = join(mediaDir, "pic.png");
+  const heicPath = join(mediaDir, "shot.heic");
+  const mp3Path = join(mediaDir, "clip.mp3");
+  const pdfPath = join(mediaDir, "doc.pdf");
+  const mp4Path = join(mediaDir, "vid.mp4");
+  const emptyPath = join(mediaDir, "empty.pdf");
+  const bigPath = join(mediaDir, "huge.pdf");
+  const totalA = join(mediaDir, "part-a.mp4");
+  const totalB = join(mediaDir, "part-b.mp4");
+
+  writeFileSync(pngPath, Buffer.from("png-bytes"));
+  writeFileSync(heicPath, Buffer.from("heic-bytes"));
+  writeFileSync(mp3Path, Buffer.from("mp3-bytes"));
+  writeFileSync(pdfPath, Buffer.from("%PDF-1.7"));
+  writeFileSync(mp4Path, Buffer.from("mp4-bytes"));
+  writeFileSync(emptyPath, Buffer.alloc(0));
+  // 21 MiB single file -> exceeds 20 MiB cap, must be skipped without reading into memory / triggering -32602.
+  writeFileSync(bigPath, Buffer.alloc(21 * 1024 * 1024));
+  // Two 16 MiB files -> first fits (<=20 MiB), second would push total to 32 MiB (>30 MiB) and must be skipped.
+  writeFileSync(totalA, Buffer.alloc(16 * 1024 * 1024));
+  writeFileSync(totalB, Buffer.alloc(16 * 1024 * 1024));
+
+  // 1. agy 1.6.7: image (.png + .heic), audio (.mp3), resource (.pdf + .mp4), skips empty & >20 MiB.
+  const v167 = harness({ env: { FAKE_AGY_VERSION: "1.6.7" } });
+  await v167.start();
+  await v167.send("say media ok", { attachments: [pngPath, heicPath, mp3Path, pdfPath, mp4Path, emptyPath, bigPath] });
+  await v167.done(1);
+  const p1 = v167.acp().find((entry) => entry.prompt)?.prompt;
+  assert.deepEqual(p1.imageTypes, ["image/png", "image/heic"]);
+  assert.deepEqual(p1.audios, [{ mimeType: "audio/mpeg", bytes: Buffer.byteLength("mp3-bytes") }]);
+  assert.deepEqual(
+    p1.resources.map((r) => ({ mimeType: r.mimeType, bytes: r.bytes, isFileUri: r.uri.startsWith("file://") })),
+    [
+      { mimeType: "application/pdf", bytes: Buffer.byteLength("%PDF-1.7"), isFileUri: true },
+      { mimeType: "video/mp4", bytes: Buffer.byteLength("mp4-bytes"), isFileUri: true },
+    ],
+  );
+
+  // 2. Per-prompt 30 MiB total cap: first 16 MiB video inlined, second 16 MiB skipped.
+  await v167.send("say cap ok", { attachments: [totalA, totalB] });
+  await v167.done(2);
+  const p2 = v167.acp().filter((entry) => entry.prompt)[1]?.prompt;
+  assert.equal(p2.resources.length, 1);
+  assert.equal(p2.resources[0].bytes, 16 * 1024 * 1024);
+  await v167.close();
+
+  // 3. agy 1.5.25: inlines standard .png only; skips .heic, .mp3, .pdf, .mp4.
+  const v1525 = harness({ env: { FAKE_AGY_VERSION: "1.5.25" } });
+  await v1525.start();
+  await v1525.send("say legacy ok", { attachments: [pngPath, heicPath, mp3Path, pdfPath, mp4Path] });
+  await v1525.done(1);
+  const pLegacy = v1525.acp().find((entry) => entry.prompt)?.prompt;
+  assert.deepEqual(pLegacy.imageTypes, ["image/png"]);
+  assert.deepEqual(pLegacy.audios, []);
+  assert.deepEqual(pLegacy.resources, []);
+  await v1525.close();
+});
+
+test("1.5.31+ /usage passes through natively and effort adapts cleanly to offered thought_level options", async () => {
+  // Unit assertions for offered-aware thoughtLevel.
+  assert.equal(thoughtLevel(null, ["none", "low", "medium", "high"]), undefined);
+  assert.equal(thoughtLevel(undefined, ["none", "low", "medium", "high"]), undefined);
+  assert.equal(thoughtLevel("minimal", ["none", "low", "medium", "high"]), "none");
+  assert.equal(thoughtLevel("minimal", ["low", "medium", "high", "xhigh"]), "low");
+  assert.equal(thoughtLevel("max", ["low", "medium", "high", "xhigh", "max"]), "max");
+  assert.equal(thoughtLevel("max", ["low", "medium", "high", "xhigh"]), "xhigh");
+  assert.equal(thoughtLevel("xhigh", ["low", "medium", "high"]), "high");
+
+  // 1. Model offering none..max: Minimal -> none, and /usage passes through to agy without refusal.
+  const full = harness({
+    env: {
+      FAKE_AGY_VERSION: "1.6.7",
+      FAKE_AGY_THOUGHT_LEVELS: "none,low,medium,high,xhigh,max",
+    },
+  });
+  await full.start({ reasoning: "minimal", nativeCommands: ["compact", "usage"] });
+  await full.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const setLevel1 = full.acp().find((e) => e.in?.method === "session/set_config_option" && e.in?.params?.configId === "thought_level");
+  assert.equal(setLevel1?.in?.params?.value, "none");
+
+  await full.send("/usage");
+  await full.done(1);
+  assert.match(full.events("done")[0].result ?? "", /Account quota: 95% remaining/);
+  await full.close();
+
+  // 2. Model NOT offering none: Minimal safely downgrades to low (no -32602).
+  const noNone = harness({
+    env: {
+      FAKE_AGY_VERSION: "1.6.7",
+      FAKE_AGY_THOUGHT_LEVELS: "low,medium,high,xhigh",
+    },
+  });
+  await noNone.start({ reasoning: "minimal" });
+  await noNone.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const setLevel2 = noNone.acp().find((e) => e.in?.method === "session/set_config_option" && e.in?.params?.configId === "thought_level");
+  assert.equal(setLevel2?.in?.params?.value, "low");
+  await noNone.close();
+
+  // 3. Unset reasoning (null): never sends session/set_config_option for thought_level (respects 1.5.31+ server default).
+  const serverDefault = harness({
+    env: {
+      FAKE_AGY_VERSION: "1.6.7",
+      FAKE_AGY_THOUGHT_LEVELS: "none,low,medium,high,xhigh,max",
+      FAKE_AGY_DEFAULT_LEVEL: "high",
+    },
+  });
+  await serverDefault.start({ reasoning: null });
+  await serverDefault.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const setLevel3 = serverDefault.acp().find((e) => e.in?.method === "session/set_config_option" && e.in?.params?.configId === "thought_level");
+  assert.equal(setLevel3, undefined, "unset reasoning must not override agy's server default effort");
+  await serverDefault.close();
+});
+
+test("1.5.26+ stdio mcp-bridge.mjs preserves _meta['antigravity/alwaysLoad'] for eager tools and executes lazy call_mcp_tool", async () => {
+  const h = harness({
+    env: { FAKE_AGY_VERSION: "1.6.7" },
+    mcpStdio: true,
+    tools: async () => [
+      { ...echoTool, name: "bash", description: "Run shell" },
+      { ...echoTool, name: "list_projects", description: "List projects" },
+    ],
+  });
+  await h.start();
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  // Spawn mcp-bridge.mjs directly over stdio to verify end-to-end tools/list _meta passthrough.
+  const bridge = spawn(process.execPath, [MCP], {
+    env: { ...process.env, CYPHER_AGY_SOCKET: h.driver.socketPath },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  const listReply = await new Promise((resolve, reject) => {
+    let buf = "";
+    bridge.stdout.setEncoding("utf8");
+    bridge.stdout.on("data", (chunk) => {
+      buf += chunk;
+      let at;
+      while ((at = buf.indexOf("\n")) >= 0) {
+        const msg = JSON.parse(buf.slice(0, at));
+        buf = buf.slice(at + 1);
+        if (msg.id === 2) resolve(msg);
+      }
+    });
+    bridge.on("error", reject);
+    bridge.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })}\n`);
+    bridge.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} })}\n`);
+  });
+  bridge.stdin.end();
+  const byName = Object.fromEntries(listReply.result.tools.map((t) => [t.name, t]));
+  assert.deepEqual(byName.bash._meta, { "antigravity/alwaysLoad": true });
+  assert.equal("_meta" in byName.list_projects, false);
+
+  // Lazy call_mcp_tool works through fake-agy + PreToolUse + mcp-bridge.
+  await h.send('lazy list_projects {"text":"workspace"}');
+  await h.done(1);
+  assert.ok(h.events("toolResult").some((r) => !r.isError && r.output?.includes("echo: workspace")));
+  await h.close();
+});

@@ -366,28 +366,34 @@ impl SessionForks {
                 self.inner
                     .workspace
                     .set_chat_runtime(&target_id, crate::session::native::RUNTIME_AGY)?;
+                let kept_joined = &joined[..plan.prefix_end];
+                let first_removed_ms = joined.get(plan.prefix_end).map(|e| e.created_at);
                 if let Some(from) = self.inner.sessions.agy_sidecar_file(&source.id)
                     && from.is_file()
                     && let Some(to) = self.inner.sessions.agy_sidecar_file(&target_id)
                     && !to.exists()
+                    && let Err(err) = write_sanitized_agy_sidecar(
+                        &from,
+                        &to,
+                        true,
+                        plan.pi_boundary,
+                        kept_joined.is_empty(),
+                        first_removed_ms,
+                    )
                 {
-                    if let Some(parent) = to.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
-                    if let Err(err) = std::fs::copy(&from, &to) {
-                        tracing::warn!(
-                            source = %source.id,
-                            target = %target_id,
-                            error = %err,
-                            "could not copy Antigravity sidecar for fork"
-                        );
-                    }
+                    tracing::warn!(
+                        source = %source.id,
+                        target = %target_id,
+                        error = %err,
+                        "could not prepare Antigravity sidecar for fork"
+                    );
                 }
                 self.record_agy_restart(
+                    &source.id,
                     &target_id,
                     &source_session,
                     plan.pi_boundary,
-                    to_copy.len(),
+                    kept_joined,
                 );
             }
             Ok(())
@@ -603,9 +609,32 @@ impl SessionForks {
             self.record_native_fork(&chat.id, &source_session, point);
         }
         if is_agy(&chat) {
-            // A rewind always cuts (the newest entry is refused above): a
-            // fresh agy session briefed with the kept transcript.
-            self.record_agy_restart(&chat.id, &source_session, plan.pi_boundary, kept.len());
+            let kept_joined = &joined[..plan.prefix_end];
+            let first_removed_ms = joined.get(plan.prefix_end).map(|e| e.created_at);
+            if let Some(sidecar) = self.inner.sessions.agy_sidecar_file(&chat.id)
+                && sidecar.is_file()
+                && let Err(err) = write_sanitized_agy_sidecar(
+                    &sidecar,
+                    &sidecar,
+                    false,
+                    plan.pi_boundary,
+                    kept_joined.is_empty(),
+                    first_removed_ms,
+                )
+            {
+                tracing::warn!(
+                    chat = %chat.id,
+                    error = %err,
+                    "could not sanitize Antigravity sidecar for rewind"
+                );
+            }
+            self.record_agy_restart(
+                &chat.id,
+                &chat.id,
+                &source_session,
+                plan.pi_boundary,
+                kept_joined,
+            );
         }
         // Nothing resumes the pre-rewind session any more (its parked run was
         // quiesced above, and the new session is self-contained), so it
@@ -709,34 +738,60 @@ impl SessionForks {
     }
 
     /// Where an Antigravity chat's next run starts after a fork or a rewind
-    /// (docs/design/antigravity.md §3): agy's `session/fork` has no cut
-    /// point, so only a fork after the newest answer (`CloneLeaf`) forks the
-    /// source's agy session (`forkFrom`); any earlier anchor starts a fresh
-    /// agy session handed the kept transcript as a brief (as a runtime
-    /// handoff, §8). `kept`: how many entries the chat keeps; none (before
-    /// the first message) starts fresh with nothing pending.
+    /// (docs/design/antigravity.md §3, updated for agy 1.5.28+ per-turn fork):
+    /// - After the newest answer (`CloneLeaf`): whole-session `session/fork`
+    ///   (`PendingFork { parent_session, resume_session_at: None }`).
+    /// - At any earlier anchor with kept history: if the last kept assistant
+    ///   entry has a recorded agy ACP `messageId` (e.g. `"step-5"`) under
+    ///   `parent`, write `PendingFork { parent_session, resume_session_at: Some(id) }`
+    ///   so agy 1.5.28+ natively truncates via `_meta.jetbrains.air.fork.messageId`.
+    ///   Older sessions (no `messageId` recorded) fall back immediately to a
+    ///   `PendingHandoff` brief; runtime `-32602` / `< 1.5.28` rejections also
+    ///   fall back smoothly in `run_task.rs`.
+    /// - Before the first message (`kept.is_empty()`): starts completely fresh.
     fn record_agy_restart(
         &self,
-        chat_id: &str,
+        source_chat_id: &str,
+        target_chat_id: &str,
         parent: &str,
         boundary: PiForkBoundary,
-        kept: usize,
+        kept: &[SessionMessageEntry],
     ) {
         use crate::session::native::{PendingFork, PendingHandoff, RUNTIME_AGY};
         let Some(store) = self.inner.sessions.native_store() else {
             return;
         };
         let whole = matches!(boundary, PiForkBoundary::CloneLeaf) && !parent.is_empty();
-        store.update(chat_id, |state| {
-            state.pending_fork = whole.then(|| PendingFork {
+        let fork_at = if !whole && !parent.is_empty() && !kept.is_empty() {
+            let source_state = store.load(source_chat_id);
+            if source_state.agy_message_session.as_deref() == Some(parent) {
+                kept.iter()
+                    .rev()
+                    .find(|entry| entry.role == MessageRole::Assistant)
+                    .and_then(|entry| source_state.agy_message_ids.get(&entry.id))
+                    .cloned()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let use_native_fork = whole || fork_at.is_some();
+        store.update(target_chat_id, |state| {
+            if target_chat_id == source_chat_id {
+                state.agy_message_session = None;
+                state.agy_message_ids.clear();
+            }
+            state.pending_fork = use_native_fork.then(|| PendingFork {
                 parent_session: parent.to_owned(),
-                resume_session_at: None,
+                resume_session_at: fork_at,
             });
-            state.pending_handoff = (!whole && kept > 0).then(|| PendingHandoff {
-                to: RUNTIME_AGY.to_owned(),
-                from: Some(RUNTIME_AGY.to_owned()),
-                since: 0,
-            });
+            state.pending_handoff =
+                (!use_native_fork && !kept.is_empty()).then(|| PendingHandoff {
+                    to: RUNTIME_AGY.to_owned(),
+                    from: Some(RUNTIME_AGY.to_owned()),
+                    since: 0,
+                });
         });
     }
 
@@ -902,6 +957,7 @@ impl SessionForks {
         }
         if !matches!(plan.pi_boundary, PiForkBoundary::BeforeUser(0))
             && !source.is_claude_native()
+            && !is_agy(source)
             && existing
                 .harness_session_id
                 .as_deref()
@@ -1212,7 +1268,82 @@ pub(crate) fn compute_boundary(
     }
 }
 
-/// `<source title> — Fork`, bounded.
+/// Copy or rewrite an Antigravity sidecar JSONL (`agy-runtime/<chat>/sidecar.jsonl`)
+/// consistently on fork or rewind:
+/// - On a fork (`is_fork`), always strip background subagent task outbox entries
+///   (`agent-squad-task-state`) so the forked chat never replays the parent's tasks.
+/// - On a truncated fork or rewind (`!CloneLeaf`), drop sidecar entries stamped at
+///   or after `first_removed_ms` (post-cut `codemode-store`, grants, mode flips,
+///   subagent outbox). When the cut removes all turns (`kept_empty`), also drop
+///   turn-produced entries (`agent-squad-task-state`, `codemode-store`,
+///   `cypher-translation-input`, `*-given`) even if they lack a timestamp.
+pub(crate) fn write_sanitized_agy_sidecar(
+    from: &Path,
+    to: &Path,
+    is_fork: bool,
+    boundary: PiForkBoundary,
+    kept_empty: bool,
+    first_removed_ms: Option<i64>,
+) -> std::io::Result<()> {
+    let raw = std::fs::read_to_string(from)?;
+    let truncated = !matches!(boundary, PiForkBoundary::CloneLeaf);
+    let mut kept_lines = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let entry_type = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if is_fork && entry_type == "agent-squad-task-state" {
+            continue;
+        }
+        if truncated {
+            if kept_empty
+                && matches!(
+                    entry_type,
+                    "agent-squad-task-state"
+                        | "codemode-store"
+                        | "cypher-translation-input"
+                        | "cypher-delegation.given"
+                        | "cypher-explain.given"
+                        | "cypher-codemode.given"
+                )
+            {
+                continue;
+            }
+            if let Some(cutoff) = first_removed_ms
+                && let Some(time_str) = value.get("time").and_then(|v| v.as_str())
+                && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(time_str)
+                && parsed.timestamp_millis() >= cutoff
+            {
+                continue;
+            }
+        }
+        kept_lines.push(trimmed);
+    }
+    if kept_lines.is_empty() {
+        if !is_fork {
+            match std::fs::remove_file(to) {
+                Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut out = kept_lines.join("\n");
+    out.push('\n');
+    let partial = to.with_extension("jsonl.partial");
+    std::fs::write(&partial, out)?;
+    std::fs::rename(&partial, to)?;
+    Ok(())
+}
+
 /// An Antigravity chat (docs/design/antigravity.md).
 fn is_agy(chat: &Chat) -> bool {
     chat.config
