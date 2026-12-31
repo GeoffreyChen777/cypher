@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use futures::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use cypher_doc::{RegistryRow, RowOp, apply_op};
@@ -21,12 +21,21 @@ use crate::lock;
 
 type NotifyHandler = Arc<dyn Fn(&str, &Value) -> Option<(u16, Value)> + Send + Sync>;
 
+struct LiveSocket {
+    device: String,
+    conn_presence: bool,
+    last_legacy_peers: Option<bool>,
+    tx: mpsc::UnboundedSender<String>,
+}
+
 #[derive(Default)]
 struct Shared {
     rows: HashMap<(String, String), RegistryRow>,
     seq: u64,
     gc_floor: u64,
     presence: HashMap<String, i64>,
+    /// Recorded `(device, at, activity)` for every inbound `t: "presence"` frame.
+    presence_frames: Vec<(String, i64, Option<Value>)>,
     /// Pushes accepted per device (assertion surface for tests).
     pushes: HashMap<String, u64>,
     /// The trust chain length the room reports (`state.trust`, `trust`
@@ -37,6 +46,10 @@ struct Shared {
     trust_e2e: Option<E2eHead>,
     /// When true, behave like an older Worker that does not negotiate `notify`.
     notify_disabled: bool,
+    /// When true, behave like an older Worker that does not negotiate
+    /// `conn_presence` (omits `state.connPresence`/`state.legacyPeers` and
+    /// never emits `presence_gone`/`presence_mode`).
+    conn_presence_disabled: bool,
     /// Optional custom handler for `t: "notify"` frames; returning `None`
     /// suppresses the reply (e.g. to simulate a dropped socket mid-flight).
     notify_handler: Option<NotifyHandler>,
@@ -47,8 +60,54 @@ struct Shared {
     /// Devices seen saying hello: `device → (at, caps)` (the RegistryRoom's
     /// `device_seen`, docs/design/e2e-chats.md §8.2).
     seen: HashMap<String, (i64, Vec<String>)>,
+    /// Connected ready sockets for `conn_presence` peer tracking (W3-5).
+    next_socket_id: u64,
+    sockets: HashMap<u64, LiveSocket>,
     /// How long a hello waits for its `state` (a slow or stalled join).
     state_delay: std::time::Duration,
+}
+
+fn has_legacy_peers(sockets: &HashMap<u64, LiveSocket>, for_id: u64, for_device: &str) -> bool {
+    sockets.iter().any(|(&other_id, other)| {
+        other_id != for_id
+            && (for_device.is_empty() || other.device != for_device)
+            && !other.conn_presence
+    })
+}
+
+fn disconnect_socket(state: &Arc<Mutex<Shared>>, socket_id: u64) {
+    let mut state = lock(state);
+    let Some(leaving) = state.sockets.remove(&socket_id) else {
+        return;
+    };
+    let still_connected =
+        !leaving.device.is_empty() && state.sockets.values().any(|s| s.device == leaving.device);
+    let now = crate::now_ms();
+    if !leaving.device.is_empty() && !still_connected {
+        state.presence.remove(&leaving.device);
+        let gone = json!({"t": "presence_gone", "device": leaving.device, "at": now}).to_string();
+        for other in state.sockets.values() {
+            if other.conn_presence {
+                let _ = other.tx.send(gone.clone());
+            }
+        }
+    }
+    let updates: Vec<(u64, bool)> = state
+        .sockets
+        .iter()
+        .filter(|(_, s)| s.conn_presence)
+        .map(|(&id, s)| (id, has_legacy_peers(&state.sockets, id, &s.device)))
+        .collect();
+    for (id, next_legacy) in updates {
+        if let Some(other) = state.sockets.get_mut(&id)
+            && other.last_legacy_peers != Some(next_legacy)
+        {
+            other.last_legacy_peers = Some(next_legacy);
+            let _ = other
+                .tx
+                .send(json!({"t": "presence_mode", "legacyPeers": next_legacy}).to_string());
+        }
+    }
 }
 
 /// A running mock registry server on a local TCP port.
@@ -151,6 +210,18 @@ impl MockRegistryServer {
         lock(&self.state).notify_disabled = !supported;
     }
 
+    /// Enable or disable `conn_presence` capability negotiation (`false`
+    /// simulates an older Worker that omits `state.connPresence`/`legacyPeers`
+    /// and never emits `presence_gone`/`presence_mode`).
+    pub fn set_conn_presence_supported(&self, supported: bool) {
+        lock(&self.state).conn_presence_disabled = !supported;
+    }
+
+    /// Recorded `(device, at, activity)` for every inbound `t: "presence"` frame.
+    pub fn presence_frames(&self) -> Vec<(String, i64, Option<Value>)> {
+        lock(&self.state).presence_frames.clone()
+    }
+
     /// Install a handler for `t: "notify"` frames. Returning `None` drops the
     /// reply without closing the socket (or combine with [`Self::disconnect_all`]).
     pub fn set_notify_handler(
@@ -234,6 +305,25 @@ async fn serve(
 ) {
     let (mut sink, mut stream) = ws.split();
     let mut rx = bcast.subscribe();
+    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<String>();
+    let socket_id = {
+        let mut s = lock(&state);
+        s.next_socket_id += 1;
+        s.next_socket_id
+    };
+    struct DisconnectGuard {
+        state: Arc<Mutex<Shared>>,
+        socket_id: u64,
+    }
+    impl Drop for DisconnectGuard {
+        fn drop(&mut self) {
+            disconnect_socket(&self.state, self.socket_id);
+        }
+    }
+    let _disconnect_guard = DisconnectGuard {
+        state: state.clone(),
+        socket_id,
+    };
     let mut device = String::new();
     let mut ready = false;
     let mut trust_capable = false;
@@ -242,6 +332,13 @@ async fn serve(
     loop {
         tokio::select! {
             _ = drop_rx.recv() => return,
+            direct = direct_rx.recv() => {
+                if let Some(text) = direct
+                    && sink.send(WsMessage::Text(text)).await.is_err()
+                {
+                    return;
+                }
+            }
             frame = stream.next() => {
                 let text = match frame {
                     Some(Ok(WsMessage::Text(text))) => text.to_string(),
@@ -281,10 +378,25 @@ async fn serve(
                             let mut state = lock(&state);
                             notify_capable =
                                 !state.notify_disabled && caps.iter().any(|c| c == "notify");
+                            let conn_presence_capable = !state.conn_presence_disabled
+                                && caps.iter().any(|c| c == "conn_presence");
+                            let now = crate::now_ms();
                             state.hello_caps.push(caps.clone());
-                            state
-                                .seen
-                                .insert(device.clone(), (crate::now_ms(), caps));
+                            state.seen.insert(device.clone(), (now, caps));
+                            if !device.is_empty() {
+                                state.presence.insert(device.clone(), now);
+                            }
+                            let legacy_peers = conn_presence_capable
+                                .then(|| has_legacy_peers(&state.sockets, socket_id, &device));
+                            state.sockets.insert(
+                                socket_id,
+                                LiveSocket {
+                                    device: device.clone(),
+                                    conn_presence: conn_presence_capable,
+                                    last_legacy_peers: legacy_peers,
+                                    tx: direct_tx.clone(),
+                                },
+                            );
                             let full = match cursor {
                                 None => true,
                                 Some(c) => c < state.gc_floor || c > state.seq,
@@ -326,6 +438,37 @@ async fn serve(
                             }
                             if notify_capable {
                                 reply["notify"] = json!(true);
+                            }
+                            if let Some(legacy_peers) = legacy_peers {
+                                reply["connPresence"] = json!(true);
+                                reply["legacyPeers"] = json!(legacy_peers);
+                            }
+                            // Notify already-connected peers of join presence and
+                            // any `legacyPeers` flip (strictly isolating legacy sockets).
+                            let mode_updates: Vec<(u64, bool)> = state
+                                .sockets
+                                .iter()
+                                .filter(|&(&id, s)| id != socket_id && s.conn_presence)
+                                .map(|(&id, s)| (id, has_legacy_peers(&state.sockets, id, &s.device)))
+                                .collect();
+                            if !device.is_empty() {
+                                let join_presence = json!({"t": "presence", "device": device, "at": now}).to_string();
+                                for (&id, other) in state.sockets.iter() {
+                                    if id != socket_id && (conn_presence_capable || other.conn_presence) {
+                                        let _ = other.tx.send(join_presence.clone());
+                                    }
+                                }
+                            }
+                            for (id, next_legacy) in mode_updates {
+                                if let Some(other) = state.sockets.get_mut(&id)
+                                    && other.last_legacy_peers != Some(next_legacy)
+                                {
+                                    other.last_legacy_peers = Some(next_legacy);
+                                    let _ = other.tx.send(
+                                        json!({"t": "presence_mode", "legacyPeers": next_legacy})
+                                            .to_string(),
+                                    );
+                                }
                             }
                             (reply.to_string(), state.state_delay)
                         };
@@ -410,7 +553,12 @@ async fn serve(
                     }
                     Some("presence") if ready => {
                         let at = frame.get("at").and_then(Value::as_i64).unwrap_or(0);
-                        lock(&state).presence.insert(device.clone(), at);
+                        let activity = frame.get("activity").cloned();
+                        {
+                            let mut s = lock(&state);
+                            s.presence.insert(device.clone(), at);
+                            s.presence_frames.push((device.clone(), at, activity));
+                        }
                         let _ = bcast.send(
                             json!({"t":"presence","device":device,"at":at}).to_string(),
                         );

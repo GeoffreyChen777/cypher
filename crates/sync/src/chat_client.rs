@@ -32,7 +32,9 @@ mod actor;
 pub mod cipher;
 
 use actor::*;
-pub use cipher::{ChatKeys, OpenFrontier, RoomCipher, SealedCheckpoint, StaticKeys};
+pub use cipher::{
+    ChatKeys, EPHEMERAL_STREAM_BATCH_ID, OpenFrontier, RoomCipher, SealedCheckpoint, StaticKeys,
+};
 
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 const SILENCE_LEASE: Duration = Duration::from_secs(45);
@@ -78,6 +80,9 @@ pub(crate) const MAX_PUSH_BYTES: usize = 1024 * 1024 - 4096;
 /// truncates at 4 MiB; this larger client guard protects against a buggy or
 /// incompatible server before frame parsing allocates more state.
 const MAX_HTTP_PULL_BYTES: usize = 8 * 1024 * 1024;
+/// Default max durable lag while streaming deltas are deferred under W3-4
+/// (`ephemeral` capability with `peers == 0` or `all_ephemeral == true`).
+const EPHEMERAL_FLUSH_DEFAULT: Duration = Duration::from_secs(30);
 const HTTP_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Per-client tuning.
@@ -99,6 +104,9 @@ pub struct ChatTuning {
     /// `false` for genuine cold *remote* viewers so cold-open latency stays
     /// unchanged.
     pub hedge_initial_connect: bool,
+    /// W3-4: safety flush ceiling while active streaming deltas are deferred
+    /// (default 30s).
+    pub ephemeral_flush_interval: Duration,
 }
 
 impl Default for ChatTuning {
@@ -109,7 +117,37 @@ impl Default for ChatTuning {
             http_timeout: HTTP_SYNC_TIMEOUT,
             push_ack_deadline: PUSH_ACK_DEADLINE,
             hedge_initial_connect: false,
+            ephemeral_flush_interval: EPHEMERAL_FLUSH_DEFAULT,
         }
+    }
+}
+
+/// Live peer visibility and ephemeral streaming capability reported by a
+/// Wave 3 ChatRoom (`FRAME.state` and `FRAME.peers`, W3-4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChatPeerState {
+    /// True while connected to a Wave 3 room that negotiated `ephemeral: true`
+    /// in `FRAME.state` (and is not a stub). False on older Edge or when offline.
+    pub ephemeral: bool,
+    /// Number of other distinct ready devices currently connected to the room.
+    pub peers: u64,
+    /// True iff every other ready device also negotiated `ephemeral`
+    /// (vacuously `true` when `peers == 0` on a Wave 3 room; `false` otherwise).
+    pub all_ephemeral: bool,
+}
+
+impl ChatPeerState {
+    /// True iff active streaming deltas may defer durable `FRAME.push`:
+    /// connected to an `ephemeral`-capable room AND (`peers == 0` OR `all_ephemeral`).
+    pub fn can_defer_durable(self) -> bool {
+        self.ephemeral && (self.peers == 0 || self.all_ephemeral)
+    }
+
+    /// True iff intermediate streaming deltas should be relayed via
+    /// `FRAME.stream` (0x0c): connected to an `ephemeral`-capable room AND
+    /// at least one other device is viewing (`peers > 0`) AND `all_ephemeral`.
+    pub fn should_stream_ephemeral(self) -> bool {
+        self.ephemeral && self.peers > 0 && self.all_ephemeral
     }
 }
 
@@ -141,6 +179,9 @@ pub enum ChatEvent {
     /// stub was imported and the client has stopped; the host dials that
     /// room with the chat's keys.
     Stubbed,
+    /// Peer count or `ephemeral` capability view changed (`FRAME.state` /
+    /// `FRAME.peers`, W3-4).
+    Peers(ChatPeerState),
 }
 
 // ── engine-facing traits ────────────────────────────────────────────────────
@@ -196,6 +237,10 @@ pub trait ChatDocSink: Send + Sync + 'static {
     }
     /// Import one remote update row; `cursor` is the row's seq.
     fn apply_row(&self, bytes: &[u8], cursor: u64);
+    /// Import one ephemeral streaming delta (`FRAME.stream`, 0x0c) idempotently
+    /// into the live in-memory document WITHOUT advancing the durable cursor
+    /// or triggering gap repair. Default is a no-op.
+    fn apply_ephemeral(&self, _bytes: &[u8]) {}
     /// Replace/merge from a checkpoint blob; `cursor` is its checkpointSeq.
     fn apply_checkpoint(&self, bytes: &[u8], cursor: u64) -> Result<(), String>;
     /// Client-side precision (replaces the server VV diff): is the server
@@ -424,20 +469,61 @@ async fn pump(
 
 // ── shared client state ─────────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferKind {
+    /// Due for normal durable push (existing 2s coalesce or force flush).
+    None,
+    /// Active streaming delta under W3-4 (`can_defer_durable`): held until
+    /// boundary flush, eager update, 30s safety timer, or peer downgrade.
+    Streaming,
+    /// Thinking-only / model-label delta (`enqueue_deferred_update`): rides
+    /// along with the next push or boundary flush; never opens a push alone.
+    Thinking,
+}
+
 struct PendingPush {
     batch_id: String,
     bytes: Vec<u8>,
     persisted: bool,
     sent: bool,
-    /// Held for the next push rather than opening one: see
-    /// [`ChatClient::enqueue_deferred_update`].
-    deferred: bool,
+    /// Deferral class for this batch (`None`, `Streaming`, or `Thinking`).
+    defer: DeferKind,
 }
 
 /// Make every held batch due: the push about to happen carries them.
-fn release_deferred(shared: &mut Shared) {
+fn release_all_deferred(shared: &mut Shared) {
     for push in shared.pending.iter_mut() {
-        push.deferred = false;
+        push.defer = DeferKind::None;
+    }
+    shared.streaming_flush_at = None;
+}
+
+/// Release every `Streaming` batch (and any `Thinking` batch ordered before
+/// it) for immediate durable push. Returns `true` iff at least one `Streaming`
+/// batch was released (leaving `Thinking`-only queues untouched).
+fn release_streaming_deferred(shared: &mut Shared) -> bool {
+    shared.streaming_flush_at = None;
+    let Some(last_streaming) = shared
+        .pending
+        .iter()
+        .rposition(|push| push.defer == DeferKind::Streaming)
+    else {
+        return false;
+    };
+    for push in shared.pending.iter_mut().take(last_streaming + 1) {
+        push.defer = DeferKind::None;
+    }
+    true
+}
+
+/// Upgrade any queued `Thinking` batches to `Streaming` when a `Streaming`
+/// batch is queued behind them, keeping batch order intact on the 30s timer
+/// or peer downgrade.
+fn upgrade_thinking_for_streaming(shared: &mut Shared) {
+    for push in shared.pending.iter_mut() {
+        if push.defer == DeferKind::Thinking {
+            push.defer = DeferKind::Streaming;
+        }
     }
 }
 
@@ -532,7 +618,13 @@ struct Shared {
     /// gap must be repaired rather than skipped.
     gap_repair: bool,
     flush_at: Option<tokio::time::Instant>,
+    /// W3-4: 30s safety ceiling while `DeferKind::Streaming` batches are held.
+    streaming_flush_at: Option<tokio::time::Instant>,
     force_flush: bool,
+    /// Live peer/ephemeral capability state negotiated on the active WS
+    /// session (guarded under the same mutex as `pending` so peer downgrades
+    /// and streaming enqueues serialize atomically).
+    peer_state: ChatPeerState,
     /// The wait before the next retry of an ACK whose local write failed
     /// (zero: none failed since the last success).
     ack_retry: Duration,
@@ -548,14 +640,23 @@ impl Shared {
             self.in_flight = None;
         }
         self.pending.retain(|p| p.batch_id != batch_id);
+        let front_due = self
+            .pending
+            .front()
+            .is_some_and(|p| p.defer == DeferKind::None);
         if self.pending.is_empty() {
             self.force_flush = false;
             self.flush_at = None;
-        } else if self.force_flush {
-            self.retry_at = Some(tokio::time::Instant::now());
+            self.streaming_flush_at = None;
+        } else if front_due {
+            if self.force_flush {
+                self.retry_at = Some(tokio::time::Instant::now());
+            }
+        } else {
+            self.force_flush = false;
         }
         if self.quota_blocked {
-            if self.pending.is_empty() {
+            if !front_due {
                 self.quota_blocked = false;
                 self.retry_at = None;
             } else {
@@ -695,6 +796,12 @@ pub struct ChatStatsSnapshot {
     pub unreadable_rows: u64,
     /// The room said it is a stub (see [`ChatEvent::Stubbed`]).
     pub stubbed: bool,
+    /// True while joined to a Wave 3 room supporting `FRAME.stream`/`FRAME.peers`.
+    pub ephemeral: bool,
+    /// Number of other distinct ready devices currently in the room.
+    pub peers: u64,
+    /// True iff every other connected device supports `ephemeral`.
+    pub all_ephemeral: bool,
 }
 
 // ── the client ──────────────────────────────────────────────────────────────
@@ -704,10 +811,13 @@ pub struct ChatClient {
     sink: Arc<dyn ChatDocSink>,
     shared: Arc<Mutex<Shared>>,
     events: broadcast::Sender<ChatEvent>,
+    peer_state: watch::Receiver<ChatPeerState>,
     shutdown: watch::Sender<bool>,
     nudge: mpsc::Sender<()>,
     probe: mpsc::Sender<()>,
     redial: mpsc::Sender<()>,
+    stream_tx: mpsc::Sender<Vec<u8>>,
+    ephemeral_flush_interval: Duration,
     flags: Arc<Flags>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -955,12 +1065,15 @@ impl ChatClient {
         wake: Option<broadcast::Receiver<()>>,
     ) -> Result<Self, SyncError> {
         let (events, _) = broadcast::channel(256);
+        let (peer_state_tx, peer_state_rx) = watch::channel(ChatPeerState::default());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (ready_tx, ready_rx) = oneshot::channel();
         let (nudge_tx, nudge_rx) = mpsc::channel(1);
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let (redial_tx, redial_rx) = mpsc::channel(1);
+        let (stream_tx, stream_rx) = mpsc::channel(64);
         let (sync_tx, sync_rx) = mpsc::channel(1);
+        let ephemeral_flush_interval = tuning.ephemeral_flush_interval;
         // One live client per document's outbox: wait for a previous client
         // of this document (and every task of it) to stop BEFORE loading
         // the queue it was pushing and retiring.
@@ -992,7 +1105,7 @@ impl ChatClient {
                     // The server may have accepted this batch before a crash.
                     // Never change its payload under the restored batch ID.
                     sent: true,
-                    deferred: false,
+                    defer: DeferKind::None,
                 }),
         );
         let shared = Arc::new(Mutex::new(restored));
@@ -1007,10 +1120,12 @@ impl ChatClient {
             connector,
             tuning,
             events: events.clone(),
+            peer_state_tx,
             shutdown: shutdown_rx,
             nudge_rx,
             probe_rx,
             redial_rx,
+            stream_rx,
             flags: flags.clone(),
             resumed: false,
             cursor_amnesty_done: std::sync::atomic::AtomicBool::new(false),
@@ -1032,10 +1147,13 @@ impl ChatClient {
                 sink: sink_for_client,
                 shared,
                 events,
+                peer_state: peer_state_rx,
                 shutdown: shutdown_tx,
                 nudge: nudge_tx,
                 probe: probe_tx,
                 redial: redial_tx,
+                stream_tx,
+                ephemeral_flush_interval,
                 flags,
                 task: Some(task),
             }),
@@ -1054,6 +1172,37 @@ impl ChatClient {
         self.events.subscribe()
     }
 
+    /// Current peer count and `ephemeral` capability state advertised by the
+    /// active room session (W3-4).
+    pub fn peer_state(&self) -> ChatPeerState {
+        *self.peer_state.borrow()
+    }
+
+    /// Watch live peer count and `ephemeral` capability transitions (W3-4).
+    pub fn watch_peer_state(&self) -> watch::Receiver<ChatPeerState> {
+        let mut rx = self.peer_state.clone();
+        let _ = rx.borrow_and_update();
+        rx
+    }
+
+    /// Send an ephemeral streaming delta (`FRAME.stream`, 0x0c) over the live
+    /// WebSocket without queuing to the durable outbox or awaiting an `ack`
+    /// (W3-4). Seals with [`RoomCipher::seal_stream`] when joined to `e2e1`.
+    /// Returns `false` when disconnected, stubbed, oversized/empty, or on an
+    /// Edge that did not advertise `ephemeral: true`.
+    pub fn broadcast_ephemeral(&self, payload: Vec<u8>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if payload.is_empty()
+            || payload.len() > MAX_PUSH_BYTES
+            || !self.flags.connected.load(Relaxed)
+            || self.flags.stubbed.load(Relaxed)
+            || !self.peer_state().ephemeral
+        {
+            return false;
+        }
+        self.stream_tx.try_send(payload).is_ok()
+    }
+
     /// Queue one local update batch for push (a fresh batch id is minted; the
     /// batch survives reconnects until acked — the server dedupes replays).
     ///
@@ -1062,7 +1211,28 @@ impl ChatClient {
     /// on every reconnect — the exact wedge class chat2 replaces. The ops
     /// stay in the local doc and reach peers via the next checkpoint.
     pub fn enqueue_update(&self, bytes: Vec<u8>) {
-        self.enqueue(bytes, false);
+        self.enqueue(bytes, DeferKind::None);
+    }
+
+    /// Queue an active streaming delta with viewer-aware ephemeral deferral
+    /// (W3-4):
+    /// - When connected to an `ephemeral`-capable server AND (`peers == 0` OR
+    ///   `all_ephemeral == true`): relays via `FRAME.stream` only if `peers > 0`
+    ///   (skipping intermediate wire pushes when nobody else is viewing), and
+    ///   coalesces into the durable outbox with a 30s safety flush cap until a
+    ///   boundary flush, eager write, or legacy-peer downgrade.
+    /// - Otherwise (legacy viewer online, older Edge, or offline): falls back
+    ///   transparently to immediate durable pushes ([`Self::enqueue_update`]).
+    pub fn enqueue_streaming_update(&self, bytes: Vec<u8>) {
+        let peers = self.peer_state();
+        if !peers.can_defer_durable() {
+            self.enqueue(bytes, DeferKind::None);
+            return;
+        }
+        if peers.should_stream_ephemeral() {
+            let _ = self.broadcast_ephemeral(bytes.clone());
+        }
+        self.enqueue(bytes, DeferKind::Streaming);
     }
 
     /// Queue an update that does not justify a push of its own (a commit
@@ -1072,10 +1242,13 @@ impl ChatClient {
     /// at a segment boundary. Thinking then costs no durable writes beyond
     /// the pushes a turn makes anyway.
     pub fn enqueue_deferred_update(&self, bytes: Vec<u8>) {
-        self.enqueue(bytes, true);
+        if self.peer_state().should_stream_ephemeral() {
+            let _ = self.broadcast_ephemeral(bytes.clone());
+        }
+        self.enqueue(bytes, DeferKind::Thinking);
     }
 
-    fn enqueue(&self, bytes: Vec<u8>, deferred: bool) {
+    fn enqueue(&self, bytes: Vec<u8>, requested: DeferKind) {
         if bytes.len() > MAX_PUSH_BYTES {
             use std::sync::atomic::Ordering::Relaxed;
             tracing::error!(
@@ -1104,6 +1277,7 @@ impl ChatClient {
             && let Some(merged) = self.sink.coalesce_updates(&old, &bytes)
         {
             let mut shared = lock(&self.shared);
+            let can_defer = shared.peer_state.can_defer_durable();
             if let Some(last) = shared.pending.back_mut()
                 && last.batch_id == batch_id
                 && !last.sent
@@ -1111,23 +1285,52 @@ impl ChatClient {
                 && self.sink.update_outbox(&batch_id, &merged).is_ok()
             {
                 last.bytes = merged;
-                if deferred {
-                    return;
+                // Re-check capability under the lock so a racing peer downgrade
+                // cannot strand a streaming delta behind a deferred timer.
+                let kind = if requested == DeferKind::Streaming && !can_defer {
+                    DeferKind::None
+                } else {
+                    requested
+                };
+                match kind {
+                    DeferKind::Thinking => return,
+                    DeferKind::Streaming => {
+                        if last.defer == DeferKind::Thinking {
+                            last.defer = DeferKind::Streaming;
+                        }
+                        if last.defer == DeferKind::Streaming {
+                            upgrade_thinking_for_streaming(&mut shared);
+                            shared.streaming_flush_at.get_or_insert_with(|| {
+                                tokio::time::Instant::now() + self.ephemeral_flush_interval
+                            });
+                            drop(shared);
+                            let _ = self.nudge.try_send(());
+                        }
+                        return;
+                    }
+                    DeferKind::None => {
+                        release_all_deferred(&mut shared);
+                        shared.flush_at.get_or_insert_with(|| {
+                            tokio::time::Instant::now() + Duration::from_secs(2)
+                        });
+                        drop(shared);
+                        let _ = self.nudge.try_send(());
+                        return;
+                    }
                 }
-                release_deferred(&mut shared);
-                shared
-                    .flush_at
-                    .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
-                drop(shared);
-                let _ = self.nudge.try_send(());
-                return;
             }
         }
-        {
+        let nudge = {
             // The outbox writes below run under `shared`. That is allowed
             // only because they are storage-only (see the `ChatDocSink`
             // lock contract): nothing here may export or import the doc.
             let mut shared = lock(&self.shared);
+            let kind =
+                if requested == DeferKind::Streaming && !shared.peer_state.can_defer_durable() {
+                    DeferKind::None
+                } else {
+                    requested
+                };
             let batch_id = uuid::Uuid::new_v4().to_string();
             let persisted = self.sink.enqueue_outbox(&batch_id, &bytes).is_ok();
             if !persisted {
@@ -1135,32 +1338,49 @@ impl ChatClient {
                 shared.retry_at = Some(tokio::time::Instant::now() + Duration::from_secs(1));
                 let _ = self.events.send(ChatEvent::PushRejected);
             }
-            if !deferred {
-                // Batches stay in order: whatever was held goes out first.
-                release_deferred(&mut shared);
+            match kind {
+                DeferKind::None => {
+                    // Batches stay in order: whatever was held goes out first.
+                    release_all_deferred(&mut shared);
+                }
+                DeferKind::Streaming => {
+                    upgrade_thinking_for_streaming(&mut shared);
+                }
+                DeferKind::Thinking => {}
             }
             shared.pending.push_back(PendingPush {
                 batch_id,
                 bytes,
                 persisted,
                 sent: false,
-                deferred,
+                defer: kind,
             });
-            if deferred {
-                return;
+            match kind {
+                DeferKind::Thinking => false,
+                DeferKind::Streaming => {
+                    shared.streaming_flush_at.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + self.ephemeral_flush_interval
+                    });
+                    true
+                }
+                DeferKind::None => {
+                    shared.flush_at.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + Duration::from_secs(2)
+                    });
+                    true
+                }
             }
-            shared
-                .flush_at
-                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(2));
+        };
+        if nudge {
+            let _ = self.nudge.try_send(());
         }
-        let _ = self.nudge.try_send(());
     }
 
     /// Force the currently queued durable batch now (Run/Steer/Interrupt/
     /// completion boundaries will use this hook). Does not alter local docs.
     pub fn flush_pending(&self) {
         let mut shared = lock(&self.shared);
-        release_deferred(&mut shared);
+        release_all_deferred(&mut shared);
         shared.force_flush = true;
         drop(shared);
         let _ = self.nudge.try_send(());
@@ -1203,14 +1423,8 @@ impl ChatClient {
     pub fn stats(&self) -> ChatStatsSnapshot {
         use std::sync::atomic::Ordering::Relaxed;
         let shared = lock(&self.shared);
-        let server = shared.server.unwrap_or(wire::StateHeader {
-            head_seq: 0,
-            seq_floor: 0,
-            checkpoint_seq: 0,
-            checkpoint_size: 0,
-            row_count: 0,
-            row_bytes: 0,
-        });
+        let server = shared.server.unwrap_or_default();
+        let peer_state = shared.peer_state;
         ChatStatsSnapshot {
             connected: self.flags.connected.load(Relaxed),
             server_known: shared.server.is_some(),
@@ -1231,6 +1445,9 @@ impl ChatClient {
             server_resets: self.flags.server_resets.load(Relaxed),
             unreadable_rows: self.flags.unreadable_rows.load(Relaxed),
             stubbed: self.flags.stubbed.load(Relaxed),
+            ephemeral: peer_state.ephemeral,
+            peers: peer_state.peers,
+            all_ephemeral: peer_state.all_ephemeral,
         }
     }
 

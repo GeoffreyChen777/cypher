@@ -1523,6 +1523,9 @@ impl<'r> RunLoop<'r> {
         };
         inner.fail_orphaned_subagents(chat_id, owner_reason);
         inner.remove_run(chat_id, run_id);
+        if let Some(host) = inner.doc_host() {
+            host.flush_chat_sync(chat_id);
+        }
         inner.finish_point(chat_id, FinishPoint::Removed);
         // Only while this run still owns the row: a run dispatched since the
         // removal above shows its own status, not this one's end.

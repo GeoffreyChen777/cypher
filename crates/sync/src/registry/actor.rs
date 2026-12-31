@@ -10,6 +10,7 @@ pub(super) struct Actor {
     pub(super) connector: Arc<dyn TextConnector>,
     pub(super) tuning: RegistryTuning,
     pub(super) events: broadcast::Sender<RegistryEvent>,
+    pub(super) presence_mode_tx: watch::Sender<PresenceMode>,
     pub(super) shutdown: watch::Receiver<bool>,
     pub(super) nudge_rx: mpsc::Receiver<()>,
     pub(super) probe_rx: mpsc::Receiver<()>,
@@ -17,7 +18,7 @@ pub(super) struct Actor {
     pub(super) presence_rx: mpsc::Receiver<(i64, Option<serde_json::Value>)>,
     pub(super) notify_rx: mpsc::Receiver<NotifyRequest>,
     pub(super) notify_waiters: HashMap<String, oneshot::Sender<NotifyReply>>,
-    pub(super) presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
+    pub(super) presence: Arc<Mutex<PresenceState>>,
     pub(super) stats: Arc<Stats>,
     pub(super) transport: Option<Arc<dyn RegistryTransport>>,
     pub(super) sync_busy: Arc<std::sync::atomic::AtomicBool>,
@@ -167,6 +168,7 @@ impl Actor {
             let session_started = tokio::time::Instant::now();
             match self.run_session(pipe, &mut ready, &mut wake).await {
                 SessionEnd::Stop => {
+                    self.reset_presence_mode();
                     self.fail_notify_waiters();
                     return;
                 }
@@ -180,6 +182,7 @@ impl Actor {
                     self.stats
                         .notify_supported
                         .store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.reset_presence_mode();
                     self.fail_notify_waiters();
                     self.stats
                         .disconnects
@@ -362,7 +365,8 @@ impl Actor {
                                 let now = tokio::time::Instant::now();
                                 let mut map = lock(&presence);
                                 for (device, at) in pull.presence {
-                                    map.insert(device, (at, now));
+                                    map.gone.remove(&device);
+                                    map.live.insert(device, (at, now));
                                 }
                                 stats.server_known.store(true, Relaxed);
                                 stats.last_pushed_ms.store(now_ms(), Relaxed);
@@ -508,6 +512,8 @@ impl Actor {
             trust,
             clients,
             notify,
+            conn_presence,
+            legacy_peers,
         })) = state
         else {
             tracing::warn!("registry: no state frame within deadline");
@@ -525,15 +531,24 @@ impl Actor {
                 tracing::info!("registry: server behind local state; re-seeding");
             }
         }
+        let mode = PresenceMode {
+            conn_presence,
+            legacy_peers: if conn_presence { legacy_peers } else { true },
+        };
         {
             let now = tokio::time::Instant::now();
             let mut map = lock(&self.presence);
+            if conn_presence {
+                map.live.clear();
+            }
             for (device, at) in presence {
-                map.insert(device, (at, now));
+                map.gone.remove(&device);
+                map.live.insert(device, (at, now));
             }
         }
         // Before `connected`: a reader that sees the session joined also sees
         // its head and negotiated capabilities.
+        self.presence_mode_tx.send_replace(mode);
         self.stats
             .trust_head
             .store(trust.map_or(NO_TRUST_HEAD, |head| head.length), Relaxed);
@@ -552,6 +567,7 @@ impl Actor {
             let _ = ready.send(Ok(()));
         }
         let _ = self.events.send(RegistryEvent::Connected);
+        let _ = self.events.send(RegistryEvent::PresenceMode(mode));
         if let Some(head) = trust {
             let _ = self.events.send(RegistryEvent::Trust {
                 length: head.length,
@@ -715,6 +731,16 @@ impl Actor {
         true
     }
 
+    /// Reset connection-derived presence mode on disconnect.
+    fn reset_presence_mode(&self) {
+        let prev = *self.presence_mode_tx.borrow();
+        let next = PresenceMode::default();
+        if prev != next {
+            self.presence_mode_tx.send_replace(next);
+            let _ = self.events.send(RegistryEvent::PresenceMode(next));
+        }
+    }
+
     /// Fail every in-flight and queued `notify` waiter immediately so callers
     /// fall back to HTTP without waiting out their request timeouts.
     fn fail_notify_waiters(&mut self) {
@@ -755,8 +781,26 @@ impl Actor {
                 let _ = self.events.send(RegistryEvent::Applied);
             }
             ServerFrame::Presence { device, at } => {
-                lock(&self.presence).insert(device, (at, tokio::time::Instant::now()));
+                let mut map = lock(&self.presence);
+                map.gone.remove(&device);
+                map.live.insert(device, (at, tokio::time::Instant::now()));
+                drop(map);
                 let _ = self.events.send(RegistryEvent::Presence);
+            }
+            ServerFrame::PresenceGone { device, at } => {
+                let mut map = lock(&self.presence);
+                map.live.remove(&device);
+                map.gone.insert(device.clone(), at);
+                drop(map);
+                let _ = self.events.send(RegistryEvent::PresenceGone { device, at });
+            }
+            ServerFrame::PresenceMode { legacy_peers } => {
+                let mode = PresenceMode {
+                    conn_presence: true,
+                    legacy_peers,
+                };
+                self.presence_mode_tx.send_replace(mode);
+                let _ = self.events.send(RegistryEvent::PresenceMode(mode));
             }
             ServerFrame::ProbeOk { .. } => {
                 self.stats.last_pushed_ms.store(now_ms(), Relaxed);
@@ -770,7 +814,14 @@ impl Actor {
                 trust,
                 clients,
                 notify,
+                conn_presence,
+                legacy_peers,
             } => {
+                let mode = PresenceMode {
+                    conn_presence,
+                    legacy_peers: if conn_presence { legacy_peers } else { true },
+                };
+                self.presence_mode_tx.send_replace(mode);
                 self.stats.notify_supported.store(notify, Relaxed);
                 if clients.is_some() {
                     *lock(&self.stats.clients) = clients;
@@ -791,9 +842,15 @@ impl Actor {
                 self.stats.server_known.store(true, Relaxed);
                 let now = tokio::time::Instant::now();
                 let mut map = lock(&self.presence);
-                for (device, at) in presence {
-                    map.insert(device, (at, now));
+                if conn_presence {
+                    map.live.clear();
                 }
+                for (device, at) in presence {
+                    map.gone.remove(&device);
+                    map.live.insert(device, (at, now));
+                }
+                drop(map);
+                let _ = self.events.send(RegistryEvent::PresenceMode(mode));
                 let _ = self.events.send(RegistryEvent::Applied);
             }
             ServerFrame::Error { code, message } => {

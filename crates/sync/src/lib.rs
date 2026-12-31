@@ -24,12 +24,14 @@ pub(crate) mod stream_preview;
 mod types;
 
 pub use chat_client::{
-    AckError, ChatClient, ChatDocSink, ChatEvent, ChatStatsSnapshot, ChatTransport, ChatTuning,
-    CheckpointFetcher,
+    AckError, ChatClient, ChatDocSink, ChatEvent, ChatPeerState, ChatStatsSnapshot, ChatTransport,
+    ChatTuning, CheckpointFetcher,
 };
 pub use outbox_lease::{OutboxLease, OutboxLeases};
 pub use registry::frames::E2eHead;
-pub use registry::{RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning};
+pub use registry::{
+    PresenceMode, RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning,
+};
 pub use store::{ChatReadRootRow, ConversionRow, DocWrite, DocsStore, StoreError, StoredDoc};
 pub use types::{RoomStatsSnapshot, StaticUrl, SyncError, UrlProvider};
 

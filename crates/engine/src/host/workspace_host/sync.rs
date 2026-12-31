@@ -78,13 +78,16 @@ impl WorkspaceHost {
                 match client_result {
                     Ok(client) => {
                         let client = Arc::new(client);
-                        client.set_presence(now_ms());
                         let mut events = client.events();
                         if token_revoked(&token).await {
                             return;
                         }
                         let Some(inner) = weak.upgrade() else { return };
+                        let mut was_relaxed = client.presence_mode().is_relaxed();
                         *lock(&inner.room) = Some(client.clone());
+                        // Send initial presence immediately (carrying pending
+                        // viewport activity if any) and stamp last_presence_beat.
+                        inner.presence_tick_now(true);
                         // A transport-backed client is ready local-first,
                         // before either HTTP or WS has returned server truth.
                         // Do not open the orphan-sweep gate until the first
@@ -116,9 +119,8 @@ impl WorkspaceHost {
                                                 crate::device_trust::RegistryTrust::Joined,
                                             );
                                             inner.signal_e2e(crate::e2e::RegistryE2e::Joined);
-                                        }
-                                        if event == cypher_sync::RegistryEvent::Connected {
                                             inner.wake_relay_probe(ExpediteScope::RecentDay);
+                                            inner.presence_tick_now(true);
                                         }
                                         if lock(&inner.room)
                                             .as_ref()
@@ -133,6 +135,23 @@ impl WorkspaceHost {
                                         let Some(inner) = weak.upgrade() else { return };
                                         inner.publish();
                                     }
+                                    Ok(cypher_sync::RegistryEvent::PresenceGone { device, at }) => {
+                                        let Some(inner) = weak.upgrade() else { return };
+                                        inner.mark_peer_gone(&device, at);
+                                        inner.publish();
+                                    }
+                                    Ok(cypher_sync::RegistryEvent::PresenceMode(mode)) => {
+                                        let Some(inner) = weak.upgrade() else { return };
+                                        let now_relaxed = mode.is_relaxed();
+                                        // When `legacyPeers` flips false -> true while connected,
+                                        // beat immediately so the newly joined legacy peer sees
+                                        // us online without waiting for the 15s tick.
+                                        if was_relaxed && !now_relaxed && mode.conn_presence {
+                                            inner.presence_tick_now(false);
+                                        }
+                                        was_relaxed = now_relaxed;
+                                        inner.publish();
+                                    }
                                     Ok(cypher_sync::RegistryEvent::Trust { length, e2e }) => {
                                         let Some(inner) = weak.upgrade() else { return };
                                         inner.signal_trust(
@@ -144,12 +163,15 @@ impl WorkspaceHost {
                                     }
                                     Ok(cypher_sync::RegistryEvent::Disconnected) => {
                                         let Some(inner) = weak.upgrade() else { return };
+                                        was_relaxed = false;
                                         inner.signal_trust(crate::device_trust::RegistryTrust::Left);
                                         inner.signal_e2e(crate::e2e::RegistryE2e::Left);
                                     }
                                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                         let Some(inner) = weak.upgrade() else { return };
+                                        was_relaxed = inner.presence_relaxed();
                                         inner.report_trust_session();
+                                        inner.publish();
                                     }
                                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                                 },
@@ -301,7 +323,7 @@ pub(super) async fn workspace_task(
             }
             _ = presence.tick() => {
                 let Some(inner) = weak.upgrade() else { break };
-                inner.presence_tick();
+                inner.periodic_presence_tick(tokio::time::Instant::now());
                 // Re-publish on the same cadence: remote heartbeats decay when a
                 // device goes silent, and watchers (the UI online dot, "host
                 // offline" hints) need a tick to observe that staleness.

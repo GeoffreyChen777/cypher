@@ -159,6 +159,16 @@ impl ChatDocSink for EngineChatSink {
         self.persist_with_cursor(cursor);
     }
 
+    fn apply_ephemeral(&self, bytes: &[u8]) {
+        let Some(doc) = self.doc.upgrade() else {
+            return;
+        };
+        if let Err(err) = doc.doc().import(bytes) {
+            tracing::warn!(chat = %self.chat_id, error = %err,
+                "chat2 sink: ephemeral stream import failed; dropping delta");
+        }
+    }
+
     fn apply_checkpoint(&self, bytes: &[u8], cursor: u64) -> Result<(), String> {
         let doc = self.doc.upgrade().ok_or("doc evicted")?;
         doc.doc()

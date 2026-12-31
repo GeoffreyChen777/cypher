@@ -16,6 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cypher_e2e::envelope::{self, CHECKPOINT_ID_LEN, ROOM};
 use cypher_e2e::{Binding, ContentKey, Refusal};
 
+/// Fixed AAD `batch_id` binding for `e2e1` `FRAME.stream` (0x0c) payloads
+/// (W3-4). `FRAME.stream` carries `{ device }` without a per-batch id and uses
+/// envelope kind `"row"` so Edge's header validator accepts it untouched;
+/// Rust and Swift clients share this exact constant for domain separation from
+/// UUID-keyed durable rows and cross-client interop.
+pub const EPHEMERAL_STREAM_BATCH_ID: &str = "stream";
+
 /// Where a chat's keys come from. The engine implements it over its key
 /// ring and the chat's registry row.
 ///
@@ -135,6 +142,18 @@ impl RoomCipher {
             },
             update,
         ))
+    }
+
+    /// Seal an ephemeral streaming delta (`FRAME.stream`, 0x0c) as a `"row"`
+    /// envelope bound to [`EPHEMERAL_STREAM_BATCH_ID`] and `device`.
+    pub fn seal_stream(&self, device: &str, update: &[u8]) -> Option<Vec<u8>> {
+        self.seal_row(EPHEMERAL_STREAM_BATCH_ID, device, update)
+    }
+
+    /// Open an ephemeral streaming delta (`FRAME.stream`, 0x0c) bound to
+    /// [`EPHEMERAL_STREAM_BATCH_ID`] and the frame's `device`.
+    pub fn open_stream(&self, device: &str, sealed: &[u8]) -> Result<Vec<u8>, Refusal> {
+        self.open_row(EPHEMERAL_STREAM_BATCH_ID, device, sealed)
     }
 
     /// Open a row with the keys held, refreshing them once on an unknown
@@ -349,5 +368,24 @@ mod tests {
         assert_eq!(&after[8..16], &new.id());
         assert_eq!(c.open_row("b1", "d", &before).unwrap(), b"old");
         assert_eq!(c.open_row("b2", "d", &after).unwrap(), b"new");
+    }
+
+    #[test]
+    fn ephemeral_stream_round_trips_as_row_envelope_and_separates_from_durable_rows() {
+        let key = ContentKey::generate();
+        let c = cipher(vec![key]);
+        let sealed = c.seal_stream("dev-a", b"live delta").unwrap();
+        assert_eq!(&sealed[..4], b"CYE1");
+        assert_eq!(sealed[5], cypher_e2e::envelope::Kind::Row.byte());
+        assert_eq!(c.open_stream("dev-a", &sealed).unwrap(), b"live delta");
+        assert_eq!(
+            c.open_stream("dev-b", &sealed),
+            Err(Refusal::FailedAuthentication)
+        );
+        // Domain-separated from durable UUID batch ids.
+        assert_eq!(
+            c.open_row("550e8400-e29b-41d4-a716-446655440000", "dev-a", &sealed),
+            Err(Refusal::FailedAuthentication)
+        );
     }
 }

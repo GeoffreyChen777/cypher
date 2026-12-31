@@ -3,10 +3,22 @@
 
 use super::*;
 
-/// A presence heartbeat younger than this marks the device alive (3 missed
-/// beats = offline). Also the "peer is reachable" signal that clears the
-/// peer-dial cooldown.
+/// A presence heartbeat younger than this marks the device alive in legacy
+/// mode (3 missed 15s beats = offline). Also the "peer is reachable" signal
+/// that clears the peer-dial cooldown.
 pub(super) const PRESENCE_FRESH_MS: i64 = 45_000;
+/// Connection-derived presence safety TTL when `conn_presence` is active and
+/// no legacy peers are connected (W3-5: 120s safety beats, immediate offline
+/// on `presence_gone`, 180s fallback safety ceiling).
+pub(super) const CONN_PRESENCE_FRESH_MS: i64 = 180_000;
+/// Relaxed periodic presence beat interval when `conn_presence` is active,
+/// no legacy peers are connected, and no active foreground chat lease needs
+/// renewal within `ACTIVITY_LEASE_MS` (45s).
+pub(super) const CONN_PRESENCE_INTERVAL_MS: u64 = 120_000;
+/// Clamp threshold for `device.last_seen_at` when a peer disconnects via
+/// `presence_gone`: strictly past the desktop UI's 70s online window so a
+/// recently-booted peer flips offline immediately on disconnect.
+const GONE_UI_CLAMP_MS: i64 = 75_000;
 /// Relay-status probe cadence. Presence heartbeats ride the registry room, so
 /// any registry pathology (or our own room connection being down) silently
 /// starves them — and every device looks offline while its relay works fine.
@@ -181,12 +193,51 @@ pub(super) struct PresenceWatch {
 }
 
 impl WorkspaceHostInner {
-    /// Fold the 15s presence heartbeats into the device rows' `lastSeenAt`
-    /// before publishing. The row is written on boot/shutdown ONLY (server-
-    /// state hygiene), so without this overlay every device looks offline
-    /// ~70s after its boot — and a genuinely dead host is indistinguishable
-    /// from slow sync. A peer whose heartbeats resume also fires the
-    /// peer-alive hook (dial-cooldown reset), once per return.
+    /// True while connected to a Wave 3 registry room with `conn_presence`
+    /// negotiated and no legacy peers connected.
+    pub(super) fn presence_relaxed(&self) -> bool {
+        lock(&self.room)
+            .as_ref()
+            .is_some_and(|room| room.presence_mode().is_relaxed())
+    }
+
+    /// Active peer freshness window: 180s in relaxed `conn_presence` mode,
+    /// 45s in legacy mode or while disconnected.
+    pub(super) fn presence_fresh_ms(&self) -> i64 {
+        if self.presence_relaxed() {
+            CONN_PRESENCE_FRESH_MS
+        } else {
+            PRESENCE_FRESH_MS
+        }
+    }
+
+    /// Record an authoritative `presence_gone` disconnect for `device_id`
+    /// (W3-5): drop cached freshness immediately and disarm the deaf-socket
+    /// tripwire if all live peers left cleanly.
+    pub(super) fn mark_peer_gone(&self, device_id: &str, at: i64) {
+        lock(&self.presence_seen).remove(device_id);
+        lock(&self.presence_gone).insert(device_id.to_string(), at);
+        lock(&self.presence_alive).remove(device_id);
+        let no_live_peers = lock(&self.room)
+            .as_ref()
+            .is_some_and(|room| room.presence().is_empty());
+        if no_live_peers {
+            // Receiving `presence_gone` itself proves the room socket is
+            // delivering frames cleanly — disarm so a clean peer leave does
+            // not fire the deaf-socket probe/redial tripwire.
+            let mut watch = lock(&self.presence_watch);
+            watch.armed = false;
+            watch.dark_since_ms = 0;
+            watch.probed = false;
+        }
+    }
+
+    /// Fold presence heartbeats into the device rows' `lastSeenAt` before
+    /// publishing. The row is written on boot/shutdown ONLY (server-state
+    /// hygiene), so without this overlay every device looks offline ~70s after
+    /// its boot — and a genuinely dead host is indistinguishable from slow
+    /// sync. A peer whose heartbeats resume also fires the peer-alive hook
+    /// (dial-cooldown reset), once per return.
     pub(super) fn overlay_presence(&self, devices: &mut [Device]) {
         let mut alive_peers: Vec<String> = Vec::new();
         {
@@ -195,11 +246,24 @@ impl WorkspaceHostInner {
             // a dead registry room must never fake an offline badge for
             // devices whose relay connection is fine.
             let room = lock(&self.room);
+            let relaxed = room
+                .as_ref()
+                .is_some_and(|room| room.presence_mode().is_relaxed());
+            let fresh_ms = if relaxed {
+                CONN_PRESENCE_FRESH_MS
+            } else {
+                PRESENCE_FRESH_MS
+            };
             let live_map = room
                 .as_ref()
                 .map(|room| room.presence())
                 .unwrap_or_default();
+            let room_gone = room
+                .as_ref()
+                .map(|room| room.gone_peers())
+                .unwrap_or_default();
             let mut seen = lock(&self.presence_seen);
+            let mut gone = lock(&self.presence_gone);
             let now = now_ms();
             let mut live_fresh_peers = 0usize;
             for device in devices.iter_mut() {
@@ -210,13 +274,28 @@ impl WorkspaceHostInner {
                     device.last_seen_at = chrono::DateTime::<Utc>::from_timestamp_millis(now);
                     continue;
                 }
-                // Freshest of the live presence entry and the cache: the room
-                // map's 30s TTL (and its empty state right after a rejoin)
-                // must not erase freshness this engine already witnessed — the
-                // device is offline only once heartbeats genuinely stop
-                // arriving for the UI's whole online window.
                 let live = live_map.get(&device.id).copied();
-                if live.is_some_and(|ms| now.saturating_sub(ms) < PRESENCE_FRESH_MS) {
+                if live.is_some() {
+                    gone.remove(&device.id);
+                } else if room_gone.contains_key(&device.id) || gone.contains_key(&device.id) {
+                    // Explicit disconnect via `presence_gone`: offline right
+                    // away, even if the device's boot-time `lastSeenAt` row
+                    // would still fall inside the UI's 70s online window.
+                    seen.remove(&device.id);
+                    if let Some(clamped) =
+                        chrono::DateTime::<Utc>::from_timestamp_millis(now - GONE_UI_CLAMP_MS)
+                        && device.last_seen_at.is_some_and(|prev| prev > clamped)
+                    {
+                        device.last_seen_at = Some(clamped);
+                    }
+                    continue;
+                }
+                // Freshest of the live presence entry and the cache: the room
+                // map's TTL (and its empty state right after a rejoin) must not
+                // erase freshness this engine already witnessed — the device is
+                // offline only once heartbeats genuinely stop arriving for the
+                // active freshness window (or `presence_gone` arrives).
+                if live.is_some_and(|ms| now.saturating_sub(ms) < fresh_ms) {
                     live_fresh_peers += 1;
                 }
                 let cached = seen.get(&device.id).copied();
@@ -224,12 +303,18 @@ impl WorkspaceHostInner {
                     continue;
                 };
                 seen.insert(device.id.clone(), ms);
-                if let Some(at) = chrono::DateTime::<Utc>::from_timestamp_millis(ms)
+                let is_fresh = now.saturating_sub(ms) < fresh_ms;
+                // Under relaxed `conn_presence` (120s safety beats, 180s TTL),
+                // stamp `now` on the in-memory Device overlay while the peer is
+                // live so downstream UIs using a 70s `last_seen_at` threshold
+                // keep showing the peer online between 120s beats.
+                let overlay_ms = if relaxed && is_fresh { now } else { ms };
+                if let Some(at) = chrono::DateTime::<Utc>::from_timestamp_millis(overlay_ms)
                     && device.last_seen_at.is_none_or(|prev| prev < at)
                 {
                     device.last_seen_at = Some(at);
                 }
-                if now.saturating_sub(ms) < PRESENCE_FRESH_MS {
+                if is_fresh {
                     alive_peers.push(device.id.clone());
                 }
             }
@@ -316,34 +401,98 @@ impl WorkspaceHostInner {
     /// an extra presence beat. `false` when there is no live socket to carry
     /// it, which is the caller's cue to spend an HTTP request instead.
     pub(super) fn beat_activity_now(&self) -> bool {
-        let Some(activity) = self
+        let Some(edge) = self.config.edge.as_ref() else {
+            return false;
+        };
+        let Some(activity) = edge.viewport_activity.pending() else {
+            return false;
+        };
+        let sent = lock(&self.room)
+            .as_ref()
+            .is_some_and(|room| room.beat_with_activity_now(now_ms(), activity.clone()));
+        if sent {
+            edge.viewport_activity.mark_sent(&activity);
+            *lock(&self.last_presence_beat) = Some(tokio::time::Instant::now());
+        }
+        sent
+    }
+
+    /// Send a presence beat immediately (connect, reconnect, or `legacyPeers`
+    /// flipping `false -> true`). When `force_activity` is true (fresh socket
+    /// connect), carries any pending viewport activity even if its sequence was
+    /// already sent on a previous socket so Edge's new WS attachment gets it.
+    pub(super) fn presence_tick_now(&self, force_activity: bool) {
+        let Some(room) = lock(&self.room).clone() else {
+            return;
+        };
+        self.send_presence_beat(&room, tokio::time::Instant::now(), force_activity);
+    }
+
+    /// Periodic 15s presence scheduler driven by `workspace_task`:
+    /// - Legacy mode (`!conn_presence` or `legacy_peers == true`): sends a beat
+    ///   every 15s (exact pre-Wave-3 cadence).
+    /// - Relaxed `conn_presence` mode (`conn_presence && !legacy_peers`):
+    ///   - While desktop has an unsent foreground chat activity refresh
+    ///     (`foreground == true && chatId.is_some()`), sends on the 15s tick so
+    ///     Edge's 45s `ACTIVITY_LEASE_MS` stays renewed (3x safety margin, 0
+    ///     SQLite writes via W3-1 WS attachment).
+    ///   - When idle, backgrounded, off a chat, or headless, relaxes periodic
+    ///     beats to 120s (`CONN_PRESENCE_INTERVAL_MS`).
+    ///
+    /// Returns `true` iff a presence frame was queued to the room.
+    pub(super) fn periodic_presence_tick(&self, now: tokio::time::Instant) -> bool {
+        let Some(room) = lock(&self.room).clone() else {
+            return false;
+        };
+        if !room.stats().connected {
+            return false;
+        }
+        let relaxed = room.presence_mode().is_relaxed();
+        if !relaxed {
+            self.send_presence_beat(&room, now, true);
+            return true;
+        }
+        let has_unsent_fg = self
             .config
             .edge
             .as_ref()
-            .and_then(|edge| edge.viewport_activity.pending())
-        else {
+            .is_some_and(|edge| edge.viewport_activity.has_unsent_foreground_activity());
+        if has_unsent_fg {
+            self.send_presence_beat(&room, now, false);
+            return true;
+        }
+        let due = lock(&self.last_presence_beat).is_none_or(|last| {
+            now.saturating_duration_since(last)
+                >= std::time::Duration::from_millis(CONN_PRESENCE_INTERVAL_MS)
+        });
+        if !due {
             return false;
-        };
-        lock(&self.room)
-            .as_ref()
-            .is_some_and(|room| room.beat_with_activity_now(now_ms(), activity))
+        }
+        self.send_presence_beat(&room, now, false);
+        true
     }
 
-    /// Presence heartbeat — a memory-only frame on the room, never a row write.
-    /// Carries the viewport's pending activity refresh when there is one, so
-    /// that refresh costs no request of its own.
-    pub(super) fn presence_tick(&self) {
-        if let Some(room) = lock(&self.room).as_ref() {
-            let pending = self
-                .config
-                .edge
-                .as_ref()
-                .and_then(|edge| edge.viewport_activity.pending());
-            match pending {
-                Some(activity) => room.set_presence_with_activity(now_ms(), activity),
-                None => room.set_presence(now_ms()),
+    fn send_presence_beat(
+        &self,
+        room: &RegistryClient,
+        now: tokio::time::Instant,
+        force_activity: bool,
+    ) {
+        let pending = self
+            .config
+            .edge
+            .as_ref()
+            .and_then(|edge| edge.viewport_activity.pending_for_beat(force_activity));
+        match pending {
+            Some(activity) => {
+                room.set_presence_with_activity(now_ms(), activity.clone());
+                if let Some(edge) = self.config.edge.as_ref() {
+                    edge.viewport_activity.mark_sent(&activity);
+                }
             }
+            None => room.set_presence(now_ms()),
         }
+        *lock(&self.last_presence_beat) = Some(now);
     }
 }
 
@@ -464,6 +613,7 @@ impl WorkspaceHostInner {
         let Ok(devices) = lock(&self.reg).read_devices() else {
             return Vec::new();
         };
+        let fresh_ms = self.presence_fresh_ms();
         let seen = lock(&self.presence_seen);
         let mut backoff = lock(&self.relay_probe_backoff);
         let known: std::collections::HashSet<_> = devices.iter().map(|d| d.id.as_str()).collect();
@@ -476,7 +626,7 @@ impl WorkspaceHostInner {
                     return None;
                 }
                 if let Some(at) = seen.get(&device.id).copied()
-                    && wall_now.saturating_sub(at) < PRESENCE_FRESH_MS
+                    && wall_now.saturating_sub(at) < fresh_ms
                 {
                     // Only a genuine heartbeat clears the backoff. Freshness a
                     // probe granted itself must not erase that probe's own
@@ -572,9 +722,11 @@ impl WorkspaceHostInner {
                     .map(|at| at.timestamp_millis())
             })
         };
+        let fresh_ms = self.presence_fresh_ms();
         let mut seen = lock(&self.presence_seen);
         let mut backoff = lock(&self.relay_probe_backoff);
         if connected {
+            lock(&self.presence_gone).remove(device);
             seen.insert(device.to_string(), wall_now);
             // Keep an entry rather than clearing it: a device that answers
             // "alive" while its presence beat stays silent would otherwise be
@@ -588,7 +740,7 @@ impl WorkspaceHostInner {
         // re-arm an offline delay for a peer we have just observed alive.
         if !seen
             .get(device)
-            .is_some_and(|at| wall_now.saturating_sub(*at) < PRESENCE_FRESH_MS)
+            .is_some_and(|at| wall_now.saturating_sub(*at) < fresh_ms)
         {
             let last_seen_ms = seen
                 .get(device)

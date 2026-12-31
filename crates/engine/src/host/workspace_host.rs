@@ -159,6 +159,12 @@ struct WorkspaceHostInner {
     /// device's overlay back to its boot-time row `lastSeenAt` — an instant
     /// (and false) "offline" badge for a host that beat 20s ago.
     presence_seen: Mutex<std::collections::HashMap<String, i64>>,
+    /// Peers explicitly reported offline via `presence_gone` (`device -> at`,
+    /// W3-5). Cleared as soon as the peer beats or is relay-verified alive.
+    presence_gone: Mutex<std::collections::HashMap<String, i64>>,
+    /// Monotonic instant of the last presence beat we sent on the registry WS,
+    /// used to pace relaxed 120s `conn_presence` beats cleanly.
+    last_presence_beat: Mutex<Option<tokio::time::Instant>>,
     /// The peers the last presence overlay found alive: the peer-alive hook
     /// fires for a peer that was not among them (it came back), not on every
     /// heartbeat of one that never left.
@@ -254,6 +260,8 @@ impl WorkspaceHost {
                 announced: AtomicBool::new(announced),
                 evicted_tx,
                 presence_seen: Mutex::new(std::collections::HashMap::new()),
+                presence_gone: Mutex::new(std::collections::HashMap::new()),
+                last_presence_beat: Mutex::new(None),
                 presence_alive: Mutex::new(std::collections::HashSet::new()),
                 relay_probe_backoff: Mutex::new(std::collections::HashMap::new()),
                 relay_probe_wake: Arc::new(tokio::sync::Notify::new()),
@@ -338,23 +346,44 @@ impl WorkspaceHost {
     }
 
     /// Whether `device_id` reaches the room now: this device always, a
-    /// peer while its presence heartbeat is fresh. A plan question on an
-    /// offline device waits for it (docs/design/plan-asks.md).
+    /// peer while its presence heartbeat is fresh (180s safety TTL under
+    /// `conn_presence` without legacy peers, 45s otherwise, and immediately
+    /// false upon `presence_gone`). A plan question on an offline device waits
+    /// for it (docs/design/plan-asks.md).
     pub fn device_online(&self, device_id: &str) -> bool {
         if device_id == self.inner.config.device_id {
             return true;
         }
         let now = now_ms();
-        if lock(&self.inner.presence_seen)
-            .get(device_id)
-            .is_some_and(|at| now.saturating_sub(*at) < presence::PRESENCE_FRESH_MS)
-        {
-            return true;
+        let fresh_ms = self.inner.presence_fresh_ms();
+        if let Some(room) = lock(&self.inner.room).as_ref() {
+            if room
+                .presence()
+                .get(device_id)
+                .copied()
+                .is_some_and(|at| now.saturating_sub(at) < fresh_ms)
+            {
+                return true;
+            }
+            if room.is_peer_gone(device_id) {
+                return false;
+            }
         }
+        if lock(&self.inner.presence_gone).contains_key(device_id) {
+            return false;
+        }
+        lock(&self.inner.presence_seen)
+            .get(device_id)
+            .is_some_and(|at| now.saturating_sub(*at) < fresh_ms)
+    }
+
+    /// Current connection-derived presence mode negotiated on the registry
+    /// session (`conn_presence` / `legacyPeers`, W3-5).
+    pub fn presence_mode(&self) -> cypher_sync::PresenceMode {
         lock(&self.inner.room)
             .as_ref()
-            .and_then(|room| room.presence().get(device_id).copied())
-            .is_some_and(|at| now.saturating_sub(at) < presence::PRESENCE_FRESH_MS)
+            .map(|room| room.presence_mode())
+            .unwrap_or_default()
     }
 
     /// Tests: stamp or clear a peer device's cached presence timestamp so
@@ -365,6 +394,7 @@ impl WorkspaceHost {
         let mut seen = lock(&self.inner.presence_seen);
         match seen_ms {
             Some(at) => {
+                lock(&self.inner.presence_gone).remove(device_id);
                 seen.insert(device_id.to_string(), at);
             }
             None => {

@@ -219,9 +219,13 @@ impl DocHost {
                 // And its client stops with it: a holder may keep the
                 // evicted handle alive, and a reopen's client waits for the
                 // chat's outbox until this one is gone (one client per
-                // outbox, `OutboxLeases`).
+                // outbox, `OutboxLeases`). Flush any deferred batch first.
+                lock(&handle.chat2_feed_tx).take();
                 let client = lock(&handle.chat2).take();
-                drop(client);
+                if let Some(client) = client {
+                    client.flush_pending();
+                    drop(client);
+                }
                 // Final flush outside the map lock; ≤1s of changes could be
                 // pending in the snapshot debounce.
                 self.save_snapshot(&handle);

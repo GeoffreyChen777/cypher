@@ -11,10 +11,12 @@ pub(super) struct Actor {
     pub(super) connector: Arc<dyn BinConnector>,
     pub(super) tuning: ChatTuning,
     pub(super) events: broadcast::Sender<ChatEvent>,
+    pub(super) peer_state_tx: watch::Sender<ChatPeerState>,
     pub(super) shutdown: watch::Receiver<bool>,
     pub(super) nudge_rx: mpsc::Receiver<()>,
     pub(super) probe_rx: mpsc::Receiver<()>,
     pub(super) redial_rx: mpsc::Receiver<()>,
+    pub(super) stream_rx: mpsc::Receiver<Vec<u8>>,
     pub(super) flags: Arc<Flags>,
     /// False until the first backfill of THIS client instance completes.
     /// (Continuity is instance-scoped: a host that restores an older doc
@@ -152,6 +154,20 @@ enum SessionEnd {
     Stop,
 }
 
+/// Action requested by [`Actor::handle_frame`].
+enum FrameOutcome {
+    /// Healthy frame processed; stay in session.
+    Continue,
+    /// A peer downgrade released deferred streaming batches: push now.
+    FlushDurable,
+    /// One or more new ephemeral viewers joined while streaming batches were
+    /// deferred: broadcast the accumulated deltas over `FRAME.stream` so the
+    /// newly joined viewers catch up with 0 DO SQLite writes.
+    CatchUpStream(Vec<Vec<u8>>),
+    /// Protocol breakdown; tear down and redial.
+    Redial,
+}
+
 /// How a backoff wait ended.
 enum Waited {
     Elapsed,
@@ -287,6 +303,7 @@ impl Actor {
             let session_started = tokio::time::Instant::now();
             match self.run_session(pipe, &mut ready, &mut wake).await {
                 SessionEnd::Stop => {
+                    self.reset_peer_state_on_disconnect();
                     if let Some(preview) = self.sink.preview() {
                         preview.disconnected();
                     }
@@ -294,6 +311,7 @@ impl Actor {
                 }
                 end @ (SessionEnd::Reconnect | SessionEnd::WakeReconnect) => {
                     let woke = matches!(end, SessionEnd::WakeReconnect);
+                    self.reset_peer_state_on_disconnect();
                     if let Some(preview) = self.sink.preview() {
                         preview.disconnected();
                     }
@@ -549,6 +567,7 @@ impl Actor {
             &wire::HelloHeader {
                 cursor: hello_cursor,
                 device: &self.device_id,
+                caps: Some(wire::CHAT_CAPS),
             },
             &[],
         );
@@ -593,6 +612,16 @@ impl Actor {
         if self.cipher.is_none() && stub_room(&state_frame.header).is_some() {
             return Err(self.stubbed(first_join));
         }
+        let next_peers = if state.ephemeral {
+            ChatPeerState {
+                ephemeral: true,
+                peers: state.peers,
+                all_ephemeral: state.all_ephemeral,
+            }
+        } else {
+            ChatPeerState::default()
+        };
+        let _ = self.apply_peer_state(next_peers);
 
         // Cursor amnesty, once per client: a persisted cursor above the
         // checkpoint may be lying about what the local Loro document
@@ -761,11 +790,12 @@ impl Actor {
                             serde_json::from_value(frame.header).ok()?;
                         return Some(done.head_seq);
                     }
-                    _ => {
-                        if !self.handle_frame(frame) {
-                            return None;
-                        }
-                    }
+                    _ => match self.handle_frame(frame) {
+                        FrameOutcome::Redial => return None,
+                        FrameOutcome::Continue
+                        | FrameOutcome::FlushDurable
+                        | FrameOutcome::CatchUpStream(_) => {}
+                    },
                 }
             }
         })
@@ -845,6 +875,9 @@ impl Actor {
             let flush_at = lock(&self.shared)
                 .flush_at
                 .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
+            let streaming_flush_at = lock(&self.shared)
+                .streaming_flush_at
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
             tokio::select! {
                 _ = preview_tick.tick(), if preview.is_some() => {
                     let cursor = lock(&self.shared).cursor;
@@ -856,6 +889,11 @@ impl Actor {
                     if let Some(bytes) = p.next_frame(cursor)
                         && pipe.tx.try_send(bytes).is_err() { p.send_failed(); }
                 }
+                Some(payload) = self.stream_rx.recv() => {
+                    if !self.send_stream(pipe, payload).await {
+                        return SessionEnd::Reconnect;
+                    }
+                }
                 frame = pipe.rx.recv() => {
                     let Some(bytes) = frame else {
                         return SessionEnd::Reconnect;
@@ -865,10 +903,32 @@ impl Actor {
                         return SessionEnd::Reconnect;
                     };
                     let kind = frame.kind;
-                    if !self.handle_frame(frame) {
-                        return SessionEnd::Reconnect;
+                    match self.handle_frame(frame) {
+                        FrameOutcome::Redial => return SessionEnd::Reconnect,
+                        FrameOutcome::Continue => {}
+                        FrameOutcome::FlushDurable => {
+                            if !self.push_head(pipe).await {
+                                return SessionEnd::Reconnect;
+                            }
+                        }
+                        FrameOutcome::CatchUpStream(payloads) => {
+                            for payload in payloads {
+                                if !self.send_stream(pipe, payload).await {
+                                    return SessionEnd::Reconnect;
+                                }
+                            }
+                        }
                     }
-                    if matches!(kind, frame_type::ROW | frame_type::ACK | frame_type::STATE | frame_type::ROWS_DONE | frame_type::PROBE_OK) {
+                    if matches!(
+                        kind,
+                        frame_type::ROW
+                            | frame_type::ACK
+                            | frame_type::STATE
+                            | frame_type::ROWS_DONE
+                            | frame_type::PROBE_OK
+                            | frame_type::STREAM
+                            | frame_type::PEERS
+                    ) {
                         last_progress = tokio::time::Instant::now();
                     }
                     if kind == frame_type::PROBE_OK {
@@ -937,6 +997,20 @@ impl Actor {
                         shared.force_flush = true;
                     }
                     if !self.push_head(pipe).await { return SessionEnd::Reconnect; }
+                }
+                _ = tokio::time::sleep_until(streaming_flush_at), if streaming_flush_at < distant => {
+                    let should_push = {
+                        let mut shared = lock(&self.shared);
+                        if release_streaming_deferred(&mut shared) {
+                            shared.force_flush = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if should_push && !self.push_head(pipe).await {
+                        return SessionEnd::Reconnect;
+                    }
                 }
                 _ = tokio::time::sleep_until(quiet_probe_at) => {
                     if !self.send_probe(pipe, &mut probe_deadline).await {
@@ -1030,6 +1104,101 @@ impl Actor {
         true
     }
 
+    /// Reset peer state on disconnect, draining stale buffered ephemeral frames
+    /// and releasing any deferred streaming batches so reconnect or HTTPS
+    /// recovery persists them durably.
+    fn reset_peer_state_on_disconnect(&mut self) {
+        while self.stream_rx.try_recv().is_ok() {}
+        let _ = self.apply_peer_state(ChatPeerState::default());
+    }
+
+    /// Update the active session's [`ChatPeerState`] atomically with `pending`,
+    /// releasing deferred streaming batches on capability downgrade or
+    /// returning catch-up payloads when new ephemeral viewers join mid-stream.
+    fn apply_peer_state(&self, next: ChatPeerState) -> FrameOutcome {
+        let (changed, outcome) = {
+            let mut shared = lock(&self.shared);
+            let prev = shared.peer_state;
+            shared.peer_state = next;
+            let changed = prev != next;
+            let outcome = if !next.can_defer_durable() {
+                if release_streaming_deferred(&mut shared) {
+                    shared.force_flush = true;
+                    FrameOutcome::FlushDurable
+                } else {
+                    FrameOutcome::Continue
+                }
+            } else if next.peers > prev.peers && next.should_stream_ephemeral() {
+                // One or more ephemeral viewers joined mid-run: relay any
+                // accumulated unsent streaming deltas once via FRAME.stream so
+                // they catch up immediately with 0 DO SQLite writes and without
+                // missing Loro causal dependencies.
+                let catch_up: Vec<Vec<u8>> = if shared
+                    .pending
+                    .iter()
+                    .any(|p| p.defer == DeferKind::Streaming)
+                {
+                    shared
+                        .pending
+                        .iter()
+                        .filter(|p| !p.sent)
+                        .map(|p| p.bytes.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if catch_up.is_empty() {
+                    FrameOutcome::Continue
+                } else {
+                    FrameOutcome::CatchUpStream(catch_up)
+                }
+            } else {
+                FrameOutcome::Continue
+            };
+            (changed, outcome)
+        };
+        if changed {
+            self.peer_state_tx.send_replace(next);
+            let _ = self.events.send(ChatEvent::Peers(next));
+        }
+        outcome
+    }
+
+    /// Send one ephemeral `FRAME.stream` (0x0c) frame over the live WebSocket
+    /// without queuing to the outbox or awaiting an `ack` (W3-4).
+    async fn send_stream(&self, pipe: &mut BinPipe, payload: Vec<u8>) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if payload.is_empty() || payload.len() > MAX_PUSH_BYTES {
+            return true;
+        }
+        if !self.peer_state_tx.borrow().ephemeral || self.flags.stubbed.load(Relaxed) {
+            return true;
+        }
+        let sealed;
+        let wire_payload: &[u8] = match &self.cipher {
+            None => &payload,
+            Some(cipher) => match cipher.seal_stream(&self.device_id, &payload) {
+                Some(bytes) => {
+                    if bytes.len() > 1024 * 1024 {
+                        return true;
+                    }
+                    sealed = bytes;
+                    &sealed
+                }
+                None => {
+                    tracing::debug!("e2e: no chat key yet; skipping ephemeral stream frame");
+                    return true;
+                }
+            },
+        };
+        let frame = wire::encode(
+            frame_type::STREAM,
+            &wire::StreamHeader::default(),
+            wire_payload,
+        );
+        pipe.tx.send(frame).await.is_ok()
+    }
+
     /// Send only the queue's head batch — the quota-probe path.
     async fn push_head(&self, pipe: &mut BinPipe) -> bool {
         let frame = {
@@ -1037,8 +1206,13 @@ impl Actor {
             if shared.in_flight.is_some() {
                 return true;
             }
-            // A held update never opens a push of its own.
-            if shared.pending.front().is_some_and(|push| push.deferred) {
+            // A held update (thinking or deferred streaming) never opens a push
+            // of its own.
+            if shared
+                .pending
+                .front()
+                .is_some_and(|push| push.defer != DeferKind::None)
+            {
                 return true;
             }
             if !shared.force_flush
@@ -1120,37 +1294,50 @@ impl Actor {
         // let its ACK advance the queue; this keeps a network recovery below
         // the server quota and prevents a quota error from becoming a replay
         // storm across reconnects.
-        let has_pending = !lock(&self.shared).pending.is_empty();
-        lock(&self.shared).force_flush = true;
-        if has_pending {
-            lock(&self.shared).quota_blocked = true;
+        let has_due = lock(&self.shared)
+            .pending
+            .front()
+            .is_some_and(|p| p.defer == DeferKind::None);
+        if has_due {
+            let mut shared = lock(&self.shared);
+            shared.force_flush = true;
+            shared.quota_blocked = true;
         }
         self.push_head(pipe).await
     }
 
-    /// Apply one inbound protocol frame. False = protocol breakdown, redial.
-    fn handle_frame(&self, frame: wire::WireFrame) -> bool {
+    /// Apply one inbound protocol frame.
+    fn handle_frame(&self, frame: wire::WireFrame) -> FrameOutcome {
         use std::sync::atomic::Ordering::Relaxed;
-        if frame.kind == frame_type::ERROR
-            && let Some(preview) = self.sink.preview()
-        {
+        if frame.kind == frame_type::ERROR {
             let code = frame.header["code"].as_str().unwrap_or("");
-            if code.starts_with("preview_") || code.starts_with("bad_preview_") {
+            let batch_id = frame.header["batchId"].as_str().unwrap_or("");
+            if code == "bad_stream" || (code == "too_large" && batch_id.is_empty()) {
+                tracing::warn!(
+                    code,
+                    message = frame.header["message"].as_str().unwrap_or(""),
+                    "chat2: ephemeral stream frame rejected"
+                );
+                return FrameOutcome::Continue;
+            }
+            if let Some(preview) = self.sink.preview()
+                && (code.starts_with("preview_") || code.starts_with("bad_preview_"))
+            {
                 preview.rejected(code);
-                return true; // Never reject a durable batch or start HTTP recovery for preview errors.
+                return FrameOutcome::Continue; // Never reject a durable batch or start HTTP recovery for preview errors.
             }
         }
         if (0x20..=0x26).contains(&frame.kind) {
             if let Some(preview) = self.sink.preview() {
                 preview.receive(&wire::encode(frame.kind, &frame.header, &frame.payload));
             }
-            return true; // Preview does not count as durable business progress.
+            return FrameOutcome::Continue; // Preview does not count as durable business progress.
         }
         match frame.kind {
             frame_type::ROW => {
                 let row_header = frame.header.clone();
                 let Ok(row) = serde_json::from_value::<wire::RowHeader>(frame.header) else {
-                    return false;
+                    return FrameOutcome::Redial;
                 };
                 // Own-device rows can still arrive (live relay of a racing
                 // second socket, or a server that ignored excludeOwn) — Loro
@@ -1188,16 +1375,73 @@ impl Actor {
                 }
                 let _ = self.events.send(ChatEvent::Applied);
             }
+            frame_type::STREAM => {
+                if frame.payload.is_empty() {
+                    return FrameOutcome::Continue;
+                }
+                let Ok(stream_hdr) = serde_json::from_value::<wire::StreamHeader>(frame.header)
+                else {
+                    tracing::warn!("chat2: malformed stream header; dropping ephemeral frame");
+                    return FrameOutcome::Continue;
+                };
+                // Ephemeral delta (W3-4): import idempotently into the live
+                // in-memory doc WITHOUT advancing durable cursor or triggering
+                // gap repair. Invalid e2e1 envelopes drop cleanly without
+                // closing the socket or incrementing durable unreadable_rows.
+                match &self.cipher {
+                    None => {
+                        self.sink.apply_ephemeral(&frame.payload);
+                        let _ = self.events.send(ChatEvent::Applied);
+                    }
+                    Some(cipher) => {
+                        let Some(device) = stream_hdr.device.as_deref().filter(|d| !d.is_empty())
+                        else {
+                            tracing::warn!(
+                                chat = cipher.chat_id(),
+                                "e2e: ephemeral stream frame missing device header; dropping"
+                            );
+                            return FrameOutcome::Continue;
+                        };
+                        match cipher.open_stream(device, &frame.payload) {
+                            Ok(update) => {
+                                self.sink.apply_ephemeral(&update);
+                                let _ = self.events.send(ChatEvent::Applied);
+                            }
+                            Err(refusal) => {
+                                tracing::warn!(
+                                    chat = cipher.chat_id(),
+                                    device,
+                                    reason = refusal.reason(),
+                                    "e2e: ephemeral stream frame failed authentication; dropping"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            frame_type::PEERS => {
+                let Ok(peers_hdr) = serde_json::from_value::<wire::PeersHeader>(frame.header)
+                else {
+                    tracing::warn!("chat2: malformed peers header; ignoring");
+                    return FrameOutcome::Continue;
+                };
+                let next = ChatPeerState {
+                    ephemeral: true,
+                    peers: peers_hdr.peers,
+                    all_ephemeral: peers_hdr.all_ephemeral,
+                };
+                return self.apply_peer_state(next);
+            }
             frame_type::ACK => {
                 let Ok(ack) = serde_json::from_value::<wire::AckHeader>(frame.header) else {
-                    return false;
+                    return FrameOutcome::Redial;
                 };
                 match acknowledge_durable(&self.shared, self.sink.as_ref(), &ack.batch_id, ack.seq)
                 {
                     Ok(()) => {}
                     Err(AckFailure::Protocol(reason)) => {
                         tracing::error!(reason, "chat2: ACK does not fit the queue; redialing");
-                        return false;
+                        return FrameOutcome::Redial;
                     }
                     // The room has the batch and the cursor moved: the
                     // session goes on (no redial — a redial only replayed
@@ -1218,7 +1462,7 @@ impl Actor {
             }
             frame_type::PROBE_OK => {
                 let Ok(probe) = serde_json::from_value::<wire::ProbeOkHeader>(frame.header) else {
-                    return false;
+                    return FrameOutcome::Redial;
                 };
                 let mut shared = lock(&self.shared);
                 if let Some(server) = &mut shared.server {
@@ -1228,7 +1472,7 @@ impl Actor {
             }
             frame_type::ROWS_DONE => {
                 let Ok(done) = serde_json::from_value::<wire::RowsDoneHeader>(frame.header) else {
-                    return false;
+                    return FrameOutcome::Redial;
                 };
                 let mut shared = lock(&self.shared);
                 shared.gap_repair = done.head_seq > shared.cursor;
@@ -1239,10 +1483,20 @@ impl Actor {
                     // Turned into a stub while joined: the session ends and
                     // the host follows the chat to its room.
                     self.stubbed(false);
-                    return false;
+                    return FrameOutcome::Redial;
                 }
                 if let Ok(state) = serde_json::from_value::<wire::StateHeader>(frame.header) {
                     lock(&self.shared).server = Some(state);
+                    let next = if state.ephemeral {
+                        ChatPeerState {
+                            ephemeral: true,
+                            peers: state.peers,
+                            all_ephemeral: state.all_ephemeral,
+                        }
+                    } else {
+                        ChatPeerState::default()
+                    };
+                    return self.apply_peer_state(next);
                 }
             }
             frame_type::ERROR => {
@@ -1285,7 +1539,7 @@ impl Actor {
                     }
                     // An unclassified rejection must not leave an unarmed
                     // queue stuck until the user happens to type again.
-                    _ => return false,
+                    _ => return FrameOutcome::Redial,
                 }
                 tracing::warn!(code, message, "chat2: server rejected a frame");
             }
@@ -1294,7 +1548,7 @@ impl Actor {
                 tracing::debug!(kind = other, "chat2: ignoring unknown frame type");
             }
         }
-        true
+        FrameOutcome::Continue
     }
 }
 

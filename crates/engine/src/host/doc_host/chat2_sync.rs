@@ -27,18 +27,26 @@ impl DocHost {
     /// The pump task below does the client/pending routing under the client
     /// lock, outside any Loro hook.
     pub(super) fn install_chat2_local_feed(&self, handle: &Arc<ChatDocHandle>) {
-        let (feed_tx, mut feed_rx) = tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, bool)>();
+        let (feed_tx, mut feed_rx) = tokio::sync::mpsc::unbounded_channel::<Chat2FeedMsg>();
+        let hook_tx = feed_tx.clone();
+        *lock(&handle.chat2_feed_tx) = Some(feed_tx);
         let queued_hook = handle.chat2_feed_queued.clone();
         let sub = handle
             .doc
             .doc()
             .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
-                // The deferral mark is read here, inside the commit on the
+                // The commit kind is read here, inside the commit on the
                 // committing thread — a thread-local, so no lock.
-                let deferred = cypher_doc::local_commit_is_deferrable();
+                let kind = cypher_doc::local_commit_kind();
                 queued_hook.fetch_add(1, Ordering::AcqRel);
                 // `false` unsubscribes once the pump is gone (handle evicted).
-                if feed_tx.send((bytes.clone(), deferred)).is_err() {
+                if hook_tx
+                    .send(Chat2FeedMsg::Update {
+                        bytes: bytes.clone(),
+                        kind,
+                    })
+                    .is_err()
+                {
                     queued_hook.fetch_sub(1, Ordering::AcqRel);
                     false
                 } else {
@@ -49,13 +57,25 @@ impl DocHost {
         let weak = Arc::downgrade(handle);
         let queued_pump = handle.chat2_feed_queued.clone();
         self.spawn_worker(async move {
-            while let Some((bytes, deferred)) = feed_rx.recv().await {
-                let Some(handle) = weak.upgrade() else {
-                    queued_pump.fetch_sub(1, Ordering::AcqRel);
-                    return;
-                };
-                handle.route_local_update(bytes, deferred);
-                queued_pump.fetch_sub(1, Ordering::AcqRel);
+            while let Some(msg) = feed_rx.recv().await {
+                match msg {
+                    Chat2FeedMsg::Update { bytes, kind } => {
+                        let Some(handle) = weak.upgrade() else {
+                            queued_pump.fetch_sub(1, Ordering::AcqRel);
+                            return;
+                        };
+                        handle.route_local_update(bytes, kind);
+                        queued_pump.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    Chat2FeedMsg::Flush => {
+                        let Some(handle) = weak.upgrade() else {
+                            return;
+                        };
+                        if let Some(client) = lock(&handle.chat2).as_ref() {
+                            client.flush_pending();
+                        }
+                    }
+                }
             }
         });
     }
@@ -407,6 +427,7 @@ impl DocHost {
                                 _ = crate::host::workspace_host::token_changed(&mut token_changes) => {
                                     if edge.bearer().await.is_none() {
                                         if let Some(handle) = weak.upgrade() {
+                                            lock(&handle.chat2_feed_tx).take();
                                             lock(&handle.chat2).take();
                                             lock(&handle.chat2_local_sub).take();
                                             lock(&handle.room_slot).take();
@@ -725,5 +746,285 @@ impl DocHost {
             }
             in_flight.store(false, Ordering::Release);
         });
+    }
+}
+
+#[cfg(test)]
+mod ephemeral_streaming_tests {
+    use super::*;
+    use cypher_doc::{MessageStatus, SegmentWriter, fold_event_into_parts};
+    use cypher_proto::AgentEvent;
+    use cypher_sync::chat_frames::{self as wire, frame_type};
+    use futures::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    struct NoopFetcher;
+    impl cypher_sync::CheckpointFetcher for NoopFetcher {
+        fn fetch(
+            &self,
+        ) -> futures::future::BoxFuture<'static, Result<Vec<u8>, cypher_sync::SyncError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    struct MockChatRoom {
+        url: String,
+        inbound_rx: mpsc::UnboundedReceiver<wire::WireFrame>,
+        control_tx: mpsc::UnboundedSender<Vec<u8>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockChatRoom {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_mock_chat_room(peers: u64, all_ephemeral: bool) -> MockChatRoom {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<wire::WireFrame>();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let task = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut sink, mut rx) = ws.split();
+            let mut seq = 0u64;
+            loop {
+                tokio::select! {
+                    Some(raw) = control_rx.recv() => {
+                        if sink.send(WsMessage::Binary(raw)).await.is_err() {
+                            return;
+                        }
+                    }
+                    msg = rx.next() => match msg {
+                        Some(Ok(WsMessage::Binary(bytes))) => {
+                            let Some(frame) = wire::decode(&bytes) else { continue };
+                            match frame.kind {
+                                frame_type::HELLO => {
+                                    let state = wire::encode(
+                                        frame_type::STATE,
+                                        &serde_json::json!({
+                                            "headSeq": seq, "seqFloor": 0,
+                                            "checkpointSeq": 0, "checkpointSize": 0,
+                                            "rowCount": seq, "rowBytes": 0,
+                                            "ephemeral": true,
+                                            "peers": peers,
+                                            "allEphemeral": all_ephemeral
+                                        }),
+                                        &[],
+                                    );
+                                    let _ = sink.send(WsMessage::Binary(state)).await;
+                                }
+                                frame_type::ROWS_REQ => {
+                                    let done = wire::encode(
+                                        frame_type::ROWS_DONE,
+                                        &serde_json::json!({"headSeq": seq}),
+                                        &[],
+                                    );
+                                    let _ = sink.send(WsMessage::Binary(done)).await;
+                                }
+                                frame_type::PUSH => {
+                                    seq += 1;
+                                    let batch_id = frame.header["batchId"].as_str().unwrap_or("").to_string();
+                                    let _ = inbound_tx.send(frame);
+                                    let ack = wire::encode(
+                                        frame_type::ACK,
+                                        &serde_json::json!({"batchId": batch_id, "seq": seq, "dup": false}),
+                                        &[],
+                                    );
+                                    let _ = sink.send(WsMessage::Binary(ack)).await;
+                                }
+                                frame_type::STREAM => {
+                                    let _ = inbound_tx.send(frame);
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(Ok(WsMessage::Text(text))) if text == "ping" => {
+                            let _ = sink.send(WsMessage::Text("pong".into())).await;
+                        }
+                        Some(Ok(_)) => {}
+                        _ => return,
+                    }
+                }
+            }
+        });
+        MockChatRoom {
+            url: format!("ws://{addr}"),
+            inbound_rx,
+            control_tx,
+            task,
+        }
+    }
+
+    async fn drain_until_idle(handle: &ChatDocHandle) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.chat2_feed_queued.load(Ordering::Acquire) > 0 {
+            assert!(tokio::time::Instant::now() < deadline, "feed pump stalled");
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// End-to-end DocHost + SegmentWriter + EngineChatSink + ChatClient:
+    /// - With `peers == 1, allEphemeral == true`, intermediate SegmentWriter
+    ///   commits relay via `FRAME.stream` (0 intermediate durable `FRAME.push`),
+    ///   and a viewer's `EngineChatSink::apply_ephemeral` updates live state
+    ///   without advancing durable cursor.
+    /// - `SegmentWriter::finish` + `flush_chat_sync` emits ONE coalesced durable
+    ///   `FRAME.push`, and the viewer converges 100% on durable `apply_row`.
+    /// - On mid-run legacy viewer join (`allEphemeral -> false`), deferred
+    ///   streaming deltas flush durably immediately.
+    #[tokio::test]
+    async fn doc_host_segment_writer_streams_ephemeral_and_flushes_on_boundary_and_downgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "dev-host".into(),
+                default_harness: HarnessId::Pi,
+                edge: None,
+            },
+        );
+        let handle = host.open("chat-w34").unwrap();
+        let base_snapshot = handle.doc().export_snapshot().unwrap();
+
+        let mut room = start_mock_chat_room(1, true).await;
+        let sink = Arc::new(
+            crate::host::chat2_host::EngineChatSink::new(
+                &handle.doc_arc(),
+                store.clone(),
+                "chat-w34",
+            )
+            .with_persister(handle.persister.clone()),
+        );
+        let client =
+            cypher_sync::ChatClient::connect(&room.url, sink, Arc::new(NoopFetcher), "dev-host", 0)
+                .await
+                .unwrap();
+        host.attach_chat2_client_for_tests(&handle, client);
+
+        // Separate viewer EngineChatSink starting from the same initial snapshot.
+        let viewer_dir = tempfile::tempdir().unwrap();
+        let viewer_store = Arc::new(DocsStore::open(viewer_dir.path()).unwrap());
+        let viewer_raw = loro::LoroDoc::from_snapshot(&base_snapshot).unwrap();
+        let viewer_doc = Arc::new(SessionDoc::from_doc(viewer_raw));
+        let viewer_persister = Arc::new(DocPersister::new(viewer_store.clone(), "chat-w34"));
+        viewer_persister
+            .save_full_with_cursor(viewer_doc.doc(), 0)
+            .unwrap();
+        let viewer_sink = crate::host::chat2_host::EngineChatSink::new(
+            &viewer_doc,
+            viewer_store.clone(),
+            "chat-w34",
+        )
+        .with_persister(viewer_persister);
+
+        // Stream assistant turn 1 with peers == 1, allEphemeral == true:
+        // begin + 2 text deltas -> 3 FRAME.stream frames, 0 durable FRAME.push!
+        let mut writer = SegmentWriter::begin(handle.doc(), "a1", "dev-host", 10).unwrap();
+        let mut folded = Vec::new();
+        for chunk in ["Hello", " world"] {
+            fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: chunk.into() });
+            writer.sync(&folded).unwrap();
+        }
+        drain_until_idle(&handle).await;
+
+        use cypher_sync::ChatDocSink as _;
+        for _ in 0..3 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), room.inbound_rx.recv())
+                .await
+                .expect("stream frame arrived")
+                .expect("channel open");
+            assert_eq!(frame.kind, frame_type::STREAM, "expected ephemeral stream");
+            viewer_sink.apply_ephemeral(&frame.payload);
+        }
+        // Viewer immediately sees live streamed text, while durable cursor stays 0!
+        let live_entries = viewer_doc.read_entries().unwrap();
+        assert_eq!(live_entries.len(), 1);
+        assert!(live_entries[0].parts.iter().any(|p| matches!(
+            p,
+            cypher_doc::MessagePart::Text { text, .. } if text == "Hello world"
+        )));
+        assert_eq!(
+            viewer_store
+                .load_snapshot_with_cursor("chat-w34")
+                .unwrap()
+                .unwrap()
+                .1,
+            0,
+            "ephemeral import must not advance durable cursor"
+        );
+
+        // Finish turn 1 + flush boundary -> ONE coalesced durable FRAME.push!
+        writer.finish(&folded, MessageStatus::Complete).unwrap();
+        host.flush_chat_sync("chat-w34");
+        drain_until_idle(&handle).await;
+
+        let push = tokio::time::timeout(Duration::from_secs(5), room.inbound_rx.recv())
+            .await
+            .expect("boundary durable push arrived")
+            .expect("channel open");
+        assert_eq!(push.kind, frame_type::PUSH);
+        viewer_sink.apply_row(&push.payload, 1);
+        let settled = viewer_doc.read_entries().unwrap();
+        assert_eq!(settled[0].status, Some(MessageStatus::Complete));
+        assert_eq!(
+            viewer_store
+                .load_snapshot_with_cursor("chat-w34")
+                .unwrap()
+                .unwrap()
+                .1,
+            1
+        );
+
+        // Turn 2: stream a chunk, then a legacy viewer joins mid-run
+        // (FRAME.peers { peers: 2, allEphemeral: false }) -> immediate durable flush!
+        let mut writer2 = SegmentWriter::begin(handle.doc(), "a2", "dev-host", 20).unwrap();
+        let mut folded2 = Vec::new();
+        fold_event_into_parts(
+            &mut folded2,
+            &AgentEvent::TextDelta {
+                text: "mid-run".into(),
+            },
+        );
+        writer2.sync(&folded2).unwrap();
+        drain_until_idle(&handle).await;
+        // Consume the 2 ephemeral stream frames (begin + delta).
+        for _ in 0..2 {
+            let f = tokio::time::timeout(Duration::from_secs(5), room.inbound_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(f.kind, frame_type::STREAM);
+        }
+        // Send legacy peer join notification -> triggers immediate durable PUSH!
+        let downgrade = wire::encode(
+            frame_type::PEERS,
+            &serde_json::json!({"allEphemeral": false, "peers": 2}),
+            &[],
+        );
+        room.control_tx.send(downgrade).unwrap();
+        let flushed = tokio::time::timeout(Duration::from_secs(5), room.inbound_rx.recv())
+            .await
+            .expect("downgrade flush arrived")
+            .expect("channel open");
+        assert_eq!(flushed.kind, frame_type::PUSH);
+        viewer_sink.apply_row(&flushed.payload, 2);
+        let entries = viewer_doc.read_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[1].parts.iter().any(|p| matches!(
+            p,
+            cypher_doc::MessagePart::Text { text, .. } if text == "mid-run"
+        )));
+
+        host.shutdown_workers().await;
     }
 }

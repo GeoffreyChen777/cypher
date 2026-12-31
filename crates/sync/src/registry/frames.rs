@@ -23,8 +23,17 @@ pub const CAP_E2E: &str = cypher_e2e::policy::CAP_E2E;
 /// negotiated; older rooms omit it and clients fall back to HTTP.
 pub const CAP_NOTIFY: &str = "notify";
 
+/// Hello capability: connection-derived presence (`presence_gone` /
+/// `presence_mode`, W3-5). Older rooms omit `state.connPresence` and
+/// `state.legacyPeers`, so clients fall back to the 15s/45s beat cadence.
+pub const CAP_CONN_PRESENCE: &str = "conn_presence";
+
 /// Every capability this client declares.
-pub const CAPS: &[&str] = &[CAP_TRUST, CAP_E2E, CAP_NOTIFY];
+pub const CAPS: &[&str] = &[CAP_TRUST, CAP_E2E, CAP_NOTIFY, CAP_CONN_PRESENCE];
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Serialize)]
 #[serde(tag = "t", rename_all = "lowercase")]
@@ -80,6 +89,15 @@ pub enum ServerFrame {
         /// frames on this socket (N2). Omitted by older rooms.
         #[serde(default)]
         notify: bool,
+        /// True when the room negotiated [`CAP_CONN_PRESENCE`] and derives
+        /// peer liveness from live WebSockets (W3-5). Omitted by older rooms.
+        #[serde(rename = "connPresence", default)]
+        conn_presence: bool,
+        /// True while any other ready peer lacks [`CAP_CONN_PRESENCE`], or
+        /// when talking to an older room that omits the field (defaults to
+        /// `true` so older rooms stay on 15s/45s cadence).
+        #[serde(rename = "legacyPeers", default = "default_true")]
+        legacy_peers: bool,
     },
     Rows {
         seq: u64,
@@ -94,6 +112,21 @@ pub enum ServerFrame {
     Presence {
         device: String,
         at: i64,
+    },
+    /// A remote device's last ready WebSocket closed on the room (sent only to
+    /// sockets with [`CAP_CONN_PRESENCE`], W3-5). Mark the peer offline
+    /// immediately rather than waiting out the safety TTL.
+    #[serde(rename = "presence_gone")]
+    PresenceGone {
+        device: String,
+        at: i64,
+    },
+    /// Whether any other connected peer lacks [`CAP_CONN_PRESENCE`] flipped
+    /// (sent only to sockets with [`CAP_CONN_PRESENCE`], W3-5).
+    #[serde(rename = "presence_mode")]
+    PresenceMode {
+        #[serde(rename = "legacyPeers")]
+        legacy_peers: bool,
     },
     #[serde(rename = "probe-ok")]
     ProbeOk {
@@ -161,8 +194,46 @@ mod tests {
         .unwrap();
         assert_eq!(
             hello,
-            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1","notify"]})
+            serde_json::json!({"t":"hello","cursor":4,"device":"dev-a","caps":["trust","e2e1","notify","conn_presence"]})
         );
+    }
+
+    #[test]
+    fn conn_presence_state_and_frames_parse_with_legacy_defaults() {
+        let state: ServerFrame = serde_json::from_str(
+            r#"{"t":"state","seq":1,"full":true,"rows":[],"connPresence":true,"legacyPeers":false}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            state,
+            ServerFrame::State {
+                conn_presence: true,
+                legacy_peers: false,
+                ..
+            }
+        ));
+        let legacy: ServerFrame =
+            serde_json::from_str(r#"{"t":"state","seq":1,"full":true,"rows":[]}"#).unwrap();
+        assert!(matches!(
+            legacy,
+            ServerFrame::State {
+                conn_presence: false,
+                legacy_peers: true,
+                ..
+            }
+        ));
+        let gone: ServerFrame =
+            serde_json::from_str(r#"{"t":"presence_gone","device":"mac-b","at":42000}"#).unwrap();
+        assert!(matches!(
+            gone,
+            ServerFrame::PresenceGone { ref device, at: 42000 } if device == "mac-b"
+        ));
+        let mode: ServerFrame =
+            serde_json::from_str(r#"{"t":"presence_mode","legacyPeers":true}"#).unwrap();
+        assert!(matches!(
+            mode,
+            ServerFrame::PresenceMode { legacy_peers: true }
+        ));
     }
 
     #[test]
