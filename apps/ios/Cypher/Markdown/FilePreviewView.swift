@@ -50,6 +50,7 @@ struct FilePreviewBlock: View {
 
     @Environment(\.transcriptImageFiles) private var files
     @Environment(\.openWorkspace) private var openWorkspace
+    @Environment(\.openArtifact) private var openArtifact
     @State private var outcome: Result<LoadedFilePreview, FilePreviewError>?
     @State private var outcomeKey: String?
     @State private var page: ArtifactPage?
@@ -241,7 +242,15 @@ struct FilePreviewBlock: View {
     private func open(_ loaded: LoadedFilePreview) {
         switch (loaded.kind, loaded.body) {
         case (_, .page(let title, let code)):
-            page = ArtifactPage(kind: loaded.kind == .svg ? .svg : .html, title: title ?? loaded.name, code: code)
+            let target = ArtifactPage(
+                kind: loaded.kind == .svg ? .svg : .html,
+                title: title ?? loaded.name,
+                code: code)
+            if let openArtifact {
+                openArtifact(target)
+            } else {
+                page = target
+            }
         case (.pdf, _):
             if loaded.file != nil { pdf = loaded }
         case (.video, _):

@@ -19,6 +19,9 @@ enum RightDetailTarget: Hashable, Identifiable, Sendable {
     /// A read-only hidden workspace thread (work coordinator, routine thread,
     /// peer thread) opened in the right detail panel.
     case thread(chatId: String, botId: String)
+    /// An HTML or SVG artifact/preview page opened alongside the center canvas
+    /// chat (regular session or workspace chat).
+    case artifact(ArtifactPage)
 
     var id: String {
         switch self {
@@ -26,15 +29,23 @@ enum RightDetailTarget: Hashable, Identifiable, Sendable {
         case .history(let botId): "history:\(botId)"
         case .session(let chatId, let botId): "session:\(botId):\(chatId)"
         case .thread(let chatId, let botId): "thread:\(botId):\(chatId)"
+        case .artifact(let page): "artifact:\(page.id.uuidString)"
         }
     }
 
-    /// The workspace that owns this detail item.
+    /// The workspace that owns this detail item (empty for session-owned
+    /// artifacts so they never match a workspace's sidebar focus or reopen state).
     var botId: String {
         switch self {
         case .botPage(let botId, _), .history(let botId), .session(_, let botId), .thread(_, let botId):
             botId
+        case .artifact:
+            ""
         }
+    }
+
+    var isArtifact: Bool {
+        if case .artifact = self { true } else { false }
     }
 }
 

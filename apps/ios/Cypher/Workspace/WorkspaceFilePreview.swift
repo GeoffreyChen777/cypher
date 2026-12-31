@@ -28,6 +28,8 @@ struct WorkspaceRenderedView: View {
     let text: String
     let partial: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         VStack(spacing: 0) {
             if partial {
@@ -44,10 +46,18 @@ struct WorkspaceRenderedView: View {
                 // A page from another device loads as text with no base URL,
                 // as on the desktop: relative stylesheets and images don't
                 // load, and nothing it saves outlives the sheet.
+                let isDark = colorScheme == .dark
+                let svgBackdrop: ArtifactSVGBackdrop = isDark ? .dark : .light
                 let page = ArtifactPage(
                     kind: kind == .svg ? .svg : .html, title: "", code: text)
-                ArtifactWebView(html: ArtifactViewer.document(for: page))
-                    .accessibilityIdentifier("workspace-page")
+                ArtifactWebView(
+                    html: ArtifactViewer.document(for: page, svgBackdrop: svgBackdrop, appIsDark: isDark),
+                    initialBackdrop: ArtifactBackdrop.initialGuess(
+                        for: page, svgBackdrop: svgBackdrop, appIsDark: isDark),
+                    appIsDark: isDark,
+                    isSVG: kind == .svg
+                )
+                .accessibilityIdentifier("workspace-page")
             case .text, .image:
                 EmptyView()
             }

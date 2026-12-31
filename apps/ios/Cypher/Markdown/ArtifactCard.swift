@@ -9,7 +9,7 @@
 import SwiftUI
 
 /// A page to show: what a card (or an HTML fence's Preview) opens.
-struct ArtifactPage: Identifiable, Hashable {
+struct ArtifactPage: Identifiable, Hashable, Sendable {
     let id = UUID()
     var kind: ArtifactKind
     let title: String
@@ -35,6 +35,8 @@ struct ArtifactCard: View {
     @Environment(AppModel.self) private var model
     @Environment(ArtifactShelf.self) private var shelf: ArtifactShelf?
     @Environment(\.transcriptEntry) private var entry
+    @Environment(\.openArtifact) private var openArtifact
+    @Environment(\.tabletShell) private var tabletShell
     @State private var page: ArtifactPage?
 
     private var writing: Bool { !closed && streaming }
@@ -116,16 +118,30 @@ struct ArtifactCard: View {
         .accessibilityIdentifier("artifact-card")
         .fullScreenCover(item: $page) { ArtifactViewer(page: $0, shelf: shelf) }
         .onAppear {
-            // Screenshot rig: `-demo -sheet artifact` (or `artifact-source`)
-            // opens the first card that shows.
+            // Screenshot rig: `-demo -sheet artifact`, `artifact-source`,
+            // `artifact-svg`, or `artifact-fullscreen` opens the matching card.
             guard status.opens, let sheet = model.launchSheet, sheet.hasPrefix("artifact") else { return }
+            if sheet == "artifact-svg", kind != .svg { return }
             model.launchSheet = nil
-            open(showingSource: sheet == "artifact-source")
+            open(
+                showingSource: sheet == "artifact-source",
+                forceFullscreen: sheet == "artifact-fullscreen")
         }
     }
 
-    private func open(showingSource: Bool = false) {
-        let page = ArtifactPage(kind: kind, title: displayTitle, code: code, name: title, showsSource: showingSource)
-        self.page = shelf?.latest(page) ?? page
+    private func open(showingSource: Bool = false, forceFullscreen: Bool = false) {
+        var target = ArtifactPage(
+            kind: kind, title: displayTitle, code: code, name: title, showsSource: showingSource)
+        target = shelf?.latest(target) ?? target
+        target.showsSource = showingSource
+        if forceFullscreen, let tabletShell {
+            tabletShell.openArtifact(target, shelf: shelf)
+            tabletShell.expandArtifactToFullscreen(
+                page: target, state: ArtifactViewerState(showsSource: showingSource))
+        } else if !forceFullscreen, let openArtifact {
+            openArtifact(target, shelf: shelf)
+        } else {
+            self.page = target
+        }
     }
 }

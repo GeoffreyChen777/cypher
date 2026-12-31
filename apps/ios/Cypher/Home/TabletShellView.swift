@@ -659,6 +659,7 @@ enum TabletGlassPanelStyle {
 /// a crisp specular hairline rim and optional pre-baked ambient light wash.
 private struct FloatingPanelSurfaceModifier<Ambient: View>: ViewModifier {
     let cornerRadius: CGFloat?
+    var suppressInnerHighlight = false
     @ViewBuilder var ambientBackdrop: Ambient
     @Environment(\.colorScheme) private var colorScheme
 
@@ -727,12 +728,14 @@ private struct FloatingPanelSurfaceModifier<Ambient: View>: ViewModifier {
                 }
             }
             .overlay {
-                // `stroke` clipped to `shape` keeps the inner half of the
-                // stroke strictly inside the card for both `RoundedRectangle`
-                // and `ConcentricRectangle` (which is `Shape`, not `InsettableShape`).
-                shape
-                    .stroke(innerHighlight, lineWidth: 2)
-                    .allowsHitTesting(false)
+                if !suppressInnerHighlight {
+                    // `stroke` clipped to `shape` keeps the inner half of the
+                    // stroke strictly inside the card for both `RoundedRectangle`
+                    // and `ConcentricRectangle` (which is `Shape`, not `InsettableShape`).
+                    shape
+                        .stroke(innerHighlight, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
             }
             .overlay {
                 shape
@@ -754,8 +757,11 @@ private struct FloatingPanelSurfaceModifier<Ambient: View>: ViewModifier {
 }
 
 extension FloatingPanelSurfaceModifier where Ambient == EmptyView {
-    init(cornerRadius: CGFloat?) {
-        self.init(cornerRadius: cornerRadius, ambientBackdrop: { EmptyView() })
+    init(cornerRadius: CGFloat?, suppressInnerHighlight: Bool = false) {
+        self.init(
+            cornerRadius: cornerRadius,
+            suppressInnerHighlight: suppressInnerHighlight,
+            ambientBackdrop: { EmptyView() })
     }
 }
 
@@ -1611,7 +1617,10 @@ struct TabletShellView<
         return rightPanel(target, inspectorContent, warmShell)
             .frame(width: width)
             .frame(maxHeight: .infinity)
-            .modifier(FloatingPanelSurfaceModifier(cornerRadius: radius))
+            .modifier(
+                FloatingPanelSurfaceModifier(
+                    cornerRadius: radius,
+                    suppressInnerHighlight: target?.isArtifact == true))
     }
 }
 
