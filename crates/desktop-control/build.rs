@@ -21,8 +21,11 @@ fn compile_macos_bridge() {
     println!("cargo:rerun-if-changed=macos/bridge.m");
     println!("cargo:rerun-if-changed=macos/system.inc");
     println!("cargo:rerun-if-changed=macos/surface.inc");
+    println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
 
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .file("macos/bridge.m")
         .include("macos")
         .flag("-fobjc-arc")
@@ -30,8 +33,35 @@ fn compile_macos_bridge() {
         .flag("-Wall")
         .flag("-Wextra")
         .flag("-Wno-unused-parameter")
-        .flag("-Werror")
-        .compile("cypher_desktop_control_macos");
+        .flag("-Werror");
+    let compiler = build.get_compiler();
+    build.compile("cypher_desktop_control_macos");
+
+    // Obj-C `@available(...)` checks in `macos/bridge.m` lower to
+    // `___isPlatformVersionAtLeast` from Apple Clang's compiler-rt archive.
+    // Under release ThinLTO (`lto = "thin"`), `libstd`'s weak fallback is
+    // stripped and `rustc` passes `-nodefaultlibs`, so link `libclang_rt.osx.a`
+    // explicitly (unbundled) from the active compiler's resource directory.
+    let output = compiler
+        .to_command()
+        .arg("--print-resource-dir")
+        .output()
+        .expect("query clang --print-resource-dir for libclang_rt.osx.a");
+    assert!(
+        output.status.success(),
+        "clang --print-resource-dir failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let resource_dir =
+        String::from_utf8(output.stdout).expect("clang --print-resource-dir output is not UTF-8");
+    let darwin_rt_dir = std::path::Path::new(resource_dir.trim()).join("lib/darwin");
+    assert!(
+        darwin_rt_dir.join("libclang_rt.osx.a").is_file(),
+        "missing libclang_rt.osx.a under {}",
+        darwin_rt_dir.display()
+    );
+    println!("cargo:rustc-link-search=native={}", darwin_rt_dir.display());
+    println!("cargo:rustc-link-lib=static:-bundle=clang_rt.osx");
 
     for framework in [
         "AppKit",

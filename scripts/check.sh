@@ -20,7 +20,7 @@
 #   workflows    actionlint and the workflow policy (downloads actionlint)
 #   macos        macOS only: macos-lint and macos-test
 #   macos-lint   workspace clippy (gpui included)
-#   macos-test   icon and desktop UI (cypher-ui) tests
+#   macos-test   icon, desktop UI (cypher-ui) tests, and desktop-control release link
 #   macos-vectors  standalone Swift counterpart for Rust-only protocol changes
 #   ios          iOS (macOS only): ios-lint and ios-test with the Xcode pinned
 #                in .xcode-version
@@ -182,6 +182,7 @@ stage_macos_test() {
   require_macos macos-test
   run bash scripts/tests/test-macos-icon.sh
   run "$CARGO" test --locked --no-fail-fast -p cypher-ui --lib
+  run "$CARGO" test --locked --release --no-run -p cypher-desktop-control --test desktop_control_tests
 }
 
 stage_macos_vectors() (
