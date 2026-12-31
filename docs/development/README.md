@@ -85,7 +85,7 @@ bash scripts/check.sh all          # everything except ios; macos only on a Mac
 bash scripts/check-linux.sh        # CI's Linux checks in Docker, from a Mac (below)
 ```
 
-CI skips domain-scoped jobs (Edge, Pi runtime, Linux Rust, macOS, iOS and the
+CI skips domain-scoped checks (Edge, Pi runtime, Linux Rust, macOS, iOS and the
 Ubuntu 20.04 installer check) when a change cannot affect them;
 `python3 scripts/ci/changed_areas.py --base origin/main` prints what it will run
 ([CI/CD operations](../operations/ci-cd.md#which-jobs-a-change-runs)).

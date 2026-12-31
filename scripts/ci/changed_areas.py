@@ -1,31 +1,34 @@
 #!/usr/bin/env python3
-"""Decide which of ci.yml's domain-scoped jobs a change needs.
+"""Decide which of ci.yml's domain-scoped jobs and steps a change needs.
 
     python3 scripts/ci/changed_areas.py                 # in ci.yml
     python3 scripts/ci/changed_areas.py --base origin/main
     python3 scripts/ci/changed_areas.py --files docs/README.md apps/ios/Cypher/App.swift
 
-Six areas are optional; the fast workflows/scripts/source-policy job always
-runs:
+Six areas are optional; Checks (Linux) always runs the fast workflow, script
+and source-policy checks:
 
-  rust       Headless Linux Rust checks: headless clippy in Lint (Linux),
-             Test (Linux) and Build (Linux). Skipped only when every changed
-             file is one of NOT_RUST below (including macOS-only paths) and
-             not in RUST_READS. An unknown path runs both rust and macos.
-  macos      Lint and test (macOS) and the cargo fmt check in Lint (Linux).
+  rust       Rust (Linux): fmt, headless clippy, headless tests and the
+             headless build/development-profile suites. Skipped only when every
+             changed file is one of NOT_RUST below (including macOS-only paths)
+             and not in RUST_READS. An unknown path runs both rust and macos.
+  macos      Lint and test (macOS): fmt, workspace clippy and desktop UI tests.
              Runs whenever rust is true or any changed file matches MACOS_ONLY
-             (cypher-ui, packaging and macOS icon/packaging scripts).
+             (cypher-ui, packaging and macOS icon/packaging scripts); pure
+             MACOS_ONLY changes skip Rust (Linux) completely and still enforce
+             cargo fmt inside Lint and test (macOS).
   ios        Test (iOS). Runs when a changed file is one of IOS below, what
              the app and its tests are built from.
-  edge       Edge. Runs when a changed file touches apps/edge, shared protocol
-             vectors, .node-version or scripts/check.sh.
-  runtime    Pi runtime and Runtime sandbox (Linux x64/arm64). Runs when a
-             changed file touches pi-runtime, crates/harness/src/pi, shared
-             protocol vectors, scripts/package-pi-runtime.sh, .node-version or
+  edge       The Edge steps in Checks (Linux). Runs when a changed file touches
+             apps/edge, shared protocol vectors, .node-version or
              scripts/check.sh.
-  installer  The Python 3.8 Ubuntu 20.04 installer regression step in Scripts
-             and workflows. Runs when a changed file touches the installer,
-             Linux packaging script, CLI test suite or Ubuntu 20.04 harness.
+  runtime    The Pi runtime step in Checks (Linux) and Runtime sandbox (Linux
+             x64/arm64). Runs when a changed file touches pi-runtime,
+             crates/harness/src/pi, shared protocol vectors,
+             scripts/package-pi-runtime.sh, .node-version or scripts/check.sh.
+  installer  The Python 3.8 Ubuntu 20.04 installer regression step in Checks
+             (Linux). Runs when a changed file touches the installer, Linux
+             packaging script, CLI test suite or Ubuntu 20.04 harness.
 The two vector stages fill in the other language when only one suite runs.
 
 In ci.yml the changed files are a pull request's whole diff against its base,

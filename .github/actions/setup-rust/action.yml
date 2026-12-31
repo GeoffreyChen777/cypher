@@ -1,14 +1,7 @@
 name: Set up Rust
 description: >-
   Install the Rust toolchain pinned in rust-toolchain.toml as the only
-  toolchain, and optionally restore the Cargo dependency cache for the calling
-  job.
-
-inputs:
-  cache:
-    description: Restore and save the Cargo dependency cache
-    required: false
-    default: "true"
+  toolchain, and restore the Cargo dependency cache for the calling job.
 
 runs:
   using: composite
@@ -49,7 +42,6 @@ runs:
     # saved from a pull request or a tag is visible to that ref only and
     # counts against the repository's 10 GB.
     - name: Restore the Cargo cache
-      if: inputs.cache == 'true'
       uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       with:
         save-if: ${{ github.ref == 'refs/heads/main' }}

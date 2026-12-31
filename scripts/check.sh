@@ -26,10 +26,13 @@
 #                Xcode pinned in .xcode-version
 #   all          fmt lint rust edge scripts runtime workflows, plus macos on macOS
 #
-# CI runs rust-lint, rust-test and rust-build as separate Linux jobs: each
-# builds the workspace with a different feature set, so side by side they
-# finish sooner than one after another; macos-lint and macos-test share one
-# macOS job gated on Lint (Linux).
+# CI consolidates checks into six jobs that each depend only on Changed areas:
+# Checks (Linux) (workflows, scripts-lint, scripts, and conditional edge,
+# runtime and installer), Runtime sandbox (Linux x64/arm64), Rust (Linux) (fmt,
+# rust-lint, rust-test, rust-build and conditional rust-vectors on one Cargo
+# cache), Lint and test (macOS) (fmt, macos-lint, macos-test and conditional
+# macos-vectors on one Cargo cache, entering the macos-26 queue immediately
+# with no Linux pre-gate) and Test (iOS).
 #
 # On a Mac, scripts/check-linux.sh runs the Linux-dependent stages in Docker.
 #

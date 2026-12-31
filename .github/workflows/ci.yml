@@ -1,13 +1,15 @@
 # Checks every change on pull requests, pushes to main and manual runs.
 #
 # Each step runs one stage of scripts/check.sh, the entry point used locally
-# (docs/development/README.md#checks). Scripts and workflows always runs; every
-# domain-scoped job (Edge, Pi runtime, Linux Rust, macOS and iOS) runs only
-# when the change touches something it builds or reads
-# (scripts/ci/changed_areas.py). The Linux Rust checks are split into jobs that
-# build different feature sets side by side; macOS lint, desktop tests and
-# standalone Swift vectors share one job gated on Lint (Linux) to limit macOS
-# runner contention. No deployment credentials are available to these jobs.
+# (docs/development/README.md#checks). Checks (Linux) always runs workflow
+# policy, script checks and source policy, plus conditional Edge, Pi runtime
+# and Python 3.8 installer steps. Every other job (Runtime sandbox, Rust
+# (Linux), Lint and test (macOS) and Test (iOS)) depends only on Changed areas
+# and runs only when the change touches something it builds or reads
+# (scripts/ci/changed_areas.py), so macOS and iOS enter their runner queues
+# immediately without a Linux pre-gate. All Linux Rust stages share one job and
+# Cargo cache; all macOS desktop checks share one job and Cargo cache. No
+# deployment credentials are available to these jobs.
 name: CI
 
 on:
@@ -63,41 +65,14 @@ jobs:
           BEFORE: ${{ github.event.before }}
         run: python3 scripts/ci/changed_areas.py
 
-  scripts:
-    name: Scripts and workflows
+  # Always runs workflow policy, script linting and script/release tests; Edge,
+  # Pi runtime and the Ubuntu 20.04 Python 3.8 installer check run only when
+  # their inputs change.
+  checks:
+    name: Checks (Linux)
     needs: changes
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version-file: .node-version
-
-      - name: Lint the workflows
-        run: bash scripts/check.sh workflows
-
-      - name: Lint the scripts
-        run: bash scripts/check.sh scripts-lint
-
-      - name: Test the scripts and release tooling
-        run: bash scripts/check.sh scripts
-
-      - name: Test the installer on Python 3.8
-        if: needs.changes.outputs.installer == 'true'
-        run: bash scripts/ci/installer-py38.sh
-
-  edge:
-    name: Edge
-    needs: changes
-    if: needs.changes.outputs.edge == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Check out the repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -111,31 +86,30 @@ jobs:
           cache: npm
           cache-dependency-path: apps/edge/package-lock.json
 
-      - name: Install dependencies
+      - name: Lint the workflows
+        run: bash scripts/check.sh workflows
+
+      - name: Lint the scripts
+        run: bash scripts/check.sh scripts-lint
+
+      - name: Test the scripts and release tooling
+        run: bash scripts/check.sh scripts
+
+      - name: Install Edge dependencies
+        if: needs.changes.outputs.edge == 'true'
         run: npm ci --prefix apps/edge
 
-      - name: Typecheck and test
+      - name: Typecheck and test the Edge
+        if: needs.changes.outputs.edge == 'true'
         run: bash scripts/check.sh edge
 
-  runtime:
-    name: Pi runtime
-    needs: changes
-    if: needs.changes.outputs.runtime == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version-file: .node-version
-
       - name: Test the Pi runtime
+        if: needs.changes.outputs.runtime == 'true'
         run: bash scripts/check.sh runtime
+
+      - name: Test the installer on Python 3.8
+        if: needs.changes.outputs.installer == 'true'
+        run: bash scripts/ci/installer-py38.sh
 
   # The permission policy under a real Landstrip on Linux: nested write roots
   # are folded so files beside a nested project stay writable while secrets
@@ -200,92 +174,57 @@ jobs:
           CYPHER_REQUIRE_SANDBOX: "1"
         run: node --test --test-timeout=60000 pi-runtime/policy/nested-roots.sandbox.test.mjs
 
-  # Runs whenever Rust or macOS desktop code changes: checks workspace
-  # formatting for both, and runs headless clippy (with Cargo cache) only when
-  # headless Rust inputs changed.
-  lint-linux:
-    name: Lint (Linux)
+  # Runs all headless Linux Rust stages in one job with a single Cargo cache;
+  # Swift-only wire changes run rust-vectors alone without Node.js.
+  rust-linux:
+    name: Rust (Linux)
     needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.macos == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.rust_vectors == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - name: Check out the repository
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
+      - name: Set up Node.js
+        if: needs.changes.outputs.rust == 'true'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version-file: .node-version
+
       - name: Set up Rust
         uses: ./.github/actions/setup-rust
-        with:
-          cache: ${{ needs.changes.outputs.rust }}
 
       - name: Check formatting
+        if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh fmt
 
       - name: Lint the headless crates
         if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh rust-lint
 
-  test-linux:
-    name: Test (Linux)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.rust_vectors == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version-file: .node-version
-
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust
-
       - name: Test the headless crates
         if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh rust-test
+
+      - name: Build the headless binary and test the development profile
+        if: needs.changes.outputs.rust == 'true'
+        run: bash scripts/check.sh rust-build
 
       - name: Check Rust vectors for a Swift-only change
         if: needs.changes.outputs.rust_vectors == 'true'
         run: bash scripts/check.sh rust-vectors
 
-  build-linux:
-    name: Build (Linux)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
-        with:
-          node-version-file: .node-version
-
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust
-
-      - name: Build the headless binary and test the development profile
-        run: bash scripts/check.sh rust-build
-
-  # Runs on the macOS and SDK major of the release build in release-macos.yml,
-  # after Lint (Linux) passes (or is skipped for standalone Swift vector
-  # changes), so formatting and headless clippy failures never occupy a macOS
-  # runner.
+  # Runs on the macOS and SDK major of the release build in release-macos.yml.
+  # Depends only on Changed areas so macOS enters the runner queue immediately,
+  # and runs cargo fmt so pure macOS UI changes still enforce formatting when
+  # Rust (Linux) is skipped.
   macos:
     name: Lint and test (macOS)
-    needs: [changes, lint-linux]
-    if: always() && !cancelled() && needs.changes.result == 'success' && (needs.lint-linux.result == 'success' || needs.lint-linux.result == 'skipped') && (needs.changes.outputs.macos == 'true' || needs.changes.outputs.swift_vectors == 'true')
+    needs: changes
+    if: needs.changes.outputs.macos == 'true' || needs.changes.outputs.swift_vectors == 'true'
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -297,6 +236,10 @@ jobs:
       - name: Set up Rust
         if: needs.changes.outputs.macos == 'true'
         uses: ./.github/actions/setup-rust
+
+      - name: Check formatting
+        if: needs.changes.outputs.macos == 'true'
+        run: bash scripts/check.sh fmt
 
       - name: Lint the workspace
         if: needs.changes.outputs.macos == 'true'
