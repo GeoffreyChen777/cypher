@@ -21,6 +21,9 @@ pub struct DraftConfig {
     /// The new chat's permission level; `None` is the default
     /// (`WorkspaceWrite`, the "Standard" level).
     pub sandbox: Option<SandboxLevel>,
+    /// Per-session Computer Use override for a new chat (`None` = inherit
+    /// `ComposerDefaults::computer_use`, then default Follow chat).
+    pub computer_use: Option<ChatComputerUseConfig>,
 }
 
 /// Where a new session runs (t3code's env-mode: `local | worktree`). "Current
@@ -82,6 +85,9 @@ pub struct ResolvedRunConfig {
     pub model_options: serde_json::Map<String, serde_json::Value>,
     /// The chat's permission level (`None` reads as `WorkspaceWrite`).
     pub sandbox: Option<SandboxLevel>,
+    /// Per-session Computer Use selection carried onto `createChat` for
+    /// eligible local chats (`None` = default Follow chat or ineligible host).
+    pub computer_use: Option<ChatComputerUseConfig>,
 }
 
 impl ResolvedRunConfig {
@@ -93,6 +99,7 @@ impl ResolvedRunConfig {
             reasoning: self.reasoning,
             model_options: self.model_options.clone(),
             sandbox: self.sandbox_level(),
+            computer_use: self.computer_use.clone(),
         })
     }
 
@@ -203,6 +210,7 @@ pub fn reasoning_label(level: ReasoningLevel) -> &'static str {
 /// Fast", Cursor's "Agent · Balance"). Defaults are spelled out rather than
 /// hidden so the run's configuration reads without opening the popover; `None`
 /// only when the model has nothing to describe (no ladder, no options).
+#[cfg(test)]
 pub fn traits_summary(
     model: Option<&Model>,
     reasoning: Option<ReasoningLevel>,
@@ -231,9 +239,97 @@ pub fn traits_summary(
     }
 }
 
+/// Identify a binary toggle-style `ModelOption` (2 choices where one is a
+/// baseline/off value like `Normal`, `Standard`, `Off`, `Disabled`, `None`,
+/// `False`, or `200K`) and return `(off_choice, on_choice)`.
+///
+/// Peer binary options (such as `Agent` / `Plan`) and multi-choice options
+/// return `None` so callers render each choice as its own compact pill.
+pub(crate) fn binary_toggle_option(
+    option: &cypher_proto::ModelOption,
+) -> Option<(
+    &cypher_proto::ModelOptionChoice,
+    &cypher_proto::ModelOptionChoice,
+)> {
+    if option.choices.len() != 2 {
+        return None;
+    }
+    let is_baseline = |c: &cypher_proto::ModelOptionChoice| {
+        let id = c.id.trim().to_ascii_lowercase();
+        let label = c.label.trim().to_ascii_lowercase();
+        matches!(
+            id.as_str(),
+            "normal" | "standard" | "off" | "none" | "disabled" | "default" | "false" | "200k"
+        ) || matches!(
+            label.as_str(),
+            "normal" | "standard" | "off" | "none" | "disabled" | "default" | "false" | "200k"
+        )
+    };
+    let a = &option.choices[0];
+    let b = &option.choices[1];
+    match (is_baseline(a), is_baseline(b)) {
+        (true, false) => Some((a, b)),
+        (false, true) => Some((b, a)),
+        _ => None,
+    }
+}
+
+/// Concise label shown on a binary toggle pill (`Fast`, `1M`, or the option's
+/// own label when the `on` choice is a generic `"On"` / `"Enabled"`).
+pub(crate) fn binary_toggle_pill_label<'a>(
+    option: &'a cypher_proto::ModelOption,
+    on_choice: &'a cypher_proto::ModelOptionChoice,
+) -> &'a str {
+    let lower = on_choice.label.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "on" | "enabled" | "true" | "yes") {
+        option.label.as_str()
+    } else {
+        on_choice.label.as_str()
+    }
+}
+
+/// Concise muted suffix rendered inside the unified composer model chip
+/// (e.g., `"High"` or `"High · Fast"` or `"High · 1M · Fast"`): shows the
+/// effective reasoning level plus any active non-baseline option picks without
+/// cluttering the chip with inactive default labels like `"Normal"` / `"Standard"`.
+pub fn model_chip_traits_suffix(
+    model: Option<&Model>,
+    reasoning: Option<ReasoningLevel>,
+    selections: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(level) = reasoning {
+        parts.push(reasoning_label(level).to_string());
+    }
+    if let Some(model) = model {
+        for option in &model.options {
+            let choice_id = selections
+                .get(&option.id)
+                .and_then(|v| v.as_str())
+                .filter(|id| option.choices.iter().any(|c| c.id == *id))
+                .unwrap_or(&option.default_choice);
+            if let Some((_off, on)) = binary_toggle_option(option) {
+                if choice_id == on.id {
+                    parts.push(binary_toggle_pill_label(option, on).to_string());
+                }
+            } else if choice_id != option.default_choice
+                && let Some(choice) = option.choices.iter().find(|c| c.id == choice_id)
+            {
+                parts.push(choice.label.clone());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" · "))
+    }
+}
+
 /// Whether any trait departs from its default — the trigger brightens only
 /// then, so a customized run still stands out now that the summary always
 /// names the effective choices.
+#[cfg(test)]
 pub fn traits_customized(
     model: Option<&Model>,
     reasoning: Option<ReasoningLevel>,
@@ -592,4 +688,160 @@ pub fn group_detail<'a>(rows: impl IntoIterator<Item = &'a Model>) -> Option<&'a
             .map(str::trim)
             .filter(|d| !d.is_empty())
     })
+}
+
+// ---------------------------------------------------------------------------
+// Pure: Computer Use picker helpers
+// ---------------------------------------------------------------------------
+
+/// Canonicalize a `ChatComputerUseConfig` before persisting: trims a dedicated
+/// model id and strips `harness`/`reasoning` whenever disabled or following
+/// the chat model. Preserves explicit Follow chat (`enabled: true, model: None`)
+/// and per-session `background_only` / `show_cursor` overrides while enabled.
+pub fn normalize_computer_use_config(cfg: ChatComputerUseConfig) -> ChatComputerUseConfig {
+    let model = if cfg.enabled {
+        cfg.dedicated_model().map(str::to_owned)
+    } else {
+        None
+    };
+    ChatComputerUseConfig {
+        enabled: cfg.enabled,
+        harness: model.as_ref().and(cfg.harness),
+        reasoning: model.as_ref().and(cfg.reasoning),
+        model,
+        background_only: cfg.enabled.then_some(cfg.background_only).flatten(),
+        show_cursor: cfg.enabled.then_some(cfg.show_cursor).flatten(),
+    }
+}
+
+/// Whether `model` is a fast/low-latency model highlighted with a subtle
+/// neutral `Fast` tag in the Computer Use subview.
+pub fn is_fast_computer_use_model(model: &Model) -> bool {
+    const FAST_TOKENS: &[&str] = &[
+        "flash", "haiku", "mini", "nano", "fast", "lite", "spark", "terra", "instant",
+    ];
+    let has_token = |s: &str| {
+        s.split(|c: char| !c.is_ascii_alphanumeric()).any(|tok| {
+            FAST_TOKENS
+                .iter()
+                .any(|fast| tok.eq_ignore_ascii_case(fast))
+        })
+    };
+    has_token(&model.id) || has_token(&model.label)
+}
+
+/// Whether a catalog row `(row_harness, row_model_id)` matches `cu`'s dedicated
+/// model selection (handling Claude subscription twins and `antigravity/`
+/// prefixes identically to the engine's `resolve_subrunner_target`).
+pub fn computer_use_model_matches(
+    cu: &ChatComputerUseConfig,
+    row_harness: HarnessId,
+    row_model_id: &str,
+) -> bool {
+    let Some(cu_model) = cu.dedicated_model() else {
+        return false;
+    };
+    if (cu.harness.is_none() || cu.harness == Some(row_harness)) && cu_model == row_model_id {
+        return true;
+    }
+    if cu.harness == Some(HarnessId::ClaudeCode)
+        && row_harness == HarnessId::Pi
+        && cypher_proto::claude_subscription_model(row_model_id) == Some(cu_model)
+    {
+        return true;
+    }
+    if row_harness == HarnessId::ClaudeCode
+        && matches!(cu.harness, None | Some(HarnessId::Pi))
+        && cypher_proto::claude_subscription_model(cu_model) == Some(row_model_id)
+    {
+        return true;
+    }
+    if row_harness == HarnessId::Antigravity
+        && matches!(cu.harness, None | Some(HarnessId::Antigravity))
+        && cu_model.strip_prefix("antigravity/").unwrap_or(cu_model) == row_model_id
+    {
+        return true;
+    }
+    false
+}
+
+/// Short display name for a dedicated Computer Use model id: resolved display
+/// label from the catalog/cache when known, else the bare model id after `/`.
+pub fn computer_use_short_model_label<'a>(
+    model_id: &str,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    if let Some(label) = lookup_label(model_id) {
+        return label.to_owned();
+    }
+    if let Some(bare) = cypher_proto::claude_subscription_model(model_id)
+        && let Some(label) = lookup_label(bare)
+    {
+        return label.to_owned();
+    }
+    if let Some(bare) = model_id.strip_prefix("antigravity/")
+        && let Some(label) = lookup_label(bare)
+    {
+        return label.to_owned();
+    }
+    model_id
+        .rsplit_once('/')
+        .map(|(_, bare)| bare)
+        .filter(|bare| !bare.is_empty())
+        .unwrap_or(model_id)
+        .to_owned()
+}
+
+/// Concise summary of a host-default [`cypher_proto::ComputerUseModelChoice`]
+/// (`Follow chat` or `<ShortModel> · <Effort>`).
+pub fn computer_use_default_summary<'a>(
+    choice: Option<&cypher_proto::ComputerUseModelChoice>,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let Some(choice) = choice.and_then(|c| c.trimmed_model().map(|m| (c, m))) else {
+        return "Follow chat".to_owned();
+    };
+    let label = computer_use_short_model_label(choice.1, lookup_label);
+    let effort = reasoning_label(choice.0.reasoning.unwrap_or(ReasoningLevel::Low));
+    format!("{label} · {effort}")
+}
+
+/// Concise summary of a session's Computer Use state
+/// (`Off`, `Follow chat`, or `<ShortModel> · <Effort>`).
+pub fn computer_use_summary<'a>(
+    cu: Option<&ChatComputerUseConfig>,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    let Some(cu) = cu else {
+        return "Follow chat".to_owned();
+    };
+    if !cu.enabled {
+        return "Off".to_owned();
+    }
+    let Some(model_id) = cu.dedicated_model() else {
+        return "Follow chat".to_owned();
+    };
+    let label = computer_use_short_model_label(model_id, lookup_label);
+    let effort = reasoning_label(cu.reasoning.unwrap_or(ReasoningLevel::Low));
+    format!("{label} · {effort}")
+}
+
+/// Standalone Computer Use monitor pill tooltip summarizing whether the session
+/// inherits the host default (`Settings → Computer Use`) or uses a per-session
+/// override (`Off`, `Follow chat`, or `<Model> · <Effort>`).
+pub fn computer_use_pill_tooltip<'a>(
+    session_override: Option<&ChatComputerUseConfig>,
+    host_default: Option<&cypher_proto::ComputerUseModelChoice>,
+    lookup_label: impl Fn(&str) -> Option<&'a str>,
+) -> String {
+    match session_override {
+        None => format!(
+            "Computer Use · Default ({})",
+            computer_use_default_summary(host_default, lookup_label)
+        ),
+        Some(cu) => format!(
+            "Computer Use · {}",
+            computer_use_summary(Some(cu), lookup_label)
+        ),
+    }
 }

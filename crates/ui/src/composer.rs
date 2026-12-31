@@ -74,6 +74,8 @@ pub enum ComposerEvent {
     OpenGithubSettings {
         target_device: String,
     },
+    /// Settings → Computer Use on this local device.
+    OpenComputerUseSettings,
     OpenProviders {
         intent: crate::prefs::slash_commands::ProviderIntent,
         target_device: Option<String>,
@@ -1078,6 +1080,9 @@ impl Composer {
                     intent: crate::prefs::slash_commands::ProviderIntent::Antigravity,
                     target_device: Some(target_device.clone()),
                 });
+            }
+            crate::pickers::PickerEvent::OpenComputerUseSettings => {
+                cx.emit(ComposerEvent::OpenComputerUseSettings);
             }
         });
         let shown_slash_observe = cx

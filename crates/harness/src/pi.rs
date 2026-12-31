@@ -71,8 +71,9 @@ use models::{
 };
 use session::*;
 pub(crate) use spawn::{
-    apply_profile_env, bot_tools_module, chat_rendering_module, clear_profile_env, explain_module,
-    level_file, locked_tools, memory_tools_module, run_tools, support_dir, write_level_file,
+    apply_profile_env, bot_tools_module, chat_rendering_module, clear_profile_env,
+    desktop_tools_module, explain_module, level_file, locked_tools, memory_tools_module, run_tools,
+    support_dir, write_level_file,
 };
 use spawn::{resolve_executable, write_temp_prompt};
 
@@ -704,7 +705,7 @@ impl Harness for PiHarness {
                     .await?;
                 let stderr_tail = handle.stderr_tail().clone();
                 let live_guard = self.register_live_session(
-                    controls.host.chat_id.as_deref(),
+                    controls.host.live_registry_chat_id(),
                     Arc::clone(&controls.background_activity),
                     Some(handle.control()),
                 );
@@ -758,7 +759,7 @@ impl Harness for PiHarness {
                     .ok_or_else(|| HarnessError::Protocol("pi child has no stdout".into()))?;
                 let (client, incoming) = PiClient::new(stdin, stdout);
                 let live_guard = self.register_live_session(
-                    controls.host.chat_id.as_deref(),
+                    controls.host.live_registry_chat_id(),
                     Arc::clone(&controls.background_activity),
                     None,
                 );

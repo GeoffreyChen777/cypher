@@ -329,12 +329,15 @@ impl Pickers {
         if self.open_kind() == Some(PickerKind::HarnessModel) {
             self.activate_model_row(cx);
         }
+        if self.open_kind() == Some(PickerKind::ComputerUse) {
+            self.cu_activate_model_index(self.active, cx);
+        }
     }
 
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // The frame stays mounted (and possibly focused) through the exit
@@ -343,7 +346,7 @@ impl Pickers {
             return;
         }
         // ⌘1…⌘9 jump-picks the Nth visible model row (t3 modelPickerKeys;
-        // the chips on the rows advertise these).
+        // the chips on the rows advertise these) on the main model list.
         if self.open_kind() == Some(PickerKind::HarnessModel)
             && event.keystroke.modifiers.platform
             && let Ok(n) = event.keystroke.key.parse::<usize>()
@@ -373,7 +376,7 @@ impl Pickers {
                     // chips below (reasoning ladder, model options) are
                     // mouse-only.
                     Some(PickerKind::HarnessModel) => self.model_rows_len(cx),
-                    Some(PickerKind::Traits) => 0, // merged into HarnessModel
+                    Some(PickerKind::ComputerUse) => self.cu_visible_model_rows(cx).len(),
                     Some(PickerKind::Space) => self.filtered_space_rows(cx).len(),
                     Some(PickerKind::Device) => self.filtered_device_rows(cx).len(),
                     Some(PickerKind::Permissions) => PERMISSION_LEVELS.len(),
@@ -390,11 +393,18 @@ impl Pickers {
                 {
                     self.model_scroll.scroll_to_item(self.active);
                 }
+                if self.open_kind() == Some(PickerKind::ComputerUse)
+                    && self.active < self.cu_visible_model_rows(cx).len()
+                {
+                    self.cu_model_scroll.scroll_to_item(self.active);
+                }
                 cx.notify();
             }
             MenuKey::Enter if !search_focused => {
                 if self.open_kind() == Some(PickerKind::HarnessModel) {
                     self.activate_model_row(cx);
+                } else if self.open_kind() == Some(PickerKind::ComputerUse) {
+                    self.cu_activate_model_index(self.active, cx);
                 } else if self.open_kind() == Some(PickerKind::Permissions) {
                     if let Some(entry) = PERMISSION_LEVELS.get(self.active) {
                         self.pick_permission(entry.level, cx);

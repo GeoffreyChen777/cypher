@@ -142,6 +142,84 @@ impl Space {
     }
 }
 
+/// Per-session Computer Use configuration stored additively on [`ChatConfig`].
+///
+/// - Absent (`None` on [`ChatConfig::computer_use`]): inherit global Computer Use
+///   setting in Mode A ("Follow chat" / direct `desktop_*` tools).
+/// - `enabled: false`: omit desktop tools for this chat.
+/// - `enabled: true, model: None`: Mode A ("Follow chat" / direct `desktop_*` tools).
+/// - `enabled: true, model: Some(...)`: Mode B (dedicated fast sub-runner exposed
+///   to the main session solely via `desktop_run`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatComputerUseConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<ReasoningLevel>,
+    /// Per-session background-only override (`None` inherits host `ComputerUseSettings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_only: Option<bool>,
+    /// Per-session virtual cursor overlay override (`None` inherits host `ComputerUseSettings`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_cursor: Option<bool>,
+}
+
+impl ChatComputerUseConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            harness: None,
+            model: None,
+            reasoning: None,
+            background_only: None,
+            show_cursor: None,
+        }
+    }
+
+    pub fn follow_chat() -> Self {
+        Self {
+            enabled: true,
+            harness: None,
+            model: None,
+            reasoning: None,
+            background_only: None,
+            show_cursor: None,
+        }
+    }
+
+    pub fn dedicated(
+        harness: Option<HarnessId>,
+        model: impl Into<String>,
+        reasoning: Option<ReasoningLevel>,
+    ) -> Self {
+        Self {
+            enabled: true,
+            harness,
+            model: Some(model.into()),
+            reasoning,
+            background_only: None,
+            show_cursor: None,
+        }
+    }
+
+    /// Trimmed non-empty dedicated model id, if configured.
+    pub fn dedicated_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    }
+
+    /// True when enabled and configured with a non-empty dedicated model (Mode B).
+    pub fn is_dedicated_model(&self) -> bool {
+        self.enabled && self.dedicated_model().is_some()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConfig {
@@ -151,6 +229,8 @@ pub struct ChatConfig {
     #[serde(default)]
     pub model_options: serde_json::Map<String, serde_json::Value>,
     pub sandbox: SandboxLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_use: Option<ChatComputerUseConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1316,6 +1396,116 @@ mod tests {
             "https://avatars.example.com/a.png"
         );
         assert_eq!(serde_json::from_value::<AuthState>(value).unwrap(), state);
+    }
+    #[test]
+    fn chat_config_computer_use_round_trips_and_stays_backward_compatible() {
+        // Legacy JSON without `computerUse` deserializes cleanly with `None`,
+        // and serializing with `None` omits the key.
+        let legacy = serde_json::json!({
+            "harness": "pi",
+            "model": "openai-codex/gpt-5.4",
+            "reasoning": "high",
+            "modelOptions": {},
+            "sandbox": "workspace-write"
+        });
+        let decoded: ChatConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.computer_use, None);
+        let reencoded = serde_json::to_value(&decoded).unwrap();
+        assert!(
+            reencoded.get("computerUse").is_none(),
+            "computerUse key must be omitted when None: {reencoded}"
+        );
+
+        // Disabled per-session override omits optional harness/model/reasoning keys.
+        let disabled = ChatConfig {
+            computer_use: Some(ChatComputerUseConfig::disabled()),
+            ..decoded.clone()
+        };
+        assert!(!disabled.computer_use.as_ref().unwrap().is_dedicated_model());
+        let disabled_json = serde_json::to_value(&disabled).unwrap();
+        assert_eq!(
+            disabled_json["computerUse"],
+            serde_json::json!({ "enabled": false })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(disabled_json).unwrap(),
+            disabled
+        );
+
+        // Follow-chat (Mode A): enabled=true, model=None.
+        let follow = ChatConfig {
+            computer_use: Some(ChatComputerUseConfig::follow_chat()),
+            ..decoded.clone()
+        };
+        assert!(!follow.computer_use.as_ref().unwrap().is_dedicated_model());
+        let follow_json = serde_json::to_value(&follow).unwrap();
+        assert_eq!(
+            follow_json["computerUse"],
+            serde_json::json!({ "enabled": true })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(follow_json).unwrap(),
+            follow
+        );
+
+        // Dedicated model (Mode B) with cross-harness + reasoning.
+        let dedicated = ChatConfig {
+            computer_use: Some(ChatComputerUseConfig::dedicated(
+                Some(HarnessId::Pi),
+                "openai-codex/gpt-6.1-terra",
+                Some(ReasoningLevel::Low),
+            )),
+            ..decoded
+        };
+        assert!(
+            dedicated
+                .computer_use
+                .as_ref()
+                .unwrap()
+                .is_dedicated_model()
+        );
+        let dedicated_json = serde_json::to_value(&dedicated).unwrap();
+        assert_eq!(
+            dedicated_json["computerUse"],
+            serde_json::json!({
+                "enabled": true,
+                "harness": "pi",
+                "model": "openai-codex/gpt-6.1-terra",
+                "reasoning": "low"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatConfig>(dedicated_json).unwrap(),
+            dedicated
+        );
+
+        // Blank dedicated model does not count as dedicated.
+        let blank = ChatComputerUseConfig::dedicated(None, "   ", None);
+        assert!(!blank.is_dedicated_model());
+        assert_eq!(blank.dedicated_model(), None);
+
+        // Per-session background_only & show_cursor round-trip and omit when None.
+        let mut with_opts = ChatComputerUseConfig::follow_chat();
+        with_opts.background_only = Some(true);
+        with_opts.show_cursor = Some(false);
+        let opts_json = serde_json::to_value(&with_opts).unwrap();
+        assert_eq!(
+            opts_json,
+            serde_json::json!({
+                "enabled": true,
+                "backgroundOnly": true,
+                "showCursor": false
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<ChatComputerUseConfig>(opts_json).unwrap(),
+            with_opts
+        );
+        // Legacy JSON without backgroundOnly/showCursor decodes cleanly to None.
+        let legacy_cu: ChatComputerUseConfig =
+            serde_json::from_value(serde_json::json!({ "enabled": true })).unwrap();
+        assert_eq!(legacy_cu.background_only, None);
+        assert_eq!(legacy_cu.show_cursor, None);
     }
 
     #[test]

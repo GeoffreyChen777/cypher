@@ -22,12 +22,14 @@ impl SettingsGroup {
     }
 }
 
-/// The 12 top-level Settings sections.
+/// The 13 top-level Settings sections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
-    // Host (5 — follow the scoped host selector)
+    // Host (6 — follow the scoped host selector)
     Providers,
     Permissions,
+    /// Local macOS desktop observation and control (`docs/design/computer-use.md`).
+    ComputerUse,
     Behavior,
     Workflows,
     Integrations,
@@ -46,9 +48,10 @@ impl SettingsSection {
     /// Default landing page when opening Settings (`⌘,`, user menu, or `settings`).
     pub const DEFAULT: Self = Self::Providers;
 
-    pub const HOST_SETTINGS: [Self; 5] = [
+    pub const HOST_SETTINGS: [Self; 6] = [
         Self::Providers,
         Self::Permissions,
+        Self::ComputerUse,
         Self::Behavior,
         Self::Workflows,
         Self::Integrations,
@@ -67,9 +70,10 @@ impl SettingsSection {
     ];
 
     #[cfg(test)]
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Providers,
         Self::Permissions,
+        Self::ComputerUse,
         Self::Behavior,
         Self::Workflows,
         Self::Integrations,
@@ -86,6 +90,7 @@ impl SettingsSection {
         match self {
             Self::Providers
             | Self::Permissions
+            | Self::ComputerUse
             | Self::Behavior
             | Self::Workflows
             | Self::Integrations => SettingsGroup::Host,
@@ -105,6 +110,7 @@ impl SettingsSection {
         match self {
             Self::Providers => "Providers",
             Self::Permissions => "Permissions",
+            Self::ComputerUse => "Computer Use",
             Self::Behavior => "Behavior",
             Self::Workflows => "Workflows",
             Self::Integrations => "Integrations",
@@ -230,6 +236,9 @@ pub fn parse_settings_route(raw: &str) -> Option<SettingsTarget> {
             Some(SettingsTarget::section(SettingsSection::Providers))
         }
         "settings/permissions" => Some(SettingsTarget::section(SettingsSection::Permissions)),
+        "settings/computer-use" | "settings/computer_use" => {
+            Some(SettingsTarget::section(SettingsSection::ComputerUse))
+        }
         "settings/behavior" | "settings/harnesses" => {
             Some(SettingsTarget::section(SettingsSection::Behavior))
         }
@@ -327,6 +336,26 @@ pub const SETTINGS_SEARCH_INDEX: &[SettingsSearchEntry] = &[
             "landlock", "seatbelt", "security",
         ],
         target: SettingsTarget::section(SettingsSection::Permissions),
+    },
+    SettingsSearchEntry {
+        id: "computer-use",
+        title: "Computer Use",
+        breadcrumb: "Host · Computer Use",
+        description: "Configure macOS desktop control, permissions, default model, and blocked apps.",
+        keywords: &[
+            "computer",
+            "use",
+            "desktop",
+            "screen",
+            "recording",
+            "accessibility",
+            "tcc",
+            "cursor",
+            "background",
+            "blocklist",
+            "automation",
+        ],
+        target: SettingsTarget::section(SettingsSection::ComputerUse),
     },
     SettingsSearchEntry {
         id: "behavior",
@@ -643,7 +672,7 @@ mod tests {
             .iter()
             .flat_map(|(_, sections)| sections.iter().copied())
             .collect();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(listed.len(), 13);
         assert_eq!(listed.len(), SettingsSection::ALL.len());
         for section in SettingsSection::ALL {
             assert_eq!(
@@ -658,6 +687,7 @@ mod tests {
             [
                 SettingsSection::Providers,
                 SettingsSection::Permissions,
+                SettingsSection::ComputerUse,
                 SettingsSection::Behavior,
                 SettingsSection::Workflows,
                 SettingsSection::Integrations,
@@ -734,6 +764,14 @@ mod tests {
             Some(SettingsTarget::section(SettingsSection::Permissions))
         );
         assert_eq!(
+            parse_settings_route("settings/computer-use"),
+            Some(SettingsTarget::section(SettingsSection::ComputerUse))
+        );
+        assert_eq!(
+            parse_settings_route("settings/computer_use"),
+            Some(SettingsTarget::section(SettingsSection::ComputerUse))
+        );
+        assert_eq!(
             parse_settings_route("settings/devices"),
             Some(SettingsTarget::section(SettingsSection::AccountDevices))
         );
@@ -773,6 +811,14 @@ mod tests {
         assert_eq!(
             scope_pill_label(
                 SettingsSection::Providers,
+                "Mac mini",
+                Some(WorkspaceScope::Synced)
+            ),
+            "Host: Mac mini"
+        );
+        assert_eq!(
+            scope_pill_label(
+                SettingsSection::ComputerUse,
                 "Mac mini",
                 Some(WorkspaceScope::Synced)
             ),
@@ -860,6 +906,14 @@ mod tests {
         assert_eq!(
             search_settings("sync")[0].target,
             SettingsTarget::section(SettingsSection::AccountDevices)
+        );
+        assert_eq!(
+            search_settings("computer use")[0].target,
+            SettingsTarget::section(SettingsSection::ComputerUse)
+        );
+        assert_eq!(
+            search_settings("screen recording")[0].target,
+            SettingsTarget::section(SettingsSection::ComputerUse)
         );
     }
 }

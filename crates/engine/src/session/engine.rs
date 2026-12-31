@@ -141,6 +141,70 @@ impl LaunchConfig {
     }
 }
 
+/// Resolved Computer Use desktop tool wiring mode and dedicated sub-runner
+/// configuration for a chat. Stored on [`RunHandle`] so a parked session is
+/// retired whenever eligibility, direct vs delegated mode, or dedicated
+/// `(harness, model, reasoning)` changes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct DesktopRunConfig {
+    pub mode: cypher_harness::DesktopControlMode,
+    /// Normalized dedicated sub-runner configuration when `mode == DelegatedRun`.
+    pub dedicated: Option<cypher_proto::ChatComputerUseConfig>,
+}
+
+impl DesktopRunConfig {
+    pub fn off() -> Self {
+        Self {
+            mode: cypher_harness::DesktopControlMode::Off,
+            dedicated: None,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.mode != cypher_harness::DesktopControlMode::Off
+    }
+}
+
+fn resolve_chat_desktop_config(
+    computer_use: Option<cypher_proto::ChatComputerUseConfig>,
+    host_default_model: Option<cypher_proto::ComputerUseModelChoice>,
+) -> DesktopRunConfig {
+    match computer_use {
+        Some(cfg) if !cfg.enabled => DesktopRunConfig::off(),
+        Some(cfg) if cfg.is_dedicated_model() => {
+            let model = cfg.dedicated_model().map(str::to_string);
+            DesktopRunConfig {
+                mode: cypher_harness::DesktopControlMode::DelegatedRun,
+                dedicated: Some(cypher_proto::ChatComputerUseConfig {
+                    enabled: true,
+                    harness: cfg.harness,
+                    model,
+                    reasoning: cfg.reasoning,
+                    background_only: None,
+                    show_cursor: None,
+                }),
+            }
+        }
+        // Explicit per-session "Follow chat" (`enabled: true, model: None`) overrides
+        // any host-default dedicated model.
+        Some(_) => DesktopRunConfig {
+            mode: cypher_harness::DesktopControlMode::Direct,
+            dedicated: None,
+        },
+        // Absent (`None`): inherit the host-local default from Settings → Computer Use.
+        None => match host_default_model.and_then(|m| m.normalized()) {
+            Some(choice) => DesktopRunConfig {
+                mode: cypher_harness::DesktopControlMode::DelegatedRun,
+                dedicated: Some(choice.to_chat_config()),
+            },
+            None => DesktopRunConfig {
+                mode: cypher_harness::DesktopControlMode::Direct,
+                dedicated: None,
+            },
+        },
+    }
+}
+
 /// A harness-native session id plus the cwd it was created under. Harness
 /// session stores are cwd-scoped (keyed by project directory), so resume is
 /// only injected for runs launched from the same cwd.
@@ -170,6 +234,14 @@ struct RunHandle {
     routed_steers: Arc<Mutex<std::collections::VecDeque<RoutedSteer>>>,
     /// What the harness process was launched with (routed turns reuse it).
     launch: LaunchConfig,
+    /// Resolved Computer Use desktop mode and dedicated sub-runner target
+    /// launched with this harness process. A parked process must not serve a
+    /// turn whose desktop eligibility, mode, or dedicated model changed.
+    desktop_config: DesktopRunConfig,
+    /// Whether this run was launched by a remote-origin command (remote turns
+    /// never carry local Computer Use authority).
+    remote_origin: bool,
+    desktop_grant: Option<cypher_harness::DesktopGrant>,
     /// When this run entered `park()` cleanly; `None` while working or
     /// tearing down. Synchronized under [`Inner::runs`].
     parked_since: Option<std::time::Instant>,
@@ -278,6 +350,22 @@ struct Inner {
     /// Hear every unattended run the engine stopped for asking for input:
     /// the bot scheduler settles the routine or task run as failed.
     unattended_listeners: Mutex<Vec<UnattendedListener>>,
+    /// Release a chat's active Computer Use desktop lock when its turn completes,
+    /// errors, or is interrupted (wired by [`crate::DesktopController::attach_runtime`]).
+    desktop_release: Mutex<Option<DesktopReleaseHook>>,
+    /// Report whether local Computer Use desktop control is active on this host
+    /// (`DesktopController::is_active()`; wired by `DesktopController::attach_runtime`).
+    desktop_active: Mutex<Option<DesktopActiveHook>>,
+    /// Report the host-local default dedicated Computer Use execution model from
+    /// `Settings → Computer Use` (`None` = Follow chat model).
+    desktop_default_model: Mutex<Option<DesktopDefaultModelHook>>,
+    /// Notify [`crate::DesktopController`] when a chat's Computer Use configuration
+    /// changes so any parked warm `desktop_run` sub-runner is evicted immediately.
+    desktop_config_changed: Mutex<Option<DesktopConfigChangedHook>>,
+    /// Last `DesktopControlMode` observed on a dispatched turn per chat so switching
+    /// between `Direct`, `DelegatedRun`, and `Off` mid-conversation injects a one-shot
+    /// `<system-reminder>` on the next user prompt.
+    last_desktop_mode: Mutex<HashMap<String, cypher_harness::DesktopControlMode>>,
     /// Temporary Side Chat ids: in-memory status + harness-session
     /// continuity ONLY. Everything that would make a chat observable or durable
     /// — the public `sessions_tx` watch, workspace session rows, the run
@@ -524,6 +612,50 @@ pub type TurnListener = Arc<dyn Fn(&str, TurnEvent<'_>) + Send + Sync>;
 /// Unattended-stop hook: called once per run the engine stopped.
 pub type UnattendedListener = Arc<dyn Fn(&UnattendedStop) + Send + Sync>;
 
+/// Computer Use lock release hook fired on turn completion, error, or interrupt.
+pub(crate) type DesktopReleaseHook =
+    Arc<dyn Fn(&str, crate::computer_use::ReleaseReason) + Send + Sync>;
+
+/// Computer Use active-eligibility hook queried when building `RunHostContext`.
+pub(crate) type DesktopActiveHook = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Computer Use host-default execution model hook queried when resolving per-chat desktop config.
+pub(crate) type DesktopDefaultModelHook =
+    Arc<dyn Fn() -> Option<cypher_proto::ComputerUseModelChoice> + Send + Sync>;
+
+/// Computer Use config-change hook fired when a chat's desktop config changes.
+pub(crate) type DesktopConfigChangedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Build a concise one-shot `<system-reminder>` explaining the active tool set when an
+/// existing chat switches Computer Use mode between `Direct`, `DelegatedRun`, and `Off`.
+pub(crate) fn desktop_mode_switch_reminder(
+    from: cypher_harness::DesktopControlMode,
+    to: cypher_harness::DesktopControlMode,
+) -> Option<&'static str> {
+    use cypher_harness::DesktopControlMode as M;
+    if from == to {
+        return None;
+    }
+    match (from, to) {
+        (M::Direct, M::DelegatedRun) => Some(
+            "<system-reminder>\nComputer Use mode changed to delegated mode: direct desktop_windows/desktop_inspect_ui/desktop_screenshot/desktop_act tools are no longer available in this session. Use desktop_run(...) for all desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::Off, M::DelegatedRun) => Some(
+            "<system-reminder>\nComputer Use is now enabled in delegated mode for this session: use desktop_run(...) for local macOS desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::DelegatedRun, M::Direct) => Some(
+            "<system-reminder>\nComputer Use mode changed to direct mode: desktop_run is no longer available in this session. Use desktop_windows, desktop_inspect_ui, desktop_screenshot, and desktop_act directly for desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::Off, M::Direct) => Some(
+            "<system-reminder>\nComputer Use is now enabled in direct mode for this session: use desktop_windows, desktop_inspect_ui, desktop_screenshot, and desktop_act for local macOS desktop GUI interactions.\n</system-reminder>",
+        ),
+        (M::Direct | M::DelegatedRun, M::Off) => Some(
+            "<system-reminder>\nComputer Use is now turned off for this session: desktop GUI tools (desktop_run, desktop_windows, desktop_inspect_ui, desktop_screenshot, desktop_act) are no longer available.\n</system-reminder>",
+        ),
+        _ => None,
+    }
+}
+
 /// The input bridge a run asks its questions through.
 type InputBridge =
     Box<dyn Fn(Vec<UserInputQuestion>) -> oneshot::Receiver<Vec<UserInputAnswer>> + Send + Sync>;
@@ -580,6 +712,11 @@ impl SessionsEngine {
             turn_listener: OnceLock::new(),
             memory: OnceLock::new(),
             unattended_listeners: Mutex::new(Vec::new()),
+            desktop_release: Mutex::new(None),
+            desktop_active: Mutex::new(None),
+            desktop_default_model: Mutex::new(None),
+            desktop_config_changed: Mutex::new(None),
+            last_desktop_mode: Mutex::new(HashMap::new()),
             ephemeral: Mutex::new(HashSet::new()),
             ephemeral_tx: Mutex::new(HashMap::new()),
             plugin_epoch: AtomicU64::new(0),
@@ -892,6 +1029,187 @@ impl SessionsEngine {
     /// Add an unattended-stop listener (engine assembly; tests add more).
     pub fn add_unattended_listener(&self, listener: UnattendedListener) {
         lock(&self.inner.unattended_listeners).push(listener);
+    }
+
+    /// Wire the Computer Use lock-release hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_release_hook(&self, hook: DesktopReleaseHook) {
+        *lock(&self.inner.desktop_release) = Some(hook);
+    }
+
+    /// Clear the Computer Use lock-release hook on shutdown.
+    pub(crate) fn clear_desktop_release_hook(&self) {
+        *lock(&self.inner.desktop_release) = None;
+    }
+
+    /// Wire the Computer Use active-eligibility hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_active_hook(&self, hook: DesktopActiveHook) {
+        *lock(&self.inner.desktop_active) = Some(hook);
+    }
+
+    /// Clear the Computer Use active-eligibility hook on shutdown.
+    pub(crate) fn clear_desktop_active_hook(&self) {
+        *lock(&self.inner.desktop_active) = None;
+    }
+
+    /// Wire the Computer Use host-default model hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_default_model_hook(&self, hook: DesktopDefaultModelHook) {
+        *lock(&self.inner.desktop_default_model) = Some(hook);
+    }
+
+    /// Clear the Computer Use host-default model hook on shutdown.
+    pub(crate) fn clear_desktop_default_model_hook(&self) {
+        *lock(&self.inner.desktop_default_model) = None;
+    }
+
+    /// Wire the Computer Use config-change hook (called by `DesktopController::attach_runtime`).
+    pub(crate) fn set_desktop_config_changed_hook(&self, hook: DesktopConfigChangedHook) {
+        *lock(&self.inner.desktop_config_changed) = Some(hook);
+    }
+
+    /// Clear the Computer Use config-change hook on shutdown.
+    pub(crate) fn clear_desktop_config_changed_hook(&self) {
+        *lock(&self.inner.desktop_config_changed) = None;
+    }
+
+    /// Resolved Computer Use wiring mode and dedicated sub-runner config for
+    /// `chat_id` and `remote_origin` (used to inject tools and retire parked
+    /// runs whenever eligibility, mode, or dedicated model settings change).
+    /// Pure read-only check so it never consumes one-shot child channel state.
+    pub(crate) fn desktop_run_config(
+        &self,
+        chat_id: &str,
+        remote_origin: bool,
+    ) -> DesktopRunConfig {
+        self.inner
+            .resolve_desktop_run_config(chat_id, remote_origin)
+    }
+
+    /// Only the currently running, local root process can confer desktop authority.
+    /// A remote-origin launch has `Off` even for a chat hosted on this device.
+    pub(crate) fn desktop_principal(
+        &self,
+        chat_id: &str,
+    ) -> Option<(
+        String,
+        cypher_harness::DesktopControlMode,
+        cypher_harness::DesktopGrant,
+    )> {
+        let current = self.desktop_run_config(chat_id, false);
+        let runs = lock(&self.inner.runs);
+        let h = runs.get(chat_id)?;
+        if !current.is_enabled()
+            || h.desktop_config != current
+            || h.parked_since.is_some()
+            || h.evicting
+            || h.interrupt_token.is_cancelled()
+            || *h.cancel.borrow()
+        {
+            return None;
+        }
+        Some((h.run_id.clone(), current.mode, h.desktop_grant.clone()?))
+    }
+
+    /// Whether a turn for `chat_id` with `remote_origin` should receive Computer Use
+    /// desktop tools (Mode A `Direct` or Mode B `DelegatedRun`).
+    #[allow(dead_code)]
+    pub(crate) fn wants_desktop_control(&self, chat_id: &str, remote_origin: bool) -> bool {
+        self.desktop_run_config(chat_id, remote_origin).is_enabled()
+    }
+
+    /// Engine harness registry, used by `desktop_run` for cross-harness sub-runs.
+    pub(crate) fn harness_registry(&self) -> Arc<HarnessRegistry> {
+        Arc::clone(&self.inner.registry)
+    }
+
+    /// Live run cancellation token for `chat_id`, when a turn is active or parked.
+    pub(crate) fn live_interrupt_token(&self, chat_id: &str) -> Option<CancellationToken> {
+        lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| h.interrupt_token.clone())
+    }
+
+    /// Emit an interactive `InputRequested` prompt on `chat_id`'s live run and await
+    /// the owner's `RespondInput` answer (reusing the exact same `pending_inputs` /
+    /// `InputRequested` / `InputResolved` / `forward_input` lifecycle as harness prompts).
+    ///
+    /// Unattended runs immediately deny; dropping the returned receiver automatically
+    /// withdraws the pending prompt and emits `InputResolved`.
+    pub fn request_input(
+        &self,
+        chat_id: &str,
+        questions: Vec<UserInputQuestion>,
+    ) -> Result<oneshot::Receiver<Vec<UserInputAnswer>>, EngineError> {
+        if self.inner.is_unattended(chat_id) {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Vec::new());
+            return Ok(rx);
+        }
+        let target = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| (h.pending_inputs.clone(), h.engine_tx.clone()));
+        let Some((pending, engine_tx)) = target else {
+            return Err(EngineError::Other(format!(
+                "Cannot request approval for chat {chat_id}: no active run"
+            )));
+        };
+        let (tx, rx) = oneshot::channel();
+        let (mut answer_tx, answer_rx) = oneshot::channel();
+        // A CU handoff belongs to this live resolver only. Reserve the ID at
+        // the request level so malformed answers cannot reach normal fallback.
+        let request_id = match questions.as_slice() {
+            [q] if q.id.starts_with(cypher_proto::CU_RESUME_PREFIX) => q.id.clone(),
+            _ => new_id(),
+        };
+        lock(&pending).insert(request_id.clone(), tx);
+        let _ = engine_tx.send(AgentEvent::InputRequested {
+            request_id: request_id.clone(),
+            questions: questions.clone(),
+        });
+        let mut forward = self.inner.forward_input(chat_id, &request_id, questions);
+        tokio::spawn(async move {
+            tokio::select! {
+                answers = rx => {
+                    if let Ok(answers) = answers {
+                        if let Some(forward) = forward.take() {
+                            forward.retire(Some(&answers));
+                        }
+                        let _ = answer_tx.send(answers);
+                    }
+                }
+                () = answer_tx.closed() => {
+                    if lock(&pending).remove(&request_id).is_some() {
+                        let _ = engine_tx.send(AgentEvent::InputResolved {
+                            request_id,
+                            answers: None,
+                        });
+                    }
+                }
+            }
+            if let Some(forward) = forward {
+                forward.retire(None);
+            }
+        });
+        Ok(answer_rx)
+    }
+
+    /// Emit a transient `AgentEvent::ToolProgress` update for an unresolved tool call
+    /// on `chat_id`'s live run (e.g., live sub-steps during `desktop_run`).
+    pub fn emit_tool_progress(&self, chat_id: &str, tool_call_id: &str, output: String) -> bool {
+        let trimmed = output.trim();
+        if tool_call_id.trim().is_empty() || trimmed.is_empty() {
+            return false;
+        }
+        let engine_tx = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| h.engine_tx.clone());
+        let Some(tx) = engine_tx else {
+            return false;
+        };
+        tx.send(AgentEvent::ToolProgress {
+            id: tool_call_id.to_string(),
+            output: trimmed.to_string(),
+        })
+        .is_ok()
     }
 
     // ── temporary Side Chat support ─────────────────────────────
@@ -1271,6 +1589,29 @@ impl SessionsEngine {
         agent_prompt: Option<String>,
         message_id: Option<String>,
     ) -> Result<String, EngineError> {
+        self.dispatch_for_origin(
+            chat_id,
+            harness_id,
+            request,
+            agent_prompt,
+            message_id,
+            crate::rpc::is_relayed(),
+        )
+        .await
+    }
+
+    /// [`Self::dispatch_augmented`] carrying whether this turn originated from
+    /// a remote device (or automated non-interactive author) so Computer Use
+    /// desktop tools are strictly withheld for remote/non-interactive runs.
+    pub(crate) async fn dispatch_for_origin(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: RunRequest,
+        agent_prompt: Option<String>,
+        message_id: Option<String>,
+        remote_origin: bool,
+    ) -> Result<String, EngineError> {
         self.dispatch_with(
             chat_id,
             harness_id,
@@ -1278,6 +1619,7 @@ impl SessionsEngine {
             agent_prompt,
             message_id,
             false,
+            remote_origin,
         )
         .await
     }
@@ -1287,6 +1629,7 @@ impl SessionsEngine {
     /// final (its own startup death surfaces instead of retrying again).
     /// Boxed future: `drive_run` re-enters this for that retry, and the
     /// erasure breaks the opaque-type cycle the recursion would otherwise form.
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_with<'a>(
         &'a self,
         chat_id: &'a str,
@@ -1295,6 +1638,7 @@ impl SessionsEngine {
         agent_prompt: Option<String>,
         message_id: Option<String>,
         startup_retry: bool,
+        remote_origin: bool,
     ) -> futures::future::BoxFuture<'a, Result<String, EngineError>> {
         Box::pin(self.dispatch_inner(
             chat_id,
@@ -1303,9 +1647,11 @@ impl SessionsEngine {
             agent_prompt,
             message_id,
             startup_retry,
+            remote_origin,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_inner(
         &self,
         chat_id: &str,
@@ -1314,6 +1660,7 @@ impl SessionsEngine {
         agent_prompt: Option<String>,
         mut message_id: Option<String>,
         startup_retry: bool,
+        remote_origin: bool,
     ) -> Result<String, EngineError> {
         // A custom command (docs/design/commands.md §5.2): the user entry
         // keeps `/name args`, the runtime gets the expanded template as
@@ -1411,9 +1758,6 @@ impl SessionsEngine {
         // Visible prompt = the doc/user entry truth; the harness gets the
         // augmented effective prompt when `agent_prompt` is present.
         let visible_prompt = request.prompt.clone();
-        let effective = agent_prompt
-            .clone()
-            .unwrap_or_else(|| visible_prompt.clone());
         // Every dispatched prompt is a turn — routed steer or fresh run alike.
         self.note_turn_start(chat_id, &request.cwd);
         // The chat's permission level is its launch config's (the row's, or
@@ -1424,11 +1768,34 @@ impl SessionsEngine {
         if let Some(level) = self.run_level(chat_id) {
             request.sandbox = level;
         }
-        // A parked process launched with other model settings or another
-        // level must not take this turn: end it here so the turn below
-        // spawns with the new ones.
-        self.retire_stale_run(chat_id, &LaunchConfig::of_request(harness_id, &request))
-            .await?;
+        let want_desktop = self.desktop_run_config(chat_id, remote_origin);
+        // A parked process launched with other model settings, another level, or
+        // different Computer Use eligibility/mode/dedicated model must not take
+        // this turn: end it here so the turn below spawns with the new ones.
+        self.retire_stale_run_with_desktop(
+            chat_id,
+            &LaunchConfig::of_request(harness_id, &request),
+            Some(&want_desktop),
+        )
+        .await?;
+        let effective_desktop_mode = lock(&self.inner.runs)
+            .get(chat_id)
+            .map(|h| h.desktop_config.mode)
+            .unwrap_or(want_desktop.mode);
+        if !is_command
+            && let Some(reminder) = self
+                .inner
+                .take_desktop_mode_switch_reminder(chat_id, effective_desktop_mode)
+        {
+            let base = agent_prompt
+                .as_deref()
+                .unwrap_or(&request.prompt)
+                .to_owned();
+            agent_prompt = Some(format!("{reminder}\n\n{base}"));
+        }
+        let effective = agent_prompt
+            .clone()
+            .unwrap_or_else(|| visible_prompt.clone());
         let routed = {
             let mut runs = lock(&self.inner.runs);
             runs.get_mut(chat_id).map(|h| {
@@ -1650,17 +2017,24 @@ impl SessionsEngine {
             })
         };
         let background_activity = Arc::new(AtomicBool::new(false));
+        let (base_host, desktop_config) =
+            self.inner.host_context_and_desktop(chat_id, remote_origin);
+        let desktop_grant = desktop_config
+            .is_enabled()
+            .then(|| cypher_harness::DesktopGrant::from_nonce(uuid::Uuid::new_v4().to_string()));
+        let host = RunHostContext {
+            desktop_grant: desktop_grant.clone(),
+            // The first user message's entry id: the Claude runtime
+            // sends it as the CC transcript uuid (runtimes.md §9).
+            message_id: Some(user_id.clone()),
+            native_fork,
+            ..base_host
+        };
         let controls = RunControls {
             request_input,
             steering: steer_rx,
             interrupt: interrupt_token.clone(),
-            host: RunHostContext {
-                // The first user message's entry id: the Claude runtime
-                // sends it as the CC transcript uuid (runtimes.md §9).
-                message_id: Some(user_id.clone()),
-                native_fork,
-                ..self.inner.host_context(chat_id)
-            },
+            host,
             background_activity: background_activity.clone(),
         };
 
@@ -1676,6 +2050,9 @@ impl SessionsEngine {
                 pending_inputs,
                 routed_steers: Arc::new(Mutex::new(std::collections::VecDeque::new())),
                 launch: LaunchConfig::of_request(harness_id, &request),
+                desktop_config,
+                remote_origin,
+                desktop_grant,
                 parked_since: None,
                 parked_seq: 0,
                 provisional: false,
@@ -1727,6 +2104,7 @@ impl SessionsEngine {
                 resume_injected,
                 startup_retry,
                 agent_prompt,
+                remote_origin,
             },
         ));
         Ok(run_id)
@@ -1736,6 +2114,10 @@ impl SessionsEngine {
     /// `Done{interrupted}` and its streaming entry stamped `aborted`; this waits
     /// (bounded) for that settlement so callers observe a consistent doc.
     pub async fn interrupt(&self, chat_id: &str) -> Result<bool, EngineError> {
+        // Release any active Computer Use desktop lock immediately so in-flight
+        // actions / approvals abort without blocking interrupt teardown.
+        self.inner
+            .release_desktop_lock(chat_id, crate::computer_use::ReleaseReason::TurnInterrupted);
         let target = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -1776,6 +2158,9 @@ impl SessionsEngine {
         request_id: &str,
         answers: Vec<UserInputAnswer>,
     ) -> Result<bool, EngineError> {
+        if request_id.starts_with(cypher_proto::CU_RESUME_PREFIX) {
+            return Ok(false);
+        }
         if self
             .inner
             .respond_forwarded(chat_id, request_id, answers.clone())
@@ -1783,6 +2168,23 @@ impl SessionsEngine {
             return Ok(true);
         }
         Ok(self.inner.respond_input(chat_id, request_id, answers))
+    }
+
+    /// Only the local, human command path may consume a live CU checkpoint.
+    pub(crate) fn respond_desktop_checkpoint(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+        answers: &[UserInputAnswer],
+    ) -> bool {
+        request_id.starts_with(cypher_proto::CU_RESUME_PREFIX)
+            && matches!(answers, [a] if a.question_id == request_id &&
+                matches!(a.labels.as_slice(), [choice] if matches!(choice.as_str(),
+                    cypher_proto::CU_CONTINUE_ACK | cypher_proto::CU_STOP_OPTION)))
+            && self.desktop_principal(chat_id).is_some()
+            && self
+                .inner
+                .respond_input(chat_id, request_id, answers.to_vec())
     }
 
     /// Session Fork quiesce: cancel a PARKED (Idle) attached run so the fork
@@ -2010,6 +2412,64 @@ fn unattended_input(
 }
 
 impl Inner {
+    /// Release any Computer Use desktop control lock held by `chat_id` (no-op if none).
+    pub(super) fn release_desktop_lock(
+        &self,
+        chat_id: &str,
+        reason: crate::computer_use::ReleaseReason,
+    ) {
+        let hook = lock(&self.desktop_release).clone();
+        if let Some(hook) = hook {
+            hook(chat_id, reason);
+        }
+    }
+
+    /// True ONLY when this host Engine has local desktop control active
+    /// (`DesktopController::is_active()`).
+    fn is_desktop_active(&self) -> bool {
+        let hook = lock(&self.desktop_active).clone();
+        hook.is_some_and(|check| check())
+    }
+
+    /// Host-local default dedicated execution model configured in `Settings → Computer Use`
+    /// (`None` = Follow chat model).
+    fn desktop_default_model(&self) -> Option<cypher_proto::ComputerUseModelChoice> {
+        let hook = lock(&self.desktop_default_model).clone()?;
+        hook()
+    }
+
+    /// Notify [`crate::DesktopController`] that `chat_id`'s desktop configuration changed
+    /// so any parked warm sub-runner is evicted immediately.
+    pub(super) fn notify_desktop_config_changed(&self, chat_id: &str) {
+        let hook = lock(&self.desktop_config_changed).clone();
+        if let Some(hook) = hook {
+            hook(chat_id);
+        }
+    }
+
+    /// Record `mode` as the last known desktop mode for `chat_id` if none is recorded yet.
+    pub(super) fn ensure_last_desktop_mode(
+        &self,
+        chat_id: &str,
+        mode: cypher_harness::DesktopControlMode,
+    ) {
+        lock(&self.last_desktop_mode)
+            .entry(chat_id.to_string())
+            .or_insert(mode);
+    }
+
+    /// Update `chat_id`'s last observed `DesktopControlMode` and return a one-shot
+    /// `<system-reminder>` when the mode changed from a previously observed turn.
+    fn take_desktop_mode_switch_reminder(
+        &self,
+        chat_id: &str,
+        next_mode: cypher_harness::DesktopControlMode,
+    ) -> Option<&'static str> {
+        let mut modes = lock(&self.last_desktop_mode);
+        let prev = modes.insert(chat_id.to_string(), next_mode)?;
+        desktop_mode_switch_reminder(prev, next_mode)
+    }
+
     /// The recycle epoch a run on `harness` watches: every recycle, plus the
     /// Pi-package ones for a Pi run. A turn parks only while it is unchanged.
     fn recycle_epoch(&self, harness: HarnessId) -> u64 {
@@ -3069,8 +3529,46 @@ impl Inner {
         self.doc_host().and_then(|host| host.workspace().cloned())
     }
 
-    /// Host-side run context for one chat: its identity plus the run profile
-    /// the pi harness applies. A bot thread runs in its origin's bot profile
+    /// Pure read-only eligibility and mode resolution for Computer Use desktop
+    /// tools on `chat_id` (mirrors [`Self::host_context_and_desktop`] without
+    /// consuming one-shot state such as [`Self::child_channels`]).
+    fn resolve_desktop_run_config(&self, chat_id: &str, remote_origin: bool) -> DesktopRunConfig {
+        if !self.is_desktop_active()
+            || remote_origin
+            || self.is_ephemeral(chat_id)
+            || self.is_unattended(chat_id)
+        {
+            return DesktopRunConfig::off();
+        }
+        let Some(ws) = self.workspace() else {
+            return DesktopRunConfig::off();
+        };
+        let Ok(Some(chat)) = ws.chat(chat_id) else {
+            return DesktopRunConfig::off();
+        };
+        if chat.device_id != self.device_id
+            || chat.bot.is_some()
+            || chat.child.is_some()
+            || chat.memory.is_some()
+            || chat.started_by.is_some()
+        {
+            return DesktopRunConfig::off();
+        }
+        if self.topics.get().and_then(|t| t.pass_env(&chat)).is_some()
+            || self.memory.get().and_then(|m| m.run_env(chat_id)).is_some()
+            || crate::bots::profile::bot_env(&ws, &chat).is_some()
+        {
+            return DesktopRunConfig::off();
+        }
+        let effective_config = ws.launch_config(chat_id).or(chat.config);
+        resolve_chat_desktop_config(
+            effective_config.and_then(|c| c.computer_use),
+            self.desktop_default_model(),
+        )
+    }
+
+    /// Host-side run context for one chat together with its resolved Computer Use
+    /// desktop configuration. A bot thread runs in its origin's bot profile
     /// ([`crate::bots::profile::bot_env`]); a Cypher-hosted child subagent
     /// chat runs in the persisted child env (system prompt/tools/model/
     /// thinking) with the host-LOCAL messaging channel for the INITIAL run.
@@ -3079,14 +3577,32 @@ impl Inner {
     /// and the channel (an absolute host path) is engine-local — consumed
     /// here so later child turns keep the profile but have no channel
     /// (messaging tools then honestly report unavailable).
-    fn host_context(&self, chat_id: &str) -> RunHostContext {
+    fn host_context_and_desktop(
+        &self,
+        chat_id: &str,
+        remote_origin: bool,
+    ) -> (RunHostContext, DesktopRunConfig) {
         let mut profile = RunProfile::Root;
         let mut task = None;
         let mut topic_pass = false;
+        let mut local_interactive_chat = false;
+        let mut chat_computer_use = None;
         let memory = self.memory.get();
         if let Some(ws) = self.workspace()
             && let Ok(Some(chat)) = ws.chat(chat_id)
         {
+            // Normal local interactive sessions ONLY: hosted on this device, not a
+            // bot/workspace/routine/peer/work thread (including BotThread::RoutineSession),
+            // not a child subagent, not a memory pass, and not workspace-started.
+            local_interactive_chat = chat.device_id == self.device_id
+                && chat.bot.is_none()
+                && chat.child.is_none()
+                && chat.memory.is_none()
+                && chat.started_by.is_none();
+            chat_computer_use = ws
+                .launch_config(chat_id)
+                .or_else(|| chat.config.clone())
+                .and_then(|c| c.computer_use);
             task = task_id::task_id(&chat, &ws.read_bot_records(), |id| {
                 ws.chat(id).ok().flatten()
             });
@@ -3108,7 +3624,28 @@ impl Inner {
                 profile = RunProfile::Child(self.child_env(chat_id, child));
             }
         }
-        RunHostContext {
+        let allow_desktop = self.is_desktop_active()
+            && !remote_origin
+            && local_interactive_chat
+            && !self.is_ephemeral(chat_id)
+            && !self.is_unattended(chat_id)
+            && matches!(profile, RunProfile::Root);
+        let desktop_config = if allow_desktop {
+            resolve_chat_desktop_config(chat_computer_use, self.desktop_default_model())
+        } else {
+            DesktopRunConfig::off()
+        };
+        let desktop_prompt = match desktop_config.mode {
+            cypher_harness::DesktopControlMode::Direct => {
+                Some(cypher_harness::DESKTOP_CONTROL_PROMPT.to_string())
+            }
+            cypher_harness::DesktopControlMode::DelegatedRun => {
+                Some(cypher_harness::DESKTOP_RUN_PROMPT.to_string())
+            }
+            cypher_harness::DesktopControlMode::Off
+            | cypher_harness::DesktopControlMode::SubRunner => None,
+        };
+        let host = RunHostContext {
             chat_id: Some(chat_id.to_string()),
             profile,
             // A close pass reads its topic with read_history (a memory
@@ -3124,7 +3661,11 @@ impl Inner {
             message_id: None,
             native_fork: None,
             one_shot: false,
-        }
+            desktop_prompt,
+            desktop_mode: desktop_config.mode,
+            desktop_grant: None,
+        };
+        (host, desktop_config)
     }
 
     /// The owner's own words in a chat as of now, for the permission check

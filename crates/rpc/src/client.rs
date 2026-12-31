@@ -6,10 +6,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::{ClientFrame, RpcError, ServerFrame};
+
+/// Result of a prompt-only macOS Computer Use TCC permission request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputerUsePermissionPromptOutcome {
+    /// The permission is already granted (or became granted immediately).
+    Granted,
+    /// macOS presented a native authorization prompt.
+    PromptShown,
+    /// macOS suppressed prompting; caller should confirm with the user before opening System Settings.
+    NeedsSystemSettings,
+}
 
 /// Per-stream queue depth. Bounded: route_frame awaits a full queue, pausing
 /// the connection reader — transport backpressure instead of unbounded growth
@@ -83,6 +96,34 @@ pub struct RpcClient {
     redial: Option<Redialer>,
 }
 
+// Unlike ordinary unary writes, desktop operations become unsafe when their
+// caller leaves. Mirror engine-client.mjs's explicit AbortSignal cancellation.
+struct CancelDesktopCall<'a>(&'a Conn, u64);
+
+impl Drop for CancelDesktopCall<'_> {
+    fn drop(&mut self) {
+        let Self(conn, id) = *self;
+        if conn.shared.lock().remove(&id).is_none() {
+            return; // route_frame already delivered the response
+        }
+        let frame = ClientFrame {
+            id,
+            method: None,
+            params: serde_json::Value::Null,
+            cancel: true,
+        };
+        if let Ok(line) = serde_json::to_string(&frame)
+            && let Err(mpsc::error::TrySendError::Full(line)) = conn.out.try_send(line)
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let out = conn.out.clone();
+            handle.spawn(async move {
+                let _ = out.send(line).await;
+            });
+        }
+    }
+}
+
 impl Conn {
     fn new(out: mpsc::Sender<String>, mut inbound: mpsc::Receiver<String>) -> Self {
         let shared = Arc::new(Shared {
@@ -135,6 +176,7 @@ impl Conn {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.shared.lock().insert(id, Pending::Call(tx));
+        let _cancel = (method == crate::methods::DESKTOP_TOOL).then(|| CancelDesktopCall(self, id));
         self.send(ClientFrame {
             id,
             method: Some(method.into()),
@@ -344,6 +386,101 @@ impl RpcClient {
     ) -> Result<cypher_proto::SteerBotWorkReply, RpcError> {
         self.call_targeted(crate::methods::STEER_BOT_WORK, request, target_device_id)
             .await
+    }
+
+    /// Read device-local Computer Use v1 settings.
+    pub async fn get_computer_use_settings(
+        &self,
+    ) -> Result<cypher_proto::ComputerUseSettings, RpcError> {
+        self.call_as(
+            crate::methods::GET_COMPUTER_USE_SETTINGS,
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Persist device-local Computer Use v1 settings (defaults are always preserved).
+    pub async fn set_computer_use_settings(
+        &self,
+        settings: &cypher_proto::ComputerUseSettings,
+    ) -> Result<cypher_proto::ComputerUseSettings, RpcError> {
+        let params = serde_json::to_value(settings)
+            .map_err(|e| RpcError::BadParams(format!("serialize params: {e}")))?;
+        self.call_as(crate::methods::SET_COMPUTER_USE_SETTINGS, params)
+            .await
+    }
+
+    /// Read Computer Use v1 platform eligibility, macOS TCC state, and active lock holder.
+    pub async fn get_computer_use_status(
+        &self,
+    ) -> Result<cypher_proto::ComputerUseStatus, RpcError> {
+        self.call_as(
+            crate::methods::GET_COMPUTER_USE_STATUS,
+            serde_json::json!({}),
+        )
+        .await
+    }
+
+    /// Trigger the native macOS TCC permission prompt for Computer Use without
+    /// directly launching System Settings, returning whether a native prompt appeared
+    /// or System Settings confirmation is required.
+    pub async fn request_computer_use_permission(
+        &self,
+        pane: cypher_proto::ComputerUseSystemSettingsPane,
+    ) -> Result<ComputerUsePermissionPromptOutcome, RpcError> {
+        let value = self
+            .call(
+                crate::methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+                serde_json::json!({ "pane": pane, "promptOnly": true }),
+            )
+            .await?;
+        let outcome = value
+            .get("outcome")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ComputerUsePermissionPromptOutcome>(v).ok())
+            .unwrap_or(ComputerUsePermissionPromptOutcome::NeedsSystemSettings);
+        Ok(outcome)
+    }
+
+    /// Open a macOS System Settings privacy pane for Computer Use permissions.
+    pub async fn open_computer_use_system_settings(
+        &self,
+        pane: cypher_proto::ComputerUseSystemSettingsPane,
+    ) -> Result<(), RpcError> {
+        let _ = self
+            .call(
+                crate::methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+                serde_json::json!({ "pane": pane }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Immediately abort and release active desktop control (optionally scoped to `chat_id`).
+    pub async fn stop_desktop_control(
+        &self,
+        chat_id: Option<&str>,
+    ) -> Result<cypher_proto::StopDesktopControlReply, RpcError> {
+        let params = match chat_id {
+            Some(chat_id) => serde_json::json!({ "chatId": chat_id }),
+            None => serde_json::json!({}),
+        };
+        self.call_as(crate::methods::STOP_DESKTOP_CONTROL, params)
+            .await
+    }
+
+    /// Bring the target application window for an active Computer Use pause card to the front
+    /// for the local user (`Show <App>`) without resolving or dismissing the pause wait.
+    pub async fn present_desktop_pause_window(
+        &self,
+        chat_id: &str,
+        request_id: &str,
+    ) -> Result<cypher_proto::PresentDesktopPauseWindowReply, RpcError> {
+        self.call_as(
+            crate::methods::PRESENT_DESKTOP_PAUSE_WINDOW,
+            serde_json::json!({ "chatId": chat_id, "requestId": request_id }),
+        )
+        .await
     }
 
     /// Streaming request: items arrive on the receiver; it closes when the server sends

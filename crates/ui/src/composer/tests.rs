@@ -1541,6 +1541,112 @@ fn submit_reads_the_field_only_on_pages_that_own_it() {
     assert_eq!(params["command"]["answers"][0]["labels"][0], "typed");
 }
 
+#[test]
+fn desktop_checkpoint_is_click_only_and_not_a_permission_grant() {
+    use cypher_proto::{CU_CONTINUE_ACK, CU_CONTINUE_OPTION, CU_STOP_OPTION};
+    let id = "computer-use-resume-fresh";
+    let show = "Show Maps";
+    let q = question(id, &[CU_CONTINUE_OPTION, show, CU_STOP_OPTION], false);
+    assert!(permission_card::is_desktop_checkpoint(&q.options));
+    assert!(permission_card::is_desktop_show_option(&q.options, show));
+    assert!(!permission_card::is_desktop_show_option(
+        &q.options,
+        CU_CONTINUE_OPTION
+    ));
+    assert_eq!(
+        permission_card::option_roles(&q.options),
+        [
+            permission_card::OptionRole::Primary,
+            permission_card::OptionRole::Secondary,
+            permission_card::OptionRole::Stop,
+        ]
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "y", false, false),
+        None
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "enter", true, false),
+        None
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "s", false, false),
+        Some(2)
+    );
+    // Legacy two-button checkpoint without Show <App> still recognised.
+    let legacy = question(id, &[CU_CONTINUE_OPTION, CU_STOP_OPTION], false);
+    assert!(permission_card::is_desktop_checkpoint(&legacy.options));
+    for (index, label) in [(0, CU_CONTINUE_ACK), (2, CU_STOP_OPTION)] {
+        let mut wizard = Wizard::new(id.into(), vec![q.clone()]);
+        wizard.select(index);
+        let WizardStep::Done(answers) = wizard.submit("") else {
+            panic!()
+        };
+        let params = respond_input_params("chat", id, answers).unwrap();
+        assert_eq!(params["command"]["answers"][0]["labels"][0], label);
+    }
+}
+
+#[test]
+fn desktop_app_approval_buttons_match_v3_order_and_local_acks() {
+    use cypher_proto::{
+        CU_ALLOW_ALL_ACK, CU_ALLOW_ALL_OPTION, CU_ALLOW_SESSION_ACK, CU_ALLOW_SESSION_OPTION,
+        CU_BACKGROUND_OPTION, CU_DENY_OPTION, CU_SYSTEM_ACK, CU_SYSTEM_OPTION,
+    };
+    let options = [
+        CU_ALLOW_SESSION_OPTION,
+        CU_BACKGROUND_OPTION,
+        CU_ALLOW_ALL_OPTION,
+        CU_DENY_OPTION,
+    ];
+    let q = question("computer-use-app-test", &options, false);
+    assert_eq!(
+        permission_card::option_roles(&q.options),
+        [
+            permission_card::OptionRole::Primary,
+            permission_card::OptionRole::Secondary,
+            permission_card::OptionRole::Secondary,
+            permission_card::OptionRole::Deny,
+        ]
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "y", false, false),
+        Some(0)
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "enter", true, false),
+        Some(0)
+    );
+    assert_eq!(
+        permission_card::option_for_key(&q.options, "n", false, false),
+        Some(3)
+    );
+    let expected_wire = [
+        CU_ALLOW_SESSION_ACK,
+        CU_BACKGROUND_OPTION,
+        CU_ALLOW_ALL_ACK,
+        CU_DENY_OPTION,
+    ];
+    for (ix, expected) in expected_wire.iter().enumerate() {
+        let mut wizard = Wizard::new("request".into(), vec![q.clone()]);
+        wizard.select(ix);
+        let WizardStep::Done(answers) = wizard.submit("draft") else {
+            panic!()
+        };
+        let params = respond_input_params("chat", "request", answers).unwrap();
+        assert_eq!(params["command"]["answers"][0]["labels"][0], *expected);
+    }
+    // Legacy system option still rewrites to its dedicated ack.
+    let legacy = question("computer-use-app-legacy", &[CU_SYSTEM_OPTION], false);
+    let mut wizard = Wizard::new("request".into(), vec![legacy]);
+    wizard.select(0);
+    let WizardStep::Done(answers) = wizard.submit("") else {
+        panic!()
+    };
+    let params = respond_input_params("chat", "request", answers).unwrap();
+    assert_eq!(params["command"]["answers"][0]["labels"][0], CU_SYSTEM_ACK);
+}
+
 /// pi-ask-user's RPC multi-select arrives as a text prompt listing the
 /// options; the card turns it into checkboxes and answers with the one
 /// comma-separated string that prompt asks for.

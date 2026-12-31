@@ -542,7 +542,7 @@ pub(crate) async fn run_session(session: Session) {
         return;
     };
     let (control, writer) = spawn_writer(stdin);
-    if let Some(chat) = host.chat_id.clone() {
+    if let Some(chat) = host.live_registry_chat_id().map(str::to_owned) {
         crate::lock(&live).insert(
             chat,
             LiveEntry {
@@ -733,7 +733,7 @@ async fn finish(
     host: &crate::RunHostContext,
     live_token: u64,
 ) {
-    if let Some(chat) = host.chat_id.as_deref() {
+    if let Some(chat) = host.live_registry_chat_id() {
         let mut live = crate::lock(live);
         if live
             .get(chat)

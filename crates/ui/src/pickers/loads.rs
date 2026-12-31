@@ -426,6 +426,11 @@ impl Pickers {
                 {
                     pickers.active = pickers.selected_model_index(cx);
                 }
+                if pickers.open_kind() == Some(PickerKind::ComputerUse)
+                    && Self::rows_changed(previous.as_ref(), pickers.models.get(&harness))
+                {
+                    pickers.active = pickers.cu_selected_model_index(cx);
+                }
                 cx.notify();
             })
             .ok();

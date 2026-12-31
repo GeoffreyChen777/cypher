@@ -599,6 +599,7 @@ impl Bots {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: p::SandboxLevel::ReadOnly,
+                computer_use: None,
             });
             choice.apply(config);
         }

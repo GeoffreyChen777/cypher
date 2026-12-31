@@ -233,6 +233,9 @@ fn control_frames_are_the_vectors() {
         mcp_servers: start["config"]["mcpServers"].as_object().unwrap().clone(),
         bot_tools_module: None,
         memory_tools_module: Some("/tmp/cypher-pi-ext-123/memory.ts".into()),
+        desktop_tools_module: None,
+        desktop_mode: None,
+        desktop_image_window: None,
         chat_rendering_module: Some("/tmp/cypher-pi-ext-123/cypher-chat-rendering.ts".into()),
         explain_module: Some("/tmp/cypher-pi-ext-123/cypher-explain.ts".into()),
     };

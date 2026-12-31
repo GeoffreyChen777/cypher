@@ -42,6 +42,33 @@ test("N5: the agy runtime's Cypher tools are request_permission, the goal tools,
   const child = agySubagents({ agentDirs: () => [], write: () => {}, env: { CYPHER_CHAT_ID: "c", PI_SUBAGENT_ROLE: "child" } });
   const childNames = (await agyTools(config, fakeDriver, child)).map((tool) => tool.name);
   assert.ok(!childNames.includes("subagent"), childNames.join(","));
+
+  // Computer Use v1: desktopToolsModule loads DESKTOP_TOOL_DESCRIPTORS only when configured.
+  const repo = join(import.meta.dirname, "..", "..");
+  const desktopModule = join(repo, "crates", "harness", "src", "pi", "desktop-tools.ts");
+  assert.ok(!names.includes("desktop_screenshot"), "absent when desktopToolsModule is unset");
+  const withDesktop = (await agyTools({ cwd: scratch, desktopToolsModule: desktopModule })).map((tool) => tool.name);
+  for (const name of ["desktop_windows", "desktop_inspect_ui", "desktop_screenshot", "desktop_act"]) {
+    assert.ok(withDesktop.includes(name), `${name} loaded from desktopToolsModule`);
+  }
+});
+
+test("staged isolated Chrome: Agy receives the same page, input and delegated selectors", async () => {
+  const { agyTools } = await import("./runtime.ts");
+  const desktopToolsModule = join(import.meta.dirname, "../../crates/harness/src/pi/desktop-tools.ts");
+  const get = async (desktopMode) => Object.fromEntries(
+    (await agyTools({ cwd: scratch, desktopToolsModule, desktopMode })).map((tool) => [tool.name, tool.parameters.properties]),
+  );
+  const direct = await get("direct");
+  assert.ok(direct.desktop_windows.action.anyOf.some((v) => v.const === "open_browser"));
+  assert.equal(direct.desktop_windows.url.maxLength, 200);
+  assert.equal(direct.desktop_act.target.const, "isolated_browser");
+  assert.match(direct.desktop_act.expectedGeneration.description, /visualGeneration/);
+  assert.equal(direct.desktop_act.system, undefined);
+  const delegated = await get("run");
+  assert.equal(delegated.desktop_run.browserUrl.maxLength, 200);
+  assert.equal(delegated.desktop_run.backgroundOnly.type, "boolean");
+  assert.equal(delegated.desktop_act, undefined);
 });
 
 test("A11: with no reviewing model set up, agy's judge says so (the policy's `none`), never a silent nothing read as an error", async () => {

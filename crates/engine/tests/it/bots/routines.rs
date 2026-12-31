@@ -2004,6 +2004,7 @@ async fn antigravity_topic_routines_route_cross_runtime_fresh_and_standing() {
                 reasoning: Some(p::ReasoningLevel::Medium),
                 model_options: Default::default(),
                 sandbox: p::SandboxLevel::ReadOnly,
+                computer_use: None,
             },
         }),
     )

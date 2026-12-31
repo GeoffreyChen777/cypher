@@ -15,12 +15,14 @@ use chrono::{DateTime, Utc};
 use crate::{AuthState, Chat, ChatIndicator, Session, SessionStatus, Space, WorkspaceScope};
 
 mod checkout;
+mod desktop_projection;
 mod gate;
 mod grouping;
 mod plan_asks;
 mod subagent_pill;
 mod todo_chip;
 mod tool_catalogue;
+pub use desktop_projection::*;
 mod tool_chips;
 mod tool_kept;
 mod tool_summary;

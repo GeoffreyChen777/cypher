@@ -32,14 +32,18 @@ pub(crate) const CHAT_RENDERING: &str = "cypher-chat-rendering.ts";
 pub(crate) const EXPLAIN: &str = "cypher-explain.ts";
 /// The memory tools (`memory.ts`), loaded into every run.
 pub(crate) const MEMORY: &str = "cypher-memory.ts";
+/// The Computer Use v1 desktop tools (`desktop-tools.ts`), loaded ONLY into
+/// normal local interactive macOS desktop runs when Computer Use is active.
+pub(crate) const DESKTOP_TOOLS: &str = "cypher-desktop-tools.ts";
 
 /// Every support file, by name, with the contents this binary ships.
-pub(crate) const FILES: [(&str, &str); 5] = [
+pub(crate) const FILES: [(&str, &str); 6] = [
     (ENGINE_CLIENT, include_str!("engine-client.mjs")),
     (BOT_TOOLS, include_str!("bot-tools.ts")),
     (CHAT_RENDERING, include_str!("chat-rendering.ts")),
     (EXPLAIN, include_str!("explain.ts")),
     (MEMORY, include_str!("memory.ts")),
+    (DESKTOP_TOOLS, include_str!("desktop-tools.ts")),
 ];
 
 /// The folder holding every support file as this binary ships it, checked

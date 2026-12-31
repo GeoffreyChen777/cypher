@@ -479,4 +479,106 @@ test("minimal/locked extension filter: skips unneeded extensions while preservin
   const toollessFilter = { lockedTools: [], memoryEnabled: false };
   assert.equal(shouldLoadExtensionPath("/rt/extensions/cypher-permissions.ts", toollessFilter), false);
   assert.equal(shouldLoadExtensionPath("/support/memory.ts", toollessFilter), false);
+
+  // Computer Use desktop tools (`desktop-tools.ts` / `cypher-desktop-tools.ts`):
+  // normal local desktop runs load it; desktop-off, routine-restricted, and toolless runs exclude it.
+  for (const extPath of ["/support/cypher-desktop-tools.ts", "/support/desktop-tools.ts"]) {
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: undefined, desktopControlEnabled: true }),
+      true,
+      `normal local desktop run loads ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: undefined, desktopControlEnabled: false }),
+      false,
+      `desktop-off run excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["list_projects", "memory"], desktopControlEnabled: true }),
+      false,
+      `routine-restricted run excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: [], desktopControlEnabled: true }),
+      false,
+      `toolless run excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["read", "desktop_screenshot"], desktopControlEnabled: true }),
+      true,
+      `explicit allowlist with desktop tool + enabled loads ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["read", "desktop_screenshot"], desktopControlEnabled: false }),
+      false,
+      `explicit allowlist with desktop tool but disabled excludes ${extPath}`,
+    );
+    assert.equal(
+      shouldLoadExtensionPath(extPath, { lockedTools: ["desktop_run"], desktopControlEnabled: true }),
+      true,
+      `Mode B desktop_run allowlist loads ${extPath}`,
+    );
+  }
+});
+
+test("session-context: isolates CYPHER_DESKTOP_CONTROL and CYPHER_DESKTOP_IMAGE_WINDOW per session", () => {
+  const prev = process.env.CYPHER_DESKTOP_CONTROL;
+  const prevWin = process.env.CYPHER_DESKTOP_IMAGE_WINDOW;
+  process.env.CYPHER_DESKTOP_CONTROL = "1";
+  process.env.CYPHER_DESKTOP_IMAGE_WINDOW = "5";
+  try {
+    const localDesktop = createSessionContext({
+      sessionKey: "desktop-on",
+      cwd: "/tmp/a",
+      agentDir: "/tmp/agent",
+      env: { CYPHER_CHAT_ID: "chat-local", CYPHER_DESKTOP_CONTROL: "1", CYPHER_DESKTOP_GRANT: "invalid" },
+      desktopGrant: "mock-private",
+    });
+    const delegatedRun = createSessionContext({
+      sessionKey: "desktop-run",
+      cwd: "/tmp/c",
+      agentDir: "/tmp/agent",
+      env: { CYPHER_CHAT_ID: "chat-run", CYPHER_DESKTOP_CONTROL: "run" },
+    });
+    const subRunner = createSessionContext({
+      sessionKey: "desktop-sub",
+      cwd: "/tmp/d",
+      agentDir: "/tmp/agent",
+      env: {
+        CYPHER_CHAT_ID: "chat-parent",
+        CYPHER_DESKTOP_CONTROL: "1",
+        CYPHER_DESKTOP_IMAGE_WINDOW: "2",
+      },
+    });
+    const remoteOrOff = createSessionContext({
+      sessionKey: "desktop-off",
+      cwd: "/tmp/b",
+      agentDir: "/tmp/agent",
+      env: { CYPHER_CHAT_ID: "chat-remote" },
+    });
+    assert.equal(localDesktop.desktopControlEnabled, true);
+    assert.equal(localDesktop.desktopGrant, "mock-private");
+    assert.equal(localDesktop.env.CYPHER_DESKTOP_GRANT, undefined);
+    assert.equal(localDesktop.sessionEnvOverlay.CYPHER_DESKTOP_GRANT, undefined);
+    assert.equal(remoteOrOff.desktopGrant, undefined);
+    assert.equal(localDesktop.desktopControlMode, "direct");
+    assert.equal(localDesktop.desktopImageWindow, undefined);
+    assert.equal(localDesktop.env.CYPHER_DESKTOP_CONTROL, "1");
+    assert.equal(delegatedRun.desktopControlEnabled, true);
+    assert.equal(delegatedRun.desktopControlMode, "run");
+    assert.equal(delegatedRun.desktopImageWindow, undefined);
+    assert.equal(subRunner.desktopControlEnabled, true);
+    assert.equal(subRunner.desktopControlMode, "direct");
+    assert.equal(subRunner.desktopImageWindow, 2);
+    assert.equal(remoteOrOff.desktopControlEnabled, false);
+    assert.equal(remoteOrOff.desktopControlMode, undefined);
+    assert.equal(remoteOrOff.desktopImageWindow, undefined);
+    assert.equal(remoteOrOff.env.CYPHER_DESKTOP_CONTROL, undefined);
+    assert.equal(remoteOrOff.env.CYPHER_DESKTOP_IMAGE_WINDOW, undefined);
+  } finally {
+    if (prev === undefined) delete process.env.CYPHER_DESKTOP_CONTROL;
+    else process.env.CYPHER_DESKTOP_CONTROL = prev;
+    if (prevWin === undefined) delete process.env.CYPHER_DESKTOP_IMAGE_WINDOW;
+    else process.env.CYPHER_DESKTOP_IMAGE_WINDOW = prevWin;
+  }
 });

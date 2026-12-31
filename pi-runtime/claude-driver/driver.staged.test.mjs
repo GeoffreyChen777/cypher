@@ -79,21 +79,73 @@ test("staged SDK adapter: every Claude tool converts to zod and registers with c
   const { askUserTool } = await import("../tools/ask-user.ts");
   const bot = await import(pathToFileURL(join(repo, "crates", "harness", "src", "pi", "bot-tools.ts")).href);
   const memory = await import(pathToFileURL(join(repo, "crates", "harness", "src", "pi", "memory.ts")).href);
-  const tools = [...checkedTools(), askUserTool(), ...bot.BOT_TOOL_DESCRIPTORS, ...memory.MEMORY_TOOL_DESCRIPTORS];
+  const desktop = await import(pathToFileURL(join(repo, "crates", "harness", "src", "pi", "desktop-tools.ts")).href);
+  const tools = [
+    ...checkedTools(),
+    askUserTool(),
+    ...bot.BOT_TOOL_DESCRIPTORS,
+    ...memory.MEMORY_TOOL_DESCRIPTORS,
+    ...desktop.DESKTOP_TOOL_DESCRIPTORS,
+  ];
   const built = sdkServer({ createSdkMcpServer, tool, z }, tools, { chatFor: () => ({}) });
   assert.equal(built.server.type, "sdk");
   assert.equal(built.server.name, "cypher");
-  for (const name of ["write", "edit", "ls", "grep", "bash", "request_permission", "ask_user", "memory"]) assert.ok(built.names.includes(`mcp__cypher__${name}`), name);
+  for (const name of [
+    "write",
+    "edit",
+    "ls",
+    "grep",
+    "bash",
+    "request_permission",
+    "ask_user",
+    "memory",
+    "desktop_windows",
+    "desktop_inspect_ui",
+    "desktop_screenshot",
+    "desktop_act",
+  ]) {
+    assert.ok(built.names.includes(`mcp__cypher__${name}`), name);
+  }
   for (const name of ["read", "find"]) assert.ok(!built.names.includes(`mcp__cypher__${name}`), `${name} stays Pi-only (D3)`);
-  assert.ok(built.names.length >= 8 + bot.BOT_TOOL_DESCRIPTORS.length, `${built.names.length} tools`);
+  assert.ok(built.names.length >= 12 + bot.BOT_TOOL_DESCRIPTORS.length, `${built.names.length} tools`);
   assert.match(built.addendum, /mcp__cypher__bash/);
-  // The shapes hold the schemas: bash's escalate, request_permission's capability literals.
+  assert.match(built.addendum, /mcp__cypher__desktop_screenshot/);
+  // The shapes hold the schemas: bash's escalate, request_permission's capability literals, and desktop tools' bounds/unions.
   const bash = z.object(shapeOf(z, tools.find((item) => item.name === "bash").parameters));
   assert.ok(bash.safeParse({ command: "ls", escalate: { label: "a", reason: "b", patterns: [["git", "push"]] } }).success);
   assert.ok(!bash.safeParse({ escalate: { label: "a" } }).success);
   const permission = z.object(shapeOf(z, tools.find((item) => item.name === "request_permission").parameters));
   assert.ok(permission.safeParse({ capability: "write", paths: ["/x"], reason: "r" }).success);
   assert.ok(!permission.safeParse({ capability: "delete", paths: ["/x"], reason: "r" }).success);
+  const shot = z.object(shapeOf(z, tools.find((item) => item.name === "desktop_screenshot").parameters));
+  assert.ok(shot.safeParse({ windowId: 200, region: { x: 10, y: 20, width: 300, height: 200 }, format: "png", maxDimension: 1280 }).success);
+  assert.ok(!shot.safeParse({ region: { x: 10, y: 20, width: 0, height: 200 } }).success, "width must be > 0");
+  assert.ok(!shot.safeParse({ format: "bmp" }).success);
+  const act = z.object(shapeOf(z, tools.find((item) => item.name === "desktop_act").parameters));
+  const batch = { actions: [{ type: "ax_press", refId: "e1" }, { type: "ax_menu", path: ["Format", "Bulleted List"] }, { type: "type_text", text: "你好🚀\nhello", paste: false }, { type: "click", x: 10, y: 20, clicks: 2 }], coordinateSpace: "image", focusMode: "background", maxSettleMs: 1200, screenshotAfter: false, expectedGeneration: 7 };
+  assert.deepEqual(act.parse(batch), batch);
+  const visual = { action: { type: "click", x: 90, y: 180 }, expectedGeneration: 4503599627370495 };
+  assert.deepEqual(act.parse(visual), visual, "keep native generation and omitted focusMode");
+  // Preserve explicit true so the engine can reject it rather than silently typing.
+  const unsupported = { action: { type: "type_text", text: "hello", paste: true }, focusMode: "foreground" };
+  assert.deepEqual(act.parse(unsupported), unsupported);
+  assert.ok(!act.safeParse({ actions: [{ type: "click", x: 10, y: 20, clicks: 5 }] }).success, "clicks capped at 3");
+  assert.ok(!act.safeParse({ actions: [] }).success, "actions requires minItems 1");
+  const wins = z.object(shapeOf(z, tools.find((item) => item.name === "desktop_windows").parameters));
+  const open = { action: "open_app", appName: "Notes", observe: true, activate: false, focusMode: "background", waitMs: 3000 };
+  assert.deepEqual(wins.parse(open), open);
+  const focus = { action: "focus", windowId: 10, observe: false };
+  assert.deepEqual(wins.parse(focus), focus);
+  const delegated = z.object(shapeOf(z, desktop.DESKTOP_RUN_TOOL_DESCRIPTORS[0].parameters));
+  const url = "https://fixture.cu22.test/";
+  const page = { action: "open_browser", url };
+  const draw = { target: "isolated_browser", expectedGeneration: 19, action: { type: "drag", fromX: 50, fromY: 150, toX: 250, toY: 150 } };
+  const isolated = { browserUrl: url, goal: "draw on the isolated page" };
+  assert.deepEqual(wins.parse(page), page);
+  assert.deepEqual(act.parse(draw), draw);
+  assert.deepEqual(delegated.parse(isolated), isolated);
+  const task = { app: "Notes", goal: "inspect window", maxSteps: 3, backgroundOnly: true };
+  assert.deepEqual(delegated.parse(task), task);
 });
 
 test("staged codemode: Cypher's codemode tool runs scripts in pi-codemode's real sandbox; nested calls take the host's check, then the tool", async () => {

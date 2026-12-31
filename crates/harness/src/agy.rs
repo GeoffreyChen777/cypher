@@ -382,9 +382,11 @@ impl AgyHarness {
         let chat = host
             .and_then(|host| host.chat_id.as_deref())
             .filter(|id| !id.is_empty());
+        let live_chat = host.and_then(RunHostContext::live_registry_chat_id);
+        let pid_chat = host.and_then(RunHostContext::pid_file_chat_id);
         if let Some(agent_dir) = &self.agent_dir {
             cmd.env("PI_CODING_AGENT_DIR", agent_dir);
-            if let Some(chat) = chat {
+            if let Some(chat) = live_chat {
                 cmd.env(
                     crate::claude::ENV_LEVEL_FILE,
                     crate::pi::level_file(agent_dir, chat),
@@ -401,8 +403,9 @@ impl AgyHarness {
             if let Some(words) = host.owner_words.as_deref().filter(|w| !w.is_empty()) {
                 cmd.env("CYPHER_OWNER_WORDS", words);
             }
-            cmd.env(ENV_PID_FILE, self.pid_file(chat));
+            cmd.env(ENV_PID_FILE, self.pid_file(pid_chat));
             if !host.one_shot
+                && !host.is_ephemeral_sub_runner()
                 && let Some(chat) = chat
             {
                 cmd.env(ENV_SIDECAR_FILE, self.sidecar_file(chat));
@@ -445,7 +448,7 @@ impl AgyHarness {
             } else {
                 crate::pi::run_tools(host)
             },
-            persist_session: !host.one_shot,
+            persist_session: !host.one_shot && !host.is_ephemeral_sub_runner(),
             append_system_prompt: host
                 .appended_prompt_with_owner(
                     self.agent_dir
@@ -466,12 +469,26 @@ impl AgyHarness {
                     .display()
                     .to_string()
             }),
-            chat_rendering_module: Some(
+            desktop_tools_module: host.desktop_control_enabled().then(|| {
+                crate::pi::desktop_tools_module(&support)
+                    .display()
+                    .to_string()
+            }),
+            desktop_mode: match host.effective_desktop_mode() {
+                crate::DesktopControlMode::Off => None,
+                crate::DesktopControlMode::Direct | crate::DesktopControlMode::SubRunner => {
+                    Some("direct")
+                }
+                crate::DesktopControlMode::DelegatedRun => Some("run"),
+            },
+            desktop_image_window: host.desktop_image_window(),
+            chat_rendering_module: (!host.is_ephemeral_sub_runner()).then(|| {
                 crate::pi::chat_rendering_module(&support)
                     .display()
-                    .to_string(),
-            ),
-            explain_module: Some(crate::pi::explain_module(&support).display().to_string()),
+                    .to_string()
+            }),
+            explain_module: (!host.is_ephemeral_sub_runner())
+                .then(|| crate::pi::explain_module(&support).display().to_string()),
             agy_path: agy.display().to_string(),
             peer_run: is_peer_run(host),
         })
@@ -490,10 +507,9 @@ impl AgyHarness {
         HarnessError,
     > {
         let cmd = self.spawn_command(&request.cwd, request.sandbox, Some(host))?;
-        if let (Some(agent_dir), Some(chat)) = (
-            self.agent_dir.as_deref(),
-            host.chat_id.as_deref().filter(|id| !id.is_empty()),
-        ) && let Err(err) = crate::pi::write_level_file(agent_dir, chat, request.sandbox)
+        if let (Some(agent_dir), Some(chat)) =
+            (self.agent_dir.as_deref(), host.live_registry_chat_id())
+            && let Err(err) = crate::pi::write_level_file(agent_dir, chat, request.sandbox)
         {
             tracing::warn!(chat = %chat, error = %err, "could not write the live level file");
         }
@@ -590,7 +606,7 @@ impl Harness for AgyHarness {
             return Err(HarnessError::Unsupported(PEER_REFUSED.into()));
         }
         let start = self.start_config(&request, &controls.host)?;
-        let pid_file = self.pid_file(controls.host.chat_id.as_deref());
+        let pid_file = self.pid_file(controls.host.pid_file_chat_id());
         if let Some(dir) = pid_file.parent() {
             std::fs::create_dir_all(dir)?;
         }

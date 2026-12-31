@@ -1150,6 +1150,7 @@ mod tests {
                 reasoning: Some(p::ReasoningLevel::High),
                 model_options: options,
                 sandbox: p::SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             last_message_preview: Some("bye".into()),
             last_message_at: Some(at),

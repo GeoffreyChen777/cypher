@@ -398,12 +398,15 @@ final class WorkspaceStore: WorkspaceData {
                 let startedBy = SubagentProjection.decode(f["startedBy"], as: ChatStartedBy.self)
                 var chatConfig: ChatConfig?
                 if let c = f["config"]?.objectValue {
+                    let computerUse = SubagentProjection.decode(
+                        c["computerUse"], as: ChatComputerUseConfig.self)
                     chatConfig = ChatConfig(
                         harness: c["harness"]?.stringValue ?? "pi",
                         model: c["model"]?.stringValue,
                         reasoning: c["reasoning"]?.stringValue,
                         modelOptions: c["modelOptions"]?.objectValue ?? [:],
-                        sandbox: c["sandbox"]?.stringValue)
+                        sandbox: c["sandbox"]?.stringValue,
+                        computerUse: computerUse)
                 }
                 return Chat(
                     id: f["id"]?.stringValue ?? row.id, deviceId: deviceId,

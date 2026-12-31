@@ -116,6 +116,7 @@ async fn start_subagent_creates_child_and_queues_run() {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )
@@ -1795,6 +1796,7 @@ async fn a_child_with_no_model_runs_its_pi_parents_model() {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )

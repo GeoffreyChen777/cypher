@@ -282,6 +282,60 @@ test("parallel tools/call execution, large (>128 KiB) output, and handler error 
   assert.match(boom.result.content[0].text, /Cypher's tool failed: exploded/);
 });
 
+test("tools/call preserves text and large (>128 KiB) image content blocks intact over HTTP MCP", async () => {
+  const bigBase64 = "A".repeat(160 * 1024);
+  const srv = await startServer({
+    callTool: async (name) => {
+      if (name === "desktop_screenshot") {
+        return {
+          content: [
+            { type: "text", text: "Captured display 1 (1280x800)" },
+            { type: "image", data: bigBase64, mimeType: "image/png" },
+          ],
+        };
+      }
+      return {
+        content: [
+          { type: "text", text: "blocked" },
+          { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+        ],
+        isError: true,
+      };
+    },
+  });
+
+  const post = (body) =>
+    fetch(srv.url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${srv.token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => r.json());
+
+  const shot = await post({
+    jsonrpc: "2.0",
+    id: 101,
+    method: "tools/call",
+    params: { name: "desktop_screenshot", arguments: { displayId: 1 } },
+  });
+  assert.equal(shot.result.isError, undefined);
+  assert.deepEqual(shot.result.content, [
+    { type: "text", text: "Captured display 1 (1280x800)" },
+    { type: "image", data: bigBase64, mimeType: "image/png" },
+  ]);
+
+  const errShot = await post({
+    jsonrpc: "2.0",
+    id: 102,
+    method: "tools/call",
+    params: { name: "desktop_err", arguments: {} },
+  });
+  assert.equal(errShot.result.isError, true);
+  assert.deepEqual(errShot.result.content, [
+    { type: "text", text: "blocked" },
+    { type: "image", data: "AAAA", mimeType: "image/jpeg" },
+  ]);
+});
+
 test("cancellation: notifications/cancelled AND HTTP connection close both abort in-flight tools/call", async () => {
   const started = new Map();
   const aborted = new Map();

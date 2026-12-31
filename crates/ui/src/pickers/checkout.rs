@@ -215,6 +215,7 @@ impl Pickers {
         self.config.model = None;
         self.config.reasoning = None;
         self.config.model_options.clear();
+        self.config.computer_use = None;
         self.switch_error = None;
         // A session selection leaves the new-session canvas — the programmatic
         // checkout pin only targets the canvas, so it clears (a later sidebar

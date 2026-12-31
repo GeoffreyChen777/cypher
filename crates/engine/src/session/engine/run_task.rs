@@ -141,6 +141,13 @@ impl<'a> Segment<'a> {
 
     /// Finalize the entry with `status`; an entry that never streamed is not written.
     fn finish(&mut self, status: MessageStatus) -> Result<(), DocError> {
+        for part in &mut self.folded {
+            if let MessagePart::Tool { call, progress, .. } = part
+                && cypher_proto::view::desktop_tool_kind(call).is_some()
+            {
+                *progress = None;
+            }
+        }
         let writer = self.writer.take();
         let rendered = render_parts(&self.folded);
         let mut writer = match writer {
@@ -175,6 +182,7 @@ pub(super) struct RunResumeState {
     pub(super) resume_injected: bool,
     pub(super) startup_retry: bool,
     pub(super) agent_prompt: Option<String>,
+    pub(super) remote_origin: bool,
 }
 
 /// What one run task knows about itself for the length of the run.
@@ -256,6 +264,7 @@ struct RunLoop<'r> {
     /// echo would mint an orphan chip mid-text in the NEXT segment — the
     /// mid-word transcript splits.
     seen_tools: std::collections::HashSet<String>,
+    desktop_calls: std::collections::HashSet<String>,
     /// Set when the engine interrupts the run: the harness gets this long to
     /// end its own stream (its token was cancelled); past it, a terminal Done
     /// is synthesized.
@@ -455,6 +464,7 @@ impl<'r> RunLoop<'r> {
             doc,
             seg: Segment::new(doc, device_id),
             seen_tools: std::collections::HashSet::new(),
+            desktop_calls: Default::default(),
             interrupt_deadline: None,
             interrupted: false,
             saw_session_started: false,
@@ -599,6 +609,10 @@ impl<'r> RunLoop<'r> {
 
     fn on_cancel(&mut self) {
         self.interrupted = true;
+        self.scope.inner.release_desktop_lock(
+            self.scope.chat_id,
+            crate::computer_use::ReleaseReason::TurnInterrupted,
+        );
         self.interrupt_deadline =
             Some(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
     }
@@ -739,6 +753,7 @@ impl<'r> RunLoop<'r> {
 
     fn on_quiesce(&mut self) -> Step {
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
+        inner.release_desktop_lock(chat_id, crate::computer_use::ReleaseReason::TurnCompleted);
         // The window actually applied and the silence actually measured: the
         // configured turn window alone misreported a self-turn park as a
         // full-window one.
@@ -771,8 +786,55 @@ impl<'r> RunLoop<'r> {
 
     /// Process one event: projections, filters, the startup retry, steer
     /// boundaries, then publish + fold, settling a terminal Done.
-    fn handle(&mut self, event: AgentEvent) -> Flow {
+    fn handle(&mut self, mut event: AgentEvent) -> Flow {
         let (inner, chat_id) = (self.scope.inner, self.scope.chat_id);
+        // The authorized harness already received the full RPC response. Nothing
+        // downstream (journal, subscribers, sidecars, synced doc) needs its text.
+        match &mut event {
+            AgentEvent::ToolCall { id, call }
+                if cypher_proto::view::desktop_tool_kind(call).is_some() =>
+            {
+                self.desktop_calls.insert(id.clone());
+                *call = sanitize_tool_call(call);
+            }
+            AgentEvent::ToolResult {
+                id,
+                output,
+                diff,
+                permission,
+                ..
+            } if self.desktop_calls.contains(id) => {
+                let raw = output
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                let mut safe = cypher_proto::view::desktop_safe_output(&raw);
+                if let Some(handle) = safe["screenshotPath"].as_str()
+                    && !crate::computer_use::preview::claim(
+                        handle,
+                        chat_id,
+                        self.scope.run_id,
+                        self.seg.device_id,
+                        &self.seg.entry_id,
+                    )
+                {
+                    safe.as_object_mut().unwrap().remove("screenshotPath");
+                }
+                *output = Some(safe.to_string());
+                *diff = None;
+                if let Some(p) = permission {
+                    p.purpose = None;
+                    p.rule = None;
+                }
+            }
+            AgentEvent::ToolProgress { id, output }
+                if self.desktop_calls.contains(id)
+                    && cypher_proto::view::desktop_safe_progress(output).is_none() =>
+            {
+                return Flow::Continue;
+            }
+            _ => {}
+        }
         if apply_projection(&self.scope, self.doc, &event) {
             return Flow::Continue;
         }
@@ -1219,6 +1281,12 @@ impl<'r> RunLoop<'r> {
     fn on_done(&mut self, status: DoneStatus) -> DoneFlow {
         let scope = &self.scope;
         let (inner, chat_id) = (scope.inner, scope.chat_id);
+        let release_reason = match status {
+            DoneStatus::Completed => crate::computer_use::ReleaseReason::TurnCompleted,
+            DoneStatus::Interrupted => crate::computer_use::ReleaseReason::TurnInterrupted,
+            DoneStatus::Errored => crate::computer_use::ReleaseReason::TurnErrored,
+        };
+        inner.release_desktop_lock(chat_id, release_reason);
         // A question still pending at turn end can never be legitimately
         // answered (its turn is over): drain the resolvers NOW, or a late
         // `respond_input` finds one, emits InputResolved, and un-parks
@@ -1314,6 +1382,14 @@ impl<'r> RunLoop<'r> {
     /// End-of-run bookkeeping once the loop has settled on `final_status`.
     fn finish(mut self, final_status: SessionStatus) {
         let (inner, chat_id, run_id) = (self.scope.inner, self.scope.chat_id, self.scope.run_id);
+        let release_reason = if self.interrupted {
+            crate::computer_use::ReleaseReason::TurnInterrupted
+        } else if final_status == SessionStatus::Errored {
+            crate::computer_use::ReleaseReason::TurnErrored
+        } else {
+            crate::computer_use::ReleaseReason::TurnCompleted
+        };
+        inner.release_desktop_lock(chat_id, release_reason);
         // The journal ends on its turn's terminal event. A run can still end
         // with a turn open — the watchdog parked it provisionally, and the
         // reaper, a child death or the stream's end retired the run before
@@ -1586,6 +1662,7 @@ fn spawn_startup_retry(scope: &RunScope<'_>, retry: RunRequest, resume_state: Ru
                 resume_state.agent_prompt.clone(),
                 Some(message_id),
                 true,
+                resume_state.remote_origin,
             )
             .await
         {

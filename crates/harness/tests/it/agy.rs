@@ -905,3 +905,205 @@ async fn background_activity_wire_frame_toggles_run_controls_and_clears_on_settl
         "AgyHarness::has_background_activity must clear on session crash/exit"
     );
 }
+
+/// Computer Use v1 (Milestone M2b): `AgyHarness` injects `desktopToolsModule`,
+/// `CYPHER_DESKTOP_CONTROL`, and `<computer_use>` prompt guidance ONLY for normal
+/// local interactive Root runs with `desktop_prompt` set.
+#[test]
+fn desktop_control_injection_gating_on_agy_harness() {
+    use cypher_harness::{
+        BotRunEnv, ChildRunEnv, DESKTOP_CONTROL_PROMPT, MemoryRunEnv, RunProfile,
+    };
+    use cypher_proto::BotOrigin;
+
+    let rig = Rig::new();
+    let req = request("hi", None);
+    let env_of = |cmd: &tokio::process::Command, key: &str| {
+        cmd.as_std()
+            .get_envs()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+    };
+
+    // Enabled local interactive root run.
+    let enabled = RunHostContext {
+        desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+        ..host("chat-local")
+    };
+    let frame = rig.harness.start_frame(&req, &enabled).unwrap();
+    let module = frame["config"]["desktopToolsModule"]
+        .as_str()
+        .expect("desktopToolsModule string");
+    assert!(module.ends_with("cypher-desktop-tools.ts"), "{module}");
+    assert!(std::path::Path::new(module).is_file(), "{module} staged");
+    assert!(
+        frame["config"]["appendSystemPrompt"]
+            .as_str()
+            .is_some_and(|s| s.contains("<computer_use>")),
+        "{frame}"
+    );
+    let cmd = rig
+        .harness
+        .spawn_command("", SandboxLevel::WorkspaceWrite, Some(&enabled))
+        .unwrap();
+    assert_eq!(
+        env_of(&cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("1".into()))
+    );
+
+    // Every ineligible run keeps `desktopToolsModule: null`, omits `<computer_use>`,
+    // and clears `CYPHER_DESKTOP_CONTROL`.
+    let blocked: Vec<(&str, RunHostContext)> = vec![
+        ("disabled", host("chat-off")),
+        (
+            "one_shot",
+            RunHostContext {
+                one_shot: true,
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..host("chat-oneshot")
+            },
+        ),
+        (
+            "no chat_id",
+            RunHostContext {
+                chat_id: None,
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "bot",
+            RunHostContext {
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Bot(BotRunEnv {
+                    bot_id: "b1".into(),
+                    bot_name: None,
+                    origin: BotOrigin::Routine,
+                    tools: vec!["list_projects".into()],
+                    system_prompt: "Routine.".into(),
+                    workspace_roots: Vec::new(),
+                }),
+                ..host("chat-bot")
+            },
+        ),
+        (
+            "child",
+            RunHostContext {
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Child(ChildRunEnv {
+                    system_prompt: "Child.".into(),
+                    tools: vec!["read".into()],
+                    model: None,
+                    thinking: None,
+                    channel_root: None,
+                    run_id: "r1".into(),
+                    agent: "reviewer".into(),
+                    child_index: 0,
+                    read_only: true,
+                }),
+                ..host("chat-child")
+            },
+        ),
+        (
+            "memory pass",
+            RunHostContext {
+                desktop_prompt: Some(DESKTOP_CONTROL_PROMPT.into()),
+                profile: RunProfile::Memory(MemoryRunEnv {
+                    tools: vec!["memory".into()],
+                    system_prompt: "Consolidate.".into(),
+                }),
+                ..host("chat-mem")
+            },
+        ),
+    ];
+
+    for (label, ctx) in &blocked {
+        let frame = rig.harness.start_frame(&req, ctx).unwrap();
+        assert_eq!(
+            frame["config"]["desktopToolsModule"],
+            Value::Null,
+            "{label}: desktopToolsModule must be null"
+        );
+        assert!(
+            !frame["config"]["appendSystemPrompt"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("<computer_use>"),
+            "{label}: appendSystemPrompt must not include <computer_use>"
+        );
+        let cmd = rig
+            .harness
+            .spawn_command("", SandboxLevel::WorkspaceWrite, Some(ctx))
+            .unwrap();
+        assert_eq!(
+            env_of(&cmd, "CYPHER_DESKTOP_CONTROL"),
+            Some(None),
+            "{label}: must clear CYPHER_DESKTOP_CONTROL"
+        );
+    }
+
+    // Mode B (DelegatedRun) passes desktopMode: "run" and CYPHER_DESKTOP_CONTROL=run.
+    let delegated = RunHostContext {
+        desktop_prompt: Some(cypher_harness::DESKTOP_RUN_PROMPT.into()),
+        desktop_mode: cypher_harness::DesktopControlMode::DelegatedRun,
+        ..host("chat-delegated")
+    };
+    let delegated_frame = rig.harness.start_frame(&req, &delegated).unwrap();
+    assert_eq!(delegated_frame["config"]["desktopMode"], "run");
+    assert!(
+        delegated_frame["config"]
+            .get("desktopImageWindow")
+            .is_none()
+    );
+    let delegated_cmd = rig
+        .harness
+        .spawn_command("", SandboxLevel::WorkspaceWrite, Some(&delegated))
+        .unwrap();
+    assert_eq!(
+        env_of(&delegated_cmd, "CYPHER_DESKTOP_CONTROL"),
+        Some(Some("run".into()))
+    );
+
+    // DesktopSubRunner: locked to the 4 desktop_* tools, persistSession: false, desktopMode: "direct",
+    // desktopImageWindow: 2, no sidecar/level/chatRendering/explain modules.
+    let sub = RunHostContext {
+        profile: RunProfile::DesktopSubRunner(cypher_harness::DesktopSubRunnerEnv {
+            sub_run_id: "sub-agy-1".into(),
+            system_prompt: "Execute desktop task.".into(),
+            image_window: 2,
+        }),
+        ..host("chat-parent")
+    };
+    let sub_frame = rig.harness.start_frame(&req, &sub).unwrap();
+    assert_eq!(sub_frame["config"]["persistSession"], false);
+    assert_eq!(sub_frame["config"]["desktopMode"], "direct");
+    assert_eq!(sub_frame["config"]["desktopImageWindow"], 2);
+    assert_eq!(sub_frame["config"]["chatRenderingModule"], Value::Null);
+    assert_eq!(sub_frame["config"]["explainModule"], Value::Null);
+    assert_eq!(sub_frame["config"]["mcpServers"], serde_json::json!({}));
+    assert_eq!(
+        sub_frame["config"]["tools"],
+        serde_json::json!([
+            "desktop_windows",
+            "desktop_inspect_ui",
+            "desktop_screenshot",
+            "desktop_act"
+        ])
+    );
+    let sub_cmd = rig
+        .harness
+        .spawn_command("", SandboxLevel::WorkspaceWrite, Some(&sub))
+        .unwrap();
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_CHAT_ID"),
+        Some(Some("chat-parent".into()))
+    );
+    assert_eq!(
+        env_of(&sub_cmd, "CYPHER_DESKTOP_IMAGE_WINDOW"),
+        Some(Some("2".into()))
+    );
+    assert_eq!(
+        env_of(&sub_cmd, cypher_harness::agy::ENV_SIDECAR_FILE),
+        Some(None)
+    );
+}

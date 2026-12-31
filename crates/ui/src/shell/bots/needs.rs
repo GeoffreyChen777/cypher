@@ -1834,11 +1834,24 @@ impl Shell {
                     label_width(label, weight, theme, window) + 2.0 * BUTTON_PAD + border
                 })
                 .collect();
+            // Never reduce two different input scopes or desktop checkpoint
+            // controls to indistinguishable check marks. Let the buttons wrap
+            // even in the narrow sidebar.
+            let system_card = permission_card::is_desktop_checkpoint(&question.options)
+                || question.id.starts_with("computer-use-app-")
+                || question.options.iter().any(|o| {
+                    matches!(
+                        o.as_str(),
+                        cypher_proto::CU_SYSTEM_OPTION
+                            | cypher_proto::CU_ALLOW_SESSION_OPTION
+                            | cypher_proto::CU_ALLOW_ALL_OPTION
+                    )
+                });
             let folded = folded_options(&roles, &widths, room);
             let (mut refusals, mut broader, mut primary) = (Vec::new(), Vec::new(), None);
             for (ix, (label, role)) in question.options.iter().zip(roles).enumerate() {
                 let button_key = format!("{key}-option-{ix}");
-                let button = if folded[ix] {
+                let button = if folded[ix] && !system_card {
                     icon_option(&button_key, label, role, theme)
                 } else {
                     match role {
@@ -1849,7 +1862,21 @@ impl Shell {
                             .text_color(theme.danger.opacity(0.85)),
                     }
                 };
-                let button = button.on_click(answer(label, cx)).into_any_element();
+                let button = if permission_card::is_desktop_show_option(&question.options, label) {
+                    let target_chat = chat_id.to_string();
+                    let target_request = request_id.clone();
+                    button
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.present_desktop_pause_window(
+                                target_chat.clone(),
+                                target_request.clone(),
+                                cx,
+                            );
+                        }))
+                        .into_any_element()
+                } else {
+                    button.on_click(answer(label, cx)).into_any_element()
+                };
                 match role {
                     OptionRole::Deny | OptionRole::Stop => refusals.push(button),
                     OptionRole::Secondary => broader.push(button),
@@ -1859,6 +1886,7 @@ impl Shell {
             broader.reverse();
             let buttons = card_actions()
                 .justify_start()
+                .when(system_card, |el| el.flex_wrap())
                 .children(refusals)
                 .child(div().flex_1())
                 .children(broader)
@@ -1970,6 +1998,35 @@ impl Shell {
         // Anything else (one pick, several, a typed answer, a comment, a
         // batch) is the composer's question model, drawn as this card.
         self.question_content(key, chat_id, &request_id, &questions, theme, cx)
+    }
+
+    /// Bring the occluded target app and its attached permission prompt to the
+    /// front without resolving or dismissing the Needs you pause card.
+    fn present_desktop_pause_window(
+        &mut self,
+        chat_id: String,
+        request_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(engine) = self.state.read(cx).engine().cloned() else {
+            self.sidebar.notice = Some("Engine not connected".into());
+            cx.notify();
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            if let Err(err) = engine
+                .client()
+                .present_desktop_pause_window(&chat_id, &request_id)
+                .await
+            {
+                this.update(cx, |this, cx| {
+                    this.sidebar.notice = Some(format!("Could not show app: {err}").into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
     }
 
     /// Answer a worker's question the way its question card would

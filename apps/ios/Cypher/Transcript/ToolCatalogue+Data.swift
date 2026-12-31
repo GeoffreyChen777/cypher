@@ -53,7 +53,9 @@ enum ToolCatalogueData {
           {"id": "failed", "desktop": "cross", "sfSymbol": "xmark"},
           {"id": "outside", "desktop": "shield-out", "sfSymbol": "exclamationmark.shield"},
           {"id": "blocked", "desktop": "shield-keyhole", "sfSymbol": "lock.shield"},
-          {"id": "denied", "desktop": "shield-cross", "sfSymbol": "xmark.shield"}
+          {"id": "denied", "desktop": "shield-cross", "sfSymbol": "xmark.shield"},
+          {"id": "desktop", "desktop": "monitor", "sfSymbol": "display"},
+          {"id": "screenshot", "desktop": "camera", "sfSymbol": "camera"}
          ],
          "groups": [
           {"id": "plan", "verb": "proposed", "one": "a plan", "many": "{n} plans", "icon": "tasks"},
@@ -91,6 +93,7 @@ enum ToolCatalogueData {
           {"id": "question", "verb": "asked", "one": "1 question", "many": "{n} questions", "icon": "question"},
           {"id": "message", "verb": "sent", "one": "1 message", "many": "{n} messages", "icon": "message"},
           {"id": "image", "verb": "generated", "one": "1 image", "many": "{n} images", "icon": "image"},
+          {"id": "desktop", "verb": "used", "one": "desktop control", "many": "desktop control {n} times", "icon": "desktop"},
           {"id": "other", "verb": "called", "one": "1 tool", "many": "{n} tools", "icon": "tool"}
          ],
          "tools": [
@@ -195,7 +198,12 @@ enum ToolCatalogueData {
           {"key": "memory_rename", "names": ["memory"], "commands": ["rename"], "label": "Renamed memory", "icon": "memory-edit", "detail": "old_path", "group": "write-memory", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "command", "label": "Command", "cap": 20}, {"field": "old_path", "label": "From", "cap": 300}, {"field": "new_path", "label": "To", "cap": 300}]},
           {"key": "memory", "names": ["memory"], "label": "Memory", "icon": "memory", "detail": "path", "group": "read-memory", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "command", "label": "Command", "cap": 20}, {"field": "path", "label": "Path", "cap": 300}, {"field": "query", "label": "Query", "cap": 300}]},
           {"key": "search_history", "names": ["search_history"], "label": "Searched history", "icon": "search", "detail": "query", "group": "search", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "query", "label": "Query", "cap": 300}]},
-          {"key": "read_history", "names": ["read_history"], "label": "Read a past session", "icon": "chat", "detail": null, "group": "session", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "session_id", "label": "Session", "cap": 120}, {"field": "from", "label": "From message", "type": "number"}]}
+          {"key": "read_history", "names": ["read_history"], "label": "Read a past session", "icon": "chat", "detail": null, "group": "session", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "session_id", "label": "Session", "cap": 120}, {"field": "from", "label": "From message", "type": "number"}]},
+          {"key": "desktop_windows", "names": ["desktop_windows"], "label": "Desktop windows", "icon": "desktop", "detail": null, "group": "desktop", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "action", "label": "Action", "cap": 40}, {"field": "windowId", "label": "Window", "from": ["windowId", "window_id"], "type": "number"}]},
+          {"key": "desktop_inspect_ui", "names": ["desktop_inspect_ui"], "label": "Inspect UI", "icon": "desktop", "detail": null, "group": "desktop", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "windowId", "label": "Window", "from": ["windowId", "window_id"], "type": "number"}, {"field": "maxDepth", "label": "Max depth", "from": ["maxDepth", "max_depth"], "type": "number"}, {"field": "maxNodes", "label": "Max nodes", "from": ["maxNodes", "max_nodes"], "type": "number"}]},
+          {"key": "desktop_screenshot", "names": ["desktop_screenshot"], "label": "Desktop screenshot", "icon": "screenshot", "detail": null, "group": "desktop", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "windowId", "label": "Window", "from": ["windowId", "window_id"], "type": "number"}, {"field": "displayId", "label": "Display", "from": ["displayId", "display_id"], "type": "number"}, {"field": "maxDimension", "label": "Max size", "from": ["maxDimension", "max_dimension"], "type": "number"}]},
+          {"key": "desktop_act", "names": ["desktop_act"], "label": "Desktop action", "icon": "desktop", "detail": null, "group": "desktop", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "actions", "label": "Actions", "type": "list", "items": 8, "cap": 40, "text": ["type"]}]},
+          {"key": "desktop_run", "names": ["desktop_run"], "label": "Desktop run", "icon": "desktop", "detail": null, "group": "desktop", "runtimes": ["pi", "claude", "agy"], "keep": [{"field": "maxSteps", "label": "Max steps", "from": ["maxSteps", "max_steps"], "type": "number"}]}
          ],
          "fallback": {
           "icon": "tool",

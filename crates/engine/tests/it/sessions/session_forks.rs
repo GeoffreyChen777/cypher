@@ -232,6 +232,7 @@ fn create_source_chat(core: &EngineCore, chat_id: &str, device: &str, harness: H
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )
@@ -257,6 +258,7 @@ async fn seed_source(core: &EngineCore) {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )
@@ -1016,6 +1018,7 @@ async fn lost_reply_retry_returns_existing_even_when_source_live() {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )
@@ -1132,6 +1135,7 @@ async fn existing_target_mismatching_source_is_refused() {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/other/dir".into()),
         )
@@ -1519,6 +1523,7 @@ async fn live_session_rewind_is_unavailable() {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )

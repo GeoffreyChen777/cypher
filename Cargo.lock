@@ -1805,6 +1805,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cypher-desktop-control"
+version = "0.4.21"
+dependencies = [
+ "cc",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "cypher-doc"
 version = "0.4.21"
 dependencies = [
@@ -1848,6 +1860,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "chrono",
+ "cypher-desktop-control",
  "cypher-doc",
  "cypher-e2e",
  "cypher-env",
@@ -1863,6 +1876,7 @@ dependencies = [
  "gethostname",
  "getrandom 0.4.3",
  "ignore",
+ "image",
  "libc",
  "lingua",
  "loro",

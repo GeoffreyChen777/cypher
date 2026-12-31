@@ -69,6 +69,7 @@ pub(crate) fn pass_launch(source: Option<&Chat>) -> (ChatConfig, Option<String>)
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         },
         native.then(|| p::CLAUDE_SDK_RUNTIME.to_string()),
     )
@@ -967,6 +968,7 @@ mod tests {
                 reasoning: Some(p::ReasoningLevel::High),
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             });
             chat.runtime = runtime.map(str::to_owned);
             chat

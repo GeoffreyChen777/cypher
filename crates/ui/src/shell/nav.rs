@@ -248,6 +248,11 @@ impl Shell {
         if section == SettingsSection::Permissions {
             self.pages.permissions = None;
         }
+        // Re-read live TCC permissions, blocklist, and active lock status on
+        // every visit.
+        if section == SettingsSection::ComputerUse {
+            self.pages.computer_use = None;
+        }
         self.dismiss_comment_popup(cx);
         self.route = Route::Settings(section);
         self.nav.push(NavEntry::Settings(section));
@@ -366,6 +371,19 @@ impl Shell {
                     }));
                 }
                 match &self.pages.permissions {
+                    Some(page) => page.clone().into_any_element(),
+                    None => Empty.into_any_element(),
+                }
+            }
+            SettingsSection::ComputerUse => {
+                if self.pages.computer_use.is_none() {
+                    let state = self.state.clone();
+                    let target = self.pages.target.clone();
+                    self.pages.computer_use = Some(cx.new(|cx| {
+                        crate::settings::computer_use::ComputerUsePage::new(state, target, cx)
+                    }));
+                }
+                match &self.pages.computer_use {
                     Some(page) => page.clone().into_any_element(),
                     None => Empty.into_any_element(),
                 }

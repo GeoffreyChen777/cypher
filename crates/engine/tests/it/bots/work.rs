@@ -2998,6 +2998,7 @@ async fn cross_runtime_delegate_work_and_propose_plan_from_antigravity_topic() {
             reasoning: Some(p::ReasoningLevel::Medium),
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         },
     }))
     .await;
@@ -3259,6 +3260,7 @@ async fn cross_runtime_delegate_work_from_native_claude_and_pi_topics() {
             reasoning: Some(p::ReasoningLevel::High),
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         },
     }))
     .await;
@@ -3304,6 +3306,7 @@ async fn cross_runtime_delegate_work_from_native_claude_and_pi_topics() {
             reasoning: None,
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         },
     }))
     .await;

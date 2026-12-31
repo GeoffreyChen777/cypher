@@ -716,7 +716,9 @@ impl Transcript {
                 .filter(|(ix, paint)| paint.open && *ix >= hidden)
                 .map(|(_, paint)| {
                     paint.invocation.as_deref().map_or(0.0, detail_height)
-                        + paint.detail.as_deref().map_or(0.0, detail_height)
+                        + paint.detail.as_deref().map_or(0.0, |detail| {
+                            chip_detail_height(detail, paint.screenshot_ready)
+                        })
                         + if paint.affordance.is_some() {
                             BLOB_AFFORDANCE_HEIGHT
                         } else {
@@ -756,7 +758,8 @@ impl Transcript {
         // height: leaving the tween armed replayed it on every remount, which
         // in a virtualized list means every scroll-back-into-view (only `open`
         // toggles animate — composes with the stick spring).
-        let animating = fold.epoch > 0
+        let animating = !motion::reduced_motion(cx)
+            && fold.epoch > 0
             && fold
                 .toggled_at
                 .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
@@ -840,6 +843,33 @@ impl Transcript {
                 (detail.is_some() || invocation.is_some()) && fold.open.unwrap_or(false)
             })
             .collect();
+        // Queue local-only desktop_screenshot / desktop_run preview loads for
+        // visible chips so analytic heights (`screenshot_ready`) match the
+        // rendered body.
+        let screenshot_ready: Vec<bool> = tools
+            .iter()
+            .zip(&details)
+            .enumerate()
+            .map(|(ix, (tool, detail))| {
+                if ix < hidden
+                    || !tool.resolved
+                    || (tool.is_error
+                        && cypher_proto::view::desktop_tool_kind(&tool.call)
+                            != Some(cypher_proto::view::DesktopToolKind::Run))
+                {
+                    return false;
+                }
+                let Some(ToolDetail::DesktopScreenshot {
+                    screenshot_path: Some(path),
+                    ..
+                }) = detail.as_deref()
+                else {
+                    return false;
+                };
+                let (_, shown) = self.request_desktop_screenshot(path, row_id, cx);
+                matches!(shown, crate::markdown::image::Shown::Ready(_))
+            })
+            .collect();
         // Hidden chips are not rendered, so their diffs are not tokenized.
         let detail_highlights: Vec<Option<Arc<crate::changes::DiffHighlights>>> = details
             .iter()
@@ -858,14 +888,19 @@ impl Transcript {
             .zip(detail_folds)
             .zip(detail_opens)
             .zip(detail_highlights)
+            .zip(screenshot_ready)
             .map(
-                |(((((detail, invocation), affordance), fold), open), highlight)| ChipPaint {
+                |(
+                    (((((detail, invocation), affordance), fold), open), highlight),
+                    screenshot_ready,
+                )| ChipPaint {
                     detail,
                     invocation,
                     affordance,
                     fold,
                     open,
                     highlight,
+                    screenshot_ready,
                 },
             )
             .collect()
@@ -976,10 +1011,13 @@ impl Transcript {
         let closed_h = CHIP_CARD_HEIGHT;
         let open_h = CHIP_CARD_HEIGHT
             + invocation.as_deref().map_or(0.0, detail_height)
-            + detail.as_deref().map_or(0.0, detail_height)
+            + detail
+                .as_deref()
+                .map_or(0.0, |d| chip_detail_height(d, paint.screenshot_ready))
             + affordance_h;
         let card_target = if open { open_h } else { closed_h };
-        let animating = dfold.epoch > 0
+        let animating = !motion::reduced_motion(cx)
+            && dfold.epoch > 0
             && dfold
                 .toggled_at
                 .is_some_and(|at| at.elapsed() < FOLD_TWEEN_WINDOW);
@@ -1004,6 +1042,10 @@ impl Transcript {
         card = card.child(
             div()
                 .id(key.clone())
+                .debug_selector({
+                    let selector = key.clone();
+                    move || selector.to_string()
+                })
                 .group(hover_group.clone())
                 .cursor_pointer()
                 .hover(move |s| s.bg(header_hover_bg))
@@ -1058,6 +1100,20 @@ impl Transcript {
                     .child(detail_body(invocation, None, theme));
             }
             if let Some(detail) = detail.as_deref() {
+                let body = match detail {
+                    ToolDetail::DesktopScreenshot {
+                        screenshot_path,
+                        summary_lines,
+                    } => self.render_desktop_screenshot_body(
+                        row_id,
+                        &key,
+                        screenshot_path.as_ref(),
+                        summary_lines,
+                        theme,
+                        cx,
+                    ),
+                    other => detail_body(other, paint.highlight, theme),
+                };
                 card = card
                     .child(
                         div()
@@ -1065,7 +1121,7 @@ impl Transcript {
                             .flex_none()
                             .bg(crate::kit::theme::hairline(0.06)),
                     )
-                    .child(detail_body(detail, paint.highlight, theme));
+                    .child(body);
             }
             if let Some((blob_ref, label)) = affordance {
                 card = card.child(self.blob_affordance_row(&key, blob_ref, label, theme, cx));
@@ -1170,6 +1226,7 @@ struct ChipPaint {
     fold: FoldState,
     open: bool,
     highlight: Option<Arc<crate::changes::DiffHighlights>>,
+    screenshot_ready: bool,
 }
 
 /// Tabular numerals (`tnum`) for summary header counts.

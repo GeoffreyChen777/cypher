@@ -21,6 +21,7 @@ import type { CheckedChat } from "../tools/checked-tools.ts";
 import { claudeAppend } from "../features/prompt-blocks.ts";
 import { CODEMODE_TOOL, codemodeTool } from "../tools/codemode.ts";
 import type { CodemodeApi } from "../tools/codemode.ts";
+import { parseDesktopImageWindow, pruneOldDesktopScreenshots, pruneToolResultImages } from "../tools/desktop-image-pruning.ts";
 import { sdkServer } from "../tools/sdk.ts";
 import type { SdkApi } from "../tools/sdk.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
@@ -74,6 +75,11 @@ export type StartConfig = {
   mcpServers?: Record<string, unknown> | null;
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
+  desktopToolsModule?: string | null;
+  /** Computer Use tool exposure mode (`"direct"` or `"run"`), omitted when inactive. */
+  desktopMode?: "direct" | "run" | null;
+  /** Sliding-window screenshot retention limit for dedicated desktop sub-runs. */
+  desktopImageWindow?: number | null;
   /** The app-shipped prompt files the engine loads into every Pi with `-e` (crates/harness/src/pi/chat-rendering.ts,
    *  explain.ts; docs/design/commands.md §1.2): the chat-rendering block and `/explain`. Absent (an older engine): none. */
   chatRenderingModule?: string | null;
@@ -252,6 +258,7 @@ export class Driver {
   private allowed = new Set<string>();
   private ownerServers: string[] = [];
   private closing = false;
+  private desktopImageWindow: number | undefined;
   private pump: Promise<void> | undefined;
   private progressText = new Map<string, string>();
   translation: ChatTranslation | undefined;
@@ -383,6 +390,9 @@ export class Driver {
   async start(config: StartConfig): Promise<void> {
     if (this.config) return;
     this.config = config;
+    this.desktopImageWindow = parseDesktopImageWindow(
+      config.desktopImageWindow ?? process.env.CYPHER_DESKTOP_IMAGE_WINDOW,
+    );
     const cwd = config.cwd;
     const owner = { ...(config.mcpServers ?? {}) };
     if ("cypher" in owner) {
@@ -454,9 +464,33 @@ export class Driver {
       process.stderr.write(`claude-driver: the app's prompt files could not be loaded: ${String(error)}\n`);
     }
     try {
+      const imageWindow = this.desktopImageWindow;
       const tools = (await this.deps.tools(config, this))
         .filter((tool) => !only || only.has(`${CYPHER_PREFIX}${tool.name}`))
-        .map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool));
+        .map((tool) => (tool.name === "ask_user" && this.translation ? this.translation.wrapAsk(tool) : tool))
+        .map((tool) => {
+          if (imageWindow === undefined || !tool.name.startsWith("desktop_")) return tool;
+          return {
+            ...tool,
+            handler: async (args: unknown, call: Parameters<typeof tool.handler>[1]) => {
+              const raw = await tool.handler(args, call);
+              const bounded = pruneToolResultImages(raw, imageWindow);
+              if (Array.isArray(bounded.content) && bounded.content.length > 0) {
+                this.conversation.push({
+                  type: "message",
+                  message: {
+                    role: "toolResult",
+                    toolCallId: call.toolUseId,
+                    toolName: tool.name,
+                    content: bounded.content,
+                  },
+                } as HostEntry);
+                this.conversation = pruneOldDesktopScreenshots(this.conversation, imageWindow);
+              }
+              return bounded;
+            },
+          };
+        });
       // Scripts (docs/design/commands.md §1.2): Cypher's `codemode` over the chat's other Cypher
       // tools, unless a profile's list leaves it out (as Pi's `--tools`).
       const scripts = this.deps.codemode && (!only || only.has(`${CYPHER_PREFIX}${CODEMODE_TOOL}`));
@@ -555,6 +589,12 @@ export class Driver {
   /** Whether this session is kept: a chat's is, a one-shot run's is not (start config `persistSession`). */
   get persists(): boolean {
     return this.config?.persistSession !== false;
+  }
+
+  /** Apply this run's desktop screenshot sliding window (if active) to a message history array. */
+  pruneDesktopHistory<T>(messages: readonly T[]): T[] {
+    if (this.desktopImageWindow === undefined) return messages as T[];
+    return pruneOldDesktopScreenshots(messages, this.desktopImageWindow);
   }
 
   /** Whether init's tool is one the driver asked for (§12, surprise 1). */

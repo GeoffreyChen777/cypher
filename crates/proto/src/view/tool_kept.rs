@@ -376,6 +376,11 @@ pub fn kept_args(value: &Value) -> Option<Value> {
 /// MCP call without a row the generic argument summary, else nothing.
 pub fn kept_input(call: &crate::ToolCall) -> Option<Value> {
     use crate::ToolCall;
+    if super::desktop_tool_kind(call).is_some()
+        && let ToolCall::Unknown { input, .. } = call
+    {
+        return input.as_ref().map(super::desktop_safe_input);
+    }
     match call {
         ToolCall::Mcp { input, .. } => input.as_ref().and_then(kept_args),
         ToolCall::Unknown { name, input } => {
@@ -484,7 +489,14 @@ fn spec_lines(specs: &[KeepSpec], object: &Map<String, Value>, lines: &mut Vec<K
             (KeepType::List, Value::Array(items)) => {
                 let texts: Vec<String> = items
                     .iter()
-                    .map(scalar_text)
+                    .filter_map(|item| match item {
+                        Value::Object(object) if !spec.text.is_empty() => spec
+                            .text
+                            .iter()
+                            .find_map(|name| object.get(name)?.as_str())
+                            .map(str::to_owned),
+                        other => Some(scalar_text(other)),
+                    })
                     .filter(|text| !text.is_empty())
                     .collect();
                 if !texts.is_empty() {

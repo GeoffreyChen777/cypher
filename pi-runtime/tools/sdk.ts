@@ -125,8 +125,16 @@ const textOf = (result: ToolResult | undefined): string =>
  * `structuredContent`: Claude Code hands that to the model instead of the text (live smoke,
  * 2026-11-26: bash's `{output, exit_code, …}` JSON), while on Pi the model reads the text.
  */
-function callToolResult(result: ToolResult): Record<string, unknown> {
-  const content = (result.content ?? []).filter((part) => part.type === "text" || part.type === "image");
+export function callToolResult(result: ToolResult): Record<string, unknown> {
+  const content = (result.content ?? []).flatMap((part): Array<{ type: "text"; text: string } | { type: "image"; data: string; mimeType: string }> => {
+    if (part.type === "text" && typeof part.text === "string") {
+      return [{ type: "text", text: part.text }];
+    }
+    if (part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
+      return [{ type: "image", data: part.data, mimeType: part.mimeType }];
+    }
+    return [];
+  });
   return {
     content: content.length ? content : [{ type: "text", text: "" }],
     ...(result.isError ? { isError: true } : {}),

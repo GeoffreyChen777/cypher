@@ -25,7 +25,7 @@ JSONL (`protocol/vectors/agent-events-v1.json`) plus §4's additions; recorded A
   the process then exits 0.
 - Start config keys read: `cwd`, `model`, `reasoning`, `sandbox`, `resume`, `forkFrom`,
   `appendSystemPrompt`, `mcpServers` (Claude's record form), `botToolsModule`,
-  `memoryToolsModule`, `agyPath`, `peerRun`, `nativeCommands`, `judgeModel` (`provider/id`, the
+  `memoryToolsModule`, `desktopToolsModule`, `agyPath`, `peerRun`, `nativeCommands`, `judgeModel` (`provider/id`, the
   reviewing model when the policy names none).
 
 ## Files

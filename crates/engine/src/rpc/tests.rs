@@ -71,6 +71,19 @@ fn engine_identity_is_not_forwardable() {
     assert!(forwardable(methods::GET_APPEND_SYSTEM_PROMPT));
     assert!(forwardable(methods::SET_APPEND_SYSTEM_PROMPT));
     assert!(forwardable(methods::FETCH_ALL));
+    for method in [
+        methods::DESKTOP_TOOL,
+        methods::GET_COMPUTER_USE_SETTINGS,
+        methods::SET_COMPUTER_USE_SETTINGS,
+        methods::GET_COMPUTER_USE_STATUS,
+        methods::OPEN_COMPUTER_USE_SYSTEM_SETTINGS,
+        methods::STOP_DESKTOP_CONTROL,
+        methods::PRESENT_DESKTOP_PAUSE_WINDOW,
+    ] {
+        assert!(!forwardable(method), "{method} must stay local-only");
+        assert!(!is_stream_method(method), "{method}");
+        assert!(!needs_credential_transport(method), "{method}");
+    }
 }
 
 #[test]

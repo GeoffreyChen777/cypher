@@ -1743,6 +1743,7 @@ fn settings_navigation_groups_are_disjoint_and_complete() {
         [
             SettingsSection::Providers,
             SettingsSection::Permissions,
+            SettingsSection::ComputerUse,
             SettingsSection::Behavior,
             SettingsSection::Workflows,
             SettingsSection::Integrations,
@@ -7193,6 +7194,168 @@ fn work_v2_history_topic_grouped_and_all_work_tabs(cx: &mut gpui::TestAppContext
     shell.read_with(vcx, |s, _| {
         assert_eq!(s.board.panel, Some(PanelItem::WorkItem("w-del".into())));
     });
+}
+
+#[gpui::test]
+fn desktop_control_status_bar_shows_holder_stops_lock_and_hides_on_computer_use_settings(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.background_executor.allow_parking();
+    use async_trait::async_trait;
+    use cypher_proto::{
+        ComputerUseLockHolder, ComputerUsePermissionState, ComputerUseSettings, ComputerUseStatus,
+        StopDesktopControlReply,
+    };
+    use cypher_rpc::{RpcError, RpcReply, RpcService, methods};
+    use std::sync::{Arc, Mutex};
+
+    struct DesktopLockStub {
+        active_lock: Mutex<Option<ComputerUseLockHolder>>,
+        stop_calls: Mutex<usize>,
+    }
+
+    impl DesktopLockStub {
+        fn status(&self) -> ComputerUseStatus {
+            ComputerUseStatus {
+                platform_supported: true,
+                desktop_host_active: true,
+                enabled: true,
+                eligible: true,
+                screen_recording: ComputerUsePermissionState::Granted,
+                accessibility: ComputerUsePermissionState::Granted,
+                ready: true,
+                reason: None,
+                active_lock: self.active_lock.lock().unwrap().clone(),
+                default_model: None,
+                background_only: None,
+                show_cursor: None,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl RpcService for DesktopLockStub {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> Result<RpcReply, RpcError> {
+            match method {
+                methods::GET_COMPUTER_USE_STATUS => RpcReply::value(&self.status()),
+                methods::GET_COMPUTER_USE_SETTINGS => RpcReply::value(&ComputerUseSettings {
+                    enabled: true,
+                    ..Default::default()
+                }),
+                methods::STOP_DESKTOP_CONTROL => {
+                    *self.stop_calls.lock().unwrap() += 1;
+                    let released = self.active_lock.lock().unwrap().take().map(|h| h.chat_id);
+                    RpcReply::value(&StopDesktopControlReply {
+                        stopped: released.is_some(),
+                        released_chat_id: released,
+                    })
+                }
+                other => Err(RpcError::UnknownMethod(other.into())),
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let stub = Arc::new(DesktopLockStub {
+        active_lock: Mutex::new(Some(ComputerUseLockHolder {
+            chat_id: "c1".into(),
+            session_label: Some("Safari automation".into()),
+            acquired_at_ms: 100,
+            last_activity_at_ms: 200,
+        })),
+        stop_calls: Mutex::new(0),
+    });
+    let engine = {
+        let _guard = rt.enter();
+        crate::state::EngineHandle::for_service(stub.clone())
+    };
+
+    let (shell, vcx, _) = workspace_board(cx);
+    let state = shell.read_with(vcx, |shell, _| shell.state.clone());
+    state.update(vcx, |s, cx| {
+        s.set_engine_for_test(engine);
+        s.apply_computer_use(stub.status());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear();
+    });
+    vcx.run_until_parked();
+
+    // Visible in desktop chrome while lock is held outside Computer Use settings.
+    assert!(
+        vcx.debug_bounds("desktop-control-status-bar").is_some(),
+        "desktop control status chrome must be visible while desktop lock is held"
+    );
+    assert!(vcx.debug_bounds("desktop-control-status-stop").is_some());
+
+    // Hidden on Settings → Computer Use so the active lock isn't shown twice.
+    shell.update(vcx, |shell, cx| {
+        shell.open_settings(SettingsSection::ComputerUse, cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear();
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("desktop-control-status-bar").is_none(),
+        "desktop control status bar must not duplicate the lock card on Computer Use settings"
+    );
+
+    // Return to main workspace view and click Stop in the status bar.
+    shell.update(vcx, |shell, cx| {
+        shell.navigate_back(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear();
+    });
+    vcx.run_until_parked();
+    let stop_btn = vcx
+        .debug_bounds("desktop-control-status-stop")
+        .expect("Stop button in desktop control status bar");
+    vcx.simulate_click(stop_btn.center(), Default::default());
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        vcx.run_until_parked();
+        vcx.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        vcx.run_until_parked();
+        if state.read_with(vcx, |s, _| {
+            s.computer_use
+                .as_ref()
+                .is_some_and(|st| st.active_lock.is_none())
+        }) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "StopDesktopControl from shell bar timed out"
+        );
+        std::thread::yield_now();
+    }
+
+    assert_eq!(*stub.stop_calls.lock().unwrap(), 1);
+    assert!(
+        vcx.debug_bounds("desktop-control-status-bar").is_none(),
+        "status bar must disappear once desktop control lock is released"
+    );
 }
 
 /// Active horizontal width tweens (`panel_tween`, `dock.tween`, `sidebar_tween`)

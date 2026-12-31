@@ -326,6 +326,7 @@ impl Bots {
             reasoning: request.reasoning,
             model_options: Default::default(),
             sandbox: SandboxLevel::ReadOnly,
+            computer_use: None,
         };
         let mut initial_choice = cypher_proto::SessionChoice {
             model: request

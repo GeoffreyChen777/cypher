@@ -236,6 +236,7 @@ async fn assemble_gated(refuse_always: bool, gate: Option<Arc<tokio::sync::Notif
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }),
             Some("/tmp/repo".into()),
         )

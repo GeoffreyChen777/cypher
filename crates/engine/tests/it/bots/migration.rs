@@ -235,6 +235,7 @@ fn seed_remote_workspace(dest: &Node, src_id: &str, space_id: Option<&str>) -> (
             reasoning: Some(ReasoningLevel::High),
             model_options: Default::default(),
             sandbox: SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         }),
         last_message_preview: Some("Deployed v1".into()),
         last_message_at: Some(now),

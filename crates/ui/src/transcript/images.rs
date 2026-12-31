@@ -17,8 +17,12 @@ use gpui::{
     div, img, prelude::*, px,
 };
 
-use super::{RowKind, ToolItem};
+use super::{
+    DESKTOP_SCREENSHOT_FALLBACK_HEIGHT, DESKTOP_SCREENSHOT_PREVIEW_HEIGHT,
+    DESKTOP_SCREENSHOT_SECTION_GAP, OUTPUT_LINE_HEIGHT, RowKind, ToolDetail, ToolItem,
+};
 use crate::files::{FilesContext, LinkContexts};
+use crate::kit::theme::{MonoStyled, Theme};
 use crate::markdown::image::{
     self, GrantTransition, ImageUi, Key, LoadError, Loaded, Origin, OutsideInfo, Shown,
 };
@@ -159,9 +163,9 @@ impl Transcript {
                             || super::file_previews::has_previews(&top.block)
                     })
                 }
-                RowKind::ToolGroup { tools, .. } => {
-                    tools.iter().any(|tool| tool_image(tool).is_some())
-                }
+                RowKind::ToolGroup { tools, .. } => tools.iter().any(|tool| {
+                    tool_image(tool).is_some() || desktop_screenshot_path(tool).is_some()
+                }),
                 _ => false,
             };
             if has_media {
@@ -358,10 +362,63 @@ impl Transcript {
         }
     }
 
+    /// Resolve a process-local preview. Never dereference a string in a transcript as a file.
+    pub(super) fn request_desktop_screenshot(
+        &self,
+        handle: &str,
+        row_id: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> (Key, Shown) {
+        let state = self.state.read(cx);
+        let scope = self.image_scope(cx);
+        let unavailable = || {
+            (
+                desktop_screenshot_key(scope.clone(), handle),
+                Shown::Failed("Local screenshot preview unavailable".into()),
+            )
+        };
+        let (Some(chat), Some(device), Some((entry, _))) = (
+            state.selected_chat_row(),
+            state.local_device_id.as_deref(),
+            row_id.rsplit_once("#g"),
+        ) else {
+            return unavailable();
+        };
+        if chat.device_id != device
+            || device.is_empty()
+            || !state
+                .transcript
+                .iter()
+                .any(|e| e.id == entry && e.device_id == device)
+        {
+            return unavailable();
+        }
+        let Some(bytes) =
+            cypher_engine::computer_use::preview::lookup(handle, &chat.id, device, entry)
+        else {
+            return unavailable();
+        };
+        let key = desktop_screenshot_key(scope, handle);
+        let row = row_id.clone();
+        image::request(
+            key.clone(),
+            0.0,
+            cx,
+            move |cx| {
+                cx.background_executor()
+                    .spawn(async move { decode_preview(&bytes).map_err(LoadError::Failed) })
+            },
+            move |this: &mut Self, cx| this.remeasure_row(&row, cx),
+        );
+        let shown = image::lookup(&key);
+        (key, shown)
+    }
+
     /// The thumbnail on a tool row whose call read or wrote an image
-    /// ([`tool_image`]): requested here, shown once loaded, nothing while it
-    /// loads or when it can't be shown. A click opens the viewer (a local
-    /// SVG opens as a page).
+    /// ([`tool_image`]) or captured a local `desktop_screenshot`
+    /// ([`desktop_screenshot_path`]): requested here, shown once loaded,
+    /// nothing while it loads or when it can't be shown. A click opens the
+    /// viewer (a local SVG opens as a page).
     pub(super) fn tool_thumbnail(
         &self,
         tool: &ToolItem,
@@ -369,6 +426,42 @@ impl Transcript {
         id: &SharedString,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if let Some(path) = desktop_screenshot_path(tool) {
+            let (key, shown) = self.request_desktop_screenshot(path, row_id, cx);
+            let Shown::Ready(loaded) = shown else {
+                return None;
+            };
+            let on_open = self.image_ui(cx).on_open;
+            let thumb_id = SharedString::from(format!("{id}-thumb"));
+            let debug_id = thumb_id.clone();
+            return Some(
+                div()
+                    .id(thumb_id)
+                    .debug_selector(move || debug_id.to_string())
+                    .size(px(THUMB_SIDE))
+                    .flex_none()
+                    .rounded(px(4.0))
+                    .overflow_hidden()
+                    .bg(crate::kit::theme::ink(0.04))
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_open(
+                            key.clone(),
+                            SharedString::from("Desktop screenshot (local)"),
+                            window,
+                            cx,
+                        );
+                    })
+                    .child(
+                        img(loaded.image.clone())
+                            .size_full()
+                            .rounded(px(4.0))
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element(),
+            );
+        }
         let src = tool_image(tool)?;
         let key = Key {
             scope: self.image_scope(cx),
@@ -413,6 +506,147 @@ impl Transcript {
                 )
                 .into_any_element(),
         )
+    }
+
+    /// Expanded frameless body of a `desktop_screenshot` tool chip: shows the
+    /// local scratch thumbnail preview (click to open full-size lightbox) when
+    /// present on this Mac, or a calm neutral fallback line when missing or on
+    /// another device, followed by concise metadata lines.
+    pub(super) fn render_desktop_screenshot_body(
+        &self,
+        row_id: &SharedString,
+        key_prefix: &SharedString,
+        screenshot_path: Option<&SharedString>,
+        summary_lines: &[SharedString],
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let preview: AnyElement = if let Some(path) = screenshot_path {
+            let (key, shown) = self.request_desktop_screenshot(path, row_id, cx);
+            match shown {
+                Shown::Ready(loaded) => {
+                    let aspect = (loaded.width / loaded.height.max(1.0)).clamp(0.4, 2.5);
+                    let thumb_w = (DESKTOP_SCREENSHOT_PREVIEW_HEIGHT * aspect).clamp(80.0, 240.0);
+                    let on_open = self.image_ui(cx).on_open;
+                    div()
+                        .h(px(DESKTOP_SCREENSHOT_PREVIEW_HEIGHT))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("{key_prefix}-preview")))
+                                .debug_selector(|| "desktop-screenshot-preview".into())
+                                .w(px(thumb_w))
+                                .h(px(DESKTOP_SCREENSHOT_PREVIEW_HEIGHT))
+                                .flex_none()
+                                .rounded(px(6.0))
+                                .overflow_hidden()
+                                .bg(theme.text.opacity(0.04))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.92))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    on_open(
+                                        key.clone(),
+                                        SharedString::from("Desktop screenshot (local)"),
+                                        window,
+                                        cx,
+                                    );
+                                })
+                                .child(
+                                    img(loaded.image.clone())
+                                        .size_full()
+                                        .rounded(px(6.0))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .pb(px(2.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(theme.text_muted)
+                                        .child("Local preview"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_faint)
+                                        .child("Click to enlarge · local only, never synced"),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Shown::Pending => desktop_screenshot_notice_row(
+                    key_prefix,
+                    "desktop-screenshot-loading",
+                    "Loading local screenshot preview…",
+                    theme,
+                ),
+                Shown::Failed(reason) => desktop_screenshot_notice_row(
+                    key_prefix,
+                    "desktop-screenshot-fallback",
+                    reason,
+                    theme,
+                ),
+                Shown::Outside(_) => desktop_screenshot_notice_row(
+                    key_prefix,
+                    "desktop-screenshot-fallback",
+                    "Local screenshot preview unavailable",
+                    theme,
+                ),
+            }
+        } else {
+            desktop_screenshot_notice_row(
+                key_prefix,
+                "desktop-screenshot-fallback",
+                "Local screenshot preview unavailable",
+                theme,
+            )
+        };
+
+        let mut body = div()
+            .w_full()
+            .min_w_0()
+            .px(px(12.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .child(preview);
+        if !summary_lines.is_empty() {
+            body = body.child(
+                div()
+                    .mt(px(DESKTOP_SCREENSHOT_SECTION_GAP))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .mono(theme)
+                    .text_size(px(11.0))
+                    .children(summary_lines.iter().map(|line| {
+                        div()
+                            .h(px(OUTPUT_LINE_HEIGHT))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .text_color(theme.text_muted)
+                            .child(div().w_full().min_w_0().truncate().child(line.clone()))
+                    })),
+            );
+        }
+        body.into_any_element()
     }
 
     /// The viewer over the transcript, when an image is open.
@@ -611,6 +845,71 @@ fn svg_page(key: &Key, alt: &str) -> Option<crate::markdown::artifact::ArtifactO
 /// paired with the canonical default root on a remote host.
 pub(super) fn chat_home(state: &crate::state::AppState) -> Option<String> {
     crate::files::chat_home(state)
+}
+
+fn desktop_screenshot_notice_row(
+    key_prefix: &SharedString,
+    selector: &'static str,
+    text: impl Into<SharedString>,
+    theme: &Theme,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(format!("{key_prefix}-{selector}")))
+        .debug_selector(move || selector.to_owned())
+        .h(px(DESKTOP_SCREENSHOT_FALLBACK_HEIGHT))
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(11.5))
+        .text_color(theme.text_faint)
+        .child(
+            crate::kit::icons::icon(crate::kit::icons::CAMERA)
+                .size(px(12.0))
+                .text_color(theme.text_faint),
+        )
+        .child(div().min_w_0().flex_1().truncate().child(text.into()))
+        .into_any_element()
+}
+
+/// Process-local opaque handle; never a scratch path.
+pub(super) fn desktop_screenshot_key(scope: SharedString, path: &str) -> Key {
+    Key {
+        scope,
+        src: SharedString::from(format!("desktop-screenshot:{path}")),
+    }
+}
+
+/// Local `screenshotPath` / `finalScreenshotPath` carried by a completed
+/// `desktop_screenshot` or `desktop_run` tool chip (`None` for unresolved or
+/// errored non-`desktop_run` tools; an aborted `desktop_run` may still carry
+/// its last local scratch screenshot).
+pub(super) fn desktop_screenshot_path(tool: &ToolItem) -> Option<&str> {
+    if !tool.resolved
+        || (tool.is_error
+            && cypher_proto::view::desktop_tool_kind(&tool.call)
+                != Some(cypher_proto::view::DesktopToolKind::Run))
+    {
+        return None;
+    }
+    match tool.detail.as_deref()? {
+        ToolDetail::DesktopScreenshot {
+            screenshot_path: Some(path),
+            ..
+        } => Some(path.as_ref()),
+        _ => None,
+    }
+}
+
+fn decode_preview(bytes: &[u8]) -> Result<Loaded, SharedString> {
+    if !matches!(Format::sniff(bytes), Some(Format::Png | Format::Jpeg))
+        || bytes.len() as u64 > MAX_BYTES
+    {
+        return Err("Local screenshot preview unavailable".into());
+    }
+    measure(bytes.to_vec(), Origin::Inline, 0.0)
 }
 
 /// The image a finished call read or wrote (a `readFile` of a png, a
@@ -892,6 +1191,7 @@ mod tests {
             depth: 0,
             permission: None,
             blocked_first: false,
+            progress: None,
         };
         let read = |path: &str| ToolCall::ReadFile { path: path.into() };
         let write = |path: &str| ToolCall::WriteFile {
@@ -1252,5 +1552,986 @@ mod tests {
             crate::markdown::file_card::lookup(&preview_key),
             crate::markdown::file_card::Shown::Pending
         ));
+    }
+
+    #[test]
+    fn desktop_tools_build_frameless_neutral_details_and_skip_redundant_invocations() {
+        use super::super::{
+            call_block, chip_detail_height, desktop_screenshot_detail_height, tool_detail_for_call,
+        };
+
+        let call = |name: &str, input: serde_json::Value| ToolCall::Unknown {
+            name: name.into(),
+            input: Some(input),
+        };
+
+        // desktop_screenshot parses metadata + local screenshotPath and skips
+        // redundant Window/Display invocation block.
+        let shot_call = call("desktop_screenshot", serde_json::json!({ "windowId": 42 }));
+        assert!(call_block(&shot_call).is_none());
+        let shot_with_max = call(
+            "desktop_screenshot",
+            serde_json::json!({ "windowId": 42, "maxDimension": 800 }),
+        );
+        assert!(call_block(&shot_with_max).is_some());
+
+        let shot_json = serde_json::json!({
+            "screenshotPath": "/tmp/scratch/screenshot-0001.png",
+            "mimeType": "image/png",
+            "bytesLen": 46_080,
+            "displayId": 1,
+            "windowId": 42,
+            "excludedWindowCount": 2,
+            "coordinateSpace": { "imageWidth": 1200, "imageHeight": 800 }
+        })
+        .to_string();
+        let detail = tool_detail_for_call(&shot_call, false, Some(&shot_json), None, None)
+            .expect("screenshot detail");
+        match &detail {
+            ToolDetail::DesktopScreenshot {
+                screenshot_path,
+                summary_lines,
+            } => {
+                assert_eq!(screenshot_path.as_deref(), None);
+                assert_eq!(
+                    summary_lines.first().map(|s| s.as_ref()),
+                    Some("1200×800 px · 45 KB · 2 blocked windows excluded")
+                );
+            }
+            other => panic!("expected DesktopScreenshot, got {other:?}"),
+        }
+        assert_eq!(
+            chip_detail_height(&detail, false),
+            desktop_screenshot_detail_height(false, 1)
+        );
+        assert_eq!(
+            chip_detail_height(&detail, true),
+            desktop_screenshot_detail_height(true, 1)
+        );
+        assert!(chip_detail_height(&detail, true) > chip_detail_height(&detail, false));
+
+        // Errored desktop_screenshot falls back to plain text output.
+        let err_detail = tool_detail_for_call(
+            &shot_call,
+            true,
+            Some("Screen Recording not granted"),
+            None,
+            None,
+        )
+        .expect("error detail");
+        assert!(matches!(err_detail, ToolDetail::Output { .. }));
+
+        // desktop_windows list formats concisely; no redundant invocation block.
+        let win_call = call("desktop_windows", serde_json::json!({ "action": "list" }));
+        assert!(call_block(&win_call).is_none());
+        let win_json = serde_json::json!({
+            "count": 1,
+            "windows": [{
+                "windowId": 42,
+                "appName": "Safari",
+                "title": "Example",
+                "isFocused": true
+            }]
+        })
+        .to_string();
+        let win_detail = tool_detail_for_call(&win_call, false, Some(&win_json), None, None)
+            .expect("windows detail");
+        match win_detail {
+            ToolDetail::Output { lines, .. } => {
+                assert_eq!(lines[0].as_ref(), "1 visible window");
+                assert_eq!(lines[1].as_ref(), "Window #42 · focused");
+            }
+            other => panic!("expected Output, got {other:?}"),
+        }
+
+        // desktop_inspect_ui formats summary header + outline lines.
+        let ax_call = call("desktop_inspect_ui", serde_json::json!({ "windowId": 42 }));
+        assert!(call_block(&ax_call).is_none());
+        let ax_json = serde_json::json!({
+            "appName": "Safari",
+            "nodeCount": 14,
+            "refCount": 5,
+            "truncated": false,
+            "outline": "e1 Button \"Reload\"\ne2 TextField \"Address\""
+        })
+        .to_string();
+        let ax_detail = tool_detail_for_call(&ax_call, false, Some(&ax_json), None, None)
+            .expect("inspect detail");
+        match ax_detail {
+            ToolDetail::Output { lines, .. } => {
+                assert_eq!(lines[0].as_ref(), "14 nodes · 5 refs");
+                assert_eq!(lines.len(), 1);
+            }
+            other => panic!("expected Output, got {other:?}"),
+        }
+
+        // desktop_act formats completed actions; batch keeps invocation list,
+        // single action omits redundant invocation.
+        let single_act = call(
+            "desktop_act",
+            serde_json::json!({ "actions": [{ "type": "ax_press", "refId": "e1" }] }),
+        );
+        assert!(call_block(&single_act).is_none());
+        let batch_act = call(
+            "desktop_act",
+            serde_json::json!({
+                "actions": [
+                    { "type": "ax_press", "refId": "e1" },
+                    { "type": "hotkey", "spec": "cmd+l" }
+                ]
+            }),
+        );
+        assert!(call_block(&batch_act).is_some());
+        let act_json = serde_json::json!({
+            "completed": [
+                { "index": 0, "actionKind": "ax_press", "hitTest": { "appName": "Safari" } },
+                { "index": 1, "actionKind": "hotkey" }
+            ]
+        })
+        .to_string();
+        let act_detail = tool_detail_for_call(&batch_act, false, Some(&act_json), None, None)
+            .expect("act detail");
+        match act_detail {
+            ToolDetail::Output { lines, .. } => {
+                assert_eq!(lines[0].as_ref(), "1. ax_press");
+                assert_eq!(lines[1].as_ref(), "2. hotkey");
+            }
+            other => panic!("expected Output, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn read_local_desktop_screenshot_enforces_scratch_root_and_raster_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("desktop-scratch");
+        let session = scratch.join("chat-1-1");
+        std::fs::create_dir_all(&session).unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG_1X1)
+            .unwrap();
+
+        // Valid PNG inside scratch root loads cleanly with Origin::Inline.
+        let valid = session.join("screenshot-0001.png");
+        std::fs::write(&valid, &png_bytes).unwrap();
+        use cypher_engine::computer_use::preview;
+        let token = preview::register_local("chat", "dev", "turn", &png_bytes);
+        let read_local_desktop_screenshot = |_: &std::path::Path, handle: &str| {
+            let bytes = preview::lookup(handle, "chat", "dev", "turn")
+                .ok_or_else(|| SharedString::from("unknown"))?;
+            decode_preview(&bytes)
+        };
+        assert!(read_local_desktop_screenshot(&scratch, valid.to_str().unwrap()).is_err());
+        let loaded = read_local_desktop_screenshot(&scratch, &token).expect("registered pixels");
+        assert_eq!((loaded.width, loaded.height), (1.0, 1.0));
+        assert_eq!(loaded.origin, Origin::Inline);
+
+        // Missing file fails cleanly.
+        let missing = session.join("missing.png");
+        assert!(read_local_desktop_screenshot(&scratch, missing.to_str().unwrap()).is_err());
+
+        // File outside scratch root is rejected.
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, &png_bytes).unwrap();
+        assert!(read_local_desktop_screenshot(&scratch, outside.to_str().unwrap()).is_err());
+
+        // Path traversal escaping scratch root is rejected.
+        let traversal = session.join("../../outside.png");
+        assert!(read_local_desktop_screenshot(&scratch, traversal.to_str().unwrap()).is_err());
+
+        // Symlink inside scratch root pointing outside is rejected.
+        #[cfg(unix)]
+        {
+            let link = session.join("escape.png");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(read_local_desktop_screenshot(&scratch, link.to_str().unwrap()).is_err());
+        }
+
+        // Relative path is rejected.
+        assert!(read_local_desktop_screenshot(&scratch, "screenshot-0001.png").is_err());
+
+        // SVG content disguised as .png is rejected (raster PNG/JPEG only).
+        let fake_png = session.join("fake.png");
+        std::fs::write(&fake_png, b"<svg width=\"16\" height=\"16\"/>").unwrap();
+        assert!(read_local_desktop_screenshot(&scratch, fake_png.to_str().unwrap()).is_err());
+        assert!(decode_preview(b"<svg/>").is_err());
+    }
+
+    #[gpui::test]
+    fn desktop_screenshot_chip_renders_local_preview_fallback_and_remote_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("desktop-scratch").join("c-desktop-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG_1X1)
+            .unwrap();
+        let existing_path = scratch.join("screenshot-0001.png");
+        std::fs::write(&existing_path, &png_bytes).unwrap();
+        let missing_path = scratch.join("screenshot-expired.png");
+
+        let make_entry = |id: &str, path_existing: &str, path_missing: &str| {
+            SessionMessageEntry {
+            id: id.into(),
+            role: MessageRole::Assistant,
+            created_at: 1_764_230_400_000,
+            completed_at: None,
+            status: Some(MessageStatus::Streaming),
+            parts: vec![
+                MessagePart::Tool {
+                    id: "t-win".into(),
+                    call: ToolCall::Unknown {
+                        name: "desktop_windows".into(),
+                        input: Some(serde_json::json!({ "action": "list" })),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some(
+                        serde_json::json!({
+                            "count": 1,
+                            "windows": [{ "windowId": 7, "appName": "Safari", "title": "Home", "isFocused": true }]
+                        })
+                        .to_string(),
+                    ),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                    progress: None,
+                },
+                MessagePart::Tool {
+                    id: "t-shot-ok".into(),
+                    call: ToolCall::Unknown {
+                        name: "desktop_screenshot".into(),
+                        input: Some(serde_json::json!({ "windowId": 7 })),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some(
+                        serde_json::json!({
+                            "screenshotPath": path_existing,
+                            "mimeType": "image/png",
+                            "bytesLen": png_bytes.len(),
+                            "displayId": 1,
+                            "windowId": 7,
+                            "excludedWindowCount": 1,
+                            "coordinateSpace": { "imageWidth": 1200, "imageHeight": 800 }
+                        })
+                        .to_string(),
+                    ),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                    progress: None,
+                },
+                MessagePart::Tool {
+                    id: "t-shot-missing".into(),
+                    call: ToolCall::Unknown {
+                        name: "desktop_screenshot".into(),
+                        input: Some(serde_json::json!({ "displayId": 1 })),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some(
+                        serde_json::json!({
+                            "screenshotPath": path_missing,
+                            "mimeType": "image/png",
+                            "bytesLen": 2048,
+                            "displayId": 1,
+                            "excludedWindowCount": 0,
+                            "coordinateSpace": { "imageWidth": 1280, "imageHeight": 720 }
+                        })
+                        .to_string(),
+                    ),
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                    progress: None,
+                },
+            ],
+            models: Vec::new(),
+            comments: Vec::new(),
+            continuation_of: None,
+            device_id: "local-mac".into(),
+            turn_changes: None,
+            recovery: None,
+        }
+        };
+
+        let existing_str = cypher_engine::computer_use::preview::register_local(
+            "c-local",
+            "local-mac",
+            "m1",
+            &png_bytes,
+        );
+        std::fs::remove_file(existing_path).unwrap();
+        let missing_str = missing_path.to_str().unwrap().to_owned();
+        let state = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            cx.new(|_| {
+                let mut s = crate::state::AppState::new();
+                s.local_device_id = Some("local-mac".into());
+                s.engine_data_dir = Some(dir.path().to_path_buf());
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-local".into(),
+                    device_id: "local-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-remote".into(),
+                    device_id: "remote-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.selected_chat = Some("c-local".into());
+                s.set_transcript(vec![make_entry("m1", &existing_str, &missing_str)]);
+                s
+            })
+        });
+        let window = cx.open_window(gpui::size(px(900.0), px(900.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        transcript.update(&mut visual, |t, cx| {
+            t.sync(cx);
+            t.set_viewport_size(900.0, 900.0, cx);
+        });
+
+        let wait_for =
+            |visual: &mut gpui::VisualTestContext,
+             pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    visual.run_until_parked();
+                    visual.update(|w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear();
+                    });
+                    visual.run_until_parked();
+                    if pred(visual) {
+                        return;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "desktop screenshot test timed out"
+                    );
+                    std::thread::yield_now();
+                }
+            };
+
+        // Wait until the local scratch PNG loads and renders its frameless header thumbnail.
+        wait_for(&mut visual, &|v| v.debug_bounds("m1#g0#d1-thumb").is_some());
+        // Missing screenshot has no header thumbnail.
+        assert!(visual.debug_bounds("m1#g0#d2-thumb").is_none());
+
+        // Click the existing screenshot chip to expand its local thumbnail preview.
+        let ok_chip = visual
+            .debug_bounds("m1#g0#d1")
+            .expect("existing desktop_screenshot chip header");
+        visual.simulate_click(ok_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-preview").is_some()
+        });
+
+        // Clicking the preview opens the full-size lightbox (and closes cleanly).
+        let preview = visual
+            .debug_bounds("desktop-screenshot-preview")
+            .expect("expanded local screenshot preview");
+        visual.simulate_click(preview.center(), Default::default());
+        visual.run_until_parked();
+        assert!(transcript.read_with(&visual, |t, _| t.image_viewer.is_some()));
+        transcript.update(&mut visual, |t, cx| {
+            t.image_viewer = None;
+            cx.notify();
+        });
+
+        // Collapse existing chip and expand missing screenshot chip -> safe neutral fallback.
+        let ok_chip = visual
+            .debug_bounds("m1#g0#d1")
+            .expect("existing desktop_screenshot chip header");
+        visual.simulate_click(ok_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        let missing_chip = visual
+            .debug_bounds("m1#g0#d2")
+            .expect("missing desktop_screenshot chip header");
+        visual.simulate_click(missing_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-fallback").is_some()
+        });
+
+        // Switch to a remote device's chat referencing the SAME local path:
+        // must refuse local disk read and render the safe fallback instead.
+        state.update(&mut visual, |s, cx| {
+            s.selected_chat = Some("c-remote".into());
+            s.set_transcript(vec![make_entry("m2", &existing_str, &missing_str)]);
+            cx.notify();
+        });
+        transcript.update(&mut visual, |t, cx| t.sync(cx));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        // Remote and unknown owners are refused before reading even the decoded cache.
+        assert!(visual.debug_bounds("m2#g0#d1-thumb").is_none());
+        let remote_chip = visual
+            .debug_bounds("m2#g0#d1")
+            .expect("remote desktop_screenshot chip header");
+        visual.simulate_click(remote_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-fallback").is_some()
+        });
+        assert!(visual.debug_bounds("desktop-screenshot-preview").is_none());
+    }
+
+    #[test]
+    fn desktop_run_builds_frameless_metadata_and_handles_aborted_and_no_screenshot() {
+        use super::super::{call_block, tool_detail_for_call};
+
+        let run_call = ToolCall::Unknown {
+            name: "desktop_run".into(),
+            input: Some(serde_json::json!({
+                "app": "Safari",
+                "goal": "Open example.com"
+            })),
+        };
+        // Header already shows App & Goal, so no redundant invocation block.
+        assert!(call_block(&run_call).is_none());
+
+        // Completed desktop_run with finalScreenshotPath produces DesktopScreenshot
+        // with step count, model, effort, and summary.
+        let ok_json = serde_json::json!({
+            "summary": "Opened Safari and loaded example.com.",
+            "steps": 3,
+            "maxSteps": 15,
+            "model": "openai-codex/gpt-6.1-terra",
+            "reasoning": "low",
+            "aborted": false,
+            "finalScreenshotPath": "cu-preview:12345678-0000-0000-0000-000000000003"
+        })
+        .to_string();
+        let detail = tool_detail_for_call(&run_call, false, Some(&ok_json), None, None)
+            .expect("desktop_run detail");
+        match detail {
+            ToolDetail::DesktopScreenshot {
+                screenshot_path,
+                summary_lines,
+            } => {
+                assert_eq!(
+                    screenshot_path.as_deref(),
+                    Some("cu-preview:12345678-0000-0000-0000-000000000003")
+                );
+                assert_eq!(summary_lines[0].as_ref(), "3/15 steps");
+                assert_eq!(summary_lines.len(), 1);
+            }
+            other => panic!("expected DesktopScreenshot, got {other:?}"),
+        }
+
+        // Aborted desktop_run (is_error = true) still parses concise aborted status,
+        // metadata, and preserves its final local screenshot path.
+        let aborted_json = serde_json::json!({
+            "summary": "Desktop control aborted (Esc pressed).",
+            "steps": 2,
+            "maxSteps": 15,
+            "model": "gemini-4-flash",
+            "reasoning": "minimal",
+            "aborted": true,
+            "abortReason": "Esc pressed",
+            "finalScreenshotPath": "cu-preview:12345678-0000-0000-0000-000000000002"
+        })
+        .to_string();
+        let aborted = tool_detail_for_call(&run_call, true, Some(&aborted_json), None, None)
+            .expect("aborted desktop_run detail");
+        match aborted {
+            ToolDetail::DesktopScreenshot {
+                screenshot_path,
+                summary_lines,
+            } => {
+                assert_eq!(
+                    screenshot_path.as_deref(),
+                    Some("cu-preview:12345678-0000-0000-0000-000000000002")
+                );
+                assert_eq!(summary_lines[0].as_ref(), "Aborted · 2/15 steps");
+                assert_eq!(summary_lines.len(), 1);
+            }
+            other => panic!("expected DesktopScreenshot for aborted run, got {other:?}"),
+        }
+
+        // Completed desktop_run without a screenshot returns Output lines cleanly.
+        let no_shot_json = serde_json::json!({
+            "summary": "Verified window list.",
+            "steps": 1,
+            "model": "openai-codex/gpt-6.1-terra",
+            "reasoning": "medium",
+            "limitReached": false
+        })
+        .to_string();
+        let no_shot = tool_detail_for_call(&run_call, false, Some(&no_shot_json), None, None)
+            .expect("no-shot detail");
+        match no_shot {
+            ToolDetail::Output { lines, .. } => {
+                assert_eq!(lines[0].as_ref(), "1 step");
+                assert_eq!(lines.len(), 1);
+            }
+            other => panic!("expected Output, got {other:?}"),
+        }
+
+        // Plain-text desktop_run error falls back to plain Output cleanly.
+        let plain_err = tool_detail_for_call(
+            &run_call,
+            true,
+            Some("desktop_run requires a dedicated Computer Use model."),
+            None,
+            None,
+        )
+        .expect("plain error detail");
+        assert!(matches!(plain_err, ToolDetail::Output { .. }));
+    }
+
+    #[gpui::test]
+    fn desktop_run_chip_renders_local_final_screenshot_lightbox_fallback_and_remote_guard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let scratch = dir.path().join("desktop-scratch").join("c-run-1");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(PNG_1X1)
+            .unwrap();
+        let ok_shot = scratch.join("final-ok.png");
+        std::fs::write(&ok_shot, &png_bytes).unwrap();
+        let aborted_shot = scratch.join("final-aborted.png");
+        std::fs::write(&aborted_shot, &png_bytes).unwrap();
+        let outside_shot = dir.path().join("outside-final.png");
+        std::fs::write(&outside_shot, &png_bytes).unwrap();
+
+        let make_entry =
+            |id: &str, ok_path: &str, aborted_path: &str, outside_path: &str| SessionMessageEntry {
+                id: id.into(),
+                role: MessageRole::Assistant,
+                created_at: 1_764_230_500_000,
+                completed_at: None,
+                status: Some(MessageStatus::Streaming),
+                parts: vec![
+                    MessagePart::Tool {
+                        id: "r-ok".into(),
+                        call: ToolCall::Unknown {
+                            name: "desktop_run".into(),
+                            input: Some(serde_json::json!({
+                                "app": "Notes",
+                                "goal": "Create checklist"
+                            })),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some(
+                            serde_json::json!({
+                                "summary": "Created release checklist note.",
+                                "steps": 3,
+                                "maxSteps": 10,
+                                "model": "openai-codex/gpt-6.1-terra",
+                                "reasoning": "low",
+                                "aborted": false,
+                                "finalScreenshotPath": ok_path
+                            })
+                            .to_string(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                        progress: None,
+                    },
+                    MessagePart::Tool {
+                        id: "r-aborted".into(),
+                        call: ToolCall::Unknown {
+                            name: "desktop_run".into(),
+                            input: Some(serde_json::json!({
+                                "app": "Safari",
+                                "goal": "Open docs"
+                            })),
+                        },
+                        is_error: true,
+                        resolved: true,
+                        output: Some(
+                            serde_json::json!({
+                                "summary": "Desktop control aborted (Esc pressed).",
+                                "steps": 1,
+                                "maxSteps": 10,
+                                "model": "openai-codex/gpt-6.1-terra",
+                                "reasoning": "low",
+                                "aborted": true,
+                                "abortReason": "Esc pressed",
+                                "finalScreenshotPath": aborted_path
+                            })
+                            .to_string(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                        progress: None,
+                    },
+                    MessagePart::Tool {
+                        id: "r-outside".into(),
+                        call: ToolCall::Unknown {
+                            name: "desktop_run".into(),
+                            input: Some(serde_json::json!({
+                                "app": "Finder",
+                                "goal": "Check folder"
+                            })),
+                        },
+                        is_error: false,
+                        resolved: true,
+                        output: Some(
+                            serde_json::json!({
+                                "summary": "Checked folder.",
+                                "steps": 1,
+                                "model": "openai-codex/gpt-6.1-terra",
+                                "reasoning": "low",
+                                "finalScreenshotPath": outside_path
+                            })
+                            .to_string(),
+                        ),
+                        diff: None,
+                        output_ref: None,
+                        output_bytes: None,
+                        diff_ref: None,
+                        diff_stats: None,
+                        permission: None,
+                        progress: None,
+                    },
+                ],
+                models: Vec::new(),
+                comments: Vec::new(),
+                continuation_of: None,
+                device_id: "local-mac".into(),
+                turn_changes: None,
+                recovery: None,
+            };
+
+        let ok_str = cypher_engine::computer_use::preview::register_local(
+            "c-run-local",
+            "local-mac",
+            "mr1",
+            &png_bytes,
+        );
+        let aborted_str = cypher_engine::computer_use::preview::register_local(
+            "c-run-local",
+            "local-mac",
+            "mr1",
+            &png_bytes,
+        );
+        std::fs::remove_dir_all(&scratch).unwrap();
+        let outside_str = outside_shot.to_str().unwrap().to_owned();
+        let state = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            cx.new(|_| {
+                let mut s = crate::state::AppState::new();
+                s.local_device_id = Some("local-mac".into());
+                s.engine_data_dir = Some(dir.path().to_path_buf());
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-run-local".into(),
+                    device_id: "local-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-run-remote".into(),
+                    device_id: "remote-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.selected_chat = Some("c-run-local".into());
+                s.set_transcript(vec![make_entry("mr1", &ok_str, &aborted_str, &outside_str)]);
+                s
+            })
+        });
+        let window = cx.open_window(gpui::size(px(900.0), px(900.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        transcript.update(&mut visual, |t, cx| {
+            t.sync(cx);
+            t.set_viewport_size(900.0, 900.0, cx);
+        });
+
+        let wait_for =
+            |visual: &mut gpui::VisualTestContext,
+             pred: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    visual.run_until_parked();
+                    visual.update(|w, cx| {
+                        w.refresh();
+                        w.draw(cx).clear();
+                    });
+                    visual.run_until_parked();
+                    if pred(visual) {
+                        return;
+                    }
+                    assert!(Instant::now() < deadline, "desktop_run test timed out");
+                    std::thread::yield_now();
+                }
+            };
+
+        // Both completed and aborted local desktop_run chips get frameless header thumbnails;
+        // outside-scratch path does NOT.
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("mr1#g0#d0-thumb").is_some()
+                && v.debug_bounds("mr1#g0#d1-thumb").is_some()
+        });
+        assert!(visual.debug_bounds("mr1#g0#d2-thumb").is_none());
+
+        // Expand completed desktop_run chip -> local preview + click-to-lightbox works.
+        let ok_chip = visual
+            .debug_bounds("mr1#g0#d0")
+            .expect("completed desktop_run chip");
+        visual.simulate_click(ok_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-preview").is_some()
+        });
+        let preview = visual
+            .debug_bounds("desktop-screenshot-preview")
+            .expect("expanded desktop_run preview");
+        visual.simulate_click(preview.center(), Default::default());
+        visual.run_until_parked();
+        assert!(transcript.read_with(&visual, |t, _| t.image_viewer.is_some()));
+        transcript.update(&mut visual, |t, cx| {
+            t.image_viewer = None;
+            cx.notify();
+        });
+
+        // Collapse completed chip, expand outside-scratch chip -> calm neutral fallback.
+        let ok_chip = visual
+            .debug_bounds("mr1#g0#d0")
+            .expect("completed desktop_run chip");
+        visual.simulate_click(ok_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        let outside_chip = visual
+            .debug_bounds("mr1#g0#d2")
+            .expect("outside desktop_run chip");
+        visual.simulate_click(outside_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-fallback").is_some()
+        });
+        assert!(visual.debug_bounds("desktop-screenshot-preview").is_none());
+
+        // Remote chat referencing the SAME valid local scratch path refuses local read
+        // and renders calm neutral fallback.
+        state.update(&mut visual, |s, cx| {
+            s.selected_chat = Some("c-run-remote".into());
+            s.set_transcript(vec![make_entry("mr2", &ok_str, &aborted_str, &outside_str)]);
+            cx.notify();
+        });
+        transcript.update(&mut visual, |t, cx| t.sync(cx));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        // Remote and unknown owners are refused before reading even the decoded cache.
+        assert!(visual.debug_bounds("mr2#g0#d0-thumb").is_none());
+        let remote_chip = visual
+            .debug_bounds("mr2#g0#d0")
+            .expect("remote desktop_run chip");
+        visual.simulate_click(remote_chip.center(), Default::default());
+        visual
+            .background_executor
+            .advance_clock(Duration::from_millis(300));
+        wait_for(&mut visual, &|v| {
+            v.debug_bounds("desktop-screenshot-fallback").is_some()
+        });
+        assert!(visual.debug_bounds("desktop-screenshot-preview").is_none());
+    }
+
+    #[gpui::test]
+    fn desktop_run_chip_renders_live_in_flight_progress_and_collapses_on_finish(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use cypher_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+
+        let make_live_entry =
+            |step_text: Option<&str>, resolved: bool, output: Option<String>| SessionMessageEntry {
+                id: "mr-live".into(),
+                role: MessageRole::Assistant,
+                created_at: 1_764_230_600_000,
+                completed_at: None,
+                status: Some(if resolved {
+                    MessageStatus::Complete
+                } else {
+                    MessageStatus::Streaming
+                }),
+                parts: vec![MessagePart::Tool {
+                    id: "r-live-1".into(),
+                    call: ToolCall::Unknown {
+                        name: "desktop_run".into(),
+                        input: Some(serde_json::json!({
+                            "app": "Safari",
+                            "goal": "Search storage box"
+                        })),
+                    },
+                    is_error: false,
+                    resolved,
+                    output,
+                    diff: None,
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    permission: None,
+                    progress: step_text.map(str::to_owned),
+                }],
+                models: Vec::new(),
+                comments: Vec::new(),
+                continuation_of: None,
+                device_id: String::new(),
+                turn_changes: None,
+                recovery: None,
+            };
+
+        // Row model & fingerprint unit checks: in-flight progress populates `desktop_run_live_progress`,
+        // advancing the step changes row version/fingerprint, and resolving clears progress cleanly.
+        let mut parse = |_id: &str, text: &str| Arc::new(crate::markdown::parser::parse_full(text));
+        let step1 = make_live_entry(Some("Step 1/25 · Opening application"), false, None);
+        let step2 = make_live_entry(Some("Step 2/25 · desktop_act(click)"), false, None);
+        let rows1 = super::super::rows::rows_for_entry(&step1, false, &mut parse);
+        let rows2 = super::super::rows::rows_for_entry(&step2, false, &mut parse);
+        assert_ne!(
+            rows1[0].version, rows2[0].version,
+            "advancing desktop_run live progress must update row fingerprint"
+        );
+        let super::super::rows::RowKind::ToolGroup { tools: tools1, .. } = &rows1[0].kind else {
+            panic!("expected ToolGroup row");
+        };
+        assert_eq!(
+            super::super::desktop_run_live_progress(&tools1[0]),
+            Some("Step 1/25 · Opening application")
+        );
+
+        let mut interrupted = step2.clone();
+        interrupted.status = Some(MessageStatus::Aborted);
+        let interrupted_rows = super::super::rows::rows_for_entry(&interrupted, false, &mut parse);
+        let super::super::rows::RowKind::ToolGroup { tools, .. } = &interrupted_rows[0].kind else {
+            panic!()
+        };
+        assert!(super::super::desktop_run_live_progress(&tools[0]).is_none());
+        let finished = make_live_entry(
+            None,
+            true,
+            Some(
+                serde_json::json!({
+                    "summary": "Searched storage box and sorted by price.",
+                    "steps": 4,
+                    "maxSteps": 25
+                })
+                .to_string(),
+            ),
+        );
+        let rows_done = super::super::rows::rows_for_entry(&finished, false, &mut parse);
+        let super::super::rows::RowKind::ToolGroup {
+            tools: tools_done, ..
+        } = &rows_done[0].kind
+        else {
+            panic!("expected ToolGroup row");
+        };
+        assert_eq!(
+            super::super::desktop_run_live_progress(&tools_done[0]),
+            None
+        );
+
+        // Visual GPUI check: in-flight chip renders live progress element, then removes it once resolved.
+        let state = cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            cx.set_global(Theme::for_appearance(crate::kit::theme::Appearance::Dark));
+            cx.new(|_| {
+                let mut s = crate::state::AppState::new();
+                s.local_device_id = Some("local-mac".into());
+                s.chats.push(cypher_proto::Chat {
+                    id: "c-live-progress".into(),
+                    device_id: "local-mac".into(),
+                    ..crate::test_fixtures::chat()
+                });
+                s.selected_chat = Some("c-live-progress".into());
+                s.set_transcript(vec![step1]);
+                s
+            })
+        });
+        let window = cx.open_window(gpui::size(px(900.0), px(400.0)), |_, cx| {
+            Transcript::new(state.clone(), gpui::WeakEntity::new_invalid(), cx)
+        });
+        let transcript = window.root(cx).unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        transcript.update(&mut visual, |t, cx| {
+            t.sync(cx);
+            t.set_viewport_size(900.0, 400.0, cx);
+        });
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        assert!(
+            visual.debug_bounds("desktop-run-live-progress").is_some(),
+            "in-flight desktop_run chip must render live progress subtitle"
+        );
+
+        // Transition to finished: live progress collapses cleanly.
+        state.update(&mut visual, |s, cx| {
+            s.set_transcript(vec![finished]);
+            cx.notify();
+        });
+        transcript.update(&mut visual, |t, cx| t.sync(cx));
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear();
+        });
+        assert!(
+            visual.debug_bounds("desktop-run-live-progress").is_none(),
+            "resolved desktop_run chip must clear live progress subtitle"
+        );
     }
 }

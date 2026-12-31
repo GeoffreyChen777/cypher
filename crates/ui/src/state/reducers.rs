@@ -95,7 +95,7 @@ impl AppState {
         target_device_id: &str,
         cx: &mut App,
     ) -> Entity<AppState> {
-        let (engine, local, workspace_scope, parent, parent_space, devices) = {
+        let (engine, local, workspace_scope, parent, parent_space, devices, engine_data_dir) = {
             let m = main.read(cx);
             let parent = m.chats.iter().find(|c| c.id == parent_chat_id).cloned();
             let parent_space = parent
@@ -109,6 +109,7 @@ impl AppState {
                 parent,
                 parent_space,
                 m.devices.clone(),
+                m.engine_data_dir.clone(),
             )
         };
         let fork = cx.new(|_cx| {
@@ -118,6 +119,7 @@ impl AppState {
             s.workspace_scope = workspace_scope;
             s.local_device_id = local;
             s.devices = devices;
+            s.engine_data_dir = engine_data_dir;
             s.spaces = parent_space.into_iter().collect();
             if let Some(parent) = parent {
                 let synthetic = side_chat_synthetic_row(&parent, side_chat_id, target_device_id);

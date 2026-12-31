@@ -27,6 +27,32 @@ use cypher_proto::{
 };
 
 pub type EventStream = BoxStream<'static, Result<AgentEvent, HarnessError>>;
+
+// Test clients simulate the root harness (not the model). Capture only grants
+// actually delivered through RunControls; each Tokio test has a separate runtime.
+type MockGrants =
+    std::collections::HashMap<(tokio::runtime::Id, String), cypher_harness::DesktopGrant>;
+static DESKTOP_GRANTS: std::sync::LazyLock<Mutex<MockGrants>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub fn capture_desktop_grant(host: &cypher_harness::RunHostContext) {
+    if matches!(host.profile, cypher_harness::RunProfile::Root)
+        && let (Some(chat), Some(grant)) = (&host.chat_id, &host.desktop_grant)
+    {
+        DESKTOP_GRANTS.lock().unwrap().insert(
+            (tokio::runtime::Handle::current().id(), chat.clone()),
+            grant.clone(),
+        );
+    }
+}
+
+pub fn desktop_grant(chat_id: &str) -> Option<String> {
+    DESKTOP_GRANTS
+        .lock()
+        .unwrap()
+        .get(&(tokio::runtime::Handle::current().id(), chat_id.into()))
+        .map(|grant| grant.expose_to_driver().to_owned())
+}
 type RunFn = dyn Fn(RunRequest, RunControls) -> Result<EventStream, HarnessError> + Send + Sync;
 
 /// A harness whose identity is configurable and whose `run` is a closure, so
@@ -188,6 +214,7 @@ impl Harness for TestHarness {
         request: RunRequest,
         controls: RunControls,
     ) -> Result<EventStream, HarnessError> {
+        capture_desktop_grant(&controls.host);
         let interrupt = controls.interrupt.clone();
         let stream = (self.run)(request, controls)?;
         if self.own_interrupt_exit {

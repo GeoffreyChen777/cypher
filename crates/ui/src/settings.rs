@@ -7,6 +7,7 @@ pub mod appearance;
 pub mod archived;
 pub mod behavior;
 pub mod commands;
+pub mod computer_use;
 pub mod context_recovery;
 pub mod custom_commands;
 pub mod device_pairing;

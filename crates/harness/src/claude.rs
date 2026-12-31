@@ -312,7 +312,7 @@ impl Harness for ClaudeHarness {
         controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let start = self.start_config(&request, &controls.host)?;
-        let pid_file = pid_file(&self.state_dir, controls.host.chat_id.as_deref());
+        let pid_file = pid_file(&self.state_dir, controls.host.pid_file_chat_id());
         if let Some(dir) = pid_file.parent() {
             std::fs::create_dir_all(dir)?;
         }

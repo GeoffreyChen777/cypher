@@ -72,6 +72,9 @@ impl SessionsEngine {
             if level == launched {
                 continue;
             }
+            if level == SandboxLevel::ReadOnly {
+                self.inner.notify_desktop_config_changed(&chat_id);
+            }
             let Ok(harness) = self.inner.registry.resolve(harness) else {
                 continue;
             };

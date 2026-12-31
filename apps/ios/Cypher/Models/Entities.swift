@@ -32,6 +32,18 @@ struct Space: Identifiable, Hashable {
     }
 }
 
+/// Per-session Computer Use configuration (proto `ChatComputerUseConfig`).
+/// Round-tripped on iOS so mobile config edits never clobber desktop-side
+/// per-session Computer Use settings.
+struct ChatComputerUseConfig: Hashable, Codable {
+    var enabled: Bool
+    var harness: String? = nil
+    var model: String? = nil
+    var reasoning: String? = nil
+    var backgroundOnly: Bool? = nil
+    var showCursor: Bool? = nil
+}
+
 struct ChatConfig: Hashable, Codable {
     var harness: String
     var model: String?
@@ -42,6 +54,9 @@ struct ChatConfig: Hashable, Codable {
     /// rewrites the whole `config` field under per-field LWW.
     var modelOptions: [String: JSONValue] = [:]
     var sandbox: String?
+    /// Per-session Computer Use settings (proto `ChatConfig.computer_use`).
+    /// Round-tripped so mobile edits never drop desktop Computer Use settings.
+    var computerUse: ChatComputerUseConfig? = nil
 }
 
 /// A chat row's encryption state (`EncryptionMark` in crates/proto).

@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { PassThrough } from "node:stream";
 import { AcpClient } from "./acp-client.ts";
 import { agySubagents } from "./subagents.ts";
-import { Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, piToolModel, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
+import { AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE, Driver, MIN_PLUGIN_VERSION, pluginState, thoughtLevel, acpServers, hookBudget, piToolModel, STOPPED_NOTE, toolSplitNote, UNENFORCED, unenforced } from "./driver.ts";
 import { sandboxProblem } from "../policy/sandbox-host.ts";
 import { AGY_POINTERS, AGY_POLICY_TOOLS, SUBAGENT_DENIAL, pointerText } from "./policy-host.ts";
 import { AGY_CAP_NOTES, AGY_DENY_FRAME, AGY_MCP_CALL_CAP_MS, agyDenyReason, agyDenyUnwrap } from "./tool-kinds.ts";
@@ -1745,4 +1745,283 @@ test("backgroundActivity: undelivered background outbox result stays active=true
     { type: "backgroundActivity", active: false },
   ]);
   subs.closed();
+});
+
+test("Computer Use v1 on agy: desktopToolsModule loads DESKTOP_TOOL_DESCRIPTORS, preserves image blocks end-to-end through hook + HTTP MCP, and restricted/toolless runs exclude them", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const samplePng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const modPath = join(scratch, "agy-mock-desktop-tools.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { windowId: { type: "integer" } } },
+    async handler(args) {
+      return {
+        content: [
+          { type: "text", text: "Captured window " + (args?.windowId ?? "display") },
+          { type: "image", data: ${JSON.stringify(samplePng)}, mimeType: "image/png" },
+        ],
+      };
+    },
+  },
+];
+`,
+  );
+
+  // 1. Normal local run loads desktop_screenshot and preserves text + image through PreToolUse + HTTP MCP.
+  const h = harness({ tools: async (config) => [echoTool, ...(await loadAppToolDescriptors(config))] });
+  await h.start({ desktopToolsModule: modPath });
+  await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const mcpServer = h.acp().find((entry) => entry.in?.method === "session/new").in.params.mcpServers.find((s) => s.name === "cypher");
+  assert.equal(mcpServer.type, "http");
+  const authHeader = mcpServer.headers.find((hdr) => hdr.name.toLowerCase() === "authorization").value;
+  const postMcp = (body) =>
+    fetch(mcpServer.url, {
+      method: "POST",
+      headers: { authorization: authHeader, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => r.json());
+
+  const listed = await postMcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.ok(listed.result.tools.some((t) => t.name === "desktop_screenshot"), "desktop_screenshot listed over HTTP MCP");
+
+  // PreToolUse auto-approves Cypher's desktop_screenshot, then HTTP MCP tools/call returns text + image intact.
+  const hookDecision = await h.driver.hook({
+    hookEventName: "PreToolUse",
+    conversationId: h.driver.sessionId,
+    toolCall: { id: "tc-shot-1", name: "mcp_cypher_desktop_screenshot", args: { windowId: 200 } },
+  });
+  assert.equal(hookDecision.decision, "auto_approve");
+  const callReply = await postMcp({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "desktop_screenshot", arguments: { windowId: 200 } },
+  });
+  assert.equal(callReply.result.isError, undefined);
+  assert.deepEqual(callReply.result.content, [
+    { type: "text", text: "Captured window 200" },
+    { type: "image", data: samplePng, mimeType: "image/png" },
+  ]);
+  await h.close();
+
+  // 2. Restricted / toolless runs exclude desktop tools from tools/list and deny them in the hook.
+  for (const restrictedTools of [["read", "bash"], []]) {
+    const r = harness({ tools: async (config) => [echoTool, ...(await loadAppToolDescriptors(config))] });
+    await r.start({ desktopToolsModule: modPath, tools: restrictedTools });
+    await r.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+    const srv = r.acp().find((entry) => entry.in?.method === "session/new").in.params.mcpServers.find((s) => s.name === "cypher");
+    const hdr = srv.headers.find((x) => x.name.toLowerCase() === "authorization").value;
+    const res = await fetch(srv.url, {
+      method: "POST",
+      headers: { authorization: hdr, "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    }).then((resp) => resp.json());
+    assert.ok(
+      !res.result.tools.some((t) => t.name === "desktop_screenshot"),
+      `tools=${JSON.stringify(restrictedTools)} must exclude desktop_screenshot`,
+    );
+    const denied = await r.driver.hook({
+      hookEventName: "PreToolUse",
+      conversationId: r.driver.sessionId,
+      toolCall: { id: "tc-shot-deny", name: "mcp_cypher_desktop_screenshot", args: { windowId: 200 } },
+    });
+    assert.equal(denied.decision, "deny");
+    await r.close();
+  }
+});
+
+test("Computer Use v1.2 on agy: Mode B exposes ONLY desktop_run and SubRunner prunes older screenshots in conversation", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const { PRUNED_SCREENSHOT_PLACEHOLDER } = await import("../tools/desktop-image-pruning.ts");
+  const modPath = join(scratch, "agy-mock-desktop-v12.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { seq: { type: "integer" } } },
+    async handler(args) {
+      return {
+        content: [
+          { type: "text", text: "Shot #" + (args?.seq ?? 0) },
+          { type: "image", data: "agy-img-" + (args?.seq ?? 0), mimeType: "image/jpeg" },
+        ],
+      };
+    },
+  },
+];
+export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_run",
+    label: "Desktop run",
+    description: "Delegate desktop task",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { goal: { type: "string" } }, required: ["goal"] },
+    async handler(args) {
+      return { content: [{ type: "text", text: "Delegated: " + args.goal }] };
+    },
+  },
+];
+`,
+  );
+
+  // Mode B ("run"): loads ONLY desktop_run on Cypher's MCP server.
+  const modeB = harness({ tools: async (config) => loadAppToolDescriptors(config) });
+  await modeB.start({ desktopToolsModule: modPath, desktopMode: "run" });
+  await modeB.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const srvB = modeB.acp().find((entry) => entry.in?.method === "session/new").in.params.mcpServers.find((s) => s.name === "cypher");
+  const hdrB = srvB.headers.find((x) => x.name.toLowerCase() === "authorization").value;
+  const listB = await fetch(srvB.url, {
+    method: "POST",
+    headers: { authorization: hdrB, "content-type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+  }).then((r) => r.json());
+  assert.deepEqual(listB.result.tools.map((t) => t.name), ["desktop_run"]);
+  await modeB.close();
+
+  // DesktopSubRunner: locked to desktop_screenshot (denies coding tools in hook) and prunes older images with window=2.
+  const sub = harness({ tools: async (config) => [echoTool, ...(await loadAppToolDescriptors(config))] });
+  await sub.start({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+    desktopImageWindow: 2,
+    persistSession: false,
+    tools: ["desktop_screenshot"],
+  });
+  await sub.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+  const srvS = sub.acp().find((entry) => entry.in?.method === "session/new").in.params.mcpServers.find((s) => s.name === "cypher");
+  const hdrS = srvS.headers.find((x) => x.name.toLowerCase() === "authorization").value;
+  const postMcp = (body) =>
+    fetch(srvS.url, {
+      method: "POST",
+      headers: { authorization: hdrS, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => r.json());
+
+  const listS = await postMcp({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
+  assert.deepEqual(listS.result.tools.map((t) => t.name), ["desktop_screenshot"]);
+  const deniedRead = await sub.driver.hook({
+    hookEventName: "PreToolUse",
+    conversationId: sub.driver.sessionId,
+    toolCall: { id: "tc-read-deny", name: "read_file", args: { Path: "/w/a.txt" } },
+  });
+  assert.equal(deniedRead.decision, "deny");
+
+  for (const seq of [1, 2, 3]) {
+    const decision = await sub.driver.hook({
+      hookEventName: "PreToolUse",
+      conversationId: sub.driver.sessionId,
+      toolCall: { id: `tc-sub-${seq}`, name: "mcp_cypher_desktop_screenshot", args: { seq } },
+    });
+    assert.equal(decision.decision, "auto_approve");
+    await postMcp({
+      jsonrpc: "2.0",
+      id: 10 + seq,
+      method: "tools/call",
+      params: { name: "desktop_screenshot", arguments: { seq } },
+    });
+  }
+  const toolResults = sub.driver.conversation.filter((entry) => entry.message?.role === "toolResult");
+  assert.equal(toolResults.length, 3);
+  assert.deepEqual(toolResults[0].message.content[1], { type: "text", text: PRUNED_SCREENSHOT_PLACEHOLDER });
+  assert.equal(toolResults[1].message.content[1].type, "image");
+  assert.equal(toolResults[1].message.content[1].data, "agy-img-2");
+  assert.equal(toolResults[2].message.content[1].type, "image");
+  assert.equal(toolResults[2].message.content[1].data, "agy-img-3");
+  await sub.close();
+});
+
+test("Computer Use v1.4 on agy: DesktopSubRunner appends read_file screenshot inspection note, while normal and Mode A/B chats do not", async () => {
+  const { loadAppToolDescriptors } = await import("../tools/descriptors.ts");
+  const modPath = join(scratch, "agy-mock-desktop-v14-prompt.mjs");
+  writeFileSync(
+    modPath,
+    `export const DESKTOP_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_screenshot",
+    label: "Desktop screenshot",
+    description: "Capture screenshot",
+    exposure: "model-only",
+    parameters: { type: "object", properties: {} },
+    async handler() {
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  },
+];
+export const DESKTOP_RUN_TOOL_DESCRIPTORS = [
+  {
+    name: "desktop_run",
+    label: "Desktop run",
+    description: "Delegate desktop task",
+    exposure: "model-only",
+    parameters: { type: "object", properties: { goal: { type: "string" } }, required: ["goal"] },
+    async handler() {
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  },
+];
+`,
+  );
+
+  const captureAppend = async (config) => {
+    const h = harness({ tools: async (cfg) => loadAppToolDescriptors(cfg) });
+    await h.start(config);
+    await h.until((line) => line.event?.type === "sessionStarted", "sessionStarted");
+    const created = h.acp().find((entry) => entry.in?.method === "session/new").in.params;
+    const append = created._meta?.antigravity?.systemPrompt?.append ?? "";
+    await h.close();
+    return append;
+  };
+
+  // 1. Antigravity DesktopSubRunner (desktopMode="direct" + desktopImageWindow + restricted desktop tools) gets the note.
+  const subAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+    desktopImageWindow: 2,
+    persistSession: false,
+    tools: ["desktop_screenshot"],
+    appendSystemPrompt: "<desktop_subrunner>You have ONLY the 4 desktop tools.</desktop_subrunner>",
+  });
+  assert.ok(
+    subAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE),
+    `expected DesktopSubRunner append to include media read_file note, got:\n${subAppend}`,
+  );
+  assert.match(subAppend, /\.system_generated\/steps\/<N>\/media_\*/);
+  assert.match(subAppend, /read_file/);
+
+  // 2. Restricted desktop tools without explicit desktopImageWindow still identifies DesktopSubRunner.
+  const subToolsOnlyAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+    persistSession: false,
+    tools: ["desktop_screenshot"],
+  });
+  assert.ok(subToolsOnlyAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
+
+  // 3. Normal chat (no Computer Use) does NOT get the note.
+  const normalAppend = await captureAppend({});
+  assert.ok(!normalAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
+
+  // 4. Normal Mode A direct chat (desktopMode="direct", unrestricted tools, no desktopImageWindow) does NOT get the note.
+  const modeAAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "direct",
+  });
+  assert.ok(!modeAAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
+
+  // 5. Normal Mode B delegated chat (desktopMode="run") does NOT get the note.
+  const modeBAppend = await captureAppend({
+    desktopToolsModule: modPath,
+    desktopMode: "run",
+  });
+  assert.ok(!modeBAppend.includes(AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE));
 });

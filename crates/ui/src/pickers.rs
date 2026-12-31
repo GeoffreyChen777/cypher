@@ -1,8 +1,8 @@
 //! Composer pickers: RepoPicker (recents + search +
 //! in-app folder browser + clone/create), BranchPicker (search + isolated-
-//! worktree toggle), HarnessModelPicker (provider rail + model list, Pi
-//! locked once the chat exists), TraitsPicker (reasoning ladder + advertised
-//! model options; trigger shows the non-default summary "High · 1M · Fast").
+//! worktree toggle), unified HarnessModelPicker (provider rail + single-line
+//! model list + soft-inset Thinking slider & inline model options; model chip
+//! carries the concise muted traits suffix), and standalone ComputerUsePicker.
 //!
 //! All selections accumulate into a [`DraftConfig`] the composer threads into
 //! the Run command and the `Mutate createChat` call on first send.
@@ -21,7 +21,8 @@ use gpui::{
 
 use cypher_engine::registry::HarnessDescriptor;
 use cypher_proto::{
-    ChatConfig, FolderListing, HarnessId, Model, ReasoningLevel, RepoRef, SandboxLevel, Space,
+    ChatComputerUseConfig, ChatConfig, FolderListing, HarnessId, Model, ReasoningLevel, RepoRef,
+    SandboxLevel, Space,
 };
 use cypher_rpc::methods;
 
@@ -45,10 +46,17 @@ use crate::widgets::text_input::{TextInput, TextInputEvent};
 mod pure;
 pub use pure::*;
 mod checkout;
+mod computer_use;
 mod keyboard;
 mod loads;
 mod render;
+pub(crate) use render::{
+    MODEL_RAIL_CARD_RADIUS, MODEL_RAIL_GAP, MODEL_RAIL_ICON, MODEL_RAIL_ITEM, MODEL_RAIL_MARGIN,
+    MODEL_RAIL_PAD, MODEL_RAIL_RADIUS, MODEL_RAIL_WIDTH, MODEL_TOP_HEIGHT, empty_list_note,
+    generic_provider_mark, rail_mark_color,
+};
 mod selections;
+pub(crate) mod slider;
 mod space;
 
 // ---------------------------------------------------------------------------
@@ -86,6 +94,20 @@ pub fn bump_agy_control(cx: &mut App) {
     cx.set_global(AgyControlChanged);
 }
 
+/// Global Computer Use status changed in Settings → Computer Use: every open
+/// window (including project windows with their own `AppState`) refreshes its
+/// live `computer_use` status so the composer and model popover follow without
+/// restart.
+#[derive(Default)]
+pub struct ComputerUseStatusChanged;
+
+impl gpui::Global for ComputerUseStatusChanged {}
+
+/// Notify all composers/windows to refresh local Computer Use status.
+pub fn bump_computer_use_status(cx: &mut App) {
+    cx.set_global(ComputerUseStatusChanged);
+}
+
 #[derive(Clone)]
 pub enum PickerEvent {
     OpenAgentSettings {
@@ -101,6 +123,9 @@ pub enum PickerEvent {
     ManageAntigravity {
         target_device: String,
     },
+    /// Settings → Computer Use on this local device (default execution model,
+    /// macOS permissions, and blocked apps).
+    OpenComputerUseSettings,
 }
 
 impl gpui::EventEmitter<PickerEvent> for Pickers {}
@@ -137,7 +162,7 @@ fn concrete_pi_model(id: &str) -> bool {
 /// Pi catalogs use `provider/model`. Mock has no prefix; a `claude-code`
 /// chat's bare Claude Code ids are the Claude subscription's
 /// ([`native_claude_models`]).
-fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
+pub(crate) fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
     if harness == HarnessId::Mock {
         return "mock".into();
     }
@@ -155,7 +180,7 @@ fn model_provider_id(harness: HarnessId, model_id: &str) -> String {
         .to_string()
 }
 
-fn provider_display_name(id: &str) -> SharedString {
+pub(crate) fn provider_display_name(id: &str) -> SharedString {
     SharedString::from(match id {
         "anthropic" | "claude-code" => "Claude",
         // Told apart from an Anthropic API key's "Claude": the same models,
@@ -170,7 +195,7 @@ fn provider_display_name(id: &str) -> SharedString {
     })
 }
 
-fn provider_brand_icon(id: &str) -> (&'static str, Option<gpui::Hsla>) {
+pub(crate) fn provider_brand_icon(id: &str) -> (&'static str, Option<gpui::Hsla>) {
     match id {
         "anthropic" | "claude-code" | "claude-bridge" => (
             crate::kit::icons::CLAUDE_MARK,
@@ -210,7 +235,6 @@ enum ModelRail {
 #[derive(Debug, Clone)]
 struct ModelRowData {
     harness: HarnessId,
-    provider_id: String,
     provider_title: SharedString,
     model: Model,
 }
@@ -223,7 +247,6 @@ pub enum PickerKind {
     /// checkout/worktree | New worktree).
     Checkout,
     HarnessModel,
-    Traits,
     /// New-session canvas only: which project the session mints into. A pick
     /// re-keys everything project-derived (refs, harness/model catalogs) via
     /// the state observer.
@@ -233,6 +256,9 @@ pub enum PickerKind {
     Device,
     /// The chat's permission level (Standard / Read only / Full access).
     Permissions,
+    /// Per-session Computer Use pill (shown only after a session has used
+    /// Computer Use, holds the active desktop lock, or has an explicit override).
+    ComputerUse,
 }
 
 pub struct Pickers {
@@ -267,6 +293,16 @@ pub struct Pickers {
     /// Provider id (`anthropic`, `openai-codex`, a custom gateway, or `mock`)
     /// shown when [`ModelRail::Provider`] is selected.
     selected_provider: Option<String>,
+    /// Rail selection inside the standalone Computer Use popover.
+    cu_model_rail: ModelRail,
+    /// Provider tab shown inside the standalone Computer Use popover.
+    cu_selected_provider: Option<String>,
+    /// Scroll handle for the standalone Computer Use popover's model list.
+    cu_model_scroll: gpui::ScrollHandle,
+    /// Drag state for the Chat Model Picker's Thinking slider.
+    model_thinking_slider: slider::ThinkingSliderState,
+    /// Drag state for the standalone Computer Use popover's Thinking slider.
+    cu_thinking_slider: slider::ThinkingSliderState,
     harnesses: Loadable<Vec<HarnessDescriptor>>,
     models: HashMap<HarnessId, Loadable<Vec<Model>>>,
     /// Failed catalog loads and when each may run again on its own.
@@ -305,6 +341,7 @@ pub struct Pickers {
     _state_observe: Subscription,
     _catalog_observe: Subscription,
     _agy_control_observe: Subscription,
+    _cu_status_observe: Subscription,
     /// The chat selection the agy status was last re-read for.
     agy_control_chat: Option<String>,
 }
@@ -337,6 +374,10 @@ impl Pickers {
                     if this.open_kind() == Some(PickerKind::HarnessModel) {
                         this.active = 0;
                         this.model_scroll.set_offset(gpui::Point::default());
+                    }
+                    if this.open_kind() == Some(PickerKind::ComputerUse) {
+                        this.active = 0;
+                        this.cu_model_scroll.set_offset(gpui::Point::default());
                     }
                 }
                 cx.notify();
@@ -381,6 +422,11 @@ impl Pickers {
                 this.clear_pinned_target();
             }
             this.sync_catalog_owner(cx);
+            if this.open_kind() == Some(PickerKind::ComputerUse)
+                && !this.computer_use_pill_visible(cx)
+            {
+                this.animate_close(cx);
+            }
             if reread {
                 this.load_agy_control(cx);
             }
@@ -391,6 +437,15 @@ impl Pickers {
                 this.load_agy_control(cx);
             }
         });
+        let cu_status_observe =
+            cx.observe_global::<ComputerUseStatusChanged>(|this: &mut Self, cx| {
+                // Session contexts mirror `main`; only root window states
+                // (main window / project windows) fetch afresh.
+                if this.state.read(cx).parent().is_none() {
+                    this.state.update(cx, |s, cx| s.refresh_computer_use(cx));
+                }
+                cx.notify();
+            });
         // A Settings → Agents toggle changed some device's enabled set:
         // force-refresh the cached catalog so the rail/chips follow without a
         // restart (stale rows stay visible while the reload runs).
@@ -443,6 +498,11 @@ impl Pickers {
             open: popover::Popup::default(),
             model_rail: ModelRail::default(),
             selected_provider: None,
+            cu_model_rail: ModelRail::default(),
+            cu_selected_provider: None,
+            cu_model_scroll: gpui::ScrollHandle::new(),
+            model_thinking_slider: slider::ThinkingSliderState::new(),
+            cu_thinking_slider: slider::ThinkingSliderState::new(),
             harnesses: Loadable::Idle,
             models: HashMap::new(),
             retries: loads::CatalogRetries::default(),
@@ -467,6 +527,7 @@ impl Pickers {
             _state_observe: state_observe,
             _catalog_observe: catalog_observe,
             _agy_control_observe: agy_control_observe,
+            _cu_status_observe: cu_status_observe,
             agy_control_chat: None,
         }
     }
@@ -729,6 +790,7 @@ impl Pickers {
                 options
             },
             sandbox: Some(self.effective_sandbox(cx)),
+            computer_use: self.effective_computer_use_raw(cx),
         }
     }
 
@@ -758,8 +820,24 @@ impl Pickers {
 
     /// Begin the exit animation (shared by every close path).
     fn animate_close(&mut self, cx: &mut Context<Self>) {
+        self.model_thinking_slider.reset();
+        self.cu_thinking_slider.reset();
         if self.open.begin_close() {
-            popover::reap_popup(cx, |pickers: &mut Self| &mut pickers.open);
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(
+                        motion::MENU_OUT
+                            .total()
+                            .saturating_add(std::time::Duration::from_millis(20)),
+                    )
+                    .await;
+                view.update(cx, |pickers: &mut Self, cx| {
+                    pickers.open.finish_close();
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }
     }
 
@@ -777,11 +855,13 @@ impl Pickers {
     }
 
     fn toggle(&mut self, kind: PickerKind, window: &mut Window, cx: &mut Context<Self>) {
-        // Temporary Side Chat: only the model/traits chips are live — its
-        // checkout and target are the parent's, fixed.
-        if self.side_chat && !matches!(kind, PickerKind::HarnessModel | PickerKind::Traits) {
+        // Temporary Side Chat: only the unified model picker (which includes
+        // Thinking + model options) is live — checkout/target stay fixed.
+        if self.side_chat && kind != PickerKind::HarnessModel {
             return;
         }
+        self.model_thinking_slider.reset();
+        self.cu_thinking_slider.reset();
         // A press that found this picker open closes it — the card's
         // `on_mouse_down_out` already began the close on that same press,
         // so by click time the popup reads as closed and a plain toggle
@@ -829,6 +909,27 @@ impl Pickers {
                 self.selected_provider = self.viewed_provider(cx);
             }
         }
+        if kind == PickerKind::ComputerUse {
+            if self.state.read(cx).computer_use.is_none() {
+                let root = self
+                    .state
+                    .read(cx)
+                    .parent()
+                    .unwrap_or_else(|| self.state.clone());
+                root.update(cx, |s, cx| s.refresh_computer_use(cx));
+            }
+            self.models
+                .retain(|_, slot| !matches!(slot, Loadable::Error(_)));
+            self.revalidate_ready_models(cx);
+            self.prefetch_models(cx);
+            self.cu_model_rail = ModelRail::Provider;
+            self.cu_selected_provider = self.cu_dedicated_provider(cx).or_else(|| {
+                let tabs = self.cu_provider_tabs(cx);
+                self.viewed_provider(cx)
+                    .filter(|p| tabs.contains(p))
+                    .or_else(|| tabs.into_iter().next())
+            });
+        }
         // The keyboard-nav highlight starts ON the selected row — row 0
         // otherwise reads as a second active row (user report).
         self.active = match kind {
@@ -837,7 +938,8 @@ impl Pickers {
                 CheckoutKind::NewWorktree => 1,
             },
             PickerKind::Branch => self.selected_ref_index(cx),
-            PickerKind::HarnessModel | PickerKind::Traits => self.selected_model_index(cx),
+            PickerKind::HarnessModel => self.selected_model_index(cx),
+            PickerKind::ComputerUse => self.cu_selected_model_index(cx),
             PickerKind::Space => self.selected_space_index(cx),
             PickerKind::Device => self.selected_device_index(cx),
             PickerKind::Permissions => {
@@ -851,6 +953,12 @@ impl Pickers {
         if kind == PickerKind::HarnessModel {
             self.model_scroll.set_offset(gpui::Point::default());
             self.model_scroll.scroll_to_item(self.active);
+        }
+        if kind == PickerKind::ComputerUse {
+            self.cu_model_scroll.set_offset(gpui::Point::default());
+            if self.active != NO_ACTIVE_ROW {
+                self.cu_model_scroll.scroll_to_item(self.active);
+            }
         }
         // Searchable pickers focus the filter input (it sits inside the frame,
         // so the frame's key handler still sees arrows/Enter); the rest focus
@@ -878,7 +986,7 @@ impl Pickers {
                 });
                 window.focus(&handle, cx);
             }
-            PickerKind::HarnessModel => {
+            PickerKind::HarnessModel | PickerKind::ComputerUse => {
                 let handle = self.search.read(cx).focus_handle(cx);
                 self.search.update(cx, |input, cx| {
                     input.set_placeholder("Search models…", cx);
@@ -892,7 +1000,7 @@ impl Pickers {
             // worktree+branch, terminals switch refs) — every open
             // revalidates, keeping stale rows visible until fresh ones land.
             PickerKind::Branch | PickerKind::Checkout => self.ensure_refs(true, cx),
-            PickerKind::HarnessModel | PickerKind::Traits => {
+            PickerKind::HarnessModel | PickerKind::ComputerUse => {
                 // Force: the enabled set moves under us (Settings → Agents,
                 // possibly from another viewer) — every open revalidates,
                 // keeping current rows visible until the fresh catalog lands.

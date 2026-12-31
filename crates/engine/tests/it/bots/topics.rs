@@ -2167,6 +2167,7 @@ async fn topic_is_offered_only_in_a_workspace_chat() {
                 reasoning: None,
                 model_options: Default::default(),
                 sandbox: cypher_proto::SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             },
         )
         .unwrap();

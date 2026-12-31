@@ -125,15 +125,42 @@ impl SessionsEngine {
         chat_id: &str,
         wanted: &LaunchConfig,
     ) -> Result<(), EngineError> {
-        let target = lock(&self.inner.runs).get(chat_id).and_then(|h| {
-            (h.launch != *wanted).then(|| {
-                (
-                    h.run_id.clone(),
-                    h.interrupt_token.clone(),
-                    h.launch.clone(),
-                )
-            })
-        });
+        self.retire_stale_run_with_desktop(chat_id, wanted, None)
+            .await
+    }
+
+    /// Retire a parked run when its launch settings OR Computer Use desktop
+    /// config (`want_desktop`: eligibility, direct vs delegated mode, or dedicated
+    /// sub-runner harness/model/reasoning) no longer match the incoming turn.
+    pub(crate) async fn retire_stale_run_with_desktop(
+        &self,
+        chat_id: &str,
+        wanted: &LaunchConfig,
+        want_desktop: Option<&DesktopRunConfig>,
+    ) -> Result<(), EngineError> {
+        let (target, desktop_changed_from) = {
+            let runs = lock(&self.inner.runs);
+            match runs.get(chat_id) {
+                Some(h) => {
+                    let desktop_changed =
+                        want_desktop.is_some_and(|desired| h.desktop_config != *desired);
+                    let prev_mode = desktop_changed.then_some(h.desktop_config.mode);
+                    let target = (h.launch != *wanted || desktop_changed).then(|| {
+                        (
+                            h.run_id.clone(),
+                            h.interrupt_token.clone(),
+                            h.launch.clone(),
+                        )
+                    });
+                    (target, prev_mode)
+                }
+                None => (None, None),
+            }
+        };
+        if let Some(prev_mode) = desktop_changed_from {
+            self.inner.ensure_last_desktop_mode(chat_id, prev_mode);
+            self.inner.notify_desktop_config_changed(chat_id);
+        }
         let Some((run_id, token, launched)) = target else {
             return Ok(());
         };
@@ -152,6 +179,7 @@ impl SessionsEngine {
             to = ?wanted.model,
             from_level = ?launched.sandbox,
             to_level = ?wanted.sandbox,
+            want_desktop = ?want_desktop,
             "launch settings changed; ending parked session so the next turn respawns"
         );
         // Harness token only: flipping the engine cancel watch would stamp
@@ -173,6 +201,48 @@ impl SessionsEngine {
         }
         tracing::warn!(chat = %chat_id, "parked session ignored clean end; interrupting");
         self.interrupt(chat_id).await.map(drop)
+    }
+
+    /// Retire a parked run when ONLY its Computer Use desktop config changed
+    /// (e.g. a remote steer arriving for a locally parked desktop-enabled session,
+    /// or `SetChatConfig` toggling/reconfiguring `computer_use`).
+    pub(crate) async fn retire_stale_desktop_run(
+        &self,
+        chat_id: &str,
+        want_desktop: &DesktopRunConfig,
+    ) -> Result<(), EngineError> {
+        let launch = lock(&self.inner.runs)
+            .get(chat_id)
+            .filter(|h| h.desktop_config != *want_desktop)
+            .map(|h| h.launch.clone());
+        if let Some(launch) = launch {
+            self.retire_stale_run_with_desktop(chat_id, &launch, Some(want_desktop))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Retire every parked run whose resolved Computer Use desktop config
+    /// changed (e.g. after `SetComputerUseSettings` toggles global Computer Use
+    /// or changes the host-default execution model).
+    pub(crate) async fn retire_all_stale_desktop_runs(&self) {
+        let parked: Vec<(String, bool)> = {
+            let runs = lock(&self.inner.runs);
+            runs.iter()
+                .filter(|(_, h)| h.parked_since.is_some() && !h.evicting)
+                .map(|(chat_id, h)| (chat_id.clone(), h.remote_origin))
+                .collect()
+        };
+        for (chat_id, remote_origin) in parked {
+            let want = self.desktop_run_config(&chat_id, remote_origin);
+            if let Err(err) = self.retire_stale_desktop_run(&chat_id, &want).await {
+                tracing::debug!(
+                    chat = %chat_id,
+                    error = %err,
+                    "retiring parked run after SetComputerUseSettings failed"
+                );
+            }
+        }
     }
 }
 

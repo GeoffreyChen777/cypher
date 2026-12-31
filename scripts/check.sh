@@ -45,7 +45,7 @@ NODE="${NODE:-node}"
 # Crates that build without gpui; the Linux CI jobs lint and test exactly this set.
 HEADLESS=(-p cypher -p cypher-env -p cypher-proto -p cypher-doc -p cypher-sync
   -p cypher-net -p cypher-harness -p cypher-engine -p cypher-rpc -p cypher-update -p cypher-syntax
-  -p cypher-secrets -p cypher-trust -p cypher-e2e)
+  -p cypher-secrets -p cypher-trust -p cypher-desktop-control -p cypher-e2e)
 
 run() {
   if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::group::$*"; else echo "+ $*"; fi
@@ -144,6 +144,7 @@ stage_runtime() {
   # The workspace tools the engine embeds (crates/harness/src/pi).
   run "$NODE" --test crates/harness/src/pi/bot-tools.test.mjs
   run "$NODE" --test crates/harness/src/pi/memory.test.mjs
+  run "$NODE" --test crates/harness/src/pi/desktop-tools.test.mjs
 }
 
 stage_workflows() {

@@ -16,7 +16,10 @@ impl AppState {
             s.connection = ConnectionStatus::Connecting;
             s.workspace_scope = None;
             s.auth = None;
+            s.computer_use = None;
+            s.computer_use_refresh_in_flight = false;
             s.data_dir = Some(data_dir);
+            s.engine_data_dir = Some(config.data_dir.clone());
             cx.notify();
         });
         let boot = Tokio::spawn(cx, EngineHandle::bootstrap(config));
@@ -115,6 +118,7 @@ impl AppState {
         self.connection = ConnectionStatus::Ready;
         // Re-subscribe the transcript if a chat was already selected (reconnect path).
         self.spawn_transcript_watches(cx);
+        self.refresh_computer_use(cx);
         cx.notify();
     }
 
@@ -218,6 +222,58 @@ impl AppState {
             self.selected_space = space_id;
         }
         cx.notify();
+    }
+
+    /// Query `GetComputerUseStatus` from the local engine (advisory: older
+    /// engines without Computer Use are ignored cleanly) and publish changes
+    /// onto [`Self::computer_use`].
+    pub fn refresh_computer_use(&mut self, cx: &mut Context<Self>) {
+        if self.computer_use_refresh_in_flight {
+            return;
+        }
+        let Some(handle) = self.engine.clone() else {
+            return;
+        };
+        self.computer_use_refresh_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let reply = handle.client().get_computer_use_status().await;
+            let _ = this.update(cx, |state, cx| {
+                state.computer_use_refresh_in_flight = false;
+                if let Ok(status) = reply
+                    && state.apply_computer_use(status)
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Immediately release active local desktop control via `StopDesktopControl`
+    /// and refresh [`Self::computer_use`] right afterward.
+    pub fn stop_desktop_control(
+        &mut self,
+        chat_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<cypher_proto::StopDesktopControlReply, String>> {
+        let Some(handle) = self.engine.clone() else {
+            return Task::ready(Err("Engine not connected.".into()));
+        };
+        cx.spawn(async move |this, cx| {
+            let reply = handle
+                .client()
+                .stop_desktop_control(chat_id.as_deref())
+                .await
+                .map_err(|err| err.to_string())?;
+            if let Ok(status) = handle.client().get_computer_use_status().await {
+                let _ = this.update(cx, |state, cx| {
+                    if state.apply_computer_use(status) {
+                        cx.notify();
+                    }
+                });
+            }
+            Ok(reply)
+        })
     }
 
     /// Window-focus liveness sweep: ask the engine to probe every open room

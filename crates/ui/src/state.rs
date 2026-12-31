@@ -382,9 +382,17 @@ pub struct AppState {
     /// Latest Pi CLI + extension update facts — drives the one-click package
     /// update notification beside the Cypher release strip.
     pub pi_update: Option<cypher_engine::pi::packages::PiUpdateStatus>,
+    /// Latest local Computer Use v1 status (`GetComputerUseStatus`): shared by
+    /// Settings → Computer Use and the shell's active desktop-lock status chrome.
+    pub computer_use: Option<cypher_proto::ComputerUseStatus>,
+    /// Deduplicates overlapping `GetComputerUseStatus` polls.
+    computer_use_refresh_in_flight: bool,
     /// Data directory (`ui-settings.json`, `composer-defaults.json`); set at
     /// bootstrap so child views can persist small preference files.
     pub data_dir: Option<PathBuf>,
+    /// Engine data directory (`boot.data_dir`); hosts `<engine_data_dir>/desktop-scratch`
+    /// for local-only Computer Use screenshot previews.
+    pub engine_data_dir: Option<PathBuf>,
     engine: Option<EngineHandle>,
     watch_tasks: Vec<Task<()>>,
     transcript_task: Option<Task<()>>,
@@ -590,7 +598,10 @@ impl AppState {
             local_device_id: None,
             update: None,
             pi_update: None,
+            computer_use: None,
+            computer_use_refresh_in_flight: false,
             data_dir: None,
+            engine_data_dir: None,
             engine: None,
             watch_tasks: Vec::new(),
             transcript_task: None,
@@ -648,7 +659,9 @@ impl AppState {
         seed.spaces_synced = m.spaces_synced;
         seed.update = m.update.clone();
         seed.pi_update = m.pi_update.clone();
+        seed.computer_use = m.computer_use.clone();
         seed.data_dir = m.data_dir.clone();
+        seed.engine_data_dir = m.engine_data_dir.clone();
         // In-flight sends ride along so the moved sessions keep their
         // optimistic echoes and Working dots until the host acks.
         seed.echoes = m
@@ -766,8 +779,10 @@ impl AppState {
             device_keys_put_off,
             local_device_id,
             data_dir,
+            engine_data_dir,
             update,
             pi_update,
+            computer_use,
             chats_synced,
             spaces_synced,
             bots_synced,
@@ -863,6 +878,16 @@ impl AppState {
     pub fn set_transcript(&mut self, entries: Vec<SessionMessageEntry>) {
         self.transcript = entries;
         self.bump_transcript();
+    }
+
+    /// Record a fresh local Computer Use status snapshot, returning whether
+    /// anything changed.
+    pub fn apply_computer_use(&mut self, status: cypher_proto::ComputerUseStatus) -> bool {
+        if self.computer_use.as_ref() == Some(&status) {
+            return false;
+        }
+        self.computer_use = Some(status);
+        true
     }
 
     pub fn project_scope(&self) -> &ProjectScope {

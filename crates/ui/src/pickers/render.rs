@@ -24,10 +24,10 @@ impl Pickers {
             PickerKind::Branch => "picker-branch",
             PickerKind::Checkout => "picker-checkout",
             PickerKind::HarnessModel => "picker-model",
-            PickerKind::Traits => "picker-traits",
             PickerKind::Space => "picker-space",
             PickerKind::Device => "picker-device",
             PickerKind::Permissions => "picker-permissions",
+            PickerKind::ComputerUse => "picker-computer-use",
         };
         let open = self.open_kind() == Some(kind);
         let fade = format!("{id}-{}", cx.entity_id());
@@ -36,6 +36,7 @@ impl Pickers {
         // hover/open wash — no border, no caret; the actions row stays quiet.
         div()
             .id(id)
+            .debug_selector(move || id.to_owned())
             .h(px(32.0))
             .max_w(px(208.0))
             // Shrinkable under row pressure — four footer chips share one
@@ -90,8 +91,11 @@ impl Pickers {
             // chip's "@ device" tag): muted, no icon — one button, two tones.
             // `tint` overrides the muted tone (the offline warning).
             .when_some(suffix, |el, (suffix, tint)| {
+                let suffix_id = format!("{id}-suffix");
                 el.child(
                     div()
+                        .id(SharedString::from(suffix_id.clone()))
+                        .debug_selector(move || suffix_id.clone())
                         .flex_none()
                         .text_color(tint.unwrap_or(theme.text_muted.opacity(0.7)))
                         .child(suffix),
@@ -520,7 +524,7 @@ impl Pickers {
                     .hover(|s| s.bg(theme.element_hover))
                     .on_click(cx.listener(move |this, _, _, cx| match kind {
                         PickerKind::Branch | PickerKind::Checkout => this.ensure_refs(true, cx),
-                        PickerKind::HarnessModel | PickerKind::Traits => {
+                        PickerKind::HarnessModel | PickerKind::ComputerUse => {
                             this.harnesses = Loadable::Idle;
                             this.model_generation = this.model_generation.wrapping_add(1);
                             this.models.clear();
@@ -834,18 +838,28 @@ impl Pickers {
             .into_any_element()
     }
 
-    /// The model picker: an icons-only provider rail on the left (favorites
-    /// star on top), a search box over that provider's models on the right.
-    /// Rows are two lines — model name over the provider icon + name. Searching
-    /// hides the rail and spans every provider.
-    fn render_harness_model_popover(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// The unified divider-free Chat Model Picker:
+    /// 1. Top (`276px`): left floating rounded provider icon rail + borderless
+    ///    search bar + subtle uppercase heading + spacious single-line (`40px`)
+    ///    model rows (`⌘1..⌘9` + favorite star).
+    /// 2. Independent Thinking block (`model-thinking-block`, zero dividers):
+    ///    macOS 26 Liquid Glass draggable stepped Thinking slider.
+    /// 3. Independent Model options block (`model-options-block`, only when
+    ///    `model.options` is non-empty, zero dividers): compact option pills.
+    ///
+    /// Never contains any Computer Use switch or CU controls.
+    fn render_harness_model_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = Theme::of(cx).clone();
 
         // Catalog-level loading/error take over the whole card.
         match &self.harnesses {
             Loadable::Loading | Loadable::Idle => {
                 return div()
-                    .h(px(MODEL_POPOVER_HEIGHT))
+                    .h(px(MODEL_TOP_HEIGHT))
                     .p(px(8.0))
                     .child(popover::skeleton_rows(
                         "harness-skeleton",
@@ -859,7 +873,7 @@ impl Pickers {
             Loadable::Error(message) => {
                 let message = message.clone();
                 return div()
-                    .h(px(MODEL_POPOVER_HEIGHT))
+                    .h(px(MODEL_TOP_HEIGHT))
                     .p(px(8.0))
                     .child(self.retry_row(
                         "harness-retry",
@@ -883,7 +897,8 @@ impl Pickers {
         let viewed_provider = self.viewed_provider(cx);
         let rows = self.visible_model_rows(cx);
         let active = self.active;
-        let selected_id = self.selected_model(cx).map(|m| m.id.clone());
+        let selected_model = self.selected_model(cx).cloned();
+        let selected_id = selected_model.as_ref().map(|m| m.id.clone());
 
         let view = ModelListView {
             locked,
@@ -894,24 +909,28 @@ impl Pickers {
             selected_id,
         };
 
-        // The viewed provider's name, in the menus' section heading, outside
-        // the scroll list so rows stay its direct children.
         let detail = group_detail(rows.iter().map(|row| &row.model)).map(str::to_owned);
-        let heading = model_list_heading(
+        let heading_text = model_list_heading(
             searching,
             favorites_view,
             viewed_provider.as_deref(),
             detail.as_deref(),
         )
-        .map(|name| {
+        .or_else(|| {
+            if favorites_view {
+                Some(SharedString::from("Favorites"))
+            } else if searching {
+                Some(SharedString::from("Search"))
+            } else {
+                None
+            }
+        });
+        let heading = heading_text.map(|name| {
             div()
                 .px(px(6.0))
                 .child(popover::menu_heading(&theme, &name))
         });
 
-        // Under Antigravity's list: its chats can't start while the host's
-        // permission control is off (said before the first send). Said once:
-        // a chat already on agy says it in its composer instead.
         let agy_control = (!searching
             && !favorites_view
             && effective != Some(HarnessId::Antigravity)
@@ -919,8 +938,6 @@ impl Pickers {
         .then(|| self.agy_control_row(&theme, cx))
         .flatten();
 
-        // ── rail: icons only — the favorites star, then one mark per
-        //    provider. Hidden while a search is live.
         let rail: Option<AnyElement> = (!searching).then(|| {
             div()
                 .flex_none()
@@ -932,8 +949,6 @@ impl Pickers {
         });
         let search_row = self.model_search_row(&theme);
 
-        // ── model rows, flat — the scroll container's direct children so
-        //    keyboard `scroll_to_item(active)` maps 1:1.
         let list_children: Vec<AnyElement> = if !rows.is_empty() {
             rows.iter()
                 .enumerate()
@@ -946,18 +961,19 @@ impl Pickers {
         let pane = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(search_row)
             .children(heading)
             .child(
-                div().flex_1().min_h_0().py(px(6.0)).child(
+                div().flex_1().min_h_0().py(px(4.0)).child(
                     div()
                         .id("model-menu-scroll")
                         .size_full()
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(4.0))
                         .px(px(6.0))
                         .overflow_y_scroll()
                         .track_scroll(&model_scroll)
@@ -966,14 +982,153 @@ impl Pickers {
             )
             .children(agy_control);
 
-        div()
-            .h(px(MODEL_POPOVER_HEIGHT))
+        let top_area = div()
+            .flex_none()
+            .w_full()
+            .h(px(MODEL_TOP_HEIGHT))
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_stretch()
             .children(rail)
-            .child(pane)
+            .child(pane);
+
+        // ── 2. Independent Liquid Glass Thinking slider block (zero dividers)
+        let levels = self.trait_ladder(cx);
+        let current_reasoning = self.effective_reasoning(cx);
+        let thinking_slider = slider::render_thinking_slider(
+            "model-thinking",
+            &levels,
+            current_reasoning,
+            false,
+            &self.model_thinking_slider,
+            &theme,
+            |this| &mut this.model_thinking_slider,
+            Pickers::pick_reasoning,
+            window,
+            cx,
+        );
+        let thinking_block = thinking_slider.map(|slider| {
+            slider::soft_inset_tray()
+                .id("model-thinking-block")
+                .debug_selector(|| "model-thinking-block".into())
+                .child(slider)
+        });
+
+        // ── 3. Independent Model options block (only when model advertises options)
+        let options_block = selected_model
+            .as_ref()
+            .and_then(|model| self.render_model_option_pills(model, &theme, cx))
+            .map(|options| {
+                slider::soft_inset_tray()
+                    .id("model-options-block")
+                    .debug_selector(|| "model-options-block".into())
+                    .child(options)
+            });
+
+        div()
+            .id("model-picker-popover")
+            .debug_selector(|| "model-picker-popover".into())
+            .w_full()
+            .pb(px(8.0))
+            .flex()
+            .flex_col()
+            .child(top_area)
+            .children(thinking_block)
+            .children(options_block)
             .into_any_element()
+    }
+
+    fn render_model_option_pills(
+        &self,
+        model: &Model,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if model.options.is_empty() {
+            return None;
+        }
+        let selections = self.explicit_options(cx);
+        let mut pills: Vec<AnyElement> = Vec::new();
+        for (opt_ix, option) in model.options.iter().enumerate() {
+            let selected_choice = selections
+                .get(&option.id)
+                .and_then(|v| v.as_str())
+                .filter(|id| option.choices.iter().any(|c| c.id == *id))
+                .unwrap_or(&option.default_choice);
+
+            if let Some((off, on)) = binary_toggle_option(option) {
+                let is_on = selected_choice == on.id;
+                let next_id = if is_on { off.id.clone() } else { on.id.clone() };
+                let next_is_default = next_id == option.default_choice;
+                let option_id = option.id.clone();
+                let selector = format!("model-option-{}", option.id);
+                let label: SharedString = binary_toggle_pill_label(option, on).to_owned().into();
+                pills.push(
+                    slider::soft_option_pill(theme, is_on, false)
+                        .id(("model-option-toggle", opt_ix))
+                        .debug_selector(move || selector.clone())
+                        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.pick_option(
+                                option_id.clone(),
+                                next_id.clone(),
+                                next_is_default,
+                                cx,
+                            );
+                        }))
+                        .child(label)
+                        .into_any_element(),
+                );
+            } else {
+                for (choice_ix, choice) in option.choices.iter().enumerate() {
+                    let is_active = selected_choice == choice.id;
+                    let option_id = option.id.clone();
+                    let choice_id = choice.id.clone();
+                    let is_default = choice.id == option.default_choice;
+                    let selector = format!("model-option-{}-{}", option.id, choice.id);
+                    let label: SharedString = choice.label.clone().into();
+                    pills.push(
+                        slider::soft_option_pill(theme, is_active, false)
+                            .id(("model-option-choice", opt_ix * 32 + choice_ix))
+                            .debug_selector(move || selector.clone())
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.pick_option(
+                                    option_id.clone(),
+                                    choice_id.clone(),
+                                    is_default,
+                                    cx,
+                                );
+                            }))
+                            .child(label)
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        if pills.is_empty() {
+            return None;
+        }
+        Some(
+            div()
+                .id("model-option-pills")
+                .debug_selector(|| "model-option-pills".into())
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0))
+                .children(pills)
+                .into_any_element(),
+        )
     }
 
     /// The provider rail: the favorites star above one icon per provider,
@@ -1095,7 +1250,7 @@ impl Pickers {
 
     /// The search row: icon + borderless input, sitting directly on the pane
     /// (the old full-bleed hairline under it is gone).
-    fn model_search_row(&self, theme: &Theme) -> gpui::Div {
+    pub(super) fn model_search_row(&self, theme: &Theme) -> gpui::Div {
         div()
             .flex_none()
             .h(px(46.0))
@@ -1119,8 +1274,9 @@ impl Pickers {
             )
     }
 
-    /// One model row: name over the provider subline, the ⌘n hint and the
-    /// favorite star.
+    /// Spacious single-line model row (`40px` height): model label on left
+    /// (with subtle inline provider name ONLY during cross-provider search or
+    /// Favorites view), plus optional `⌘1..⌘9` hint and favorite star on right.
     fn model_row(
         &self,
         view: &ModelListView,
@@ -1141,30 +1297,23 @@ impl Pickers {
             Some(row.harness) == effective && selected_id.as_deref() == Some(row.model.id.as_str());
         let is_active = ix == active;
         let is_fav = self.defaults.is_favorite(row.harness, &row.model.id);
-        let (icon_path, tint) = provider_brand_icon(&row.provider_id);
         let label: SharedString = row.model.label.clone().into();
-        let subline: SharedString = match &row.model.description {
-            Some(description) if !favorites_view && !searching => description.clone().into(),
-            Some(description) => format!("{} · {description}", row.provider_title).into(),
-            None => row.provider_title.clone(),
-        };
+        let show_inline_provider = searching || favorites_view;
         let harness = row.harness;
         let star_model = row.model.id.clone();
+        let selector = format!("model-row-{ix}");
         let mut el = div()
             .id(("model-row", ix))
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(8.0))
+            .debug_selector(move || selector.clone())
+            .flex_none()
+            .h(px(40.0))
+            .px(px(11.0))
+            .rounded(px(9.0))
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
+            .gap(px(6.0))
             .cursor_pointer();
-        // ONE moving highlight (t3/Base-UI combobox): hovering
-        // moves the keyboard cursor instead of painting its own
-        // wash, so hover + arrow cursor can never wear two
-        // washes at once. Selection is the distinct stronger
-        // treatment (wash + ring).
         if is_selected {
             el = el
                 .bg(crate::kit::theme::card_selected_bg())
@@ -1172,13 +1321,13 @@ impl Pickers {
         } else if is_active {
             el = el.bg(crate::kit::theme::ink(0.05));
         }
-        el = el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-            if *hovered && this.active != ix {
-                this.active = ix;
-                cx.notify();
-            }
-        }));
         el = el
+            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                if *hovered && this.active != ix {
+                    this.active = ix;
+                    cx.notify();
+                }
+            }))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.activate_model_index(ix, cx);
             }))
@@ -1187,41 +1336,27 @@ impl Pickers {
                     .flex_1()
                     .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .w_full()
+                            .min_w_0()
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(px(13.0))
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(theme.text)
                             .child(label),
                     )
-                    .child(
-                        // Harness identity subline (t3
-                        // `showProvider`) — replaces the model
-                        // description.
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                crate::kit::icons::icon(icon_path)
-                                    .size(px(11.0))
-                                    .flex_none()
-                                    .text_color(tint.unwrap_or(theme.text_muted.opacity(0.7))),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted.opacity(0.7))
-                                    .child(subline),
-                            ),
-                    ),
+                    .when(show_inline_provider, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(11.5))
+                                .text_color(theme.text_muted.opacity(0.65))
+                                .child(row.provider_title.clone()),
+                        )
+                    }),
             );
         if ix < 9 {
             el = el.child(popover::kbd_hint(theme, &format!("⌘{}", ix + 1)));
@@ -1230,9 +1365,9 @@ impl Pickers {
             div()
                 .id(("model-star", ix))
                 .flex_none()
-                .w(px(22.0))
-                .h(px(22.0))
-                .rounded(px(6.0))
+                .w(px(26.0))
+                .h(px(26.0))
+                .rounded(px(7.0))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1248,7 +1383,7 @@ impl Pickers {
                     } else {
                         crate::kit::icons::STAR
                     })
-                    .size(px(13.0))
+                    .size(px(14.0))
                     .text_color(if is_fav {
                         theme.warning
                     } else {
@@ -1346,110 +1481,6 @@ impl Pickers {
             }))
             .into_any_element()
     }
-
-    fn render_traits_sections(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = Theme::of(cx).clone();
-        let Some(model) = self.selected_model(cx).cloned() else {
-            return popover::skeleton_rows("traits-skeleton", &theme, 3, cx.entity_id(), cx);
-        };
-        let levels = self.trait_ladder(cx);
-        // Display the effective level (draft pick or the chat's config), so
-        // the ladder check mirrors the chip summary.
-        let current = self.effective_reasoning(cx);
-
-        let mut sections: Vec<AnyElement> = Vec::new();
-        if !levels.is_empty() {
-            let default_level = default_reasoning(&levels);
-            sections.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    // 2px row gap — the menu-column rhythm everywhere else
-                    // (model list, device switcher); without it adjacent
-                    // hover/selected washes fuse into one blob (user report).
-                    .gap(px(2.0))
-                    .child(popover::menu_heading(&theme, "Reasoning"))
-                    .children(levels.into_iter().enumerate().map(|(ix, level)| {
-                        let is_active = current == Some(level);
-                        let is_default = default_level == Some(level);
-                        let mut row =
-                            popover::menu_row(&theme, is_active, format!("trait-reasoning-{ix}"))
-                                .id(("reasoning-row", ix))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_reasoning(level, cx);
-                                }))
-                                .child(SharedString::from(reasoning_label(level)));
-                        row = row.child(div().flex_1());
-                        if is_default {
-                            row = row.child(default_badge(&theme));
-                        }
-                        row
-                    }))
-                    .into_any_element(),
-            );
-        }
-
-        let selections = self.explicit_options(cx);
-        for (opt_ix, option) in model.options.iter().enumerate() {
-            if !sections.is_empty() {
-                sections.push(popover::menu_separator().into_any_element());
-            }
-            let selected_choice = selections
-                .get(&option.id)
-                .and_then(|v| v.as_str())
-                .unwrap_or(&option.default_choice)
-                .to_string();
-            let option_id = option.id.clone();
-            let default_choice = option.default_choice.clone();
-            sections.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0)) // same rhythm as the Reasoning section above
-                    .child(popover::menu_heading(&theme, &option.label))
-                    .children(
-                        option
-                            .choices
-                            .iter()
-                            .enumerate()
-                            .map(|(choice_ix, choice)| {
-                                let is_active = selected_choice == choice.id;
-                                let choice_id = choice.id.clone();
-                                let option_id = option_id.clone();
-                                let is_default = choice.id == default_choice;
-                                let mut row = popover::menu_row(
-                                    &theme,
-                                    is_active,
-                                    format!("trait-choice-{opt_ix}-{choice_ix}"),
-                                )
-                                .id(("trait-choice", opt_ix * 32 + choice_ix))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.pick_option(
-                                        option_id.clone(),
-                                        choice_id.clone(),
-                                        is_default,
-                                        cx,
-                                    );
-                                }))
-                                .child(SharedString::from(choice.label.clone()));
-                                row = row.child(div().flex_1());
-                                if is_default {
-                                    row = row.child(default_badge(&theme));
-                                }
-                                row
-                            }),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .pb(px(2.0))
-            .children(sections)
-            .into_any_element()
-    }
 }
 
 /// A trigger chip's slots: which picker it opens, its label, whether a
@@ -1463,8 +1494,9 @@ struct TriggerChip {
     suffix: Option<(SharedString, Option<gpui::Hsla>)>,
 }
 
-/// The model popover's height (t3 max-h-86.5).
-const MODEL_POPOVER_HEIGHT: f32 = 346.0;
+/// Top model-selection area height shared by the unified Chat Model Picker,
+/// the standalone CU session popover, and `Settings → Computer Use`.
+pub(crate) const MODEL_TOP_HEIGHT: f32 = 276.0;
 
 /// The model popover's per-frame state, shared by its rail and rows.
 struct ModelListView {
@@ -1476,23 +1508,16 @@ struct ModelListView {
     selected_id: Option<String>,
 }
 
-/// The "Default" marker beside a section's default choice: a ghost badge —
-/// bare muted text, no border or fill (user request; t3code draws an outline
-/// pill here).
-fn default_badge(theme: &Theme) -> gpui::Div {
-    div()
-        .flex_none()
-        .text_size(px(10.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(theme.text_muted.opacity(0.6))
-        .child(SharedString::from("Default"))
-}
-
 /// A rail mark's colour: idle is one uniform light grey; viewed shows the
 /// mark's real colour; a hovered idle mark fades the same way over
 /// [`motion::HOVER_FADE`], so pointing at a provider previews the colour that
 /// picking it would lock in.
-fn rail_mark_color(fade: &str, is_real: bool, real: gpui::Hsla, theme: &Theme) -> gpui::Hsla {
+pub(crate) fn rail_mark_color(
+    fade: &str,
+    is_real: bool,
+    real: gpui::Hsla,
+    theme: &Theme,
+) -> gpui::Hsla {
     if is_real {
         return real;
     }
@@ -1501,18 +1526,18 @@ fn rail_mark_color(fade: &str, is_real: bool, real: gpui::Hsla, theme: &Theme) -
 
 /// The model rail's geometry — a session tile's right-hand button rail scaled
 /// to a popover: 3px card padding around uniform 28px buttons, 4px apart.
-const MODEL_RAIL_WIDTH: f32 = MODEL_RAIL_ITEM + 2.0 * MODEL_RAIL_PAD;
-const MODEL_RAIL_PAD: f32 = 6.0;
-const MODEL_RAIL_ITEM: f32 = 28.0;
-const MODEL_RAIL_GAP: f32 = 4.0;
-const MODEL_RAIL_RADIUS: f32 = 8.0;
+pub(crate) const MODEL_RAIL_WIDTH: f32 = MODEL_RAIL_ITEM + 2.0 * MODEL_RAIL_PAD;
+pub(crate) const MODEL_RAIL_PAD: f32 = 6.0;
+pub(crate) const MODEL_RAIL_ITEM: f32 = 28.0;
+pub(crate) const MODEL_RAIL_GAP: f32 = 4.0;
+pub(crate) const MODEL_RAIL_RADIUS: f32 = 8.0;
 /// Air between the rail card and the popover's edges.
-const MODEL_RAIL_MARGIN: f32 = 8.0;
+pub(crate) const MODEL_RAIL_MARGIN: f32 = 8.0;
 /// Rail icon size (one step up from the dock rail's 15: these are the only
 /// brand marks in the popover).
-const MODEL_RAIL_ICON: f32 = 17.0;
+pub(crate) const MODEL_RAIL_ICON: f32 = 17.0;
 /// The rail card's own rounding (the dock rail's card: tab radius + 5).
-const MODEL_RAIL_CARD_RADIUS: f32 = 11.0;
+pub(crate) const MODEL_RAIL_CARD_RADIUS: f32 = 11.0;
 /// The compact tag that distinguishes a generic (unbranded) provider: the
 /// first letter of its display name in a small rounded chip that sits on the
 /// icon's bottom-right corner (see [`generic_provider_mark`]).
@@ -1556,7 +1581,7 @@ fn provider_tag(id: &str, viewed: bool, color: gpui::Hsla, theme: &Theme) -> gpu
 
 /// A generic provider's mark: the globe with its one-letter tag overlapping
 /// the icon's bottom-right corner, so the two read as one mark.
-fn generic_provider_mark(
+pub(crate) fn generic_provider_mark(
     icon_path: &'static str,
     id: &str,
     viewed: bool,
@@ -1591,7 +1616,7 @@ fn generic_provider_mark(
 }
 
 /// Centered muted note filling an empty model list ("No models found").
-fn empty_list_note(theme: &Theme, copy: &str) -> AnyElement {
+pub(crate) fn empty_list_note(theme: &Theme, copy: &str) -> AnyElement {
     div()
         .px(px(8.0))
         .py(px(24.0))
@@ -1655,7 +1680,7 @@ fn attach_overlay_end(
 }
 
 impl Render for Pickers {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx).clone();
         // Eager-load the harness catalog + every offered harness's models so
         // the chip reads "Fable 5" (a concrete pick) before any popover
@@ -1707,21 +1732,16 @@ impl Render for Pickers {
                 ))
         };
         let explicit_options = self.explicit_options(cx);
-        let traits_set = traits_summary(
-            self.selected_model(cx),
-            self.effective_reasoning(cx),
-            &explicit_options,
-        );
-        let traits_active = traits_customized(
-            self.selected_model(cx),
-            self.effective_reasoning(cx),
-            &self.trait_ladder(cx),
-            &explicit_options,
-        );
-        let traits_label: SharedString = traits_set
-            .clone()
-            .map(SharedString::from)
-            .unwrap_or_else(|| SharedString::from("Traits"));
+        let model_suffix: Option<(SharedString, Option<gpui::Hsla>)> = (!self.narrow)
+            .then(|| {
+                model_chip_traits_suffix(
+                    self.selected_model(cx),
+                    self.effective_reasoning(cx),
+                    &explicit_options,
+                )
+            })
+            .flatten()
+            .map(|text| (SharedString::from(text), None));
 
         // Render the open popover's body first (mutable borrow), then the
         // chips. Branch/Checkout render in the composer FOOTER row (see
@@ -1734,21 +1754,11 @@ impl Render for Pickers {
             | Some(PickerKind::Space)
             | Some(PickerKind::Device) => None,
             Some(PickerKind::HarnessModel) => {
-                let content = self.render_harness_model_popover(cx);
+                let content = self.render_harness_model_popover(window, cx);
                 Some((
                     PickerKind::HarnessModel,
-                    // t3 ModelPickerContent `max-w-90` — 360px.
+                    // Unified 360px soft-inset model picker.
                     self.popover_frame_flush(360.0, content, cx),
-                ))
-            }
-            Some(PickerKind::Traits) => {
-                let content = div()
-                    .p(px(4.0))
-                    .child(self.render_traits_sections(cx))
-                    .into_any_element();
-                Some((
-                    PickerKind::Traits,
-                    self.popover_frame_flush(240.0, content, cx),
                 ))
             }
             Some(PickerKind::Permissions) => {
@@ -1756,6 +1766,13 @@ impl Render for Pickers {
                 Some((
                     PickerKind::Permissions,
                     self.popover_frame_flush(280.0, content, cx),
+                ))
+            }
+            Some(PickerKind::ComputerUse) => {
+                let content = self.render_computer_use_popover(window, cx);
+                Some((
+                    PickerKind::ComputerUse,
+                    self.popover_frame_flush(360.0, content, cx),
                 ))
             }
             None => None,
@@ -1806,34 +1823,59 @@ impl Render for Pickers {
                     .into()
                 })
             });
-        let model_chip = self.trigger_chip(
-            TriggerChip {
-                kind: PickerKind::HarnessModel,
-                label: model_label,
-                set: true,
-                icon: Some(harness_icon),
-                suffix: None,
-            },
-            &theme,
-            cx,
-        );
-        let has_traits = !self.narrow && !self.trait_ladder(cx).is_empty()
-            || self
-                .selected_model(cx)
-                .is_some_and(|m| !m.options.is_empty());
-        let traits_chip = has_traits.then(|| {
+        let cu_chip = self.computer_use_pill_visible(cx).then(|| {
+            let cu_enabled = self.effective_computer_use(cx).enabled;
+            let holds_lock = self.computer_use_holds_active_lock(cx);
+            let cu_tooltip = self
+                .computer_use_tooltip(cx)
+                .filter(|_| self.open_kind() != Some(PickerKind::ComputerUse));
+            let icon_color = if cu_enabled {
+                theme.text_muted
+            } else {
+                theme.text_faint
+            };
             self.trigger_chip(
                 TriggerChip {
-                    kind: PickerKind::Traits,
-                    label: traits_label,
-                    set: traits_active,
-                    icon: None,
+                    kind: PickerKind::ComputerUse,
+                    label: SharedString::default(),
+                    set: cu_enabled,
+                    icon: Some((crate::kit::icons::MONITOR, Some(icon_color))),
                     suffix: None,
                 },
                 &theme,
                 cx,
             )
+            .px(px(8.0))
+            .when(!cu_enabled, |el| el.opacity(0.65))
+            .when(holds_lock, |el| {
+                el.child(
+                    div()
+                        .id("picker-computer-use-lock-dot")
+                        .debug_selector(|| "picker-computer-use-lock-dot".into())
+                        .flex_none()
+                        .size(px(5.0))
+                        .rounded_full()
+                        .bg(theme.text_muted),
+                )
+            })
+            .when_some(cu_tooltip, |el, tip| {
+                let tip: SharedString = tip.into();
+                el.tooltip(move |_, cx| cx.new(|_| PermissionHint(tip.clone())).into())
+            })
         });
+        let model_chip = self
+            .trigger_chip(
+                TriggerChip {
+                    kind: PickerKind::HarnessModel,
+                    label: model_label,
+                    set: true,
+                    icon: Some(harness_icon),
+                    suffix: model_suffix,
+                },
+                &theme,
+                cx,
+            )
+            .max_w(px(268.0));
         // Shrinkable, end-aligned: in a narrow tile the chips ellipsize
         // (they are `min_w_0`) instead of painting over the send button.
         let right = div()
@@ -1853,6 +1895,15 @@ impl Render for Pickers {
                     closing,
                 )
             }))
+            .children(cu_chip.map(|chip| {
+                attach_overlay_end(
+                    chip,
+                    &mut overlay,
+                    PickerKind::ComputerUse,
+                    "computer-use-popover",
+                    closing,
+                )
+            }))
             // End-anchored: the menu's right edge sits flush with the chip's
             // right edge (user request), same as the footer's ref popover.
             .child(attach_overlay_end(
@@ -1861,16 +1912,7 @@ impl Render for Pickers {
                 PickerKind::HarnessModel,
                 "model-popover",
                 closing,
-            ))
-            .children(traits_chip.map(|chip| {
-                attach_overlay_end(
-                    chip,
-                    &mut overlay,
-                    PickerKind::Traits,
-                    "traits-popover",
-                    closing,
-                )
-            }));
+            ));
         div()
             .w_full()
             .min_w_0()

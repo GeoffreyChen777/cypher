@@ -192,6 +192,11 @@ pub struct StartConfig {
     pub mcp_servers: Map<String, Value>,
     pub bot_tools_module: Option<String>,
     pub memory_tools_module: Option<String>,
+    pub desktop_tools_module: Option<String>,
+    /// Computer Use tool exposure mode (`"direct"` or `"run"`), omitted when inactive.
+    pub desktop_mode: Option<&'static str>,
+    /// Sliding-window screenshot retention limit for dedicated desktop sub-runs.
+    pub desktop_image_window: Option<usize>,
     pub chat_rendering_module: Option<String>,
     pub explain_module: Option<String>,
     /// The owner's agy (Rust's detection).
@@ -203,27 +208,37 @@ pub struct StartConfig {
 
 impl StartConfig {
     pub fn frame(&self) -> Value {
+        let mut config = json!({
+            "cwd": self.cwd,
+            "model": self.model,
+            "reasoning": self.reasoning,
+            "sandbox": self.sandbox,
+            "resume": self.resume,
+            "forkFrom": self.fork_from,
+            "tools": self.tools,
+            "persistSession": self.persist_session,
+            "appendSystemPrompt": self.append_system_prompt,
+            "mcpServers": self.mcp_servers,
+            "botToolsModule": self.bot_tools_module,
+            "memoryToolsModule": self.memory_tools_module,
+            "desktopToolsModule": self.desktop_tools_module,
+            "chatRenderingModule": self.chat_rendering_module,
+            "explainModule": self.explain_module,
+            "agyPath": self.agy_path,
+            "peerRun": self.peer_run,
+            "nativeCommands": super::AGY_COMMANDS,
+        });
+        if let Some(obj) = config.as_object_mut() {
+            if let Some(mode) = self.desktop_mode {
+                obj.insert("desktopMode".into(), json!(mode));
+            }
+            if let Some(window) = self.desktop_image_window {
+                obj.insert("desktopImageWindow".into(), json!(window));
+            }
+        }
         json!({
             "type": "start",
-            "config": {
-                "cwd": self.cwd,
-                "model": self.model,
-                "reasoning": self.reasoning,
-                "sandbox": self.sandbox,
-                "resume": self.resume,
-                "forkFrom": self.fork_from,
-                "tools": self.tools,
-                "persistSession": self.persist_session,
-                "appendSystemPrompt": self.append_system_prompt,
-                "mcpServers": self.mcp_servers,
-                "botToolsModule": self.bot_tools_module,
-                "memoryToolsModule": self.memory_tools_module,
-                "chatRenderingModule": self.chat_rendering_module,
-                "explainModule": self.explain_module,
-                "agyPath": self.agy_path,
-                "peerRun": self.peer_run,
-                "nativeCommands": super::AGY_COMMANDS,
-            }
+            "config": config,
         })
     }
 }

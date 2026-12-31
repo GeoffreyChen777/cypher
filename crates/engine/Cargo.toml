@@ -16,6 +16,7 @@ development = []
 cypher-env.workspace = true
 cypher-secrets.workspace = true
 cypher-trust.workspace = true
+cypher-desktop-control.workspace = true
 cypher-e2e.workspace = true
 cypher-proto.workspace = true
 cypher-doc.workspace = true
@@ -53,6 +54,7 @@ rusqlite.workspace = true
 regex.workspace = true
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 # The engine's warnings in a failing test's output (tests/it/support.rs).

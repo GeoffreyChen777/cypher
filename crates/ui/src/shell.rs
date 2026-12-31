@@ -1086,6 +1086,7 @@ struct SettingsPages {
     workflows_sub: Option<Subscription>,
     integrations: Option<Entity<IntegrationsPage>>,
     permissions: Option<Entity<crate::settings::permissions::PermissionsPage>>,
+    computer_use: Option<Entity<crate::settings::computer_use::ComputerUsePage>>,
     memory: Option<Entity<crate::settings::memory::MemorySettingsPage>>,
     search_input: Entity<TextInput>,
     _search_sub: Subscription,
@@ -1385,6 +1386,9 @@ pub struct Shell {
     whats_new: whats_new::WhatsNewUi,
     /// Scratch-folder removal after a quick chat was deleted (host RPC).
     scratch_cleanup_task: Option<Task<()>>,
+    /// In-flight `StopDesktopControl` invoked from the desktop status chrome.
+    desktop_stop_busy: bool,
+    desktop_stop_task: Option<Task<()>>,
     /// Sidebar scroll, notice strip, resort glide and disclosure state.
     sidebar: SidebarUi,
     /// The sidebar column's content as a cached view (see [`sidebar_pane`]).
@@ -1636,6 +1640,7 @@ impl Shell {
                 workflows_sub: None,
                 integrations: None,
                 permissions: None,
+                computer_use: None,
                 memory: None,
                 search_input,
                 _search_sub: search_sub,
@@ -1668,6 +1673,8 @@ impl Shell {
                 install: cypher_update::detect_install(),
             },
             scratch_cleanup_task: None,
+            desktop_stop_busy: false,
+            desktop_stop_task: None,
             sidebar: SidebarUi {
                 scroll: gpui::ScrollHandle::new(),
                 notice: None,
@@ -1800,14 +1807,43 @@ impl Shell {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let alive = this.update(cx, |shell: &mut Shell, cx| {
                     // Any visible tile's session counts.
-                    let live = {
+                    let (live, poll_computer_use) = {
                         let s = shell.state.read(cx);
                         let now = Utc::now();
-                        shell
+                        let live = shell
                             .shown_chats()
                             .iter()
-                            .any(|id| s.indicator_for(id, now) != Indicator::None)
+                            .any(|id| s.indicator_for(id, now) != Indicator::None);
+                        let any_local_running = s.sessions.iter().any(|session| {
+                            matches!(
+                                session.status,
+                                cypher_proto::SessionStatus::Working
+                                    | cypher_proto::SessionStatus::AwaitingInput
+                            ) && s.local_device_id.as_deref() == Some(session.device_id.as_str())
+                        });
+                        let computer_use_watchable = match s.computer_use.as_ref() {
+                            Some(status) => {
+                                status.active_lock.is_some()
+                                    || (status.eligible && any_local_running)
+                            }
+                            None => any_local_running,
+                        };
+                        let in_computer_use_settings =
+                            shell.route == Route::Settings(SettingsSection::ComputerUse);
+                        (
+                            live,
+                            computer_use_watchable
+                                || (in_computer_use_settings
+                                    && s.computer_use.as_ref().is_some_and(|st| {
+                                        st.platform_supported && st.desktop_host_active
+                                    })),
+                        )
                     };
+                    if poll_computer_use {
+                        shell
+                            .state
+                            .update(cx, |state, cx| state.refresh_computer_use(cx));
+                    }
                     if live
                         || shell
                             .attention

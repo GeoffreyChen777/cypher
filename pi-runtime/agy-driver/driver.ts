@@ -30,9 +30,10 @@ import type { HostEntry } from "../policy/host.ts";
 import { claudeAppend } from "../features/prompt-blocks.ts";
 import { CODEMODE_TOOL, codemodeTool } from "../tools/codemode.ts";
 import type { CodemodeApi } from "../tools/codemode.ts";
+import { parseDesktopImageWindow, pruneOldDesktopScreenshots, pruneToolResultImages } from "../tools/desktop-image-pruning.ts";
 import type { CommandReply } from "../tools/subagent.ts";
 import type { CypherTool, ToolResult } from "../tools/tool.ts";
-import { promptAddendum } from "../tools/sdk.ts";
+import { callToolResult, promptAddendum } from "../tools/sdk.ts";
 import type { ChatModes, ModeReply } from "../claude-driver/chat-modes.ts";
 import { ClaudeChatHost, dialogUi } from "../claude-driver/claude-host.ts";
 import { ProcessGroups } from "../claude-driver/pgroups.ts";
@@ -88,6 +89,11 @@ export type StartConfig = {
   mcpServers?: Record<string, any> | null;
   botToolsModule?: string | null;
   memoryToolsModule?: string | null;
+  desktopToolsModule?: string | null;
+  /** Computer Use tool exposure mode (`"direct"` or `"run"`), omitted when inactive. */
+  desktopMode?: "direct" | "run" | null;
+  /** Sliding-window screenshot retention limit for dedicated desktop sub-runs. */
+  desktopImageWindow?: number | null;
   chatRenderingModule?: string | null;
   explainModule?: string | null;
   judgeModel?: string | null;
@@ -179,6 +185,10 @@ export function toolSplitNote(offered: readonly string[]): string {
 /** Ahead of the first prompt after the owner's Stop: agy keeps the stopped prompt in its history, unanswered. */
 export const STOPPED_NOTE =
   "(Cypher: the user stopped your previous reply. That request is cancelled: do not continue, finish or answer it unless the message below asks for it again. Answer only the message below.)";
+
+/** Appended ONLY for Antigravity DesktopSubRunner runs so the model reads MCP screenshots saved to `.system_generated/steps/`. */
+export const AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE =
+  "Note: Antigravity saves MCP screenshot images from desktop_windows, desktop_screenshot, and desktop_act to .system_generated/steps/<N>/media_*; call read_file on that saved path whenever you need to visually inspect the screen or verify your actions.";
 
 /** Why an agy chat does not start where Cypher's policy cannot enforce (permission control off, or no sandbox). */
 export const UNENFORCED =
@@ -346,6 +356,7 @@ export class Driver {
   }
   private ownerServers: string[] = [];
   private closing = false;
+  private desktopImageWindow: number | undefined;
   /** agy was stopped (interrupt fallback, exit, a sandbox change): the next send starts it again and resumes. */
   private needsRestart = false;
   private interruptTimer: ReturnType<typeof setTimeout> | undefined;
@@ -587,6 +598,9 @@ export class Driver {
     if (!available) return this.failStart(unenforced(made.status?.problem));
     this.permissionsMade = made;
     this.config = config;
+    this.desktopImageWindow = parseDesktopImageWindow(
+      config.desktopImageWindow ?? process.env.CYPHER_DESKTOP_IMAGE_WINDOW,
+    );
     this.useStdioMcp = this.deps.mcpStdio ?? envBool(process.env.CYPHER_AGY_MCP_STDIO);
     this.ownerServers = Object.keys(config.mcpServers ?? {});
     this.chatHost = new ClaudeChatHost(() => this.conversation);
@@ -807,13 +821,25 @@ export class Driver {
     });
   }
 
+  private isDesktopSubRunner(): boolean {
+    const config = this.config;
+    if (!config || config.desktopMode !== "direct") return false;
+    return (
+      config.desktopImageWindow != null ||
+      (Array.isArray(config.tools) && config.tools.some((tool) => tool.startsWith("desktop_")))
+    );
+  }
+
   private addendum(): string {
     const notes = promptAddendum(this.tools).replaceAll("mcp__cypher__", AGY_CYPHER_PREFIX);
     const toolNotes = [toolSplitNote(this.tools.map((tool) => tool.name)), commandsNote(this.agyCommands), notes].filter((part) => part.trim()).join("\n\n");
     const parts = this.deps.modes?.promptParts(this);
+    const own = [this.config?.appendSystemPrompt, this.isDesktopSubRunner() ? AGY_DESKTOP_SUBRUNNER_MEDIA_NOTE : ""]
+      .filter((part): part is string => typeof part === "string" && part.trim() !== "")
+      .join("\n\n");
     return claudeAppend({
       chatRendering: parts?.chatRendering,
-      own: this.config?.appendSystemPrompt,
+      own: own || undefined,
       toolNotes,
       delegation: this.deps.promptSection?.(this),
       explain: parts?.explain,
@@ -991,8 +1017,28 @@ export class Driver {
     }
     this.trace(`tools/call ${name} handler done (isError: ${Boolean(result.isError)})`);
     this.policy!.recordResult(toolUseId, (result.details as { cypherPermissions?: any } | undefined)?.cypherPermissions);
-    const content = (result.content ?? []).filter((part) => part.type === "text" || part.type === "image");
-    return { content: content.length ? content : [{ type: "text", text: "" }], ...(result.isError ? { isError: true } : {}) };
+    if (this.desktopImageWindow !== undefined && name.startsWith("desktop_")) {
+      result = pruneToolResultImages(result, this.desktopImageWindow);
+      if (Array.isArray(result.content) && result.content.length > 0) {
+        this.conversation.push({
+          type: "message",
+          message: {
+            role: "toolResult",
+            toolCallId: toolUseId,
+            toolName: name,
+            content: result.content,
+          },
+        } as HostEntry);
+        this.conversation = pruneOldDesktopScreenshots(this.conversation, this.desktopImageWindow);
+      }
+    }
+    return callToolResult(result);
+  }
+
+  /** Apply this run's desktop screenshot sliding window (if active) to a message history array. */
+  pruneDesktopHistory<T>(messages: readonly T[]): T[] {
+    if (this.desktopImageWindow === undefined) return messages as T[];
+    return pruneOldDesktopScreenshots(messages, this.desktopImageWindow);
   }
 
   /** A running Cypher call agy no longer waits for: its handler is aborted (`runningCalls`). */

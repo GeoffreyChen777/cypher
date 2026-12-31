@@ -214,11 +214,42 @@ impl EngineRpc {
                 .map_err(failed)
                 .map(drop),
             MutateParams::SetChatConfig { chat_id, config } => {
+                let prev_sandbox = self.workspace.chat_config(&chat_id).map(|c| c.sandbox);
+                let prev_desktop = self.sessions.desktop_run_config(&chat_id, false);
                 self.workspace
                     .set_chat_config(&chat_id, &config)
                     .map_err(failed)?;
                 self.doc_host
                     .record_chat_launch(&chat_id, false, true, false);
+                let next_desktop = self.sessions.desktop_run_config(&chat_id, false);
+                let desktop_structural_change =
+                    prev_sandbox != Some(config.sandbox) || prev_desktop != next_desktop;
+                if let Some(desktop) = &self.desktop {
+                    if desktop_structural_change {
+                        desktop.release_for_chat(
+                            &chat_id,
+                            crate::computer_use::ReleaseReason::SettingsDisabled,
+                        );
+                    } else if config.computer_use.as_ref().and_then(|c| c.show_cursor)
+                        == Some(false)
+                    {
+                        desktop.hide_overlay_for_chat(&chat_id);
+                    }
+                }
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let sessions = self.sessions.clone();
+                    let chat_id = chat_id.clone();
+                    handle.spawn(async move {
+                        let want = sessions.desktop_run_config(&chat_id, false);
+                        if let Err(err) = sessions.retire_stale_desktop_run(&chat_id, &want).await {
+                            tracing::debug!(
+                                chat = %chat_id,
+                                error = %err,
+                                "retiring parked run after SetChatConfig failed"
+                            );
+                        }
+                    });
+                }
                 Ok(())
             }
             MutateParams::DeleteChat { chat_id } => {
@@ -237,6 +268,14 @@ impl EngineRpc {
                     .map(|chat| (chat.id.clone(), chat))
                     .collect();
                 let ids = self.workspace.delete_chat_tree(&chat_id).map_err(failed)?;
+                if let Some(desktop) = &self.desktop {
+                    for id in &ids {
+                        desktop.release_for_chat(
+                            id,
+                            crate::computer_use::ReleaseReason::SettingsDisabled,
+                        );
+                    }
+                }
                 self.doc_host.purge_chat(&chat_id);
                 let sessions = self.sessions.clone();
                 let doc_host = self.doc_host.clone();

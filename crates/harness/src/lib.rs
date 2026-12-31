@@ -48,6 +48,49 @@ pub struct SlashUi {
     pub cancel: CancellationToken,
 }
 
+/// How Computer Use desktop tools are wired into a harness run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum DesktopControlMode {
+    /// No desktop tools or `<computer_use>` prompt injected.
+    #[default]
+    Off,
+    /// Mode A ("Follow chat"): normal interactive root run with all 4 direct
+    /// `desktop_*` tools alongside the chat's coding tools.
+    Direct,
+    /// Mode B (dedicated fast model): normal interactive root run exposed ONLY
+    /// to the single `desktop_run` tool (keeping pixel-clicking loops out of
+    /// the main session's context).
+    DelegatedRun,
+    /// Internal ephemeral sub-runner spawned by `desktop_run`: locked strictly
+    /// to ONLY the 4 `desktop_*` tools (no coding/file/bash/git/subagent/MCP
+    /// tools), non-persisted session, with sliding-window screenshot pruning.
+    SubRunner,
+}
+
+/// Default sliding-window count of recent screenshots retained inline inside
+/// the dedicated `desktop_run` sub-runner context.
+pub const DEFAULT_DESKTOP_IMAGE_WINDOW: usize = 2;
+
+/// Opaque per-process authority. Not serializable, never part of a prompt or request.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DesktopGrant(String);
+
+impl DesktopGrant {
+    pub fn from_nonce(nonce: String) -> Self {
+        Self(nonce)
+    }
+
+    pub fn expose_to_driver(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for DesktopGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<private desktop grant>")
+    }
+}
+
 /// Host-side run context: which chat this run belongs to and the role it
 /// runs in. A NON-SERIALIZED internal seam (never rides the wire —
 /// `RunRequest` stays clean); the engine builds it from the chat row at
@@ -106,7 +149,48 @@ pub struct RunHostContext {
     /// in `claude --resume`; docs/design/runtimes.md §15.12). Other harnesses
     /// ignore it.
     pub one_shot: bool,
+    /// Computer Use v1 system prompt guidance (`<computer_use>…</computer_use>`),
+    /// set ONLY when the host Engine has local macOS desktop control active
+    /// (`DesktopController::is_active()`) and the run is a normal local
+    /// interactive session (NEVER for remote/headless/one-shot/title/toolless/
+    /// routine-restricted runs or when Computer Use is off in Settings).
+    /// `Some` also enables `desktopToolsModule` / `CYPHER_DESKTOP_CONTROL` on
+    /// Pi, Claude, and Antigravity (additionally guarded by
+    /// [`Self::desktop_control_enabled`]).
+    pub desktop_prompt: Option<String>,
+    /// Computer Use tool wiring mode for this run. Defaults to
+    /// [`DesktopControlMode::Off`]; when `Off` while `desktop_prompt` is `Some`
+    /// on an eligible `Root` run, [`Self::effective_desktop_mode`] preserves
+    /// backward-compatible [`DesktopControlMode::Direct`] behavior.
+    pub desktop_mode: DesktopControlMode,
+    pub desktop_grant: Option<DesktopGrant>,
 }
+
+/// Concise system prompt guidance appended ONLY when local desktop control is
+/// active in Mode B (`DelegatedRun`, mirrors `desktop-tools.ts`).
+pub const DESKTOP_RUN_PROMPT: &str = "<computer_use>
+Local macOS desktop control is available via `desktop_run` (`goal`, optional `app`, optional `maxSteps` default 25, max 40, optional `backgroundOnly`).
+- Delegate macOS GUI or app tasks to `desktop_run` with a clear, self-contained `goal` (and `app` when targeting a specific app) instead of running `bash open -a` or asking the user to click manually.
+- Do NOT fall back to `bash` with `osascript`, AppleScript, JXA, or UI scripting to drive macOS apps when Computer Use is enabled — use `desktop_run`, and report any failure honestly.
+- Execution is background-first and automatically falls back to foreground/system mouse and keyboard input when needed under normal session approval. Pass `backgroundOnly: true` only when the user asks not to activate windows or move the cursor.
+- System privacy/permission prompts pause automatically for the user and resume once handled; never bypass a blocker or treat an unverified run as complete — report the actual observed outcome.
+- Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+</computer_use>";
+
+/// Concise system prompt guidance appended ONLY when local desktop control is
+/// active for a normal interactive session (mirrors `desktop-tools.ts`).
+pub const DESKTOP_CONTROL_PROMPT: &str = "<computer_use>
+Local macOS desktop control is active for this session (`desktop_windows`, `desktop_inspect_ui`, `desktop_screenshot`, `desktop_act`).
+- Launch or attach to apps with `desktop_windows` (`action: \"open_app\"`, `appName` and/or `bundleId`, `observe: true` to get an initial window screenshot and AX outline in one call) instead of `bash open -a`. Multi-window apps bind the preferred window automatically and list other `visibleWindowIds` so you can switch with `action: \"focus\"` if needed.
+- Do NOT fall back to `bash` with `osascript`, AppleScript, JXA, or UI scripting to drive macOS apps when Computer Use is enabled — use the `desktop_*` tools, and report any failure honestly.
+- Omit `focusMode` for automatic 3-tier execution: semantic AX (`ax_press`, `ax_set_value`, `ax_menu`) -> background window input -> automatic foreground/system fallback when needed under normal session approval. Pass `focusMode: \"background\"` only when asked never to activate windows or move the cursor.
+- Prefer `ax_press` / `ax_set_value` (with `expectedGeneration` from the latest AX observation) or `ax_menu` (e.g. `path: [\"Format\", \"Bulleted List\"]`) when available. When a screenshot is active, compact AX `outline` lines include exact image-pixel centers ` @(x,y)` for interactive, ref-bearing, `[disabled]`, row, and cell controls (`coordinateSpace` defaults to `\"image\"` and `expectedGeneration` is NOT needed for coordinate actions) — click/scroll/drag a control's `@(x,y)` directly instead of guessing pixels; batch short predictable sequences (1..8 actions, e.g. click -> type_text -> Return) and stop to verify after state changes.
+- `type_text` supports Unicode, multiline text, and emoji directly (omit `paste` or set false). For `scroll`, `deltaX`/`deltaY` are in **pixels** (negative `deltaY` scrolls down to reveal lower content; use ~`-250` to `-500` pixels for a normal scroll step rather than tiny `-5`/`-10` deltas).
+- Do NOT append long `wait` actions — use `maxSettleMs` instead. Mutating `desktop_act` batches return BOTH a post-action screenshot AND a refreshed compact AX `outline` + new `generation` by default (`screenshotAfter: true`, `inspectAfter: true`). Do NOT call `desktop_inspect_ui` right after `desktop_act` when the returned `outline` already contains the controls/text you need; and on Antigravity (where screenshots are offloaded to files), skip calling `read_file` whenever the refreshed AX `outline` (including `@(x,y)` coordinates) already confirms the outcome and gives the next ref or target coordinate — only call `read_file` when visual layout or non-AX imagery is actually needed. Use `desktop_screenshot` with a logical `region` when you need a zoomed Retina view.
+- If a call returns `not_sent_reobserve` or `resumed_reobserve`, continue from the fresh observation without replaying old actions; if `user_active`, pause briefly or ask before retrying. Never choose or dismiss a system privacy/permission prompt — wait for the automatic pause/resume flow.
+- Resilience & fallback: on transient recovery errors (`surface.unverified`, `window.unbound`, `not_sent_reobserve`, `pointer.obscured`, `ax.invalid-ref`), re-observe once (`desktop_windows` `open_app` or `desktop_inspect_ui`) and continue with fresh coordinates/refs or switch path (`ax_press`, hotkey, or scroll) instead of giving up or repeating a failing coordinate. If the current AX outline or screenshot already presents the complete read-only answer requested, verify and report it directly rather than clicking extra controls that may open unnecessary sheets/popovers.
+- Each target app requires per-session approval (persists across turns in this session), Cypher and sensitive credential/auth apps are blocked, mutating actions are blocked in read-only mode, and physical `Esc` immediately aborts desktop control — if aborted, stop and check with the user before retrying.
+</computer_use>";
 
 /// Where a native Claude fork starts (§9): `resume_session_at` is the CC
 /// uuid of the last assistant entry kept (`None`: the whole session).
@@ -116,8 +200,79 @@ pub struct NativeFork {
 }
 
 impl RunHostContext {
+    /// Effective Computer Use wiring mode for this run, enforcing hard guards:
+    /// requires a non-empty `chat_id`, `!one_shot`, and either a normal
+    /// interactive `Root` profile (with `desktop_prompt`) or the dedicated
+    /// `DesktopSubRunner` profile.
+    pub fn effective_desktop_mode(&self) -> DesktopControlMode {
+        let has_chat_id = self
+            .chat_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        if !has_chat_id || self.one_shot {
+            return DesktopControlMode::Off;
+        }
+        match &self.profile {
+            RunProfile::DesktopSubRunner(_) => DesktopControlMode::SubRunner,
+            RunProfile::Root => {
+                if self.desktop_prompt.is_none() {
+                    return DesktopControlMode::Off;
+                }
+                match self.desktop_mode {
+                    DesktopControlMode::DelegatedRun => DesktopControlMode::DelegatedRun,
+                    DesktopControlMode::Off
+                    | DesktopControlMode::Direct
+                    | DesktopControlMode::SubRunner => DesktopControlMode::Direct,
+                }
+            }
+            RunProfile::Child(_) | RunProfile::Bot(_) | RunProfile::Memory(_) => {
+                DesktopControlMode::Off
+            }
+        }
+    }
+
+    /// Whether this run is eligible to receive Computer Use v1 desktop tools
+    /// and system prompt guidance.
+    pub fn desktop_control_enabled(&self) -> bool {
+        self.effective_desktop_mode() != DesktopControlMode::Off
+    }
+
+    /// Sliding-window screenshot retention limit for dedicated desktop sub-runs.
+    pub fn desktop_image_window(&self) -> Option<usize> {
+        match &self.profile {
+            RunProfile::DesktopSubRunner(sub) => Some(sub.image_window),
+            _ => None,
+        }
+    }
+
+    /// True when this run is an internal ephemeral `desktop_run` sub-runner.
+    pub fn is_ephemeral_sub_runner(&self) -> bool {
+        matches!(self.profile, RunProfile::DesktopSubRunner(_))
+    }
+
+    /// Chat id key for harness-local live session maps (returns `None` for
+    /// ephemeral desktop sub-runners so same-harness delegation never collides
+    /// with the parent chat's live session entry).
+    pub fn live_registry_chat_id(&self) -> Option<&str> {
+        if self.is_ephemeral_sub_runner() {
+            return None;
+        }
+        self.chat_id.as_deref().filter(|id| !id.is_empty())
+    }
+
+    /// Chat id component used for per-process pid files (uses the unique
+    /// `sub_run_id` for ephemeral desktop sub-runners so teardown never reaps
+    /// the parent chat's background processes).
+    pub fn pid_file_chat_id(&self) -> Option<&str> {
+        match &self.profile {
+            RunProfile::DesktopSubRunner(sub) => Some(sub.sub_run_id.as_str()),
+            _ => self.chat_id.as_deref(),
+        }
+    }
+
     /// Everything the run appends to its system prompt, with a name for the
-    /// temp file: the profile's prompt, then the memory section.
+    /// temp file: the profile's prompt, then the memory section, then Computer
+    /// Use guidance when active.
     pub fn appended_prompt(&self) -> Option<(String, String)> {
         self.appended_prompt_with_owner(None)
     }
@@ -135,18 +290,29 @@ impl RunHostContext {
             .memory_prompt
             .as_deref()
             .filter(|prompt| !prompt.trim().is_empty());
+        let desktop = matches!(
+            self.effective_desktop_mode(),
+            DesktopControlMode::Direct | DesktopControlMode::DelegatedRun
+        )
+        .then_some(self.desktop_prompt.as_deref())
+        .flatten()
+        .filter(|prompt| !prompt.trim().is_empty());
         let own = match profile {
             Some((_, prompt)) => Some(prompt),
             None => owner.filter(|prompt| !prompt.trim().is_empty()),
         };
-        let name = profile.map_or("memory", |(name, _)| name).to_string();
-        let prompt = match (own, memory) {
-            (None, None) => return None,
-            (Some(profile), None) => profile.to_string(),
-            (None, Some(memory)) => memory.to_string(),
-            (Some(profile), Some(memory)) => format!("{profile}\n\n{memory}"),
-        };
-        Some((name, prompt))
+        let name = match profile {
+            Some((name, _)) => name,
+            None if memory.is_some() => "memory",
+            None if desktop.is_some() => "computer-use",
+            None => "memory",
+        }
+        .to_string();
+        let parts: Vec<&str> = [own, memory, desktop].into_iter().flatten().collect();
+        if parts.is_empty() {
+            return None;
+        }
+        Some((name, parts.join("\n\n")))
     }
 }
 
@@ -179,6 +345,10 @@ pub enum RunProfile {
     Bot(BotRunEnv),
     /// A memory consolidation pass (docs/design/memory.md §6).
     Memory(MemoryRunEnv),
+    /// Internal ephemeral Computer Use `desktop_run` sub-runner: locked
+    /// strictly to the 4 `desktop_*` tools with a compact system prompt and
+    /// sliding-window screenshot pruning.
+    DesktopSubRunner(DesktopSubRunnerEnv),
 }
 
 impl RunProfile {
@@ -196,6 +366,13 @@ impl RunProfile {
         }
     }
 
+    pub fn desktop_sub_runner(&self) -> Option<&DesktopSubRunnerEnv> {
+        match self {
+            Self::DesktopSubRunner(sub) => Some(sub),
+            _ => None,
+        }
+    }
+
     /// The system prompt the run appends, with a name for its temp file;
     /// `None` when there is nothing to append.
     pub fn appended_prompt(&self) -> Option<(&str, &str)> {
@@ -204,6 +381,7 @@ impl RunProfile {
             Self::Child(child) => (child.agent.as_str(), child.system_prompt.as_str()),
             Self::Bot(bot) => ("bot", bot.system_prompt.as_str()),
             Self::Memory(pass) => ("memory-pass", pass.system_prompt.as_str()),
+            Self::DesktopSubRunner(sub) => ("desktop-runner", sub.system_prompt.as_str()),
         };
         (!prompt.trim().is_empty()).then_some((name, prompt))
     }
@@ -237,6 +415,19 @@ pub struct MemoryRunEnv {
     /// The run's whole tool allowlist (`--tools`).
     pub tools: Vec<String>,
     pub system_prompt: String,
+}
+
+/// Internal ephemeral `desktop_run` sub-runner env: strictly desktop-only
+/// tools (`COMPUTER_USE_TOOLS`), compact system prompt, and sliding-window
+/// screenshot pruning.
+#[derive(Debug, Clone)]
+pub struct DesktopSubRunnerEnv {
+    /// Unique ephemeral id for harness process bookkeeping (pid files) so
+    /// same-harness delegation never collides with the parent chat.
+    pub sub_run_id: String,
+    pub system_prompt: String,
+    /// Sliding-window count of recent screenshots retained inline in context.
+    pub image_window: usize,
 }
 
 /// The child-subagent runtime env the engine derives from the chat row's

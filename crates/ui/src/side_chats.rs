@@ -136,6 +136,7 @@ impl SideChatPanel {
                 ComposerEvent::OpenProviders { .. }
                 | ComposerEvent::OpenAgentSettings { .. }
                 | ComposerEvent::OpenPermissionSettings { .. }
+                | ComposerEvent::OpenComputerUseSettings
                 | ComposerEvent::OpenGithubSettings { .. }
                 | ComposerEvent::OpenMemory { .. }
                 | ComposerEvent::OpenNewTopic { .. } => {}

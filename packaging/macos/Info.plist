@@ -33,5 +33,7 @@
     <!-- gpui renders via Metal. -->
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Cypher uses Screen Recording only when you enable Computer Use to capture visible windows for your local agent.</string>
 </dict>
 </plist>

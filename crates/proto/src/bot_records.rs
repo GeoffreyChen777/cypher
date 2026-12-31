@@ -336,6 +336,7 @@ impl SessionChoice {
             reasoning: request.reasoning,
             model_options: std::mem::take(&mut request.model_options),
             sandbox: request.sandbox,
+            computer_use: None,
         };
         let explicit_harness = self.apply_with_explicit_harness(&mut config);
         if original_harness.is_some() || explicit_harness {
@@ -2651,6 +2652,7 @@ mod tests {
             reasoning: Some(crate::ReasoningLevel::Medium),
             model_options: options,
             sandbox: crate::SandboxLevel::WorkspaceWrite,
+            computer_use: None,
         };
         choice.apply(&mut config);
         assert_eq!(config.model.as_deref(), Some("call"));
@@ -2688,6 +2690,7 @@ mod tests {
                 reasoning: Some(ReasoningLevel::Medium),
                 model_options,
                 sandbox: SandboxLevel::WorkspaceWrite,
+                computer_use: None,
             }
         };
 
