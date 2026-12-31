@@ -139,6 +139,7 @@ struct HomeView: View {
                 .environment(\.duoOcclusionInsets, occlusionInsets)
                 .environment(\.duoVerticalRail, duoVerticalRail)
                 .environment(\.duoVerticalRailHost, verticalRailHost)
+                .modifier(FullscreenArtifactPresenter(shell: shell))
                 .onChange(of: proxy.size, initial: true) { _, size in
                     shellSize = size
                     shell.update(usableWidth: size.width)
@@ -217,6 +218,12 @@ struct HomeView: View {
             DetailColumn(path: $path, probe: navigation, inspectorHost: inspector) {
                 detailPlaceholder
             }
+            .environment(
+                \.openArtifact,
+                OpenArtifactAction { page, shelf in
+                    shell.openArtifact(page, shelf: shelf)
+                }
+            )
         } rightPanel: { target, inspectorContent, warmShell in
             RightDetailHost(
                 shell: shell,
@@ -353,7 +360,7 @@ struct HomeView: View {
         }
         let route = Route.chat(chatIds[target])
         if isTablet {
-            if mode != .sessions {
+            if mode != .sessions || shell.rightDetailTarget?.isArtifact == true {
                 shell.closeRightDetail()
             }
             mode = .sessions
@@ -572,6 +579,14 @@ struct HomeView: View {
                     shell.closeRightDetail()
                 case "reveal":
                     shell.revealTranscriptEntry(arg2, in: arg1)
+                case "expandArtifact":
+                    if case .artifact(let page) = shell.rightDetailTarget {
+                        shell.expandArtifactToFullscreen(page: page, state: shell.rightArtifactState)
+                    }
+                case "scrollArtifact":
+                    let offset = Double(arg1) ?? 120
+                    NotificationCenter.default.post(
+                        name: .cypherDemoScrollArtifact, object: NSNumber(value: offset))
                 default:
                     break
                 }
@@ -1446,5 +1461,32 @@ private struct ShellInspectorSyncBridge: View {
                     shell.setRightPanelOpen(false)
                 }
             }
+    }
+}
+
+/// Presents an artifact expanded from the tablet/Duo Right Detail Panel to full
+/// screen without subscribing `HomeView.body` to `shell.fullscreenArtifact`.
+private struct FullscreenArtifactPresenter: ViewModifier {
+    let shell: TabletShellController
+
+    func body(content: Content) -> some View {
+        content.fullScreenCover(
+            item: Binding(
+                get: { shell.fullscreenArtifact },
+                set: { if $0 == nil { shell.dismissFullscreenArtifact() } }
+            )
+        ) { session in
+            ArtifactViewer(
+                page: session.page,
+                shelf: session.shelf,
+                hostedInRightPanel: false,
+                initialState: session.initialState,
+                onClose: { shell.dismissFullscreenArtifact() },
+                onCollapseToRightPanel: (session.canCollapseToRightPanel && shell.tier.isTabletShell)
+                    ? { page, state in
+                        shell.collapseFullscreenArtifact(page: page, state: state)
+                    }
+                    : nil)
+        }
     }
 }

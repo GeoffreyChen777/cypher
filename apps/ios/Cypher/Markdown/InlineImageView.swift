@@ -22,6 +22,7 @@ struct InlineImageBlock: View {
     static let radius = PreviewSize.radius
 
     @Environment(\.transcriptImageFiles) private var files
+    @Environment(\.openArtifact) private var openArtifact
     @State private var outcome: Result<LoadedImage, ImageLoadError>?
     @State private var outcomeKey: String?
     @State private var viewing: LoadedImage?
@@ -147,12 +148,21 @@ struct InlineImageBlock: View {
             .accessibilityIdentifier("inline-image")
         case .svg(let text):
             SVGPreview(text: text, natural: image.pixelSize, title: alt.isEmpty ? "Image" : alt) {
-                page = ArtifactPage(kind: .svg, title: name, code: text)
+                openSVG(text)
             } fallback: {
                 SVGCard(title: name) {
-                    page = ArtifactPage(kind: .svg, title: name, code: text)
+                    openSVG(text)
                 }
             }
+        }
+    }
+
+    private func openSVG(_ text: String) {
+        let target = ArtifactPage(kind: .svg, title: name, code: text)
+        if let openArtifact {
+            openArtifact(target)
+        } else {
+            page = target
         }
     }
 
@@ -323,6 +333,7 @@ struct ImageThumbnail: View {
     var side: CGFloat = 22
 
     @Environment(\.transcriptImageFiles) private var files
+    @Environment(\.openArtifact) private var openArtifact
     @State private var image: LoadedImage?
     @State private var viewing: LoadedImage?
     @State private var page: ArtifactPage?
@@ -371,7 +382,12 @@ struct ImageThumbnail: View {
 
     private func open(_ thumbnail: LoadedImage) async {
         if case .svg(let text) = thumbnail.content {
-            page = ArtifactPage(kind: .svg, title: thumbnail.fileName, code: text)
+            let target = ArtifactPage(kind: .svg, title: thumbnail.fileName, code: text)
+            if let openArtifact {
+                openArtifact(target)
+            } else {
+                page = target
+            }
             return
         }
         if case .success(let full) = await ImageLoader.shared.load(src, files: files, size: .block) {

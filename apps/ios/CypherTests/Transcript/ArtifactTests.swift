@@ -115,4 +115,159 @@ final class ArtifactTests: XCTestCase {
         let html = ArtifactViewer.document(for: ArtifactPage(kind: .html, title: "Page", code: "<p>x</p>"))
         XCTAssertEqual(html, "<p>x</p>")
     }
+
+    // MARK: - Backdrop color parsing & luminance
+
+    func testBackdropColorParsingAndLuminance() throws {
+        let white = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("#ffffff"))
+        XCTAssertEqual(white.alpha, 1, accuracy: 0.001)
+        XCTAssertEqual(white.backdrop.luminance, 1.0, accuracy: 0.001)
+        XCTAssertTrue(white.backdrop.isLight)
+
+        let warmPaper = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("#f6f2e9"))
+        XCTAssertTrue(warmPaper.backdrop.isLight)
+        XCTAssertGreaterThan(warmPaper.backdrop.luminance, 0.9)
+
+        let deepBlue = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("#1e3a8a"))
+        XCTAssertFalse(deepBlue.backdrop.isLight)
+        XCTAssertLessThan(deepBlue.backdrop.luminance, 0.3)
+
+        let pureBlack = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("#000"))
+        XCTAssertEqual(pureBlack.backdrop.luminance, 0.0, accuracy: 0.001)
+        XCTAssertFalse(pureBlack.backdrop.isLight)
+
+        let rgbComma = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("rgb(246, 242, 233)"))
+        XCTAssertEqual(rgbComma.backdrop.red, warmPaper.backdrop.red, accuracy: 0.002)
+        XCTAssertEqual(rgbComma.backdrop.green, warmPaper.backdrop.green, accuracy: 0.002)
+        XCTAssertEqual(rgbComma.backdrop.blue, warmPaper.backdrop.blue, accuracy: 0.002)
+
+        let rgbaSpace = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("rgba(30 58 138 / 50%)"))
+        XCTAssertEqual(rgbaSpace.alpha, 0.5, accuracy: 0.001)
+        XCTAssertFalse(rgbaSpace.backdrop.isLight)
+
+        let srgb = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("color(srgb 0.1 0.15 0.2)"))
+        XCTAssertEqual(srgb.alpha, 1, accuracy: 0.001)
+        XCTAssertFalse(srgb.backdrop.isLight)
+
+        let transparent = try XCTUnwrap(ArtifactBackdrop.parseCSSColor("rgba(0, 0, 0, 0)"))
+        XCTAssertEqual(transparent.alpha, 0, accuracy: 0.001)
+
+        XCTAssertEqual(ArtifactBackdrop.parseCSSColor("transparent")?.alpha, 0)
+        XCTAssertEqual(ArtifactBackdrop.parseCSSColor("navy")?.backdrop.isLight, false)
+        XCTAssertNil(ArtifactBackdrop.parseCSSColor("not-a-color"))
+    }
+
+    func testBackdropResolutionPriorityAndTransparentFallback() {
+        // 1. `<meta name="theme-color">` wins over top element & body.
+        let themeWins = ArtifactBackdrop.resolve(
+            themeColor: "#1e3a8a",
+            topElementColors: ["rgb(255, 255, 255)"],
+            bodyColor: "rgb(255, 255, 255)",
+            documentElementColor: "rgb(255, 255, 255)")
+        XCTAssertFalse(themeWins.isLight)
+        XCTAssertEqual(themeWins.blue, 0x8A / 255.0, accuracy: 0.002)
+
+        // 2. Top element bubbles past transparent layers to first opaque ancestor.
+        let topBanner = ArtifactBackdrop.resolve(
+            themeColor: nil,
+            topElementColors: ["rgba(0, 0, 0, 0)", "transparent", "rgb(15, 23, 42)"],
+            bodyColor: "rgb(255, 255, 255)",
+            documentElementColor: "rgba(0, 0, 0, 0)")
+        XCTAssertFalse(topBanner.isLight)
+        XCTAssertEqual(topBanner.red, 15.0 / 255.0, accuracy: 0.002)
+
+        // 3. Semi-transparent overlay composites over underlying body color.
+        let overlay = ArtifactBackdrop.resolve(
+            themeColor: "",
+            topElementColors: ["rgba(0, 0, 0, 0.8)"],
+            bodyColor: "rgb(255, 255, 255)",
+            documentElementColor: nil)
+        XCTAssertFalse(overlay.isLight)
+        XCTAssertEqual(overlay.red, 0.2, accuracy: 0.01)
+
+        // 4. All transparent falls back to default `#ffffff`.
+        let fallbackWhite = ArtifactBackdrop.resolve(
+            themeColor: nil,
+            topElementColors: ["rgba(0, 0, 0, 0)", "rgba(0, 0, 0, 0)"],
+            bodyColor: "rgba(0, 0, 0, 0)",
+            documentElementColor: "rgba(0, 0, 0, 0)")
+        XCTAssertEqual(fallbackWhite, .white)
+        XCTAssertTrue(fallbackWhite.isLight)
+
+        // 5. Invalid theme-color falls through to body color.
+        let warmBody = ArtifactBackdrop.resolve(
+            themeColor: "invalid-value",
+            topElementColors: ["rgba(0, 0, 0, 0)"],
+            bodyColor: "rgb(246, 242, 233)",
+            documentElementColor: nil)
+        XCTAssertTrue(warmBody.isLight)
+        XCTAssertEqual(warmBody.blue, 233.0 / 255.0, accuracy: 0.002)
+    }
+
+    func testInitialBackdropGuessPreventsDarkPageWhiteFlash() {
+        let darkAwareHTML = ArtifactPage(
+            kind: .html,
+            title: "Binary search",
+            code: "<style>:root { color-scheme: light dark; } body { background: Canvas; }</style>")
+        XCTAssertFalse(
+            ArtifactBackdrop.initialGuess(for: darkAwareHTML, svgBackdrop: .light, appIsDark: true).isLight)
+        XCTAssertTrue(
+            ArtifactBackdrop.initialGuess(for: darkAwareHTML, svgBackdrop: .light, appIsDark: false).isLight)
+
+        let explicitDarkHTML = ArtifactPage(
+            kind: .html,
+            title: "Dark deck",
+            code: "<style>body { margin: 0; background: #0b0b0c; color: #fff; }</style>")
+        XCTAssertFalse(
+            ArtifactBackdrop.initialGuess(for: explicitDarkHTML, svgBackdrop: .light, appIsDark: false).isLight)
+
+        let themeMetaHTML = ArtifactPage(
+            kind: .html,
+            title: "Brand",
+            code: ##"<head><meta name="theme-color" content="#1e3a8a"></head><body></body>"##)
+        XCTAssertFalse(
+            ArtifactBackdrop.initialGuess(for: themeMetaHTML, svgBackdrop: .light, appIsDark: false).isLight)
+
+        let svg = ArtifactPage(kind: .svg, title: "Diagram", code: "<svg/>")
+        XCTAssertTrue(ArtifactBackdrop.initialGuess(for: svg, svgBackdrop: .light, appIsDark: true).isLight)
+        XCTAssertFalse(ArtifactBackdrop.initialGuess(for: svg, svgBackdrop: .dark, appIsDark: false).isLight)
+        XCTAssertFalse(ArtifactBackdrop.initialGuess(for: svg, svgBackdrop: .checkerboard, appIsDark: true).isLight)
+        XCTAssertTrue(ArtifactBackdrop.initialGuess(for: svg, svgBackdrop: .checkerboard, appIsDark: false).isLight)
+    }
+
+    // MARK: - SVG multi-backdrop wrappers & source metrics
+
+    func testSvgDocumentSupportsLightDarkCheckerboardAndPinchZoom() {
+        let page = ArtifactPage(kind: .svg, title: "Chart", code: "<svg viewBox=\"0 0 10 10\"/>")
+
+        let light = ArtifactViewer.document(for: page, svgBackdrop: .light)
+        XCTAssertTrue(light.hasPrefix("<!doctype html>"))
+        XCTAssertTrue(light.contains("background:#ffffff;"))
+        XCTAssertTrue(light.contains("maximum-scale=5"))
+        XCTAssertTrue(light.contains("<body><svg viewBox=\"0 0 10 10\"/></body>"))
+
+        let dark = ArtifactViewer.document(for: page, svgBackdrop: .dark)
+        XCTAssertTrue(dark.contains("background:#141416;"))
+        XCTAssertTrue(dark.contains("<body><svg viewBox=\"0 0 10 10\"/></body>"))
+
+        let checkerLight = ArtifactViewer.document(for: page, svgBackdrop: .checkerboard, appIsDark: false)
+        XCTAssertTrue(checkerLight.contains("conic-gradient"))
+        XCTAssertTrue(checkerLight.contains("#f4f4f6"))
+
+        let checkerDark = ArtifactViewer.document(for: page, svgBackdrop: .checkerboard, appIsDark: true)
+        XCTAssertTrue(checkerDark.contains("conic-gradient"))
+        XCTAssertTrue(checkerDark.contains("#1c1c20"))
+
+        let html = ArtifactPage(kind: .html, title: "Doc", code: "<main>Hello</main>")
+        XCTAssertEqual(ArtifactViewer.document(for: html, svgBackdrop: .dark), "<main>Hello</main>")
+    }
+
+    func testSourceMetricsSummaryFormatsKindLinesAndBytes() {
+        let single = ArtifactSourceMetrics.summary(kind: .svg, code: "<svg/>")
+        XCTAssertTrue(single.hasPrefix("SVG · 1 line · "))
+
+        let multi = ArtifactSourceMetrics.summary(
+            kind: .html, code: "<!doctype html>\n<html>\n<body>hi</body>\n</html>")
+        XCTAssertTrue(multi.hasPrefix("HTML · 4 lines · "))
+    }
 }

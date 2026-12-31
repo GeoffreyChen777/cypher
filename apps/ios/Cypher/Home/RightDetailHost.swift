@@ -167,6 +167,22 @@ struct RightDetailHost: View {
                 close: closeRightDetail
             )
             .id(target.id)
+
+        case .artifact(let page):
+            ArtifactViewer(
+                page: page,
+                shelf: shell.rightArtifactShelf,
+                hostedInRightPanel: true,
+                initialState: shell.rightArtifactState,
+                onClose: closeRightDetail,
+                onExpandFullscreen: { currentPage, state in
+                    shell.expandArtifactToFullscreen(page: currentPage, state: state)
+                },
+                onStateChange: { state in
+                    shell.updateRightArtifactState(state)
+                }
+            )
+            .id(target.id)
         }
     }
 
@@ -286,6 +302,7 @@ struct RightPanelSessionHost: View {
         .environment(\.tabletShell, nil)
         .environment(\.adaptiveShellTier, .compactStack)
         .environment(\.detailInspector, nil)
+        .environment(\.openArtifact, nil)
         .environment(\.rightPanelClose, RightPanelCloseAction(perform: close))
         .environment(\.rightPanelIsSubpage, false)
         .onChange(of: sessionPath.isEmpty) { _, empty in

@@ -317,6 +317,17 @@ struct PendingTranscriptReveal: Equatable, Hashable, Sendable {
     let token: Int
 }
 
+/// Full-screen artifact presentation expanded from the tablet/Duo Right Detail
+/// Panel, preserving live revision tracking (`ArtifactShelf`) and view state
+/// across expand/collapse transitions.
+struct FullscreenArtifactSession: Identifiable {
+    let id: UUID
+    let page: ArtifactPage
+    let shelf: ArtifactShelf?
+    let initialState: ArtifactViewerState
+    let canCollapseToRightPanel: Bool
+}
+
 /// Dedicated scroll-offset carrier for the left sidebar's ambient Liquid Glass
 /// light field. Held as `@ObservationIgnored` on `TabletShellController` so
 /// center-canvas scroll updates invalidate ONLY `SidebarAmbientBackdrop` and
@@ -461,8 +472,16 @@ final class TabletShellController {
 
     /// Active item presented in the Right Detail Panel outside the session's
     /// own `DetailInspector` (board pages, history search, workspace-started
-    /// live sessions, read-only threads).
+    /// live sessions, read-only threads, or rendered HTML/SVG artifacts).
     private(set) var rightDetailTarget: RightDetailTarget?
+    /// Live revision shelf backing an artifact open in the Right Detail Panel.
+    @ObservationIgnored weak var rightArtifactShelf: ArtifactShelf?
+    /// Latest viewer state (Preview/Source, SVG backdrop, line wrap) of the
+    /// artifact open in the Right Detail Panel so expanding to full screen
+    /// preserves it seamlessly.
+    @ObservationIgnored private(set) var rightArtifactState = ArtifactViewerState()
+    /// Artifact expanded from the Right Detail Panel to full screen.
+    private(set) var fullscreenArtifact: FullscreenArtifactSession?
     /// Most recently opened right-panel detail target per workspace so toggling
     /// the right panel back open from the canvas header restores it.
     @ObservationIgnored private(set) var lastWorkspaceTargetByBot: [String: RightDetailTarget] = [:]
@@ -544,6 +563,7 @@ final class TabletShellController {
         mutateState { $0.toggleLeftSidebar() }
         if wasRightOpen, !_state.isRightPanelOpen {
             rightDetailTarget = nil
+            rightArtifactShelf = nil
             onRightPanelClosed?()
         }
     }
@@ -553,6 +573,7 @@ final class TabletShellController {
         mutateState { $0.openLeftSidebar() }
         if wasRightOpen, !_state.isRightPanelOpen {
             rightDetailTarget = nil
+            rightArtifactShelf = nil
             onRightPanelClosed?()
         }
     }
@@ -566,6 +587,7 @@ final class TabletShellController {
         mutateState { $0.setRightPanelOpen(open) }
         if wasOpen, !_state.isRightPanelOpen {
             rightDetailTarget = nil
+            rightArtifactShelf = nil
             onRightPanelClosed?()
         }
     }
@@ -580,18 +602,73 @@ final class TabletShellController {
         if rightDetailTarget != target {
             rightDetailTarget = target
         }
-        if case .botPage(_, .overview) = target {
-            // `BotOverviewPage` is phone-only and never stored as a tablet reopen target.
-        } else {
+        if !target.isArtifact {
+            rightArtifactShelf = nil
+        }
+        switch target {
+        case .botPage(_, .overview), .artifact:
+            // `BotOverviewPage` is phone-only and artifacts are session-local;
+            // neither should overwrite the workspace's remembered reopen target.
+            break
+        default:
             lastWorkspaceTargetByBot[target.botId] = target
         }
         mutateState { $0.setRightPanelOpen(true) }
     }
 
+    /// Opens an HTML/SVG artifact in the Right Detail Panel beside the chat,
+    /// preserving live `ArtifactShelf` revision updates without overwriting
+    /// `lastWorkspaceTargetByBot`.
+    func openArtifact(
+        _ page: ArtifactPage,
+        shelf: ArtifactShelf? = nil,
+        initialState: ArtifactViewerState? = nil
+    ) {
+        rightArtifactShelf = shelf
+        rightArtifactState = initialState ?? ArtifactViewerState(showsSource: page.showsSource)
+        openRightDetail(.artifact(page))
+    }
+
+    /// Records live presentation state for the currently hosted right-panel artifact.
+    func updateRightArtifactState(_ state: ArtifactViewerState) {
+        rightArtifactState = state
+    }
+
+    /// Seamlessly promotes the right-panel artifact to full-screen mode while
+    /// retaining its `ArtifactShelf` and viewer state, closing the split panel
+    /// underneath so dismissing full screen returns cleanly to the chat.
+    func expandArtifactToFullscreen(page: ArtifactPage, state: ArtifactViewerState) {
+        let shelf = rightArtifactShelf
+        rightArtifactState = state
+        fullscreenArtifact = FullscreenArtifactSession(
+            id: page.id,
+            page: page,
+            shelf: shelf,
+            initialState: state,
+            canCollapseToRightPanel: tier.isTabletShell)
+        closeRightDetail()
+    }
+
+    /// Returns a full-screen expanded artifact back to the Right Detail Panel
+    /// with its latest viewer state and `ArtifactShelf` intact.
+    func collapseFullscreenArtifact(page: ArtifactPage, state: ArtifactViewerState) {
+        let shelf = fullscreenArtifact?.shelf
+        fullscreenArtifact = nil
+        openArtifact(page, shelf: shelf, initialState: state)
+    }
+
+    /// Dismisses the expanded full-screen artifact completely.
+    func dismissFullscreenArtifact() {
+        if fullscreenArtifact != nil {
+            fullscreenArtifact = nil
+        }
+    }
+
     /// Resolves which right-panel item to reopen for `botId` when the user
     /// toggles the Right Detail Panel open from the canvas header: returns the
     /// last opened detail target for this workspace, falling back to `.needsYou`
-    /// when items need attention else `.activity` (never `BotOverviewPage`).
+    /// when items need attention else `.activity` (never `BotOverviewPage` or
+    /// an artifact).
     func reopenTarget(for botId: String, needsCount: Int) -> RightDetailTarget {
         Self.reopenTarget(
             for: botId,
@@ -605,9 +682,10 @@ final class TabletShellController {
         needsCount: Int
     ) -> RightDetailTarget {
         if let lastTarget, lastTarget.botId == botId {
-            if case .botPage(_, .overview) = lastTarget {
-                // Never reopen `BotOverviewPage` on tablet.
-            } else {
+            switch lastTarget {
+            case .botPage(_, .overview), .artifact:
+                break
+            default:
                 return lastTarget
             }
         }
@@ -639,6 +717,7 @@ final class TabletShellController {
         if rightDetailTarget != nil {
             rightDetailTarget = nil
         }
+        rightArtifactShelf = nil
         if _state.isRightPanelOpen {
             setRightPanelOpen(false)
         }
@@ -651,6 +730,7 @@ final class TabletShellController {
         if rightDetailTarget != nil {
             rightDetailTarget = nil
         }
+        rightArtifactShelf = nil
     }
 
     func dismissDrawers() {
@@ -658,6 +738,7 @@ final class TabletShellController {
         mutateState { closedRight = $0.dismissDrawers() }
         if closedRight {
             rightDetailTarget = nil
+            rightArtifactShelf = nil
             onRightPanelClosed?()
         }
     }

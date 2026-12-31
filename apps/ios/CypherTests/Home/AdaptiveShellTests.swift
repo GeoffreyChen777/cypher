@@ -1565,4 +1565,78 @@ final class AdaptiveShellTests: XCTestCase {
             XCTAssertEqual(Schedule.onceText(parsed, calendar: tokyoCal), "2026-12-27T07:30")
         }
     }
+
+    // MARK: - Right-panel Artifact lifecycle & fullscreen handoff
+
+    @MainActor
+    func testArtifactRightPanelLifecycleDoesNotPolluteWorkspaceReopenTarget() {
+        let controller = TabletShellController(usableWidth: 883)  // `.twoColumn` (Duo unfolded landscape)
+        let workTarget = RightDetailTarget.botPage(botId: "bot-atlas", page: .work)
+        controller.openRightDetail(workTarget)
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 0), workTarget)
+
+        let shelf = ArtifactShelf()
+        let firstPage = ArtifactPage(kind: .html, title: "Binary search", code: "<h1>v1</h1>", name: "Binary search")
+        controller.openArtifact(firstPage, shelf: shelf)
+
+        XCTAssertEqual(controller.rightDetailTarget, .artifact(firstPage))
+        XCTAssertTrue(controller.rightDetailTarget?.isArtifact == true)
+        XCTAssertEqual(controller.rightDetailTarget?.botId, "")
+        XCTAssertTrue(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.rightPresentation, .docked)
+        XCTAssertEqual(controller.leftPresentation, .hidden)
+        XCTAssertTrue(controller.rightArtifactShelf === shelf)
+        XCTAssertNil(WorkspaceBoardCard.cardOf(controller.rightDetailTarget))
+
+        // Opening an artifact must NOT overwrite `lastWorkspaceTargetByBot` or be returned by `reopenTarget`.
+        XCTAssertEqual(controller.reopenTarget(for: "bot-atlas", needsCount: 0), workTarget)
+        XCTAssertEqual(
+            TabletShellController.reopenTarget(
+                for: "", lastTarget: .artifact(firstPage), needsCount: 1),
+            .botPage(botId: "", page: .needsYou))
+
+        // Opening a second artifact replaces the first cleanly.
+        let secondPage = ArtifactPage(kind: .svg, title: "Halving", code: "<svg/>")
+        controller.openArtifact(secondPage, shelf: shelf)
+        XCTAssertEqual(controller.rightDetailTarget, .artifact(secondPage))
+        XCTAssertTrue(controller.isRightPanelOpen)
+
+        // Updating viewer state and expanding to fullscreen preserves state & shelf while closing the split card.
+        let customState = ArtifactViewerState(showsSource: true, svgBackdrop: .checkerboard, wrapSource: true)
+        controller.updateRightArtifactState(customState)
+        controller.expandArtifactToFullscreen(page: secondPage, state: customState)
+
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertFalse(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .docked)
+        XCTAssertEqual(controller.fullscreenArtifact?.page, secondPage)
+        XCTAssertEqual(controller.fullscreenArtifact?.initialState, customState)
+        XCTAssertTrue(controller.fullscreenArtifact?.shelf === shelf)
+        XCTAssertEqual(controller.fullscreenArtifact?.canCollapseToRightPanel, true)
+
+        // Collapsing back to split view restores the right panel with updated state and preserved shelf.
+        let collapsedState = ArtifactViewerState(showsSource: false, svgBackdrop: .dark, wrapSource: false)
+        controller.collapseFullscreenArtifact(page: secondPage, state: collapsedState)
+
+        XCTAssertNil(controller.fullscreenArtifact)
+        XCTAssertEqual(controller.rightDetailTarget, .artifact(secondPage))
+        XCTAssertTrue(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.rightArtifactState, collapsedState)
+        XCTAssertTrue(controller.rightArtifactShelf === shelf)
+
+        // Closing the right panel clears both target and shelf and restores the docked sidebar.
+        controller.closeRightDetail()
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertNil(controller.rightArtifactShelf)
+        XCTAssertFalse(controller.isRightPanelOpen)
+        XCTAssertEqual(controller.leftPresentation, .docked)
+
+        // Dismissing an expanded fullscreen artifact keeps the right panel closed.
+        controller.openArtifact(firstPage, shelf: shelf)
+        controller.expandArtifactToFullscreen(page: firstPage, state: ArtifactViewerState())
+        controller.dismissFullscreenArtifact()
+        XCTAssertNil(controller.fullscreenArtifact)
+        XCTAssertNil(controller.rightDetailTarget)
+        XCTAssertFalse(controller.isRightPanelOpen)
+    }
 }

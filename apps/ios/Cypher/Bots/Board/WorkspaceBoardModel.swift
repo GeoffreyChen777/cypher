@@ -149,6 +149,8 @@ enum WorkspaceBoardCard: String, CaseIterable, Hashable, Sendable {
             return cardOfThread(threadKind(chatId), isScopedRoutine: isScopedRoutine)
         case .botPage(_, let page):
             return cardOf(page: page, isScopedRoutine: isScopedRoutine)
+        case .artifact:
+            return nil
         }
     }
 

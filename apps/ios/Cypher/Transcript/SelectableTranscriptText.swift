@@ -445,6 +445,7 @@ enum TranscriptTextStyle {
                     let color: Color
                     switch span.cls {
                     case .keyword: color = Theme.tokenKeyword
+                    case .attribute: color = Theme.tokenAttribute
                     case .stringLit: color = Theme.tokenString
                     case .number: color = Theme.tokenNumber
                     case .comment: color = Theme.textFaint

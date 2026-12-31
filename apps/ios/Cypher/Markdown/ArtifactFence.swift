@@ -11,7 +11,7 @@
 import Foundation
 
 /// What an artifact renders as.
-enum ArtifactKind: Hashable {
+enum ArtifactKind: Hashable, Sendable {
     case html, svg
 
     init?(language: String) {

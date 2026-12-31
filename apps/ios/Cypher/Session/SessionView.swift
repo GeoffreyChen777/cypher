@@ -2293,7 +2293,7 @@ private struct DuoWorkspaceVerticalRailActionsView<MenuContent: View>: View {
             identifier: "workspace-board",
             shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
         ) {
-            if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
+            if detailOpenForBot {
                 shell.closeRightDetail()
             } else {
                 shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))
@@ -2377,7 +2377,7 @@ private struct TabletWorkspaceHeaderTrailingView<MenuContent: View>: View {
             identifier: "workspace-board",
             shortcut: KeyboardShortcut("i", modifiers: [.command, .option])
         ) {
-            if shell.isRightPanelOpen, shell.rightDetailTarget != nil {
+            if detailOpenForBot {
                 shell.closeRightDetail()
             } else {
                 shell.openRightDetail(shell.reopenTarget(for: bot.id, needsCount: needs))

@@ -541,6 +541,7 @@ struct DiffFenceView: View {
     private static func tokenColor(_ cls: TokenClass) -> Color {
         switch cls {
         case .keyword: Theme.tokenKeyword
+        case .attribute: Theme.tokenAttribute
         case .stringLit: Theme.tokenString
         case .number: Theme.tokenNumber
         case .comment: Theme.textFaint

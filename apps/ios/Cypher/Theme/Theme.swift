@@ -87,6 +87,7 @@ enum Theme {
 
     // ---- paint: syntax tokens (soft, paint-only) ----
     static let tokenKeyword = adaptive(light: oklch(0.49, 0.16, 20.0), dark: oklch(0.709, 0.129, 20.0))
+    static let tokenAttribute = adaptive(light: oklch(0.47, 0.13, 255.0), dark: oklch(0.750, 0.115, 255.0))
     static let tokenString = adaptive(light: oklch(0.46, 0.10, 168.0), dark: oklch(0.770, 0.110, 168.0))
     static let tokenNumber = adaptive(light: oklch(0.47, 0.10, 80.0), dark: oklch(0.780, 0.120, 80.0))
 

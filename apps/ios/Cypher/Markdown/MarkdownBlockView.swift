@@ -435,6 +435,7 @@ struct CodeBlockView: View {
     /// An HTML or SVG fence's page, opened from its Preview button.
     @State private var page: ArtifactPage?
     @Environment(\.markdownTone) private var tone
+    @Environment(\.openArtifact) private var openArtifact
 
     var body: some View {
         Group {
@@ -445,10 +446,15 @@ struct CodeBlockView: View {
                         Spacer(minLength: 0)
                         if let kind = ArtifactKind(language: language) {
                             Button {
-                                page = ArtifactPage(
+                                let target = ArtifactPage(
                                     kind: kind,
                                     title: ArtifactFence.displayTitle(kind: kind, title: nil, code: code),
                                     code: code)
+                                if let openArtifact {
+                                    openArtifact(target)
+                                } else {
+                                    page = target
+                                }
                             } label: {
                                 Text("Preview").font(Theme.sans(11, weight: .medium))
                             }
