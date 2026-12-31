@@ -63,7 +63,7 @@ test("staged isolated Chrome: Agy receives the same page, input and delegated se
   assert.ok(direct.desktop_windows.action.anyOf.some((v) => v.const === "open_browser"));
   assert.equal(direct.desktop_windows.url.maxLength, 200);
   assert.equal(direct.desktop_act.target.const, "isolated_browser");
-  assert.match(direct.desktop_act.expectedGeneration.description, /visualGeneration/);
+  assert.match(direct.desktop_act.expectedGeneration.description, /Required ONLY for AX ref actions/);
   assert.equal(direct.desktop_act.system, undefined);
   const delegated = await get("run");
   assert.equal(delegated.desktop_run.browserUrl.maxLength, 200);
@@ -119,16 +119,25 @@ test("agyCodemodeTools returns read/ls/grep/find (absent from agyTools) and Pi's
   const topNames = (await agyTools({ cwd: scratch })).map((tool) => tool.name);
   for (const name of extraNames) assert.ok(!topNames.includes(name), `${name} must not be in top-level agyTools: ${topNames.join(",")}`);
 
-  // Pi's real read checks `ctx.model?.input.includes("image")` on every read.
+  // Pi's real read checks `ctx.model.input.includes("image")` on image files (since Pi 1.6.0;
+  // text reads no longer touch `model.input`, while image reads still require `input`).
   const file = join(scratch, "staged-read.txt");
   writeFileSync(file, "alpha\nbeta\n");
+  const png = join(scratch, "staged-read.png");
+  writeFileSync(
+    png,
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+  );
   const read = createReadToolDefinition(scratch);
   const withModel = await read.execute("toolu_agy_read", { path: "staged-read.txt" }, undefined, undefined, { cwd: scratch, model: piToolModel("gemini-4-hydrogen") });
   assert.match(withModel.content[0].text, /alpha\nbeta/);
   const withoutModel = await read.execute("toolu_agy_read_nomodel", { path: "staged-read.txt" }, undefined, undefined, { cwd: scratch });
   assert.match(withoutModel.content[0].text, /alpha\nbeta/);
+  const imageWithModel = await read.execute("toolu_agy_read_png", { path: "staged-read.png" }, undefined, undefined, { cwd: scratch, model: piToolModel("gemini-4-hydrogen") });
+  assert.ok(imageWithModel.content.some((block) => block.type === "image"), JSON.stringify(imageWithModel.content));
+  assert.equal(imageWithModel.details?.imageUnsupportedByModel, undefined);
   await assert.rejects(
-    read.execute("toolu_agy_read_bad", { path: "staged-read.txt" }, undefined, undefined, { cwd: scratch, model: { provider: "antigravity", id: "gemini-4-hydrogen" } }),
+    read.execute("toolu_agy_read_bad", { path: "staged-read.png" }, undefined, undefined, { cwd: scratch, model: { provider: "antigravity", id: "gemini-4-hydrogen" } }),
     /includes/,
   );
 });
