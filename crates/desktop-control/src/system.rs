@@ -104,6 +104,7 @@ pub(crate) enum Kind {
 pub(crate) struct Event<'a> {
     pub kind: Kind,
     pub point: Point,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub delta: (i32, i32),
     pub button: MouseButton,
     pub click_state: u32,

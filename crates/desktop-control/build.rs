@@ -9,12 +9,10 @@
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
-        return;
-    }
-
     #[cfg(target_os = "macos")]
-    compile_macos_bridge();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        compile_macos_bridge();
+    }
 }
 
 #[cfg(target_os = "macos")]
