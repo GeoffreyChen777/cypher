@@ -34,25 +34,37 @@ passes in CI.
 | Lint (Linux) | `ubuntu-24.04` | always | `fmt`, `lint` (every script in the repository; clippy `-D warnings` over the headless crates) |
 | Test (Linux) | `ubuntu-24.04` | Rust | `rust-test` (every headless crate's tests) |
 | Build (Linux) | `ubuntu-24.04` | Rust | `rust-build` (development-profile suites, the headless build and its CLI tests) |
-| Lint (macOS) | `macos-26` | Rust | `macos-lint` (clippy `-D warnings` over the whole workspace) |
-| Test (macOS) | `macos-26` | Rust | `macos-test` (icon and `cypher-ui` suite) |
+| Lint and test (macOS) | `macos-26` | Rust or Swift vectors (after Lint (Linux)) | `macos-lint` (clippy `-D warnings` over the whole workspace), `macos-test` (icon and `cypher-ui` suite) and conditional `macos-vectors` (standalone Swift wire vectors) |
 | Test (iOS) | `xcode-27` | iOS | `ios` (swift-format lint and `CypherTests` on a simulator, with the Xcode the archive job uses) |
 
-The five Rust jobs each build the workspace with a different feature set or
-mode (lint, test, development, production), which Cargo cannot share between
-them; as separate jobs they build side by side rather than one after another.
+The Linux Rust jobs (`Lint (Linux)`, `Test (Linux)` and `Build (Linux)`) each
+build the workspace with a different feature set or mode (lint, test,
+development, production), which Cargo cannot share between them; as separate
+jobs they build side by side rather than one after another. On macOS, `Lint and
+test (macOS)` runs `macos-lint`, `macos-test` and conditional `macos-vectors`
+on one `macos-26` runner after `Lint (Linux)` passes, so formatting, script and
+headless clippy failures never occupy a macOS runner; `Test (iOS)` depends only
+on `Changed areas` so pure iOS pull requests are not delayed.
 
 ### Which jobs a change runs
 
 `scripts/ci/changed_areas.py` reads the changed files and switches two areas
 on or off; a skipped job shows as skipped, not as passed.
 
-- **Rust** (the four heavy Rust jobs) is skipped only when **every** changed
-  file is known not to reach a Rust build or test: `docs/`, the top-level
-  Markdown files, `apps/ios/`, `apps/edge/`, `apps/landing/`,
-  `apps/www-redirect/` and `.agents/`. The exception is the file Rust does
-  read from there: the installer the binary embeds (`apps/edge/src/install.sh`).
-  A path the script does not list runs the Rust jobs.
+- **Rust** (the three heavy Rust jobs: `Test (Linux)`, `Build (Linux)` and
+  `Lint and test (macOS)`) is skipped only when **every** changed file is known
+  not to reach a Rust build or test: `docs/`, the top-level documentation and
+  editor files (`AGENTS.md`, `LICENSE`, `README.md`, `THIRD_PARTY_NOTICES.md`,
+  `.editorconfig`), `.agents/`, `.github/` (other than `ci.yml` and
+  `.github/actions/`), `apps/ios/`, `apps/edge/`, `apps/landing/`,
+  `apps/www-redirect/`, `pi-runtime/`, `prototypes/`, `scripts/ops/` and
+  standalone `scripts/tests/*-vectors.swift` runners (which still trigger
+  `macos-vectors` without compiling Rust). The exceptions are the files Rust
+  does embed or read in tests (`RUST_READS`): `apps/edge/src/install.sh`,
+  `pi-runtime/agents/*`, `pi-runtime/claude-driver/models.json`,
+  `pi-runtime/model-service.mjs`, `pi-runtime/policy/config.ts` and
+  `pi-runtime/provider-service.mjs`. A path the script does not list runs the
+  Rust jobs.
 - **iOS** runs when the change touches what the app and its tests are built
   from: `apps/ios/`, `protocol/`, `.xcode-version` and the iOS scripts.
 - A change to `ci.yml`, `.github/actions/` or the script itself runs both.
@@ -68,8 +80,9 @@ python3 scripts/ci/changed_areas.py --base origin/main
 
 A new place where Rust reads a file from outside `crates/` and `apps/cypher/`
 needs no change unless it lies under one of the skipped directories; then add
-it to `RUST_READS`. `test_changed_areas.py` fails when an `include_str!`
-reaches into a skipped directory without being listed.
+it to `RUST_READS`. `test_changed_areas.py` fails when an `include_str!`,
+`include_bytes!` or `env!("CARGO_MANIFEST_DIR")` relative path reaches into a
+skipped directory without being listed.
 
 A newer push cancels a pull request's run in progress. Runs on `main` are never
 cancelled, so every commit there gets a verdict.

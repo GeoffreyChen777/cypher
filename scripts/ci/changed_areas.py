@@ -7,10 +7,10 @@
 
 Two areas are optional; every other job always runs:
 
-  rust  Test (Linux), Build (Linux), Lint (macOS) and Test (macOS). Skipped
-        only when every changed file is one of NOT_RUST below, files no Rust
-        build or full test suite needs. The repository-wide source policy runs
-        in the always-on scripts job. An unknown path runs the full Rust jobs.
+  rust  Test (Linux), Build (Linux) and Lint and test (macOS). Skipped only
+        when every changed file is one of NOT_RUST below, files no Rust build
+        or full test suite needs. The repository-wide source policy runs in
+        the always-on scripts job. An unknown path runs the full Rust jobs.
   ios   Test (iOS). Runs when a changed file is one of IOS below, what the app
         and its tests are built from.
 The two vector stages fill in the other language when only one suite runs.
@@ -36,10 +36,17 @@ EVERYTHING = (
 # test_changed_areas.py checks these against their users.
 RUST_READS = (
     "apps/edge/src/install.sh",
+    "pi-runtime/agents/*",
+    "pi-runtime/claude-driver/models.json",
+    "pi-runtime/model-service.mjs",
+    "pi-runtime/policy/config.ts",
+    "pi-runtime/provider-service.mjs",
 )
 
 NOT_RUST = (
     ".agents/*",
+    ".editorconfig",
+    ".github/*",
     "AGENTS.md",
     "LICENSE",
     "README.md",
@@ -49,6 +56,10 @@ NOT_RUST = (
     "apps/landing/*",
     "apps/www-redirect/*",
     "docs/*",
+    "pi-runtime/*",
+    "prototypes/*",
+    "scripts/ops/*",
+    "scripts/tests/*-vectors.swift",
 )
 
 IOS = (
@@ -82,7 +93,7 @@ def areas(files):
     if files is None or any(matches(path, EVERYTHING) for path in files):
         return {"rust": True, "ios": True}
     return {
-        "rust": any(path in RUST_READS or not matches(path, NOT_RUST) for path in files),
+        "rust": any(matches(path, RUST_READS) or not matches(path, NOT_RUST) for path in files),
         "ios": any(matches(path, IOS) for path in files),
     }
 

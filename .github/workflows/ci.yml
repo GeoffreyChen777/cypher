@@ -1,12 +1,12 @@
 # Checks every change on pull requests, pushes to main and manual runs.
 #
 # Each step runs one stage of scripts/check.sh, the entry point used locally
-# (docs/development/README.md#checks). The Rust checks are split into jobs
-# that build different feature sets, so they run side by side instead of
-# rebuilding the workspace one after another. The heavy Rust jobs and the iOS
-# job run only when the change touches something they build or read
-# (scripts/ci/changed_areas.py). No deployment credentials are available to
-# these jobs.
+# (docs/development/README.md#checks). The Linux Rust checks are split into jobs
+# that build different feature sets side by side; macOS lint, desktop tests and
+# standalone Swift vectors share one job gated on Lint (Linux) to limit macOS
+# runner contention. The heavy Rust jobs and the iOS job run only when the
+# change touches something they build or read (scripts/ci/changed_areas.py). No
+# deployment credentials are available to these jobs.
 name: CI
 
 on:
@@ -246,12 +246,13 @@ jobs:
       - name: Build the headless binary and test the development profile
         run: bash scripts/check.sh rust-build
 
-  # Both macOS jobs run on the macOS and SDK major of the release build in
-  # release-macos.yml.
-  lint-macos:
-    name: Lint (macOS)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
+  # Runs on the macOS and SDK major of the release build in release-macos.yml,
+  # after Lint (Linux) passes, so formatting, script and headless clippy
+  # failures never occupy a macOS runner.
+  macos:
+    name: Lint and test (macOS)
+    needs: [changes, lint-linux]
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.swift_vectors == 'true'
     runs-on: macos-26
     timeout-minutes: 60
     steps:
@@ -261,27 +262,15 @@ jobs:
           persist-credentials: false
 
       - name: Set up Rust
+        if: needs.changes.outputs.rust == 'true'
         uses: ./.github/actions/setup-rust
 
       - name: Lint the workspace
+        if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh macos-lint
 
-  test-macos:
-    name: Test (macOS)
-    needs: changes
-    if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-26
-    timeout-minutes: 60
-    steps:
-      - name: Check out the repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-
-      - name: Set up Rust
-        uses: ./.github/actions/setup-rust
-
       - name: Test the desktop app
+        if: needs.changes.outputs.rust == 'true'
         run: bash scripts/check.sh macos-test
 
       - name: Check standalone Swift vectors

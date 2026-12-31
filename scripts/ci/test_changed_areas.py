@@ -25,10 +25,30 @@ class Areas(unittest.TestCase):
 
     def test_documentation_and_web_changes_skip_both(self):
         for path in ("docs/operations/ci-cd.md", "README.md", "AGENTS.md", "LICENSE",
-                     ".agents/skills/cypher-dev-app/SKILL.md", "apps/landing/public/index.html",
-                     "apps/www-redirect/wrangler.jsonc", "apps/edge/src/index.ts",
-                     "apps/edge/package-lock.json"):
+                     ".editorconfig", ".agents/skills/cypher-dev-app/SKILL.md",
+                     ".github/workflows/deploy.yml", ".github/workflows/release-macos.yml",
+                     ".github/workflows/cf-usage-guard.yml", ".github/actionlint.yaml",
+                     "apps/landing/public/index.html", "apps/www-redirect/wrangler.jsonc",
+                     "apps/edge/src/index.ts", "apps/edge/package-lock.json",
+                     "prototypes/example.html", "scripts/ops/cf-usage.py"):
             self.assertEqual(changed_areas.areas([path]), NONE, path)
+
+    def test_pure_pi_runtime_changes_skip_rust_and_ios(self):
+        for path in ("pi-runtime/agy-driver/driver.ts", "pi-runtime/claude-driver/driver.ts",
+                     "pi-runtime/extensions/cypher-permissions.ts", "pi-runtime/release.json"):
+            self.assertEqual(changed_areas.areas([path]), NONE, path)
+
+    def test_rust_read_pi_runtime_files_run_rust_alone(self):
+        for path in ("pi-runtime/provider-service.mjs", "pi-runtime/policy/config.ts",
+                     "pi-runtime/model-service.mjs", "pi-runtime/agents/planner.md",
+                     "pi-runtime/claude-driver/models.json"):
+            self.assertEqual(changed_areas.areas([path]), {"rust": True, "ios": False}, path)
+
+    def test_standalone_swift_vector_runners_skip_rust_and_run_swift_vectors(self):
+        path = "scripts/tests/e2e-vectors.swift"
+        self.assertEqual(changed_areas.areas([path]), NONE)
+        self.assertEqual(changed_areas.vector_stages([path]),
+                         {"rust_vectors": False, "swift_vectors": True})
 
     def test_ios_changes_run_ios_alone(self):
         for path in ("apps/ios/Cypher/Home/HomeView.swift", "apps/ios/CypherTests/TestSupport.swift",
@@ -89,16 +109,89 @@ class Inputs(unittest.TestCase):
     def test_files_rust_sources_include_from_outside_count_as_rust(self):
         # include_str!/include_bytes! of a path that leaves crates/ or apps/cypher/.
         include = re.compile(r'include_(?:str|bytes)!\(\s*"((?:\.\./)+[^"]+)"')
+        # env!("CARGO_MANIFEST_DIR") relative joins/concats/formats leaving the crate.
+        manifest_join = re.compile(
+            r'env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)\s*'
+            r'\.join\(\s*"((?:\.\./)+(?:[^"]+|\.\.)|\.\.)"\s*\)'
+            r'((?:\s*\.join\(\s*(?:"[^"]+"|[A-Z][A-Z0-9_]*)\s*\))*)',
+        )
+        manifest_concat = re.compile(
+            r'concat!\(\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*,\s*"/?((?:\.\./)+[^"]+)"\s*\)',
+        )
+        manifest_format = re.compile(
+            r'format!\(\s*"\{\}/((?:\.\./)+[^"]+)"\s*,\s*env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)',
+        )
+        const_str = re.compile(r'\bconst\s+([A-Z][A-Z0-9_]*)\s*:\s*&str\s*=\s*"([^"]+)"')
+        chained_join = re.compile(r'\.join\(\s*(?:"([^"]+)"|([A-Z][A-Z0-9_]*))\s*\)')
+
+        def crate_dir(source):
+            for parent in source.parents:
+                if (parent / "Cargo.toml").is_file():
+                    return parent
+            raise AssertionError(f"no Cargo.toml above {source}")
+
+        def assert_counts_as_rust(source_rel, target):
+            rel = os.path.relpath(target, ROOT).replace(os.sep, "/")
+            if rel in ("crates", "apps/cypher") or rel.startswith(("crates/", "apps/cypher/")):
+                return False
+            if target.is_dir():
+                files = [p for p in sorted(target.rglob("*")) if p.is_file()]
+                self.assertTrue(files, f"{source_rel}: empty directory {rel}")
+                for file in files:
+                    file_rel = os.path.relpath(file, ROOT).replace(os.sep, "/")
+                    with self.subTest(source=source_rel, path=file_rel):
+                        self.assertTrue(changed_areas.areas([file_rel])["rust"])
+            else:
+                with self.subTest(source=source_rel, path=rel):
+                    self.assertTrue(changed_areas.areas([rel])["rust"])
+            return True
+
+        manifest_checks = 0
         for source in list(ROOT.glob("crates/**/*.rs")) + list(ROOT.glob("apps/cypher/**/*.rs")):
-            for target in include.findall(source.read_text()):
+            text = source.read_text()
+            source_rel = str(source.relative_to(ROOT))
+            for target in include.findall(text):
                 path = os.path.relpath(os.path.normpath(source.parent / target), ROOT)
-                with self.subTest(source=str(source.relative_to(ROOT)), path=path):
+                with self.subTest(source=source_rel, path=path):
                     self.assertTrue(changed_areas.areas([path])["rust"])
 
+            if "CARGO_MANIFEST_DIR" not in text:
+                continue
+            crate_root = crate_dir(source)
+            consts = dict(const_str.findall(text))
+            for first, rest in manifest_join.findall(text):
+                target = crate_root / first
+                for literal, ident in chained_join.findall(rest):
+                    if literal:
+                        target = target / literal
+                    elif ident in consts:
+                        target = target / consts[ident]
+                if assert_counts_as_rust(source_rel, Path(os.path.normpath(target))):
+                    manifest_checks += 1
+            for rel_target in manifest_concat.findall(text):
+                target = Path(os.path.normpath(crate_root / rel_target))
+                if assert_counts_as_rust(source_rel, target):
+                    manifest_checks += 1
+            for fmt_target in manifest_format.findall(text):
+                if "{" in fmt_target:
+                    prefix = fmt_target.split("{", 1)[0].rstrip("/")
+                else:
+                    prefix = fmt_target
+                target = Path(os.path.normpath(crate_root / prefix))
+                if assert_counts_as_rust(source_rel, target):
+                    manifest_checks += 1
+
+        self.assertGreater(manifest_checks, 0)
+
     def test_every_listed_file_exists(self):
-        for path in changed_areas.RUST_READS + tuple(
-                path for path in changed_areas.EVERYTHING + changed_areas.IOS if "*" not in path):
-            self.assertTrue((ROOT / path).is_file(), path)
+        for path in changed_areas.RUST_READS:
+            if "*" in path:
+                self.assertTrue(any(p.is_file() for p in ROOT.glob(path)), path)
+            else:
+                self.assertTrue((ROOT / path).is_file(), path)
+        for path in changed_areas.EVERYTHING + changed_areas.IOS:
+            if "*" not in path:
+                self.assertTrue((ROOT / path).is_file(), path)
 
 
 class ChangedInCi(unittest.TestCase):
